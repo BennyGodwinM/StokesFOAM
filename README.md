@@ -26,3 +26,16 @@ with one issue per requirement group/step from the implementation plan.
 
 See `docs/implementation-plan.md` §1 for build-order principles and
 `docs/implementation-plan.md` §7.2 for the risk register.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Design Notes](docs/design-notes.md)
+- [Requirements](docs/requirements/) — TOR requirements baseline (built from the existing
+  specification/traceability docs above)
+- [Implementation Plan](docs/implementation-plan.md) — epic registry; run `/peak-workflow:status`
+  for the dashboard once peak-workflow epics exist
+
+## Development
+
+See [CLAUDE.md](CLAUDE.md) for the project's development workflow conventions.
