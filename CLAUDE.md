@@ -260,6 +260,10 @@ Run every applicable check before marking an epic Implemented or Complete:
 - Claude asks before every push to a remote.
 - Never commit: `.env` and `.env.*` (except `.env.example`), credential and key files, `target/`.
 
+**Remote:** https://github.com/BennyGodwinM/StokesFOAM (private) — default branch `develop`;
+branch protection not available on this plan (private repo on GitHub's free tier — upgrade to
+GitHub Pro or make the repo public to enable it).
+
 ## CRITICAL: Verification Before Commit Rule
 
 **NEVER commit code changes before verification!**
@@ -323,5 +327,7 @@ git add <files> && git commit -m "feat: ..."       # Commit after verification
 
 **Note:** No CI exists yet — the walking-skeleton epic (Phase 0) adds a CI pipeline (unit tests,
 golden-file tests, build server per `docs/implementation-plan.md` §2.1) before the first real
-release. Steps 2–6 push directly to protected `main` and `develop` through the administrator
-bypass; a maintainer without admin rights opens a pull request from `develop` to `main` instead.
+release. Branch protection is not enabled on this repository (private repo on GitHub's free
+plan), so steps 2–6 push directly to `main` and `develop` with no gate; enable protection (upgrade
+to GitHub Pro or make the repo public) before adding collaborators who should go through pull
+requests instead.
