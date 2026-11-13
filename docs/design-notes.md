@@ -170,6 +170,58 @@ error-message wording are deferred to Epic YptOlU9 (Run Control & Monitoring).
 against a command that does not exist until the Run Control epic. Waived by the owner on
 2026-11-12 with that successor recorded in the tracing sidecar. See Known Issues below.
 
+## 17. STL Import, Watertight Check, and Repair Implemented Natively in Rust
+
+**Decision:** `crates/geometry/` is a pure-Rust lib crate (no FFI) implementing STL parsing
+(ASCII and binary), an open-edge-loop watertight check, and fan-triangulation repair.
+`cpp/geometry-interop/` (OpenCASCADE/VTK) stays an empty placeholder.
+
+**Rationale:** STL is a plain triangle-soup format with no need for a B-rep kernel.
+OpenCASCADE's real job — STEP import (GEO-02/03) — is Phase 8a, far outside Epic 5SBgt9C's
+anchors. Pulling in the C++ interop layer for a format that needs none of it would be a
+shortcut-shaped risk, not a saving (`crates/geometry/src/stl.rs`, `watertight.rs`, `repair.rs`).
+
+## 18. STL-Only Import Filter
+
+**Decision:** The native "Import Geometry…" file dialog filter is `("STL", &["stl"])`, not
+STL/STEP/STP as the walking skeleton's placeholder listed.
+
+**Rationale:** Offering STEP in the filter before a STEP parser exists would let a user pick a
+file that silently fails. Narrowing the filter makes the supported-format boundary honest; any
+other extension (via "All files" or a renamed file) takes the named unsupported-format error
+path TOR-01-C1IHBpC tests (`crates/app/src/gui.rs::geometry_import_filter`).
+
+## 19. Patch Face Selection Is Index-Based, Not 3D Ray-Picking
+
+**Decision:** `GeometryWorkspace::selected_faces: Vec<u32>` is set by clicking a row in the
+face list (replace) or shift-clicking (extend to a contiguous range) — a box-select stand-in —
+not by ray-casting against the GPU viewport.
+
+**Rationale:** TOR-01-38BVSPM and TOR-01-HVR247g's Given/When/Then presuppose a selection
+already exists and test the naming action, not the picking mechanism. Real mouse-ray
+intersection against the viewport is a separate, unscoped feature with no TOR in this epic
+(`crates/app/src/screens/geometry_workspace.rs::select_face`).
+
+## 20. Domain "Chord" Approximated as Bounding-Box X-Extent
+
+**Decision:** `DomainBox::dimensions` multiplies the imported mesh's bounding-box X-extent by
+the upstream/downstream chord counts, rather than any true aerodynamic chord-line measurement.
+
+**Rationale:** TOR-01-Mni3Uff requires sizing the domain in "chords," but a raw STL carries no
+chord-line definition. The bounding-box extent along the mesh's longest horizontal axis is a
+disclosed, reasonable stand-in until a per-airfoil chord definition is required by a future TOR
+(`crates/geometry/src/domain.rs`).
+
+## 21. Project File Is a Plain Write, Not Yet Atomic or Autosaved
+
+**Decision:** `project::create()` writes `<name>.stokesfoam.json` directly with `serde_json`,
+with no atomic-write, autosave, or crash-recovery behavior.
+
+**Rationale:** TOR-01-SSU1p1F only requires that a project file exist with the chosen name
+after "Create." The atomic-write/autosave/crash-recovery machinery is Epic l44GpCB's
+(Reliability, Not Started) and wraps this file format later — not a dependency conflict, since
+this epic's anchor does not need crash-safety yet (`crates/app/src/project.rs`).
+
 ---
 
 ## Known Issues and Deferred Work

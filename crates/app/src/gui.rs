@@ -122,8 +122,17 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
             "3D Viewport" => self.app.render_geometry_workspace(ui),
             "Model Tree" => {
                 ui.label("Geometry tree");
-                for (name, faces, kind) in GeometryWorkspace::demo_patches() {
-                    ui.label(format!("{name} ({kind}, {faces} faces)"));
+                if let Some(mesh) = &self.app.geometry.imported_mesh {
+                    ui.label(format!("{} triangles", mesh.triangles.len()));
+                } else {
+                    ui.label("No geometry imported yet.");
+                }
+                for patch in &self.app.geometry.patches.patches {
+                    ui.label(format!(
+                        "{} ({} faces)",
+                        patch.name,
+                        patch.face_indices.len()
+                    ));
                 }
             }
             "Properties" => {
@@ -248,9 +257,10 @@ impl StokesFoamApp {
 /// index. Pulled out as a free function so it's testable with no `eframe` window required.
 /// TOR-01-3pa5mhK: the filter used on the native "Import Geometry…" file dialog. Pulled out
 /// as a pure function so the filter configuration is testable without opening a real dialog
-/// (which would block waiting on a human).
+/// (which would block waiting on a human). Narrowed to STL only — STEP has no parser yet
+/// (Epic 5SBgt9C scope decision), so offering it would silently fail.
 fn geometry_import_filter() -> (&'static str, &'static [&'static str]) {
-    ("Geometry", &["stl", "step", "stp"])
+    ("STL", &["stl"])
 }
 
 /// TOR-01-uC0G9EH: the text shown in the Help > About dialog, naming StokesFOAM's semantic
@@ -441,11 +451,13 @@ impl StokesFoamApp {
                 let (_label, button) = GeometryWorkspace::render_empty_state(ui);
                 if button.clicked() {
                     let (name, extensions) = geometry_import_filter();
-                    let _ = rfd::FileDialog::new()
+                    if let Some(path) = rfd::FileDialog::new()
                         .add_filter(name, extensions)
-                        .pick_file();
-                    self.geometry.state = ScreenState::Loading;
-                    self.geometry.import_started_at = Some(Instant::now());
+                        .pick_file()
+                    {
+                        self.geometry.import_started_at = Some(Instant::now());
+                        self.geometry.import_from_path(&path);
+                    }
                 }
             }
             ScreenState::Loading => {
@@ -470,10 +482,7 @@ impl StokesFoamApp {
                 banner.ui(ui);
             }
             ScreenState::Populated => {
-                ui.label("plane.stl · 480,221 triangles · watertight: 0 open-edge loops");
-                for (name, faces, kind) in GeometryWorkspace::demo_patches() {
-                    ui.label(format!("{name} — {faces} faces — {kind}"));
-                }
+                self.geometry.render_populated_state(ui);
             }
         }
 
@@ -780,8 +789,7 @@ mod tests {
     #[test]
     fn test_import_opens_native_filtered_dialog() {
         let (name, extensions) = geometry_import_filter();
-        assert_eq!(name, "Geometry");
-        assert!(extensions.contains(&"stl"));
-        assert!(extensions.contains(&"step"));
+        assert_eq!(name, "STL");
+        assert_eq!(extensions, &["stl"]);
     }
 }
