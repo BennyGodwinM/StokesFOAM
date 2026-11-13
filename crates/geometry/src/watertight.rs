@@ -2,7 +2,7 @@
 //! triangle) and groups them into loops. TOR-01-aTvQGp0.
 
 use crate::mesh::TriangleMesh;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// One open-edge loop: the ordered vertex indices walking its boundary.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,14 +38,38 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
         .collect();
 
     // Adjacency: vertex -> the indices (into `boundary_edges`) of the boundary edges touching
-    // it. A `HashSet` (not a `Vec` we'd have to linearly scan) lets consuming an edge remove it
-    // from both endpoints' sets in O(1) amortized — so a vertex where many boundary edges meet
-    // (a degenerate or crafted input) can't force the walk to re-scan its whole edge list on
-    // every visit, which would otherwise make the walk O(E^2) instead of O(E).
-    let mut adjacency: HashMap<u32, HashSet<usize>> = HashMap::new();
+    // it, built once. Each vertex also gets a cursor into its own list that only ever moves
+    // forward, skipping consumed edges in place rather than removing them. Every boundary edge
+    // is skipped past at most twice in total (once from each endpoint's cursor) regardless of
+    // how many times its vertex is otherwise visited, so a vertex where many boundary edges
+    // meet (a degenerate or crafted input) can't force the walk past O(E) total work — unlike a
+    // hash-set `remove`/iterate approach, whose worst-case cost depends on the table's internal
+    // layout after many removals.
+    let mut adjacency: HashMap<u32, Vec<usize>> = HashMap::new();
     for (i, &(a, b)) in boundary_edges.iter().enumerate() {
-        adjacency.entry(a).or_default().insert(i);
-        adjacency.entry(b).or_default().insert(i);
+        adjacency.entry(a).or_default().push(i);
+        adjacency.entry(b).or_default().push(i);
+    }
+    let mut cursor: HashMap<u32, usize> = HashMap::new();
+
+    // Advances `vertex`'s cursor past any already-consumed edges and returns the next
+    // unconsumed edge index touching it, or `None` if it has none left.
+    fn next_unconsumed_edge(
+        vertex: u32,
+        adjacency: &HashMap<u32, Vec<usize>>,
+        cursor: &mut HashMap<u32, usize>,
+        consumed: &[bool],
+    ) -> Option<usize> {
+        let edges = adjacency.get(&vertex)?;
+        let pos = cursor.entry(vertex).or_insert(0);
+        while *pos < edges.len() {
+            let idx = edges[*pos];
+            if !consumed[idx] {
+                return Some(idx);
+            }
+            *pos += 1;
+        }
+        None
     }
 
     let mut consumed = vec![false; boundary_edges.len()];
@@ -58,34 +82,20 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
 
         // Walk the boundary in order: a simple hole's boundary has exactly two boundary
         // edges touching each vertex, so from the current vertex, following whichever
-        // incident edge remains (the one we arrived on was already removed below) traces
-        // the loop in order — needed for repair's fan triangulation, which assumes an
-        // ordered ring, not an arbitrary vertex set.
+        // incident edge remains unconsumed (the one we arrived on is already marked
+        // consumed) traces the loop in order — needed for repair's fan triangulation,
+        // which assumes an ordered ring, not an arbitrary vertex set.
         let (start_a, start_b) = boundary_edges[start_idx];
         consumed[start_idx] = true;
-        if let Some(set) = adjacency.get_mut(&start_a) {
-            set.remove(&start_idx);
-        }
-        if let Some(set) = adjacency.get_mut(&start_b) {
-            set.remove(&start_idx);
-        }
         let mut ordered = vec![start_a, start_b];
         let mut current = start_b;
 
         loop {
-            let next_idx = adjacency
-                .get(&current)
-                .and_then(|s| s.iter().next().copied());
+            let next_idx = next_unconsumed_edge(current, &adjacency, &mut cursor, &consumed);
             match next_idx {
                 Some(idx) => {
                     consumed[idx] = true;
                     let (a, b) = boundary_edges[idx];
-                    if let Some(set) = adjacency.get_mut(&a) {
-                        set.remove(&idx);
-                    }
-                    if let Some(set) = adjacency.get_mut(&b) {
-                        set.remove(&idx);
-                    }
                     let next_vertex = if a == current { b } else { a };
                     if next_vertex == start_a {
                         break; // loop closed
