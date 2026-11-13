@@ -18,25 +18,23 @@ change-tracked, crash-safe pipeline from geometry to validated results. It drive
 - **Geometry/visualization interop:** C++, behind a narrow interface only, wrapping OpenCASCADE
   (geometry kernel) and VTK (mesh/field data, viewport rendering). Linked into the Rust build via
   an FFI boundary (`cxx` or hand-written bindgen) decided in Phase 0.
-- **GPU viewport:** graphics API `TBD — set by the Phase 0 walking-skeleton work`
-  (implementation-plan.md §2.1 requires 5M triangles at ≥30 FPS; the specific GPU library is
-  chosen when that task runs, not by this setup step).
-- **UI toolkit:** native Rust (not a browser/Electron view) — specific toolkit
-  `TBD — set by the Phase 1 theme/layout work` (UIX-23/26/29/31 require a theme-token system and
-  single-stroke-width icon set; no web rendering layer exists, so shadcn/Tailwind do not apply).
+- **GPU viewport:** `wgpu` (Vulkan/DX12 backend on Windows). Resolved by Epic mVeMcNZ
+  (implementation-plan.md §2.1 requires 5M triangles at ≥30 FPS).
+- **UI toolkit:** `egui` + `eframe` (immediate-mode, native, no browser/Electron view), with
+  `egui_dock` for the docking panel layout, `muda` for the native Windows menu bar, and `rfd`
+  for native file dialogs. Resolved by Epic mVeMcNZ (UIX-23/26/29/31 require a theme-token
+  system and single-stroke-width icon set; no web rendering layer exists, so shadcn/Tailwind do
+  not apply). Theme tokens live in `crates/app/src/theme.rs`.
 - **Storage:** project files are a folder/zip of plain-text OpenFOAM-compatible dictionaries plus
   a JSON/TOML change-history log (PHY-35, PRJ-01) — no database.
 - **OpenFOAM:** v2406 and OpenFOAM 11, run via WSL2 (Ubuntu). A stub backend with the same
   interface stands in for fast tests (implementation-plan.md §2.1, §7.1).
 
-**Not decided yet:** GPU graphics API, UI toolkit, CI provider (all `TBD — set by the
-walking-skeleton epic` in Phase 0/1 of `docs/implementation-plan.md`).
-
 ## Local Environment
 
 - **Start:** `cargo run --` (launches the GUI). A headless/scripted mode exists for automation
   (INT-02/03/04) — `cargo run -- --headless <script>` once built.
-- **Tests:** `cargo test` (`tests/`). Integration tests use the stub OpenFOAM backend
+- **Tests:** `cargo test` (`crates/`). Integration tests use the stub OpenFOAM backend
   (implementation-plan.md §1.3) so they run without WSL2; system/validation tests additionally
   need WSL2 with OpenFOAM v2406 and OpenFOAM 11 installed.
 - Verification runs against the real, running project with its real local data. Never mock the
@@ -89,8 +87,8 @@ visual style. Each line marked TOR is a baseline TOR requirement source —
 `/peak-workflow:wrapup-epic` checks every line on each UI epic. Lines marked `N/A` are skipped.
 
 **Design system:** Not shadcn/Tailwind — there is no web rendering layer (ARC-01 explicitly
-excludes Electron). A native Rust UI toolkit with its own theme-token system is chosen in Phase 1
-(`TBD — set by the Phase 1 walking-skeleton work`; see UIX-23, UIX-26, UIX-29, UIX-31 in
+excludes Electron). The native UI toolkit is `egui` + `eframe` (with `egui_dock`, `muda`, `rfd`),
+and its theme tokens live in `crates/app/src/theme.rs` (resolved by Epic mVeMcNZ; see UIX-23, UIX-26, UIX-29, UIX-31 in
 `docs/implementation-plan.md` §2.2 for the required behavior: dark/light/follow-system switch
 under 1 s, docking layout restore within 1 pixel, one icon set with one stroke width, zero
 third-party brand assets).
@@ -204,19 +202,20 @@ scripted native UI test harness, chosen in Phase 0/1 (see `docs/implementation-p
 
 ## Verification & Quality Gates
 
-**Test directories:** tests/
+**Test directories:** crates/
 
 Run every applicable check before marking an epic Implemented or Complete:
 
 - **Build:** `cargo build --release`
-- **Tests:** `cargo test` (`tests/`) — unit/property/integration/golden-file tests against the
+- **Tests:** `cargo test` (`crates/`) — unit/property/integration/golden-file tests against the
   stub backend; system/validation tests additionally need WSL2 with OpenFOAM installed
 - **Lint / format:** `cargo clippy -- -D warnings` / `cargo fmt`
 - **Run the tool:** `cargo run -- --version` → `stokesfoam v0.1.0`, exit 0 (walking-skeleton
   epic); domain inputs (e.g. running the pitzDaily tutorial end to end) apply once the owning
   epic ships
-- **Visual / console (UI only):** scripted native UI test harness `TBD — set by the
-  walking-skeleton epic` (no Playwright — no web rendering layer)
+- **Visual / console (UI only):** `egui::Context`-level tests exercising synthetic input
+  (keyboard focus, form validation) under `cargo test`; manual/visual review of `cargo run`
+  (no Playwright — no web rendering layer)
 - **Validation (nightly/weekly):** the reference-case catalogue in `docs/implementation-plan.md`
   §7.1, run against the real WSL2 OpenFOAM backend
 
@@ -361,9 +360,9 @@ git add <files> && git commit -m "feat: ..."       # Commit after verification
    git push origin main && git push origin develop && git push origin vX.Y.Z
    ```
 
-**Note:** No CI exists yet — the walking-skeleton epic (Phase 0) adds a CI pipeline (unit tests,
-golden-file tests, build server per `docs/implementation-plan.md` §2.1) before the first real
-release. Branch protection is not enabled on this repository (private repo on GitHub's free
+**Note:** CI is GitHub Actions (`.github/workflows/ci.yml`, added by Epic mVeMcNZ): build, test,
+clippy, and fmt on `windows-latest` for every push to `develop`/`main` and every pull request.
+Branch protection is not enabled on this repository (private repo on GitHub's free
 plan), so steps 2–6 push directly to `main` and `develop` with no gate; enable protection (upgrade
 to GitHub Pro or make the repo public) before adding collaborators who should go through pull
 requests instead.
