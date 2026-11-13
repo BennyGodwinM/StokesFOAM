@@ -18,6 +18,12 @@ This epic starts and controls the solver process, shows live residuals, and intr
 and headless runs share one Run History so a headless overnight run is as inspectable as one
 watched interactively.
 
+**Deferred from Epic mVeMcNZ:** TOR-01-wCJb3Tc and TOR-01-3Vko3rn (Tool Hygiene stdout/stderr
+discipline) name the `run-script --headless` invocation in their Given, which this epic builds —
+the walking skeleton could not satisfy them as written. Prove the stdout/stderr split
+(parseable results only on stdout, diagnostics/progress on stderr) and the named-error-with-next-
+action format on this epic's own `run-script --headless` implementation.
+
 ## Requirements Anchors
 
 | TOR ID | Feature File |
@@ -31,6 +37,8 @@ watched interactively.
 | TOR-04-QSCqMYm | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-UKZ58Gn | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-S1KOUGW | `docs/requirements/04-run-control.feature.md` |
+| TOR-01-wCJb3Tc | `docs/requirements/01-geometry.feature.md` |
+| TOR-01-3Vko3rn | `docs/requirements/01-geometry.feature.md` |
 
 ## Screens
 

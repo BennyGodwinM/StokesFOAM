@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/wsl2-bridge",
+    "crates/stub-backend",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

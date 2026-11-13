@@ -1,0 +1,6 @@
+[package]
+name = "wsl2-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

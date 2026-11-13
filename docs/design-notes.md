@@ -48,6 +48,20 @@ it also keeps proprietary CAD/CFD data on the user's machine by default.
 
 ---
 
-## 5. Known Issues and Deferred Work
+## 5. UI Toolkit: egui/eframe, not a Component Library
 
-*(to be populated as epics are implemented and design trade-offs are discovered)*
+**Decision:** The GPU viewport uses `wgpu`; the UI is built with `egui` + `eframe`, `egui_dock`
+for docking, `muda` for the native Windows menu bar, and `rfd` for native file dialogs. Theme
+tokens live in one file (`crates/app/src/theme.rs`), not per-widget literals.
+
+**Rationale:** Immediate-mode `egui` pairs directly with `wgpu` with no intermediate retained
+widget tree, keeping the dependency surface small and native (decision 3 above). `muda` and `rfd`
+exist specifically because `egui` alone has no real OS menu bar or native file dialog — both are
+required by the UX Baseline's Desktop conventions (TOR-01-pjmjYL8, TOR-01-3pa5mhK).
+
+## 6. Known Issues and Deferred Work
+
+- TOR-01-wCJb3Tc and TOR-01-3Vko3rn (stdout/stderr discipline on the headless `run-script`
+  invocation) were deferred from the walking skeleton to Epic YptOlU9 (Run Control &
+  Monitoring), which actually builds `run-script --headless` — see that epic's handoff for
+  details once implemented.

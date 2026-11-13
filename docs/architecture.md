@@ -24,8 +24,9 @@ standing in for the real solver during fast tests.
 | Application & job orchestration | Rust (`rayon`) | GUI logic, project/case model, run queue, change history |
 | WSL2 bridge | Rust | Starts/streams OpenFOAM processes under WSL2; stub backend implements the same interface |
 | Geometry/visualization interop | C++ (narrow interface) | Wraps OpenCASCADE (geometry) and VTK (mesh/field data, rendering) |
-| GPU viewport | TBD (Phase 0) | Native GPU-rendered 3D view (≥30 FPS at 5M triangles) |
-| UI toolkit | TBD (Phase 1) | Native Rust UI, theme-token system, no web rendering layer |
+| GPU viewport | `wgpu` (Vulkan/DX12) | Native GPU-rendered 3D view (≥30 FPS at 5M triangles) |
+| UI toolkit | `egui` + `eframe`, `egui_dock`, `muda`, `rfd` | Native Rust UI, theme-token system (`crates/app/src/theme.rs`), no web rendering layer |
+| CI | GitHub Actions | `.github/workflows/ci.yml`: build, test, clippy, fmt on `windows-latest` |
 | Project storage | Plain-text OpenFOAM-compatible dictionaries + JSON/TOML change log | No database |
 | External solver | OpenFOAM v2406 / OpenFOAM 11 under WSL2 | Real CFD computation |
 
@@ -40,8 +41,14 @@ reference-case catalogue (`docs/implementation-plan.md` §7.1) used for validati
 
 ## 4. IPC Contracts
 
-*(to be completed during implementation — the WSL2 bridge's process-start/stream/parse contract,
-and the stub-backend interface it mirrors, per `docs/implementation-plan.md` §2.1 ARC-06)*
+The `wsl2_bridge::Backend` trait is the shared interface both the real WSL2 bridge
+(`crates/wsl2-bridge`) and the stub backend (`crates/stub-backend`) implement: `start(distribution,
+program, args)` spawns a process (via `wsl.exe -d <distribution> <program> <args...>` for real, or
+synthetically for the stub) and returns a `Result<(), BackendError>`. `BackendError::Unreachable`
+is the mechanism error-path screens (e.g. the Geometry Workspace's WSL2-unreachable banner) key
+on. Every argument is passed as a separate `.arg()` — never a shell string — per the Security
+Baseline. Streaming output and richer process lifecycle (stop, poll, parse) are added by the
+epics that actually need them (Mesh Generation, Run Control).
 
 ---
 
@@ -53,8 +60,18 @@ and the stub-backend interface it mirrors, per `docs/implementation-plan.md` §2
 
 ## 6. Frontend Architecture
 
-*(to be completed during implementation — panel/docking layout, view hierarchy, command
-registry per UIX-32/33)*
+`crates/app/src/theme.rs` is the single token file: a `Tokens` struct (paper/fill/line/mid/ink/accent)
+with `DARK`/`LIGHT` constants, a `Mode::follow_system()` OS-theme reader, and `egui_visuals()` that
+builds an `egui::Visuals` from the tokens — every screen composes its colors from here, never a
+hard-coded literal. `crates/app/src/gui.rs` owns the app shell: a top workflow bar with the 6
+destination tabs (current tab visually marked), window-state persistence via `eframe`'s storage,
+and the composition point every later screen plugs into. Screens live under
+`crates/app/src/screens/`, one module per screen, each a stub-data-only reference until its owning
+epic adds real logic (see `crates/app/src/screens/geometry_workspace.rs` for the pattern: a plain
+state struct separate from its `egui` rendering, so the UX-contract logic — form validation,
+state transitions, progress-visibility thresholds — stays unit-testable without a windowing
+system). A command registry (UIX-32/33) is not yet built — the skeleton's workflow bar is the
+only navigation surface so far.
 
 ---
 
