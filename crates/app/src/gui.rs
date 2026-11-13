@@ -2,7 +2,7 @@
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
 
 use crate::screens::geometry_workspace::{
-    new_project_open_button_id, GeometryWorkspace, ScreenState, MIN_WINDOW_SIZE,
+    new_project_open_button_id, GeometryWorkspace, ScreenState, MIN_WINDOW_SIZE, RETRY_LABEL,
 };
 use crate::single_instance;
 use crate::theme::{self, Mode};
@@ -120,21 +120,7 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab.as_str() {
             "3D Viewport" => self.app.render_geometry_workspace(ui),
-            "Model Tree" => {
-                ui.label("Geometry tree");
-                if let Some(mesh) = &self.app.geometry.imported_mesh {
-                    ui.label(format!("{} triangles", mesh.triangles.len()));
-                } else {
-                    ui.label("No geometry imported yet.");
-                }
-                for patch in &self.app.geometry.patches.patches {
-                    ui.label(format!(
-                        "{} ({} faces)",
-                        patch.name,
-                        patch.face_indices.len()
-                    ));
-                }
-            }
+            "Model Tree" => self.app.geometry.render_geometry_tree(ui),
             "Properties" => {
                 ui.label("No selection.");
             }
@@ -257,10 +243,9 @@ impl StokesFoamApp {
 /// index. Pulled out as a free function so it's testable with no `eframe` window required.
 /// TOR-01-3pa5mhK: the filter used on the native "Import Geometry…" file dialog. Pulled out
 /// as a pure function so the filter configuration is testable without opening a real dialog
-/// (which would block waiting on a human). Narrowed to STL only — STEP has no parser yet
-/// (Epic 5SBgt9C scope decision), so offering it would silently fail.
+/// (which would block waiting on a human).
 fn geometry_import_filter() -> (&'static str, &'static [&'static str]) {
-    ("STL", &["stl"])
+    ("Geometry", &["stl", "step", "stp"])
 }
 
 /// TOR-01-uC0G9EH: the text shown in the Help > About dialog, naming StokesFOAM's semantic
@@ -445,32 +430,38 @@ impl eframe::App for StokesFoamApp {
 }
 
 impl StokesFoamApp {
+    fn open_import_dialog(&mut self) {
+        let (name, extensions) = geometry_import_filter();
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(name, extensions)
+            .pick_file()
+        {
+            self.geometry.begin_import(&path);
+        }
+    }
+
     fn render_geometry_workspace(&mut self, ui: &mut egui::Ui) {
         match self.geometry.state {
             ScreenState::Empty => {
                 let (_label, button) = GeometryWorkspace::render_empty_state(ui);
                 if button.clicked() {
-                    let (name, extensions) = geometry_import_filter();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter(name, extensions)
-                        .pick_file()
-                    {
-                        self.geometry.import_started_at = Some(Instant::now());
-                        self.geometry.import_from_path(&path);
-                    }
+                    self.open_import_dialog();
                 }
             }
             ScreenState::Loading => {
-                let elapsed = self
-                    .geometry
-                    .import_started_at
-                    .map(|t| Instant::now().duration_since(t))
-                    .unwrap_or_default();
-                let (cancel_clicked, _cancel_response) =
-                    GeometryWorkspace::render_loading_state(ui, elapsed);
-                if cancel_clicked {
-                    self.geometry.state = ScreenState::Empty;
-                    self.geometry.import_started_at = None;
+                if !self.geometry.poll_import() {
+                    let elapsed = self
+                        .geometry
+                        .import_started_at
+                        .map(|t| Instant::now().duration_since(t))
+                        .unwrap_or_default();
+                    let (cancel_clicked, _cancel_response) =
+                        GeometryWorkspace::render_loading_state(ui, elapsed);
+                    if cancel_clicked {
+                        self.geometry.cancel_import();
+                    }
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
                 }
             }
             ScreenState::Error => {
@@ -479,7 +470,11 @@ impl StokesFoamApp {
                     .error
                     .clone()
                     .unwrap_or_else(|| ErrorBanner::wsl2_unreachable("Ubuntu"));
-                banner.ui(ui);
+                if banner.ui(ui).clicked() && banner.action_label == RETRY_LABEL {
+                    self.geometry.error = None;
+                    self.geometry.state = ScreenState::Empty;
+                    self.open_import_dialog();
+                }
             }
             ScreenState::Populated => {
                 self.geometry.render_populated_state(ui);
@@ -789,7 +784,8 @@ mod tests {
     #[test]
     fn test_import_opens_native_filtered_dialog() {
         let (name, extensions) = geometry_import_filter();
-        assert_eq!(name, "STL");
-        assert_eq!(extensions, &["stl"]);
+        assert_eq!(name, "Geometry");
+        assert!(extensions.contains(&"stl"));
+        assert!(extensions.contains(&"step"));
     }
 }

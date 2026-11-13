@@ -179,6 +179,80 @@ fn test_loading_state_shows_progress_and_cancel_from_real_elapsed() {
     );
 }
 
+/// Writes a binary STL of a flat `nx` x `ny` grid (2 triangles per cell) to a temp file.
+fn write_binary_grid_stl(nx: u32, ny: u32) -> std::path::PathBuf {
+    let count = nx * ny * 2;
+    let mut bytes = Vec::with_capacity(84 + count as usize * 50);
+    bytes.extend_from_slice(&[0u8; 80]);
+    bytes.extend_from_slice(&count.to_le_bytes());
+    let mut push_tri = |pts: [[f32; 3]; 3]| {
+        bytes.extend_from_slice(&[0u8; 12]);
+        for p in pts {
+            for c in p {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+    };
+    for j in 0..ny {
+        for i in 0..nx {
+            let (x, y) = (i as f32, j as f32);
+            push_tri([[x, y, 0.0], [x + 1.0, y, 0.0], [x + 1.0, y + 1.0, 0.0]]);
+            push_tri([[x, y, 0.0], [x + 1.0, y + 1.0, 0.0], [x, y + 1.0, 0.0]]);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("stokesfoam-1m-{}.stl", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// TOR-01-YJ2wc3w: importing a binary STL with 1,000,000 triangles shows "1,000,000
+/// triangles" in the geometry tree, with a watertight-check result alongside it.
+#[test]
+fn test_import_one_million_triangle_binary_stl() {
+    let path = write_binary_grid_stl(1000, 500);
+    let mut screen = GeometryWorkspace::default();
+
+    screen.import_from_path(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(screen.state, ScreenState::Populated);
+    let lines = screen.geometry_tree_lines();
+    assert!(
+        lines[0].ends_with("· 1,000,000 triangles"),
+        "geometry tree shows the triangle count: {lines:?}"
+    );
+    // An open flat sheet has exactly one boundary loop.
+    assert_eq!(lines[1], "Watertight check: 1 open-edge loops");
+}
+
+/// TOR-01-C1IHBpC: the unsupported-format error renders its exact message and a visible
+/// "Retry" button through the real banner rendering path.
+#[test]
+fn test_unsupported_format_shows_message_and_retry() {
+    let path = std::env::temp_dir().join(format!("stokesfoam-bad-{}.obj", std::process::id()));
+    std::fs::write(&path, "o cube").unwrap();
+    let mut screen = GeometryWorkspace::default();
+    screen.import_from_path(&path);
+    let _ = std::fs::remove_file(&path);
+
+    let banner = screen.error.clone().expect("error shown");
+    assert_eq!(screen.state, ScreenState::Error);
+    assert_eq!(
+        banner.display_text(),
+        "Could not import this file: unsupported format. Choose an STL or STEP file."
+    );
+
+    let ctx = egui::Context::default();
+    ctx.begin_frame(egui::RawInput::default());
+    let button = egui::CentralPanel::default()
+        .show(&ctx, |ui| banner.ui(ui))
+        .inner;
+    let _ = ctx.end_frame();
+    assert_eq!(banner.action_label, "Retry");
+    assert!(button.rect.width() > 0.0 && button.rect.height() > 0.0);
+}
+
 /// TOR-01-4yTl4vG: minimum window size matches the UX Baseline declaration.
 #[test]
 fn test_minimum_window_size_enforced() {

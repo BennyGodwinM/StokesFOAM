@@ -5,13 +5,20 @@
 pub struct ErrorBanner {
     pub problem: String,
     pub next_action: String,
+    /// Label of the banner's one action button.
+    pub action_label: String,
 }
 
 impl ErrorBanner {
-    pub fn new(problem: impl Into<String>, next_action: impl Into<String>) -> Self {
+    pub fn new(
+        problem: impl Into<String>,
+        next_action: impl Into<String>,
+        action_label: impl Into<String>,
+    ) -> Self {
         Self {
             problem: problem.into(),
             next_action: next_action.into(),
+            action_label: action_label.into(),
         }
     }
 
@@ -21,6 +28,7 @@ impl ErrorBanner {
         Self::new(
             format!("WSL2 distribution '{distribution}' was not found."),
             "Open Settings > OpenFOAM to choose a distribution.",
+            "Open Settings > OpenFOAM",
         )
     }
 
@@ -29,13 +37,12 @@ impl ErrorBanner {
         format!("{} {}", self.problem, self.next_action)
     }
 
-    pub fn ui(&self, ui: &mut egui::Ui) {
+    /// Renders the banner; returns the action button's response so the caller decides what
+    /// the action does.
+    pub fn ui(&self, ui: &mut egui::Ui) -> egui::Response {
         ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), &self.problem);
         ui.label(&self.next_action);
-        if ui.button("Open Settings > OpenFOAM").clicked() {
-            // Wiring to the real Settings panel is a later epic's job; the skeleton only
-            // proves the banner names the action.
-        }
+        ui.button(&self.action_label)
     }
 }
 

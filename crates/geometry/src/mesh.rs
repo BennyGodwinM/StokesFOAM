@@ -37,6 +37,15 @@ impl BoundingBox {
 }
 
 impl TriangleMesh {
+    pub fn triangle_centroid(&self, tri: &[u32; 3]) -> [f32; 3] {
+        let [a, b, c] = tri.map(|i| self.vertices[i as usize]);
+        [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ]
+    }
+
     pub fn bounding_box(&self) -> BoundingBox {
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];

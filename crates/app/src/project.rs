@@ -16,6 +16,38 @@ pub enum Units {
 
 impl Units {
     pub const ALL: [Units; 3] = [Units::Millimeters, Units::Meters, Units::Inches];
+
+    /// Converts a length entered in these units to meters.
+    pub fn to_meters(self, value: f64) -> f64 {
+        match self {
+            Units::Millimeters => value * 1e-3,
+            Units::Meters => value,
+            Units::Inches => value * 0.0254,
+        }
+    }
+}
+
+const FORBIDDEN_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+/// Why `name` cannot be used as a project file name (naming the fix), or `None` if it can.
+/// The name becomes a file name, so path separators and reserved characters are rejected
+/// rather than allowed to steer the write outside the chosen folder.
+pub fn name_problem(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some("Enter a project name.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| FORBIDDEN_NAME_CHARS.contains(&c) || c.is_control())
+        || trimmed.ends_with('.')
+    {
+        return Some(
+            "Project names cannot contain \\ / : * ? \" < > | or end with a period. Remove those characters."
+                .to_string(),
+        );
+    }
+    None
 }
 
 impl std::fmt::Display for Units {
@@ -37,6 +69,13 @@ pub struct Project {
 
 /// Writes `<dir>/<name>.stokesfoam.json` and returns its path.
 pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> {
+    if let Some(problem) = name_problem(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            problem,
+        ));
+    }
+    let name = name.trim();
     let project = Project {
         name: name.to_string(),
         units,
@@ -72,5 +111,25 @@ mod tests {
         assert_eq!(project.units, Units::Millimeters);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_create_rejects_path_traversal_names() {
+        let dir = std::env::temp_dir().join(format!("stokesfoam-test-trav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in ["..\\escape", "../escape", "a:b", ".."] {
+            assert!(
+                create(&dir, bad, Units::Meters).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_units_to_meters() {
+        assert!((Units::Millimeters.to_meters(10.0) - 0.010).abs() < 1e-12);
+        assert!((Units::Inches.to_meters(1.0) - 0.0254).abs() < 1e-12);
+        assert_eq!(Units::Meters.to_meters(3.0), 3.0);
     }
 }
