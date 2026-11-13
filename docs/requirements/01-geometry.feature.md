@@ -176,10 +176,10 @@ Scenario: [TOR-01-Qok6h54] The Geometry Workspace shall repair open-edge loops a
     Then the watertight-check result should read "0 open-edge loops"
     And the panel should report the count fixed and the volume change as a percentage
 
-Scenario: [TOR-01-C1IHBpC] The Geometry Workspace shall reject an unsupported file format with a named problem and a retry action
-    Given a file with an unsupported extension
+Scenario: [TOR-01-fYqRRO5] The Geometry Workspace shall reject an unsupported file format with a named problem and a retry action
+    Given a file with an extension the Geometry Workspace does not parse
     When the user attempts to import it
-    Then the Geometry Workspace (S-01) should show "Could not import this file: unsupported format. Choose an STL or STEP file."
+    Then the Geometry Workspace (S-01) should show "Could not import this file: unsupported format. Choose an STL file."
     And a "Retry" button should be visible
 
 
