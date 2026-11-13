@@ -1,0 +1,61 @@
+Feature: 2.0 Meshing and the Quality Gate
+    As a CFD engineer
+    I want to generate a mesh and have it automatically checked for quality before I can solve
+    So that I never discover a bad mesh only after wasting hours on a solve that was doomed from the start
+
+
+# --------------------------------------------------------------------------------------------------
+# Mesh Generation
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-02-yyvFKQN] The Mesh Workspace shall generate a mesh by running blockMesh then snappyHexMesh, with a live progress indicator
+    Given a geometry with named patches and a defined domain
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then a progress indicator should be visible while blockMesh and snappyHexMesh run in sequence
+    And on completion the Mesh Check table should be populated
+
+Scenario: [TOR-02-eWkXWt8] The Mesh Workspace shall offer a cancel control once mesh generation exceeds 10 seconds
+    Given a mesh generation run in progress for longer than 10 seconds
+    When the user looks at the Mesh Workspace (S-02)
+    Then a "Cancel" control should be visible
+    And clicking it should stop the mesh generation within 3 seconds
+
+Scenario: [TOR-02-8ZWRzWX] The Mesh Workspace shall report the failing stage when mesh generation fails, with a link to the log
+    Given a geometry that causes snappyHexMesh to exit with an error
+    When the user clicks "Mesh"
+    Then the Mesh Workspace (S-02) should show "Mesh generation failed: snappyHexMesh exited with an error. See the log for the failing stage."
+    And a "View log" button should open the log at the failing stage
+
+
+# --------------------------------------------------------------------------------------------------
+# Mesh Quality Gate
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-02-O3QQncJ] The Mesh Workspace shall show pass/fail per quality check with the exact measured value and limit
+    Given a mesh with known non-orthogonality, skewness, and aspect-ratio values
+    When the mesh check completes
+    Then the Mesh Check table should list each check with its measured value and limit
+    And a check whose value exceeds its limit should be marked failed
+
+Scenario: [TOR-02-Yo3vqyT] The Mesh Workspace shall highlight exactly the cells that failed a selected check when the user clicks it
+    Given a mesh with 3 failed checks
+    When the user clicks the "Skewness" failed-check row
+    Then the 3D viewport should highlight exactly the cells that failed the skewness check, and no others
+
+Scenario: [TOR-02-tJ0k0k0] The Mesh Workspace shall offer a documented suggested fix for a known failure pattern
+    Given a mesh failing non-orthogonality near a sharp feature, matching a documented failure pattern
+    When the mesh check completes
+    Then a "Suggested Fix" card should name the documented remedy
+    And an "Apply and Re-mesh" button should apply it and trigger a new mesh run
+
+Scenario: [TOR-02-hE7TqDN] The Mesh Workspace shall keep the Case Setup workflow-bar tab disabled until the mesh passes every check or an override is recorded
+    Given a mesh with 1 failed check and no override recorded
+    When the user looks at the workflow bar
+    Then the "Case Setup" tab should be disabled
+    And it should become enabled only once the mesh check passes or an override is recorded
+
+Scenario: [TOR-02-U0wFzhR] The Mesh Workspace shall require a one-line justification to override a failed quality gate, and record the override in the change history
+    Given a mesh with 1 failed check
+    When the user clicks "Override…" and types a justification, then clicks "Override and Solve"
+    Then the Case Setup tab should become enabled
+    And the change history should contain a new entry recording the override and its justification

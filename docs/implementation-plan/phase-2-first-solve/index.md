@@ -1,0 +1,9 @@
+# Phase 2: First Solve
+
+| Epic | Name | Dependencies |
+|------|------|--------------|
+| 5SBgt9C | [Geometry Import & Preparation](epic-5SBgt9C-geometry-import.md) | mVeMcNZ |
+| REIorbV | [Mesh Generation & Quality Gate](epic-REIorbV-mesh-generation.md) | 5SBgt9C |
+| OD4mavv | [Case Setup Wizard](epic-OD4mavv-case-setup-wizard.md) | REIorbV |
+| YptOlU9 | [Run Control & Monitoring](epic-YptOlU9-run-control.md) | OD4mavv |
+| jNF7Dy7 | [Post-Processing](epic-jNF7Dy7-post-processing.md) | YptOlU9 |

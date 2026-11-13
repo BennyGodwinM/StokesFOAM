@@ -1,0 +1,127 @@
+{
+  "feature_id": "06",
+  "feature_file": "06-change-history.feature.md",
+  "generator": "haiku-sub-agent via /peak-workflow:capture-requirements",
+  "requirements": [
+    {
+      "id": "TOR-06-euXu5ZG",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Change history with rollback is an MVP project-management capability, and the log must be complete and ordered for it to be trusted."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S5",
+            "step": 1,
+            "paraphrase": "The engineer reviews the full ordered list of edits with old and new values to find the one that went wrong."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-06-4WlJ8AX",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The change-history screen is part of the MVP history capability, and a case with no edits yet should say so plainly."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S5",
+            "step": 1,
+            "paraphrase": "When nothing has been edited, the history view should show an explicit empty message instead of an empty table."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-06-iTPXv3J",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The undo scenario requires removing one bad decision by rebuilding the case without it, and showing exactly what that changed."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S5",
+            "step": 2,
+            "paraphrase": "The engineer picks the bad edit in the history and triggers its suppression."
+          },
+          {
+            "scenario": "S5",
+            "step": 3,
+            "paraphrase": "With no dependent change, the case is replayed without the bad edit and the diff shows only the fields that moved."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-06-XJQfbcf",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The undo scenario must not silently break later work, so a dependency on the removed change must be named before anything happens."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S5",
+            "step": 4,
+            "paraphrase": "If a later edit relies on the change being suppressed, a conflict dialog names that dependency instead of breaking the case."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-06-yOALijI",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "Once a dependency is known, the user can choose to resolve it and proceed, and the dependent change is adjusted to match."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S5",
+            "step": 5,
+            "paraphrase": "After reviewing a dependency conflict the engineer confirms the resolution, and the case moves to the corrected state."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-06-gIrS165",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Suppressions are edits too, so they belong in the change history and keep the provenance complete."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S5",
+            "step": 5,
+            "paraphrase": "The suppression itself is written into the history after it completes, so the record stays truthful."
+          }
+        ],
+        "claude_md": []
+      }
+    }
+  ],
+  "coverage_gaps": []
+}

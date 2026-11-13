@@ -1,0 +1,122 @@
+{
+  "feature_id": "03",
+  "feature_file": "03-case-setup.feature.md",
+  "generator": "haiku-sub-agent via /peak-workflow:capture-requirements",
+  "requirements": [
+    {
+      "id": "TOR-03-gpGbgWg",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The case-setup wizard is the MVP entry point for the steady RANS family, so it must start by asking which solver family to use."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "The engineer begins the wizard by choosing the steady incompressible solver family."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-tJKl1WO",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Validation before save is part of the case-setup scope, so missing inputs are caught at entry rather than by the solver later."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "While setting the inlet velocity across wizard steps, a blank required value must be flagged with its unit and focus must move to it."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-IKDRVS2",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The wizard covers schemes and solver settings for the MVP family, and it should supply sensible declared defaults so a minimal entry still yields a case."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "The engineer only sets inlet velocity and turbulence intensity and accepts the default schemes before solving."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-sQ3UyPe",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Validation before save means the wizard should not allow a solve while any step still holds an invalid value."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "The Solve action at the end of the wizard is only available once every earlier step is valid."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-2PuprqL",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The zero-manual-edit goal depends on the wizard producing a complete case that runs without the engineer touching dictionary files."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "Clicking Solve after the wizard writes a case whose dictionaries are ready to run, with no hand-editing needed."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-uvQrkP0",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "The problem statement names missing or wrong boundary inputs as a late-failure source, so the wizard must refuse to save an incomplete boundary setup and say what is missing."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "When the engineer tries to move past the boundary-condition step with a patch field missing, the wizard names that patch and field and writes nothing."
+          }
+        ],
+        "claude_md": []
+      }
+    }
+  ],
+  "coverage_gaps": []
+}
