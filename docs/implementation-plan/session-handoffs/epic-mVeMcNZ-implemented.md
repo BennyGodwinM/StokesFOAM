@@ -8,6 +8,12 @@ themes, and the Geometry Workspace (S-01) reference screen proving every baselin
 Tool Hygiene requirement. GitHub Actions CI builds, tests, clippies, and fmt-checks on every
 push/PR.
 
+**Rework (2026-11-12):** an independent `/peak-workflow:wrapup-epic` review failed this epic —
+14 TORs had passed self-assessment on a test that only mirrored the expected shape (duplicated
+logic, a stand-in dialog, constants compared against themselves) instead of exercising the real
+rendering/CLI/IPC path. This session fixed the real behavior for all 14 and rewired each test to
+drive the production function directly. See Key Decisions below for what changed.
+
 ## Deferrals
 
 Count: 2
@@ -52,6 +58,23 @@ not deviations; they are unmet-as-written and recorded above.)
 - Design skills used: `frontend-design:frontend-design` (visual-design guidance for the app
   shell, theme tokens, and reference screen — no shadcn/component library, per the UX Baseline's
   "no web rendering layer" declaration).
+- **Rework (2026-11-12):** logging now disables ANSI and formats each line level-first
+  (`logging.rs::LevelFirstFormat`) instead of a timestamp-first, colorized line. The New
+  Project and Recover dialogs moved their rendering into `GeometryWorkspace::render_*` methods
+  shared by `gui.rs` and the tests, with real `egui` focus-management (`request_focus`,
+  stable `egui::Id`s) replacing a stand-in test window. `theme.rs::egui_visuals` now actually
+  applies `line`/`accent` to the real widget strokes it previously only computed contrast for;
+  `DARK.line` was further lightened so `contrast_ratio(line, fill)` — `fill`, not `paper`, is
+  what panels actually render against — clears 3:1. The workflow bar uses
+  `horizontal_wrapped` so nothing clips at the 1024px minimum width. The window title and the
+  Geometry Workspace's single `ui.heading` both now read "Geometry Workspace" literally (the
+  brand mark in the workflow bar was downgraded from `ui.heading` to a plain label so it is not
+  a second page heading). Window position/size/maximized state is now tracked live from
+  `egui`'s `ViewportInfo` each frame and actually persisted by `save()`, with a
+  `clamp_to_visible_display` function restoring an off-screen position onto the primary
+  monitor. `single_instance.rs` gained a loopback-TCP signaling mechanism: a second launch
+  connects to the first instance's listener and exits before ever creating a window; the first
+  instance's listener thread calls `ViewportCommand::Focus`/`Minimized(false)` on receipt.
 
 ## TOR Coverage (self-assessment)
 
@@ -60,36 +83,37 @@ not deviations; they are unmet-as-written and recorded above.)
 | TOR-01-uC0G9EH | PASS | gui.rs::tests::test_about_dialog_shows_version | gui.rs (about_dialog_version_text, About window) |
 | TOR-01-SXtfmvw | PASS | tests/cli.rs::test_version_flag | cli.rs (parse) |
 | TOR-01-L7NStxy | PASS | tests/cli.rs::test_startup_log_line | logging.rs (init) |
-| TOR-01-p7EFKC0 | PASS | tests/cli.rs::test_log_levels | logging.rs (init) |
+| TOR-01-p7EFKC0 | PASS | tests/cli.rs::test_log_levels | logging.rs (LevelFirstFormat, init) |
 | TOR-01-WdZJz4m | PASS | tests/cli.rs::test_invalid_flag_exit_code | cli.rs (parse) |
 | TOR-01-wCJb3Tc | FAIL (deferred) | — | — |
 | TOR-01-zunCHHB | PASS | widgets/error_banner.rs::tests::test_named_error_and_next_action | widgets/error_banner.rs, gui.rs (Simulate WSL2 error) |
 | TOR-01-3Vko3rn | FAIL (deferred) | — | — |
-| TOR-01-5d8QhcF | PASS | screens/geometry_workspace.rs::tests::test_four_states, tests/geometry_workspace.rs::test_four_states | screens/geometry_workspace.rs |
-| TOR-01-21o2j3S | PASS | tests/geometry_workspace.rs::test_keyboard_focus_and_dialog_trap | gui.rs (New Project Window) |
-| TOR-01-KWk35x0 | PASS | screens/geometry_workspace.rs::tests::test_form_validation_and_focus | screens/geometry_workspace.rs (validate_new_project_name) |
-| TOR-01-lC7e5HY | PASS | screens/geometry_workspace.rs::tests::test_destructive_confirm_escape_cancels | gui.rs (Recover Project? window) |
-| TOR-01-1Dpr8YH | PASS | screens/geometry_workspace.rs::tests::test_progress_indicator_and_cancel | screens/geometry_workspace.rs (progress_visibility) |
-| TOR-01-4yTl4vG | PASS | screens/geometry_workspace.rs::tests::test_minimum_window_size_enforced, tests/geometry_workspace.rs::test_minimum_window_size_enforced | gui.rs (NativeOptions min_inner_size) |
-| TOR-01-BFxMmJO | PASS | theme.rs::tests::test_contrast_ratios | theme.rs |
-| TOR-01-xluKxx4 | PASS | gui.rs::tests::test_animations_disabled_when_os_prefers_reduced_motion | gui.rs (detect_reduced_motion, update) |
-| TOR-01-x9cOO3y | PASS | gui.rs::tests::test_window_title_and_heading | gui.rs (window_title_for_tab, send_viewport_cmd) |
+| TOR-01-5d8QhcF | PASS | screens/geometry_workspace.rs::tests::test_four_states, tests/geometry_workspace.rs::{test_four_states, test_empty_state_shows_text_and_button} | screens/geometry_workspace.rs (render_empty_state) |
+| TOR-01-21o2j3S | PASS | tests/geometry_workspace.rs::test_keyboard_focus_and_dialog_trap | screens/geometry_workspace.rs (render_new_project_dialog), gui.rs |
+| TOR-01-KWk35x0 | PASS | screens/geometry_workspace.rs::tests::test_form_validation_and_focus, tests/geometry_workspace.rs::test_form_validation_moves_focus_to_invalid_field | screens/geometry_workspace.rs (submit_new_project, render_new_project_dialog) |
+| TOR-01-lC7e5HY | PASS | screens/geometry_workspace.rs::tests::test_destructive_confirm_escape_cancels | screens/geometry_workspace.rs (render_recover_dialog) |
+| TOR-01-1Dpr8YH | PASS | screens/geometry_workspace.rs::tests::test_progress_indicator_and_cancel, tests/geometry_workspace.rs::test_loading_state_shows_progress_and_cancel_from_real_elapsed | screens/geometry_workspace.rs (render_loading_state), gui.rs |
+| TOR-01-4yTl4vG | PASS | screens/geometry_workspace.rs::tests::test_minimum_window_size_enforced, tests/geometry_workspace.rs::{test_minimum_window_size_enforced, test_no_clipping_at_minimum_size} | gui.rs (NativeOptions min_inner_size, horizontal_wrapped workflow bar) |
+| TOR-01-BFxMmJO | PASS | theme.rs::tests::{test_contrast_ratios, test_rendered_visuals_carry_contrast} | theme.rs (egui_visuals applying line/accent to real strokes) |
+| TOR-01-xluKxx4 | PASS | gui.rs::tests::{test_animations_disabled_when_os_prefers_reduced_motion, test_animation_unaffected_when_reduced_motion_is_off} | gui.rs (apply_reduced_motion, update) |
+| TOR-01-x9cOO3y | PASS | gui.rs::tests::{test_window_title_and_heading, test_exactly_one_heading_on_geometry_workspace} | gui.rs (page_heading_for_tab, window_title_for_tab) |
 | TOR-01-pjmjYL8 | PASS | gui.rs::tests::test_standard_menus_and_roles | gui.rs (build_native_menu) |
-| TOR-01-i2wX5oD | PASS | gui.rs::tests::test_menu_items_display_accelerators, test_accelerator_performs_undo | gui.rs (build_native_menu, update's Ctrl+Z handler) |
-| TOR-01-vMMxqON | PASS | gui.rs::tests::test_restores_size_position_clamped | gui.rs (PersistedState, save/new) |
-| TOR-01-mT5p854 | PASS | single_instance.rs::tests::test_second_acquire_is_not_first | single_instance.rs, gui.rs (acquire) |
+| TOR-01-i2wX5oD | PASS | gui.rs::tests::{test_menu_items_display_accelerators, test_accelerator_performs_undo} | gui.rs (build_native_menu, do_undo) |
+| TOR-01-vMMxqON | PASS | gui.rs::tests::test_restores_size_position_clamped | gui.rs (window_pos/window_size/maximized tracking, save, clamp_to_visible_display) |
+| TOR-01-mT5p854 | PASS | single_instance.rs::tests::{test_second_acquire_is_not_first, test_second_instance_signal_focuses_first, test_should_show_window}, gui.rs::tests::test_second_launch_focuses_first_invariant_documented | single_instance.rs (signal_focus, spawn_focus_listener, should_show_window), gui.rs (run) |
 | TOR-01-3pa5mhK | PASS | gui.rs::tests::test_import_opens_native_filtered_dialog | gui.rs (geometry_import_filter, rfd::FileDialog) |
 
 ## Verification Results (self-assessment)
 
-- **Build:** PASS — `cargo build --workspace`
+**Rework (2026-11-12):**
+
+- **Build:** PASS — `cargo build --release` (and `cargo build --workspace`)
 - **Lint:** PASS — `cargo clippy --workspace --all-targets -- -D warnings`
-- **Format:** PASS — `cargo fmt --all --check`
-- **Tests:** PASS — `cargo test --workspace` (30/30 passed across all crates)
-- **Run the tool:** PASS — `cargo run -- --version` → `stokesfoam v0.1.0`, exit 0
-- **Manual GUI smoke test:** PASS — launched `stokesfoam.exe`, process stayed alive and
-  responsive for the observation window, no crash
+- **Format:** PASS — `cargo fmt --all -- --check`
+- **Tests:** PASS — `cargo test --workspace` (39/39 passed across all crates)
+- **Run the tool:** PASS — `./target/release/stokesfoam.exe --version` → `stokesfoam v0.1.0`, exit 0
 - **TOR-ID traceability grep (`crates/`):** PASS — every one of the 22 anchors found
 - **stub/todo/placeholder marker scan:** PASS — every hit is an intentional reference to the
   designed `stub-backend` crate or the already-recorded deferral, none unrecorded
 - **Walking-skeleton TBD scan of CLAUDE.md:** PASS — no `TBD`/`unconfirmed`/`Not decided yet` lines remain
+- **`tor-lifecycle sweep`:** PASS — no retargeted/retired IDs in this epic, exits 0

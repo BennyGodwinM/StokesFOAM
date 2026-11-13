@@ -87,8 +87,8 @@ visual style. Each line marked TOR is a baseline TOR requirement source —
 `/peak-workflow:wrapup-epic` checks every line on each UI epic. Lines marked `N/A` are skipped.
 
 **Design system:** Not shadcn/Tailwind — there is no web rendering layer (ARC-01 explicitly
-excludes Electron). A native Rust UI toolkit with its own theme-token system is chosen in Phase 1
-(`TBD — set by the Phase 1 walking-skeleton work`; see UIX-23, UIX-26, UIX-29, UIX-31 in
+excludes Electron). The native UI toolkit is `egui` + `eframe` (with `egui_dock`, `muda`, `rfd`),
+and its theme tokens live in `crates/app/src/theme.rs` (resolved by Epic mVeMcNZ; see UIX-23, UIX-26, UIX-29, UIX-31 in
 `docs/implementation-plan.md` §2.2 for the required behavior: dark/light/follow-system switch
 under 1 s, docking layout restore within 1 pixel, one icon set with one stroke width, zero
 third-party brand assets).

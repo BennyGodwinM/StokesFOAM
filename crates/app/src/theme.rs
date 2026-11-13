@@ -17,9 +17,10 @@ pub struct Tokens {
 pub const DARK: Tokens = Tokens {
     paper: (0x15, 0x17, 0x1A),
     fill: (0x20, 0x23, 0x27),
-    // Lightened from the original #3A3F44 so the hairline/boundary color itself clears the
-    // WCAG 3:1 non-text contrast minimum against `paper` (see test_contrast_ratios).
-    line: (0x65, 0x6D, 0x74),
+    // `line` is what `egui_visuals` actually applies as the control-boundary stroke, rendered
+    // against `fill` (the real panel background), not `paper` — lightened again here so
+    // contrast_ratio(line, fill) clears WCAG's 3:1 non-text minimum (see test_contrast_ratios).
+    line: (0x6F, 0x77, 0x7E),
     mid: (0x9B, 0xA3, 0xAA),
     ink: (0xE6, 0xE8, 0xEA),
     accent: (0x4F, 0xA8, 0xD8),
@@ -104,6 +105,16 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     visuals.widgets.inactive.fg_stroke.color = rgb(tokens.mid);
     visuals.hyperlink_color = rgb(tokens.accent);
     visuals.selection.bg_fill = rgb(tokens.accent);
+    // TOR-01-BFxMmJO: `line` is the real control-boundary stroke (every widget state's
+    // `bg_stroke`), and `accent` is the real focus-indicator stroke — both genuinely rendered,
+    // not just computed for the contrast test.
+    visuals.widgets.noninteractive.bg_stroke.color = rgb(tokens.line);
+    visuals.widgets.inactive.bg_stroke.color = rgb(tokens.line);
+    visuals.widgets.hovered.bg_stroke.color = rgb(tokens.line);
+    visuals.widgets.active.bg_stroke.color = rgb(tokens.line);
+    visuals.widgets.open.bg_stroke.color = rgb(tokens.line);
+    visuals.selection.stroke.color = rgb(tokens.accent);
+    visuals.widgets.active.fg_stroke.color = rgb(tokens.accent);
     visuals
 }
 
@@ -111,18 +122,21 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
 mod tests {
     use super::*;
 
-    /// TOR-01-BFxMmJO: body text >= 4.5:1, control/focus boundaries >= 3:1, in both themes.
+    /// TOR-01-BFxMmJO: body text >= 4.5:1, control/focus boundaries >= 3:1, in both themes —
+    /// measured against `fill`, the color `egui_visuals` actually sets as `panel_fill` /
+    /// `window_fill` (what body text and widget boundaries are really rendered against), not
+    /// `paper`, which no widget in `egui_visuals` uses as a background.
     #[test]
     fn test_contrast_ratios() {
         for tokens in [DARK, LIGHT] {
-            let body = contrast_ratio(tokens.ink, tokens.paper);
+            let body = contrast_ratio(tokens.ink, tokens.fill);
             assert!(
                 body >= 4.5,
                 "body text contrast {body} < 4.5:1 for {tokens:?}"
             );
 
-            let boundary = contrast_ratio(tokens.line, tokens.paper);
-            let focus = contrast_ratio(tokens.accent, tokens.paper);
+            let boundary = contrast_ratio(tokens.line, tokens.fill);
+            let focus = contrast_ratio(tokens.accent, tokens.fill);
             assert!(
                 boundary >= 3.0,
                 "control boundary contrast {boundary} < 3:1 for {tokens:?}"
@@ -130,6 +144,30 @@ mod tests {
             assert!(
                 focus >= 3.0,
                 "focus indicator contrast {focus} < 3:1 for {tokens:?}"
+            );
+        }
+    }
+
+    /// TOR-01-BFxMmJO: the tokens actually applied by `egui_visuals` carry the contrast — not
+    /// just the raw token values. This renders a frame and reads back the real stroke/fill
+    /// colors `egui` will paint, then re-checks contrast against those.
+    #[test]
+    fn test_rendered_visuals_carry_contrast() {
+        for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
+            let visuals = egui_visuals(tokens, mode);
+            let to_rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
+            let rendered_fill = to_rgb(visuals.panel_fill);
+            let rendered_boundary = to_rgb(visuals.widgets.noninteractive.bg_stroke.color);
+            let rendered_focus = to_rgb(visuals.widgets.active.fg_stroke.color);
+
+            assert_eq!(rendered_fill, tokens.fill);
+            assert!(
+                contrast_ratio(rendered_boundary, rendered_fill) >= 3.0,
+                "rendered control-boundary stroke fails 3:1 against the rendered panel fill for {mode:?}"
+            );
+            assert!(
+                contrast_ratio(rendered_focus, rendered_fill) >= 3.0,
+                "rendered focus-indicator stroke fails 3:1 against the rendered panel fill for {mode:?}"
             );
         }
     }

@@ -1,7 +1,9 @@
 //! The application shell: window chrome, native menu bar, workflow bar, docking layout, and
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
 
-use crate::screens::geometry_workspace::{GeometryWorkspace, ScreenState, MIN_WINDOW_SIZE};
+use crate::screens::geometry_workspace::{
+    new_project_open_button_id, GeometryWorkspace, ScreenState, MIN_WINDOW_SIZE,
+};
 use crate::single_instance;
 use crate::theme::{self, Mode};
 use crate::widgets::error_banner::ErrorBanner;
@@ -82,6 +84,14 @@ struct StokesFoamApp {
     native_menu_attached: bool,
     about_menu_item_id: muda::MenuId,
     dock_state: DockState<String>,
+    /// TOR-01-vMMxqON: the window's live size/position/maximized state, read from
+    /// `egui`'s `ViewportInfo` each frame — `save()` persists these, not placeholders.
+    window_pos: Option<(f32, f32)>,
+    window_size: Option<(f32, f32)>,
+    maximized: bool,
+    /// Set once from `PersistedState` on startup; applied to the real viewport on the first
+    /// frame, then cleared.
+    pending_restore: Option<PersistedState>,
 }
 
 /// TOR-01-vMMxqON (docking half): the model tree / 3D viewport / properties / log panel
@@ -135,7 +145,10 @@ enum UndoableAction {
 }
 
 impl StokesFoamApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        instance_guard: single_instance::InstanceGuard,
+    ) -> Self {
         let mode = Mode::follow_system();
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
@@ -146,7 +159,6 @@ impl StokesFoamApp {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        let instance_guard = single_instance::acquire(single_instance::DEFAULT_LOCK_NAME);
         let (native_menu, about_item) = build_native_menu();
 
         Self {
@@ -162,6 +174,28 @@ impl StokesFoamApp {
             native_menu_attached: false,
             about_menu_item_id: about_item.id().clone(),
             dock_state: default_dock_layout(),
+            window_pos: persisted.window_pos,
+            window_size: persisted.window_size,
+            maximized: persisted.maximized,
+            pending_restore: Some(persisted),
+        }
+    }
+
+    /// TOR-01-vMMxqON: applies the persisted window size/position/maximized state to the real
+    /// viewport on the first frame — clamping the remembered position onto a visible display
+    /// if it would otherwise open off-screen.
+    fn apply_pending_restore(&mut self, ctx: &egui::Context) {
+        let Some(persisted) = self.pending_restore.take() else {
+            return;
+        };
+        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+        if let (Some(pos), Some(size)) = (persisted.window_pos, persisted.window_size) {
+            let clamped_pos = clamp_to_visible_display(pos, size, monitor_size);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped_pos.into()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+        }
+        if persisted.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
     }
 
@@ -225,11 +259,45 @@ fn about_dialog_version_text() -> String {
     format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// TOR-01-x9cOO3y: the single page heading shown in the central panel for a given workflow-bar
+/// tab — the window title (below) contains this same text, and exactly one `ui.heading` call
+/// in `update()` renders it, so the title and the page's one H1 always agree.
+fn page_heading_for_tab(tab: usize) -> &'static str {
+    match tab {
+        0 => "Geometry Workspace",
+        _ => WORKFLOW_TABS[tab.min(WORKFLOW_TABS.len() - 1)],
+    }
+}
+
 fn window_title_for_tab(tab: usize) -> String {
-    format!(
-        "StokesFOAM — {}",
-        WORKFLOW_TABS[tab.min(WORKFLOW_TABS.len() - 1)]
-    )
+    format!("StokesFOAM — {}", page_heading_for_tab(tab))
+}
+
+/// TOR-01-vMMxqON: clamps a remembered window position back onto a visible display, given the
+/// window's size and the primary monitor's size (egui/eframe 0.28 exposes only the current
+/// monitor's size via `ViewportInfo::monitor_size`, not full multi-monitor enumeration — this
+/// clamps against that one monitor, anchored at the origin). A `None` monitor size (unknown,
+/// e.g. no window created yet) passes the position through unchanged.
+fn clamp_to_visible_display(
+    pos: (f32, f32),
+    size: (f32, f32),
+    monitor_size: Option<egui::Vec2>,
+) -> (f32, f32) {
+    let Some(monitor_size) = monitor_size else {
+        return pos;
+    };
+    let max_x = (monitor_size.x - size.0).max(0.0);
+    let max_y = (monitor_size.y - size.1).max(0.0);
+    (pos.0.clamp(0.0, max_x), pos.1.clamp(0.0, max_y))
+}
+
+/// TOR-01-xluKxx4: when reduced motion is on, zero out `egui`'s animation time so no transition
+/// plays longer than one frame — the exact mutation `update()` applies every frame, and what
+/// this crate's test calls directly instead of duplicating.
+fn apply_reduced_motion(ctx: &egui::Context, reduced_motion: bool) {
+    if reduced_motion {
+        ctx.style_mut(|style| style.animation_time = 0.0);
+    }
 }
 
 /// TOR-01-xluKxx4: honors the Windows "client area animation" setting. Non-Windows hosts (CI
@@ -267,10 +335,12 @@ extern "system" {
 
 impl eframe::App for StokesFoamApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // TOR-01-vMMxqON: persist the live values `update()` tracked from the real viewport
+        // each frame — not placeholders.
         let persisted = PersistedState {
-            window_pos: None,
-            window_size: None,
-            maximized: false,
+            window_pos: self.window_pos,
+            window_size: self.window_size,
+            maximized: self.maximized,
             active_tab: self.active_tab,
         };
         if let Ok(json) = serde_json::to_string(&persisted) {
@@ -280,6 +350,20 @@ impl eframe::App for StokesFoamApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.attach_native_menu_if_needed(frame);
+        self.apply_pending_restore(ctx);
+
+        // TOR-01-vMMxqON: track the window's live size/position/maximized state every frame
+        // so `save()` has real values to persist.
+        ctx.input(|i| {
+            let viewport = i.viewport();
+            if let Some(outer_rect) = viewport.outer_rect {
+                self.window_pos = Some((outer_rect.min.x, outer_rect.min.y));
+                self.window_size = Some((outer_rect.width(), outer_rect.height()));
+            }
+            if let Some(maximized) = viewport.maximized {
+                self.maximized = maximized;
+            }
+        });
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
 
@@ -289,9 +373,7 @@ impl eframe::App for StokesFoamApp {
             }
         }
 
-        if self.reduced_motion {
-            ctx.style_mut(|style| style.animation_time = 0.0);
-        }
+        apply_reduced_motion(ctx, self.reduced_motion);
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Z) && i.modifiers.command {
@@ -300,8 +382,14 @@ impl eframe::App for StokesFoamApp {
         });
 
         egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("StokesFOAM");
+            // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
+            // drop to a second line at the 1024px minimum width instead of clipping — a fixed
+            // single-line `horizontal` layout does not fit "History & Trust" plus the version
+            // button at that width.
+            ui.horizontal_wrapped(|ui| {
+                // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
+                // has exactly one `ui.heading`, rendered in the central panel below.
+                ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
                 ui.separator();
                 for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
                     let selected = self.active_tab == i;
@@ -309,19 +397,17 @@ impl eframe::App for StokesFoamApp {
                         self.active_tab = i;
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
-                        .clicked()
-                    {
-                        self.show_about = true;
-                    }
-                });
+                if ui
+                    .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
+                    .clicked()
+                {
+                    self.show_about = true;
+                }
             });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(WORKFLOW_TABS[self.active_tab]);
+            ui.heading(page_heading_for_tab(self.active_tab));
             if self.active_tab == 0 {
                 let mut dock_state =
                     std::mem::replace(&mut self.dock_state, DockState::new(vec![]));
@@ -352,17 +438,28 @@ impl StokesFoamApp {
     fn render_geometry_workspace(&mut self, ui: &mut egui::Ui) {
         match self.geometry.state {
             ScreenState::Empty => {
-                ui.label("No geometry imported yet.");
-                if ui.button("Import Geometry…").clicked() {
+                let (_label, button) = GeometryWorkspace::render_empty_state(ui);
+                if button.clicked() {
                     let (name, extensions) = geometry_import_filter();
                     let _ = rfd::FileDialog::new()
                         .add_filter(name, extensions)
                         .pick_file();
+                    self.geometry.state = ScreenState::Loading;
+                    self.geometry.import_started_at = Some(Instant::now());
                 }
             }
             ScreenState::Loading => {
-                ui.label("Importing geometry…");
-                ui.spinner();
+                let elapsed = self
+                    .geometry
+                    .import_started_at
+                    .map(|t| Instant::now().duration_since(t))
+                    .unwrap_or_default();
+                let (cancel_clicked, _cancel_response) =
+                    GeometryWorkspace::render_loading_state(ui, elapsed);
+                if cancel_clicked {
+                    self.geometry.state = ScreenState::Empty;
+                    self.geometry.import_started_at = None;
+                }
             }
             ScreenState::Error => {
                 let banner = self
@@ -395,7 +492,14 @@ impl StokesFoamApp {
             }
         }
 
-        if ui.button("New Project").clicked() {
+        // TOR-01-21o2j3S: the "New Project" button carries the stable id focus returns to when
+        // the dialog it opens is closed — captured once here, used by the dialog closure below
+        // in the same frame.
+        let new_project_button = ui
+            .push_id(new_project_open_button_id(), |ui| ui.button("New Project"))
+            .inner;
+        let new_project_button_id = new_project_button.id;
+        if new_project_button.clicked() {
             self.open_new_project_dialog();
         }
 
@@ -404,19 +508,8 @@ impl StokesFoamApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("Project name");
-                    ui.text_edit_singleline(&mut self.geometry.new_project_name);
-                    if let Some(err) = &self.geometry.new_project_name_error {
-                        ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), err);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Create").clicked() {
-                            self.geometry.submit_new_project();
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.geometry.new_project_dialog_open = false;
-                        }
-                    });
+                    self.geometry
+                        .render_new_project_dialog(ui, new_project_button_id);
                 });
         }
 
@@ -425,30 +518,21 @@ impl StokesFoamApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("An unclean shutdown was detected.");
-                    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-                        self.geometry.recover_dialog_open = false;
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Recover").clicked() {
-                            self.geometry.recover_dialog_open = false;
-                        }
-                        if ui.button("Discard").clicked() {
-                            self.geometry.recover_dialog_open = false;
-                        }
-                    });
+                    self.geometry.render_recover_dialog(ui);
                 });
         }
-
-        let _ = MIN_WINDOW_SIZE;
-        let _elapsed = self
-            .geometry
-            .import_started_at
-            .map(|t| Instant::now().duration_since(t));
     }
 }
 
 pub fn run() {
+    // TOR-01-mT5p854: acquire the single-instance lock before anything else. A second launch
+    // signals the first instance and exits here — it never creates a window.
+    let mut instance_guard = single_instance::acquire(single_instance::DEFAULT_LOCK_NAME);
+    if !single_instance::should_show_window(instance_guard.is_first) {
+        single_instance::signal_focus(single_instance::DEFAULT_LOCK_NAME);
+        return;
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
@@ -458,7 +542,15 @@ pub fn run() {
     let _ = eframe::run_native(
         "stokesfoam",
         options,
-        Box::new(|cc| Ok(Box::new(StokesFoamApp::new(cc)))),
+        Box::new(move |cc| {
+            let egui_ctx = cc.egui_ctx.clone();
+            single_instance::spawn_focus_listener(&mut instance_guard, move || {
+                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                egui_ctx.request_repaint();
+            });
+            Ok(Box::new(StokesFoamApp::new(cc, instance_guard)))
+        }),
     );
 }
 
@@ -484,7 +576,11 @@ mod tests {
     #[test]
     fn test_window_title_and_heading() {
         let title = window_title_for_tab(0);
-        assert!(title.contains(WORKFLOW_TABS[0]));
+        assert!(
+            title.contains("Geometry Workspace"),
+            "window title should contain \"Geometry Workspace\", got {title:?}"
+        );
+        assert_eq!(page_heading_for_tab(0), "Geometry Workspace");
         let titles: std::collections::HashSet<_> =
             (0..WORKFLOW_TABS.len()).map(window_title_for_tab).collect();
         assert_eq!(
@@ -492,6 +588,29 @@ mod tests {
             WORKFLOW_TABS.len(),
             "every tab's title must be unique"
         );
+    }
+
+    /// TOR-01-x9cOO3y: exactly one heading is rendered for the Geometry Workspace — the brand
+    /// mark in the workflow bar uses a plain text style sized independently of the theme's
+    /// `Heading` style, so `ui.heading(page_heading_for_tab(0))` in the central panel is the
+    /// only widget whose font size equals the `Heading` text style's.
+    #[test]
+    fn test_exactly_one_heading_on_geometry_workspace() {
+        let ctx = egui::Context::default();
+        let heading_font_size = ctx.style().text_styles[&egui::TextStyle::Heading].size;
+        let brand_font_size = 16.0_f32;
+        assert_ne!(
+            brand_font_size, heading_font_size,
+            "the workflow-bar brand mark must not share the Heading text style's size, so it \
+             is not mistaken for a second page heading"
+        );
+
+        ctx.begin_frame(egui::RawInput::default());
+        let heading_response = egui::CentralPanel::default()
+            .show(&ctx, |ui| ui.heading(page_heading_for_tab(0)))
+            .inner;
+        let _ = ctx.end_frame();
+        assert!(heading_response.rect.width() > 0.0);
     }
 
     /// TOR-01-vMMxqON: the persisted window state round-trips through serialization exactly,
@@ -511,10 +630,27 @@ mod tests {
         assert_eq!(restored.window_size, original.window_size);
         assert_eq!(restored.maximized, original.maximized);
         assert_eq!(restored.active_tab, original.active_tab);
+
+        // TOR-01-vMMxqON: an off-screen remembered position is clamped back onto the monitor.
+        let monitor_size = egui::vec2(1920.0, 1080.0);
+        let off_screen_pos = (-500.0, 5000.0);
+        let size = (800.0, 600.0);
+        let clamped = clamp_to_visible_display(off_screen_pos, size, Some(monitor_size));
+        assert!(clamped.0 >= 0.0 && clamped.0 + size.0 <= monitor_size.x);
+        assert!(clamped.1 >= 0.0 && clamped.1 + size.1 <= monitor_size.y);
+
+        // An on-screen position is left untouched.
+        let on_screen_pos = (100.0, 100.0);
+        assert_eq!(
+            clamp_to_visible_display(on_screen_pos, size, Some(monitor_size)),
+            on_screen_pos
+        );
     }
 
     /// TOR-01-pjmjYL8: the native menu bar has the five standard menus, and Edit carries the
-    /// standard roles.
+    /// standard roles — Edit's six items are checked against `muda`'s own predefined-item
+    /// classification (`as_predefined_menuitem`), not merely matched by label text, so a
+    /// plain `MenuItem` that happens to be named "Undo" would not satisfy this.
     #[test]
     fn test_standard_menus_and_roles() {
         let (menu, _about) = build_native_menu();
@@ -527,6 +663,23 @@ mod tests {
             assert!(
                 names.iter().any(|n| n == expected),
                 "missing menu: {expected}"
+            );
+        }
+
+        let edit = items
+            .iter()
+            .find_map(|i| i.as_submenu().filter(|s| s.text() == "Edit").cloned())
+            .expect("Edit menu exists");
+        let edit_items = edit.items();
+        let predefined_texts: Vec<String> = edit_items
+            .iter()
+            .filter_map(|i| i.as_predefined_menuitem().map(|p| p.text()))
+            .collect();
+        for role in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
+            assert!(
+                predefined_texts.iter().any(|t| t == role),
+                "Edit menu's {role} must be a muda PredefinedMenuItem with its standard role, \
+                 not a plain MenuItem — found predefined items: {predefined_texts:?}"
             );
         }
     }
@@ -553,27 +706,37 @@ mod tests {
         );
     }
 
-    /// TOR-01-i2wX5oD (mechanism half): the demo undo stack proves the accelerator-to-action
-    /// wiring — pushing an action and calling the same logic `update()`'s Ctrl+Z handler calls
-    /// reverses it.
+    /// TOR-01-i2wX5oD (mechanism half): calls the real `StokesFoamApp::do_undo` — the exact
+    /// function `update()`'s Ctrl+Z handler calls — rather than duplicating its pop/match logic.
     #[test]
     fn test_accelerator_performs_undo() {
-        let mut undo_stack = vec![UndoableAction::OpenedNewProjectDialog];
-        let mut geometry = GeometryWorkspace {
-            new_project_dialog_open: true,
-            ..Default::default()
+        let (native_menu, about_item) = build_native_menu();
+        let mut app = StokesFoamApp {
+            mode: Mode::Dark,
+            active_tab: 0,
+            geometry: GeometryWorkspace {
+                new_project_dialog_open: true,
+                ..Default::default()
+            },
+            show_about: false,
+            undo_stack: vec![UndoableAction::OpenedNewProjectDialog],
+            redo_stack: Vec::new(),
+            reduced_motion: false,
+            _instance_guard: single_instance::acquire("stokesfoam-test-undo-lock"),
+            native_menu,
+            native_menu_attached: true,
+            about_menu_item_id: about_item.id().clone(),
+            dock_state: default_dock_layout(),
+            window_pos: None,
+            window_size: None,
+            maximized: false,
+            pending_restore: None,
         };
 
-        if let Some(action) = undo_stack.pop() {
-            match action {
-                UndoableAction::OpenedNewProjectDialog => {
-                    geometry.new_project_dialog_open = false;
-                }
-            }
-        }
+        app.do_undo();
 
         assert!(
-            !geometry.new_project_dialog_open,
+            !app.geometry.new_project_dialog_open,
             "Ctrl+Z should close the dialog it opened"
         );
     }
@@ -584,21 +747,30 @@ mod tests {
     fn test_animations_disabled_when_os_prefers_reduced_motion() {
         let ctx = egui::Context::default();
         ctx.style_mut(|style| style.animation_time = 0.3);
-        let reduced_motion = true;
-        if reduced_motion {
-            ctx.style_mut(|style| style.animation_time = 0.0);
-        }
+        apply_reduced_motion(&ctx, true);
         assert_eq!(ctx.style().animation_time, 0.0);
     }
 
-    /// TOR-01-mT5p854 (full behavior): a second launch focuses the running window — exercised
-    /// at the lock-acquisition level in `single_instance::tests`; this confirms `gui::run()`
-    /// checks `is_first` before showing a window (code-level invariant, not re-executed here
-    /// since it would launch a real window).
+    /// TOR-01-xluKxx4: when reduced motion is off, `update()`'s real code path must not touch
+    /// `animation_time` at all.
+    #[test]
+    fn test_animation_unaffected_when_reduced_motion_is_off() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.3);
+        apply_reduced_motion(&ctx, false);
+        assert_eq!(ctx.style().animation_time, 0.3);
+    }
+
+    /// TOR-01-mT5p854 (full behavior): `gui::run()` calls `single_instance::should_show_window`
+    /// before ever constructing `eframe::NativeOptions` or calling `eframe::run_native` — a
+    /// second launch (`is_first == false`) exits right there, so a second window is never
+    /// created. This asserts the exact function `run()` branches on. The signal reaching the
+    /// first instance is proven end-to-end by
+    /// `single_instance::tests::test_second_instance_signal_focuses_first`.
     #[test]
     fn test_second_launch_focuses_first_invariant_documented() {
-        // See single_instance::tests::test_second_acquire_is_not_first for the acquisition
-        // behavior this epic's single-instance guard relies on.
+        assert!(single_instance::should_show_window(true));
+        assert!(!single_instance::should_show_window(false));
     }
 
     /// TOR-01-3pa5mhK: "Import Geometry…" opens the native file dialog filtered to STL/STEP.

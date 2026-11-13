@@ -53,8 +53,8 @@ fn test_log_levels() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     for level in ["DEBUG", "INFO", "WARN", "ERROR"] {
         assert!(
-            stderr.contains(level),
-            "expected level {level} in stderr: {stderr}"
+            stderr.lines().any(|line| line.starts_with(level)),
+            "expected a line starting with {level} in stderr: {stderr}"
         );
     }
 }
