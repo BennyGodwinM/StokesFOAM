@@ -246,6 +246,42 @@ Run every applicable check before marking an epic Implemented or Complete:
 - `docs/traceability-table.md` — requirement ID → phase → test level → reference case, plus the
   364-requirement coverage summary
 
+## GitHub Project Board
+
+The [StokesFOAM project board](https://github.com/users/BennyGodwinM/projects/2) (GitHub
+Projects v2, "Team planning" layout) is the single roadmap and current-work view. It is linked
+to this repo and to the 11 phase milestones (Phase 0 through 9, with 8a/8b).
+
+**Fields:**
+
+| Field | Values | Set from |
+| --- | --- | --- |
+| Status | Backlog, Ready, In progress, In review, Done | Epic/issue lifecycle state |
+| Priority | P0, P1, P2 | The TOR priority of the epic's anchor requirements (P0 if any anchor is P0, else the highest present) |
+| Size | XS, S, M, L, XL | Rough epic size at planning time (T-shirt, not hours) |
+| Estimate | number | Optional, filled in once an epic is actively being scoped |
+| Iteration | 2-week iterations, starting 2026-11-12 | The iteration an epic is actually being worked in; unscheduled work has no iteration |
+| Milestone | Phase 0–9 / 8a / 8b | The implementation-plan phase the epic belongs to |
+
+**Views:** Roadmap (by Milestone/phase), Prioritized backlog (by Priority), Current iteration,
+Next iteration, In review, My items. These are the default "Team planning" template views —
+do not add ad hoc new views; extend an existing one before creating another.
+
+**Keeping it up to date (convention, not automation):** GitHub Projects v2 has no API hook that
+auto-fills these fields on issue creation, so this is a habit every session must follow by hand:
+
+- When `/peak-workflow:plan-project` or `/peak-workflow:add` creates an epic's GitHub issue, add
+  it to this project and set Status=Backlog, Priority (from its anchors), Milestone (its phase),
+  and Size, in the same session, before moving on.
+- When `/peak-workflow:start-epic` begins an epic, set its Status to "In progress" and assign it
+  to the current Iteration.
+- When `/peak-workflow:wrapup-epic` marks an epic Implemented/Complete, set its Status to "In
+  review" then "Done".
+- Quick-fix issues (`/peak-workflow:quick-fix`) get Status and Priority but no Milestone (they
+  are not epics) and no Iteration unless actively being worked.
+- A stale item (Backlog/Ready with no Priority, or "In progress" for more than 2 iterations with
+  no update) is a signal to re-check it, not to leave as-is.
+
 ## Git Workflow
 
 - **Base branch:** `develop`. Epic, docs, and quick-fix branches are cut from it and merge back

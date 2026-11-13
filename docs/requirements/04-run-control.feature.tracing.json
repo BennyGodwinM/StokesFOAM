@@ -1,0 +1,196 @@
+{
+  "feature_id": "04",
+  "feature_file": "04-run-control.feature.md",
+  "generator": "haiku-sub-agent via /peak-workflow:capture-requirements",
+  "requirements": [
+    {
+      "id": "TOR-04-alxx3vv",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Live monitoring of solver progress is part of the run-control scope and needs to keep pace with each iteration."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "During a run the engineer sees the residual plot grow with each solver iteration."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-J9U9MFT",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Run control includes stop and restart, so stopping must leave the case in a state that can continue later."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "The Stop control during a run ends the solver and keeps the run available to resume."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-TOXhzlQ",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "A steady RANS run must finish with a clear converged state, which is the end-to-end result the MVP solver goal describes."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 10,
+            "paraphrase": "When residuals fall below the convergence criterion, the run is marked converged and post-processing opens."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-g5MAzhl",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Run control includes failure diagnosis with a named cause, so an unexpected stop must say what happened."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "If the solver dies while the engineer is watching, the run screen must explain the cause and offer a retry."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-62vW5Nx",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Live monitoring starts from the run screen, which must guide a user who has not started anything yet."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "Before any run exists, the run screen offers a clear way to start one."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-5XAwmFI",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The headless scenario expects overnight runs to look the same in the GUI the next morning, so every run must appear in one history with its own log."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 5,
+            "paraphrase": "The next morning the engineer opens the project and finds all the scripted runs listed with their logs, as if they had been run interactively."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-QSCqMYm",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The overnight-batch scenario starts from a script that defines a base case and a parameter sweep, which the tool must expand into separate case variants."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 1,
+            "paraphrase": "The engineer launches the headless tool from a terminal with a sweep file as input."
+          },
+          {
+            "scenario": "S6",
+            "step": 2,
+            "paraphrase": "The tool checks the script and writes one case folder per parameter combination before queuing them."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-UKZ58Gn",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "An unattended batch must keep going when one case fails, which is what lets the engineer trust a run started before bed."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 2,
+            "paraphrase": "The batch runs a limited number of cases at once, set by a configured concurrency limit."
+          },
+          {
+            "scenario": "S6",
+            "step": 3,
+            "paraphrase": "A single failing case is recorded but does not stop the rest of the queue."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-S1KOUGW",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The overnight scenario separates a finished batch from a broken invocation, so the exit status reflects setup problems and not solver convergence."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 4,
+            "paraphrase": "The process succeeds when all cases finish, even unconverged ones, and fails only for invocation or setup errors."
+          }
+        ],
+        "claude_md": []
+      }
+    }
+  ],
+  "coverage_gaps": [
+    {
+      "gap_type": "uncovered_source",
+      "source_type": "vision_goal",
+      "source_ref": "§5 — Goals & Success Criteria (MVP): One solver family done right at MVP",
+      "note": "Residual monitoring and run-to-convergence are traced here, but live force-coefficient monitoring, which the goal names alongside residuals, is not required by any TOR in any feature file."
+    }
+  ]
+}

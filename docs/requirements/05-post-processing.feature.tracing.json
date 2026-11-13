@@ -1,0 +1,103 @@
+{
+  "feature_id": "05",
+  "feature_file": "05-post-processing.feature.md",
+  "generator": "haiku-sub-agent via /peak-workflow:capture-requirements",
+  "requirements": [
+    {
+      "id": "TOR-05-jOrfkkV",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The minimal post-processing scope includes a field reader, and it must work on results the application did not produce itself."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 5,
+            "paraphrase": "Results from a scripted run are opened in the GUI later, so the reader must handle a case it did not start."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-z7SkUGs",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Basic cut planes with point readouts are a named post-processing capability in the MVP."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 11,
+            "paraphrase": "The engineer places a cut plane and clicks a point on it to read the field value there."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-7Bqk6Wh",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The first-solve scenario ends with a design-file report, so the export must carry the case identity, mesh size, and the values the engineer read."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 12,
+            "paraphrase": "The engineer exports a report of the case values and metadata to hand off for design review."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-QgkX7gX",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Post-processing only has content once a converged run exists, so the empty screen must explain that and point back to the run screen."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 10,
+            "paraphrase": "Post-processing is meant to open after convergence, so reaching it early should send the user back to the run that produces its data."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-NdYX1ws",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Reading fields from a run is in scope, and a run still being written must produce a named error with a retry rather than partial data."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 10,
+            "paraphrase": "The hand-off into post-processing assumes the run has finished writing, so an incomplete result must be detected and reported."
+          }
+        ],
+        "claude_md": []
+      }
+    }
+  ],
+  "coverage_gaps": []
+}

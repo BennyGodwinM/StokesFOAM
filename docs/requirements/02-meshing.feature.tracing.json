@@ -1,0 +1,160 @@
+{
+  "feature_id": "02",
+  "feature_file": "02-meshing.feature.md",
+  "generator": "haiku-sub-agent via /peak-workflow:capture-requirements",
+  "requirements": [
+    {
+      "id": "TOR-02-yyvFKQN",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Meshing is wrapped as a single guided action running the standard background-mesh and snap steps, which is the core of the meshing scope."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "The engineer starts meshing from the mesh workspace and watches progress while both mesher stages run."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-eWkXWt8",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Long meshing runs are expected in the MVP, so the user must be able to stop one that is taking too long."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "The meshing step is described as having a cancel button alongside its progress display, and this requirement sets when that control appears and how quickly it acts."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-8ZWRzWX",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Meshing failures must be diagnosable, since the scope relies on the mesher wrappers surfacing what went wrong."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "If the second mesher stage fails during the meshing step, the engineer needs to know which stage failed and reach the log at that point."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-O3QQncJ",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "A bad mesh must be caught and named before the solver runs, which starts with showing each measured quality value against its limit."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S3",
+            "step": 1,
+            "paraphrase": "After meshing, the engineer reads a table of checks with exact values to see which metrics are failing."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-Yo3vqyT",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The mesh quality gate scenario expects the product to name the specific bad cells, not just a count, so the engineer can act on them."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S3",
+            "step": 2,
+            "paraphrase": "Selecting a failed check should show the engineer exactly where in the mesh the problem sits, with no extra cells mixed in."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-tJ0k0k0",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The gate scenario offers a documented remedy from a rule set, letting the engineer fix the geometry or refinement without guessing."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S3",
+            "step": 3,
+            "paraphrase": "A suggested-fix card names a known remedy and offers to apply it and re-run the mesh."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-hE7TqDN",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The goal of gating meshes before solving is enforced by locking the next workflow step until the mesh passes or an override is recorded."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S3",
+            "step": 5,
+            "paraphrase": "The Case Setup tab in the workflow bar stays unavailable until the mesh is either clean or consciously accepted."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-U0wFzhR",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "An override path is part of the mesh-gate goal, provided it is explicit and logged rather than silent."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S3",
+            "step": 4,
+            "paraphrase": "The engineer can accept a failing mesh by entering a one-line reason, and the decision is recorded in the change history."
+          }
+        ],
+        "claude_md": []
+      }
+    }
+  ],
+  "coverage_gaps": []
+}
