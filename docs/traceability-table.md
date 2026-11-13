@@ -1,0 +1,581 @@
+# StokesFOAM Traceability Table
+
+2026-11-12 · @Benny
+
+This table links each requirement in the specification to the phase that builds it, the test level that proves it, and the reference case that supplies the data. It supports requirement VER-12.
+
+## 1. How to Read the Table
+
+Each row is one requirement. The row tells you when it is built, how it is proved, and which reference case gives the data. The requirement text and the full pass criterion stay in the specification. They are not copied here, so that there is one source of truth.
+
+| Column         | Meaning                                                                                                                       |
+|----------------|-------------------------------------------------------------------------------------------------------------------------------|
+| ID             | The requirement ID from the specification                                                                                     |
+| Pri            | P0 is required for the MVP. P1 is required for version 1.0. P2 is a later improvement.                                        |
+| Ph             | The phase of the implementation plan that builds the requirement, from 0 to 9                                                 |
+| Test           | The test level codes that prove the requirement (see below)                                                                   |
+| Reference case | The case from the catalogue in the implementation plan that supplies the data. A dash means the test needs no reference case. |
+| Status         | Not started, In progress, Passing, or Failing. All rows start at Not started.                                                 |
+
+### Test Level Codes
+
+| Code | Test level      | Meaning                                                      |
+|------|-----------------|--------------------------------------------------------------|
+| U    | Unit            | One function gives the correct value                         |
+| P    | Property        | A rule holds for all inputs                                  |
+| I    | Integration     | Two modules work together, often with the stub backend       |
+| G    | Golden file     | The generated files equal the stored reference files         |
+| S    | System          | A full workflow runs through the GUI or the command line     |
+| F    | Fault injection | The application survives an injected failure                 |
+| V    | Validation      | The result matches published data within a stated tolerance  |
+| R    | Performance     | A speed or memory limit holds on the reference machine       |
+| K    | Soak            | The application stays stable over a long run                 |
+| A    | Audit           | A review or a scan of the product, the text, or the licences |
+
+A row with two codes, for example I+S, needs both tests to pass.
+
+### Phase Codes
+
+| Ph  | Name                                                                                                   |
+|-----|--------------------------------------------------------------------------------------------------------|
+| 0   | Toolchain and walking skeleton                                                                         |
+| 1   | Foundation                                                                                             |
+| 2   | First run pipeline                                                                                     |
+| 3   | Reliability, history, and queue                                                                        |
+| 4   | Solver families                                                                                        |
+| 5   | Advanced meshing                                                                                       |
+| 6   | Studies and numerical trust                                                                            |
+| 7   | Visualization and post-processing                                                                      |
+| 8a  | Advanced physics and integration, part A: internal flow, subsonic, rotors, scripting, formats, and HPC |
+| 8b  | Advanced physics and integration, part B: hypersonic, moving bodies, coupling, and specialist physics  |
+| 9   | Release hardening                                                                                      |
+
+## 2. Foundation Requirements (ARC, BAS, REL, PRJ)
+
+### 2.1 Architecture (ARC)
+
+| ID     | Pri | Ph  | Test | Reference case                            | Status      |
+|--------|-----|-----|------|-------------------------------------------|-------------|
+| ARC-01 | P0  | 0   | A    | Dependency scan of installer              | Not started |
+| ARC-02 | P0  | 1   | R    | Installer size measurement                | Not started |
+| ARC-03 | P0  | 0   | R    | 20 cold starts on reference machine       | Not started |
+| ARC-04 | P0  | 0   | R    | 5-million-triangle test mesh              | Not started |
+| ARC-05 | P0  | 3   | F+R  | Stub backend with scripted logs           | Not started |
+| ARC-06 | P0  | 0   | I    | pitzDaily and stub backend                | Not started |
+| ARC-07 | P0  | 2   | S    | pitzDaily exported to plain WSL terminal  | Not started |
+| ARC-08 | P1  | 1   | I    | Project file round trip, version N to N+1 | Not started |
+| ARC-09 | P1  | 1   | R    | Idle project open for 10 minutes          | Not started |
+| ARC-10 | P1  | 0   | U+I  | Per-module build in CI                    | Not started |
+
+### 2.2 Baseline Behavior (BAS)
+
+| ID     | Pri | Ph  | Test | Reference case                             | Status      |
+|--------|-----|-----|------|--------------------------------------------|-------------|
+| BAS-01 | P0  | 1   | S    | State comparison after save and open       | Not started |
+| BAS-02 | P0  | 1   | S    | Scripted UI close prompt                   | Not started |
+| BAS-03 | P0  | 1   | P    | 100 scripted edits, undo and redo          | Not started |
+| BAS-04 | P0  | 1   | S    | Missing-file recent list                   | Not started |
+| BAS-05 | P0  | 1   | S    | Scripted shortcut test                     | Not started |
+| BAS-06 | P0  | 1   | F    | 20 injected faults                         | Not started |
+| BAS-07 | P0  | 1   | I    | Stub backend with long operations          | Not started |
+| BAS-08 | P0  | 1   | R    | Profiler during import, meshing, solving   | Not started |
+| BAS-09 | P0  | 1   | U    | SI to Imperial conversion table            | Not started |
+| BAS-10 | P0  | 1   | U    | 30 invalid-input cases                     | Not started |
+| BAS-11 | P1  | 1   | I    | Log rotation at 100 MB                     | Not started |
+| BAS-12 | P1  | 1   | S    | Settings restart test                      | Not started |
+| BAS-13 | P1  | 9   | A    | Tooltip lint in CI                         | Not started |
+| BAS-14 | P1  | 1   | S    | Layout restart test                        | Not started |
+| BAS-15 | P0  | 1   | S    | 1080p at 100 percent and 4K at 200 percent | Not started |
+| BAS-16 | P0  | 1   | S    | Clean machine with no OpenFOAM             | Not started |
+
+### 2.3 Reliability (REL)
+
+| ID     | Pri | Ph  | Test | Reference case                                  | Status      |
+|--------|-----|-----|------|-------------------------------------------------|-------------|
+| REL-01 | P0  | 1   | F    | 1,000-trial stop test                           | Not started |
+| REL-02 | P0  | 1   | F    | Hand-corrupted recovery file                    | Not started |
+| REL-03 | P0  | 1   | F    | 1,000 simulated power cuts                      | Not started |
+| REL-04 | P0  | 1   | R    | 500 MB project autosave                         | Not started |
+| REL-05 | P0  | 1   | F+S  | Forced stop and relaunch                        | Not started |
+| REL-06 | P0  | 3   | F    | Forced Windows shutdown during solve            | Not started |
+| REL-07 | P1  | 1   | S    | 10-version restore comparison                   | Not started |
+| REL-08 | P1  | 3   | F    | Stop during meshing, motorBike                  | Not started |
+| REL-09 | P0  | 1   | F    | Full disk in test virtual machine               | Not started |
+| REL-10 | P1  | 1   | F    | One flipped bit in project file                 | Not started |
+| REL-11 | P0  | 3   | F+S  | pitzDaily with GUI stopped mid-solve            | Not started |
+| REL-12 | P0  | 3   | F    | Solver stopped at random iteration              | Not started |
+| REL-13 | P0  | 3   | F    | GUI crash with 10,000-iteration history         | Not started |
+| REL-14 | P1  | 3   | F    | Hand-truncated time directory                   | Not started |
+| REL-15 | P0  | 3   | V    | Stopped and resumed steady run vs uninterrupted | Not started |
+| REL-16 | P1  | 3   | I    | 10 GB storage limit                             | Not started |
+| REL-17 | P0  | 3   | S    | Three close choices during solve                | Not started |
+
+### 2.4 Project and Case Management (PRJ)
+
+| ID     | Pri | Ph  | Test | Reference case                           | Status      |
+|--------|-----|-----|------|------------------------------------------|-------------|
+| PRJ-01 | P0  | 1   | S    | Zip, move, open on clean machine         | Not started |
+| PRJ-02 | P0  | 4   | S    | One template per solver family           | Not started |
+| PRJ-03 | P1  | 6   | R    | 2 GB case copy                           | Not started |
+| PRJ-04 | P2  | 6   | I    | 5-angle sweep                            | Not started |
+| PRJ-05 | P0  | 3   | I    | Three runs, history vs logs              | Not started |
+| PRJ-06 | P1  | 8a  | S    | motorBike import                         | Not started |
+| PRJ-07 | P0  | 3   | S    | pitzDaily exported to plain WSL terminal | Not started |
+| PRJ-08 | P0  | 1   | S    | Scripted right-click menus               | Not started |
+| PRJ-09 | P0  | 2   | U+V  | Flat plate reference area change         | Not started |
+| PRJ-10 | P2  | 9   | S    | Notes persistence                        | Not started |
+| PRJ-11 | P2  | 9   | R    | Search of 100 cases                      | Not started |
+| PRJ-12 | P1  | 3   | S    | Locked run re-run attempt                | Not started |
+
+## 3. Geometry and Meshing Requirements (GEO, MSH)
+
+### 3.1 Geometry (GEO)
+
+| ID     | Pri | Ph  | Test | Reference case                                | Status      |
+|--------|-----|-----|------|-----------------------------------------------|-------------|
+| GEO-01 | P0  | 2   | U+R  | 1-million-triangle binary STL                 | Not started |
+| GEO-02 | P0  | 8a  | U+V  | Reference STEP assembly                       | Not started |
+| GEO-03 | P1  | 8a  | U    | One file per format                           | Not started |
+| GEO-04 | P0  | 2   | U    | 1000 mm part, unit selection                  | Not started |
+| GEO-05 | P0  | 2   | P    | Rotation and inverse rotation                 | Not started |
+| GEO-06 | P0  | 2   | U    | STL with 5 injected holes, clean sphere       | Not started |
+| GEO-07 | P1  | 2   | U    | STL with 5 injected holes                     | Not started |
+| GEO-08 | P0  | 2   | G    | 10 named face groups                          | Not started |
+| GEO-09 | P0  | 2   | U    | Unit cube                                     | Not started |
+| GEO-10 | P0  | 2   | U    | Unit cube                                     | Not started |
+| GEO-11 | P1  | 8a  | U    | Unit cube and unit sphere                     | Not started |
+| GEO-12 | P0  | 2   | U+G  | 10 chord upstream, 20 chord downstream domain | Not started |
+| GEO-13 | P0  | 2   | U    | Typed-size shapes                             | Not started |
+| GEO-14 | P1  | 7   | R    | Sphere clip plane at 60 FPS                   | Not started |
+| GEO-15 | P2  | 8a  | U    | Block with cylinder subtract                  | Not started |
+| GEO-16 | P1  | 8a  | R    | 10-million-triangle STL                       | Not started |
+| GEO-17 | P0  | 2   | P    | 50 chained geometry edits                     | Not started |
+
+### 3.2 Mesh Types and Dimensionality (MSH-01 to MSH-08)
+
+| ID     | Pri | Ph  | Test | Reference case                           | Status      |
+|--------|-----|-----|------|------------------------------------------|-------------|
+| MSH-01 | P0  | 5   | S    | Same body in five mesh types             | Not started |
+| MSH-02 | P0  | 2   | S    | O-grid around a cylinder                 | Not started |
+| MSH-03 | P0  | 2   | S    | motorBike                                | Not started |
+| MSH-04 | P1  | 5   | S    | Tetrahedral mesh converted to polyhedral | Not started |
+| MSH-05 | P1  | 5   | I+S  | Gmsh-made mesh import                    | Not started |
+| MSH-06 | P0  | 5   | S    | 2D airfoil                               | Not started |
+| MSH-07 | P1  | 5   | V    | Wedge pipe flow                          | Not started |
+| MSH-08 | P1  | 5   | R    | 10-million-cell preview                  | Not started |
+
+### 3.3 Refinement and Adaptive Meshing (MSH-09 to MSH-18)
+
+| ID     | Pri | Ph  | Test | Reference case              | Status      |
+|--------|-----|-----|------|-----------------------------|-------------|
+| MSH-09 | P0  | 2   | S    | Wing surface at level 5     | Not started |
+| MSH-10 | P0  | 2   | S    | Box and sphere zones        | Not started |
+| MSH-11 | P0  | 5   | S    | Three zones, size histogram | Not started |
+| MSH-12 | P0  | 5   | S    | Distance shells on airfoil  | Not started |
+| MSH-13 | P0  | 2   | V    | Flat plate y-plus           | Not started |
+| MSH-14 | P0  | 2   | G    | motorBike layer log         | Not started |
+| MSH-15 | P1  | 5   | V    | Bow-shock case              | Not started |
+| MSH-16 | P1  | 5   | S    | 1,000-step cell-limit test  | Not started |
+| MSH-17 | P2  | 5   | S    | Remesh from previous result | Not started |
+| MSH-18 | P0  | 2   | U    | 5 reference geometries      | Not started |
+
+### 3.4 Solver-Aware Guidance (MSH-19 to MSH-25)
+
+| ID     | Pri | Ph  | Test | Reference case                  | Status      |
+|--------|-----|-----|------|---------------------------------|-------------|
+| MSH-19 | P0  | 4   | U    | One test per solver family      | Not started |
+| MSH-20 | P0  | 4   | V    | Mach 6 blunt body               | Not started |
+| MSH-21 | P0  | 4   | U    | Wall treatment switch           | Not started |
+| MSH-22 | P0  | 4   | U    | Integral length scale input     | Not started |
+| MSH-23 | P1  | 4   | U    | Dam break                       | Not started |
+| MSH-24 | P1  | 4   | U    | Fluid and solid interface sizes | Not started |
+| MSH-25 | P2  | 8b  | U    | Leading-edge size by chord      | Not started |
+
+### 3.5 Rotary Meshes (MSH-26 to MSH-30)
+
+| ID     | Pri | Ph  | Test | Reference case                 | Status      |
+|--------|-----|-----|------|--------------------------------|-------------|
+| MSH-26 | P0  | 5   | S    | Rotor cell zone, cylinder      | Not started |
+| MSH-27 | P0  | 5   | G+S  | Fan tutorial, MRFProperties    | Not started |
+| MSH-28 | P1  | 5   | V    | Rotating cylinder, AMI weights | Not started |
+| MSH-29 | P1  | 5   | S    | Two counter-rotating zones     | Not started |
+| MSH-30 | P1  | 5   | G    | Blade surface preset           | Not started |
+
+### 3.6 Automated Mesh Checks (MSH-31 to MSH-36)
+
+| ID     | Pri | Ph  | Test | Reference case                    | Status      |
+|--------|-----|-----|------|-----------------------------------|-------------|
+| MSH-31 | P0  | 2   | S    | Skewed test mesh                  | Not started |
+| MSH-32 | P0  | 2   | U    | Skewed test mesh                  | Not started |
+| MSH-33 | P0  | 2   | S    | Skewed test mesh                  | Not started |
+| MSH-34 | P1  | 5   | U    | 5 known failure patterns          | Not started |
+| MSH-35 | P1  | 5   | S    | Exported VTK mesh in ParaView     | Not started |
+| MSH-36 | P0  | 2   | S    | Skewed test mesh, override record | Not started |
+
+### 3.7 Mesh Convergence and Quality Studies (MSH-37 to MSH-44)
+
+| ID     | Pri | Ph  | Test | Reference case                       | Status      |
+|--------|-----|-----|------|--------------------------------------|-------------|
+| MSH-37 | P0  | 6   | S    | Airfoil, three meshes                | Not started |
+| MSH-38 | P0  | 6   | I    | Airfoil, three meshes                | Not started |
+| MSH-39 | P0  | 6   | V    | Roache grid convergence data set     | Not started |
+| MSH-40 | P0  | 6   | U    | Roache grid convergence data set     | Not started |
+| MSH-41 | P0  | 5   | U    | Skewed test mesh and motorBike mesh  | Not started |
+| MSH-42 | P1  | 6   | P    | Synthetic noisy signal, 1,000 trials | Not started |
+| MSH-43 | P0  | 6   | U    | Tolerance flip test                  | Not started |
+| MSH-44 | P1  | 6   | S    | Project reopen with study            | Not started |
+
+## 4. Physics and Run Requirements (PHY, RUN)
+
+### 4.1 Session Start and Solver Selection (PHY-01 to PHY-13)
+
+| ID     | Pri | Ph  | Test | Reference case                      | Status      |
+|--------|-----|-----|------|-------------------------------------|-------------|
+| PHY-01 | P0  | 2   | U    | Table of all wizard combinations    | Not started |
+| PHY-02 | P0  | 4   | S    | UI control audit per family         | Not started |
+| PHY-03 | P0  | 4   | G    | LES case without averaging time     | Not started |
+| PHY-04 | P1  | 4   | G+U  | DDES case, separated-region spacing | Not started |
+| PHY-05 | P0  | 2   | U    | Inlet turbulence hand calculation   | Not started |
+| PHY-06 | P0  | 4   | S    | Cylinder in cross flow              | Not started |
+| PHY-07 | P0  | 2   | G    | motorBike fvSolution                | Not started |
+| PHY-08 | P0  | 4   | G+S  | Forward-facing step, Mach 3         | Not started |
+| PHY-09 | P1  | 4   | S    | Single-phase incompressible audit   | Not started |
+| PHY-10 | P0  | 4   | S    | One tutorial per listed solver      | Not started |
+| PHY-11 | P0  | 4   | U    | 20 scripted scenarios               | Not started |
+| PHY-12 | P0  | 4   | S    | Accepted recommendation             | Not started |
+| PHY-13 | P1  | 4   | S    | RANS to LES switch                  | Not started |
+
+### 4.2 Boundary and Initial Conditions, Numerics (PHY-14 to PHY-23)
+
+| ID     | Pri | Ph  | Test | Reference case                           | Status      |
+|--------|-----|-----|------|------------------------------------------|-------------|
+| PHY-14 | P0  | 2   | I    | Smoke test of every offered type         | Not started |
+| PHY-15 | P0  | 4   | U    | Standard atmosphere table, 10,000 m      | Not started |
+| PHY-16 | P0  | 2   | U    | Alpha 5 degrees, beta 2 degrees          | Not started |
+| PHY-17 | P0  | 4   | S    | Coarse-to-fine mapping case              | Not started |
+| PHY-18 | P0  | 4   | S    | Three scheme presets on tutorial         | Not started |
+| PHY-19 | P0  | 4   | S    | One tutorial per family                  | Not started |
+| PHY-20 | P0  | 2   | V    | Flat plate                               | Not started |
+| PHY-21 | P0  | 2   | G+S  | pitzDaily controlDict                    | Not started |
+| PHY-22 | P0  | 2   | U    | Syntax error in raw editor               | Not started |
+| PHY-23 | P0  | 2   | U    | Case with one missing boundary condition | Not started |
+
+### 4.3 Parametric Models and Studies (PHY-24 to PHY-34)
+
+| ID     | Pri | Ph  | Test | Reference case                           | Status      |
+|--------|-----|-----|------|------------------------------------------|-------------|
+| PHY-24 | P0  | 6   | U    | 10 mixed-type parameters                 | Not started |
+| PHY-25 | P0  | 6   | U    | Flap about hinge axis                    | Not started |
+| PHY-26 | P0  | 6   | U    | Alpha change hand calculation            | Not started |
+| PHY-27 | P1  | 6   | U    | 20 expression inputs, circular reference | Not started |
+| PHY-28 | P0  | 6   | U    | 3 by 4 by 2 factorial                    | Not started |
+| PHY-29 | P0  | 6   | S    | 5-flap-angle study                       | Not started |
+| PHY-30 | P1  | 6   | S    | 6-angle sweep with rotated inflow        | Not started |
+| PHY-31 | P0  | 6   | I    | 8 cases, limit of 2, one failing case    | Not started |
+| PHY-32 | P0  | 6   | S    | 24-case parametric study                 | Not started |
+| PHY-33 | P1  | 6   | V    | Warm-started sweep                       | Not started |
+| PHY-34 | P1  | 6   | S    | One added alpha value                    | Not started |
+
+### 4.4 Change History and Rollback (PHY-35 to PHY-42)
+
+| ID     | Pri | Ph  | Test | Reference case                       | Status      |
+|--------|-----|-----|------|--------------------------------------|-------------|
+| PHY-35 | P0  | 3   | P    | 200 scripted edits                   | Not started |
+| PHY-36 | P0  | 3   | P+S  | 10-change history, suppress change 3 | Not started |
+| PHY-37 | P0  | 3   | U    | Patch creation suppressed            | Not started |
+| PHY-38 | P0  | 3   | P    | Rollback then undo                   | Not started |
+| PHY-39 | P0  | 3   | S    | Re-make input case from a run        | Not started |
+| PHY-40 | P1  | 3   | U    | Two-state comparison                 | Not started |
+| PHY-41 | P2  | 9   | S    | Comment and bookmark persistence     | Not started |
+| PHY-42 | P1  | 3   | F    | Forced stop with history             | Not started |
+
+### 4.5 Run Control (RUN)
+
+| ID     | Pri | Ph  | Test | Reference case                         | Status      |
+|--------|-----|-----|------|----------------------------------------|-------------|
+| RUN-01 | P0  | 2   | S    | pitzDaily                              | Not started |
+| RUN-02 | P0  | 2   | S    | pitzDaily, each stage alone            | Not started |
+| RUN-03 | P0  | 0   | I    | OpenFOAM v2406 and OpenFOAM 11         | Not started |
+| RUN-04 | P1  | 2   | G+S  | pitzDaily on both OpenFOAM lines       | Not started |
+| RUN-05 | P0  | 2   | V    | motorBike on 4 cores vs serial         | Not started |
+| RUN-06 | P1  | 8a  | U    | Decomposed mesh imbalance              | Not started |
+| RUN-07 | P0  | 2   | S+F  | pitzDaily graceful and immediate stop  | Not started |
+| RUN-08 | P0  | 2   | S    | End-time change during run             | Not started |
+| RUN-09 | P0  | 2   | S    | Restart from latest, chosen, and start | Not started |
+| RUN-10 | P0  | 3   | I    | 8 queued cases                         | Not started |
+| RUN-11 | P1  | 3   | I    | Wall-time limit                        | Not started |
+| RUN-12 | P0  | 2   | F    | 6 injected failure types               | Not started |
+| RUN-13 | P1  | 3   | F    | Deliberately unstable case             | Not started |
+| RUN-14 | P2  | 8a  | S    | Test Slurm cluster                     | Not started |
+| RUN-15 | P2  | 8a  | S    | GPU-capable build                      | Not started |
+| RUN-16 | P1  | 3   | I    | Finish, fail, converge events          | Not started |
+| RUN-17 | P0  | 2   | I+R  | 1-million-line log                     | Not started |
+| RUN-18 | P1  | 3   | V    | 2,000-iteration steady run             | Not started |
+
+## 5. Monitoring, Post-Processing, and Interface Requirements (MON, PST, UIX)
+
+### 5.1 Live Monitoring (MON)
+
+| ID     | Pri | Ph  | Test | Reference case                         | Status      |
+|--------|-----|-----|------|----------------------------------------|-------------|
+| MON-01 | P0  | 2   | I    | Stub backend scripted log              | Not started |
+| MON-02 | P0  | 2   | I    | 10,000-iteration scripted log          | Not started |
+| MON-03 | P0  | 2   | S    | Variable clear and restart test        | Not started |
+| MON-04 | P1  | 7   | I    | 100 sampled iterations                 | Not started |
+| MON-05 | P0  | 7   | I    | motorBike postProcessing file          | Not started |
+| MON-06 | P1  | 7   | S    | Probe added during run                 | Not started |
+| MON-07 | P1  | 7   | I    | Scripted log with min and max          | Not started |
+| MON-08 | P0  | 7   | I    | Converging and diverging scripted logs | Not started |
+| MON-09 | P0  | 2   | R    | 1-hour run with 20 variables           | Not started |
+| MON-10 | P1  | 7   | R    | 5-million-point history                | Not started |
+| MON-11 | P0  | 2   | S    | Cursor value check                     | Not started |
+| MON-12 | P1  | 7   | S    | CSV row count check                    | Not started |
+| MON-13 | P0  | 7   | S    | motorBike cut plane during run         | Not started |
+| MON-14 | P0  | 7   | I    | Written and unwritten variable lists   | Not started |
+| MON-15 | P0  | 7   | U    | Plane at x = 1.0 m                     | Not started |
+| MON-16 | P0  | 7   | A    | Colour-blindness simulator             | Not started |
+| MON-17 | P0  | 7   | U    | Fixed range 0 to 100                   | Not started |
+| MON-18 | P0  | 7   | A    | Colour bar audit                       | Not started |
+| MON-19 | P1  | 7   | U    | Iso-surface of set pressure            | Not started |
+| MON-20 | P1  | 7   | R    | 10-million-cell low-quality mode       | Not started |
+| MON-21 | P0  | 2   | F    | 10,000-write read stress test          | Not started |
+| MON-22 | P1  | 7   | F    | 3 injected problems                    | Not started |
+| MON-23 | P2  | 7   | S    | Saved layout reload                    | Not started |
+
+### 5.2 Post-Processing (PST)
+
+| ID     | Pri | Ph  | Test | Reference case                                 | Status      |
+|--------|-----|-----|------|------------------------------------------------|-------------|
+| PST-01 | P0  | 7   | S    | motorBike results from outside the application | Not started |
+| PST-02 | P0  | 7   | S    | Time slider on cylinder case                   | Not started |
+| PST-03 | P0  | 7   | V    | Independent ParaView calculation               | Not started |
+| PST-04 | P0  | 7   | V    | Surface pressure vs forces output              | Not started |
+| PST-05 | P0  | 7   | U    | Reference profile at 100 points                | Not started |
+| PST-06 | P0  | 7   | U    | 10-cell hand calculation case                  | Not started |
+| PST-07 | P0  | 7   | V    | yPlus utility on flat plate                    | Not started |
+| PST-08 | P0  | 7   | V    | Flat plate                                     | Not started |
+| PST-09 | P1  | 7   | U    | Sine wave signal                               | Not started |
+| PST-10 | P1  | 7   | U    | 50 Hz test signal                              | Not started |
+| PST-11 | P1  | 7   | U    | Two identical runs                             | Not started |
+| PST-12 | P2  | 7   | S    | 100-frame animation                            | Not started |
+| PST-13 | P0  | 7   | S    | Exported VTK in ParaView                       | Not started |
+| PST-14 | P1  | 7   | S    | Report of 24-case study                        | Not started |
+| PST-15 | P0  | 6   | S    | 24-case parametric study                       | Not started |
+| PST-16 | P1  | 7   | R    | 50 GB case                                     | Not started |
+
+### 5.3 User Interface and Help (UIX)
+
+| ID     | Pri | Ph  | Test | Reference case                                                              | Status      |
+|--------|-----|-----|------|-----------------------------------------------------------------------------|-------------|
+| UIX-01 | P0  | 9   | A    | Toolbar and tree icon audit                                                 | Not started |
+| UIX-02 | P0  | 9   | S    | 10 scripted project conditions                                              | Not started |
+| UIX-03 | P0  | 4   | S    | UI control audit per family                                                 | Not started |
+| UIX-04 | P0  | 9   | A    | 100 marked hard options                                                     | Not started |
+| UIX-05 | P0  | 9   | S    | 10 sample search terms                                                      | Not started |
+| UIX-06 | P0  | 9   | S    | Scripted tooltip test                                                       | Not started |
+| UIX-07 | P1  | 9   | S    | First-start tour                                                            | Not started |
+| UIX-08 | P1  | 9   | S    | Usability test, 5 new users                                                 | Not started |
+| UIX-09 | P0  | 5   | S    | Zone display size check                                                     | Not started |
+| UIX-10 | P1  | 9   | A    | Terminology audit                                                           | Not started |
+| UIX-11 | P0  | 3   | S    | History panel rollback                                                      | Not started |
+| UIX-12 | P1  | 9   | S    | 10 scripted states                                                          | Not started |
+| UIX-13 | P1  | 9   | S    | 20 sample command words                                                     | Not started |
+| UIX-14 | P2  | 9   | A    | Technical writer review                                                     | Not started |
+| UIX-15 | P1  | 9   | S    | Keyboard-only pitzDaily run and 100-screen focus audit                      | Not started |
+| UIX-16 | P1  | 9   | S    | 20 main screens at 200 percent text scaling                                 | Not started |
+| UIX-17 | P2  | 9   | A    | Accessibility scan of 20 main screens                                       | Not started |
+| UIX-18 | P1  | 9   | A    | Grey-scale screenshots of workflow bar, mesh report, residual plot          | Not started |
+| UIX-19 | P1  | 9   | S    | Offline wiki open, page count, 20-term search                               | Not started |
+| UIX-20 | P1  | 9   | S    | Hover test on 200 links, link check                                         | Not started |
+| UIX-21 | P1  | 9   | A    | Example manifest check, 2 or more per solver type and application           | Not started |
+| UIX-22 | P1  | 9   | S    | 10 guides followed, 100 help buttons                                        | Not started |
+| UIX-23 | P0  | 1   | S    | Theme switch timing, 10 OS theme changes                                    | Not started |
+| UIX-24 | P1  | 7   | A    | Contrast scan of 20 screens in 2 themes                                     | Not started |
+| UIX-25 | P1  | 7   | S    | 10-token theme file, 20 invalid theme files                                 | Not started |
+| UIX-26 | P0  | 1   | S    | 10 panel moves and restart, 10 saved layouts                                | Not started |
+| UIX-27 | P1  | 7   | S    | 20 settings, 20 rebound commands, 10 conflicts                              | Not started |
+| UIX-28 | P1  | 7   | S    | Palette timing, 50 menu commands                                            | Not started |
+| UIX-29 | P0  | 1   | A    | 1920 by 1080 screenshot, brand and icon licence scan                        | Not started |
+| UIX-30 | P1  | 7   | A    | Theme switch on 3D view, plots, wiki; 20-screen scan                        | Not started |
+| UIX-31 | P1  | 1   | A    | Icon audit, 12 common icons, 5-user naming test                             | Not started |
+| UIX-32 | P0  | 1   | A    | Button audit, tooltip timing                                                | Not started |
+| UIX-33 | P0  | 1   | A    | Command audit, 20 collapsed groups after restart                            | Not started |
+| UIX-34 | P1  | 2   | S    | Context menu on 20 object types                                             | Not started |
+| UIX-35 | P1  | 2   | S    | 10 known points, motorBike mesh refined to 10 million cells                 | Not started |
+| UIX-36 | P0  | 2   | S    | Unit cube and sphere, 6 pick modes, box select                              | Not started |
+| UIX-37 | P1  | 1   | A    | Panel audit, 20-option search                                               | Not started |
+| UIX-38 | P1  | 9   | S    | Clean install, size script                                                  | Not started |
+| UIX-39 | P1  | 9   | S    | Example manifests, network trace of a full session                          | Not started |
+| UIX-40 | P1  | 7   | S    | Scripted monitor removal, scale-change test on 100 and 150 percent monitors | Not started |
+| UIX-41 | P1  | 1   | S    | Source scan, test-language audit of 20 screens, non-ASCII path run          | Not started |
+
+## 6. Advanced, Numerical, Integration, and Verification Requirements (ADV, NUM, INT, VER)
+
+### 6.1 Advanced Physics (ADV)
+
+| ID     | Pri | Ph  | Test | Reference case                         | Status      |
+|--------|-----|-----|------|----------------------------------------|-------------|
+| ADV-01 | P1  | 8b  | V    | Blunt body, Mach 10                    | Not started |
+| ADV-02 | P1  | 8b  | U    | Mach 12 at 30 km, Mach 2               | Not started |
+| ADV-03 | P0  | 4   | V    | Air viscosity at 300 K and 1000 K      | Not started |
+| ADV-04 | P0  | 8b  | V    | Flat plate, Mach 6                     | Not started |
+| ADV-05 | P1  | 8b  | V    | Radiative-equilibrium wall             | Not started |
+| ADV-06 | P1  | 8b  | V    | Wedge, Mach 3                          | Not started |
+| ADV-07 | P2  | 8b  | V    | Blunt body shock-fitting aid           | Not started |
+| ADV-08 | P1  | 8b  | V    | Known carbuncle case                   | Not started |
+| ADV-09 | P0  | 4   | V    | Pressure pulse leaving domain          | Not started |
+| ADV-10 | P1  | 8b  | V    | Reference ramp inlet                   | Not started |
+| ADV-11 | P1  | 8b  | V    | Reference nozzle                       | Not started |
+| ADV-12 | P0  | 8a  | V    | Transonic airfoil, both solver choices | Not started |
+| ADV-13 | P1  | 8a  | U    | Mach 0.1 compressible case             | Not started |
+| ADV-14 | P1  | 8a  | V    | Flat plate transition                  | Not started |
+| ADV-15 | P1  | 8a  | S    | Stalled airfoil                        | Not started |
+| ADV-16 | P2  | 8a  | U    | Moving ground wall                     | Not started |
+| ADV-17 | P1  | 8a  | U    | Log-law profile at 10 heights          | Not started |
+| ADV-18 | P0  | 5   | V    | Reference propeller                    | Not started |
+| ADV-19 | P1  | 8a  | V    | Actuator disk                          | Not started |
+| ADV-20 | P1  | 8a  | V    | Wind turbine wake                      | Not started |
+| ADV-21 | P1  | 8a  | S    | Two rotors at two speeds               | Not started |
+| ADV-22 | P1  | 8a  | U    | Pitch change of 2 degrees              | Not started |
+| ADV-23 | P1  | 8a  | S    | 8-value rotor sweep                    | Not started |
+| ADV-24 | P1  | 8a  | V    | Reference fan                          | Not started |
+| ADV-25 | P1  | 8b  | V    | Falling sphere                         | Not started |
+| ADV-26 | P2  | 8b  | V    | Reference store separation             | Not started |
+| ADV-27 | P1  | 8b  | I    | Exported surface loads                 | Not started |
+| ADV-28 | P2  | 8b  | V    | Flexible flap                          | Not started |
+| ADV-29 | P1  | 4   | V    | Heated plate                           | Not started |
+| ADV-30 | P1  | 8b  | V    | Porous zone                            | Not started |
+| ADV-31 | P2  | 8b  | V    | Pulsating sphere                       | Not started |
+| ADV-32 | P1  | 8b  | V    | Cylinder collection efficiency         | Not started |
+| ADV-33 | P1  | 8b  | V    | Particle in uniform flow               | Not started |
+| ADV-34 | P2  | 8b  | V    | Reference flame                        | Not started |
+| ADV-35 | P1  | 4   | V    | Scalar in a pipe                       | Not started |
+| ADV-36 | P0  | 8a  | V    | Pipe flow at stated Reynolds number    | Not started |
+| ADV-37 | P0  | 8a  | V    | Pipe with 90 degree bend               | Not started |
+| ADV-38 | P1  | 8a  | V    | Power-law fluid in a pipe              | Not started |
+| ADV-39 | P1  | 8a  | V    | Pipe exit profile                      | Not started |
+| ADV-40 | P2  | 8a  | V    | Venturi                                | Not started |
+
+### 6.2 Numerical Quality and Validation (NUM)
+
+| ID     | Pri | Ph  | Test | Reference case                                                                                                         | Status      |
+|--------|-----|-----|------|------------------------------------------------------------------------------------------------------------------------|-------------|
+| NUM-01 | P0  | 6   | U    | Converged and drifting synthetic runs                                                                                  | Not started |
+| NUM-02 | P1  | 6   | U    | Synthetic signal with known drift                                                                                      | Not started |
+| NUM-03 | P0  | 6   | V    | Closed-form duct                                                                                                       | Not started |
+| NUM-04 | P0  | 5   | U    | Mesh with out-of-range region                                                                                          | Not started |
+| NUM-05 | P0  | 6   | I    | Cylinder in cross flow log                                                                                             | Not started |
+| NUM-06 | P1  | 6   | V    | Three time steps, ratio 2                                                                                              | Not started |
+| NUM-07 | P1  | 6   | U    | Synthetic transient of 2 s                                                                                             | Not started |
+| NUM-08 | P1  | 6   | S    | Three-scheme study                                                                                                     | Not started |
+| NUM-09 | P1  | 6   | U    | Reference case with known errors                                                                                       | Not started |
+| NUM-10 | P1  | 6   | S    | Three-turbulence-model study                                                                                           | Not started |
+| NUM-11 | P2  | 6   | U    | Linear test function                                                                                                   | Not started |
+| NUM-12 | P0  | 6   | S    | CSV of 100 measured points                                                                                             | Not started |
+| NUM-13 | P1  | 6   | V    | Every library case                                                                                                     | Not started |
+| NUM-14 | P1  | 6   | A    | Help text limits sections                                                                                              | Not started |
+| NUM-15 | P1  | 6   | S    | Credibility record of a run                                                                                            | Not started |
+| NUM-16 | P2  | 7   | V    | Flat plate                                                                                                             | Not started |
+| NUM-17 | P0  | 6   | F    | Field with injected negative value                                                                                     | Not started |
+| NUM-18 | P2  | 6   | V    | Symmetric cylinder, low Reynolds number                                                                                | Not started |
+| NUM-19 | P0  | 6   | A    | Validation library script                                                                                              | Not started |
+| NUM-20 | P0  | 6   | S    | Definition record of each reference case, including propeller, ramp inlet, nozzle, store separation, and flexible flap | Not started |
+
+### 6.3 Integration and Toolchain (INT)
+
+| ID     | Pri | Ph  | Test | Reference case                        | Status      |
+|--------|-----|-----|------|---------------------------------------|-------------|
+| INT-01 | P0  | 0   | A    | Bill of materials, pitzDaily workflow | Not started |
+| INT-02 | P0  | 8a  | S    | Scripted full workflow                | Not started |
+| INT-03 | P0  | 8a  | S    | Machine with no display, pitzDaily    | Not started |
+| INT-04 | P1  | 8a  | S    | Recorded session of 50 actions        | Not started |
+| INT-05 | P1  | 8a  | S    | Sample plugin                         | Not started |
+| INT-06 | P0  | 8a  | G    | Two setups differing in one value     | Not started |
+| INT-07 | P1  | 8a  | S    | One-dimension CAD change              | Not started |
+| INT-08 | P1  | 8a  | U    | Named dimension changed by 10 percent | Not started |
+| INT-09 | P1  | 8a  | I    | Mesh round trip through each format   | Not started |
+| INT-10 | P1  | 8a  | S    | Exported CGNS and VTK in ParaView     | Not started |
+| INT-11 | P2  | 8b  | V    | Reference compressible case in SU2    | Not started |
+| INT-12 | P2  | 8b  | S    | Optimizer with 20 evaluations         | Not started |
+| INT-13 | P1  | 6   | U    | Two merged studies                    | Not started |
+| INT-14 | P2  | 8b  | V    | Held-out surrogate case               | Not started |
+| INT-15 | P1  | 8a  | S    | Test cluster                          | Not started |
+| INT-16 | P2  | 8a  | S    | Container image run                   | Not started |
+| INT-17 | P1  | 7   | R    | Case with in-situ slices              | Not started |
+| INT-18 | P1  | 7   | R    | Compressed vs plain case              | Not started |
+| INT-19 | P0  | 9   | A    | About window licence list             | Not started |
+| INT-20 | P0  | 9   | A    | About window and installer notice     | Not started |
+| INT-21 | P1  | 8a  | I    | Two OpenFOAM installations            | Not started |
+| INT-22 | P0  | 9   | S    | pitzDaily with network off            | Not started |
+| INT-23 | P0  | 9   | A    | Network monitor during full workflow  | Not started |
+| INT-24 | P2  | 9   | A    | Locked mode                           | Not started |
+
+### 6.4 Performance, Verification, and Release (VER)
+
+| ID     | Pri | Ph  | Test | Reference case                                                                        | Status      |
+|--------|-----|-----|------|---------------------------------------------------------------------------------------|-------------|
+| VER-01 | P0  | 9   | V    | 10 tutorial cases vs manual runs                                                      | Not started |
+| VER-02 | P0  | 0   | A    | CI suite with one test per P0 requirement                                             | Not started |
+| VER-03 | P0  | 9   | V    | Flat plate, cylinder, airfoil, step, wedge                                            | Not started |
+| VER-04 | P0  | 9   | F    | 1,000-trial stop test                                                                 | Not started |
+| VER-05 | P0  | 9   | K    | 72-hour soak                                                                          | Not started |
+| VER-06 | P0  | 9   | R    | Reference machine                                                                     | Not started |
+| VER-07 | P0  | 9   | S    | Clean Windows 10 and 11                                                               | Not started |
+| VER-08 | P0  | 9   | S    | Uninstall with test projects                                                          | Not started |
+| VER-09 | P1  | 9   | P    | Limit and out-of-range values                                                         | Not started |
+| VER-10 | P1  | 9   | S    | Usability test, 5 new users                                                           | Not started |
+| VER-11 | P0  | 0   | A    | Document script check                                                                 | Not started |
+| VER-12 | P1  | 9   | A    | This traceability table                                                               | Not started |
+| VER-13 | P1  | 9   | A    | Release notes and known issues                                                        | Not started |
+| VER-14 | P2  | 9   | S    | Forced crash consent prompt                                                           | Not started |
+| VER-15 | P0  | 9   | A    | Licence scan                                                                          | Not started |
+| VER-16 | P0  | 9   | A    | Windows signature check on installer and executables (certificate ordered in Phase 0) | Not started |
+| VER-17 | P1  | 9   | S    | Bad-signature update and rollback test                                                | Not started |
+| VER-18 | P0  | 9   | S    | One project per earlier released version, backup check                                | Not started |
+| VER-19 | P1  | 0   | A    | Two builds on two machines, checksum compare                                          | Not started |
+| VER-20 | P1  | 9   | A    | Release check of example results per solver type and application                      | Not started |
+| VER-21 | P1  | 9   | S    | Release script run on a clean runner from one tag                                     | Not started |
+| VER-22 | P1  | 9   | S    | 24-hour network trace with each of the 3 update sources                               | Not started |
+| VER-23 | P1  | 9   | S    | 10 scripted updates, with and without an active run                                   | Not started |
+| VER-24 | P2  | 9   | S    | Test feed of 5 stable and 5 preview releases                                          | Not started |
+
+## 7. Coverage Summary
+
+The table traces 364 requirements: 190 at P0, 144 at P1, and 30 at P2. Each ID appears once, and the count per section matches the specification. A script shall repeat this count on each change to the specification, as part of VER-11.
+
+### 7.1 Requirements per Phase and Priority
+
+| Phase | Name                                                     | P0      | P1      | P2     | Total   |
+|-------|----------------------------------------------------------|---------|---------|--------|---------|
+| 0     | Toolchain and walking skeleton                           | 8       | 2       | 0      | 10      |
+| 1     | Foundation                                               | 26      | 10      | 0      | 36      |
+| 2     | First run pipeline                                       | 47      | 4       | 0      | 51      |
+| 3     | Reliability, history, and queue                          | 16      | 10      | 0      | 26      |
+| 4     | Solver families                                          | 19      | 7       | 0      | 26      |
+| 5     | Advanced meshing                                         | 10      | 11      | 1      | 22      |
+| 6     | Studies and numerical trust                              | 20      | 17      | 3      | 40      |
+| 7     | Visualization and post-processing                        | 17      | 22      | 3      | 42      |
+| 8a    | Internal flow, subsonic, rotors, scripting, formats, HPC | 7       | 25      | 6      | 38      |
+| 8b    | Hypersonic, moving bodies, coupling, specialist physics  | 1       | 12      | 9      | 22      |
+| 9     | Release hardening                                        | 19      | 24      | 8      | 51      |
+|       | **Total**                                                | **190** | **144** | **30** | **364** |
+
+All 190 P0 requirements are done by the end of Phase 9, which is the release 1.0 gate in the implementation plan. Phase 2 holds the most P0 work, with 47 requirements, so it is the phase most likely to run late.
+
+### 7.2 Gaps Found While Tracing
+
+These are the points where the trace showed a weakness. Each one needs a decision from you before you build the phase it affects.
+
+1.  **Phase 8 was too large.** It held 60 requirements, which was almost twice the size of any other phase, and 52 of them were P1 or P2. The split is done: Phase 8a holds 38 requirements (pipes, subsonic, rotors, scripting, and formats) and Phase 8b holds 22 (hypersonic, moving bodies, coupling, and the specialist physics).
+
+2.  **Phase 2 has a late dependency.** MSH-41 (mesh statistics) and NUM-04 (y-plus check) appear in Phase 5, but the quality gate in Phase 2 would use them. Decide whether the Phase 2 gate needs them, or whether checkMesh alone is enough at that point.
+
+3.  **Several ADV requirements have no reference case yet.** The reference propeller, the ramp inlet, the nozzle, the store separation case, and the flexible flap each need a published data source chosen before their phase starts. NUM-20 now requires this definition before the phase begins. Open data sets from NASA, AGARD, and the OpenFOAM tutorials are the usual sources.
+
+4.  **The P0 tests in Phase 9 are mostly audits.** Examples are UIX-01, UIX-04, UIX-05, and INT-19. An audit is the weakest kind of proof. Write the audit as a script that fails the build where you can, as BAS-13 does with the tooltip check.
+
+5.  **Phase 6 trust tools depend on enough solver families.** NUM-13 runs every library case, but many library cases belong to Phases 8a and 8b. Run NUM-13 against the cases that exist at the end of Phase 6, and run it again at the end of Phase 8b.
+
+6.  **Installer signing and updates are now covered.** VER-16 to VER-19 cover signing, signed and reversible updates, project migration backups, and reproducible builds. Order the signing certificate in Phase 0, because it can take weeks to obtain.
+
+7.  **Accessibility is now covered.** MON-16 covers colour-blind maps. UIX-15 to UIX-18 cover keyboard-only use, text scaling, screen reader support, and the rule that colour alone shall not show a state.
