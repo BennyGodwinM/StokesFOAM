@@ -37,46 +37,60 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
         .map(|(edge, _)| edge)
         .collect();
 
-    // Adjacency: vertex -> the boundary edges touching it.
-    let mut adjacency: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-    for &(a, b) in &boundary_edges {
-        adjacency.entry(a).or_default().push((a, b));
-        adjacency.entry(b).or_default().push((a, b));
+    // Adjacency: vertex -> the indices (into `boundary_edges`) of the boundary edges touching
+    // it. A `HashSet` (not a `Vec` we'd have to linearly scan) lets consuming an edge remove it
+    // from both endpoints' sets in O(1) amortized — so a vertex where many boundary edges meet
+    // (a degenerate or crafted input) can't force the walk to re-scan its whole edge list on
+    // every visit, which would otherwise make the walk O(E^2) instead of O(E).
+    let mut adjacency: HashMap<u32, HashSet<usize>> = HashMap::new();
+    for (i, &(a, b)) in boundary_edges.iter().enumerate() {
+        adjacency.entry(a).or_default().insert(i);
+        adjacency.entry(b).or_default().insert(i);
     }
 
-    let mut visited_edges: HashSet<(u32, u32)> = HashSet::new();
+    let mut consumed = vec![false; boundary_edges.len()];
     let mut loops = Vec::new();
 
-    for &start_edge in &boundary_edges {
-        if visited_edges.contains(&start_edge) {
+    for start_idx in 0..boundary_edges.len() {
+        if consumed[start_idx] {
             continue;
         }
 
         // Walk the boundary in order: a simple hole's boundary has exactly two boundary
-        // edges touching each vertex, so from the current vertex, following "the other"
-        // incident edge each step traces the loop in order (needed for repair's fan
-        // triangulation, which assumes an ordered ring, not an arbitrary vertex set).
-        let (start_a, start_b) = start_edge;
-        visited_edges.insert(start_edge);
+        // edges touching each vertex, so from the current vertex, following whichever
+        // incident edge remains (the one we arrived on was already removed below) traces
+        // the loop in order — needed for repair's fan triangulation, which assumes an
+        // ordered ring, not an arbitrary vertex set.
+        let (start_a, start_b) = boundary_edges[start_idx];
+        consumed[start_idx] = true;
+        if let Some(set) = adjacency.get_mut(&start_a) {
+            set.remove(&start_idx);
+        }
+        if let Some(set) = adjacency.get_mut(&start_b) {
+            set.remove(&start_idx);
+        }
         let mut ordered = vec![start_a, start_b];
         let mut current = start_b;
-        let mut came_from = start_a;
 
         loop {
-            let edges = adjacency.get(&current).cloned().unwrap_or_default();
-            let next_edge = edges.into_iter().find(|&(a, b)| {
-                let other = if a == current { b } else { a };
-                other != came_from && !visited_edges.contains(&edge_key(a, b))
-            });
-            match next_edge {
-                Some((a, b)) => {
-                    visited_edges.insert(edge_key(a, b));
+            let next_idx = adjacency
+                .get(&current)
+                .and_then(|s| s.iter().next().copied());
+            match next_idx {
+                Some(idx) => {
+                    consumed[idx] = true;
+                    let (a, b) = boundary_edges[idx];
+                    if let Some(set) = adjacency.get_mut(&a) {
+                        set.remove(&idx);
+                    }
+                    if let Some(set) = adjacency.get_mut(&b) {
+                        set.remove(&idx);
+                    }
                     let next_vertex = if a == current { b } else { a };
                     if next_vertex == start_a {
                         break; // loop closed
                     }
                     ordered.push(next_vertex);
-                    came_from = current;
                     current = next_vertex;
                 }
                 None => break, // open chain (shouldn't happen for a simple hole) — stop here

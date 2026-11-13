@@ -59,6 +59,19 @@ fn parse_binary(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
         .read_u32::<LittleEndian>()
         .map_err(|e| StlError::Malformed(e.to_string()))?;
 
+    // The header's triangle count is attacker-controlled and read before any of the triangle
+    // data it claims to describe — trusting it for `Vec::with_capacity` lets a tiny file request
+    // an arbitrarily large allocation. Each triangle is exactly 50 bytes, so the remaining bytes
+    // place a hard ceiling on how many triangles can possibly follow.
+    let expected_data_len = (triangle_count as usize).checked_mul(50).ok_or_else(|| {
+        StlError::Malformed("triangle count too large for this file's size".to_string())
+    })?;
+    if expected_data_len > bytes.len().saturating_sub(84) {
+        return Err(StlError::Malformed(
+            "triangle count does not fit in the file's remaining bytes".to_string(),
+        ));
+    }
+
     let mut vertices: Vec<[f32; 3]> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(triangle_count as usize);
     let mut index_of: HashMap<[u32; 3], u32> = HashMap::new();
@@ -237,6 +250,19 @@ endsolid tetra
         let mesh = parse_bytes(&bytes).expect("binary parse should succeed");
         assert_eq!(mesh.triangles.len(), 1);
         assert_eq!(mesh.vertices.len(), 3);
+    }
+
+    /// A binary STL whose header claims far more triangles than the file actually has must be
+    /// rejected before any allocation sized from that count — not trusted into
+    /// `Vec::with_capacity`, which would let a tiny file request an enormous allocation.
+    #[test]
+    fn test_binary_stl_with_inflated_triangle_count_is_rejected() {
+        let mut bytes = vec![0u8; 80]; // header, all zero (does not start with "solid")
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // claims ~4 billion triangles
+
+        assert!(is_binary_stl(&bytes));
+        let result = parse_bytes(&bytes);
+        assert!(matches!(result, Err(StlError::Malformed(_))));
     }
 
     /// TOR-01-C1IHBpC: the importer's supported-extension check rejects anything but `.stl`.
