@@ -1,4 +1,4 @@
-//! STL import — ASCII and binary. TOR-01-YJ2wc3w / TOR-01-C1IHBpC.
+//! STL import — ASCII and binary. TOR-01-YJ2wc3w / TOR-01-fYqRRO5.
 
 use crate::mesh::TriangleMesh;
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -218,7 +218,7 @@ fn weld_vertex(
     idx
 }
 
-/// TOR-01-C1IHBpC: a file extension this importer supports. Only `.stl` for now — STEP has no
+/// TOR-01-fYqRRO5: a file extension this importer supports. Only `.stl` for now — STEP has no
 /// parser yet (see this epic's Context in the implementation plan).
 pub fn is_supported_extension(path: &Path) -> bool {
     path.extension()
@@ -398,7 +398,7 @@ endsolid bad
         assert_eq!(result, Err(StlError::Cancelled));
     }
 
-    /// TOR-01-C1IHBpC: the importer's supported-extension check rejects anything but `.stl`.
+    /// TOR-01-fYqRRO5: the importer's supported-extension check rejects anything but `.stl`.
     #[test]
     fn test_unsupported_extension_rejected() {
         assert!(is_supported_extension(Path::new("plane.stl")));

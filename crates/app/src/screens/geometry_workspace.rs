@@ -13,7 +13,7 @@ use geometry::stl::StlError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-/// Label of the action button on import errors (TOR-01-C1IHBpC).
+/// Label of the action button on import errors (TOR-01-fYqRRO5).
 pub const RETRY_LABEL: &str = "Retry";
 
 /// Above this many triangles the preview draws sampled centroids instead of every edge, so a
@@ -256,18 +256,21 @@ impl GeometryWorkspace {
         self.project.as_ref().map(|p| p.units)
     }
 
-    /// TOR-01-C1IHBpC: the error shown for a file whose extension the importer cannot read.
+    /// TOR-01-fYqRRO5: the error shown for a file whose extension the importer cannot read.
+    /// The dialog filter (TOR-01-3pa5mhK) still offers STEP so a user can pick one, but the
+    /// message must not suggest it as a working alternative — STEP parsing isn't implemented
+    /// until Phase 8a, so naming it here would just re-mislead the user into trying it again.
     pub fn unsupported_format_error() -> ErrorBanner {
         ErrorBanner::new(
             "Could not import this file: unsupported format.",
-            "Choose an STL or STEP file.",
+            "Choose an STL file.",
             RETRY_LABEL,
         )
     }
 
     /// TOR-01-YJ2wc3w / TOR-01-1Dpr8YH: starts importing `path` on a background thread and
     /// enters the Loading state, so the UI keeps drawing (spinner, Cancel) while a large STL is
-    /// parsed and checked. An unsupported extension fails immediately (TOR-01-C1IHBpC).
+    /// parsed and checked. An unsupported extension fails immediately (TOR-01-fYqRRO5).
     pub fn begin_import(&mut self, path: &std::path::Path) {
         if !geometry::stl::is_supported_extension(path) {
             self.error = Some(Self::unsupported_format_error());
@@ -1147,7 +1150,7 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
-    /// TOR-01-C1IHBpC: importing an unsupported extension shows the named error and does not
+    /// TOR-01-fYqRRO5: importing an unsupported extension shows the named error and does not
     /// populate a mesh.
     #[test]
     fn test_import_from_path_rejects_unsupported_extension() {
@@ -1161,7 +1164,7 @@ endsolid cube
         let banner = screen.error.expect("error banner should be set");
         assert_eq!(
             banner.display_text(),
-            "Could not import this file: unsupported format. Choose an STL or STEP file."
+            "Could not import this file: unsupported format. Choose an STL file."
         );
         assert_eq!(banner.action_label, RETRY_LABEL);
 

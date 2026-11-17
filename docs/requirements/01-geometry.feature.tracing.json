@@ -443,25 +443,6 @@
       }
     },
     {
-      "id": "TOR-01-C1IHBpC",
-      "traces_to": {
-        "vision": [
-          {
-            "section": "§6 — MVP Scope Summary",
-            "paraphrase": "Geometry import is limited to supported formats, so an unsupported file must be refused with an actionable message rather than accepted silently."
-          }
-        ],
-        "conops": [
-          {
-            "scenario": "S1",
-            "step": 2,
-            "paraphrase": "If the chosen file is not usable as geometry, the engineer needs a clear reason and a way to try again during the import step."
-          }
-        ],
-        "claude_md": []
-      }
-    },
-    {
       "id": "TOR-01-38BVSPM",
       "traces_to": {
         "vision": [
@@ -535,6 +516,31 @@
           }
         ],
         "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-01-fYqRRO5",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "STL import is the MVP geometry path, so a file the workspace cannot parse must be turned away rather than silently mishandled."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 2,
+            "paraphrase": "When the file the engineer picks on the Geometry Workspace isn't one the import step can read, the workflow needs a clear stopping point instead of continuing with bad data."
+          }
+        ],
+        "claude_md": [
+          {
+            "section": "Tool Hygiene & Operability",
+            "line": "Error message standard",
+            "paraphrase": "Applies the problem-plus-next-action wording to a rejected import, naming the format issue and offering a retry."
+          }
+        ]
       }
     }
   ],
