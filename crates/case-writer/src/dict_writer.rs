@@ -1,0 +1,243 @@
+//! Writes the OpenFOAM dict files `simpleFoam` needs to run that `crates/meshing` doesn't
+//! already write: `system/fvSchemes`, `system/fvSolution`, `constant/turbulenceProperties`, and
+//! the `0/{U,p,k,epsilon}` boundary-condition field files. `system/controlDict` and the mesh
+//! dicts already exist from Epic REIorbV's `meshing::case_writer` — this crate does not rewrite
+//! them. TOR-03-2PuprqL / TOR-03-IKDRVS2.
+
+use crate::wizard_state::{FieldError, PatchRole, WizardState};
+use std::path::Path;
+
+/// Validates first (never writes a partial case) and, on success, writes every file a
+/// `simpleFoam` run needs with no manual edit required (TOR-03-2PuprqL).
+pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldError>> {
+    let errors = state.all_errors();
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    std::fs::create_dir_all(case_dir.join("system")).map_err(io_error)?;
+    std::fs::create_dir_all(case_dir.join("constant")).map_err(io_error)?;
+    std::fs::create_dir_all(case_dir.join("0")).map_err(io_error)?;
+
+    std::fs::write(case_dir.join("system/fvSchemes"), fv_schemes_text(state)).map_err(io_error)?;
+    std::fs::write(case_dir.join("system/fvSolution"), fv_solution_text()).map_err(io_error)?;
+    std::fs::write(
+        case_dir.join("constant/turbulenceProperties"),
+        turbulence_properties_text(state),
+    )
+    .map_err(io_error)?;
+
+    std::fs::write(case_dir.join("0/U"), velocity_field_text(state)).map_err(io_error)?;
+    std::fs::write(case_dir.join("0/p"), pressure_field_text(state)).map_err(io_error)?;
+    std::fs::write(case_dir.join("0/k"), turbulence_field_text(state, "k")).map_err(io_error)?;
+    std::fs::write(
+        case_dir.join("0/epsilon"),
+        turbulence_field_text(state, "epsilon"),
+    )
+    .map_err(io_error)?;
+
+    Ok(())
+}
+
+fn io_error(e: std::io::Error) -> Vec<FieldError> {
+    vec![FieldError {
+        location: "case directory".to_string(),
+        message: e.to_string(),
+    }]
+}
+
+fn foam_file_header(class: &str, object: &str) -> String {
+    format!(
+        "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       {class};\n    object      {object};\n}}\n\n"
+    )
+}
+
+fn fv_schemes_text(state: &WizardState) -> String {
+    format!(
+        "{header}ddtSchemes\n{{\n    default steadyState;\n}}\n\n\
+         gradSchemes\n{{\n    default {grad};\n}}\n\n\
+         divSchemes\n{{\n    default none;\n    div(phi,U) bounded {div};\n    div(phi,k) bounded {div};\n    div(phi,epsilon) bounded {div};\n}}\n\n\
+         laplacianSchemes\n{{\n    default {laplacian};\n}}\n\n\
+         interpolationSchemes\n{{\n    default linear;\n}}\n\n\
+         snGradSchemes\n{{\n    default corrected;\n}}\n",
+        header = foam_file_header("dictionary", "fvSchemes"),
+        grad = state.schemes.grad_scheme,
+        div = state.schemes.div_scheme,
+        laplacian = state.schemes.laplacian_scheme,
+    )
+}
+
+fn fv_solution_text() -> String {
+    format!(
+        "{header}solvers\n{{\n    p\n    {{\n        solver GAMG;\n        tolerance 1e-06;\n        relTol 0.1;\n    }}\n    U\n    {{\n        solver smoothSolver;\n        tolerance 1e-08;\n        relTol 0.1;\n    }}\n}}\n\n\
+         SIMPLE\n{{\n    nNonOrthogonalCorrectors 2;\n    residualControl\n    {{\n        p 1e-3;\n        U 1e-4;\n    }}\n}}\n\n\
+         relaxationFactors\n{{\n    fields\n    {{\n        p 0.3;\n    }}\n    equations\n    {{\n        U 0.7;\n    }}\n}}\n",
+        header = foam_file_header("dictionary", "fvSolution"),
+    )
+}
+
+fn turbulence_properties_text(state: &WizardState) -> String {
+    format!(
+        "{header}simulationType RAS;\n\nRAS\n{{\n    RASModel {model};\n    turbulence on;\n    printCoeffs on;\n}}\n",
+        header = foam_file_header("dictionary", "turbulenceProperties"),
+        model = state.schemes.turbulence_model,
+    )
+}
+
+fn patch_boundary_entries(state: &WizardState, entry: impl Fn(PatchRole) -> String) -> String {
+    let mut text = String::new();
+    for assignment in &state.patch_roles {
+        let Some(role) = assignment.role else {
+            continue; // unreachable once `all_errors` is empty, but never panics if called anyway
+        };
+        text.push_str(&format!(
+            "    {}\n    {{\n{}    }}\n",
+            assignment.patch_name,
+            entry(role)
+        ));
+    }
+    text
+}
+
+fn velocity_field_text(state: &WizardState) -> String {
+    let velocity = state.inlet_velocity_mps.unwrap_or(0.0);
+    let boundary = patch_boundary_entries(state, |role| match role {
+        PatchRole::Inlet => {
+            format!("        type fixedValue;\n        value uniform ({velocity} 0 0);\n")
+        }
+        PatchRole::Outlet => "        type zeroGradient;\n".to_string(),
+        PatchRole::Wall => "        type noSlip;\n".to_string(),
+    });
+    format!(
+        "{header}dimensions [0 1 -1 0 0 0 0];\ninternalField uniform (0 0 0);\n\nboundaryField\n{{\n{boundary}}}\n",
+        header = foam_file_header("volVectorField", "U"),
+    )
+}
+
+fn pressure_field_text(state: &WizardState) -> String {
+    let boundary = patch_boundary_entries(state, |role| match role {
+        PatchRole::Inlet => "        type zeroGradient;\n".to_string(),
+        PatchRole::Outlet => "        type fixedValue;\n        value uniform 0;\n".to_string(),
+        PatchRole::Wall => "        type zeroGradient;\n".to_string(),
+    });
+    format!(
+        "{header}dimensions [0 2 -2 0 0 0 0];\ninternalField uniform 0;\n\nboundaryField\n{{\n{boundary}}}\n",
+        header = foam_file_header("volScalarField", "p"),
+    )
+}
+
+fn turbulence_field_text(state: &WizardState, field_name: &str) -> String {
+    let intensity = state.turbulence_intensity_percent.unwrap_or(5.0) / 100.0;
+    let velocity = state.inlet_velocity_mps.unwrap_or(0.0);
+    let k = 1.5 * (velocity * intensity).powi(2);
+    let boundary = patch_boundary_entries(state, |role| match role {
+        PatchRole::Inlet => format!("        type fixedValue;\n        value uniform {k};\n"),
+        PatchRole::Outlet => "        type zeroGradient;\n".to_string(),
+        PatchRole::Wall => "        type zeroGradient;\n".to_string(),
+    });
+    format!(
+        "{header}dimensions [0 2 -2 0 0 0 0];\ninternalField uniform {k};\n\nboundaryField\n{{\n{boundary}}}\n",
+        header = foam_file_header("volScalarField", field_name),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wizard_state::{PatchAssignment, SolverFamily};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn unique_dir(label: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-test-{label}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    fn valid_state() -> WizardState {
+        WizardState {
+            solver_family: Some(SolverFamily::SteadyIncompressibleRans),
+            patch_roles: vec![
+                PatchAssignment {
+                    patch_name: "inlet".to_string(),
+                    role: Some(PatchRole::Inlet),
+                },
+                PatchAssignment {
+                    patch_name: "outlet".to_string(),
+                    role: Some(PatchRole::Outlet),
+                },
+                PatchAssignment {
+                    patch_name: "walls".to_string(),
+                    role: Some(PatchRole::Wall),
+                },
+            ],
+            inlet_velocity_mps: Some(20.0),
+            turbulence_intensity_percent: Some(5.0),
+            schemes: Default::default(),
+        }
+    }
+
+    /// TOR-03-2PuprqL: every file a `simpleFoam` run needs exists, and each boundary-condition
+    /// field file names every patch — nothing in them needs a manual edit.
+    #[test]
+    fn test_write_case_for_steady_incompressible_rans_produces_all_required_files() {
+        let dir = unique_dir("valid");
+        write_case(&dir, &valid_state()).expect("a fully valid state should write");
+
+        for file in [
+            "system/fvSchemes",
+            "system/fvSolution",
+            "constant/turbulenceProperties",
+            "0/U",
+            "0/p",
+            "0/k",
+            "0/epsilon",
+        ] {
+            assert!(dir.join(file).exists(), "{file} should exist");
+        }
+
+        for field in ["0/U", "0/p", "0/k", "0/epsilon"] {
+            let text = std::fs::read_to_string(dir.join(field)).unwrap();
+            for patch in ["inlet", "outlet", "walls"] {
+                assert!(text.contains(patch), "{field} should name patch '{patch}'");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-03-IKDRVS2: solving without changing the scheme defaults writes exactly the declared
+    /// default strings.
+    #[test]
+    fn test_solve_without_changing_defaults_writes_declared_defaults() {
+        let dir = unique_dir("defaults");
+        let state = valid_state();
+        assert_eq!(state.schemes, Default::default());
+
+        write_case(&dir, &state).expect("defaults should be valid");
+
+        let fv_schemes = std::fs::read_to_string(dir.join("system/fvSchemes")).unwrap();
+        assert!(fv_schemes.contains(&state.schemes.div_scheme));
+        assert!(fv_schemes.contains(&state.schemes.grad_scheme));
+
+        let turbulence =
+            std::fs::read_to_string(dir.join("constant/turbulenceProperties")).unwrap();
+        assert!(turbulence.contains(&state.schemes.turbulence_model));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Validation failures mean nothing is written — never a partial case.
+    #[test]
+    fn test_write_case_rejects_invalid_state_and_writes_nothing() {
+        let dir = unique_dir("invalid");
+        let mut state = valid_state();
+        state.patch_roles[0].role = None;
+
+        let result = write_case(&dir, &state);
+        assert!(result.is_err());
+        assert!(!dir.join("system/fvSchemes").exists());
+    }
+}

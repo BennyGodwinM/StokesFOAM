@@ -220,6 +220,7 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "bytemuck",
+ "case-writer",
  "clap",
  "dark-light",
  "dirs 5.0.1",
@@ -866,6 +867,13 @@ dependencies = [
  "rustix 1.1.6",
  "wayland-backend",
  "wayland-client",
+]
+
+[[package]]
+name = "case-writer"
+version = "0.1.0"
+dependencies = [
+ "geometry",
 ]
 
 [[package]]
