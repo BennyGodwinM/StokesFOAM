@@ -365,6 +365,45 @@ epic's own Key Components already named "run locking" as in scope, and the TOR's
 ("the action should be refused... the reason... shown") needs no screen to be satisfiable.
 Epic YptOlU9 attaches real content to this same `Run` type later.
 
+## 31. Boundary Conditions Are Per-Patch Roles, Not a Generic Per-Patch Field Model
+
+**Decision:** Every imported patch gets one of `{Inlet, Outlet, Wall}`
+(`case_writer::wizard_state::PatchRole`); only `Inlet` patches read the wizard's one global inlet
+velocity/turbulence-intensity field. TOR-03-uvQrkP0's "a case with one boundary patch missing a
+required field... naming the missing patch and field" is satisfied by treating the role itself as
+that per-patch required field, not by giving every patch its own numeric value.
+
+**Rationale:** The wireframe (`S-03-case-setup-wizard.html`) shows only global Boundary Conditions
+fields (inlet velocity, turbulence intensity), not per-patch values; a full per-patch
+arbitrary-BC-type-and-value system is Run Control/Post-Processing territory and no anchor TOR
+here requires it. This is the minimal model that satisfies both the wireframe's global fields and
+the per-patch naming TOR-03-uvQrkP0 needs.
+
+## 32. `SolverFamily` and `SchemeDefaults` Are a Real Choice of One and a Fixed Documented Table
+
+**Decision:** `SolverFamily` is an enum with one variant, `SteadyIncompressibleRans` — the
+selector is real UI (TOR-03-gpGbgWg needs it visible) offering exactly that one choice, not a
+second ("Transient incompressible") the wireframe shows only as wireframe content.
+`SchemeDefaults::default()` returns one fixed, named, documented set of simpleFoam-appropriate
+schemes (`kEpsilon` / `Gauss upwind` / `Gauss linear` / `Gauss linear corrected`), written
+whenever the user doesn't override them.
+
+**Rationale:** No anchor TOR names a second solver family or a scheme-recommendation engine
+computed from the mesh/flow regime; TOR-03-IKDRVS2 only requires that *a* declared default gets
+written, not that it be computed.
+
+## 33. Case Setup Has No Loading State and Writes Into the Existing Case Directory
+
+**Decision:** `case_setup_wizard.rs` has no background thread — `dict_writer::write_case` runs
+synchronously on the UI thread. It writes `system/fvSchemes`, `system/fvSolution`,
+`constant/turbulenceProperties`, and `0/{U,p,k,epsilon}` into the same `MeshWorkspace::case_dir`
+Epic REIorbV's `meshing::case_writer` already established, never a second case location.
+
+**Rationale:** The Screens table lists only empty/error/populated for S-03 (no Loading) — writing
+a handful of small OpenFOAM dict files is fast enough to do synchronously, unlike STL parsing or
+a real solver run. `system/controlDict` and the mesh dicts already exist from Epic REIorbV;
+`crates/case-writer` does not rewrite them.
+
 ---
 
 ## Known Issues and Deferred Work
@@ -409,3 +448,8 @@ Epic YptOlU9 attaches real content to this same `Run` type later.
 - **Planned dependencies not yet present:** `rayon` and the C++ OpenCASCADE/VTK interface are
   declared in the stack but absent from the tree. (`wgpu` is now a direct dependency — see
   decision 24.)
+- **`CaseSetupWizard::wizard` is not part of `ProjectState`:** no TOR in Epic OD4mavv required
+  the wizard's in-progress state to survive save/reopen, undo/redo, or crash recovery — only the
+  geometry and mesh screens' state round-trips (decision 29, `Known Issues` save/reopen item).
+  Closing and reopening a project currently resets the Case Setup Wizard to its Empty state even
+  if a case was never written.

@@ -2,6 +2,7 @@
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
 
 use crate::project_state::ProjectState;
+use crate::screens::case_setup_wizard::{CaseSetupWizard, ScreenState as CaseSetupScreenState};
 use crate::screens::geometry_workspace::{
     new_project_open_button_id, GeometryWorkspace, RecoverChoice, ScreenState, MIN_WINDOW_SIZE,
     RETRY_LABEL,
@@ -85,6 +86,7 @@ struct StokesFoamApp {
     active_tab: usize,
     geometry: GeometryWorkspace,
     mesh: MeshWorkspace,
+    case_setup: CaseSetupWizard,
     viewport: MeshViewport,
     show_about: bool,
     /// TOR-08-DCa18VD: the real undo/redo stack, replacing the walking skeleton's demo
@@ -197,6 +199,7 @@ impl StokesFoamApp {
             active_tab: persisted.active_tab,
             geometry,
             mesh: MeshWorkspace::default(),
+            case_setup: CaseSetupWizard::default(),
             viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
@@ -560,6 +563,8 @@ impl eframe::App for StokesFoamApp {
                     app.dock_state = dock_state;
                 } else if active_tab == 1 {
                     app.render_mesh_workspace(ui, wgpu_render_state.as_ref());
+                } else if active_tab == 2 {
+                    app.render_case_setup_wizard(ui);
                 } else {
                     ui.label("This workflow area is built by a later epic.");
                 }
@@ -706,6 +711,42 @@ impl StokesFoamApp {
                 if action.override_submitted {
                     let (dir, name) = self.project_dir_and_name();
                     let _ = self.mesh.submit_override(&dir, &name);
+                }
+            }
+        }
+    }
+
+    /// TOR-03-gpGbgWg / TOR-03-tJKl1WO / TOR-03-IKDRVS2 / TOR-03-sQ3UyPe / TOR-03-2PuprqL /
+    /// TOR-03-uvQrkP0: the Case Setup Wizard's Empty/Error/Populated states. The tab itself is
+    /// already gated by `MeshWorkspace::case_setup_unlocked()` (Epic REIorbV's `tab_enabled`),
+    /// so this is only ever reached once a mesh has passed the quality gate or been overridden.
+    fn render_case_setup_wizard(&mut self, ui: &mut egui::Ui) {
+        match self.case_setup.state {
+            CaseSetupScreenState::Empty => {
+                if let Some(family) = CaseSetupWizard::render_empty_state(ui) {
+                    self.case_setup.start(family, &self.geometry.patches);
+                }
+            }
+            CaseSetupScreenState::Error => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(0xC0, 0x40, 0x40),
+                    "Could not write the case. Check the project folder is writable and try again.",
+                );
+                if ui.button("Retry").clicked() {
+                    self.case_setup.state = CaseSetupScreenState::Populated;
+                }
+            }
+            CaseSetupScreenState::Populated => {
+                if self.case_setup.solved {
+                    ui.label("Case written — no manual dictionary edit required.");
+                    return;
+                }
+                if self.case_setup.render_populated_state(ui) {
+                    let case_dir = self.mesh.case_dir.clone();
+                    match case_writer::dict_writer::write_case(&case_dir, &self.case_setup.wizard) {
+                        Ok(()) => self.case_setup.solved = true,
+                        Err(_) => self.case_setup.state = CaseSetupScreenState::Error,
+                    }
                 }
             }
         }
@@ -1115,6 +1156,7 @@ mod tests {
             active_tab: 0,
             geometry: GeometryWorkspace::default(),
             mesh: MeshWorkspace::default(),
+            case_setup: CaseSetupWizard::default(),
             viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
