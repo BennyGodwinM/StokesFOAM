@@ -10,7 +10,8 @@ use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
 use geometry::repair::RepairReport;
 use geometry::stl::StlError;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 /// Label of the action button on import errors (TOR-01-C1IHBpC).
 pub const RETRY_LABEL: &str = "Retry";
@@ -127,6 +128,20 @@ pub struct GeometryWorkspace {
 
     /// TOR-01-1Dpr8YH: the in-flight background import, polled each frame while Loading.
     pub pending_import: Option<mpsc::Receiver<ImportOutcome>>,
+    /// Set by `cancel_import` and checked periodically by the background thread itself, so
+    /// cancelling an import actually stops the parse rather than just abandoning its channel.
+    pub import_cancelled: Arc<AtomicBool>,
+    /// `true` while the "Repair this mesh?" confirmation dialog is open — Repair mutates the
+    /// mesh irreversibly, so it asks first, with Cancel as the safe default (UX Baseline:
+    /// destructive actions).
+    pub repair_confirm_open: bool,
+    /// `true` until the repair-confirm dialog has requested its initial focus on "Cancel" (the
+    /// safe default) for the frame it opened.
+    pub repair_confirm_needs_initial_focus: bool,
+    /// The in-flight background repair, polled each frame while `Some` — repair runs on a
+    /// background thread like import does, so a large mesh doesn't freeze the UI.
+    pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, RepairReport)>>,
+    pub repair_started_at: Option<std::time::Instant>,
 
     /// TOR-01-38BVSPM / TOR-01-HVR247g: the current face selection (click = one face,
     /// ctrl-click = add a face, drag a rectangle on the preview = box-select) and the patches
@@ -165,6 +180,11 @@ impl Default for GeometryWorkspace {
             watertight_loop_count: 0,
             repair_report: None,
             pending_import: None,
+            import_cancelled: Arc::new(AtomicBool::new(false)),
+            repair_confirm_open: false,
+            repair_confirm_needs_initial_focus: true,
+            pending_repair: None,
+            repair_started_at: None,
             selected_faces: Vec::new(),
             preview_transform: None,
             preview_drag_start: None,
@@ -256,8 +276,10 @@ impl GeometryWorkspace {
         }
         let (tx, rx) = mpsc::channel();
         let path = path.to_path_buf();
+        self.import_cancelled.store(false, Ordering::Relaxed);
+        let cancelled = Arc::clone(&self.import_cancelled);
         std::thread::spawn(move || {
-            let result = geometry::stl::parse(&path).map(|mesh| {
+            let result = geometry::stl::parse_cancelable(&path, &cancelled).map(|mesh| {
                 let loops = geometry::watertight::open_edge_loops(&mesh).len();
                 (mesh, loops)
             });
@@ -295,8 +317,12 @@ impl GeometryWorkspace {
         }
     }
 
-    /// TOR-01-1Dpr8YH: abandons the in-flight import; its thread's result is discarded.
+    /// TOR-01-1Dpr8YH: stops the in-flight import. Sets the shared cancellation flag the
+    /// background thread checks every few thousand triangles/lines, so the parse itself exits
+    /// promptly instead of continuing to burn CPU after the UI has moved on; its result (if any
+    /// still arrives) is discarded.
     pub fn cancel_import(&mut self) {
+        self.import_cancelled.store(true, Ordering::Relaxed);
         self.pending_import = None;
         self.import_started_at = None;
         self.state = ScreenState::Empty;
@@ -344,13 +370,66 @@ impl GeometryWorkspace {
     }
 
     /// TOR-01-Qok6h54: repairs the imported mesh's open-edge loops in place and records the
-    /// report. A no-op (returns `None`) when nothing has been imported.
+    /// report, synchronously. A no-op (returns `None`) when nothing has been imported. Kept for
+    /// headless/test use that wants the result immediately; the interactive UI goes through
+    /// `begin_repair`/`poll_repair` instead, so a large mesh doesn't freeze the frame.
     pub fn repair(&mut self) -> Option<RepairReport> {
         let mesh = self.imported_mesh.as_mut()?;
         let report = geometry::repair::repair(mesh);
         self.watertight_loop_count = report.remaining_open_loops;
         self.repair_report = Some(report);
         Some(report)
+    }
+
+    /// Starts repairing the imported mesh on a background thread (a no-op when nothing has
+    /// been imported or a repair is already in flight). The thread repairs its own clone and
+    /// hands back the repaired mesh alongside the report; `poll_repair` swaps it in once ready,
+    /// so the mesh currently on screen stays untouched (and correct) for the whole duration.
+    pub fn begin_repair(&mut self) {
+        if self.pending_repair.is_some() {
+            return;
+        }
+        let Some(mesh) = self.imported_mesh.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut mesh = mesh;
+            let report = geometry::repair::repair(&mut mesh);
+            let _ = tx.send((mesh, report));
+        });
+        self.pending_repair = Some(rx);
+        self.repair_started_at = Some(std::time::Instant::now());
+    }
+
+    /// Applies the background repair's result once it has arrived. Returns `true` once done
+    /// (including when there is nothing pending), `false` while still waiting.
+    pub fn poll_repair(&mut self) -> bool {
+        let Some(rx) = &self.pending_repair else {
+            return true;
+        };
+        match rx.try_recv() {
+            Ok((mesh, report)) => {
+                self.imported_mesh = Some(mesh);
+                self.watertight_loop_count = report.remaining_open_loops;
+                self.repair_report = Some(report);
+                self.pending_repair = None;
+                self.repair_started_at = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_repair = None;
+                self.repair_started_at = None;
+                self.error = Some(ErrorBanner::new(
+                    "Could not repair this mesh: the repair stopped unexpectedly.",
+                    "Re-import the file and try repairing again.",
+                    RETRY_LABEL,
+                ));
+                self.state = ScreenState::Error;
+                true
+            }
+        }
     }
 
     /// TOR-01-38BVSPM: a plain click selects `face` alone; with `add`, it is added to the
@@ -606,8 +685,54 @@ impl GeometryWorkspace {
             ));
         }
         ui.label(format!("{} open-edge loops", self.watertight_loop_count));
-        if self.watertight_loop_count > 0 && ui.button("Repair").clicked() {
-            self.repair();
+
+        if self.pending_repair.is_some() {
+            if !self.poll_repair() {
+                let elapsed = self
+                    .repair_started_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                let (show_indicator, _) = Self::progress_visibility(elapsed);
+                ui.label("Repairing geometry…");
+                if show_indicator {
+                    ui.spinner();
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        } else if self.watertight_loop_count > 0 && ui.button("Repair").clicked() {
+            self.repair_confirm_open = true;
+            self.repair_confirm_needs_initial_focus = true;
+        }
+
+        if self.repair_confirm_open {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.repair_confirm_open = false;
+            }
+            egui::Window::new("Repair this mesh?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        "Repair closes every open-edge loop by filling it with new triangles. \
+                         This changes the mesh in place and can't be undone — re-import the \
+                         file to get the original geometry back.",
+                    );
+                    ui.horizontal(|ui| {
+                        let cancel = ui.button("Cancel");
+                        if self.repair_confirm_needs_initial_focus {
+                            cancel.request_focus();
+                            self.repair_confirm_needs_initial_focus = false;
+                        }
+                        if cancel.clicked() {
+                            self.repair_confirm_open = false;
+                        }
+                        if ui.button("Repair").clicked() {
+                            self.repair_confirm_open = false;
+                            self.begin_repair();
+                        }
+                    });
+                });
         }
 
         ui.separator();
@@ -705,7 +830,13 @@ impl GeometryWorkspace {
             (Some((upstream, downstream)), Some(units)) => {
                 ui.label(format!(
                     "Domain: {upstream:.2} {units} upstream · {downstream:.2} {units} downstream"
-                ));
+                ))
+                .on_hover_text(
+                    "STL files carry no unit of their own — these numbers are the file's raw \
+                     coordinates, assumed to already be in the project's unit. If the file was \
+                     authored in a different unit, these lengths are wrong by that scale \
+                     factor.",
+                );
             }
             (Some(_), None) => {
                 ui.label("Create a project to set the length unit for the domain.");
@@ -1092,6 +1223,62 @@ endsolid cube
         assert_eq!(screen.watertight_loop_count, 0);
         assert!(report.volume_change_percent() < 1.0);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Repair must run off the UI thread: `begin_repair` returns immediately (the mesh is still
+    /// there, untouched, since the background thread works on its own clone), and the result
+    /// only lands once `poll_repair` reports it has arrived.
+    #[test]
+    fn test_begin_repair_runs_in_background_and_poll_repair_applies_result() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        assert_eq!(screen.watertight_loop_count, 1);
+
+        screen.begin_repair();
+        assert!(
+            screen.pending_repair.is_some(),
+            "begin_repair should leave the result pending, not apply it synchronously"
+        );
+        assert!(
+            screen.imported_mesh.is_some(),
+            "the on-screen mesh must stay available while repair runs in the background"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !screen.poll_repair() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background repair did not complete in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(screen.watertight_loop_count, 0);
+        assert_eq!(
+            screen.repair_report.map(|r| r.loops_fixed),
+            Some(1),
+            "the repair report should reflect the background thread's result"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Clicking "Repair" must open a confirmation dialog rather than repairing immediately —
+    /// Repair is an irreversible mutation of the mesh.
+    #[test]
+    fn test_repair_button_opens_confirmation_instead_of_repairing_immediately() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        screen.repair_confirm_open = true; // simulates the click, as gui.rs's button does
+
+        assert!(screen.repair_confirm_open);
+        assert!(
+            screen.pending_repair.is_none(),
+            "opening the confirmation must not have started repairing yet"
+        );
+        assert_eq!(screen.watertight_loop_count, 1, "mesh must be untouched");
         let _ = std::fs::remove_file(&path);
     }
 

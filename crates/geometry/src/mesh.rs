@@ -58,11 +58,14 @@ impl TriangleMesh {
         BoundingBox { min, max }
     }
 
-    /// The mesh's enclosed volume, computed as the sum of signed tetrahedron volumes formed by
-    /// each triangle and the origin. Correct for a closed (watertight) mesh regardless of the
-    /// origin's position; used only to measure the *change* in volume before/after repair, so
-    /// an open mesh's "volume" here is just a consistent scalar to diff, not a physical claim.
-    pub fn signed_volume(&self) -> f64 {
+    /// The mesh's enclosed volume magnitude, computed from the sum of signed tetrahedron
+    /// volumes formed by each triangle and the origin, then made non-negative. Correct for a
+    /// closed (watertight) mesh regardless of the origin's position; used only to measure the
+    /// *change* in volume before/after repair, so an open mesh's "volume" here is just a
+    /// consistent scalar to diff, not a physical claim. Named `_magnitude`, not `signed_*`,
+    /// because the tetrahedron sum's sign (which would indicate winding/orientation) is
+    /// discarded below — callers must not rely on this ever being negative.
+    pub fn volume_magnitude(&self) -> f64 {
         let mut volume = 0.0_f64;
         for tri in &self.triangles {
             let a = self.vertices[tri[0] as usize];
@@ -132,8 +135,8 @@ mod tests {
     }
 
     #[test]
-    fn test_signed_volume_of_unit_cube_is_one() {
-        let volume = unit_cube().signed_volume();
+    fn test_volume_magnitude_of_unit_cube_is_one() {
+        let volume = unit_cube().volume_magnitude();
         assert!((volume - 1.0).abs() < 1e-4, "expected ~1.0, got {volume}");
     }
 }

@@ -5,11 +5,15 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StlError {
     Io(String),
     Malformed(String),
+    /// The caller's cancellation flag was set while this parse was still running (TOR-01-1Dpr8YH
+    /// — a cancelled import must actually stop doing work, not just have the UI stop watching).
+    Cancelled,
 }
 
 impl std::fmt::Display for StlError {
@@ -17,6 +21,7 @@ impl std::fmt::Display for StlError {
         match self {
             StlError::Io(e) => write!(f, "I/O error: {e}"),
             StlError::Malformed(e) => write!(f, "malformed STL: {e}"),
+            StlError::Cancelled => write!(f, "import was cancelled"),
         }
     }
 }
@@ -24,15 +29,30 @@ impl std::fmt::Display for StlError {
 /// Parses a binary or ASCII STL file into a `TriangleMesh`, welding duplicate vertex positions
 /// so shared edges are detectable by the watertight check.
 pub fn parse(path: &Path) -> Result<TriangleMesh, StlError> {
+    parse_cancelable(path, &AtomicBool::new(false))
+}
+
+/// Same as `parse`, but checks `cancelled` periodically while walking the file's triangles and
+/// bails out with `StlError::Cancelled` as soon as it's set — so a caller running this on a
+/// background thread can make a "Cancel" button actually stop the work, not just stop watching
+/// for its result.
+pub fn parse_cancelable(path: &Path, cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
     let bytes = std::fs::read(path).map_err(|e| StlError::Io(e.to_string()))?;
-    parse_bytes(&bytes)
+    parse_bytes_cancelable(&bytes, cancelled)
 }
 
 pub fn parse_bytes(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
+    parse_bytes_cancelable(bytes, &AtomicBool::new(false))
+}
+
+pub fn parse_bytes_cancelable(
+    bytes: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<TriangleMesh, StlError> {
     if is_binary_stl(bytes) {
-        parse_binary(bytes)
+        parse_binary(bytes, cancelled)
     } else {
-        parse_ascii(bytes)
+        parse_ascii(bytes, cancelled)
     }
 }
 
@@ -44,16 +64,24 @@ fn is_binary_stl(bytes: &[u8]) -> bool {
     if bytes.len() < 84 {
         return false;
     }
-    let starts_with_solid = bytes[..5.min(bytes.len())].eq_ignore_ascii_case(b"solid");
     let triangle_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
-    let expected_len = 84 + triangle_count * 50;
-    if expected_len == bytes.len() {
+    let expected_len = triangle_count
+        .checked_mul(50)
+        .and_then(|n| n.checked_add(84));
+    if expected_len == Some(bytes.len()) {
         return true;
     }
-    !starts_with_solid
+    // The declared triangle count doesn't exactly account for the file's length (e.g. the file
+    // was truncated or padded). A binary STL's 80-byte header is free-form text and can
+    // coincidentally start with "solid" too, so that alone isn't enough to route it to the
+    // ASCII parser — doing so would feed binary bytes to a UTF-8 line reader and surface a
+    // confusing "invalid UTF-8" error instead of a binary-specific one. Only treat it as ASCII
+    // when the whole file is both introduced by "solid" and valid UTF-8 text.
+    let starts_with_solid = bytes[..5.min(bytes.len())].eq_ignore_ascii_case(b"solid");
+    !(starts_with_solid && std::str::from_utf8(bytes).is_ok())
 }
 
-fn parse_binary(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
+fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
     let mut cursor = std::io::Cursor::new(&bytes[80..]);
     let triangle_count = cursor
         .read_u32::<LittleEndian>()
@@ -71,12 +99,22 @@ fn parse_binary(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
             "triangle count does not fit in the file's remaining bytes".to_string(),
         ));
     }
+    if triangle_count == 0 {
+        return Err(StlError::Malformed(
+            "no triangles found in binary STL".to_string(),
+        ));
+    }
 
     let mut vertices: Vec<[f32; 3]> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(triangle_count as usize);
     let mut index_of: HashMap<[u32; 3], u32> = HashMap::new();
 
-    for _ in 0..triangle_count {
+    for i in 0..triangle_count {
+        // Checked once per triangle (not per byte) so a cancel lands promptly on a
+        // multi-million-triangle file without adding measurable overhead to the parse.
+        if i.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
+            return Err(StlError::Cancelled);
+        }
         // Skip the facet normal (3 f32).
         for _ in 0..3 {
             cursor
@@ -106,14 +144,17 @@ fn parse_binary(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
     })
 }
 
-fn parse_ascii(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
+fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
     let reader = BufReader::new(bytes);
     let mut vertices: Vec<[f32; 3]> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
     let mut index_of: HashMap<[u32; 3], u32> = HashMap::new();
     let mut current: Vec<u32> = Vec::new();
 
-    for line in reader.lines() {
+    for (line_no, line) in reader.lines().enumerate() {
+        if line_no.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
+            return Err(StlError::Cancelled);
+        }
         let line = line.map_err(|e| StlError::Io(e.to_string()))?;
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("vertex") {
@@ -136,9 +177,13 @@ fn parse_ascii(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
             );
             current.push(idx);
         } else if trimmed.starts_with("endfacet") {
-            if current.len() == 3 {
-                triangles.push([current[0], current[1], current[2]]);
+            if current.len() != 3 {
+                return Err(StlError::Malformed(format!(
+                    "facet had {} vertices, expected 3",
+                    current.len()
+                )));
             }
+            triangles.push([current[0], current[1], current[2]]);
             current.clear();
         }
     }
@@ -263,6 +308,94 @@ endsolid tetra
         assert!(is_binary_stl(&bytes));
         let result = parse_bytes(&bytes);
         assert!(matches!(result, Err(StlError::Malformed(_))));
+    }
+
+    /// A binary STL declaring zero triangles must be rejected like an empty ASCII file is,
+    /// rather than succeeding with an empty mesh whose bounding box is NaN/Infinity.
+    #[test]
+    fn test_binary_stl_with_zero_triangles_is_rejected() {
+        let mut bytes = vec![0u8; 80]; // header, all zero
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 triangles
+        assert!(is_binary_stl(&bytes));
+        let result = parse_bytes(&bytes);
+        assert!(matches!(result, Err(StlError::Malformed(_))));
+    }
+
+    /// A facet block with the wrong number of `vertex` lines must be rejected, not silently
+    /// dropped — otherwise a corrupt ASCII STL imports with a triangle count that silently
+    /// doesn't match the source file, with no warning to the user.
+    #[test]
+    fn test_ascii_facet_with_wrong_vertex_count_is_rejected() {
+        let bad = "\
+solid bad
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 1 0 0
+    endloop
+  endfacet
+endsolid bad
+";
+        let result = parse_bytes(bad.as_bytes());
+        assert!(matches!(result, Err(StlError::Malformed(_))));
+    }
+
+    /// A binary STL whose header happens to start with "solid" but whose declared triangle
+    /// count doesn't match the file's length (e.g. truncated) must not be routed to the ASCII
+    /// parser just because of that header text — it isn't valid UTF-8, so it stays binary and
+    /// fails with a binary-specific error instead of a confusing "invalid UTF-8" one.
+    #[test]
+    fn test_truncated_binary_stl_with_solid_header_stays_binary() {
+        // Header starts with "solid" (text a real exporter might write) but contains a raw
+        // 0xFF byte right after, which is never valid UTF-8 on its own.
+        let mut bytes = vec![0u8; 80];
+        bytes[0..5].copy_from_slice(b"solid");
+        bytes[5] = 0xFF;
+        // Declare 10 triangles (needs 84 + 500 = 584 bytes) but only provide a handful more —
+        // length mismatch forces the non-length branch of is_binary_stl to decide.
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 20]); // far short of the 500 bytes 10 triangles need
+
+        assert!(
+            is_binary_stl(&bytes),
+            "a non-UTF-8 header starting with \"solid\" must still be classified as binary"
+        );
+        let result = parse_bytes(&bytes);
+        assert!(
+            matches!(result, Err(StlError::Malformed(_))),
+            "expected a binary-specific malformed error, got {result:?}"
+        );
+    }
+
+    /// A parse whose cancellation flag is already set must stop almost immediately with
+    /// `StlError::Cancelled`, not run to completion — this is what makes the UI's Cancel
+    /// button during import actually stop the background work, not just stop watching it.
+    #[test]
+    fn test_parse_binary_stops_when_cancelled() {
+        let mut bytes = vec![0u8; 80];
+        let triangle_count: u32 = 50_000;
+        bytes.extend_from_slice(&triangle_count.to_le_bytes());
+        bytes.resize(bytes.len() + triangle_count as usize * 50, 0u8);
+
+        let cancelled = AtomicBool::new(true);
+        let result = parse_bytes_cancelable(&bytes, &cancelled);
+        assert_eq!(result, Err(StlError::Cancelled));
+    }
+
+    #[test]
+    fn test_parse_ascii_stops_when_cancelled() {
+        let mut big = String::from("solid big\n");
+        for _ in 0..20_000 {
+            big.push_str(
+                "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n\
+                 endloop\nendfacet\n",
+            );
+        }
+        big.push_str("endsolid big\n");
+
+        let cancelled = AtomicBool::new(true);
+        let result = parse_bytes_cancelable(big.as_bytes(), &cancelled);
+        assert_eq!(result, Err(StlError::Cancelled));
     }
 
     /// TOR-01-C1IHBpC: the importer's supported-extension check rejects anything but `.stl`.

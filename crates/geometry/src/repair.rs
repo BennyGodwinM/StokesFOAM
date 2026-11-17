@@ -13,9 +13,19 @@ pub struct RepairReport {
 }
 
 impl RepairReport {
+    /// Percent change between `volume_before` and `volume_after`. When `volume_before` is zero
+    /// (plausible for a mesh that was never watertight — the signed-tetrahedron-sum trick is
+    /// only guaranteed meaningful for a closed mesh, so several open sheets can cancel out to
+    /// ~0), a relative percentage is undefined; this reports `0.0` only if `volume_after` is
+    /// also zero (no change happened) and `f64::INFINITY` otherwise, rather than silently
+    /// claiming "0% change" when the volume may have grown from nothing to something.
     pub fn volume_change_percent(&self) -> f64 {
         if self.volume_before == 0.0 {
-            0.0
+            if self.volume_after == 0.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
         } else {
             ((self.volume_after - self.volume_before) / self.volume_before).abs() * 100.0
         }
@@ -25,7 +35,15 @@ impl RepairReport {
 /// Closes one open-edge loop by fan-triangulating it from its first vertex — valid for a
 /// roughly planar or convex hole (the common case for a small injected hole); appends the new
 /// triangles to the mesh in place.
+///
+/// A loop that isn't `closed` (the watertight walk stopped at a non-manifold junction instead
+/// of tracing a full ring) is not a safe shape to fan-triangulate — fanning a partial chain
+/// would connect vertices that don't actually bound one hole. Such loops are left untouched and
+/// still count against `remaining_open_loops` after repair.
 pub fn close_loop(mesh: &mut TriangleMesh, loop_: &OpenEdgeLoop) {
+    if !loop_.closed {
+        return;
+    }
     let verts = &loop_.vertices;
     if verts.len() < 3 {
         return;
@@ -40,15 +58,15 @@ pub fn close_loop(mesh: &mut TriangleMesh, loop_: &OpenEdgeLoop) {
 /// Re-runs the watertight check afterward so `remaining_open_loops` reflects reality rather
 /// than an assumption that fan triangulation always succeeds.
 pub fn repair(mesh: &mut TriangleMesh) -> RepairReport {
-    let volume_before = mesh.signed_volume();
+    let volume_before = mesh.volume_magnitude();
     let loops = open_edge_loops(mesh);
-    let loops_fixed = loops.len();
+    let loops_fixed = loops.iter().filter(|l| l.closed).count();
 
     for loop_ in &loops {
         close_loop(mesh, loop_);
     }
 
-    let volume_after = mesh.signed_volume();
+    let volume_after = mesh.volume_magnitude();
     let remaining_open_loops = open_edge_loops(mesh).len();
 
     RepairReport {
@@ -117,6 +135,66 @@ mod tests {
             "expected volume change < 0.1%, got {}",
             report.volume_change_percent()
         );
+    }
+
+    /// Two holes sharing one vertex (a non-manifold junction) must not be fan-triangulated as
+    /// if they were one ring: repair() must leave them open rather than silently splicing and
+    /// closing them into corrupted geometry.
+    #[test]
+    fn test_repair_does_not_splice_holes_sharing_a_junction_vertex() {
+        let vertices = vec![
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [1.0, 1.0, 0.0], // 2 (shared junction)
+            [2.0, 1.0, 0.0], // 3
+            [2.0, 2.0, 0.0], // 4
+        ];
+        let triangles = vec![[0, 1, 2], [2, 3, 4]];
+        let mut mesh = TriangleMesh {
+            vertices,
+            triangles,
+        };
+        let triangle_count_before = mesh.triangles.len();
+
+        let report = repair(&mut mesh);
+
+        assert_eq!(
+            report.loops_fixed, 0,
+            "a junction-spanning chain must not be counted as a safely-closed loop"
+        );
+        assert!(
+            report.remaining_open_loops > 0,
+            "the junction's edges must still be reported open, not silently closed"
+        );
+        assert_eq!(
+            mesh.triangles.len(),
+            triangle_count_before,
+            "no fan-triangulated triangles should have been added for an unclosed chain"
+        );
+    }
+
+    /// When `volume_before` is zero but `volume_after` is not, the percent change must not be
+    /// masked as 0% — that would hide a real volume change from the user.
+    #[test]
+    fn test_volume_change_percent_does_not_mask_change_from_zero_before() {
+        let report = RepairReport {
+            loops_fixed: 1,
+            volume_before: 0.0,
+            volume_after: 2.5,
+            remaining_open_loops: 0,
+        };
+        assert!(report.volume_change_percent().is_infinite());
+    }
+
+    #[test]
+    fn test_volume_change_percent_is_zero_when_both_volumes_are_zero() {
+        let report = RepairReport {
+            loops_fixed: 0,
+            volume_before: 0.0,
+            volume_after: 0.0,
+            remaining_open_loops: 0,
+        };
+        assert_eq!(report.volume_change_percent(), 0.0);
     }
 
     #[test]

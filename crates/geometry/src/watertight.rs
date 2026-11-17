@@ -5,9 +5,14 @@ use crate::mesh::TriangleMesh;
 use std::collections::HashMap;
 
 /// One open-edge loop: the ordered vertex indices walking its boundary.
+///
+/// `closed` is `false` when the walk had to stop at a non-manifold junction vertex (shared by
+/// more than two boundary edges) before it could trace a full ring back to its start — the
+/// vertex list is then a partial chain, not a hole repair can safely fan-triangulate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenEdgeLoop {
     pub vertices: Vec<u32>,
+    pub closed: bool,
 }
 
 fn edge_key(a: u32, b: u32) -> (u32, u32) {
@@ -52,6 +57,14 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
     }
     let mut cursor: HashMap<u32, usize> = HashMap::new();
 
+    // A simple hole's boundary touches exactly two boundary edges at every vertex. A vertex
+    // touched by more than two (or by one) is a non-manifold junction — e.g. two separate holes
+    // that happen to share one corner vertex — where pure connectivity can't say which edge
+    // continues which loop. Walking through such a vertex by picking an arbitrary unconsumed
+    // edge would splice unrelated loops together and silently hand repair() a bogus ring to
+    // fan-triangulate. `degree` lets the walk stop at a junction instead of guessing.
+    let degree = |v: u32| -> usize { adjacency.get(&v).map(|e| e.len()).unwrap_or(0) };
+
     // Advances `vertex`'s cursor past any already-consumed edges and returns the next
     // unconsumed edge index touching it, or `None` if it has none left.
     fn next_unconsumed_edge(
@@ -89,25 +102,41 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
         consumed[start_idx] = true;
         let mut ordered = vec![start_a, start_b];
         let mut current = start_b;
+        let mut closed = false;
 
-        loop {
-            let next_idx = next_unconsumed_edge(current, &adjacency, &mut cursor, &consumed);
-            match next_idx {
-                Some(idx) => {
-                    consumed[idx] = true;
-                    let (a, b) = boundary_edges[idx];
-                    let next_vertex = if a == current { b } else { a };
-                    if next_vertex == start_a {
-                        break; // loop closed
+        // Only extend past the seed edge while both of its own endpoints are simple
+        // (degree-2) vertices — a seed edge touching a junction is recorded as its own
+        // short, unclosed loop rather than guessed at.
+        if degree(start_a) == 2 && degree(start_b) == 2 {
+            loop {
+                let next_idx = next_unconsumed_edge(current, &adjacency, &mut cursor, &consumed);
+                match next_idx {
+                    Some(idx) => {
+                        consumed[idx] = true;
+                        let (a, b) = boundary_edges[idx];
+                        let next_vertex = if a == current { b } else { a };
+                        if next_vertex == start_a {
+                            closed = true;
+                            break; // loop closed
+                        }
+                        if degree(next_vertex) != 2 {
+                            // Stepping onto `next_vertex` would mean continuing the walk
+                            // through a junction shared with another loop — stop here
+                            // instead of picking one of its edges arbitrarily.
+                            break;
+                        }
+                        ordered.push(next_vertex);
+                        current = next_vertex;
                     }
-                    ordered.push(next_vertex);
-                    current = next_vertex;
+                    None => break, // open chain (shouldn't happen for a simple hole) — stop here
                 }
-                None => break, // open chain (shouldn't happen for a simple hole) — stop here
             }
         }
 
-        loops.push(OpenEdgeLoop { vertices: ordered });
+        loops.push(OpenEdgeLoop {
+            vertices: ordered,
+            closed,
+        });
     }
 
     loops
@@ -169,5 +198,53 @@ mod tests {
             "expected 5 open-edge loops, got {}",
             loops.len()
         );
+    }
+
+    /// Two holes that share exactly one corner vertex must not be spliced into one bogus loop.
+    /// The shared vertex has 4 boundary edges touching it (a non-manifold junction), so the walk
+    /// must stop there rather than guessing which hole continues. `boundary_edges`' own order
+    /// comes from draining a `HashMap` (unspecified between runs), so this asserts only the
+    /// invariants that must hold regardless of that order, not an exact loop count/partition.
+    #[test]
+    fn test_two_holes_sharing_a_vertex_are_not_spliced_into_one_loop() {
+        let vertices = vec![
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [0.0, 1.0, 0.0], // 2 (unused corner of triangle A's hole)
+            [1.0, 1.0, 0.0], // 3 (shared junction)
+            [2.0, 1.0, 0.0], // 4
+            [2.0, 2.0, 0.0], // 5 (unused corner of triangle B's hole)
+        ];
+        // Two single-triangle "sheets" (not a closed solid) that touch only at vertex 3 — every
+        // edge of both triangles is a boundary edge, and vertex 3 has 4 of them.
+        let triangles = vec![[0, 1, 3], [3, 4, 5]];
+        let mesh = TriangleMesh {
+            vertices,
+            triangles,
+        };
+
+        let loops = open_edge_loops(&mesh);
+
+        // The two triangles can never be walked into a single loop that crosses vertex 3: at
+        // least the "far" vertices of each triangle (1 and 4, each two steps from the junction)
+        // must end up in different loop entries.
+        let loop_of =
+            |v: u32| -> Option<usize> { loops.iter().position(|l| l.vertices.contains(&v)) };
+        assert_ne!(
+            loop_of(1),
+            loop_of(4),
+            "vertices from the two different triangles ended up in the same loop: {:?}",
+            loops
+        );
+        // Nothing closed into a usable ring — a closed loop here would mean repair fan-
+        // triangulates a chain that crossed the junction, silently corrupting the mesh.
+        for loop_ in &loops {
+            assert!(
+                !loop_.closed,
+                "a loop touching the shared junction closed, which can only happen by \
+                 incorrectly walking through it: {:?}",
+                loop_
+            );
+        }
     }
 }
