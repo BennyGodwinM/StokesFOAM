@@ -187,14 +187,14 @@ shortcut-shaped risk, not a saving (`crates/geometry/src/stl.rs`, `watertight.rs
 
 **Decision:** The native "Import Geometry…" file dialog filter is `("Geometry", ["stl", "step",
 "stp"])`, matching TOR-01-3pa5mhK. Only STL is parsed. A `.step` or `.stp` file (or any other
-extension) is rejected with the named error "Could not import this file: unsupported format. Choose
-an STL or STEP file." and a Retry action that reopens the import dialog.
+extension) is rejected with the named error "Could not import this file: unsupported format.
+Choose an STL file." and a Retry action that reopens the import dialog.
 
 **Rationale:** The filter follows the requirement's wording, so the dialog matches the spec. The
-rejection message is the TOR-01-C1IHBpC wording, and `ErrorBanner` carries the Retry action label
-so the user has a next step. This leaves a known mismatch: the message promises STEP support that
-does not exist until Phase 8a (see Known Issues). The filter is in `crates/app/src/gui.rs`
-(`geometry_import_filter`).
+rejection message is the TOR-01-fYqRRO5 wording (CR-9oIJVxO superseded TOR-01-C1IHBpC specifically
+to drop the earlier "Choose an STL or STEP file." text, which misled users into retrying a format
+that can't parse until Phase 8a), and `ErrorBanner` carries the Retry action label so the user has
+a next step. The filter is in `crates/app/src/gui.rs` (`geometry_import_filter`).
 
 ## 19. Patch Face Selection: Context Menu and Box-Select on a Top-Down Preview
 
@@ -256,10 +256,6 @@ cosmetic. The walking skeleton's Loading state had no real work behind it
 - **Headless run-script unmet (TOR-01-wCJb3Tc, TOR-01-3Vko3rn):** `run-script` writes no results
   to stdout and prints "not yet implemented" with exit 1. The error text reads "sweep file ... was
   not read" rather than the "not found" wording. Both are owned by Epic YptOlU9.
-- **STEP message promises unsupported format (TOR-01-C1IHBpC):** the mandated text tells users to
-  choose an STL or STEP file, and the dialog offers `.step`/`.stp`, but STEP parsing is Phase 8a.
-  A STEP file is rejected with that message. Settle the wording with
-  `/peak-workflow:capture-requirements TOR-01-C1IHBpC`.
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
   winding, so non-planar or concave holes may close with inconsistent normals.
 - **Box-select is 2D only:** the box-select runs on the top-down (XY) preview and moves to the 3D
