@@ -6,6 +6,7 @@ members = [
     "crates/stub-backend",
     "crates/geometry",
     "crates/meshing",
+    "crates/project-store",
 ]
 
 [workspace.package]

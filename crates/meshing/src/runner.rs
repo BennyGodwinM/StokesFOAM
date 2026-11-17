@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wsl2_bridge::Backend;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MeshStage {
     BlockMesh,
     SnappyHexMesh,
@@ -36,7 +36,7 @@ pub fn log_from_stage(log_text: &str, stage: MeshStage) -> &str {
         .unwrap_or(log_text)
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MeshRunOutcome {
     /// `None` on success (every stage exited 0). `Some(stage)` names the first stage that
     /// failed; later stages never run.

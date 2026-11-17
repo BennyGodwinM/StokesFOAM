@@ -1,7 +1,7 @@
 # Epic l44GpCB: Reliability — Autosave, Crash Recovery, Project Integrity
 
 **Phase:** 3 — Reliability & Trust
-**Status:** Not Started
+**Status:** Implemented — 2026-11-17
 **Dependencies:** Epic mVeMcNZ (walking skeleton — project file format, Geometry Workspace to edit and crash-test against)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-12

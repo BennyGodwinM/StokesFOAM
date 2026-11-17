@@ -1,8 +1,10 @@
 //! The application shell: window chrome, native menu bar, workflow bar, docking layout, and
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
 
+use crate::project_state::ProjectState;
 use crate::screens::geometry_workspace::{
-    new_project_open_button_id, GeometryWorkspace, ScreenState, MIN_WINDOW_SIZE, RETRY_LABEL,
+    new_project_open_button_id, GeometryWorkspace, RecoverChoice, ScreenState, MIN_WINDOW_SIZE,
+    RETRY_LABEL,
 };
 use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
 use crate::single_instance;
@@ -12,6 +14,7 @@ use crate::widgets::error_banner::ErrorBanner;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use muda::{accelerator::Accelerator, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
@@ -69,6 +72,10 @@ struct PersistedState {
     window_size: Option<(f32, f32)>,
     maximized: bool,
     active_tab: usize,
+    /// TOR-08-9pSr1Ek: the project directory/name open at last exit — relaunch checks this
+    /// path's lock file to tell a clean shutdown from an unclean one.
+    last_project_dir: Option<PathBuf>,
+    last_project_name: Option<String>,
 }
 
 const STORAGE_KEY: &str = "stokesfoam-window-state";
@@ -80,9 +87,18 @@ struct StokesFoamApp {
     mesh: MeshWorkspace,
     viewport: MeshViewport,
     show_about: bool,
-    undo_stack: Vec<UndoableAction>,
-    redo_stack: Vec<UndoableAction>,
+    /// TOR-08-DCa18VD: the real undo/redo stack, replacing the walking skeleton's demo
+    /// `UndoableAction` enum — every state-changing action pushes a `ProjectState` snapshot.
+    undo: project_store::undo::UndoStack<ProjectState>,
     reduced_motion: bool,
+    /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: the open project's directory/name (the dir doubles as
+    /// where the lock file, recovery segments, and `<name>.stokesfoam.json` all live), and when
+    /// autosave last ran.
+    open_project_dir: Option<PathBuf>,
+    open_project_name: Option<String>,
+    last_autosave: Instant,
+    recovery_generation: project_store::autosave::Generation,
+    recovery_banner: Option<ErrorBanner>,
     _instance_guard: single_instance::InstanceGuard,
     native_menu: Menu,
     native_menu_attached: bool,
@@ -136,13 +152,6 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
     }
 }
 
-/// A minimal demo undo action, proving the accelerator-to-action wiring mechanically ahead of
-/// the real `crates/change-history` crate (Epic notBBDU). See TOR-01-i2wX5oD.
-#[derive(Clone, Copy)]
-enum UndoableAction {
-    OpenedNewProjectDialog,
-}
-
 impl StokesFoamApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
@@ -160,16 +169,43 @@ impl StokesFoamApp {
 
         let (native_menu, about_item) = build_native_menu();
 
+        // TOR-08-9pSr1Ek: the last project's lock file is still present only if the previous
+        // run never reached a clean `on_exit` (force-kill, crash, power cut) — show the real
+        // "Recover Project?" dialog, wired for the first time (the walking skeleton only ever
+        // built it as a demo nothing triggered).
+        let mut recover_dialog_open = false;
+        let mut open_project_dir = None;
+        let mut open_project_name = None;
+        if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
+        {
+            let project_path = dir.join(format!("{name}.stokesfoam.json"));
+            if project_store::lock::was_unclean_shutdown(&project_path) {
+                recover_dialog_open = true;
+            }
+            open_project_dir = Some(dir.clone());
+            open_project_name = Some(name.clone());
+        }
+
+        let geometry = GeometryWorkspace {
+            recover_dialog_open,
+            recover_needs_initial_focus: true,
+            ..GeometryWorkspace::default()
+        };
+
         Self {
             mode,
             active_tab: persisted.active_tab,
-            geometry: GeometryWorkspace::default(),
+            geometry,
             mesh: MeshWorkspace::default(),
             viewport: MeshViewport::new(),
             show_about: false,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo: project_store::undo::UndoStack::new(),
             reduced_motion: detect_reduced_motion(),
+            open_project_dir,
+            open_project_name,
+            last_autosave: Instant::now(),
+            recovery_generation: project_store::autosave::Generation::A,
+            recovery_banner: None,
             _instance_guard: instance_guard,
             native_menu,
             native_menu_attached: false,
@@ -223,21 +259,90 @@ impl StokesFoamApp {
         self.native_menu_attached = true;
     }
 
-    fn do_undo(&mut self) {
-        if let Some(action) = self.undo_stack.pop() {
-            match action {
-                UndoableAction::OpenedNewProjectDialog => {
-                    self.geometry.new_project_dialog_open = false;
-                }
+    /// TOR-08-DCa18VD: the live state both screens currently show, as a single comparable,
+    /// restorable snapshot.
+    fn current_project_state(&self) -> ProjectState {
+        ProjectState::capture(&self.geometry, &self.mesh)
+    }
+
+    /// Generic edit-detection: captures the state before `render`, runs it, and — if anything
+    /// actually changed — pushes the *pre*-edit snapshot onto the undo stack. This covers every
+    /// mutating action on either screen (patch naming, domain/refinement edits, a completed mesh
+    /// run, an override, …) with no per-action special-casing, since every one of them is
+    /// reflected in `ProjectState`.
+    fn with_undo_snapshot(&mut self, render: impl FnOnce(&mut Self)) {
+        let before = self.current_project_state();
+        render(self);
+        let after = self.current_project_state();
+        if after != before {
+            self.undo.push(before);
+            // TOR-08-YN7t1Kz: every edit that changes the project's state also saves it
+            // atomically — not just autosave's 30-second tick — so a deliberate Save-on-edit
+            // and a crash recovery never disagree about "the last edit."
+            if let (Some(dir), Some(name)) = (
+                self.open_project_dir.clone(),
+                self.open_project_name.clone(),
+            ) {
+                let path = dir.join(format!("{name}.stokesfoam.json"));
+                let _ = project_store::atomic_write::save_json(&path, &after);
             }
-            self.redo_stack.push(action);
+        }
+    }
+
+    fn do_undo(&mut self) {
+        let current = self.current_project_state();
+        if let Some(previous) = self.undo.undo(current) {
+            previous.apply(&mut self.geometry, &mut self.mesh);
+        }
+    }
+
+    fn do_redo(&mut self) {
+        let current = self.current_project_state();
+        if let Some(next) = self.undo.redo(current) {
+            next.apply(&mut self.geometry, &mut self.mesh);
         }
     }
 
     fn open_new_project_dialog(&mut self) {
         self.geometry.new_project_dialog_open = true;
-        self.undo_stack.push(UndoableAction::OpenedNewProjectDialog);
-        self.redo_stack.clear();
+    }
+
+    /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: registers `dir`/`name` as the open project (so autosave
+    /// and the next launch's crash check know where to look) and acquires its lock file.
+    fn open_project(&mut self, dir: PathBuf, name: String) {
+        let project_path = dir.join(format!("{name}.stokesfoam.json"));
+        let _ = project_store::lock::acquire_lock(&project_path);
+        self.open_project_dir = Some(dir);
+        self.open_project_name = Some(name);
+        self.last_autosave = Instant::now();
+    }
+
+    /// TOR-08-EV9wIAO: writes the current state to one of the two rotating recovery-segment
+    /// files when 30 seconds have elapsed — called once a frame; a no-op with no project open or
+    /// before the interval elapses, so it never interrupts the user.
+    fn maybe_autosave(&mut self) {
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return;
+        };
+        let now = Instant::now();
+        if !project_store::autosave::should_autosave(self.last_autosave, now) {
+            return;
+        }
+        self.last_autosave = now;
+        let state = self.current_project_state();
+        // Writes only the current generation, then flips — the other generation keeps last
+        // tick's state, which is exactly the older-but-valid fallback TOR-08-LkkHBWw's recovery
+        // needs if this tick's write is itself the corrupted one.
+        let _ = project_store::autosave::write_recovery_segment(
+            &dir,
+            &name,
+            &state,
+            self.recovery_generation,
+        );
+        self.recovery_generation = self.recovery_generation.next();
     }
 
     fn window_title(&self) -> String {
@@ -353,9 +458,21 @@ impl eframe::App for StokesFoamApp {
             window_size: self.window_size,
             maximized: self.maximized,
             active_tab: self.active_tab,
+            last_project_dir: self.open_project_dir.clone(),
+            last_project_name: self.open_project_name.clone(),
         };
         if let Ok(json) = serde_json::to_string(&persisted) {
             storage.set_string(STORAGE_KEY, json);
+        }
+    }
+
+    /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
+    /// removing the lock file here, rather than on open, is exactly what lets the *next* launch
+    /// tell a clean exit apart from an unclean one.
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
+            let project_path = dir.join(format!("{name}.stokesfoam.json"));
+            project_store::lock::release_lock(&project_path);
         }
     }
 
@@ -388,9 +505,15 @@ impl eframe::App for StokesFoamApp {
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Z) && i.modifiers.command {
-                self.do_undo();
+                if i.modifiers.shift {
+                    self.do_redo();
+                } else {
+                    self.do_undo();
+                }
             }
         });
+
+        self.maybe_autosave();
 
         egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
             // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
@@ -422,20 +545,25 @@ impl eframe::App for StokesFoamApp {
             });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(page_heading_for_tab(self.active_tab));
-            if self.active_tab == 0 {
-                let mut dock_state =
-                    std::mem::replace(&mut self.dock_state, DockState::new(vec![]));
-                DockArea::new(&mut dock_state)
-                    .show_inside(ui, &mut GeometryDockViewer { app: self });
-                self.dock_state = dock_state;
-            } else if self.active_tab == 1 {
-                let render_state = frame.wgpu_render_state().cloned();
-                self.render_mesh_workspace(ui, render_state.as_ref());
-            } else {
-                ui.label("This workflow area is built by a later epic.");
-            }
+        // TOR-08-DCa18VD: a single generic hook catches every mutating action on either screen
+        // (patch naming, domain/refinement edits, a completed mesh run, an override, …) without
+        // per-action special-casing — see `with_undo_snapshot`.
+        let active_tab = self.active_tab;
+        let wgpu_render_state = frame.wgpu_render_state().cloned();
+        self.with_undo_snapshot(|app| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading(page_heading_for_tab(active_tab));
+                if active_tab == 0 {
+                    let mut dock_state =
+                        std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
+                    DockArea::new(&mut dock_state).show_inside(ui, &mut GeometryDockViewer { app });
+                    app.dock_state = dock_state;
+                } else if active_tab == 1 {
+                    app.render_mesh_workspace(ui, wgpu_render_state.as_ref());
+                } else {
+                    ui.label("This workflow area is built by a later epic.");
+                }
+            });
         });
 
         if self.show_about {
@@ -655,7 +783,13 @@ impl StokesFoamApp {
         if new_project_button.clicked() {
             self.open_new_project_dialog();
         }
+        // TOR-08-YN7t1Kz: "Open Project…" is this epic's — nothing before it could reopen a
+        // saved project at all.
+        if ui.button("Open Project…").clicked() {
+            self.open_existing_project();
+        }
 
+        let had_project_before = self.geometry.project.is_some();
         if self.geometry.new_project_dialog_open {
             egui::Window::new("New Project")
                 .collapsible(false)
@@ -665,6 +799,22 @@ impl StokesFoamApp {
                         .render_new_project_dialog(ui, new_project_button_id);
                 });
         }
+        // The dialog calls `create_project_file` on itself; detecting the project's appearance
+        // here (rather than threading a callback through the dialog) is this screen's own
+        // generic "something changed" signal, the same one `with_undo_snapshot` uses.
+        if !had_project_before {
+            if let Some(project) = self.geometry.project.clone() {
+                let dir = GeometryWorkspace::default_project_dir();
+                self.open_project(dir.clone(), project.name.clone());
+                // `create_project_file` wrote a bare `project::Project` (name/units only) to
+                // this path; overwrite it with the full `ProjectState` immediately so the
+                // file's schema is `ProjectState` from the moment of creation onward, not just
+                // from the first later edit.
+                let path = dir.join(format!("{}.stokesfoam.json", project.name));
+                let state = self.current_project_state();
+                let _ = project_store::atomic_write::save_json(&path, &state);
+            }
+        }
 
         if self.geometry.recover_dialog_open {
             egui::Window::new("Recover Project?")
@@ -673,6 +823,70 @@ impl StokesFoamApp {
                 .show(ui.ctx(), |ui| {
                     self.geometry.render_recover_dialog(ui);
                 });
+        }
+        if let Some(choice) = self.geometry.recover_result.take() {
+            self.handle_recover_result(choice);
+        }
+        if let Some(banner) = self.recovery_banner.clone() {
+            if banner.ui(ui).clicked() {
+                self.recovery_banner = None;
+            }
+        }
+    }
+
+    /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: applies (or discards) the pending
+    /// recovery once the dialog closes, naming anything that couldn't be recovered.
+    fn handle_recover_result(&mut self, choice: RecoverChoice) {
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return;
+        };
+        let project_path = dir.join(format!("{name}.stokesfoam.json"));
+        match choice {
+            RecoverChoice::Discarded => {
+                project_store::lock::release_lock(&project_path);
+            }
+            RecoverChoice::Recovered => {
+                let outcome = project_store::autosave::recover::<ProjectState>(&dir, &name);
+                if let Some(state) = outcome.state {
+                    state.apply(&mut self.geometry, &mut self.mesh);
+                }
+                if let Some(unrecoverable) = outcome.unrecoverable {
+                    self.recovery_banner = Some(ErrorBanner::new(
+                        "Recovery was incomplete.",
+                        unrecoverable,
+                        "Dismiss",
+                    ));
+                }
+                self.open_project(dir, name);
+            }
+        }
+    }
+
+    /// TOR-08-YN7t1Kz: loads a previously-saved project file and restores both screens from it.
+    fn open_existing_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("StokesFOAM project", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(dir) = path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        let Some(name) = path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .and_then(|f| f.strip_suffix(".stokesfoam.json"))
+            .map(|n| n.to_string())
+        else {
+            return;
+        };
+        if let Ok(state) = project_store::atomic_write::load_json::<ProjectState>(&path) {
+            state.apply(&mut self.geometry, &mut self.mesh);
+            self.open_project(dir, name);
         }
     }
 }
@@ -776,6 +990,8 @@ mod tests {
             window_size: Some((1400.0, 900.0)),
             maximized: true,
             active_tab: 3,
+            last_project_dir: None,
+            last_project_name: None,
         };
         let json = serde_json::to_string(&original).expect("serialize");
         let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -859,24 +1075,27 @@ mod tests {
         );
     }
 
-    /// TOR-01-i2wX5oD (mechanism half): calls the real `StokesFoamApp::do_undo` — the exact
-    /// function `update()`'s Ctrl+Z handler calls — rather than duplicating its pop/match logic.
+    /// TOR-01-i2wX5oD / TOR-08-DCa18VD (mechanism half): calls the real
+    /// `StokesFoamApp::do_undo`/`do_redo` — the exact functions `update()`'s Ctrl+Z/Ctrl+Shift+Z
+    /// handlers call — against a real edit to `GeometryWorkspace`, exercising the generic
+    /// `ProjectState`-snapshot undo/redo this epic replaced the demo stack with.
     #[test]
-    fn test_accelerator_performs_undo() {
+    fn test_accelerator_performs_undo_and_redo() {
         let (native_menu, about_item) = build_native_menu();
         let mut app = StokesFoamApp {
             mode: Mode::Dark,
             active_tab: 0,
-            geometry: GeometryWorkspace {
-                new_project_dialog_open: true,
-                ..Default::default()
-            },
+            geometry: GeometryWorkspace::default(),
             mesh: MeshWorkspace::default(),
             viewport: MeshViewport::new(),
             show_about: false,
-            undo_stack: vec![UndoableAction::OpenedNewProjectDialog],
-            redo_stack: Vec::new(),
+            undo: project_store::undo::UndoStack::new(),
             reduced_motion: false,
+            open_project_dir: None,
+            open_project_name: None,
+            last_autosave: Instant::now(),
+            recovery_generation: project_store::autosave::Generation::A,
+            recovery_banner: None,
             _instance_guard: single_instance::acquire("stokesfoam-test-undo-lock"),
             native_menu,
             native_menu_attached: true,
@@ -888,11 +1107,23 @@ mod tests {
             pending_restore: None,
         };
 
-        app.do_undo();
+        app.with_undo_snapshot(|app| {
+            app.geometry.patches.name_patch(&[0], "inlet");
+        });
+        assert_eq!(app.geometry.patches.patches.len(), 1);
 
-        assert!(
-            !app.geometry.new_project_dialog_open,
-            "Ctrl+Z should close the dialog it opened"
+        app.do_undo();
+        assert_eq!(
+            app.geometry.patches.patches.len(),
+            0,
+            "Ctrl+Z should undo the patch-naming edit"
+        );
+
+        app.do_redo();
+        assert_eq!(
+            app.geometry.patches.patches.len(),
+            1,
+            "Ctrl+Shift+Z should redo it"
         );
     }
 

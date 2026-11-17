@@ -134,16 +134,17 @@ level-first lines are greppable and parse cleanly in automation. The first versi
 timestamp-first colorized line and was changed during rework (`crates/app/src/logging.rs`,
 `LevelFirstFormat`; TOR-01-p7EFKC0).
 
-## 13. Native Menu Uses Standard Roles; Undo Is Temporary
+## 13. Native Menu Uses Standard Roles; Undo Is Real as of Epic l44GpCB
 
 **Decision:** Edit menu items (Undo, Redo, Cut, Copy, Paste, Select All) use `muda`'s predefined
-roles so the OS handles them. Ctrl+Z is handled by `egui`'s key handling against a minimal
-in-memory demo undo stack, not the real change history.
+roles so the OS handles them. Ctrl+Z/Ctrl+Shift+Z are handled by `egui`'s key handling against a
+real `project_store::undo::UndoStack<ProjectState>` (Epic l44GpCB) — not the walking skeleton's
+original in-memory demo stack, which only ever remembered "opened the New Project dialog."
 
 **Rationale:** Predefined roles give standard behavior and accelerators for free (TOR-01-pjmjYL8,
-TOR-01-i2wX5oD). The real undo must be backed by the change-history log so that undo survives
-restarts and is auditable (PHY-35/36/38). That crate does not exist yet; the demo stack is a
-placeholder until Epic notBBDU replaces it.
+TOR-01-i2wX5oD). TOR-08-DCa18VD required exact state matching across 100 undo/100 redo steps, so
+the demo stack had to become real rather than stay a placeholder. It is a snapshot stack (full
+`ProjectState` clones), not a diff/patch scheme — see decision 27.
 
 ## 14. Layout Floor and Single Heading
 
@@ -222,19 +223,21 @@ chord definition is required by a future TOR. Interpreting lengths in the projec
 silent scale error between the entered value and the OpenFOAM case in meters
 (`crates/geometry/src/domain.rs`, `crates/app/src/project.rs`).
 
-## 21. Project File Is a Plain Write With Validated Names, Not Yet Atomic or Autosaved
+## 21. Project File Writes Are Atomic and Autosaved as of Epic l44GpCB
 
-**Decision:** `project::create()` writes `<name>.stokesfoam.json` directly with `serde_json`. Before
-writing, `project::name_problem` rejects an empty name, path separators and other reserved characters,
-control characters, and a trailing period, and the New Project dialog shows the problem next to the
-name field. There is no atomic
-write, autosave, or crash recovery yet.
+**Decision:** `project::create()` still validates the name (`project::name_problem` rejects an
+empty name, path separators and other reserved characters, control characters, and a trailing
+period) before anything is written. What changes in Epic l44GpCB: the moment a project exists,
+`gui.rs` immediately overwrites that same path with a full `project_state::ProjectState` via
+`project_store::atomic_write::save_json` (write-temp-then-rename, never a partial file), every
+edit re-saves atomically the same way, and a 30-second autosave plus crash recovery exist on top
+(see decisions 28–30).
 
-**Rationale:** The project name becomes part of a file path, so an unchecked name allows path
-traversal (CLAUDE.md Security Baseline). TOR-01-SSU1p1F requires a project file with the chosen name
-after "Create." The atomic-write, autosave, and crash-recovery machinery is Epic l44GpCB's
-(Reliability, Not Started) and will wrap this file format later
-(`crates/app/src/project.rs`).
+**Rationale:** The project name becoming part of a file path is still why `name_problem` exists
+(CLAUDE.md Security Baseline). TOR-01-SSU1p1F only ever required a project file to exist after
+"Create" — this epic's own anchors (TOR-08-4IgNFBl, TOR-08-YN7t1Kz) are what actually require the
+write to be crash-atomic and the file's schema to be the full, reopenable project state rather
+than just `{name, units}`.
 
 ## 22. Geometry Import Runs on a Background Thread
 
@@ -309,6 +312,59 @@ this epic — building it here would create a backwards dependency. This matches
 already-stated Storage convention ("a JSON/TOML change-history log", PHY-35/PRJ-01); Epic
 notBBDU reads and extends this same file rather than replacing it.
 
+## 27. `crates/project-store` Is Generic Over the Caller's State Type
+
+**Decision:** `crates/project-store` (atomic writes, autosave, lock detection, undo/redo,
+run-locking) takes no dependency on `crates/app`, `geometry`, or `meshing` — every function is
+generic over `T: Serialize`/`DeserializeOwned`/`Clone`. The actual `ProjectState` composite type
+(naming `app::project::Project` and the two screens directly) is defined in
+`crates/app/src/project_state.rs` instead.
+
+**Rationale:** The epic's original plan sketched `ProjectState` living inside `project-store`
+itself, but that type needs `app::project::Project` — which would make `project-store` depend on
+`app`, while `app` also needs to depend on `project-store` for the primitives. A generic
+reliability crate with no domain or app-specific types avoids the cycle outright and is the more
+reusable shape regardless (any future state type gets atomic writes/autosave/undo for free).
+
+## 28. Undo/Redo Detection Is One Generic Frame-Level Hook, Not Per-Action Wiring
+
+**Decision:** `StokesFoamApp::with_undo_snapshot` captures `ProjectState` immediately before and
+after rendering the active screen each frame; if the two differ, it pushes the *before* snapshot
+onto `undo: UndoStack<ProjectState>` and atomically re-saves the project. Individual actions
+(patch naming, domain/refinement edits, a completed mesh run, an override, …) do not each call
+`undo.push` themselves.
+
+**Rationale:** Most of those mutations happen inside `GeometryWorkspace`/`MeshWorkspace`'s own
+`render_populated_state` methods, which `gui.rs` calls with no per-mutation callback. Rather than
+threading a "something changed" signal out of every widget method, comparing the whole
+`ProjectState` before/after (cheap at this project's scale) catches every one of them uniformly,
+correctly, and with no risk of a newly-added action forgetting to call `push`.
+
+## 29. Crash Detection Is a Lock File; Recovery Is Two Rotating Autosave Segments
+
+**Decision:** Opening a project creates `<name>.lock`; it is removed only in `eframe::App::on_exit`
+(called on a clean shutdown only — never on a force-kill or power cut), so its presence at the
+next launch means the previous run didn't exit cleanly. Autosave writes the full `ProjectState`
+to one of two alternating files, `<name>.recovery-a.json` / `<name>.recovery-b.json`, each tick —
+never both at once — so the *other* file always still holds the previous tick's state if the
+newest one is corrupted.
+
+**Rationale:** This is the simplest mechanism that satisfies all of TOR-08-9pSr1Ek (detection),
+TOR-08-jXiRL4l (losing at most one 30s interval, under the 60s bound), and TOR-08-LkkHBWw (a
+named fallback when the latest segment is unreadable) without incremental diffs or a database.
+
+## 30. Run Locking Ships as a Data Primitive With No Run Control Screen
+
+**Decision:** `project_store::run_lock::Run { id, locked }` with `attempt_rerun`/`attempt_delete`
+is the entirety of TOR-08-HqCeiax's implementation — no run list, no Run Control screen, no real
+solver-run content.
+
+**Rationale:** Raised via the Deferral gate during planning: no run/solver-execution model exists
+anywhere (Run Control & Monitoring is Epic YptOlU9's, not a dependency of this epic), but this
+epic's own Key Components already named "run locking" as in scope, and the TOR's Then clause
+("the action should be refused... the reason... shown") needs no screen to be satisfiable.
+Epic YptOlU9 attaches real content to this same `Run` type later.
+
 ---
 
 ## Known Issues and Deferred Work
@@ -322,8 +378,20 @@ notBBDU reads and extends this same file rather than replacing it.
   top-down preview. A real 3D viewport now exists (Mesh Workspace's `MeshViewport`, Epic
   REIorbV) — moving box-select onto it is still unbuilt, not blocked on a missing viewport
   anymore.
-- **Undo is a demo stack:** Ctrl+Z works against an in-memory stack, not `crates/change-history`
-  (Epic notBBDU).
+- **Undo/redo snapshot detection is frame-level, not instantaneous mid-frame:** a mutation is
+  only pushed to the undo stack once the frame that caused it finishes rendering — no TOR
+  requires finer granularity, but it means two unrelated edits in the same frame (not reachable
+  through the real UI, which only processes one click per frame) would collapse into one undo
+  step.
+- **"Save and reopen with zero differences" (TOR-08-YN7t1Kz) scopes to editable project state,
+  not the change-history log:** `ProjectState` covers the geometry and mesh screens' own state;
+  the separate `<name>.history.jsonl` audit trail (Epic REIorbV's `change_log.rs`) is
+  intentionally not part of the save/reopen comparison — it is an append-only log, not editable
+  state to round-trip.
+- **No literal OS-level crash test:** TOR-08-4IgNFBl's "1,000 simulated power cuts" and
+  TOR-08-9pSr1Ek/jXiRL4l's "force-stopped" are tested by exercising the atomic-write and
+  recovery-segment primitives directly (a structural proof, not a sampled one) — a real
+  Task-Manager "End Task" test is a manual verification step, not a fast unit test.
 - **The 3D viewport has no depth testing:** the paint callback draws into `egui`'s own shared,
   color-only render pass, which has no depth attachment to give a depth-testing pipeline. A
   concave or self-occluding mesh may show triangles in submission order rather than true

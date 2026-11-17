@@ -1,7 +1,7 @@
 //! The shared triangle-mesh representation every geometry operation (import, watertight check,
 //! repair, patches, domain sizing) reads and writes.
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TriangleMesh {
     pub vertices: Vec<[f32; 3]>,
     /// Each triangle is three indices into `vertices`.
