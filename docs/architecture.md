@@ -1,9 +1,9 @@
 # StokesFOAM — Architecture Document
 
-> **Note:** Refreshed 2026-11-13 after Epic 5SBgt9C (Geometry Import & Preparation) completed, on
-> top of Epic mVeMcNZ (Walking Skeleton). Sections that
-> describe unbuilt epics are marked *(planned)* or *(to be completed during implementation)*.
-> Run `/peak-workflow:refresh-docs` after completing further epics.
+> **Note:** Refreshed 2026-11-17 after Epic REIorbV (Mesh Generation & Quality Gate) completed, on
+> top of Epic 5SBgt9C (Geometry Import & Preparation) and Epic mVeMcNZ (Walking Skeleton).
+> Sections that describe unbuilt epics are marked *(planned)* or *(to be completed during
+> implementation)*. Run `/peak-workflow:refresh-docs` after completing further epics.
 
 ---
 
@@ -15,12 +15,16 @@ with no manual OpenFOAM dictionary editing. It is a single-machine desktop appli
 drives OpenFOAM (v2406 and OpenFOAM 11) as an external process inside WSL2, with a stub backend
 standing in for the real solver during fast tests.
 
-The built system is the application shell, the CLI entry point, the backend interface with its
-stub, the theme system, the native geometry crate, and the Geometry Workspace (S-01) screen. The
-Geometry Workspace imports ASCII and binary STL files, runs a watertight check and open-loop
-repair, names patches from selected faces, sizes a domain box, and adds refinement boxes. The New
-Project dialog writes a validated project file. Solver integration, meshing, case setup, run
-control, and post-processing are not yet built.
+The built system is the application shell, the CLI entry point, the backend interface, the theme
+system, the native geometry crate, the native meshing crate, a minimal real 3D viewport, and the
+Geometry Workspace (S-01) and Mesh Workspace (S-02) screens. The Geometry Workspace imports ASCII
+and binary STL files, runs a watertight check and open-loop repair, names patches from selected
+faces, sizes a domain box, and adds refinement boxes. The Mesh Workspace writes a minimal OpenFOAM
+case, runs `blockMesh` then `snappyHexMesh` then `checkMesh` with progress and cancel, shows a
+mesh-quality check table that highlights failed cells in the 3D viewport, offers a documented
+suggested fix, and gates the Case Setup workflow-bar tab behind every check passing or a justified
+override recorded in a change-history log. The New Project dialog writes a validated project file.
+Case setup, run control, and post-processing are not yet built.
 
 ---
 
@@ -28,17 +32,18 @@ control, and post-processing are not yet built.
 
 | Layer | Technology | Status | Purpose |
 | --- | --- | --- | --- |
-| Application & job orchestration | Rust | Built (shell); `rayon` planned | GUI logic, project/case model, run queue, change history |
-| WSL2 bridge | Rust (`crates/wsl2-bridge`) | Built (spawn only) | Spawns processes via `wsl.exe`; stub backend implements the same trait |
-| Geometry core | Rust (`crates/geometry`, no FFI) | Built (STL only) | STL parsing (ASCII/binary, vertex welding), open-edge-loop watertight check, fan-triangulation repair, patch naming, box-select, domain/refinement boxes. STEP is not parsed |
+| Application & job orchestration | Rust | Built (mesh runner); `rayon` planned | GUI logic, project/case model, run queue, change history |
+| WSL2 bridge | Rust (`crates/wsl2-bridge`) | Built (start/poll/wait/cancel) | Drives processes via `wsl.exe`; stub backend implements the same trait |
+| Geometry core | Rust (`crates/geometry`, no FFI) | Built (STL only) | STL parsing/writing (ASCII/binary, vertex welding), open-edge-loop watertight check, fan-triangulation repair, patch naming, box-select, domain/refinement boxes. STEP is not parsed |
+| Meshing core | Rust (`crates/meshing`, no FFI) | Built | Minimal OpenFOAM case-dict generation (`blockMeshDict`/`snappyHexMeshDict`), the `blockMesh` → `snappyHexMesh` → `checkMesh` runner, `checkMesh`-output quality parsing, a documented suggested-fix rule table |
 | Geometry/visualization interop | C++ (narrow interface) | Planned | Wraps OpenCASCADE (STEP import, Phase 8a) and VTK (mesh/field data, rendering). No C++ in the tree yet; no `cpp/` directory exists |
-| GPU viewport | `wgpu` (Vulkan/DX12) | Planned | Native GPU-rendered 3D view (≥30 FPS at 5M triangles). Not a direct dependency yet |
-| UI toolkit | `egui` 0.28.1 + `eframe` 0.28.1, `egui_dock` 0.13.0, `muda` 0.13.5, `rfd` 0.14.1 | Built | Native Rust UI, docking, Windows menu bar, native file dialogs; theme tokens in `crates/app/src/theme.rs`; no web rendering layer |
+| GPU viewport | `wgpu` 0.20 via `egui-wgpu` 0.28 | Built (minimal) | A real, minimal 3D mesh view in the Mesh Workspace: flat-shaded triangles, one directional light, an orbit camera, per-cell highlight recoloring. `eframe`'s `Renderer` is explicitly `Wgpu` (see Key Decisions below — the walking skeleton only ever wired `wgpu` as `eframe`'s *default* renderer feature, which was never actually enabled; `Renderer::default()` was resolving to `Glow` until this epic turned the `wgpu` feature on) |
+| UI toolkit | `egui` 0.28.1 + `eframe` 0.28.1 (`wgpu` renderer), `egui_dock` 0.13.0, `muda` 0.13.5, `rfd` 0.14.1 | Built | Native Rust UI, docking, Windows menu bar, native file dialogs; theme tokens in `crates/app/src/theme.rs`; no web rendering layer |
 | CLI | `clap` 4 | Built | `--version`, `--help`, `run-script` wiring |
 | Logging | `tracing` 0.1 + `tracing-subscriber` 0.3 | Built | Level-first plain-text logs to stderr |
 | CI | GitHub Actions | Built | `.github/workflows/ci.yml`: build, test, clippy, fmt on `windows-latest` for push to `develop`/`main` and every PR |
-| Project storage | Plain-text OpenFOAM-compatible dictionaries + JSON/TOML change log | Planned | No database |
-| External solver | OpenFOAM v2406 / OpenFOAM 11 under WSL2 | Planned | Real CFD computation |
+| Project storage | Plain-text OpenFOAM-compatible dictionaries + JSON-lines change log | Built (minimal case dicts; minimal change log) | No database. The change log (`<name>.history.jsonl`) is a seed for Epic notBBDU's richer store, not that store itself |
+| External solver | OpenFOAM v2406 / OpenFOAM 11 under WSL2 | Planned | Real CFD computation — `blockMesh`/`snappyHexMesh`/`checkMesh` are driven against the stub backend in fast tests; a real run is the nightly/weekly validation gate's job |
 
 ---
 
@@ -47,10 +52,13 @@ control, and post-processing are not yet built.
 Geometry input is STL (ASCII and binary), parsed by `crates/geometry/src/stl.rs` with bounded
 allocation. The file dialog offers STL, STEP, and STP, but only STL is parsed: a `.step` or `.stp`
 file is rejected with the named error "Could not import this file: unsupported format. Choose an
-STL or STEP file." and a Retry action. Project files are written as `<name>.stokesfoam.json`
-(`crates/app/src/project.rs`). OpenFOAM case dictionaries (read/written on disk), the project's
-change-history log, and the reference-case catalogue (`docs/implementation-plan.md` §7.1) are
-not yet read or written; those readers do not exist yet.
+STL file." and a Retry action. Project files are written as `<name>.stokesfoam.json`
+(`crates/app/src/project.rs`). `crates/meshing/src/case_writer.rs` writes a minimal OpenFOAM case
+(`system/controlDict`, `system/blockMeshDict`, `system/snappyHexMeshDict`,
+`constant/triSurface/geometry.stl`) under `<project-dir>/case/` — just what `blockMesh`,
+`snappyHexMesh`, and `checkMesh` need; no `fvSchemes`/`fvSolution` (Case Setup Wizard's job).
+`crates/app/src/change_log.rs` appends override entries to `<name>.history.jsonl`. The
+reference-case catalogue (`docs/implementation-plan.md` §7.1) is not yet read.
 
 ---
 
@@ -60,21 +68,27 @@ not yet read or written; those readers do not exist yet.
 
 The `wsl2_bridge::Backend` trait is the shared interface both the real WSL2 bridge
 (`crates/wsl2-bridge`, type `Wsl2Bridge`) and the stub backend (`crates/stub-backend`, type
-`StubBackend`) implement: `start(distribution, program, args)` spawns a process and returns a
-`Result<(), BackendError>`. The real bridge runs `wsl.exe -d <distribution> <program> <args...>`;
-the stub returns synthetically.
+`StubBackend`) implement: `start(distribution, program, args)` starts a process; `poll_output()`
+drains output lines received since the last call; `try_wait()` returns `None` while still
+running or `Some(Ok(exit_code))`/`Some(Err(_))` once it exits; `cancel()` kills it. The real
+bridge runs `wsl.exe -d <distribution> <program> <args...>` with piped stdout/stderr read on a
+background thread into a shared buffer `poll_output` drains; the stub (`StubBackend`) is
+builder-configured (`with_output`, `with_exit_code`, `with_delay_polls`) so a fast test can
+simulate a long-running, then-completing-or-cancellable process deterministically.
 
 `BackendError` has two variants:
 
 - `Unreachable { distribution }` — the WSL2 distribution could not be reached. The Geometry
   Workspace's WSL2-unreachable banner keys on this variant (`gui.rs` maps it to
-  `ErrorBanner::wsl2_unreachable`).
-- `ProcessError(String)` — the process could not be started.
+  `ErrorBanner::wsl2_unreachable`); the Mesh Workspace's mesh-run failure path also surfaces it
+  as the failing stage's error.
+- `ProcessError(String)` — the process could not be started or waiting on it failed.
 
 Every argument is passed as a separate `.arg()`, never a shell string, per the Security Baseline.
-Streaming output and richer process lifecycle (stop, poll, parse) are not yet defined; the trait
-doc comment mentions a `poll_output` that does not exist. Those are added by the epics that
-actually need them (Mesh Generation, Run Control).
+`crates/meshing/src/runner.rs` is the first real caller: `run_mesh_sequence` drives `blockMesh`,
+`snappyHexMesh`, and `checkMesh` in sequence over this trait, polling until each exits (checking
+a shared cancellation flag between polls so Cancel stops a run within milliseconds of the flag
+being set, not just at a stage boundary) before starting the next.
 
 ### CLI contract
 
@@ -96,22 +110,27 @@ is built by Epic YptOlU9 (Run Control & Monitoring).
 
 ## 5. Backend Architecture
 
-Four workspace crates (`Cargo.toml` members):
+Five workspace crates (`Cargo.toml` members):
 
 | Crate | Contents |
 | --- | --- |
-| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `theme.rs` (tokens), `screens/geometry_workspace.rs` (S-01 state and rendering), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
-| `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`) |
-| `crates/wsl2-bridge` | `Backend` trait, `BackendError`, `Wsl2Bridge` (spawns `wsl.exe`) |
-| `crates/stub-backend` | `StubBackend` (succeeds by default; `forced_unreachable(distribution)` returns `Unreachable` for error-path tests) |
+| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `change_log.rs` (the minimal JSONL change-history log), `theme.rs` (tokens), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport), `screens/geometry_workspace.rs` (S-01 state and rendering), `screens/mesh_workspace.rs` (S-02 state and rendering), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`) |
+| `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL), `runner.rs` (`run_mesh_sequence`, `MeshStage`, `MeshRunOutcome`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output`), `suggested_fix.rs` (`suggest_fix`) |
+| `crates/wsl2-bridge` | `Backend` trait (`start`/`poll_output`/`try_wait`/`cancel`), `BackendError`, `Wsl2Bridge` (drives `wsl.exe` with piped output and a kept `Child` handle) |
+| `crates/stub-backend` | `StubBackend` (succeeds by default; `forced_unreachable(distribution)` returns `Unreachable`; `with_output`/`with_exit_code`/`with_delay_polls` builders for deterministic progress/cancel tests) |
 
-Geometry import runs on a background thread. `GeometryWorkspace::begin_import` starts the parse,
-`poll_import` is called each frame by the shell, and `cancel_import` stops it (the Loading state
-shows progress and a Cancel control). `import_from_path` is the blocking wrapper used by headless
-code and tests.
+Geometry import and mesh generation both run on a background thread with the same
+channel-plus-shared-cancellation-flag shape: `GeometryWorkspace::begin_import`/`poll_import`/
+`cancel_import` for the STL parse; `MeshWorkspace::begin_mesh`/`poll_mesh`/`cancel_mesh` for the
+`blockMesh`/`snappyHexMesh`/`checkMesh` sequence (injecting a `Backend` via a constructor closure,
+so a real `Wsl2Bridge` is used in `gui.rs` and a `StubBackend` in tests). `import_from_path` is
+the blocking wrapper used by headless code and tests for import; mesh generation has no such
+headless wrapper yet (not needed by this epic's TORs).
 
-Not built yet: the job runner, the run queue, the change-history store (`crates/change-history`,
-Epic notBBDU), and any OpenFOAM case-file reader or writer.
+Not built yet: the job runner, the run queue, the change-history *store* (`crates/change-history`,
+Epic notBBDU — the rich, UI-backed rollback/diff reader of the JSONL log this epic seeds), and
+any OpenFOAM case-file *reader* (the writer now exists, minimally, in `crates/meshing`).
 
 ---
 
@@ -127,6 +146,11 @@ from here, never from a hard-coded literal.
 - **Workflow bar:** six destination tabs in order — Geometry, Mesh, Case Setup, Run & Monitor,
   Post-Processing, History & Trust. The current tab is visually marked. The bar uses
   `horizontal_wrapped` so it does not clip at the 1024x768 minimum window size.
+  `StokesFoamApp::tab_enabled(index)` gates tab 2 (Case Setup) behind
+  `MeshWorkspace::case_setup_unlocked()` (every mesh-quality check passed, or a justified
+  override recorded) — the first per-tab enabled state in the app; every other tab is always
+  enabled. Rendered via `ui.add_enabled`, which greys the tab and blocks activation without
+  removing it from the keyboard focus order.
 - **Native menu:** File, Edit, View, Window, Help, built from `muda` predefined items with standard
   roles. Help holds the in-app About item.
 - **Window state:** size, position, and maximized state are tracked from `egui`'s viewport each
@@ -137,17 +161,35 @@ from here, never from a hard-coded literal.
 Screens live under `crates/app/src/screens/`, one module per screen. Each is a plain state struct
 kept separate from its `egui` rendering, so UX-contract logic (form validation, state transitions,
 progress-visibility thresholds) stays unit-testable without a windowing system. The reference
-pattern is `crates/app/src/screens/geometry_workspace.rs`. Its `render_*` methods are called by both
+pattern is `crates/app/src/screens/geometry_workspace.rs`, now joined by
+`crates/app/src/screens/mesh_workspace.rs` — the first second-screen addition; `gui.rs`'s screen
+dispatch is still a plain `if self.active_tab == N` chain (tab 0 → Geometry Workspace, tab 1 →
+Mesh Workspace), not a shared `Screen` trait. Each screen's `render_*` methods are called by both
 `gui.rs` and the integration tests.
 
 The Geometry Workspace renders the mesh as a 2D top-down (XY) preview. Patches are named from a
 clicked face (right-click context menu) or from a rectangle drag that selects faces by their
-projected centroid (`geometry::patch::faces_in_box`). A 3D mesh viewport does not exist yet, so the
-box-select preview moves to the viewport when mesh rendering is added there. The Model Tree
-renders `GeometryWorkspace::geometry_tree_lines`: the thousands-separated triangle count, the
-watertight result, the patches, and the refinement boxes. Lengths are interpreted in the project's
-unit (`GeometryWorkspace::length_units`, `domain_dimensions_meters`), and no unit is assumed before
-a project exists.
+projected centroid (`geometry::patch::faces_in_box`). The Model Tree renders
+`GeometryWorkspace::geometry_tree_lines`: the thousands-separated triangle count, the watertight
+result, the patches, and the refinement boxes. Lengths are interpreted in the project's unit
+(`GeometryWorkspace::length_units`, `domain_dimensions_meters`), and no unit is assumed before a
+project exists.
+
+The Mesh Workspace (S-02) writes a minimal OpenFOAM case (`meshing::case_writer::write_case`) and
+runs `blockMesh` → `snappyHexMesh` → `checkMesh` on a background thread
+(`MeshWorkspace::begin_mesh`/`poll_mesh`/`cancel_mesh`), showing a progress indicator always and a
+Cancel control after 10 seconds. Its Populated state renders `crates/app/src/viewport.rs`'s
+`MeshViewport` — a real, minimal `egui-wgpu` 3D view (flat-shaded triangles, one directional
+light, an orbit camera driven by drag/scroll) — above an `egui::Grid` Mesh Check table; clicking a
+failed row highlights exactly that check's cells in the viewport
+(`MeshWorkspace::toggle_highlighted_check`). A "Suggested Fix" card (from
+`meshing::suggested_fix::suggest_fix`'s documented rule table) offers "Apply and Re-mesh"; an
+"Override…" `egui::Window` (mirroring the Repair/Name-as-patch confirmation pattern) records a
+justified override into the change-history log and unlocks the Case Setup tab. **The 3D viewport
+needed `eframe`'s `wgpu` Cargo feature explicitly enabled** — `eframe`'s default features include
+`glow`, not `wgpu`, so `Renderer::default()` was resolving to `Glow` the whole time, despite
+`CLAUDE.md`'s Tech Stack row naming `wgpu` as the GPU viewport technology; no screen actually
+needed GPU-backed custom rendering until this epic. See Key Decisions in this epic's handoff.
 
 `crates/app/src/single_instance.rs` takes an OS-level single-instance lock (`single-instance`
 crate). A second launch signals the first instance over a loopback TCP port and exits before

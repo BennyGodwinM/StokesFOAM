@@ -187,14 +187,14 @@ shortcut-shaped risk, not a saving (`crates/geometry/src/stl.rs`, `watertight.rs
 
 **Decision:** The native "Import Geometry…" file dialog filter is `("Geometry", ["stl", "step",
 "stp"])`, matching TOR-01-3pa5mhK. Only STL is parsed. A `.step` or `.stp` file (or any other
-extension) is rejected with the named error "Could not import this file: unsupported format. Choose
-an STL or STEP file." and a Retry action that reopens the import dialog.
+extension) is rejected with the named error "Could not import this file: unsupported format.
+Choose an STL file." and a Retry action that reopens the import dialog.
 
 **Rationale:** The filter follows the requirement's wording, so the dialog matches the spec. The
-rejection message is the TOR-01-C1IHBpC wording, and `ErrorBanner` carries the Retry action label
-so the user has a next step. This leaves a known mismatch: the message promises STEP support that
-does not exist until Phase 8a (see Known Issues). The filter is in `crates/app/src/gui.rs`
-(`geometry_import_filter`).
+rejection message is the TOR-01-fYqRRO5 wording (CR-9oIJVxO superseded TOR-01-C1IHBpC specifically
+to drop the earlier "Choose an STL or STEP file." text, which misled users into retrying a format
+that can't parse until Phase 8a), and `ErrorBanner` carries the Retry action label so the user has
+a next step. The filter is in `crates/app/src/gui.rs` (`geometry_import_filter`).
 
 ## 19. Patch Face Selection: Context Menu and Box-Select on a Top-Down Preview
 
@@ -249,6 +249,66 @@ the Loading state (TOR-01-1Dpr8YH, progress shown within 1 s, cancel after 10 s)
 cosmetic. The walking skeleton's Loading state had no real work behind it
 (`crates/app/src/screens/geometry_workspace.rs`).
 
+## 23. Extended the `Backend` Trait In This Epic, Not a Later One
+
+**Decision:** `wsl2_bridge::Backend` gained `poll_output`, `try_wait`, and `cancel` here, rather
+than waiting for a dedicated "backend plumbing" epic. `Wsl2Bridge` now pipes stdout/stderr into a
+background reader thread and keeps its spawned `Child`; `StubBackend` gained
+`with_output`/`with_exit_code`/`with_delay_polls` builders.
+
+**Rationale:** `docs/architecture.md`'s own Backend-trait section already named Mesh Generation
+and Run Control as the two epics expected to add this (the trait doc comment referred to a
+`poll_output` that didn't exist yet). Mesh generation cannot show progress, detect a failing
+stage, or honor Cancel without it — this was required plumbing, not scope creep
+(`crates/wsl2-bridge/src/lib.rs`, `crates/stub-backend/src/lib.rs`).
+
+## 24. A Minimal Real 3D Viewport, Built Here — and a Latent Renderer Bug Found Along the Way
+
+**Decision:** `crates/app/src/viewport.rs`'s `MeshViewport` renders the mesh with `egui-wgpu`
+0.28 (`CallbackTrait`, not the convenience `CallbackFn` wrapper — that type doesn't exist in this
+version): flat-shaded triangles (one directional light, no depth testing — see Known Issues), an
+orbit camera (drag to rotate, scroll to zoom), and per-triangle highlight recoloring for
+`TOR-02-Yo3vqyT`.
+
+**Rationale:** No prior epic built an actual 3D mesh-rendering viewport — `mVeMcNZ` only used
+`wgpu` as `eframe`'s window-rendering backend, and `docs/architecture.md` listed the GPU viewport
+as "Planned... not a direct dependency yet." TOR-02-Yo3vqyT's Then clause names "the 3D viewport"
+explicitly, and no epic (then or now) is scoped to build one, so this was raised via the Deferral
+gate and resolved as Fix now, scoped to exactly what the TOR needs — not a polished viewport.
+
+**A real latent bug surfaced while wiring it up:** `eframe`'s default Cargo features include
+`glow`, not `wgpu` — `app/Cargo.toml` only ever declared `eframe = "0.28"` with no explicit
+features, so `eframe::Renderer::default()` was resolving to `Glow` the entire time, regardless of
+`CLAUDE.md`'s Tech Stack row naming `wgpu` as the GPU viewport technology. `frame.wgpu_render_state()`
+would have silently returned `None` forever had this not been caught — nothing before this epic
+needed custom GPU rendering, so nothing exercised the gap. Fixed by adding
+`eframe = { version = "0.28", features = ["wgpu"] }` (`eframe::Renderer::default()` resolves to
+`Wgpu` once both `glow` and `wgpu` features are present — no explicit `renderer:` field needed in
+`NativeOptions`).
+
+## 25. Minimal OpenFOAM Case Writer, Scoped to Meshing Only
+
+**Decision:** `crates/meshing/src/case_writer.rs` writes only `system/controlDict`,
+`system/blockMeshDict`, `system/snappyHexMeshDict`, and `constant/triSurface/geometry.stl` — no
+`fvSchemes`/`fvSolution`, which the meshing utilities (`blockMesh`/`snappyHexMesh`/`checkMesh`)
+never read.
+
+**Rationale:** `docs/architecture.md` already flagged that no epic writes any OpenFOAM case file
+yet. Writing solver-only dicts here would preempt Case Setup Wizard's (Epic OD4mavv) scope; this
+epic writes exactly what its own TORs' Given clauses need to run blockMesh/snappyHexMesh/checkMesh
+against a real case directory.
+
+## 26. Change-History Override Entries Seed a Minimal JSONL Log, Not the Rich Store
+
+**Decision:** `crates/app/src/change_log.rs` appends one JSON line per override to
+`<project_dir>/<name>.history.jsonl`. `crates/change-history` (Epic notBBDU) is not built here.
+
+**Rationale:** TOR-02-U0wFzhR requires the override to be "record[ed] in the change history," but
+the rich store is explicitly Epic notBBDU's (Phase 3), which depends on OD4mavv, which depends on
+this epic — building it here would create a backwards dependency. This matches `CLAUDE.md`'s
+already-stated Storage convention ("a JSON/TOML change-history log", PHY-35/PRJ-01); Epic
+notBBDU reads and extends this same file rather than replacing it.
+
 ---
 
 ## Known Issues and Deferred Work
@@ -256,17 +316,28 @@ cosmetic. The walking skeleton's Loading state had no real work behind it
 - **Headless run-script unmet (TOR-01-wCJb3Tc, TOR-01-3Vko3rn):** `run-script` writes no results
   to stdout and prints "not yet implemented" with exit 1. The error text reads "sweep file ... was
   not read" rather than the "not found" wording. Both are owned by Epic YptOlU9.
-- **STEP message promises unsupported format (TOR-01-C1IHBpC):** the mandated text tells users to
-  choose an STL or STEP file, and the dialog offers `.step`/`.stp`, but STEP parsing is Phase 8a.
-  A STEP file is rejected with that message. Settle the wording with
-  `/peak-workflow:capture-requirements TOR-01-C1IHBpC`.
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
   winding, so non-planar or concave holes may close with inconsistent normals.
-- **Box-select is 2D only:** the box-select runs on the top-down (XY) preview and moves to the 3D
-  viewport once mesh rendering exists there.
+- **Box-select is 2D only:** patch naming's box-select still runs on the Geometry Workspace's 2D
+  top-down preview. A real 3D viewport now exists (Mesh Workspace's `MeshViewport`, Epic
+  REIorbV) — moving box-select onto it is still unbuilt, not blocked on a missing viewport
+  anymore.
 - **Undo is a demo stack:** Ctrl+Z works against an in-memory stack, not `crates/change-history`
   (Epic notBBDU).
-- **Backend streaming not defined:** the `Backend` trait has no output-streaming method yet; the
-  trait doc comment refers to `poll_output`, which will be added when the first epic needs it.
-- **Planned dependencies not yet present:** `rayon`, `wgpu` as a direct dependency, and the C++
-  OpenCASCADE/VTK interface are declared in the stack but absent from the tree.
+- **The 3D viewport has no depth testing:** the paint callback draws into `egui`'s own shared,
+  color-only render pass, which has no depth attachment to give a depth-testing pipeline. A
+  concave or self-occluding mesh may show triangles in submission order rather than true
+  visibility order (`crates/app/src/viewport.rs`).
+- **`checkMesh` output parsing is validated against fixture text, not a real run:**
+  `meshing::quality_parser::parse_checkmesh_output` matches a documented, fixed line pattern;
+  confirming it against real `checkMesh` output is the nightly/weekly validation gate's job
+  (`docs/implementation-plan.md` §7.1), not a fast unit test.
+- **Suggested-fix rule table is pattern matching on failed-check names, not geometric analysis:**
+  `meshing::suggested_fix::suggest_fix` has exactly one documented pattern (non-orthogonality
+  failing alone); it does not detect "near a sharp feature" geometrically.
+- **OpenFOAM distribution name is hardcoded to `"Ubuntu"`:** no Settings > OpenFOAM distribution
+  picker exists yet (`crates/app/src/screens/mesh_workspace.rs::DEFAULT_DISTRIBUTION`) — the same
+  gap the pre-existing "Simulate WSL2 error" debug button already had.
+- **Planned dependencies not yet present:** `rayon` and the C++ OpenCASCADE/VTK interface are
+  declared in the stack but absent from the tree. (`wgpu` is now a direct dependency — see
+  decision 24.)

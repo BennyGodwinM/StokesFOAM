@@ -4,8 +4,10 @@
 use crate::screens::geometry_workspace::{
     new_project_open_button_id, GeometryWorkspace, ScreenState, MIN_WINDOW_SIZE, RETRY_LABEL,
 };
+use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
 use crate::single_instance;
 use crate::theme::{self, Mode};
+use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::ErrorBanner;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use muda::{accelerator::Accelerator, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -75,6 +77,8 @@ struct StokesFoamApp {
     mode: Mode,
     active_tab: usize,
     geometry: GeometryWorkspace,
+    mesh: MeshWorkspace,
+    viewport: MeshViewport,
     show_about: bool,
     undo_stack: Vec<UndoableAction>,
     redo_stack: Vec<UndoableAction>,
@@ -160,6 +164,8 @@ impl StokesFoamApp {
             mode,
             active_tab: persisted.active_tab,
             geometry: GeometryWorkspace::default(),
+            mesh: MeshWorkspace::default(),
+            viewport: MeshViewport::new(),
             show_about: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -236,6 +242,16 @@ impl StokesFoamApp {
 
     fn window_title(&self) -> String {
         window_title_for_tab(self.active_tab)
+    }
+
+    /// TOR-02-hE7TqDN: the Case Setup tab (index 2) stays disabled until the Mesh Workspace's
+    /// gate unlocks it — every other tab is always enabled (their own gates, if any, are later
+    /// epics' jobs).
+    fn tab_enabled(&self, index: usize) -> bool {
+        match index {
+            2 => self.mesh.case_setup_unlocked(),
+            _ => true,
+        }
     }
 }
 
@@ -388,7 +404,12 @@ impl eframe::App for StokesFoamApp {
                 ui.separator();
                 for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
                     let selected = self.active_tab == i;
-                    if ui.selectable_label(selected, *tab).clicked() {
+                    let enabled = self.tab_enabled(i);
+                    if ui
+                        .add_enabled(enabled, egui::SelectableLabel::new(selected, *tab))
+                        .clicked()
+                        && enabled
+                    {
                         self.active_tab = i;
                     }
                 }
@@ -409,6 +430,9 @@ impl eframe::App for StokesFoamApp {
                 DockArea::new(&mut dock_state)
                     .show_inside(ui, &mut GeometryDockViewer { app: self });
                 self.dock_state = dock_state;
+            } else if self.active_tab == 1 {
+                let render_state = frame.wgpu_render_state().cloned();
+                self.render_mesh_workspace(ui, render_state.as_ref());
             } else {
                 ui.label("This workflow area is built by a later epic.");
             }
@@ -482,20 +506,145 @@ impl StokesFoamApp {
         }
 
         if cfg!(debug_assertions) && ui.button("Simulate WSL2 error (debug)").clicked() {
-            // Demonstrates TOR-01-zunCHHB through the real `wsl2_bridge::Backend` trait: the
-            // stub backend's forced-failure mode returns the same `BackendError::Unreachable`
-            // the real WSL2 bridge would, so the error banner names a real backend error, not
-            // a hand-written string.
-            use wsl2_bridge::{Backend, BackendError};
-            let mut backend = stub_backend::StubBackend::forced_unreachable("Ubuntu");
-            if let Err(BackendError::Unreachable { distribution }) =
-                backend.start("Ubuntu", "simpleFoam", &[])
-            {
-                self.geometry.error = Some(ErrorBanner::wsl2_unreachable(&distribution));
-                self.geometry.state = ScreenState::Error;
-            }
+            self.simulate_wsl2_error_debug(ui);
         }
 
+        self.render_new_project_and_recover_dialogs(ui);
+    }
+
+    /// TOR-02-yyvFKQN / TOR-02-eWkXWt8 / TOR-02-8ZWRzWX / TOR-02-O3QQncJ / TOR-02-Yo3vqyT /
+    /// TOR-02-tJ0k0k0 / TOR-02-U0wFzhR: the Mesh Workspace's Loading/Empty/Error/Populated
+    /// states, mirroring `render_geometry_workspace`'s dispatch.
+    fn render_mesh_workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        match self.mesh.state {
+            MeshScreenState::Empty => {
+                if MeshWorkspace::render_empty_state(ui).clicked() {
+                    self.start_mesh_run();
+                }
+            }
+            MeshScreenState::Loading => {
+                if !self.mesh.poll_mesh() {
+                    let elapsed = self
+                        .mesh
+                        .mesh_started_at
+                        .map(|t| Instant::now().duration_since(t))
+                        .unwrap_or_default();
+                    if MeshWorkspace::render_loading_state(ui, elapsed) {
+                        self.mesh.cancel_mesh();
+                    }
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+            MeshScreenState::Error => {
+                let banner = self.mesh.error.clone().unwrap_or_else(|| {
+                    ErrorBanner::new("Mesh generation failed.", "Try again.", "Retry")
+                });
+                let response = banner.ui(ui);
+                if response.clicked() {
+                    if banner.action_label == crate::screens::mesh_workspace::VIEW_LOG_LABEL {
+                        self.open_mesh_log();
+                    } else {
+                        self.mesh.error = None;
+                        self.mesh.state = MeshScreenState::Empty;
+                    }
+                }
+            }
+            MeshScreenState::Populated => {
+                if let Some(mesh) = &self.geometry.imported_mesh {
+                    self.viewport.set_mesh(mesh);
+                    let highlighted = self
+                        .mesh
+                        .highlighted_check
+                        .and_then(|i| self.mesh.checks().get(i))
+                        .map(|c| c.failed_cells.clone())
+                        .unwrap_or_default();
+                    self.viewport.set_highlighted_cells(mesh, &highlighted);
+                }
+                self.viewport.ui(ui, render_state);
+                ui.label("Click a failed check below to highlight its cells above.");
+
+                let action = self.mesh.render_populated_state(ui);
+                if let Some(index) = action.row_clicked {
+                    self.mesh.toggle_highlighted_check(index);
+                }
+                if action.apply_fix {
+                    self.start_mesh_run();
+                }
+                if action.override_submitted {
+                    let (dir, name) = self.project_dir_and_name();
+                    let _ = self.mesh.submit_override(&dir, &name);
+                }
+            }
+        }
+    }
+
+    /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
+    /// project's imported geometry, domain, refinement boxes, and patches.
+    fn start_mesh_run(&mut self) {
+        let Some(mesh) = self.geometry.imported_mesh.clone() else {
+            return;
+        };
+        let domain = self.geometry.domain;
+        let refinement_boxes = self.geometry.refinement_boxes.clone();
+        let patches = self.geometry.patches.clone();
+        self.mesh
+            .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, || {
+                Box::new(wsl2_bridge::Wsl2Bridge::new())
+            });
+    }
+
+    /// The directory and name an override's change-history entry is written under — the
+    /// current project's own folder/name once one exists, or a temp fallback otherwise (so a
+    /// headless run with no project still has somewhere to write, rather than failing).
+    fn project_dir_and_name(&self) -> (std::path::PathBuf, String) {
+        match &self.geometry.project {
+            Some(project) => (
+                GeometryWorkspace::default_project_dir(),
+                project.name.clone(),
+            ),
+            None => (std::env::temp_dir(), "untitled".to_string()),
+        }
+    }
+
+    /// TOR-02-8ZWRzWX: opens the log "at the failing stage" — since there is no portable way to
+    /// tell the OS's default text viewer to scroll to a line, this writes out only the slice
+    /// from the failing stage's own marker onward (`meshing::runner::log_from_stage`), so
+    /// opening the file really does start the reader at that stage, not just somewhere in the
+    /// full combined log that happens to mention it.
+    fn open_mesh_log(&mut self) {
+        let log_path = self.mesh.case_dir.join("mesh-run.log");
+        if let Some(outcome) = &self.mesh.last_outcome {
+            let text = match outcome.stage_failed {
+                Some(stage) => meshing::runner::log_from_stage(&outcome.log_text, stage),
+                None => &outcome.log_text,
+            };
+            let _ = std::fs::write(&log_path, text);
+        }
+        #[cfg(windows)]
+        let _ = std::process::Command::new("notepad").arg(&log_path).spawn();
+    }
+
+    fn simulate_wsl2_error_debug(&mut self, _ui: &mut egui::Ui) {
+        // Demonstrates TOR-01-zunCHHB through the real `wsl2_bridge::Backend` trait: the
+        // stub backend's forced-failure mode returns the same `BackendError::Unreachable`
+        // the real WSL2 bridge would, so the error banner names a real backend error, not
+        // a hand-written string.
+        use wsl2_bridge::{Backend, BackendError};
+        let mut backend = stub_backend::StubBackend::forced_unreachable("Ubuntu");
+        if let Err(BackendError::Unreachable { distribution }) =
+            backend.start("Ubuntu", "simpleFoam", &[])
+        {
+            self.geometry.error = Some(ErrorBanner::wsl2_unreachable(&distribution));
+            self.geometry.state = ScreenState::Error;
+        }
+    }
+
+    fn render_new_project_and_recover_dialogs(&mut self, ui: &mut egui::Ui) {
         // TOR-01-21o2j3S: the "New Project" button carries the stable id focus returns to when
         // the dialog it opens is closed — captured once here, used by the dialog closure below
         // in the same frame.
@@ -722,6 +871,8 @@ mod tests {
                 new_project_dialog_open: true,
                 ..Default::default()
             },
+            mesh: MeshWorkspace::default(),
+            viewport: MeshViewport::new(),
             show_about: false,
             undo_stack: vec![UndoableAction::OpenedNewProjectDialog],
             redo_stack: Vec::new(),
