@@ -18,6 +18,22 @@ use std::path::Path;
 /// as a user setting once case setup needs finer control over mesh resolution.
 const BACKGROUND_CELLS_PER_AXIS: u32 = 20;
 
+/// A patch name becomes a bareword in `snappyHexMeshDict` (`refinementSurfaces { <name> { ... } }`)
+/// with no quoting — an unchecked name containing `{`, `}`, `;`, or a newline could inject
+/// arbitrary dict syntax into the generated file. Patch names are user input (typed into the
+/// "Name as patch…" dialog) and, once a project round-trips through a save/load, untrusted file
+/// input too, so this is checked here — the point that actually writes the dict — rather than
+/// relying only on the caller to have validated it first. OpenFOAM's own word syntax is the
+/// standard this follows: starts with a letter or underscore, then letters/digits/underscores.
+pub fn is_valid_openfoam_word(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 pub fn write_case(
     case_dir: &Path,
     mesh: &TriangleMesh,
@@ -25,6 +41,19 @@ pub fn write_case(
     refinement_boxes: &[RefinementBox],
     patches: &PatchSet,
 ) -> std::io::Result<()> {
+    for patch in &patches.patches {
+        if !is_valid_openfoam_word(&patch.name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "patch name '{}' is not a valid OpenFOAM word (letters, digits, underscore; \
+                     must not start with a digit)",
+                    patch.name
+                ),
+            ));
+        }
+    }
+
     std::fs::create_dir_all(case_dir.join("system"))?;
     std::fs::create_dir_all(case_dir.join("constant/triSurface"))?;
 
@@ -171,5 +200,39 @@ mod tests {
         assert!(dir.join("constant/triSurface/geometry.stl").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A patch name becomes a bareword in the generated `snappyHexMeshDict` with no quoting —
+    /// a name carrying dict-breaking characters (here, one that would close the enclosing block
+    /// early and open a new one) must be rejected before anything is written, not interpolated.
+    #[test]
+    fn test_write_case_rejects_patch_name_with_dict_injection_characters() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-injection-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mesh = test_mesh();
+        let domain = DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 1.0,
+        };
+        let mut patches = PatchSet::default();
+        patches.name_patch(&[0], "inlet } }; patch { type wall");
+
+        let result = write_case(&dir, &mesh, &domain, &[], &patches);
+        assert!(result.is_err());
+        assert!(!dir.join("system/snappyHexMeshDict").exists());
+    }
+
+    #[test]
+    fn test_is_valid_openfoam_word() {
+        assert!(is_valid_openfoam_word("inlet"));
+        assert!(is_valid_openfoam_word("_inlet_1"));
+        assert!(!is_valid_openfoam_word("1inlet"));
+        assert!(!is_valid_openfoam_word("inlet;patch"));
+        assert!(!is_valid_openfoam_word("inlet}"));
+        assert!(!is_valid_openfoam_word(""));
     }
 }

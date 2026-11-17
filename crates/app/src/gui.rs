@@ -850,10 +850,24 @@ impl StokesFoamApp {
             }
             RecoverChoice::Recovered => {
                 let outcome = project_store::autosave::recover::<ProjectState>(&dir, &name);
+                let mut unrecoverable = outcome.unrecoverable;
+                // TOR-08-jXiRL4l / TOR-08-LkkHBWw: a recovered segment is still untrusted
+                // disk content (corrupted, or hand-edited) — validated the same way a loaded
+                // project file is, before `apply` indexes into it.
                 if let Some(state) = outcome.state {
-                    state.apply(&mut self.geometry, &mut self.mesh);
+                    match state.validate() {
+                        Ok(()) => state.apply(&mut self.geometry, &mut self.mesh),
+                        Err(problem) => {
+                            unrecoverable = Some(match unrecoverable {
+                                Some(existing) => format!(
+                                    "{existing}; the other segment was also rejected: {problem}"
+                                ),
+                                None => format!("the recovered state was rejected: {problem}"),
+                            });
+                        }
+                    }
                 }
-                if let Some(unrecoverable) = outcome.unrecoverable {
+                if let Some(unrecoverable) = unrecoverable {
                     self.recovery_banner = Some(ErrorBanner::new(
                         "Recovery was incomplete.",
                         unrecoverable,
@@ -884,10 +898,24 @@ impl StokesFoamApp {
         else {
             return;
         };
-        if let Ok(state) = project_store::atomic_write::load_json::<ProjectState>(&path) {
-            state.apply(&mut self.geometry, &mut self.mesh);
-            self.open_project(dir, name);
+        let Ok(state) = project_store::atomic_write::load_json::<ProjectState>(&path) else {
+            return;
+        };
+        // TOR-08-YN7t1Kz: an opened project file is untrusted input (hand-edited or crafted) —
+        // validate before `apply` indexes into its mesh/patches or writes its patch names into
+        // a generated OpenFOAM dict (`meshing::case_writer`), rather than rejecting it only once
+        // something downstream panics or injects dict syntax.
+        if let Err(problem) = state.validate() {
+            self.geometry.error = Some(ErrorBanner::new(
+                "Could not open this project: the file is invalid.",
+                format!("{problem} Choose a different file."),
+                RETRY_LABEL,
+            ));
+            self.geometry.state = ScreenState::Error;
+            return;
         }
+        state.apply(&mut self.geometry, &mut self.mesh);
+        self.open_project(dir, name);
     }
 }
 
