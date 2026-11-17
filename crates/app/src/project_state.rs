@@ -40,6 +40,91 @@ pub struct ProjectState {
 }
 
 impl ProjectState {
+    /// Checked after loading from disk (an `Open Project…` pick, or a recovery read) and before
+    /// `apply` — a project file or recovery segment is untrusted input (hand-edited, corrupted,
+    /// or crafted), and `apply`'s callers (rendering, `triangle_centroid`, `faces_in_box`, …) all
+    /// index `vertices`/`triangles` directly without bounds checks, so an out-of-range index or
+    /// a non-finite coordinate here would panic deep inside a later frame instead of being
+    /// rejected up front with a named problem.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(project) = &self.project {
+            if let Some(problem) = crate::project::name_problem(&project.name) {
+                return Err(problem);
+            }
+        }
+        for patch in &self.geometry.patches.patches {
+            if !meshing::case_writer::is_valid_openfoam_word(&patch.name) {
+                return Err(format!(
+                    "patch name '{}' is not a valid name (letters, digits, underscore; must not \
+                     start with a digit)",
+                    patch.name
+                ));
+            }
+        }
+
+        if let Some(mesh) = &self.geometry.imported_mesh {
+            for v in &mesh.vertices {
+                if v.iter().any(|c| !c.is_finite()) {
+                    return Err(
+                        "the imported mesh contains a non-finite vertex coordinate".to_string()
+                    );
+                }
+            }
+            for tri in &mesh.triangles {
+                for &idx in tri {
+                    if idx as usize >= mesh.vertices.len() {
+                        return Err(format!(
+                            "the imported mesh has a triangle referencing vertex {idx}, but only {} vertices exist",
+                            mesh.vertices.len()
+                        ));
+                    }
+                }
+            }
+            for patch in &self.geometry.patches.patches {
+                for &idx in &patch.face_indices {
+                    if idx as usize >= mesh.triangles.len() {
+                        return Err(format!(
+                            "patch '{}' references face {idx}, but the mesh has only {} triangles",
+                            patch.name,
+                            mesh.triangles.len()
+                        ));
+                    }
+                }
+            }
+        } else if !self.geometry.patches.patches.is_empty() {
+            return Err("patches are recorded but no mesh was imported".to_string());
+        }
+
+        for rb in &self.geometry.refinement_boxes {
+            if rb
+                .center
+                .iter()
+                .chain(rb.half_extents.iter())
+                .any(|c| !c.is_finite())
+            {
+                return Err("a refinement box contains a non-finite value".to_string());
+            }
+        }
+        if !self.geometry.domain.upstream_chords.is_finite()
+            || !self.geometry.domain.downstream_chords.is_finite()
+        {
+            return Err("the domain box contains a non-finite value".to_string());
+        }
+
+        if let Some(outcome) = &self.mesh.last_outcome {
+            for check in &outcome.checks {
+                if !check.value.is_finite() {
+                    return Err(format!(
+                        "mesh check '{}' has a non-finite measured value",
+                        check.name
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Captures the current, live state of both screens — the snapshot `save`, autosave, and
     /// `UndoStack::push` all work from.
     pub fn capture(geometry: &GeometryWorkspace, mesh: &MeshWorkspace) -> Self {
@@ -168,5 +253,57 @@ mod tests {
 
         let recaptured = ProjectState::capture(&geometry, &mesh);
         assert_eq!(recaptured, state);
+    }
+
+    /// A well-formed state (this fixture) must validate.
+    #[test]
+    fn test_validate_accepts_non_trivial_state() {
+        assert_eq!(non_trivial_state().validate(), Ok(()));
+    }
+
+    /// Security: an out-of-range triangle vertex index must be rejected, not reach `apply` where
+    /// `vertices[idx]` would panic.
+    #[test]
+    fn test_validate_rejects_out_of_range_triangle_index() {
+        let mut state = non_trivial_state();
+        state.geometry.imported_mesh.as_mut().unwrap().triangles[0][0] = 999;
+        assert!(state.validate().is_err());
+    }
+
+    /// Security: a patch referencing a face index beyond the mesh's triangle count must be
+    /// rejected, not reach `apply` where later face lookups would panic.
+    #[test]
+    fn test_validate_rejects_out_of_range_patch_face_index() {
+        let mut state = non_trivial_state();
+        state.geometry.patches.patches[0].face_indices = vec![999];
+        assert!(state.validate().is_err());
+    }
+
+    /// Security: a non-finite vertex coordinate must be rejected.
+    #[test]
+    fn test_validate_rejects_non_finite_vertex() {
+        let mut state = non_trivial_state();
+        state.geometry.imported_mesh.as_mut().unwrap().vertices[0] = [f32::NAN, 0.0, 0.0];
+        assert!(state.validate().is_err());
+    }
+
+    /// Security: a patch name that would inject dict syntax into a generated
+    /// `snappyHexMeshDict` (via `meshing::case_writer`) must be rejected before `apply`, not
+    /// just at the point `write_case` happens to run.
+    #[test]
+    fn test_validate_rejects_dict_injection_patch_name() {
+        let mut state = non_trivial_state();
+        state.geometry.patches.patches[0].name = "inlet } }; patch { type wall".to_string();
+        assert!(state.validate().is_err());
+    }
+
+    /// Security: a project name containing path-traversal characters must be rejected, even
+    /// though it only ever reaches `validate` via a loaded/recovered file, not the New Project
+    /// dialog's own `name_problem` check.
+    #[test]
+    fn test_validate_rejects_path_traversal_project_name() {
+        let mut state = non_trivial_state();
+        state.project.as_mut().unwrap().name = "../../escape".to_string();
+        assert!(state.validate().is_err());
     }
 }

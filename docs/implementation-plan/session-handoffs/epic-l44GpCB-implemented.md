@@ -79,6 +79,29 @@ None.
   (one pre-existing, unrelated historical mention in `docs/design-notes.md` from before this
   epic)
 
+## Post-Merge Security Fixes
+
+A background security review of the merged PR (#13) flagged two real issues, fixed in a
+follow-up commit on `hotfix/l44GpCB-security-review`:
+
+- **Unvalidated deserialization / DoS (out-of-bounds index panic):** `open_existing_project` and
+  the Recover flow both deserialize an untrusted `ProjectState` (a project file or a recovery
+  segment can be hand-edited or corrupted) and then called `apply`, which indexes
+  `vertices`/`triangles` directly with no bounds checks — an out-of-range triangle or patch-face
+  index, or a non-finite coordinate, would panic deep inside a later frame instead of being
+  rejected up front. Fixed: `ProjectState::validate()` checks every triangle index against
+  `vertices.len()`, every patch face index against `triangles.len()`, and that every float is
+  finite; both load sites call it and show a named error instead of applying on failure.
+- **Code injection (OpenFOAM dictionary injection via untrusted project file):** a patch name
+  becomes a bareword in the generated `snappyHexMeshDict` (`refinementSurfaces { <name> { ... }
+  }`) with no escaping — an unchecked name containing `{`, `}`, or `;` could inject arbitrary
+  dict syntax. Fixed: `meshing::case_writer::is_valid_openfoam_word` restricts patch names to
+  OpenFOAM's own word syntax, checked both at the point `write_case` actually writes the dict
+  (so no caller can bypass it) and in `ProjectState::validate()` (so a bad name is rejected
+  before any mesh run is even attempted). `ProjectState::validate()` also re-runs
+  `project::name_problem` on the project name, since a loaded/recovered file reaches `apply`
+  without having gone through the New Project dialog's own check.
+
 ## Known Issues / Follow-ups
 
 - Undo/redo snapshot detection is frame-level (one push per frame that changed state), not
