@@ -1,0 +1,409 @@
+//! STL import — ASCII and binary. TOR-01-YJ2wc3w / TOR-01-fYqRRO5.
+
+use crate::mesh::TriangleMesh;
+use byteorder::{LittleEndian, ReadBytesExt};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StlError {
+    Io(String),
+    Malformed(String),
+    /// The caller's cancellation flag was set while this parse was still running (TOR-01-1Dpr8YH
+    /// — a cancelled import must actually stop doing work, not just have the UI stop watching).
+    Cancelled,
+}
+
+impl std::fmt::Display for StlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StlError::Io(e) => write!(f, "I/O error: {e}"),
+            StlError::Malformed(e) => write!(f, "malformed STL: {e}"),
+            StlError::Cancelled => write!(f, "import was cancelled"),
+        }
+    }
+}
+
+/// Parses a binary or ASCII STL file into a `TriangleMesh`, welding duplicate vertex positions
+/// so shared edges are detectable by the watertight check.
+pub fn parse(path: &Path) -> Result<TriangleMesh, StlError> {
+    parse_cancelable(path, &AtomicBool::new(false))
+}
+
+/// Same as `parse`, but checks `cancelled` periodically while walking the file's triangles and
+/// bails out with `StlError::Cancelled` as soon as it's set — so a caller running this on a
+/// background thread can make a "Cancel" button actually stop the work, not just stop watching
+/// for its result.
+pub fn parse_cancelable(path: &Path, cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
+    let bytes = std::fs::read(path).map_err(|e| StlError::Io(e.to_string()))?;
+    parse_bytes_cancelable(&bytes, cancelled)
+}
+
+pub fn parse_bytes(bytes: &[u8]) -> Result<TriangleMesh, StlError> {
+    parse_bytes_cancelable(bytes, &AtomicBool::new(false))
+}
+
+pub fn parse_bytes_cancelable(
+    bytes: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<TriangleMesh, StlError> {
+    if is_binary_stl(bytes) {
+        parse_binary(bytes, cancelled)
+    } else {
+        parse_ascii(bytes, cancelled)
+    }
+}
+
+/// Binary STL: an 80-byte header, then a little-endian u32 triangle count, then 50 bytes per
+/// triangle (12 bytes normal + 3x12 bytes vertices + 2 bytes attribute). An ASCII STL starts
+/// with the literal text "solid"; a binary one may coincidentally start with those bytes too, so
+/// the length check (header + count field + count * 50 == file length) is the deciding signal.
+fn is_binary_stl(bytes: &[u8]) -> bool {
+    if bytes.len() < 84 {
+        return false;
+    }
+    let triangle_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+    let expected_len = triangle_count
+        .checked_mul(50)
+        .and_then(|n| n.checked_add(84));
+    if expected_len == Some(bytes.len()) {
+        return true;
+    }
+    // The declared triangle count doesn't exactly account for the file's length (e.g. the file
+    // was truncated or padded). A binary STL's 80-byte header is free-form text and can
+    // coincidentally start with "solid" too, so that alone isn't enough to route it to the
+    // ASCII parser — doing so would feed binary bytes to a UTF-8 line reader and surface a
+    // confusing "invalid UTF-8" error instead of a binary-specific one. Only treat it as ASCII
+    // when the whole file is both introduced by "solid" and valid UTF-8 text.
+    let starts_with_solid = bytes[..5.min(bytes.len())].eq_ignore_ascii_case(b"solid");
+    !(starts_with_solid && std::str::from_utf8(bytes).is_ok())
+}
+
+fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
+    let mut cursor = std::io::Cursor::new(&bytes[80..]);
+    let triangle_count = cursor
+        .read_u32::<LittleEndian>()
+        .map_err(|e| StlError::Malformed(e.to_string()))?;
+
+    // The header's triangle count is attacker-controlled and read before any of the triangle
+    // data it claims to describe — trusting it for `Vec::with_capacity` lets a tiny file request
+    // an arbitrarily large allocation. Each triangle is exactly 50 bytes, so the remaining bytes
+    // place a hard ceiling on how many triangles can possibly follow.
+    let expected_data_len = (triangle_count as usize).checked_mul(50).ok_or_else(|| {
+        StlError::Malformed("triangle count too large for this file's size".to_string())
+    })?;
+    if expected_data_len > bytes.len().saturating_sub(84) {
+        return Err(StlError::Malformed(
+            "triangle count does not fit in the file's remaining bytes".to_string(),
+        ));
+    }
+    if triangle_count == 0 {
+        return Err(StlError::Malformed(
+            "no triangles found in binary STL".to_string(),
+        ));
+    }
+
+    let mut vertices: Vec<[f32; 3]> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(triangle_count as usize);
+    let mut index_of: HashMap<[u32; 3], u32> = HashMap::new();
+
+    for i in 0..triangle_count {
+        // Checked once per triangle (not per byte) so a cancel lands promptly on a
+        // multi-million-triangle file without adding measurable overhead to the parse.
+        if i.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
+            return Err(StlError::Cancelled);
+        }
+        // Skip the facet normal (3 f32).
+        for _ in 0..3 {
+            cursor
+                .read_f32::<LittleEndian>()
+                .map_err(|e| StlError::Malformed(e.to_string()))?;
+        }
+        let mut tri_indices = [0u32; 3];
+        for slot in &mut tri_indices {
+            let mut v = [0.0f32; 3];
+            for c in &mut v {
+                *c = cursor
+                    .read_f32::<LittleEndian>()
+                    .map_err(|e| StlError::Malformed(e.to_string()))?;
+            }
+            *slot = weld_vertex(&mut vertices, &mut index_of, v);
+        }
+        // Attribute byte count (2 bytes), unused.
+        cursor
+            .read_u16::<LittleEndian>()
+            .map_err(|e| StlError::Malformed(e.to_string()))?;
+        triangles.push(tri_indices);
+    }
+
+    Ok(TriangleMesh {
+        vertices,
+        triangles,
+    })
+}
+
+fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
+    let reader = BufReader::new(bytes);
+    let mut vertices: Vec<[f32; 3]> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut index_of: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut current: Vec<u32> = Vec::new();
+
+    for (line_no, line) in reader.lines().enumerate() {
+        if line_no.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
+            return Err(StlError::Cancelled);
+        }
+        let line = line.map_err(|e| StlError::Io(e.to_string()))?;
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("vertex") {
+            let coords: Vec<f32> = rest
+                .split_whitespace()
+                .map(|s| {
+                    s.parse::<f32>()
+                        .map_err(|_| StlError::Malformed(format!("bad vertex coordinate: {s}")))
+                })
+                .collect::<Result<_, _>>()?;
+            if coords.len() != 3 {
+                return Err(StlError::Malformed(format!(
+                    "vertex line did not have 3 coordinates: {trimmed}"
+                )));
+            }
+            let idx = weld_vertex(
+                &mut vertices,
+                &mut index_of,
+                [coords[0], coords[1], coords[2]],
+            );
+            current.push(idx);
+        } else if trimmed.starts_with("endfacet") {
+            if current.len() != 3 {
+                return Err(StlError::Malformed(format!(
+                    "facet had {} vertices, expected 3",
+                    current.len()
+                )));
+            }
+            triangles.push([current[0], current[1], current[2]]);
+            current.clear();
+        }
+    }
+
+    if triangles.is_empty() {
+        return Err(StlError::Malformed(
+            "no triangles found in ASCII STL".to_string(),
+        ));
+    }
+
+    Ok(TriangleMesh {
+        vertices,
+        triangles,
+    })
+}
+
+/// Welds a vertex position to an existing index if an (bit-identical) vertex already exists,
+/// so triangles sharing an edge in the source file actually share indices — required for the
+/// watertight check's edge-adjacency counting to work at all.
+fn weld_vertex(
+    vertices: &mut Vec<[f32; 3]>,
+    index_of: &mut HashMap<[u32; 3], u32>,
+    v: [f32; 3],
+) -> u32 {
+    let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+    if let Some(&idx) = index_of.get(&key) {
+        return idx;
+    }
+    let idx = vertices.len() as u32;
+    vertices.push(v);
+    index_of.insert(key, idx);
+    idx
+}
+
+/// TOR-01-fYqRRO5: a file extension this importer supports. Only `.stl` for now — STEP has no
+/// parser yet (see this epic's Context in the implementation plan).
+pub fn is_supported_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("stl"))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ASCII_TETRAHEDRON: &str = "\
+solid tetra
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 1 0 0
+      vertex 0 1 0
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0 1
+      vertex 1 0 0
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 1 0
+      vertex 0 0 1
+    endloop
+  endfacet
+  facet normal 1 1 1
+    outer loop
+      vertex 1 0 0
+      vertex 0 0 1
+      vertex 0 1 0
+    endloop
+  endfacet
+endsolid tetra
+";
+
+    /// TOR-01-YJ2wc3w: imports an ASCII STL and the resulting mesh has the exact triangle count
+    /// the file declares.
+    #[test]
+    fn test_parse_ascii_stl_triangle_count() {
+        let mesh = parse_bytes(ASCII_TETRAHEDRON.as_bytes()).expect("parse should succeed");
+        assert_eq!(mesh.triangles.len(), 4);
+        // 4 triangles, but only 4 distinct vertex positions (a tetrahedron) once welded.
+        assert_eq!(mesh.vertices.len(), 4);
+    }
+
+    #[test]
+    fn test_parse_binary_stl_triangle_count() {
+        // Build a minimal binary STL for a single triangle by hand.
+        let mut bytes = vec![0u8; 80]; // header
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 triangle
+                                                      // normal
+        bytes.extend_from_slice(&0f32.to_le_bytes());
+        bytes.extend_from_slice(&0f32.to_le_bytes());
+        bytes.extend_from_slice(&(-1f32).to_le_bytes());
+        // 3 vertices
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // attribute byte count
+
+        assert!(is_binary_stl(&bytes));
+        let mesh = parse_bytes(&bytes).expect("binary parse should succeed");
+        assert_eq!(mesh.triangles.len(), 1);
+        assert_eq!(mesh.vertices.len(), 3);
+    }
+
+    /// A binary STL whose header claims far more triangles than the file actually has must be
+    /// rejected before any allocation sized from that count — not trusted into
+    /// `Vec::with_capacity`, which would let a tiny file request an enormous allocation.
+    #[test]
+    fn test_binary_stl_with_inflated_triangle_count_is_rejected() {
+        let mut bytes = vec![0u8; 80]; // header, all zero (does not start with "solid")
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // claims ~4 billion triangles
+
+        assert!(is_binary_stl(&bytes));
+        let result = parse_bytes(&bytes);
+        assert!(matches!(result, Err(StlError::Malformed(_))));
+    }
+
+    /// A binary STL declaring zero triangles must be rejected like an empty ASCII file is,
+    /// rather than succeeding with an empty mesh whose bounding box is NaN/Infinity.
+    #[test]
+    fn test_binary_stl_with_zero_triangles_is_rejected() {
+        let mut bytes = vec![0u8; 80]; // header, all zero
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 triangles
+        assert!(is_binary_stl(&bytes));
+        let result = parse_bytes(&bytes);
+        assert!(matches!(result, Err(StlError::Malformed(_))));
+    }
+
+    /// A facet block with the wrong number of `vertex` lines must be rejected, not silently
+    /// dropped — otherwise a corrupt ASCII STL imports with a triangle count that silently
+    /// doesn't match the source file, with no warning to the user.
+    #[test]
+    fn test_ascii_facet_with_wrong_vertex_count_is_rejected() {
+        let bad = "\
+solid bad
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 1 0 0
+    endloop
+  endfacet
+endsolid bad
+";
+        let result = parse_bytes(bad.as_bytes());
+        assert!(matches!(result, Err(StlError::Malformed(_))));
+    }
+
+    /// A binary STL whose header happens to start with "solid" but whose declared triangle
+    /// count doesn't match the file's length (e.g. truncated) must not be routed to the ASCII
+    /// parser just because of that header text — it isn't valid UTF-8, so it stays binary and
+    /// fails with a binary-specific error instead of a confusing "invalid UTF-8" one.
+    #[test]
+    fn test_truncated_binary_stl_with_solid_header_stays_binary() {
+        // Header starts with "solid" (text a real exporter might write) but contains a raw
+        // 0xFF byte right after, which is never valid UTF-8 on its own.
+        let mut bytes = vec![0u8; 80];
+        bytes[0..5].copy_from_slice(b"solid");
+        bytes[5] = 0xFF;
+        // Declare 10 triangles (needs 84 + 500 = 584 bytes) but only provide a handful more —
+        // length mismatch forces the non-length branch of is_binary_stl to decide.
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 20]); // far short of the 500 bytes 10 triangles need
+
+        assert!(
+            is_binary_stl(&bytes),
+            "a non-UTF-8 header starting with \"solid\" must still be classified as binary"
+        );
+        let result = parse_bytes(&bytes);
+        assert!(
+            matches!(result, Err(StlError::Malformed(_))),
+            "expected a binary-specific malformed error, got {result:?}"
+        );
+    }
+
+    /// A parse whose cancellation flag is already set must stop almost immediately with
+    /// `StlError::Cancelled`, not run to completion — this is what makes the UI's Cancel
+    /// button during import actually stop the background work, not just stop watching it.
+    #[test]
+    fn test_parse_binary_stops_when_cancelled() {
+        let mut bytes = vec![0u8; 80];
+        let triangle_count: u32 = 50_000;
+        bytes.extend_from_slice(&triangle_count.to_le_bytes());
+        bytes.resize(bytes.len() + triangle_count as usize * 50, 0u8);
+
+        let cancelled = AtomicBool::new(true);
+        let result = parse_bytes_cancelable(&bytes, &cancelled);
+        assert_eq!(result, Err(StlError::Cancelled));
+    }
+
+    #[test]
+    fn test_parse_ascii_stops_when_cancelled() {
+        let mut big = String::from("solid big\n");
+        for _ in 0..20_000 {
+            big.push_str(
+                "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n\
+                 endloop\nendfacet\n",
+            );
+        }
+        big.push_str("endsolid big\n");
+
+        let cancelled = AtomicBool::new(true);
+        let result = parse_bytes_cancelable(big.as_bytes(), &cancelled);
+        assert_eq!(result, Err(StlError::Cancelled));
+    }
+
+    /// TOR-01-fYqRRO5: the importer's supported-extension check rejects anything but `.stl`.
+    #[test]
+    fn test_unsupported_extension_rejected() {
+        assert!(is_supported_extension(Path::new("plane.stl")));
+        assert!(!is_supported_extension(Path::new("plane.step")));
+        assert!(!is_supported_extension(Path::new("plane.obj")));
+        assert!(!is_supported_extension(Path::new("plane")));
+    }
+}

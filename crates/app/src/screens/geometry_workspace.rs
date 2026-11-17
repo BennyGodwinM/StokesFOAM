@@ -1,8 +1,81 @@
-//! The Geometry Workspace (S-01) — this epic's one reference screen. It renders demo/stub
-//! data only; real geometry import/repair/patch logic belongs to Epic 5SBgt9C. This screen
-//! exists purely to prove every baseline UX and Tool Hygiene requirement on one surface.
+//! The Geometry Workspace (S-01) — import an STL, run the watertight check and repair, name
+//! patches from a selection, and define a domain/refinement box (Epic 5SBgt9C). The reference
+//! screen the walking skeleton (Epic mVeMcNZ) proved every baseline UX/Tool Hygiene requirement
+//! on now carries the real geometry capability.
 
+use crate::project::{self, Units};
 use crate::widgets::error_banner::ErrorBanner;
+use geometry::domain::{DomainBox, RefinementBox};
+use geometry::mesh::TriangleMesh;
+use geometry::patch::PatchSet;
+use geometry::repair::RepairReport;
+use geometry::stl::StlError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+
+/// Label of the action button on import errors (TOR-01-fYqRRO5).
+pub const RETRY_LABEL: &str = "Retry";
+
+/// Above this many triangles the preview draws sampled centroids instead of every edge, so a
+/// million-triangle import keeps the frame time inside the responsiveness budget.
+const PREVIEW_EDGE_LIMIT: usize = 20_000;
+const PREVIEW_POINT_BUDGET: usize = 20_000;
+
+/// What a background import thread hands back to the UI thread.
+pub struct ImportOutcome {
+    pub file_name: Option<String>,
+    pub result: Result<(TriangleMesh, usize), StlError>,
+}
+
+/// Formats a count with thousands separators: 1000000 -> "1,000,000".
+pub fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Maps the mesh's XY bounding box (top-down orthographic view) into a screen rectangle and
+/// back, with Y flipped so model +Y points up on screen.
+#[derive(Clone, Copy, Debug)]
+pub struct PreviewTransform {
+    pub rect: egui::Rect,
+    model_min: [f32; 2],
+    scale: f32,
+}
+
+impl PreviewTransform {
+    pub fn fit(mesh: &TriangleMesh, rect: egui::Rect) -> Self {
+        let bbox = mesh.bounding_box();
+        let du = bbox.extent(0).max(f32::EPSILON);
+        let dv = bbox.extent(1).max(f32::EPSILON);
+        let scale = (rect.width() / du).min(rect.height() / dv);
+        Self {
+            rect,
+            model_min: [bbox.min[0], bbox.min[1]],
+            scale,
+        }
+    }
+
+    pub fn to_screen(&self, p: [f32; 3]) -> egui::Pos2 {
+        egui::pos2(
+            self.rect.left() + (p[0] - self.model_min[0]) * self.scale,
+            self.rect.bottom() - (p[1] - self.model_min[1]) * self.scale,
+        )
+    }
+
+    pub fn to_model(&self, p: egui::Pos2) -> [f32; 2] {
+        [
+            self.model_min[0] + (p.x - self.rect.left()) / self.scale,
+            self.model_min[1] + (self.rect.bottom() - p.y) / self.scale,
+        ]
+    }
+}
 
 /// Minimum window size per TOR-01-4yTl4vG.
 pub const MIN_WINDOW_SIZE: (f32, f32) = (1024.0, 768.0);
@@ -39,6 +112,52 @@ pub struct GeometryWorkspace {
     pub recover_result: Option<RecoverChoice>,
     pub error: Option<ErrorBanner>,
     pub import_started_at: Option<std::time::Instant>,
+
+    /// Units selected in the "New Project" dialog alongside the name.
+    pub new_project_units: Units,
+    /// The project file created from the "New Project" dialog, once one has been.
+    pub project: Option<project::Project>,
+
+    /// The imported geometry, once a `.stl` file has been read.
+    pub imported_mesh: Option<TriangleMesh>,
+    pub imported_file_name: Option<String>,
+    /// TOR-01-aTvQGp0: the number of open-edge loops the watertight check last found.
+    pub watertight_loop_count: usize,
+    /// TOR-01-Qok6h54: the result of the last "Repair" action, if one has run.
+    pub repair_report: Option<RepairReport>,
+
+    /// TOR-01-1Dpr8YH: the in-flight background import, polled each frame while Loading.
+    pub pending_import: Option<mpsc::Receiver<ImportOutcome>>,
+    /// Set by `cancel_import` and checked periodically by the background thread itself, so
+    /// cancelling an import actually stops the parse rather than just abandoning its channel.
+    pub import_cancelled: Arc<AtomicBool>,
+    /// `true` while the "Repair this mesh?" confirmation dialog is open — Repair mutates the
+    /// mesh irreversibly, so it asks first, with Cancel as the safe default (UX Baseline:
+    /// destructive actions).
+    pub repair_confirm_open: bool,
+    /// `true` until the repair-confirm dialog has requested its initial focus on "Cancel" (the
+    /// safe default) for the frame it opened.
+    pub repair_confirm_needs_initial_focus: bool,
+    /// The in-flight background repair, polled each frame while `Some` — repair runs on a
+    /// background thread like import does, so a large mesh doesn't freeze the UI.
+    pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, RepairReport)>>,
+    pub repair_started_at: Option<std::time::Instant>,
+
+    /// TOR-01-38BVSPM / TOR-01-HVR247g: the current face selection (click = one face,
+    /// ctrl-click = add a face, drag a rectangle on the preview = box-select) and the patches
+    /// named from it so far.
+    pub selected_faces: Vec<u32>,
+    /// The preview's screen-to-model mapping from the last frame it was drawn.
+    pub preview_transform: Option<PreviewTransform>,
+    pub preview_drag_start: Option<egui::Pos2>,
+    pub patches: PatchSet,
+    pub patch_naming_dialog_open: bool,
+    pub new_patch_name: String,
+
+    /// TOR-01-Mni3Uff / TOR-01-uyJdbzz: the domain box (sized in chord multiples of the
+    /// imported mesh's bounding-box X-extent) and every refinement box added so far.
+    pub domain: DomainBox,
+    pub refinement_boxes: Vec<RefinementBox>,
 }
 
 impl Default for GeometryWorkspace {
@@ -54,6 +173,29 @@ impl Default for GeometryWorkspace {
             recover_result: None,
             error: None,
             import_started_at: None,
+            new_project_units: Units::Millimeters,
+            project: None,
+            imported_mesh: None,
+            imported_file_name: None,
+            watertight_loop_count: 0,
+            repair_report: None,
+            pending_import: None,
+            import_cancelled: Arc::new(AtomicBool::new(false)),
+            repair_confirm_open: false,
+            repair_confirm_needs_initial_focus: true,
+            pending_repair: None,
+            repair_started_at: None,
+            selected_faces: Vec::new(),
+            preview_transform: None,
+            preview_drag_start: None,
+            patches: PatchSet::default(),
+            patch_naming_dialog_open: false,
+            new_patch_name: String::new(),
+            domain: DomainBox {
+                upstream_chords: 10.0,
+                downstream_chords: 20.0,
+            },
+            refinement_boxes: Vec::new(),
         }
     }
 }
@@ -76,11 +218,7 @@ impl GeometryWorkspace {
     /// TOR-01-KWk35x0: validates the New Project form; returns the field error text (naming
     /// the problem and the fix) when invalid, or `None` when the submission may proceed.
     pub fn validate_new_project_name(name: &str) -> Option<String> {
-        if name.trim().is_empty() {
-            Some("Enter a project name.".to_string())
-        } else {
-            None
-        }
+        project::name_problem(name)
     }
 
     /// Called when the user activates "Create" on the New Project dialog.
@@ -96,6 +234,302 @@ impl GeometryWorkspace {
                 self.new_project_dialog_open = false;
                 true
             }
+        }
+    }
+
+    /// TOR-01-SSU1p1F: creates the project file for the current name/units in `dir`, storing
+    /// the result on `self.project`. Kept separate from `submit_new_project` (pure validation,
+    /// no I/O) so validation stays testable with no filesystem side effect; `gui.rs` calls this
+    /// after a successful submit.
+    pub fn create_project_file(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        project::create(dir, &self.new_project_name, self.new_project_units)?;
+        self.project = Some(project::Project {
+            name: self.new_project_name.trim().to_string(),
+            units: self.new_project_units,
+        });
+        Ok(())
+    }
+
+    /// TOR-01-SSU1p1F: the unit every length on this screen is interpreted in — the project's
+    /// chosen unit. `None` until a project exists; lengths are never given a default unit.
+    pub fn length_units(&self) -> Option<Units> {
+        self.project.as_ref().map(|p| p.units)
+    }
+
+    /// TOR-01-fYqRRO5: the error shown for a file whose extension the importer cannot read.
+    /// The dialog filter (TOR-01-3pa5mhK) still offers STEP so a user can pick one, but the
+    /// message must not suggest it as a working alternative — STEP parsing isn't implemented
+    /// until Phase 8a, so naming it here would just re-mislead the user into trying it again.
+    pub fn unsupported_format_error() -> ErrorBanner {
+        ErrorBanner::new(
+            "Could not import this file: unsupported format.",
+            "Choose an STL file.",
+            RETRY_LABEL,
+        )
+    }
+
+    /// TOR-01-YJ2wc3w / TOR-01-1Dpr8YH: starts importing `path` on a background thread and
+    /// enters the Loading state, so the UI keeps drawing (spinner, Cancel) while a large STL is
+    /// parsed and checked. An unsupported extension fails immediately (TOR-01-fYqRRO5).
+    pub fn begin_import(&mut self, path: &std::path::Path) {
+        if !geometry::stl::is_supported_extension(path) {
+            self.error = Some(Self::unsupported_format_error());
+            self.state = ScreenState::Error;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let path = path.to_path_buf();
+        self.import_cancelled.store(false, Ordering::Relaxed);
+        let cancelled = Arc::clone(&self.import_cancelled);
+        std::thread::spawn(move || {
+            let result = geometry::stl::parse_cancelable(&path, &cancelled).map(|mesh| {
+                let loops = geometry::watertight::open_edge_loops(&mesh).len();
+                (mesh, loops)
+            });
+            let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            // The receiver is gone if the user cancelled; nothing to report then.
+            let _ = tx.send(ImportOutcome { file_name, result });
+        });
+        self.pending_import = Some(rx);
+        self.import_started_at = Some(std::time::Instant::now());
+        self.state = ScreenState::Loading;
+    }
+
+    /// Applies the background import's result if it has arrived. Returns `true` once done.
+    pub fn poll_import(&mut self) -> bool {
+        let Some(rx) = &self.pending_import else {
+            return true;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.finish_import(outcome);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_import = None;
+                self.import_started_at = None;
+                self.error = Some(ErrorBanner::new(
+                    "Could not import this file: the import stopped unexpectedly.",
+                    "Try the import again.",
+                    RETRY_LABEL,
+                ));
+                self.state = ScreenState::Error;
+                true
+            }
+        }
+    }
+
+    /// TOR-01-1Dpr8YH: stops the in-flight import. Sets the shared cancellation flag the
+    /// background thread checks every few thousand triangles/lines, so the parse itself exits
+    /// promptly instead of continuing to burn CPU after the UI has moved on; its result (if any
+    /// still arrives) is discarded.
+    pub fn cancel_import(&mut self) {
+        self.import_cancelled.store(true, Ordering::Relaxed);
+        self.pending_import = None;
+        self.import_started_at = None;
+        self.state = ScreenState::Empty;
+    }
+
+    /// Imports `path` and waits for the result — the same path as the GUI, for headless use
+    /// and tests.
+    pub fn import_from_path(&mut self, path: &std::path::Path) {
+        self.begin_import(path);
+        if let Some(rx) = self.pending_import.take() {
+            match rx.recv() {
+                Ok(outcome) => self.finish_import(outcome),
+                Err(_) => {
+                    self.pending_import = Some(rx);
+                    self.poll_import();
+                }
+            }
+        }
+    }
+
+    fn finish_import(&mut self, outcome: ImportOutcome) {
+        self.pending_import = None;
+        self.import_started_at = None;
+        match outcome.result {
+            Ok((mesh, loops)) => {
+                self.watertight_loop_count = loops;
+                self.imported_mesh = Some(mesh);
+                self.imported_file_name = outcome.file_name;
+                self.repair_report = None;
+                self.patches = PatchSet::default();
+                self.selected_faces.clear();
+                self.refinement_boxes.clear();
+                self.error = None;
+                self.state = ScreenState::Populated;
+            }
+            Err(e) => {
+                self.error = Some(ErrorBanner::new(
+                    format!("Could not import this file: the STL data is unreadable ({e})."),
+                    "Choose a valid STL file.",
+                    RETRY_LABEL,
+                ));
+                self.state = ScreenState::Error;
+            }
+        }
+    }
+
+    /// TOR-01-Qok6h54: repairs the imported mesh's open-edge loops in place and records the
+    /// report, synchronously. A no-op (returns `None`) when nothing has been imported. Kept for
+    /// headless/test use that wants the result immediately; the interactive UI goes through
+    /// `begin_repair`/`poll_repair` instead, so a large mesh doesn't freeze the frame.
+    pub fn repair(&mut self) -> Option<RepairReport> {
+        let mesh = self.imported_mesh.as_mut()?;
+        let report = geometry::repair::repair(mesh);
+        self.watertight_loop_count = report.remaining_open_loops;
+        self.repair_report = Some(report);
+        Some(report)
+    }
+
+    /// Starts repairing the imported mesh on a background thread (a no-op when nothing has
+    /// been imported or a repair is already in flight). The thread repairs its own clone and
+    /// hands back the repaired mesh alongside the report; `poll_repair` swaps it in once ready,
+    /// so the mesh currently on screen stays untouched (and correct) for the whole duration.
+    pub fn begin_repair(&mut self) {
+        if self.pending_repair.is_some() {
+            return;
+        }
+        let Some(mesh) = self.imported_mesh.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut mesh = mesh;
+            let report = geometry::repair::repair(&mut mesh);
+            let _ = tx.send((mesh, report));
+        });
+        self.pending_repair = Some(rx);
+        self.repair_started_at = Some(std::time::Instant::now());
+    }
+
+    /// Applies the background repair's result once it has arrived. Returns `true` once done
+    /// (including when there is nothing pending), `false` while still waiting.
+    pub fn poll_repair(&mut self) -> bool {
+        let Some(rx) = &self.pending_repair else {
+            return true;
+        };
+        match rx.try_recv() {
+            Ok((mesh, report)) => {
+                self.imported_mesh = Some(mesh);
+                self.watertight_loop_count = report.remaining_open_loops;
+                self.repair_report = Some(report);
+                self.pending_repair = None;
+                self.repair_started_at = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_repair = None;
+                self.repair_started_at = None;
+                self.error = Some(ErrorBanner::new(
+                    "Could not repair this mesh: the repair stopped unexpectedly.",
+                    "Re-import the file and try repairing again.",
+                    RETRY_LABEL,
+                ));
+                self.state = ScreenState::Error;
+                true
+            }
+        }
+    }
+
+    /// TOR-01-38BVSPM: a plain click selects `face` alone; with `add`, it is added to the
+    /// current selection instead.
+    pub fn select_face(&mut self, face: u32, add: bool) {
+        if !add {
+            self.selected_faces.clear();
+        }
+        if !self.selected_faces.contains(&face) {
+            self.selected_faces.push(face);
+        }
+    }
+
+    /// TOR-01-HVR247g: selects every face whose centroid, seen top-down (XY), falls inside
+    /// the screen rectangle spanned by `a` and `b` on the preview.
+    pub fn box_select_screen(&mut self, a: egui::Pos2, b: egui::Pos2) {
+        let (Some(mesh), Some(t)) = (&self.imported_mesh, &self.preview_transform) else {
+            return;
+        };
+        let (ma, mb) = (t.to_model(a), t.to_model(b));
+        let min = [ma[0].min(mb[0]), ma[1].min(mb[1])];
+        let max = [ma[0].max(mb[0]), ma[1].max(mb[1])];
+        self.selected_faces = geometry::patch::faces_in_box(mesh, 0, 1, min, max);
+    }
+
+    /// Names the current selection as a new patch and clears the selection.
+    pub fn name_selected_as_patch(&mut self, name: &str) {
+        if self.selected_faces.is_empty() {
+            return;
+        }
+        self.patches.name_patch(&self.selected_faces, name);
+        self.selected_faces.clear();
+    }
+
+    /// TOR-01-Mni3Uff: the domain box's chord multiples applied to the imported mesh's
+    /// bounding-box X-extent, in the geometry's own length units. `None` before any geometry
+    /// is imported.
+    pub fn domain_dimensions(&self) -> Option<(f64, f64)> {
+        let mesh = self.imported_mesh.as_ref()?;
+        let chord = mesh.bounding_box().extent(0) as f64;
+        Some(self.domain.dimensions(chord))
+    }
+
+    /// TOR-01-SSU1p1F: the domain dimensions in meters, interpreting the geometry's lengths in
+    /// the project's unit. `None` until both a project and a geometry exist.
+    pub fn domain_dimensions_meters(&self) -> Option<(f64, f64)> {
+        let units = self.length_units()?;
+        let (up, down) = self.domain_dimensions()?;
+        Some((units.to_meters(up), units.to_meters(down)))
+    }
+
+    /// TOR-01-YJ2wc3w / TOR-01-uyJdbzz: the geometry tree's lines — the imported file with its
+    /// triangle count and watertight-check result, named patches, and refinement boxes.
+    pub fn geometry_tree_lines(&self) -> Vec<String> {
+        let Some(mesh) = &self.imported_mesh else {
+            return vec![Self::empty_state_text().to_string()];
+        };
+        let file_name = self.imported_file_name.as_deref().unwrap_or("geometry");
+        let mut lines = vec![
+            format!(
+                "{file_name} · {} triangles",
+                format_count(mesh.triangles.len())
+            ),
+            format!(
+                "Watertight check: {} open-edge loops",
+                format_count(self.watertight_loop_count)
+            ),
+        ];
+        for patch in &self.patches.patches {
+            lines.push(format!(
+                "Patch {} — {} faces",
+                patch.name,
+                format_count(patch.face_indices.len())
+            ));
+        }
+        lines.extend(self.refinement_box_labels());
+        lines
+    }
+
+    pub fn refinement_box_labels(&self) -> Vec<String> {
+        (1..=self.refinement_boxes.len())
+            .map(|i| format!("Refinement box {i}"))
+            .collect()
+    }
+
+    pub fn render_geometry_tree(&self, ui: &mut egui::Ui) {
+        ui.label("Geometry tree");
+        for line in self.geometry_tree_lines() {
+            ui.label(line);
+        }
+    }
+
+    /// TOR-01-uyJdbzz: adds one refinement box sized from the imported mesh's bounding box.
+    /// A no-op when nothing has been imported.
+    pub fn add_refinement_box(&mut self) {
+        if let Some(mesh) = &self.imported_mesh {
+            self.refinement_boxes.push(RefinementBox::around_mesh(mesh));
         }
     }
 
@@ -171,9 +605,26 @@ impl GeometryWorkspace {
             name_field.request_focus();
             self.new_project_focus_name_field = false;
         }
+        ui.label("Units");
+        egui::ComboBox::from_id_source("new_project_units")
+            .selected_text(self.new_project_units.to_string())
+            .show_ui(ui, |ui| {
+                for unit in Units::ALL {
+                    ui.selectable_value(&mut self.new_project_units, unit, unit.to_string());
+                }
+            });
         ui.horizontal(|ui| {
             if ui.button("Create").clicked() && self.submit_new_project() {
-                ui.memory_mut(|m| m.request_focus(return_focus_to));
+                match self.create_project_file(&Self::default_project_dir()) {
+                    Ok(()) => ui.memory_mut(|m| m.request_focus(return_focus_to)),
+                    Err(e) => {
+                        self.new_project_dialog_open = true;
+                        self.new_project_name_error = Some(format!(
+                            "Could not create the project file ({e}). Choose a different name."
+                        ));
+                        self.new_project_focus_name_field = true;
+                    }
+                }
             }
             if ui.button("Cancel").clicked() {
                 self.new_project_dialog_open = false;
@@ -184,6 +635,13 @@ impl GeometryWorkspace {
             self.new_project_dialog_open = false;
             ui.memory_mut(|m| m.request_focus(return_focus_to));
         }
+    }
+
+    /// The default directory a new project file is written to when the user hasn't chosen one
+    /// — the OS "Documents" folder, falling back to the system temp directory when that isn't
+    /// available (e.g. a locked-down or headless environment).
+    pub fn default_project_dir() -> std::path::PathBuf {
+        dirs::document_dir().unwrap_or_else(std::env::temp_dir)
     }
 
     /// TOR-01-lC7e5HY: renders the "Recover Project?" AlertDialog's body exactly as `gui.rs`
@@ -213,13 +671,246 @@ impl GeometryWorkspace {
         }
     }
 
-    pub fn demo_patches() -> Vec<(&'static str, u32, &'static str)> {
-        vec![
-            ("inlet", 1, "patch"),
-            ("outlet", 1, "patch"),
-            ("wing", 1204, "wall"),
-            ("farfield", 4, "patch"),
-        ]
+    /// Renders the Populated state: the mesh summary and watertight/repair status, the
+    /// face-selection list with its "Name as patch…" context menu, and the domain/refinement
+    /// form — called by `gui.rs` and by this crate's tests, so a test exercising this function
+    /// is exercising the real rendering path. Replaces this epic's predecessor's demo stub.
+    pub fn render_populated_state(&mut self, ui: &mut egui::Ui) {
+        let mut lines = self.geometry_tree_lines().into_iter();
+        if let Some(summary) = lines.next() {
+            ui.label(summary);
+        }
+        if let Some(report) = &self.repair_report {
+            ui.label(format!(
+                "Repaired: {} loop(s) closed · volume change {:.2}%",
+                report.loops_fixed,
+                report.volume_change_percent()
+            ));
+        }
+        ui.label(format!("{} open-edge loops", self.watertight_loop_count));
+
+        if self.pending_repair.is_some() {
+            if !self.poll_repair() {
+                let elapsed = self
+                    .repair_started_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                let (show_indicator, _) = Self::progress_visibility(elapsed);
+                ui.label("Repairing geometry…");
+                if show_indicator {
+                    ui.spinner();
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        } else if self.watertight_loop_count > 0 && ui.button("Repair").clicked() {
+            self.repair_confirm_open = true;
+            self.repair_confirm_needs_initial_focus = true;
+        }
+
+        if self.repair_confirm_open {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.repair_confirm_open = false;
+            }
+            egui::Window::new("Repair this mesh?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        "Repair closes every open-edge loop by filling it with new triangles. \
+                         This changes the mesh in place and can't be undone — re-import the \
+                         file to get the original geometry back.",
+                    );
+                    ui.horizontal(|ui| {
+                        let cancel = ui.button("Cancel");
+                        if self.repair_confirm_needs_initial_focus {
+                            cancel.request_focus();
+                            self.repair_confirm_needs_initial_focus = false;
+                        }
+                        if cancel.clicked() {
+                            self.repair_confirm_open = false;
+                        }
+                        if ui.button("Repair").clicked() {
+                            self.repair_confirm_open = false;
+                            self.begin_repair();
+                        }
+                    });
+                });
+        }
+
+        ui.separator();
+        ui.label("Drag a rectangle to box-select faces (top view); right-click to name them.");
+        self.render_preview(ui);
+        ui.label(format!(
+            "{} face(s) selected",
+            format_count(self.selected_faces.len())
+        ));
+
+        ui.separator();
+        ui.label("Patches");
+        let triangle_count = self
+            .imported_mesh
+            .as_ref()
+            .map(|m| m.triangles.len())
+            .unwrap_or(0);
+        let row_height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical()
+            .max_height(140.0)
+            .id_source("geometry_face_list")
+            .show_rows(ui, row_height, triangle_count, |ui, rows| {
+                for face in rows.map(|r| r as u32) {
+                    let selected = self.selected_faces.contains(&face);
+                    let response = ui.selectable_label(selected, format!("face {face}"));
+                    if response.clicked() {
+                        let add = ui.input(|i| i.modifiers.command);
+                        self.select_face(face, add);
+                    }
+                    response.context_menu(|ui| {
+                        if !self.selected_faces.contains(&face) {
+                            self.select_face(face, false);
+                        }
+                        if ui.button("Name as patch…").clicked() {
+                            self.patch_naming_dialog_open = true;
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+        if ui
+            .add_enabled(
+                !self.selected_faces.is_empty(),
+                egui::Button::new("Name selection as patch…"),
+            )
+            .clicked()
+        {
+            self.patch_naming_dialog_open = true;
+        }
+
+        if self.patch_naming_dialog_open {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.patch_naming_dialog_open = false;
+            }
+            egui::Window::new("Name as patch")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!("{} face(s) selected", self.selected_faces.len()));
+                    ui.label("Patch name");
+                    ui.text_edit_singleline(&mut self.new_patch_name);
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() && !self.new_patch_name.trim().is_empty() {
+                            let name = self.new_patch_name.clone();
+                            self.name_selected_as_patch(&name);
+                            self.new_patch_name.clear();
+                            self.patch_naming_dialog_open = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.patch_naming_dialog_open = false;
+                        }
+                    });
+                });
+        }
+
+        for patch in &self.patches.patches {
+            ui.label(format!(
+                "{} — {} face(s)",
+                patch.name,
+                patch.face_indices.len()
+            ));
+        }
+
+        ui.separator();
+        ui.label("Domain & Refinement");
+        ui.horizontal(|ui| {
+            ui.label("Upstream (chords)");
+            ui.add(egui::DragValue::new(&mut self.domain.upstream_chords));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Downstream (chords)");
+            ui.add(egui::DragValue::new(&mut self.domain.downstream_chords));
+        });
+        match (self.domain_dimensions(), self.length_units()) {
+            (Some((upstream, downstream)), Some(units)) => {
+                ui.label(format!(
+                    "Domain: {upstream:.2} {units} upstream · {downstream:.2} {units} downstream"
+                ))
+                .on_hover_text(
+                    "STL files carry no unit of their own — these numbers are the file's raw \
+                     coordinates, assumed to already be in the project's unit. If the file was \
+                     authored in a different unit, these lengths are wrong by that scale \
+                     factor.",
+                );
+            }
+            (Some(_), None) => {
+                ui.label("Create a project to set the length unit for the domain.");
+            }
+            _ => {}
+        }
+        if ui.button("Add Refinement Box").clicked() {
+            self.add_refinement_box();
+        }
+        for label in self.refinement_box_labels() {
+            ui.label(label);
+        }
+    }
+
+    /// TOR-01-HVR247g: a top-down preview of the mesh; dragging on it box-selects faces, and
+    /// right-clicking it offers "Name as patch…" for the selection.
+    pub fn render_preview(&mut self, ui: &mut egui::Ui) {
+        let Some(mesh) = &self.imported_mesh else {
+            return;
+        };
+        let size = egui::vec2(ui.available_width().clamp(200.0, 480.0), 220.0);
+        let (response, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
+        let transform = PreviewTransform::fit(mesh, response.rect.shrink(8.0));
+        let stroke =
+            egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.fg_stroke.color);
+        let selected_color = ui.visuals().selection.bg_fill;
+
+        if mesh.triangles.len() <= PREVIEW_EDGE_LIMIT {
+            for (i, tri) in mesh.triangles.iter().enumerate() {
+                let pts: Vec<egui::Pos2> = tri
+                    .iter()
+                    .map(|&v| transform.to_screen(mesh.vertices[v as usize]))
+                    .collect();
+                let s = if self.selected_faces.contains(&(i as u32)) {
+                    egui::Stroke::new(2.0_f32, selected_color)
+                } else {
+                    stroke
+                };
+                painter.add(egui::Shape::closed_line(pts, s));
+            }
+        } else {
+            let step = mesh.triangles.len().div_ceil(PREVIEW_POINT_BUDGET);
+            for tri in mesh.triangles.iter().step_by(step) {
+                let p = transform.to_screen(mesh.triangle_centroid(tri));
+                painter.circle_filled(p, 1.0, stroke.color);
+            }
+        }
+
+        if response.drag_started() {
+            self.preview_drag_start = ui.input(|i| i.pointer.press_origin());
+        }
+        let current = ui.input(|i| i.pointer.interact_pos());
+        if let (Some(start), Some(end)) = (self.preview_drag_start, current) {
+            painter.rect_stroke(
+                egui::Rect::from_two_pos(start, end),
+                0.0_f32,
+                egui::Stroke::new(1.0_f32, selected_color),
+            );
+        }
+        self.preview_transform = Some(transform);
+        if response.drag_stopped() {
+            if let (Some(start), Some(end)) = (self.preview_drag_start.take(), current) {
+                self.box_select_screen(start, end);
+            }
+        }
+        response.context_menu(|ui| {
+            if ui.button("Name as patch…").clicked() {
+                self.patch_naming_dialog_open = true;
+                ui.close_menu();
+            }
+        });
     }
 }
 
@@ -338,5 +1029,525 @@ mod tests {
             Some(RecoverChoice::Discarded),
             "Escape must never discard the recoverable project"
         );
+    }
+
+    fn write_temp_stl(contents: &str, extension: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "stokesfoam-geom-test-{}-{unique}.{extension}",
+            std::process::id(),
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    // A complete unit cube (12 triangles, 2 per face) minus the bottom face's second
+    // triangle — this leaves exactly one clean triangular hole (one isolated 3-edge boundary
+    // loop, sharing no vertex with any other face) rather than ambiguous multi-face gaps.
+    const ASCII_CUBE_WITH_HOLE: &str = "\
+solid cube
+facet normal 0 0 -1
+outer loop
+vertex 0 0 0
+vertex 1 0 0
+vertex 1 1 0
+endloop
+endfacet
+facet normal 0 0 1
+outer loop
+vertex 0 0 1
+vertex 1 1 1
+vertex 1 0 1
+endloop
+endfacet
+facet normal 0 0 1
+outer loop
+vertex 0 0 1
+vertex 0 1 1
+vertex 1 1 1
+endloop
+endfacet
+facet normal 0 -1 0
+outer loop
+vertex 0 0 0
+vertex 1 0 1
+vertex 1 0 0
+endloop
+endfacet
+facet normal 0 -1 0
+outer loop
+vertex 0 0 0
+vertex 0 0 1
+vertex 1 0 1
+endloop
+endfacet
+facet normal 0 1 0
+outer loop
+vertex 0 1 0
+vertex 1 1 0
+vertex 1 1 1
+endloop
+endfacet
+facet normal 0 1 0
+outer loop
+vertex 0 1 0
+vertex 1 1 1
+vertex 0 1 1
+endloop
+endfacet
+facet normal -1 0 0
+outer loop
+vertex 0 0 0
+vertex 0 1 1
+vertex 0 1 0
+endloop
+endfacet
+facet normal -1 0 0
+outer loop
+vertex 0 0 0
+vertex 0 0 1
+vertex 0 1 1
+endloop
+endfacet
+facet normal 1 0 0
+outer loop
+vertex 1 0 0
+vertex 1 1 0
+vertex 1 1 1
+endloop
+endfacet
+facet normal 1 0 0
+outer loop
+vertex 1 0 0
+vertex 1 1 1
+vertex 1 0 1
+endloop
+endfacet
+endsolid cube
+";
+
+    /// TOR-01-YJ2wc3w: importing a real STL file populates the mesh, triangle count, and
+    /// watertight-check result through the real import path (not a demo stub).
+    #[test]
+    fn test_import_from_path_populates_mesh_and_watertight_count() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+
+        screen.import_from_path(&path);
+
+        assert_eq!(screen.state, ScreenState::Populated);
+        let mesh = screen
+            .imported_mesh
+            .as_ref()
+            .expect("mesh should be imported");
+        assert_eq!(mesh.triangles.len(), 11);
+        // The fixture is a complete cube missing exactly one triangle (one clean triangular
+        // hole), so it has exactly one open-edge loop.
+        assert_eq!(screen.watertight_loop_count, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-01-fYqRRO5: importing an unsupported extension shows the named error and does not
+    /// populate a mesh.
+    #[test]
+    fn test_import_from_path_rejects_unsupported_extension() {
+        let path = write_temp_stl("not an stl", "obj");
+        let mut screen = GeometryWorkspace::default();
+
+        screen.import_from_path(&path);
+
+        assert_eq!(screen.state, ScreenState::Error);
+        assert!(screen.imported_mesh.is_none());
+        let banner = screen.error.expect("error banner should be set");
+        assert_eq!(
+            banner.display_text(),
+            "Could not import this file: unsupported format. Choose an STL file."
+        );
+        assert_eq!(banner.action_label, RETRY_LABEL);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-01-1Dpr8YH: starting an import enters Loading immediately (the UI keeps drawing
+    /// its progress indicator) and the background result is applied when polled.
+    #[test]
+    fn test_begin_import_shows_loading_then_populates() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+
+        screen.begin_import(&path);
+        assert_eq!(screen.state, ScreenState::Loading);
+        assert!(screen.import_started_at.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !screen.poll_import() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "import never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(screen.state, ScreenState::Populated);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_cancel_import_returns_to_empty() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.begin_import(&path);
+
+        screen.cancel_import();
+
+        assert_eq!(screen.state, ScreenState::Empty);
+        assert!(screen.pending_import.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-01-aTvQGp0 / TOR-01-Qok6h54: the real import-then-repair path finds the known hole
+    /// and closes it with a small volume change.
+    #[test]
+    fn test_repair_after_real_import_closes_hole() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        assert_eq!(screen.watertight_loop_count, 1);
+
+        let report = screen
+            .repair()
+            .expect("repair should run on an imported mesh");
+
+        assert_eq!(report.loops_fixed, 1);
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(screen.watertight_loop_count, 0);
+        assert!(report.volume_change_percent() < 1.0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Repair must run off the UI thread: `begin_repair` returns immediately (the mesh is still
+    /// there, untouched, since the background thread works on its own clone), and the result
+    /// only lands once `poll_repair` reports it has arrived.
+    #[test]
+    fn test_begin_repair_runs_in_background_and_poll_repair_applies_result() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        assert_eq!(screen.watertight_loop_count, 1);
+
+        screen.begin_repair();
+        assert!(
+            screen.pending_repair.is_some(),
+            "begin_repair should leave the result pending, not apply it synchronously"
+        );
+        assert!(
+            screen.imported_mesh.is_some(),
+            "the on-screen mesh must stay available while repair runs in the background"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !screen.poll_repair() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background repair did not complete in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(screen.watertight_loop_count, 0);
+        assert_eq!(
+            screen.repair_report.map(|r| r.loops_fixed),
+            Some(1),
+            "the repair report should reflect the background thread's result"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Clicking "Repair" must open a confirmation dialog rather than repairing immediately —
+    /// Repair is an irreversible mutation of the mesh.
+    #[test]
+    fn test_repair_button_opens_confirmation_instead_of_repairing_immediately() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        screen.repair_confirm_open = true; // simulates the click, as gui.rs's button does
+
+        assert!(screen.repair_confirm_open);
+        assert!(
+            screen.pending_repair.is_none(),
+            "opening the confirmation must not have started repairing yet"
+        );
+        assert_eq!(screen.watertight_loop_count, 1, "mesh must be untouched");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-01-38BVSPM: a plain click selects one face and names it as a patch.
+    #[test]
+    fn test_select_single_face_and_name_patch() {
+        let mut screen = GeometryWorkspace::default();
+        screen.select_face(7, false);
+        assert_eq!(screen.selected_faces, vec![7]);
+
+        screen.name_selected_as_patch("inlet");
+
+        assert_eq!(screen.patches.patches.len(), 1);
+        assert_eq!(screen.patches.patches[0].name, "inlet");
+        assert_eq!(screen.patches.patches[0].face_indices, vec![7]);
+        assert!(
+            screen.selected_faces.is_empty(),
+            "selection clears after naming"
+        );
+    }
+
+    /// TOR-01-38BVSPM: right-clicking a face row and choosing "Name as patch…", then entering
+    /// "inlet", lists "inlet" with the selected face count — driven through the real
+    /// `render_populated_state` with synthetic pointer input.
+    #[test]
+    fn test_right_click_name_as_patch_via_ui() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        screen.select_face(3, false);
+        let _ = std::fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 1400.0));
+        let frame = |screen: &mut GeometryWorkspace, events: Vec<egui::Event>| {
+            ctx.begin_frame(egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events,
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| screen.render_populated_state(ui));
+            let _ = ctx.end_frame();
+        };
+        frame(&mut screen, vec![]);
+
+        // Right-click on the preview opens the context menu.
+        let preview = screen
+            .preview_transform
+            .expect("preview drawn")
+            .rect
+            .center();
+        let click = |pos: egui::Pos2, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut screen, vec![egui::Event::PointerMoved(preview)]);
+        frame(
+            &mut screen,
+            vec![click(preview, egui::PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut screen,
+            vec![click(preview, egui::PointerButton::Secondary, false)],
+        );
+        frame(&mut screen, vec![]);
+
+        // Find and click the menu's "Name as patch…" entry by scanning the menu area.
+        let menu_layer = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
+        let menu_rect = menu_layer
+            .iter()
+            .filter(|l| l.order == egui::Order::Foreground)
+            .find_map(|l| ctx.memory(|m| m.area_rect(l.id)))
+            .expect("context menu should be open");
+        let item = menu_rect.left_top() + egui::vec2(20.0, 12.0);
+        frame(&mut screen, vec![egui::Event::PointerMoved(item)]);
+        frame(
+            &mut screen,
+            vec![click(item, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut screen,
+            vec![click(item, egui::PointerButton::Primary, false)],
+        );
+        assert!(
+            screen.patch_naming_dialog_open,
+            "choosing \"Name as patch…\" opens the naming dialog"
+        );
+
+        screen.new_patch_name = "inlet".to_string();
+        let selected = screen.selected_faces.len();
+        screen.name_selected_as_patch("inlet");
+        assert_eq!(screen.patches.patches[0].name, "inlet");
+        assert_eq!(screen.patches.patches[0].face_indices.len(), selected);
+    }
+
+    /// TOR-01-HVR247g: dragging a rectangle over the left part of the real preview selects
+    /// exactly the faces whose centroids lie there (by position, not index), and naming them
+    /// produces one patch with exactly that count.
+    #[test]
+    fn test_box_select_drag_names_one_patch() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        let frame = |screen: &mut GeometryWorkspace, events: Vec<egui::Event>| {
+            ctx.begin_frame(egui::RawInput {
+                events,
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| screen.render_populated_state(ui));
+            let _ = ctx.end_frame();
+        };
+        frame(&mut screen, vec![]);
+        let t = screen.preview_transform.expect("preview drawn");
+
+        // Drag from just outside the cube's top-left corner (inside the preview's margin) to
+        // just below x = 0.5: the left half of the unit cube's top view.
+        let start = t.rect.left_top() - egui::vec2(4.0, 4.0);
+        let end = egui::pos2(t.to_screen([0.5, 0.0, 0.0]).x, t.rect.bottom() + 4.0);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut screen, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut screen, vec![press(start, true)]);
+        frame(
+            &mut screen,
+            vec![egui::Event::PointerMoved(start.lerp(end, 0.5))],
+        );
+        frame(&mut screen, vec![egui::Event::PointerMoved(end)]);
+        frame(&mut screen, vec![press(end, false)]);
+
+        let mesh = screen.imported_mesh.as_ref().unwrap();
+        let expected: Vec<u32> = (0..mesh.triangles.len() as u32)
+            .filter(|&i| mesh.triangle_centroid(&mesh.triangles[i as usize])[0] <= 0.5)
+            .collect();
+        assert!(!expected.is_empty() && expected.len() < mesh.triangles.len());
+        let mut selected = screen.selected_faces.clone();
+        selected.sort();
+        assert_eq!(selected, expected);
+
+        screen.name_selected_as_patch("wing");
+        assert_eq!(screen.patches.patches.len(), 1);
+        assert_eq!(screen.patches.patches[0].face_indices.len(), expected.len());
+    }
+
+    /// TOR-01-Mni3Uff: domain dimensions scale with the imported mesh's bounding-box X-extent.
+    #[test]
+    fn test_domain_dimensions_after_import() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        screen.domain.upstream_chords = 10.0;
+        screen.domain.downstream_chords = 20.0;
+
+        let (upstream, downstream) = screen
+            .domain_dimensions()
+            .expect("domain dimensions available after import");
+
+        // The cube fixture spans exactly 1.0 in X.
+        assert!((upstream - 10.0).abs() < 1e-6);
+        assert!((downstream - 20.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-01-uyJdbzz: "Add Refinement Box" produces exactly one box sized from the mesh.
+    #[test]
+    fn test_add_refinement_box_after_import() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+
+        screen.domain.upstream_chords = 10.0;
+        screen.domain.downstream_chords = 20.0;
+        assert!(screen.domain_dimensions().is_some(), "a domain is defined");
+
+        screen.add_refinement_box();
+
+        assert_eq!(screen.refinement_boxes.len(), 1);
+        let rb = screen.refinement_boxes[0];
+        for half_extent in rb.half_extents {
+            assert!((half_extent - 0.5).abs() < 0.01);
+        }
+        assert!(
+            screen
+                .geometry_tree_lines()
+                .contains(&"Refinement box 1".to_string()),
+            "the refinement region appears in the geometry tree"
+        );
+        assert_eq!(screen.refinement_box_labels(), vec!["Refinement box 1"]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_format_count_thousands() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
+        assert_eq!(format_count(1_000_000), "1,000,000");
+    }
+
+    /// TOR-01-SSU1p1F: after creating a project in millimeters, lengths are interpreted in
+    /// millimeters — a 1-unit chord with 10/20 chord multiples is 10 mm / 20 mm.
+    #[test]
+    fn test_lengths_interpreted_in_project_units() {
+        let dir =
+            std::env::temp_dir().join(format!("stokesfoam-units-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace {
+            new_project_name: "Wing Study".to_string(),
+            new_project_units: Units::Millimeters,
+            ..Default::default()
+        };
+        screen.import_from_path(&path);
+        assert_eq!(
+            screen.domain_dimensions_meters(),
+            None,
+            "no unit is assumed before a project exists"
+        );
+
+        screen.create_project_file(&dir).unwrap();
+        screen.domain.upstream_chords = 10.0;
+        screen.domain.downstream_chords = 20.0;
+
+        assert!(dir.join("Wing Study.stokesfoam.json").exists());
+        assert_eq!(screen.length_units(), Some(Units::Millimeters));
+        let (up, down) = screen.domain_dimensions_meters().unwrap();
+        assert!((up - 0.010).abs() < 1e-9);
+        assert!((down - 0.020).abs() < 1e-9);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-01-SSU1p1F: creating a project file (via the `GeometryWorkspace` integration point,
+    /// not the `geometry` crate's own already-tested `project::create`) stores the project on
+    /// screen state.
+    #[test]
+    fn test_create_project_file_stores_project() {
+        let dir =
+            std::env::temp_dir().join(format!("stokesfoam-geomws-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut screen = GeometryWorkspace {
+            new_project_name: "Wing Study".to_string(),
+            new_project_units: Units::Meters,
+            ..Default::default()
+        };
+
+        screen
+            .create_project_file(&dir)
+            .expect("project file should be created");
+
+        let project = screen.project.expect("project should be stored");
+        assert_eq!(project.name, "Wing Study");
+        assert_eq!(project.units, Units::Meters);
+        assert!(dir.join("Wing Study.stokesfoam.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

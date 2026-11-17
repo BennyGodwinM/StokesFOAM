@@ -1,6 +1,7 @@
 # StokesFOAM — Architecture Document
 
-> **Note:** Refreshed 2026-11-12 after Epic mVeMcNZ (Walking Skeleton) completed. Sections that
+> **Note:** Refreshed 2026-11-13 after Epic 5SBgt9C (Geometry Import & Preparation) completed, on
+> top of Epic mVeMcNZ (Walking Skeleton). Sections that
 > describe unbuilt epics are marked *(planned)* or *(to be completed during implementation)*.
 > Run `/peak-workflow:refresh-docs` after completing further epics.
 
@@ -14,9 +15,12 @@ with no manual OpenFOAM dictionary editing. It is a single-machine desktop appli
 drives OpenFOAM (v2406 and OpenFOAM 11) as an external process inside WSL2, with a stub backend
 standing in for the real solver during fast tests.
 
-As of the walking skeleton, the built system is the application shell, the CLI entry point, the
-backend interface with its stub, the theme system, and one reference screen (Geometry Workspace).
-Solver integration, meshing, case setup, run control, and post-processing are not yet built.
+The built system is the application shell, the CLI entry point, the backend interface with its
+stub, the theme system, the native geometry crate, and the Geometry Workspace (S-01) screen. The
+Geometry Workspace imports ASCII and binary STL files, runs a watertight check and open-loop
+repair, names patches from selected faces, sizes a domain box, and adds refinement boxes. The New
+Project dialog writes a validated project file. Solver integration, meshing, case setup, run
+control, and post-processing are not yet built.
 
 ---
 
@@ -26,7 +30,8 @@ Solver integration, meshing, case setup, run control, and post-processing are no
 | --- | --- | --- | --- |
 | Application & job orchestration | Rust | Built (shell); `rayon` planned | GUI logic, project/case model, run queue, change history |
 | WSL2 bridge | Rust (`crates/wsl2-bridge`) | Built (spawn only) | Spawns processes via `wsl.exe`; stub backend implements the same trait |
-| Geometry/visualization interop | C++ (narrow interface) | Planned | Wraps OpenCASCADE (geometry) and VTK (mesh/field data, rendering). No C++ in the tree yet |
+| Geometry core | Rust (`crates/geometry`, no FFI) | Built (STL only) | STL parsing (ASCII/binary, vertex welding), open-edge-loop watertight check, fan-triangulation repair, patch naming, box-select, domain/refinement boxes. STEP is not parsed |
+| Geometry/visualization interop | C++ (narrow interface) | Planned | Wraps OpenCASCADE (STEP import, Phase 8a) and VTK (mesh/field data, rendering). No C++ in the tree yet; no `cpp/` directory exists |
 | GPU viewport | `wgpu` (Vulkan/DX12) | Planned | Native GPU-rendered 3D view (≥30 FPS at 5M triangles). Not a direct dependency yet |
 | UI toolkit | `egui` 0.28.1 + `eframe` 0.28.1, `egui_dock` 0.13.0, `muda` 0.13.5, `rfd` 0.14.1 | Built | Native Rust UI, docking, Windows menu bar, native file dialogs; theme tokens in `crates/app/src/theme.rs`; no web rendering layer |
 | CLI | `clap` 4 | Built | `--version`, `--help`, `run-script` wiring |
@@ -39,9 +44,13 @@ Solver integration, meshing, case setup, run control, and post-processing are no
 
 ## 3. Data Sources
 
-OpenFOAM case dictionaries (read/written on disk), the project's own change-history log, and the
-reference-case catalogue (`docs/implementation-plan.md` §7.1) used for validation. None of the
-case-file or change-log readers exist yet.
+Geometry input is STL (ASCII and binary), parsed by `crates/geometry/src/stl.rs` with bounded
+allocation. The file dialog offers STL, STEP, and STP, but only STL is parsed: a `.step` or `.stp`
+file is rejected with the named error "Could not import this file: unsupported format. Choose an
+STL or STEP file." and a Retry action. Project files are written as `<name>.stokesfoam.json`
+(`crates/app/src/project.rs`). OpenFOAM case dictionaries (read/written on disk), the project's
+change-history log, and the reference-case catalogue (`docs/implementation-plan.md` §7.1) are
+not yet read or written; those readers do not exist yet.
 
 ---
 
@@ -87,16 +96,22 @@ is built by Epic YptOlU9 (Run Control & Monitoring).
 
 ## 5. Backend Architecture
 
-Three workspace crates (`Cargo.toml` members):
+Four workspace crates (`Cargo.toml` members):
 
 | Crate | Contents |
 | --- | --- |
-| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar, native menu, window-state persistence), `single_instance.rs` (second-launch focus), `theme.rs` (tokens), `screens/` (one module per screen), `widgets/` (`error_banner.rs`), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `theme.rs` (tokens), `screens/geometry_workspace.rs` (S-01 state and rendering), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`) |
 | `crates/wsl2-bridge` | `Backend` trait, `BackendError`, `Wsl2Bridge` (spawns `wsl.exe`) |
 | `crates/stub-backend` | `StubBackend` (succeeds by default; `forced_unreachable(distribution)` returns `Unreachable` for error-path tests) |
 
-Not built yet: the job runner, the run queue, and the change-history store (`crates/change-history`,
-Epic notBBDU).
+Geometry import runs on a background thread. `GeometryWorkspace::begin_import` starts the parse,
+`poll_import` is called each frame by the shell, and `cancel_import` stops it (the Loading state
+shows progress and a Cancel control). `import_from_path` is the blocking wrapper used by headless
+code and tests.
+
+Not built yet: the job runner, the run queue, the change-history store (`crates/change-history`,
+Epic notBBDU), and any OpenFOAM case-file reader or writer.
 
 ---
 
@@ -124,6 +139,15 @@ kept separate from its `egui` rendering, so UX-contract logic (form validation, 
 progress-visibility thresholds) stays unit-testable without a windowing system. The reference
 pattern is `crates/app/src/screens/geometry_workspace.rs`. Its `render_*` methods are called by both
 `gui.rs` and the integration tests.
+
+The Geometry Workspace renders the mesh as a 2D top-down (XY) preview. Patches are named from a
+clicked face (right-click context menu) or from a rectangle drag that selects faces by their
+projected centroid (`geometry::patch::faces_in_box`). A 3D mesh viewport does not exist yet, so the
+box-select preview moves to the viewport when mesh rendering is added there. The Model Tree
+renders `GeometryWorkspace::geometry_tree_lines`: the thousands-separated triangle count, the
+watertight result, the patches, and the refinement boxes. Lengths are interpreted in the project's
+unit (`GeometryWorkspace::length_units`, `domain_dimensions_meters`), and no unit is assumed before
+a project exists.
 
 `crates/app/src/single_instance.rs` takes an OS-level single-instance lock (`single-instance`
 crate). A second launch signals the first instance over a loopback TCP port and exits before

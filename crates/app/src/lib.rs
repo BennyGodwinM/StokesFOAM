@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod gui;
 pub mod logging;
+pub mod project;
 pub mod screens;
 pub mod single_instance;
 pub mod test_support;

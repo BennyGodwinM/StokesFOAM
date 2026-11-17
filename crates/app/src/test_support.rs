@@ -45,18 +45,17 @@ pub fn test_project_dir() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    // Both cases live in one test, run sequentially — `std::env` is process-global, and
+    // `cargo test` runs tests in parallel threads, so two tests each setting/clearing the same
+    // vars race with each other.
     #[test]
-    fn test_defaults_are_disabled() {
-        // Clear any leftover env vars from a prior test run in this process.
+    fn test_defaults_disabled_then_env_vars_honored_in_debug() {
         std::env::remove_var("STOKESFOAM_TEST_FAULT");
         std::env::remove_var("STOKESFOAM_TEST_LATENCY_MS");
         let switches = TestSwitches::from_env();
         assert!(!switches.fault);
         assert_eq!(switches.latency_ms, 0);
-    }
 
-    #[test]
-    fn test_env_vars_are_honored_in_debug() {
         std::env::set_var("STOKESFOAM_TEST_FAULT", "1");
         std::env::set_var("STOKESFOAM_TEST_LATENCY_MS", "250");
         let switches = TestSwitches::from_env();
