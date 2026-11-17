@@ -3,7 +3,7 @@
 
 use crate::mesh::{BoundingBox, TriangleMesh};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DomainBox {
     pub upstream_chords: f64,
     pub downstream_chords: f64,
@@ -18,7 +18,7 @@ impl DomainBox {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RefinementBox {
     pub center: [f32; 3],
     pub half_extents: [f32; 3],

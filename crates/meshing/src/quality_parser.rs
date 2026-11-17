@@ -8,7 +8,7 @@
 //! expected to be post-processed into this shape before being handed here (or this parser
 //! extended once validated against real output — see the epic handoff's Known Issues).
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QualityCheck {
     pub name: String,
     pub value: f64,

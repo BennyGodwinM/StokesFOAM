@@ -3,13 +3,13 @@
 
 use crate::mesh::TriangleMesh;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Patch {
     pub name: String,
     pub face_indices: Vec<u32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PatchSet {
     pub patches: Vec<Patch>,
 }

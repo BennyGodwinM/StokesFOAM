@@ -4,7 +4,7 @@
 use crate::mesh::TriangleMesh;
 use crate::watertight::{open_edge_loops, OpenEdgeLoop};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RepairReport {
     pub loops_fixed: usize,
     pub volume_before: f64,

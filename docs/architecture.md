@@ -1,9 +1,10 @@
 # StokesFOAM — Architecture Document
 
-> **Note:** Refreshed 2026-11-17 after Epic REIorbV (Mesh Generation & Quality Gate) completed, on
-> top of Epic 5SBgt9C (Geometry Import & Preparation) and Epic mVeMcNZ (Walking Skeleton).
-> Sections that describe unbuilt epics are marked *(planned)* or *(to be completed during
-> implementation)*. Run `/peak-workflow:refresh-docs` after completing further epics.
+> **Note:** Refreshed 2026-11-17 after Epic l44GpCB (Reliability) completed, on top of Epic
+> REIorbV (Mesh Generation & Quality Gate), Epic 5SBgt9C (Geometry Import & Preparation), and
+> Epic mVeMcNZ (Walking Skeleton). Sections that describe unbuilt epics are marked *(planned)* or
+> *(to be completed during implementation)*. Run `/peak-workflow:refresh-docs` after completing
+> further epics.
 
 ---
 
@@ -23,8 +24,9 @@ faces, sizes a domain box, and adds refinement boxes. The Mesh Workspace writes 
 case, runs `blockMesh` then `snappyHexMesh` then `checkMesh` with progress and cancel, shows a
 mesh-quality check table that highlights failed cells in the 3D viewport, offers a documented
 suggested fix, and gates the Case Setup workflow-bar tab behind every check passing or a justified
-override recorded in a change-history log. The New Project dialog writes a validated project file.
-Case setup, run control, and post-processing are not yet built.
+override recorded in a change-history log. A project now saves and reopens exactly (atomic
+writes, a 30-second autosave with crash recovery, real undo/redo) — Epic l44GpCB. Case setup,
+run control, and post-processing are not yet built.
 
 ---
 
@@ -32,7 +34,8 @@ Case setup, run control, and post-processing are not yet built.
 
 | Layer | Technology | Status | Purpose |
 | --- | --- | --- | --- |
-| Application & job orchestration | Rust | Built (mesh runner); `rayon` planned | GUI logic, project/case model, run queue, change history |
+| Application & job orchestration | Rust | Built (mesh runner, project reliability); `rayon` planned | GUI logic, project/case model, run queue, change history |
+| Project reliability | Rust (`crates/project-store`, no FFI) | Built | Crash-atomic writes, 30s autosave with rotating recovery segments, unclean-shutdown lock-file detection, a snapshot undo/redo stack, a minimal run-locking primitive. Generic over the caller's own state type — depends on nothing app-specific |
 | WSL2 bridge | Rust (`crates/wsl2-bridge`) | Built (start/poll/wait/cancel) | Drives processes via `wsl.exe`; stub backend implements the same trait |
 | Geometry core | Rust (`crates/geometry`, no FFI) | Built (STL only) | STL parsing/writing (ASCII/binary, vertex welding), open-edge-loop watertight check, fan-triangulation repair, patch naming, box-select, domain/refinement boxes. STEP is not parsed |
 | Meshing core | Rust (`crates/meshing`, no FFI) | Built | Minimal OpenFOAM case-dict generation (`blockMeshDict`/`snappyHexMeshDict`), the `blockMesh` → `snappyHexMesh` → `checkMesh` runner, `checkMesh`-output quality parsing, a documented suggested-fix rule table |
@@ -110,13 +113,14 @@ is built by Epic YptOlU9 (Run Control & Monitoring).
 
 ## 5. Backend Architecture
 
-Five workspace crates (`Cargo.toml` members):
+Six workspace crates (`Cargo.toml` members):
 
 | Crate | Contents |
 | --- | --- |
-| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `change_log.rs` (the minimal JSONL change-history log), `theme.rs` (tokens), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport), `screens/geometry_workspace.rs` (S-01 state and rendering), `screens/mesh_workspace.rs` (S-02 state and rendering), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
-| `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`) |
-| `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL), `runner.rs` (`run_mesh_sequence`, `MeshStage`, `MeshRunOutcome`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output`), `suggested_fix.rs` (`suggest_fix`) |
+| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning both screens), `change_log.rs` (the minimal JSONL change-history log), `theme.rs` (tokens), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport), `screens/geometry_workspace.rs` (S-01 state and rendering), `screens/mesh_workspace.rs` (S-02 state and rendering), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`) — state types now serde-serializable for `ProjectState` |
+| `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL), `runner.rs` (`run_mesh_sequence`, `MeshStage`, `MeshRunOutcome`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output`), `suggested_fix.rs` (`suggest_fix`) — `MeshRunOutcome`/`QualityCheck`/`MeshStage` now serde-serializable |
+| `crates/project-store` (lib, pure Rust, no `app` dependency) | `atomic_write.rs` (`atomic_write`, `save_json`/`load_json`), `autosave.rs` (`should_autosave`, rotating-segment `write_recovery_segment`/`recover`), `lock.rs` (`acquire_lock`/`release_lock`/`was_unclean_shutdown`), `undo.rs` (`UndoStack<T>`), `run_lock.rs` (`Run`, `RunLockedError`) — generic over the caller's own state type, so it has no dependency on `app` and no cycle |
 | `crates/wsl2-bridge` | `Backend` trait (`start`/`poll_output`/`try_wait`/`cancel`), `BackendError`, `Wsl2Bridge` (drives `wsl.exe` with piped output and a kept `Child` handle) |
 | `crates/stub-backend` | `StubBackend` (succeeds by default; `forced_unreachable(distribution)` returns `Unreachable`; `with_output`/`with_exit_code`/`with_delay_polls` builders for deterministic progress/cancel tests) |
 
@@ -128,9 +132,21 @@ so a real `Wsl2Bridge` is used in `gui.rs` and a `StubBackend` in tests). `impor
 the blocking wrapper used by headless code and tests for import; mesh generation has no such
 headless wrapper yet (not needed by this epic's TORs).
 
+**Reliability (Epic l44GpCB).** `StokesFoamApp::with_undo_snapshot` wraps the central panel's
+render call each frame: it captures `ProjectState` before and after, and — if anything actually
+changed — pushes the pre-edit snapshot onto `undo: UndoStack<ProjectState>` and atomically saves
+the new state to the open project's file. This single generic hook covers every mutating action
+on either screen with no per-action wiring. `maybe_autosave` separately writes a full
+`ProjectState` snapshot to one of two rotating recovery-segment files every 30 seconds. A
+`<name>.lock` file is created when a project opens and removed only in `on_exit` (never called on
+a force-kill), so its presence at the next launch means the previous shutdown was unclean —
+`StokesFoamApp::new` checks this and opens the (already-existing, previously-demo-only) "Recover
+Project?" dialog for the first time anything real triggers it.
+
 Not built yet: the job runner, the run queue, the change-history *store* (`crates/change-history`,
-Epic notBBDU — the rich, UI-backed rollback/diff reader of the JSONL log this epic seeds), and
-any OpenFOAM case-file *reader* (the writer now exists, minimally, in `crates/meshing`).
+Epic notBBDU — the rich, UI-backed rollback/diff reader of the JSONL log this epic seeds), any
+OpenFOAM case-file *reader* (the writer now exists, minimally, in `crates/meshing`), and real
+solver-run content for `project-store::run_lock::Run` (Epic YptOlU9's).
 
 ---
 
