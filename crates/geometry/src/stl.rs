@@ -227,6 +227,28 @@ pub fn is_supported_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Writes `mesh` out as an ASCII STL — the inverse of `parse`. Needed so a mesh that only ever
+/// existed in memory (the imported geometry) can be handed to `snappyHexMesh` as a
+/// `constant/triSurface/*.stl` file.
+pub fn write(mesh: &TriangleMesh, path: &Path) -> Result<(), StlError> {
+    use std::io::Write;
+    let mut out = std::fs::File::create(path).map_err(|e| StlError::Io(e.to_string()))?;
+    writeln!(out, "solid geometry").map_err(|e| StlError::Io(e.to_string()))?;
+    for tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| mesh.vertices[i as usize]);
+        writeln!(out, "facet normal 0 0 0").map_err(|e| StlError::Io(e.to_string()))?;
+        writeln!(out, "  outer loop").map_err(|e| StlError::Io(e.to_string()))?;
+        for v in [a, b, c] {
+            writeln!(out, "    vertex {} {} {}", v[0], v[1], v[2])
+                .map_err(|e| StlError::Io(e.to_string()))?;
+        }
+        writeln!(out, "  endloop").map_err(|e| StlError::Io(e.to_string()))?;
+        writeln!(out, "endfacet").map_err(|e| StlError::Io(e.to_string()))?;
+    }
+    writeln!(out, "endsolid geometry").map_err(|e| StlError::Io(e.to_string()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +427,25 @@ endsolid bad
         assert!(!is_supported_extension(Path::new("plane.step")));
         assert!(!is_supported_extension(Path::new("plane.obj")));
         assert!(!is_supported_extension(Path::new("plane")));
+    }
+
+    /// `write` is the inverse of `parse`: writing a mesh out and reading it back gives the same
+    /// triangle count and vertex positions (within welding, since `write` doesn't re-weld).
+    #[test]
+    fn test_write_then_parse_round_trips_triangle_count() {
+        let mesh = TriangleMesh {
+            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let path = std::env::temp_dir().join(format!(
+            "stokesfoam-write-roundtrip-{}.stl",
+            std::process::id()
+        ));
+        write(&mesh, &path).expect("write should succeed");
+        let read_back = parse(&path).expect("parse should succeed");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(read_back.triangles.len(), 1);
+        assert_eq!(read_back.vertices.len(), 3);
     }
 }

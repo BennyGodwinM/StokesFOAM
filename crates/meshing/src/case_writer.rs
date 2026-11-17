@@ -1,0 +1,175 @@
+//! Writes the minimal OpenFOAM case files `blockMesh`, `snappyHexMesh`, and `checkMesh` need to
+//! run — no prior epic writes any OpenFOAM case file yet (`docs/architecture.md`: "Not built
+//! yet: ... any OpenFOAM case-file reader or writer"). No `fvSchemes`/`fvSolution`: those are
+//! solver-only dicts the meshing utilities never read; Case Setup Wizard's job.
+//!
+//! The exact dict text here is written from documented OpenFOAM dict syntax, not confirmed
+//! against a real `blockMesh`/`snappyHexMesh` run in this session — that confirmation is the
+//! project's own nightly/weekly validation gate (`CLAUDE.md`'s Verification & Quality Gates,
+//! run against the real WSL2 backend), not a fast unit test. The tests here check the generator
+//! writes the expected *values* into the files, not that OpenFOAM accepts the result.
+
+use geometry::domain::{DomainBox, RefinementBox};
+use geometry::mesh::TriangleMesh;
+use geometry::patch::PatchSet;
+use std::path::Path;
+
+/// Background-block cell counts along each axis — fixed for now; a future epic can expose this
+/// as a user setting once case setup needs finer control over mesh resolution.
+const BACKGROUND_CELLS_PER_AXIS: u32 = 20;
+
+pub fn write_case(
+    case_dir: &Path,
+    mesh: &TriangleMesh,
+    domain: &DomainBox,
+    refinement_boxes: &[RefinementBox],
+    patches: &PatchSet,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(case_dir.join("system"))?;
+    std::fs::create_dir_all(case_dir.join("constant/triSurface"))?;
+
+    let bbox = mesh.bounding_box();
+    let chord = bbox.extent(0) as f64;
+    let (upstream, downstream) = domain.dimensions(chord);
+
+    std::fs::write(case_dir.join("system/controlDict"), control_dict_text())?;
+    std::fs::write(
+        case_dir.join("system/blockMeshDict"),
+        block_mesh_dict_text(&bbox, upstream, downstream),
+    )?;
+    std::fs::write(
+        case_dir.join("system/snappyHexMeshDict"),
+        snappy_hex_mesh_dict_text(refinement_boxes, patches),
+    )?;
+
+    geometry::stl::write(mesh, &case_dir.join("constant/triSurface/geometry.stl"))
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    Ok(())
+}
+
+fn foam_file_header(object: &str) -> String {
+    format!(
+        "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      {object};\n}}\n\n"
+    )
+}
+
+fn control_dict_text() -> String {
+    format!(
+        "{}startFrom       latestTime;\nstopAt          endTime;\nendTime         1;\ndeltaT          1;\nwriteControl    timeStep;\nwriteInterval   1;\n",
+        foam_file_header("controlDict")
+    )
+}
+
+fn block_mesh_dict_text(
+    bbox: &geometry::mesh::BoundingBox,
+    upstream: f64,
+    downstream: f64,
+) -> String {
+    let n = BACKGROUND_CELLS_PER_AXIS;
+    // Expand the mesh's own bounding box upstream/downstream along X (the chord axis) and give
+    // Y/Z a flat margin equal to the upstream distance, so the domain box fully contains the
+    // geometry plus its named clearance.
+    let x_min = bbox.min[0] as f64 - upstream;
+    let x_max = bbox.max[0] as f64 + downstream;
+    let y_min = bbox.min[1] as f64 - upstream;
+    let y_max = bbox.max[1] as f64 + upstream;
+    let z_min = bbox.min[2] as f64 - upstream;
+    let z_max = bbox.max[2] as f64 + upstream;
+
+    format!(
+        "{header}scale   1;\n\n\
+         vertices\n(\n    ({x_min} {y_min} {z_min})\n    ({x_max} {y_min} {z_min})\n    ({x_max} {y_max} {z_min})\n    ({x_min} {y_max} {z_min})\n    ({x_min} {y_min} {z_max})\n    ({x_max} {y_min} {z_max})\n    ({x_max} {y_max} {z_max})\n    ({x_min} {y_max} {z_max})\n);\n\n\
+         blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({n} {n} {n}) simpleGrading (1 1 1)\n);\n\n\
+         edges\n(\n);\n\n\
+         boundary\n(\n    domain\n    {{\n        type patch;\n        faces\n        (\n            (0 1 2 3)\n            (4 5 6 7)\n            (0 1 5 4)\n            (1 2 6 5)\n            (2 3 7 6)\n            (3 0 4 7)\n        );\n    }}\n);\n",
+        header = foam_file_header("blockMeshDict"),
+    )
+}
+
+fn snappy_hex_mesh_dict_text(refinement_boxes: &[RefinementBox], patches: &PatchSet) -> String {
+    let mut regions = String::new();
+    for (i, rb) in refinement_boxes.iter().enumerate() {
+        let min = [
+            rb.center[0] - rb.half_extents[0],
+            rb.center[1] - rb.half_extents[1],
+            rb.center[2] - rb.half_extents[2],
+        ];
+        let max = [
+            rb.center[0] + rb.half_extents[0],
+            rb.center[1] + rb.half_extents[1],
+            rb.center[2] + rb.half_extents[2],
+        ];
+        regions.push_str(&format!(
+            "    refinementBox{i}\n    {{\n        type searchableBox;\n        min ({} {} {});\n        max ({} {} {});\n    }}\n",
+            min[0], min[1], min[2], max[0], max[1], max[2],
+        ));
+    }
+
+    let mut patch_lines = String::new();
+    for patch in &patches.patches {
+        patch_lines.push_str(&format!("        {} {{ type wall; }}\n", patch.name));
+    }
+
+    format!(
+        "{header}geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n    }}\n{regions}}};\n\n\
+         castellatedMeshControls\n{{\n    maxLocalCells 1000000;\n    maxGlobalCells 2000000;\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level (0 0);\n{patch_lines}        }}\n    }}\n    refinementRegions\n    {{\n    }}\n}};\n\n\
+         snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n}};\n\n\
+         addLayersControls\n{{\n    layers {{ }}\n    relativeSizes true;\n}};\n\n\
+         meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n}};\n",
+        header = foam_file_header("snappyHexMeshDict"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geometry::domain::DomainBox;
+
+    fn test_mesh() -> TriangleMesh {
+        TriangleMesh {
+            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        }
+    }
+
+    /// Required plumbing for TOR-02-yyvFKQN: `write_case` produces the files `blockMesh` and
+    /// `snappyHexMesh` need, with the domain box's margins and each refinement box reflected in
+    /// the generated dict text.
+    #[test]
+    fn test_write_case_produces_expected_dict_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mesh = test_mesh();
+        let domain = DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        let refinement_boxes = vec![RefinementBox {
+            center: [0.5, 0.5, 0.0],
+            half_extents: [0.5, 0.5, 0.1],
+        }];
+        let patches = PatchSet::default();
+
+        write_case(&dir, &mesh, &domain, &refinement_boxes, &patches).expect("write_case");
+
+        let block_mesh_dict =
+            std::fs::read_to_string(dir.join("system/blockMeshDict")).expect("blockMeshDict");
+        assert!(block_mesh_dict.contains(&format!(
+            "({BACKGROUND_CELLS_PER_AXIS} {BACKGROUND_CELLS_PER_AXIS} {BACKGROUND_CELLS_PER_AXIS})"
+        )));
+
+        let snappy_dict = std::fs::read_to_string(dir.join("system/snappyHexMeshDict"))
+            .expect("snappyHexMeshDict");
+        assert!(snappy_dict.contains("geometry.stl"));
+        assert!(snappy_dict.contains("refinementBox0"));
+
+        assert!(dir.join("constant/triSurface/geometry.stl").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

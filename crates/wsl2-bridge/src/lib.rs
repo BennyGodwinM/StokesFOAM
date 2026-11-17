@@ -1,7 +1,10 @@
 //! A shared `Backend` interface for driving OpenFOAM, implemented for real by spawning
 //! `wsl.exe` (this crate) and, for fast tests, by `stub-backend` with the same trait.
 
-use std::process::Command;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
@@ -11,6 +14,10 @@ pub enum BackendError {
     ProcessError(String),
 }
 
+/// TOR-02-yyvFKQN / TOR-02-eWkXWt8: a backend that only started a process gave Mesh Generation
+/// no way to show progress, detect completion, or cancel. `poll_output`/`try_wait`/`cancel` are
+/// this epic's addition — `docs/architecture.md`'s own Backend-trait section names Mesh
+/// Generation as the epic that adds them.
 pub trait Backend {
     /// Starts a command inside the backend's environment and returns immediately; callers
     /// stream output via `poll_output`. Never builds a shell string — every argument is a
@@ -21,10 +28,40 @@ pub trait Backend {
         program: &str,
         args: &[String],
     ) -> Result<(), BackendError>;
+
+    /// Returns every output line received since the last call (stdout and stderr interleaved
+    /// in arrival order). Empty when nothing new has arrived.
+    fn poll_output(&mut self) -> Vec<String>;
+
+    /// `None` while the process is still running. `Some(Ok(code))` once it exits, with its exit
+    /// code. `Some(Err(_))` if waiting on the process itself failed.
+    fn try_wait(&mut self) -> Option<Result<i32, BackendError>>;
+
+    /// Kills the running process. A later `try_wait` reports it as exited (not necessarily with
+    /// a meaningful code) once the OS has reaped it.
+    fn cancel(&mut self) -> Result<(), BackendError>;
 }
 
 /// Drives OpenFOAM through a real WSL2 distribution via `wsl.exe`.
-pub struct Wsl2Bridge;
+pub struct Wsl2Bridge {
+    child: Option<Child>,
+    output: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Wsl2Bridge {
+    pub fn new() -> Self {
+        Self {
+            child: None,
+            output: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+}
+
+impl Default for Wsl2Bridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Backend for Wsl2Bridge {
     fn start(
@@ -38,8 +75,62 @@ impl Backend for Wsl2Bridge {
         for a in args {
             cmd.arg(a);
         }
-        cmd.spawn()
-            .map(|_child| ())
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+
+        // Reading stdout/stderr on their own threads into a shared buffer is what lets
+        // `poll_output` be non-blocking — without it, the UI thread would stall waiting on the
+        // child's output pipe every frame.
+        for pipe_reader in [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let output = Arc::clone(&self.output);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(pipe_reader);
+                for line in reader.lines().map_while(Result::ok) {
+                    output.lock().unwrap().push_back(line);
+                }
+            });
+        }
+
+        self.child = Some(child);
+        Ok(())
+    }
+
+    fn poll_output(&mut self) -> Vec<String> {
+        let mut guard = self.output.lock().unwrap();
+        guard.drain(..).collect()
+    }
+
+    fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => Some(Ok(status.code().unwrap_or(-1))),
+            Ok(None) => None,
+            Err(e) => Some(Err(BackendError::ProcessError(e.to_string()))),
+        }
+    }
+
+    fn cancel(&mut self) -> Result<(), BackendError> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(());
+        };
+        child
+            .kill()
             .map_err(|e| BackendError::ProcessError(e.to_string()))
     }
 }
@@ -57,5 +148,17 @@ mod tests {
             BackendError::Unreachable { distribution } => assert_eq!(distribution, "Ubuntu"),
             _ => panic!("expected Unreachable"),
         }
+    }
+
+    /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: a fresh bridge has nothing running — `try_wait` reports
+    /// no process rather than panicking, and `poll_output`/`cancel` are no-ops. Exercising the
+    /// trait shape itself (a real `wsl.exe` run is a nightly/weekly validation concern, not a
+    /// fast unit test).
+    #[test]
+    fn test_fresh_bridge_has_no_running_process() {
+        let mut bridge = Wsl2Bridge::new();
+        assert_eq!(bridge.try_wait(), None);
+        assert_eq!(bridge.poll_output(), Vec::<String>::new());
+        assert_eq!(bridge.cancel(), Ok(()));
     }
 }
