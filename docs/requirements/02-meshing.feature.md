@@ -86,3 +86,15 @@ Scenario: [TOR-02-5cX7LFj] The Mesh Workspace shall report, for each wall patch,
     When mesh generation completes
     Then the Mesh Workspace (S-02) should show a Layer Coverage row for "wing" and for "fuselage" with the percentage of faces that received the full number of layers
     And each percentage should equal the value for that patch in the snappyHexMesh layer-addition log
+
+
+# --------------------------------------------------------------------------------------------------
+# Parallel Meshing
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-02-beIdTso] The Mesh Workspace shall run snappyHexMesh in parallel on the project's core count and reconstruct the mesh before the quality check
+    Given a geometry with named patches and a defined domain, and a project core count of 4
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then the case should be decomposed into 4 processor directories before snappyHexMesh starts
+    And the snappyHexMesh log should report 4 processes
+    And the reconstructed mesh should exist at the case root before the Mesh Check table is populated

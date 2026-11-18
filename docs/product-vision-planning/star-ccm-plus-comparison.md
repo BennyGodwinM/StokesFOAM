@@ -80,6 +80,10 @@ These were already inside the MVP vision or ConOps but had no TOR. The compariso
 
 ## 3. Group B — Needs a Vision / ConOps Update First
 
+**Decided 2026-11-17 (discovery changelog `discovery-changelog-2026-11-18-073256.md`):** B1 and
+B10 were promoted into MVP scope (ConOps Scenario 1, steps 3 and 6). The other eight went to the
+product vision backlog (§11) with no TORs yet.
+
 These have no source in the product vision, the ConOps, or the specification. A TOR for them now
 would have nothing to trace to. Run `/peak-workflow:discover` (brownfield) to decide which belong
 in the vision backlog (§11), and then `/peak-workflow:capture-requirements` to derive their TORs

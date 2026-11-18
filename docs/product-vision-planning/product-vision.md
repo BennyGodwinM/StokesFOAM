@@ -1,7 +1,7 @@
 # StokesFOAM — Product Vision & Brief
 
-**Document Version:** 1.0
-**Date:** 2026-11-13
+**Document Version:** 1.1
+**Date:** 2026-11-17
 **Status:** Draft
 
 ---
@@ -65,10 +65,11 @@ visible answer to "can I trust this number?" at every step.
 
 - **Project Management:** create/save/open projects; autosave; crash recovery; undo/redo; change
   history with rollback+replay; run queue and history; project locking.
-- **Geometry:** STL import/repair/watertight-check; patch naming and selection (click,
-  feature-angle); domain and refinement-shape definition.
-- **Meshing:** blockMesh and snappyHexMesh wrappers; mesh-quality check gate with override;
-  mesh-size estimate.
+- **Geometry:** STL import/repair/watertight-check; surface wrap for a dirty or multi-part STL
+  that repair cannot close; patch naming and selection (click, feature-angle); domain and
+  refinement-shape definition.
+- **Meshing:** blockMesh and snappyHexMesh wrappers, with snappyHexMesh run in parallel on the
+  project's core count; mesh-quality check gate with override; mesh-size estimate.
 - **Case Setup:** steady incompressible RANS (simpleFoam) wizard — boundary conditions,
   turbulence, schemes/solvers — with validation before save.
 - **Run Control:** run/stop/restart; parallel decomposition; queueing; failure diagnosis with
@@ -143,17 +144,24 @@ stays opt-in and explicit, never a default.
 ## 11. Backlog / Future Vision
 
 - Additional solver families: transient incompressible, compressible/transonic/hypersonic,
-  LES/DES, heat transfer, multiphase.
+  LES/DES, heat transfer with radiation models (P1, fvDOM, view factor), multiphase.
 - Advanced meshing: rotating zones (MRF/AMI), adaptive mesh refinement, 2D/wedge meshes,
-  multiple mesh-type backends (tetrahedral, polyhedral, Gmsh import).
+  multiple mesh-type backends (tetrahedral, polyhedral, Gmsh import), general overset meshes,
+  mesh morphing for shape variants without remeshing, and multi-region conformal meshing for
+  conjugate heat transfer.
 - Full parametric-study engine: factorial sweeps, warm starts, uncertainty/sensitivity analysis,
   measured-data comparison against a validation library.
-- Full visualization suite: animation export, comparison tools, automated report generation.
+- Full visualization suite: animation export, comparison tools, automated report generation,
+  and scene and plot templates applied automatically to every run in a study.
+- User-defined field functions (expressions) usable in boundary conditions and
+  post-processing, and table- or file-driven boundary conditions (time series, spatial
+  profiles).
 - Rotor/propeller/turbine/fan validation library; internal-flow (pipe/bend/venturi) library.
 - Scripting and plugin ecosystem: recorded-session replay, third-party solver templates.
 - CAD-native import (STEP) with parametric dimension editing; multi-format mesh interop (CGNS,
   Gmsh).
 - HPC/cluster execution and container-based deployment; GPU-accelerated solving.
-- Third-party tool integration: SU2 cross-check, optimizer/surrogate modeling.
+- Third-party tool integration: SU2 cross-check, optimizer/surrogate modeling, adjoint shape
+  sensitivity and optimization (OpenFOAM's adjoint solver).
 - Accessibility pass (screen reader, keyboard-only, high-contrast), full example-case library,
   in-app update mechanism.

@@ -211,6 +211,25 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-02-beIdTso",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The Meshing scope specifies snappyHexMesh running in parallel on the project's core count, so the mesher must split the case across those cores and rejoin the result."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Pressing Mesh runs the surface mesher across the cores and then reassembles the mesh, so the quality check that follows reads one complete mesh."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []

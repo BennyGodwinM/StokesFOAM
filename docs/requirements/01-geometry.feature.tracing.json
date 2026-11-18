@@ -542,6 +542,44 @@
           }
         ]
       }
+    },
+    {
+      "id": "TOR-01-gjbVCHn",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Surface wrap for dirty or multi-part STL files is named in the MVP geometry scope, and reporting the wrapped surface's deviation is how that scope is judged."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 3,
+            "paraphrase": "When repair cannot close the surface, the engineer wraps it at a chosen resolution and reads back a watertight result together with how far the new surface departs from the original."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-01-15Ha9W0",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The surface wrap capability in MVP geometry scope depends on a usable resolution input, so a non-positive value must be turned away before any wrap runs."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 3,
+            "paraphrase": "While setting the wrap resolution, the engineer's entry is checked and an invalid value stops the step with a stated correction rather than running a wrap on bad input."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": [
