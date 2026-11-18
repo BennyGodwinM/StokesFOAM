@@ -59,3 +59,30 @@ Scenario: [TOR-02-U0wFzhR] The Mesh Workspace shall require a one-line justifica
     When the user clicks "Override…" and types a justification, then clicks "Override and Solve"
     Then the Case Setup tab should become enabled
     And the change history should contain a new entry recording the override and its justification
+
+
+# --------------------------------------------------------------------------------------------------
+# Pre-Mesh Checks and Boundary Layers
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-02-LHT4CV6] The Mesh Workspace shall block mesh generation when the material point lies inside the geometry or outside the domain, naming the problem and the fix
+    Given a closed geometry and a domain box whose material point lies inside the geometry
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then the Mesh Workspace (S-02) should show "Cannot mesh: the material point is inside the geometry, so the wrong region would be meshed. Move the material point into the fluid region on the Geometry Workspace (S-01)."
+    And no blockMesh or snappyHexMesh process should start
+    Given a domain box whose material point lies outside the domain box
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then the Mesh Workspace (S-02) should show "Cannot mesh: the material point is outside the domain. Move the material point inside the domain box on the Geometry Workspace (S-01)."
+    And no blockMesh or snappyHexMesh process should start
+
+Scenario: [TOR-02-Ioz8qju] The Mesh Workspace shall calculate the first boundary-layer thickness for a target y-plus from the freestream speed, the reference length, and the fluid properties
+    Given the y-plus calculator on the Mesh Workspace (S-02) with a freestream speed of 50 m/s, a reference length of 1 m, a density of 1.225 kg/m^3, a kinematic viscosity of 1.5e-5 m^2/s, and a target y-plus of 1
+    When the user clicks "Calculate"
+    Then the first-layer thickness field should show a value within 1 percent of 7.69e-6 m
+    And the calculator should state that it uses the flat-plate skin-friction estimate Cf = 0.026 Re^(-1/7)
+
+Scenario: [TOR-02-5cX7LFj] The Mesh Workspace shall report, for each wall patch, the percentage of faces with full boundary-layer coverage, equal to the snappyHexMesh layer report
+    Given a mesh generated with layer addition enabled on the wall patches "wing" and "fuselage"
+    When mesh generation completes
+    Then the Mesh Workspace (S-02) should show a Layer Coverage row for "wing" and for "fuselage" with the percentage of faces that received the full number of layers
+    And each percentage should equal the value for that patch in the snappyHexMesh layer-addition log

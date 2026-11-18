@@ -183,14 +183,74 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-04-PAzJ5Rl",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Live Monitoring includes force coefficients alongside residuals, so the run screen must chart them as the solver advances."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "While the solver iterates, the engineer watches the force history grow on the run screen alongside the residual plot."
+          },
+          {
+            "scenario": "§3",
+            "step": null,
+            "paraphrase": "The proposed system streams forces and residuals into the application during the run, so the user never has to parse solver log files by hand."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-vLvHbD1",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The MVP solver goal needs a run to end in a clearly converged state, and a monitored force quantity can serve as that end condition alongside residuals."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 10,
+            "paraphrase": "The engineer sees the run marked Converged once the stopping criterion is met, with the criterion named so the result can be trusted."
+          },
+          {
+            "scenario": "§7",
+            "step": null,
+            "paraphrase": "Run control includes stopping a run in a state that can be resumed later, which this convergence stop must preserve."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-RGQuJRC",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Run Control includes parallel decomposition, which requires the user to choose a core count and the tool to split, run, and reassemble the case."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§7",
+            "step": null,
+            "paraphrase": "The functional summary lists parallel decomposition as a run-control function, so the core count and reconstruction behaviour belong to that function."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
-  "coverage_gaps": [
-    {
-      "gap_type": "uncovered_source",
-      "source_type": "vision_goal",
-      "source_ref": "§5 — Goals & Success Criteria (MVP): One solver family done right at MVP",
-      "note": "Residual monitoring and run-to-convergence are traced here, but live force-coefficient monitoring, which the goal names alongside residuals, is not required by any TOR in any feature file."
-    }
-  ]
+  "coverage_gaps": []
 }

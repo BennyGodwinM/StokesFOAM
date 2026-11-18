@@ -34,3 +34,20 @@ Scenario: [TOR-05-NdYX1ws] Post-Processing shall show a named error and a retry 
     When the user opens Post-Processing (S-05) for that run
     Then it should display "Could not read the result fields: the time directory is incomplete. Wait for the run to finish writing, then retry."
     And a "Retry" button should be visible
+
+
+# --------------------------------------------------------------------------------------------------
+# Derived Quantities and Force Breakdown
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-05-qfryvEN] Post-Processing shall compute total pressure, vorticity, Q-criterion, wall shear stress, and y-plus as fields the user can display
+    Given a converged 10-cell reference case with a known analytic velocity and pressure field, open in Post-Processing (S-05)
+    When the user opens the field selector
+    Then "Total pressure", "Vorticity", "Q-criterion", "Wall shear stress", and "y+" should be listed
+    And each of those fields, when displayed, should equal the analytic value in every cell (or wall face) within 0.1 percent
+
+Scenario: [TOR-05-2qbyXRx] Post-Processing shall report force and moment totals for each named patch and for the whole model, split into pressure and viscous parts
+    Given a converged run with the wall patches "wing" and "fuselage", open in Post-Processing (S-05)
+    When the user opens the Force Breakdown table
+    Then the table should list "wing", "fuselage", and "Total", each with pressure, viscous, and total force components and moments about the project moment centre
+    And each value should equal the matching value in the case's forces output within 0.01 percent
