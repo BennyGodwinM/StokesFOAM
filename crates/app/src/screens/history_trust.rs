@@ -32,6 +32,14 @@ pub struct HistoryTrust {
     /// `true` until the dialog has requested its initial focus on "Cancel" (the safe default)
     /// for the frame it opened.
     conflict_needs_initial_focus: bool,
+    /// The change pending a plain suppress confirmation (no named dependency) — CLAUDE.md's
+    /// Destructive actions baseline names "suppress a change" explicitly, so this applies only
+    /// after the user confirms, never on the first click.
+    pub confirm_suppress_dialog: Option<u64>,
+    confirm_suppress_needs_initial_focus: bool,
+    /// Set when a suppression/resolution succeeded in memory but writing the new entries to
+    /// disk failed — the in-memory log is rolled back to match, so this is the only trace left.
+    pub persist_error: Option<ErrorBanner>,
 }
 
 impl Default for HistoryTrust {
@@ -44,6 +52,9 @@ impl Default for HistoryTrust {
             project_name: "untitled".to_string(),
             conflict_dialog: None,
             conflict_needs_initial_focus: false,
+            confirm_suppress_dialog: None,
+            confirm_suppress_needs_initial_focus: false,
+            persist_error: None,
         }
     }
 }
@@ -59,6 +70,8 @@ impl HistoryTrust {
         self.project_dir = project_dir.to_path_buf();
         self.project_name = project_name.to_string();
         self.conflict_dialog = None;
+        self.confirm_suppress_dialog = None;
+        self.persist_error = None;
         match ChangeLog::load(&self.project_dir, &self.project_name) {
             Ok(log) => {
                 self.log = log;
@@ -96,8 +109,16 @@ impl HistoryTrust {
 
     /// TOR-06-euXu5ZG / TOR-06-iTPXv3J / TOR-06-XJQfbcf / TOR-06-yOALijI / TOR-06-gIrS165: the
     /// Change History table and its "Suppress this change" action; opens the dependency
-    /// conflict dialog when a suppression is blocked.
+    /// conflict dialog when a suppression is blocked, or a plain confirm dialog otherwise
+    /// (CLAUDE.md's Destructive actions baseline — suppressing a change is irreversible from
+    /// the log's own point of view, even though the resulting case state can still be undone).
     pub fn render_populated_state(&mut self, ui: &mut egui::Ui) {
+        if let Some(banner) = self.persist_error.clone() {
+            if banner.ui(ui).clicked() {
+                self.persist_error = None;
+            }
+        }
+
         ui.label(format!("{} changes recorded", self.log.len()));
 
         egui::Grid::new("history_trust_change_table")
@@ -137,7 +158,7 @@ impl HistoryTrust {
                 }
 
                 if let Some(id) = suppress_clicked {
-                    self.try_suppress(id);
+                    self.request_suppress(id);
                 }
             });
 
@@ -146,6 +167,13 @@ impl HistoryTrust {
                 self.conflict_dialog = None;
             }
             self.render_conflict_dialog(ui);
+        }
+
+        if self.confirm_suppress_dialog.is_some() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.confirm_suppress_dialog = None;
+            }
+            self.render_confirm_suppress_dialog(ui);
         }
     }
 
@@ -187,16 +215,65 @@ impl HistoryTrust {
         });
     }
 
-    /// TOR-06-iTPXv3J / TOR-06-XJQfbcf / TOR-06-gIrS165: suppresses `id` and persists the new
-    /// entry, or opens the dependency-conflict dialog naming the dependent change(s).
-    fn try_suppress(&mut self, id: u64) {
+    /// CLAUDE.md's Destructive actions baseline: the safe option (Cancel) is the default and
+    /// is triggered by Escape, mirroring `render_conflict_dialog` and the Mesh Workspace's
+    /// override dialog.
+    fn render_confirm_suppress_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.confirm_suppress_dialog else {
+            return;
+        };
+        egui::Window::new(format!("Suppress change #{id}?"))
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label(
+                    "This rebuilds the case as if this change had never been made. The \
+                     suppression itself is recorded in the change history and can be undone.",
+                );
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel");
+                    if self.confirm_suppress_needs_initial_focus {
+                        cancel.request_focus();
+                        self.confirm_suppress_needs_initial_focus = false;
+                    }
+                    if cancel.clicked() {
+                        self.confirm_suppress_dialog = None;
+                    }
+                    if ui.button("Suppress").clicked() {
+                        self.confirm_suppress_dialog = None;
+                        self.apply_suppress(id);
+                    }
+                });
+            });
+    }
+
+    /// TOR-06-XJQfbcf: names the dependency and blocks suppression immediately. Otherwise opens
+    /// a plain confirm dialog (Destructive actions baseline) rather than suppressing on the
+    /// first click.
+    fn request_suppress(&mut self, id: u64) {
+        let dependents = self.log.dependents_of(id);
+        if dependents.is_empty() {
+            self.confirm_suppress_dialog = Some(id);
+            self.confirm_suppress_needs_initial_focus = true;
+        } else {
+            self.conflict_dialog = Some(DependencyConflict {
+                suppressed_id: id,
+                dependent_ids: dependents,
+            });
+            self.conflict_needs_initial_focus = true;
+        }
+    }
+
+    /// TOR-06-iTPXv3J / TOR-06-gIrS165: suppresses `id` once the user has confirmed, and
+    /// persists the new entry. If a dependent appeared between the confirm dialog opening and
+    /// this click (a race this UI cannot otherwise hit, but the engine itself still guards),
+    /// opens the conflict dialog instead of suppressing. If persisting fails, the in-memory
+    /// suppression is rolled back and the failure is shown with the next action to take.
+    fn apply_suppress(&mut self, id: u64) {
+        self.confirm_suppress_dialog = None;
         let start = self.log.len();
         match self.log.suppress(id) {
-            Ok(_outcome) => {
-                let _ = self
-                    .log
-                    .persist_from(&self.project_dir, &self.project_name, start);
-            }
+            Ok(_outcome) => self.persist_or_rollback(start),
             Err(conflict) => {
                 self.conflict_dialog = Some(conflict);
                 self.conflict_needs_initial_focus = true;
@@ -209,9 +286,24 @@ impl HistoryTrust {
         self.conflict_dialog = None;
         let start = self.log.len();
         self.log.resolve_and_suppress(id);
-        let _ = self
+        self.persist_or_rollback(start);
+    }
+
+    /// Persists every entry appended since `start`; on failure, rolls the in-memory log back
+    /// to `start` (so a failed write is never shown as if it had succeeded) and shows the
+    /// problem and the next action (CLAUDE.md's Error message standard).
+    fn persist_or_rollback(&mut self, start: usize) {
+        if let Err(e) = self
             .log
-            .persist_from(&self.project_dir, &self.project_name, start);
+            .persist_from(&self.project_dir, &self.project_name, start)
+        {
+            self.log.truncate(start);
+            self.persist_error = Some(ErrorBanner::new(
+                format!("Could not save the suppression to disk: {e}."),
+                "Check the project folder is writable and try again.",
+                "Dismiss",
+            ));
+        }
     }
 }
 
@@ -327,9 +419,16 @@ mod tests {
 
         let mut screen = HistoryTrust::default();
         screen.open(&dir, "demo");
-        screen.try_suppress(37);
+        screen.request_suppress(37);
+        assert_eq!(
+            screen.confirm_suppress_dialog,
+            Some(37),
+            "no dependency — a plain confirm, not the conflict dialog"
+        );
+        screen.apply_suppress(37);
 
         assert!(screen.conflict_dialog.is_none());
+        assert!(screen.confirm_suppress_dialog.is_none());
         assert!(screen.log().is_suppressed(37));
 
         // Reopening (as if the app were relaunched) still shows the suppression — it was
@@ -375,8 +474,12 @@ mod tests {
 
         let mut screen = HistoryTrust::default();
         screen.open(&dir, "demo");
-        screen.try_suppress(37);
+        screen.request_suppress(37);
 
+        assert!(
+            screen.confirm_suppress_dialog.is_none(),
+            "a named dependency skips the plain confirm entirely"
+        );
         let conflict = screen
             .conflict_dialog
             .clone()
@@ -425,7 +528,7 @@ mod tests {
 
         let mut screen = HistoryTrust::default();
         screen.open(&dir, "demo");
-        screen.try_suppress(37);
+        screen.request_suppress(37);
         assert!(screen.conflict_dialog.is_some());
 
         screen.confirm_resolve_and_suppress(37);
@@ -448,5 +551,103 @@ mod tests {
         assert_eq!(reopened.log().effective_patch_referenced(41), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CLAUDE.md's Destructive actions baseline: suppressing a dependency-free change opens a
+    /// confirm dialog rather than applying immediately, Escape cancels it (the safe default),
+    /// and nothing is suppressed until the user explicitly confirms.
+    #[test]
+    fn test_suppress_confirm_dialog_defaults_safe_and_escape_cancels() {
+        let dir = unique_dir("confirm-escape");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=5u32 {
+            change_history::append_entry(
+                &dir,
+                "demo",
+                &ChangeEntry::field_edit(
+                    format!("field_{i}"),
+                    format!("old_{i}"),
+                    format!("new_{i}"),
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut screen = HistoryTrust::default();
+        screen.open(&dir, "demo");
+
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        ctx.begin_frame(egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        });
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            screen.request_suppress(3);
+            screen.render_populated_state(ui);
+        });
+        let _ = ctx.end_frame();
+        assert_eq!(screen.confirm_suppress_dialog, Some(3));
+        assert!(!screen.log().is_suppressed(3), "not suppressed yet");
+
+        // Escape, on the next frame, cancels the dialog — nothing was ever applied.
+        ctx.begin_frame(egui::RawInput {
+            screen_rect: Some(screen_rect),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            screen.render_populated_state(ui);
+        });
+        let _ = ctx.end_frame();
+
+        assert_eq!(screen.confirm_suppress_dialog, None, "Escape cancels");
+        assert!(!screen.log().is_suppressed(3));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A suppression whose disk write fails is rolled back in memory and shown as a named
+    /// problem with the next action — the screen never shows an effect that was never saved.
+    #[test]
+    fn test_suppress_persist_failure_rolls_back_and_shows_named_error() {
+        // The project directory is never created, so `persist_from`'s `OpenOptions::create`
+        // fails with a real I/O error (no parent directory) instead of succeeding.
+        let dir = unique_dir("persist-failure");
+        let mut screen = HistoryTrust::default();
+        for i in 1..=5u32 {
+            screen.log.record(ChangeEntry::field_edit(
+                format!("field_{i}"),
+                format!("old_{i}"),
+                format!("new_{i}"),
+            ));
+        }
+        screen.project_dir = dir.clone();
+        screen.project_name = "demo".to_string();
+
+        let before_len = screen.log().len();
+        screen.apply_suppress(3);
+
+        assert!(
+            !screen.log().is_suppressed(3),
+            "the failed write must be rolled back, not left half-applied"
+        );
+        assert_eq!(
+            screen.log().len(),
+            before_len,
+            "log is back to its prior state"
+        );
+        let banner = screen
+            .persist_error
+            .clone()
+            .expect("a named error, not a silent failure");
+        assert!(banner.problem.contains("Could not save the suppression"));
+        assert!(!banner.next_action.is_empty());
     }
 }

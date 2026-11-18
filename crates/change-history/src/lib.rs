@@ -210,6 +210,13 @@ impl ChangeLog {
         self.entries.len()
     }
 
+    /// Drops every entry from `len` onward — used to roll back an in-memory `suppress`/
+    /// `resolve_and_suppress` when persisting its new entries to disk fails, so the screen's
+    /// log never shows an effect that was never actually saved.
+    pub fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
+
     /// Appends a field-level edit and returns its 1-based ordinal ("change #N").
     pub fn record(&mut self, entry: ChangeEntry) -> u64 {
         self.entries.push(entry);
