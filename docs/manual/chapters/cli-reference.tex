@@ -4,8 +4,11 @@
 \begin{notebox}[Scope]
 The \cli{stokesfoam} binary (crate \crate{app}, \file{crates/app/src/main.rs} and
 \file{crates/app/src/cli.rs}) and the headless sweep it runs
-(\file{crates/run-control/src/sweep.rs}). Documented as of \file{develop} at commit \code{6b1e62e}, version 0.1.0. Every output sample
-in this chapter was captured from a debug build of commit \code{54efe6e}, whose code is identical. The code view of the same functions is in
+(\file{crates/run-control/src/sweep.rs}). Documented as of \file{develop} at commit \code{d42498d},
+version 0.1.0. Every output sample in this chapter was captured from a debug build of commit
+\code{54efe6e}; later epics changed only internals of these paths (the sweep's
+\code{RunSession::start} call gained a core-count argument fixed at 1, and the timestamp helper
+moved to \crate{change-history}), not the printed output. The code view of the same functions is in
 \cref{sec:crate-app:cli}.
 \end{notebox}
 
@@ -148,7 +151,11 @@ Runs every case listed in the sweep script \code{FILE} with no GUI, following
     \file{<script dir>/<script stem>-variants/case-NNNN/}, writing the combination as
     \file{sweep_params.json}. Failure: exit 1.
   \item Run the cases on at most \code{concurrency} worker threads against WSL2 distribution
-    \code{Ubuntu} (hard-coded), each running \cli{simpleFoam -case <variant dir>} to completion.
+    \code{Ubuntu} (hard-coded), each running \cli{simpleFoam -case <variant dir>} to completion
+    on a single process: a sweep never decomposes a case (\code{RunSession::start(..., 1)},
+    \src{crates/run-control/src/sweep.rs:145}), and no monitored-quantity convergence criterion
+    is set, so a case's outcome depends on the residual test alone. There is no option for a
+    per-case core count.
   \item After \emph{all} cases have finished, print one stdout line per case in case order.
   \item stderr: the summary line.
   \item Append one record per case to the run history beside the base case.

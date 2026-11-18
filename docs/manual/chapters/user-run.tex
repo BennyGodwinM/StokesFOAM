@@ -16,14 +16,16 @@ live, decides convergence, and keeps a Run History. The page heading is
 \toprule
 State & What you see \\
 \midrule
-Empty & \uistr{No run started yet.} and the button \ui{Run}. \\
+Empty & \uistr{No run started yet.}, the button \ui{Run}, and below it the \uistr{Run
+  settings} panel (\cref{sec:user-run:settings}). \\
 Loading & \uistr{Starting solver\ldots} and a spinner. This lasts until the first complete
-  residual iteration has been parsed. \\
+  residual iteration has been parsed --- for a parallel run, through the whole decomposition
+  step as well. \\
 Error & \uistr{The solver process stopped unexpectedly: WSL2 distribution became unreachable.},
   \uistr{Open Settings > OpenFOAM to check the distribution.}, and \ui{Retry}. \ui{Retry}
   returns to Empty, and you click \ui{Run} to try again. \\
-Populated & A status line, the residual plot, \ui{Stop}, and the Run History table
-  (\cref{fig:user-run:populated}). \\
+Populated & A status line, the residual plot, the \uistr{Force coefficients} plot, \ui{Stop},
+  and the Run History table (\cref{fig:user-run:populated}). \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -52,10 +54,22 @@ leave the screen in Populated.}
 % ---------------------------------------------------------------------
 \section{Starting a run}\label{sec:user-run:start}
 
-\ui{Run} executes the following inside WSL2:
+With \uistr{Core count} set to 1, \ui{Run} executes the following inside WSL2:
 \begin{textcode}
 wsl.exe -d Ubuntu simpleFoam -case <case folder>
 \end{textcode}
+With a core count \(N > 1\) (the default on any machine with more than two logical cores),
+\SF{} first writes \file{system/decomposeParDict} (\texttt{numberOfSubdomains N;},
+\texttt{method scotch;}) and then runs three programs one after another, each only if the previous
+one exited with code 0:
+\begin{textcode}
+wsl.exe -d Ubuntu decomposePar -case <case folder>
+wsl.exe -d Ubuntu mpirun -np N simpleFoam -parallel -case <case folder>
+wsl.exe -d Ubuntu reconstructPar -case <case folder>
+\end{textcode}
+The run log gets the extra line \uistr{Running simpleFoam in parallel on \textit{N} processes}
+before the solver starts. Residuals are plotted only while \cli{simpleFoam} runs; the run's
+verdict is given after \cli{reconstructPar} has put the results back in the case folder.
 Each argument is passed separately, never as one shell string. As defence in depth, a case path
 containing any of \code{; & | $ ` " ' < >} or a newline is refused before anything starts
 (\cref{tab:troubleshooting:catalogue}). Because \file{controlDict} sets
@@ -65,6 +79,72 @@ When the run starts, a \uistr{Running} record is added to the Run History file,
 \file{<project>.runs.json} in \file{Documents}. With no project open, the file is
 \texttt{\%TEMP\%\textbackslash{}untitled.runs.json}. If the solver process cannot be started at
 all, no record is written and the Error state is shown.
+
+% ---------------------------------------------------------------------
+\section{Run settings}\label{sec:user-run:settings}
+\index{core count}\index{convergence!monitored quantity}
+
+The \uistr{Run settings} panel appears only in the Empty state, below \ui{Run}. Set it
+\emph{before} clicking \ui{Run}; it is not shown again once a run has started.
+
+\begin{table}[htbp]
+\centering
+\caption{Run settings controls.}
+\label{tab:user-run:settings}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Label & Default & Meaning \\
+\midrule
+\uistr{Core count} & logical cores \(-1\), at least 1 & Number of solver processes. A
+  drag-number field limited to 1--256; drag or click and type. 1 runs \cli{simpleFoam}
+  directly. \\
+\uistr{Stop on monitored quantity} & off & Check box. When ticked, the three fields below and
+  \ui{Apply} appear. \\
+\uistr{Quantity} & \uistr{Cd} & Drop-down: \uistr{Cl}, \uistr{Cd} or \uistr{Cm}. \\
+\uistr{Tolerance (\%)} & \texttt{0.1} & Text field; must be a number greater than 0. \\
+\uistr{Window (iterations)} & \texttt{100} & Text field; must be a whole number greater than
+  0. \\
+\ui{Apply} & --- & Stores the criterion. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Core count.} The default is the number of \emph{logical} processors Windows reports,
+minus one. On a processor with hyper-threading this is about twice the ``physical cores minus
+one'' the requirement names; lower it if the run is slower than expected. The value is used as
+soon as you change it --- there is no \ui{Apply} for it --- and is not saved between sessions.
+The Mesh Workspace has its own, separate core-count field with the same default.
+
+\paragraph{Monitored-quantity criterion.} When applied, the run is stopped and marked
+Converged as soon as the chosen force coefficient has settled: over the last \textit{Window}
+samples, the spread (largest minus smallest value) is less than \textit{Tolerance} percent of
+their mean. This can happen before the residuals meet their own criterion. The exact rule, and
+how a mean near zero (typical for \uistr{Cm}) is handled, are in
+\cref{sec:crate-run-control:convergence-module}.
+
+The criterion takes effect only when you click \ui{Apply}. Changing a field, or unticking the
+check box, without clicking \ui{Apply} leaves the previously applied criterion (or none) in
+force. The values are not saved between sessions.
+
+\begin{warningbox}[Validation messages are not shown]
+\ui{Apply} checks the two text fields and produces one of these messages:
+\uistr{Enter a valid tolerance percentage.}, \uistr{Enter a valid iteration window (a whole
+number).}, \uistr{Enter a tolerance percentage greater than 0.} or \uistr{Enter an iteration
+window greater than 0.} In this build the screen discards the message
+(\src{crates/app/src/gui.rs:813}): nothing appears, and the previously applied criterion (if
+any) stays in force. If you are
+unsure whether \ui{Apply} worked, re-check both fields contain plain numbers.
+\end{warningbox}
+
+\begin{warningbox}[The force coefficients are not produced yet]
+The Cl/Cd/Cm values come from an \OF{} \code{forceCoeffs} output file. In this build the case
+written by the Case Setup Wizard does not request that output, because \SF{} does not yet
+ask for the reference velocity, density, length and area it needs. In a normal run the
+\uistr{Force coefficients} plot therefore stays empty and the monitored-quantity criterion
+never stops the run; the residual criterion still applies. You can add a \code{forceCoeffs}
+function object to \file{system/controlDict} by hand (\cref{ch:file-formats}); \SF{} reads
+its \file{forceCoeffs.dat} (\OF{} 11) or \file{coefficient.dat} (\OF{} v2406) output.
+\end{warningbox}
 
 % ---------------------------------------------------------------------
 \section{Live residual plot}\label{sec:user-run:plot}
@@ -80,7 +160,19 @@ logarithmic. You can drag, scroll and double-click the plot to pan, zoom and res
 
 The status line reads \uistr{Iteration \textit{N} $\cdot$ Status: Running}. In this build it
 says \uistr{Running} even after a run has stopped or finished. Use the Run History
-\uistr{Status} column for the real state.
+\uistr{Status} column for the real state. The one exception: after the monitored-quantity
+criterion has stopped a run, it reads \uistr{Converged --- \textit{Q}}, where \textit{Q} is
+\uistr{Cl}, \uistr{Cd} or \uistr{Cm} (\cref{sec:user-run:converged}).
+
+\paragraph{Force coefficients plot.} Below the residual plot, under the label
+\uistr{Force coefficients}, a second plot draws three lines named \uistr{Cl}, \uistr{Cd} and
+\uistr{Cm} against \uistr{Iteration}, with the vertical axis labelled \uistr{Coefficient}. While
+the solver runs, \SF{} re-reads the \code{forceCoeffs} output file under
+\file{postProcessing} every frame and redraws when its row count changes. For \OF{} v2406,
+\uistr{Cm} is the pitching moment column \texttt{CmPitch}. The plot is empty when no such file
+exists, which in this build is the normal case (see the warning in
+\cref{sec:user-run:settings}). After a restart from \code{latestTime} it may show the earlier
+run's file, because \SF{} takes the first matching file it finds.
 
 \begin{figure}[htbp]
 \centering
@@ -130,8 +222,24 @@ and all four fields must be present in that sample. The thresholds match the
 \end{itemize}
 \end{notebox}
 
+\paragraph{Monitored-quantity convergence.} If a criterion was applied in
+\cref{sec:user-run:settings} and the chosen coefficient settles while the solver is still
+running, \SF{} kills the solver and treats the run as Converged at once, whatever the
+residuals say. No extra write is requested: the case's \file{controlDict}
+(\code{writeControl timeStep; writeInterval 1;}) already writes every iteration, so the last
+completed iteration is on disk. The status line then reads \uistr{Converged --- \textit{Q}}.
+
+\begin{warningbox}
+For a parallel run (core count above 1), a monitored-quantity stop skips
+\cli{reconstructPar}: the results stay in the \file{processor*} folders and the case folder is
+not updated, although \SF{} still switches to Post-Processing. Run \cli{reconstructPar} in the
+case folder by hand before you trust what Post-Processing shows. \ui{Stop} during a parallel
+run has the same effect.
+\end{warningbox}
+
 On convergence, \SF{} writes the run log, marks the record \uistr{Converged}, loads the results
-into Post-Processing, and switches to the \ui{Post-Processing} tab. If the process exits 0
+into Post-Processing, and switches to the \ui{Post-Processing} tab. (So you see
+\uistr{Converged --- \textit{Q}} only if you go back to \ui{Run \& Monitor}.) If the process exits 0
 without meeting \cref{eq:user-run:converged}, for example because it reached
 \code{endTime 1000}, the record becomes \uistr{Finished} and the screen stays where it is.
 
@@ -157,6 +265,12 @@ unexpectedly: WSL2 distribution became unreachable.} The causes are:
 \begin{itemize}
   \item the solver exiting with a non-zero code, which covers a missing executable, a
         dictionary error, divergence, a missing distribution, or a case path WSL cannot open;
+  \item in a parallel run, \cli{decomposePar} or \cli{reconstructPar} exiting with a non-zero
+        code, \cli{mpirun} not being installed, or \file{decomposeParDict} not being writable.
+        \cli{decomposePar} is run without \cli{-force}; if the case already has
+        \file{processor*} folders (parallel meshing leaves them behind), \OF{} is expected to
+        refuse to decompose it again. This has not been confirmed against a real run; if it
+        happens, delete the \file{processor*} folders or set \uistr{Core count} to 1;
   \item a failure while waiting on the process;
   \item a failure to start \cli{wsl.exe};
   \item a case path rejected for shell metacharacters.
@@ -195,12 +309,18 @@ folder (a safety check against a tampered history file).
   \draw[thick] (0,0) rectangle (120,96);
   \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,92) {Run \& Monitor};
   \node[anchor=west] at (2,85) {Iteration 214 $\cdot$ Status: Running};
-  \draw[fill=sfPaper] (8,44) rectangle (118,81);
-  \draw[sfAccent,thick] (8,79) .. controls (30,55) and (60,48) .. (118,46);
-  \draw[sfWarn,thick] (8,76) .. controls (35,62) and (60,55) .. (118,52);
-  \node[rotate=90] at (4,62) {Residual};
-  \node at (63,41) {Iteration};
-  \node[anchor=west,draw,rounded corners=1pt] at (2,35) {Stop};
+  \draw[fill=sfPaper] (8,64) rectangle (118,81);
+  \draw[sfAccent,thick] (8,79) .. controls (30,70) and (60,67) .. (118,66);
+  \draw[sfWarn,thick] (8,77) .. controls (35,72) and (60,69) .. (118,68);
+  \node[rotate=90] at (4,72) {Residual};
+  \node at (63,61.5) {Iteration};
+  \node[anchor=west] at (2,58) {Force coefficients};
+  \draw[fill=sfPaper] (8,41) rectangle (118,55);
+  \draw[sfOk,thick] (8,50) .. controls (30,53) and (60,52) .. (118,52);
+  \draw[sfAccent,thick] (8,45) .. controls (30,44) and (60,44) .. (118,44);
+  \node[rotate=90] at (4,48) {Coefficient};
+  \node at (63,38.5) {Iteration};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,34) {Stop};
   \draw (0,30) -- (120,30);
   \node[anchor=west] at (2,27) {Run History};
   \node[anchor=north west] at (2,24) {%
@@ -236,7 +356,8 @@ inlet_velocity = 20.0
 For each \code{[[combinations]]} row, the base case is copied to
 \file{<sweep folder>/<sweep name>-variants/case-NNNN/}, and the row is saved there as
 \file{sweep_params.json}. The values are \emph{not} applied to any dictionary yet, so every
-variant is identical (\planned). Each case runs \cli{simpleFoam} through WSL2 and writes
+variant is identical (\planned). Each case runs \cli{simpleFoam} through WSL2 on a single core
+(the sweep's \code{concurrency} is the parallelism; no monitored-quantity criterion applies) and writes
 \file{run.log} in its own folder. One case failing does not stop the others.
 
 Standard output gets one line per case, \code{case-0001: completed} or \code{case-0001: failed}.
@@ -248,7 +369,7 @@ and 1 if the variants could not be created. The results are added to
 same file as the project's own, which in practice it rarely is. The \cli{--headless} flag is
 accepted, and the command behaves the same with or without it.
 
-\src{crates/app/src/screens/run_monitoring.rs}\quad \src{crates/run-control/src/session.rs:51}\quad
+\src{crates/app/src/screens/run_monitoring.rs}\quad \src{crates/run-control/src/session.rs:81}\quad
 \src{crates/run-control/src/residual.rs:84}\quad \src{crates/app/src/cli.rs:51}
 
 % ---------------------------------------------------------------------
@@ -258,8 +379,11 @@ accepted, and the command behaves the same with or without it.
 \toprule
 Source file & Documented in \\
 \midrule
-\file{crates/app/src/screens/run_monitoring.rs} & \cref{sec:user-run:states,sec:user-run:start,sec:user-run:plot,sec:user-run:stop,sec:user-run:history} \\
-\file{crates/app/src/gui.rs} (\code{render_run_monitoring}, \code{open_run_log}) & \cref{sec:user-run:converged,sec:user-run:history} \\
+\file{crates/app/src/screens/run_monitoring.rs} & \cref{sec:user-run:states,sec:user-run:start,sec:user-run:settings,sec:user-run:plot,sec:user-run:stop,sec:user-run:history} \\
+\file{crates/app/src/gui.rs} (\code{render_run_monitoring}, \code{open_run_log}) & \cref{sec:user-run:settings,sec:user-run:converged,sec:user-run:history} \\
+\file{crates/run-control/src/force_coeffs.rs}, \file{crates/run-control/src/convergence.rs} & \cref{sec:user-run:settings,sec:user-run:plot,sec:user-run:converged} \\
+\file{crates/wsl2-bridge/src/lib.rs} (\code{detected_default_core_count}) & \cref{sec:user-run:settings} \\
+\file{crates/case-writer/src/dict_writer.rs} (\code{write_decompose_par_dict}) & \cref{sec:user-run:start} \\
 \file{crates/app/src/widgets/error_banner.rs} & \cref{sec:user-run:failed} \\
 \file{crates/run-control/src/session.rs} & \cref{sec:user-run:start,sec:user-run:converged,sec:user-run:stop,sec:user-run:failed} \\
 \file{crates/run-control/src/residual.rs} & \cref{sec:user-run:plot,sec:user-run:converged} \\

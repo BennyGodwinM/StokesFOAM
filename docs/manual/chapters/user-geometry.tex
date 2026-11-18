@@ -2,9 +2,11 @@
 \index{Geometry Workspace}
 
 The Geometry Workspace is the first tab. Here you import an STL surface, check that it is
-watertight and repair it if needed, name groups of faces as patches, size the background domain
-in chord multiples, and add refinement boxes. Its content sits in the \ui{3D Viewport} dock
-panel (\cref{fig:user-interface:anatomy}). The page heading is \uistr{Geometry Workspace}.
+watertight and repair it if needed, wrap it when repair cannot close it, name groups of faces as
+patches, size the background domain in chord multiples, add refinement boxes, and place the
+material point that meshing checks. Its content sits in the \ui{3D Viewport} dock panel
+(\cref{fig:user-interface:anatomy}). The page heading is \uistr{Geometry Workspace}.
+Documented as of \file{develop} at commit \code{d42498d}.
 
 % ---------------------------------------------------------------------
 \section{Screen states}\label{sec:user-geometry:states}
@@ -28,8 +30,9 @@ Loading & \uistr{Importing geometry\ldots}. A spinner appears once the import ha
   and returns to Empty. \\
 Error & A red problem line, a next-action line, and one action button (usually \ui{Retry}).
   See \cref{tab:troubleshooting:catalogue}. \\
-Populated & The geometry summary, repair controls, face preview, patches, and Domain \&
-  Refinement form (\cref{fig:user-geometry:populated}). \\
+Populated & The geometry summary, repair controls, the \ui{Wrap Surface} panel, face preview,
+  patches, the Domain \& Refinement form, and the material point
+  (\cref{fig:user-geometry:populated}). \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -69,7 +72,10 @@ extension check ignores case.
   \item The import runs in the background, so the window stays responsive. When it finishes,
         the watertight check runs straight away.
   \item A new import clears any earlier patches, selection, refinement boxes and repair report.
-        The domain chord multiples are kept.
+        The domain chord multiples and the material point are kept. The
+        \uistr{Wrapped surface: \ldots} line from an earlier wrap is \emph{not} cleared, so it
+        stays on screen describing the previous geometry until the next wrap
+        (\cref{sec:user-geometry:wrap}).
   \item Choosing a \file{.step} or \file{.stp} file fails at once with
         \uistr{Could not import this file: unsupported format.} and \uistr{Choose an STL file.}
         STEP support is \planned.
@@ -110,13 +116,112 @@ Each hole is closed by fan triangulation. The volume change is
 \end{equation}
 where $V$ is the enclosed volume computed from the signed volumes of the triangles. Some loops
 cannot be closed safely, for example two holes that share a vertex. Those are left open and
-still counted, so a repair can leave a non-zero count.
+still counted, so a repair can leave a non-zero count. For such a surface, use a surface wrap
+(\cref{sec:user-geometry:wrap}).
 
 \begin{notebox}
 The dialog says a repair cannot be undone. In practice, \SF{} records the repair like any other
 edit, so \kbd{Ctrl+Z} straight afterwards restores the pre-repair mesh
 (\cref{sec:user-reliability:undo}). Re-importing the file is still the most reliable way back.
 \end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Wrapping a surface}\label{sec:user-geometry:wrap}
+\index{surface wrap}
+
+Repair cannot close every surface: holes that share a vertex, gaps between separate parts, and
+stray triangles stay open (\cref{sec:user-geometry:repair}). A \emph{surface wrap} replaces the
+whole surface with a new one that has no open-edge loops, built from a grid of small cubes of
+edge length $h$, the \emph{wrap resolution}. The new surface is never further than $h$ from the
+original at any of its vertices.
+
+\subsection{Running a wrap}
+
+\begin{enumerate}
+  \item Below the repair controls, click \ui{Wrap Surface}. The button is shown whenever a
+        geometry is imported, whether or not it has open-edge loops.
+  \item The button is replaced by a field labelled \uistr{Wrap resolution (mm)} and two buttons,
+        \ui{Cancel} and \ui{Confirm}. The field starts empty the first time and afterwards keeps
+        the last value you typed.
+  \item Type a positive number and click \ui{Confirm}.
+\end{enumerate}
+
+If the value is accepted, the geometry is replaced by the wrapped surface at once, the panel
+closes, the face selection is cleared, the open-edge-loop count is updated (it is always
+\uistr{0 open-edge loops} after a wrap), and this line appears under the panel:
+
+\begin{center}
+\uistr{Wrapped surface: \textit{N} open-edge loops $\cdot$ largest deviation \textit{x.xxx} mm}
+\end{center}
+
+The largest deviation is the greatest distance from any corner of the new surface to the
+original surface, and it is never more than the resolution you entered. \ui{Cancel} closes the
+panel without changing anything. The panel is part of the page, not a separate window, so
+\kbd{Esc} does not close it.
+
+\subsection{Invalid resolution}
+If the field is empty, is not a number, is zero, or is negative, \ui{Confirm} shows this text in
+red next to the field and moves the keyboard focus into the field:
+
+\begin{center}
+\uistr{Enter a wrap resolution greater than 0 mm.}
+\end{center}
+
+Nothing is wrapped and the geometry is left exactly as it was. Correct the value and click
+\ui{Confirm} again. The message clears on a successful wrap, on \ui{Cancel}, or when the panel is
+reopened.
+
+\subsection{What the wrapped surface looks like}
+The wrapped surface is made of the outside faces of every grid cube whose eight corners all lie
+within $h$ of the original surface (\cref{fig:crate-geometry:wrap}). This has some consequences
+you should expect:
+\begin{itemize}
+  \item The surface is blocky: every face is aligned with the X, Y or Z axis, so curves become
+        steps of size $h$.
+  \item A gap narrower than about $h$ is bridged. A much wider gap is not.
+  \item Around a closed body the result is a thin \emph{shell} about one to two cubes thick: an
+        outer surface and an inner cavity surface.
+  \item The triangle count changes completely. Face numbers in the face list refer to the new
+        triangles.
+\end{itemize}
+
+\subsection{Choosing a resolution}
+Pick a resolution a little larger than the widest gap you need closed and smaller than the
+smallest feature you need to keep. The wrap runs in the foreground and the window does not respond
+until it finishes. There is no progress indicator and no \ui{Cancel}. The work grows roughly with
+$(\text{size}/h)^3$ times the number of triangles, so halving $h$ makes the wrap about eight times
+slower. Try a coarse value first.
+
+\begin{warningbox}[The ``mm'' label is not converted]
+The number you type is used directly in the STL's own coordinates. The label says millimetres,
+but the value is \emph{not} converted using the project's length unit. If your STL coordinates
+are in metres, typing \code{2} means \SI{2}{m}, not \SI{2}{mm}, and the deviation in the result
+line is also in the STL's units, despite the ``mm'' after it.
+\end{warningbox}
+
+\begin{warningbox}[Things the wrap does not handle for you]
+\begin{itemize}
+  \item \textbf{No confirmation.} \ui{Confirm} replaces the geometry immediately. \kbd{Ctrl+Z}
+        straight afterwards restores the previous geometry (\cref{sec:user-reliability:undo}),
+        but the \uistr{Wrapped surface: \ldots} line stays on screen.
+  \item \textbf{Patches are kept but now point at the wrong faces.} Patches are stored as face
+        numbers, and the wrap renumbers every face. Delete them with Undo before wrapping, or
+        re-create them afterwards. If a patch refers to a face number larger than the wrapped
+        surface has, saving still works, but reopening the project fails with
+        \uistr{Could not open this project: the file is invalid.} and a detail such as
+        \uistr{patch '\textit{name}' references face \textit{N}, but the mesh has only
+        \textit{M} triangles Choose a different file.}
+  \item \textbf{A very coarse resolution can erase the geometry.} If no cube has all its corners
+        within $h$ of the surface (for example $h$ much larger than the body, or \code{inf}), the
+        result is an empty surface, reported as \uistr{Wrapped surface: 0 open-edge loops
+        $\cdot$ largest deviation 0.000 mm}. Press \kbd{Ctrl+Z} and use a smaller value.
+  \item \textbf{The repair line is not cleared.} An earlier \uistr{Repaired: \ldots} line stays
+        above the wrap panel and describes the pre-wrap geometry.
+  \item \textbf{Do not wrap while a repair is running.} The \ui{Wrap Surface} button stays
+        available during \uistr{Repairing geometry\ldots}. When the repair finishes it replaces
+        the geometry with the repaired original, discarding the wrap.
+\end{itemize}
+\end{warningbox}
 
 % ---------------------------------------------------------------------
 \section{Naming patches}\label{sec:user-geometry:patches}
@@ -241,46 +346,109 @@ or removed except with Undo. Each box is written to \file{system/snappyHexMeshDi
 refinement level.
 
 % ---------------------------------------------------------------------
+\section{Material point}\label{sec:user-geometry:material-point}
+\index{material point}
+
+The \emph{material point} marks the fluid region: \cli{snappyHexMesh} keeps the part of the mesh
+that contains it. It must lie outside the body and inside the domain box.
+
+At the bottom of the Populated screen, under the label
+\uistr{Material point (checked before meshing --- TOR-02-LHT4CV6)}, are three drag-value fields
+labelled \uistr{X}, \uistr{Y} and \uistr{Z}. Drag horizontally to change a value in steps of
+0.1, or click a field and type. The values are in the STL's coordinates (the project unit). Each
+starts at $0$.
+
+\paragraph{What is checked, and when.} Nothing is checked while you edit. When you click
+\ui{Mesh} on the Mesh tab, \SF{} copies the point there and tests it before writing any case file
+or starting any \OF{} program (\cref{sec:user-mesh:generate,sec:user-mesh:material-point}):
+\begin{enumerate}
+  \item If the point is inside the geometry, meshing stops with \uistr{Cannot mesh: the material
+        point is inside the geometry, so the wrong region would be meshed.} and \uistr{Move the
+        material point into the fluid region on the Geometry Workspace (S-01).}
+  \item Otherwise, if the point is outside the domain box (\cref{eq:user-geometry:box}; a point
+        exactly on the box surface counts as inside), meshing stops with \uistr{Cannot mesh: the
+        material point is outside the domain.} and \uistr{Move the material point inside the
+        domain box on the Geometry Workspace (S-01).}
+\end{enumerate}
+Both messages appear in the Mesh tab's Error state with an \ui{OK} button, which returns that tab
+to Empty. Come back to this screen, move the point, and click \ui{Mesh} again.
+
+\begin{tipbox}[Placing the point]
+The default $(0,0,0)$ is often inside the body, because many CAD exports put the origin on the
+part. A safe choice is a point just upstream of the body: take the geometry's smallest X and
+subtract a fraction of the chord, keeping Y and Z at the body's centre. With the default 10
+chords upstream this is well inside the domain.
+\end{tipbox}
+
+\begin{warningbox}[Limits of the check in this build]
+\begin{itemize}
+  \item \textbf{The point is not saved.} It is not part of the project file, autosave or Undo.
+        After reopening a project or recovering from a crash it is back at $(0,0,0)$.
+  \item \textbf{The point is not sent to \OF{}.} The generated \file{system/snappyHexMeshDict}
+        has no \code{locationInMesh} entry (\cref{sec:user-mesh:generate}), so the point you
+        set here is only used for this check.
+  \item \textbf{Inside means ``inside a closed surface''.} The test counts how many times a ray
+        from the point crosses the surface. On a surface that still has open-edge loops the
+        answer is unreliable; repair or wrap first. After a wrap, a point deep inside the
+        original body sits in the wrapped shell's hollow centre and is \emph{not} reported as
+        inside (\cref{fig:crate-geometry:ray-parity}).
+\end{itemize}
+\end{warningbox}
+
+% ---------------------------------------------------------------------
 \section{Populated layout}\label{sec:user-geometry:layout}
 
 \begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
-  \draw[thick] (0,0) rectangle (110,150);
-  \node[anchor=north west,align=left] at (2,148) {wing.stl $\cdot$ 12,480 triangles\\
+  \draw[thick] (0,0) rectangle (110,186);
+  \node[anchor=north west,align=left] at (2,184) {wing.stl $\cdot$ 12,480 triangles\\
     Repaired: 2 loop(s) closed $\cdot$ volume change 0.04\%\\0 open-edge loops};
-  \node[anchor=west,draw,rounded corners=1pt,text=black!40] at (2,131) {Repair};
-  \node[anchor=west,sfnote] at (16,131) {(shown only while loops $>0$)};
-  \draw (0,127) -- (110,127);
-  \node[anchor=north west] at (2,126) {Drag a rectangle to box-select faces (top view); right-click to name them.};
-  \draw[fill=sfPaper] (2,92) rectangle (82,121);
-  \draw[thick,fill=black!10] (20,104) .. controls (28,114) and (52,112) .. (64,104) .. controls (52,100) and (28,99) .. (20,104);
-  \draw[sfAccent,dashed] (18,100) rectangle (40,112);
-  \node[sfnote] at (42,95) {top-down XY preview ($\le$ 480$\times$220 px)};
-  \node[anchor=west] at (2,88) {57 face(s) selected};
-  \draw (0,84) -- (110,84);
-  \node[anchor=west] at (2,81) {Patches};
-  \draw (2,62) rectangle (60,78);
-  \node[anchor=north west,align=left] at (3,77) {face 0\\face 1\\face 2\\\ldots};
-  \node[anchor=west,draw,rounded corners=1pt] at (2,58) {Name selection as patch\ldots};
-  \node[anchor=north west,align=left] at (2,54) {inlet --- 57 face(s)\\walls --- 12,301 face(s)};
-  \draw (0,45) -- (110,45);
-  \node[anchor=west] at (2,42) {Domain \& Refinement};
-  \node[anchor=west] at (2,36) {Upstream (chords)}; \node[anchor=west,draw] at (30,36) {10};
-  \node[anchor=west] at (2,30) {Downstream (chords)}; \node[anchor=west,draw] at (30,30) {20};
-  \node[anchor=west] at (2,24) {Domain: 1000.00 mm upstream $\cdot$ 2000.00 mm downstream};
-  \node[anchor=west,draw,rounded corners=1pt] at (2,17) {Add Refinement Box};
-  \node[anchor=west] at (2,11) {Refinement box 1};
-  \node[anchor=west,draw,rounded corners=1pt] at (2,4) {New Project};
-  \node[anchor=west,draw,rounded corners=1pt] at (22,4) {Open Project\ldots};
+  \node[anchor=west,draw,rounded corners=1pt,text=black!40] at (2,167) {Repair};
+  \node[anchor=west,sfnote] at (16,167) {(shown only while loops $>0$)};
+  \draw (0,163) -- (110,163);
+  \node[anchor=west,draw,rounded corners=1pt] at (2,158) {Wrap Surface};
+  \node[anchor=west,sfnote,align=left] at (26,158) {opens: Wrap resolution (mm) [\quad]\\Cancel / Confirm};
+  \node[anchor=west,sfnote] at (2,151) {(after a wrap:) Wrapped surface: 0 open-edge loops $\cdot$ largest deviation 1.732 mm};
+  \draw (0,147) -- (110,147);
+  \node[anchor=north west] at (2,146) {Drag a rectangle to box-select faces (top view); right-click to name them.};
+  \draw[fill=sfPaper] (2,112) rectangle (82,141);
+  \draw[thick,fill=black!10] (20,124) .. controls (28,134) and (52,132) .. (64,124) .. controls (52,120) and (28,119) .. (20,124);
+  \draw[sfAccent,dashed] (18,120) rectangle (40,132);
+  \node[sfnote] at (42,115) {top-down XY preview ($\le$ 480$\times$220 px)};
+  \node[anchor=west] at (2,108) {57 face(s) selected};
+  \draw (0,104) -- (110,104);
+  \node[anchor=west] at (2,101) {Patches};
+  \draw (2,82) rectangle (60,98);
+  \node[anchor=north west,align=left] at (3,97) {face 0\\face 1\\face 2\\\ldots};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,78) {Name selection as patch\ldots};
+  \node[anchor=north west,align=left] at (2,74) {inlet --- 57 face(s)\\walls --- 12,301 face(s)};
+  \draw (0,65) -- (110,65);
+  \node[anchor=west] at (2,62) {Domain \& Refinement};
+  \node[anchor=west] at (2,56) {Upstream (chords)}; \node[anchor=west,draw] at (30,56) {10};
+  \node[anchor=west] at (2,50) {Downstream (chords)}; \node[anchor=west,draw] at (30,50) {20};
+  \node[anchor=west] at (2,44) {Domain: 1000.00 mm upstream $\cdot$ 2000.00 mm downstream};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,37) {Add Refinement Box};
+  \node[anchor=west] at (2,31) {Refinement box 1};
+  \draw (0,27) -- (110,27);
+  \node[anchor=west] at (2,23) {Material point (checked before meshing --- TOR-02-LHT4CV6)};
+  \node[anchor=west] at (2,16) {X}; \node[anchor=west,draw] at (6,16) {-50.0};
+  \node[anchor=west] at (22,16) {Y}; \node[anchor=west,draw] at (26,16) {0.0};
+  \node[anchor=west] at (38,16) {Z}; \node[anchor=west,draw] at (42,16) {0.0};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,6) {New Project};
+  \node[anchor=west,draw,rounded corners=1pt] at (22,6) {Open Project\ldots};
 \end{tikzpicture}
 \caption{Schematic of the Geometry Workspace in its Populated state, inside the \ui{3D
-Viewport} dock panel (top to bottom, as drawn by the code). The values are examples.}
+Viewport} dock panel (top to bottom, as drawn by the code). The values are examples. The
+\uistr{Repaired} line is still shown after a wrap (\cref{sec:user-geometry:wrap}).}
 \label{fig:user-geometry:populated}
 \end{figure}
 
-\src{crates/app/src/screens/geometry_workspace.rs:678}\quad
-\src{crates/geometry/src/domain.rs}\quad \src{crates/meshing/src/case_writer.rs:97}
+\src{crates/app/src/screens/geometry_workspace.rs:784}\quad
+\src{crates/app/src/screens/geometry_workspace.rs:740}\quad
+\src{crates/app/src/screens/geometry_workspace.rs:966}\quad
+\src{crates/geometry/src/domain.rs}\quad \src{crates/geometry/src/wrap.rs}\quad
+\src{crates/meshing/src/case_writer.rs:97}
 
 % ---------------------------------------------------------------------
 \section{Coverage}\label{sec:user-geometry:coverage}
@@ -289,12 +457,15 @@ Viewport} dock panel (top to bottom, as drawn by the code). The values are examp
 \toprule
 Source file & Documented in \\
 \midrule
-\file{crates/app/src/screens/geometry_workspace.rs} & \cref{sec:user-geometry:states,sec:user-geometry:import,sec:user-geometry:repair,sec:user-geometry:patches,sec:user-geometry:domain,sec:user-geometry:refinement,sec:user-geometry:layout} \\
-\file{crates/app/src/gui.rs} (state dispatch, import dialog filter) & \cref{sec:user-geometry:states,sec:user-geometry:import} \\
+\file{crates/app/src/screens/geometry_workspace.rs} (including \code{render_wrap_panel}, \code{submit_wrap}, \code{WRAP_RESOLUTION_ERROR}, \code{material_point}) & \cref{sec:user-geometry:states,sec:user-geometry:import,sec:user-geometry:repair,sec:user-geometry:wrap,sec:user-geometry:patches,sec:user-geometry:domain,sec:user-geometry:refinement,sec:user-geometry:material-point,sec:user-geometry:layout} \\
+\file{crates/app/src/gui.rs} (state dispatch, import dialog filter, material-point hand-off to the Mesh tab) & \cref{sec:user-geometry:states,sec:user-geometry:import,sec:user-geometry:material-point} \\
+\file{crates/app/src/screens/mesh_workspace.rs} (\code{check_material_point} banners) & \cref{sec:user-geometry:material-point} \\
+\file{crates/app/src/project_state.rs} (what is and is not saved; patch-face validation on open) & \cref{sec:user-geometry:wrap,sec:user-geometry:material-point} \\
 \file{crates/geometry/src/stl.rs} & \cref{sec:user-geometry:import} \\
 \file{crates/geometry/src/watertight.rs}, \file{repair.rs} & \cref{sec:user-geometry:repair} \\
+\file{crates/geometry/src/wrap.rs} & \cref{sec:user-geometry:wrap} \\
 \file{crates/geometry/src/patch.rs} & \cref{sec:user-geometry:patches} \\
-\file{crates/geometry/src/domain.rs} & \cref{sec:user-geometry:domain,sec:user-geometry:refinement} \\
+\file{crates/geometry/src/domain.rs} & \cref{sec:user-geometry:domain,sec:user-geometry:refinement,sec:user-geometry:material-point} \\
 \file{crates/meshing/src/case_writer.rs} (domain/box output, word rule) & \cref{sec:user-geometry:domain,sec:user-geometry:patches} \\
 \bottomrule
 \end{tabularx}

@@ -1,30 +1,34 @@
 \chapter{Introduction}\label{ch:introduction}
 
 \SF{} is a Windows-native desktop application that drives \OF{} through a guided,
-change-tracked pipeline. It covers geometry import and repair, meshing, case setup, solving
-with live residual monitoring, and post-processing. It is built for CFD engineers who
+change-tracked pipeline. It covers geometry import, repair and wrapping, meshing, case setup,
+solving with live residual monitoring, post-processing, and a change history. It is built for
+CFD engineers who
 currently hand-edit \OF{} dictionaries. \SF{} writes those dictionaries from validated
 inputs, runs the \OF{} utilities and solvers as external processes inside WSL2, and reads the
 results back from the files \OF{} writes.
 
 \begin{notebox}[Scope of this manual]
 This manual describes \SF{} \textbf{as built} at version \code{0.1.0}. That is the code on
-\code{develop} at commit \code{6b1e62e}, including the Post-Processing screen (Epic jNF7Dy7). Capabilities from the requirements baseline that do not exist yet are marked
-\planned{} or placed in a \textsf{Planned} box. They include STEP import, the change-history
-browser, numerical-trust tooling (GCI, uncertainty, credibility records), additional solver
-families, packaging and the installer.
+\code{develop} at commit \code{d42498d}, including the Post-Processing screen (Epic jNF7Dy7)
+and its Results Depth follow-up (Epic QS1WSmb), the Change History epic (notBBDU), and the
+Geometry, Mesh and Run Depth epic (cWg5k62). Capabilities from the requirements baseline that
+do not exist yet are marked \planned{} or placed in a \textsf{Planned} box. They include STEP
+import, recording of field-level edits in the change history, numerical-trust tooling (GCI,
+uncertainty, credibility records), additional solver families, packaging and the installer.
+The change-history browser with single-change suppression (Epic notBBDU) is built.
 \end{notebox}
 
 \section{What StokesFOAM does}\label{sec:introduction:what}
 
 \Cref{fig:introduction:pipeline} shows the five workflow screens, which follow the order of
-a CFD analysis. Each screen produces an artefact that the next screen depends on. The
+a CFD analysis; a sixth tab, History \& Trust, sits beside them. Each screen produces an artefact that the next screen depends on. The
 workflow bar locks a later screen until the artefact it needs exists and is valid.
 
 \begin{figure}[H]
 \centering
 \begin{tikzpicture}[node distance=4mm and 6mm, every node/.style={font=\small}]
-  \node[sfbox,text width=24mm] (geo) {\textbf{S-01 Geometry}\\import STL, check,\\repair, patches,\\domain box};
+  \node[sfbox,text width=24mm] (geo) {\textbf{S-01 Geometry}\\import STL, check,\\repair or wrap,\\patches, domain box,\\material point};
   \node[sfbox,text width=24mm,right=of geo] (mesh) {\textbf{S-02 Mesh}\\\code{blockMesh}\\\code{snappyHexMesh}\\\code{checkMesh}};
   \node[sfbox,text width=24mm,right=of mesh] (case) {\textbf{S-03 Case Setup}\\patch roles, BCs,\\numerics, write\\dictionaries};
   \node[sfbox,text width=24mm,right=of case] (run) {\textbf{S-04 Run}\\\code{simpleFoam},\\live residuals,\\run history};
@@ -46,27 +50,37 @@ Dashed arrows are process launches into WSL2.}
 \begin{description}[style=nextline,leftmargin=1.5em]
   \item[Geometry (S-01)] Imports ASCII or binary STL and welds duplicate vertices. It checks
     watertightness by finding open-edge loops, can close holes by fan triangulation (after you
-    confirm), names boundary patches from picked or box-selected faces, sizes the
-    computational domain in multiples of the body's chord, and adds refinement boxes.
+    confirm) or replace the surface with a watertight voxel wrap, names boundary patches from
+    picked or box-selected faces, sizes the computational domain in multiples of the body's
+    chord, adds refinement boxes, and holds the material point that meshing checks.
     See \cref{ch:user-geometry}.
-  \item[Mesh (S-02)] Writes \file{blockMeshDict}, \file{snappyHexMeshDict} and
-    \file{controlDict}, then runs \code{blockMesh}, \code{snappyHexMesh} and \code{checkMesh}
-    in sequence with progress feedback and cancellation. It parses the mesh-quality report,
-    highlights failing cells in a GPU-rendered 3D view, and offers a suggested fix. It keeps
-    Case Setup locked until every check passes or you record a justified override.
-    See \cref{ch:user-mesh}.
+  \item[Mesh (S-02)] Checks the material point, writes \file{blockMeshDict},
+    \file{snappyHexMeshDict}, \file{controlDict} and \file{decomposeParDict}, then runs
+    \code{blockMesh}, \code{decomposePar}, a parallel \code{snappyHexMesh},
+    \code{reconstructParMesh} and \code{checkMesh} in sequence with progress feedback and
+    cancellation. It parses the mesh-quality report and any layer-coverage lines, highlights
+    failing cells in a GPU-rendered 3D view, offers a suggested fix, and has a $y^+$
+    first-cell-height calculator. It keeps Case Setup locked until every check passes or you
+    record a justified override. See \cref{ch:user-mesh}.
   \item[Case Setup (S-03)] A four-step wizard: Patch Roles, Boundary Conditions, Numerics,
     Review. It assigns each patch a boundary-condition role, validates inlet values inline,
     applies documented scheme defaults, and writes a complete steady incompressible RANS
     case. A partial case is never written. See \cref{ch:user-case-setup}.
-  \item[Run \& Monitor (S-04)] Starts and stops \code{simpleFoam}, plots per-field residuals
-    live, detects convergence against the written \code{residualControl} criteria, names the
-    cause when the solver stops unexpectedly, and keeps a run history that is shared with
-    headless runs. See \cref{ch:user-run}.
+  \item[Run \& Monitor (S-04)] Starts and stops \code{simpleFoam}, serially or in parallel on a
+    chosen core count, plots per-field residuals (and force coefficients, when the case
+    produces them) live, detects convergence against the written \code{residualControl}
+    criteria or an optional monitored-quantity criterion, names the cause when the solver stops
+    unexpectedly, and keeps a run history that is shared with headless runs.
+    See \cref{ch:user-run}.
   \item[Post-Processing (S-05)] Reads the latest time directory directly from
     \file{constant/polyMesh} and the field files, so a case solved from a plain WSL terminal
     loads identically to one solved in the app. It places an axis-aligned cut plane, probes
-    field values at a picked point, and exports a text report. See \cref{ch:user-post}.
+    field values at a picked point, shows derived fields (total pressure, vorticity,
+    Q-criterion, wall shear stress, $y^+$) and a per-patch Force Breakdown table, and exports a
+    text report. See \cref{ch:user-post}.
+  \item[History \& Trust (S-06)] Lists the project's recorded changes and lets you suppress one,
+    refusing (or first resolving) a suppression that would break a dependent change. See
+    \cref{ch:user-reliability}.
 \end{description}
 
 Across all screens, \SF{} saves projects with crash-atomic writes. It autosaves every 30

@@ -2,16 +2,17 @@
 \index{stub-backend@\texttt{stub-backend}}\index{StubBackend@\texttt{StubBackend}}
 
 \begin{notebox}[Scope]
-Source: \file{crates/stub-backend/} --- one source file, \file{src/lib.rs} (184 lines), plus
+Source: \file{crates/stub-backend/} --- one source file, \file{src/lib.rs} (276 lines), plus
 \file{Cargo.toml}. Documented as of \file{develop} at commit
-\code{6b1e62e} (version 0.1.0).
+\code{d42498d} (version 0.1.0). Epic cWg5k62 added \code{programs_started} and
+\code{with_simulated_decomposition}.
 \end{notebox}
 
 \section{Purpose and position in the pipeline}\label{sec:crate-stub-backend:purpose}
 
 \crate{stub-backend} is the deterministic fake \OF{} backend. \code{StubBackend} implements the
 \code{wsl2_bridge::Backend} trait (\cref{sec:crate-wsl2-bridge:trait}) with no process, no
-thread, no sleep and no I/O. Any code written against the trait (the mesh runner,
+thread and no sleep, and with no I/O unless simulated decomposition is switched on. Any code written against the trait (the mesh runner,
 \code{RunSession}, sweeps, screens) can therefore be tested without WSL2 or \OF{} installed.
 \file{CLAUDE.md} calls it ``a stub backend with the same interface'' for fast tests.
 
@@ -21,8 +22,12 @@ It can simulate:
   \item output that arrives all at once, or batch by batch over several polls (live residual plots);
   \item any exit code (failure paths);
   \item a cancel while running;
-  \item a WSL2 distribution that cannot be reached (\code{BackendError::Unreachable}).
+  \item a WSL2 distribution that cannot be reached (\code{BackendError::Unreachable});
+  \item the on-disk effect of \cli{decomposePar} (processor directories) and of
+    \cli{reconstructParMesh} or \cli{reconstructPar} (a marker path), for parallel mesh and
+    solve tests.
 \end{itemize}
+It also records every \code{(program, args)} it was started with.
 
 \section{Dependencies and reverse dependencies}\label{sec:crate-stub-backend:deps}
 
@@ -35,7 +40,8 @@ It can simulate:
 \toprule
 Crate & Kind & Use \\
 \midrule
-\crate{meshing} & dev & \file{runner.rs} tests: success, unreachable and cancel-flag paths. \\
+\crate{meshing} & dev & \file{runner.rs} tests: success, unreachable and cancel-flag paths,
+and the parallel stage sequence with simulated decomposition. \\
 \crate{run-control} & dev & \file{session.rs} and \file{sweep.rs} tests. \\
 \crate{app} & \textbf{normal} & \code{cli.rs::run_script} (hidden \cli{--stub-backend} flag),
 \code{gui.rs::simulate_wsl2_error_debug}, and tests in \file{screens/mesh_workspace.rs} and
@@ -60,9 +66,11 @@ pub struct StubBackend {
     delay_polls: usize,
     polls_so_far: usize,
     cancelled: bool,
+    pub programs_started: Vec<(String, Vec<String>)>,
+    simulate_decomposition: Option<(u32, String)>,
 }
 \end{rustcode}
-\src{crates/stub-backend/src/lib.rs:9-21}
+\src{crates/stub-backend/src/lib.rs:9-33}
 
 \begin{center}
 \begin{tabularx}{\textwidth}{@{}l l l L@{}}
@@ -76,6 +84,10 @@ Field & Visibility & Default & Meaning \\
 \code{delay_polls} & private & 0 & Number of \code{try_wait} calls that answer \code{None} in delay mode. \\
 \code{polls_so_far} & private & 0 & Count of ``still running'' answers given so far. \\
 \code{cancelled} & private & \code{false} & Set by \code{cancel}. \\
+\code{programs_started} & \textbf{pub} & empty & Every \code{(program, args)} passed to
+\code{start}, in call order --- including calls that then fail as unreachable. \\
+\code{simulate_decomposition} & private & \code{None} & \code{Some((n, marker))} switches on
+the simulated file-system effects of \code{start} (\cref{sec:crate-stub-backend:decomp}). \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -90,10 +102,12 @@ impl StubBackend {
     pub fn with_exit_code(self, code: i32) -> Self;
     pub fn with_delay_polls(self, n: usize) -> Self;
     pub fn with_output_per_poll(self, batches: Vec<Vec<String>>) -> Self;
+    pub fn with_simulated_decomposition(self, core_count: u32,
+                                        reconstructed_marker: impl Into<String>) -> Self;
 }
 impl Default for StubBackend { fn default() -> Self { Self::new() } }
 \end{rustcode}
-\src{crates/stub-backend/src/lib.rs:23-76}
+\src{crates/stub-backend/src/lib.rs:35-110}
 
 \begin{center}
 \begin{tabularx}{\textwidth}{@{}l L@{}}
@@ -108,6 +122,8 @@ Function & Effect \\
 \code{with_output_per_poll(batches)} & Streaming mode: each \code{poll_output} pops one batch
 (an empty \code{Vec} is a valid ``nothing new'' batch); \code{try_wait} answers \code{None} until
 every batch has been popped. \\
+\code{with_simulated_decomposition(n, marker)} & Sets \code{simulate_decomposition =
+Some((n, marker))} (\cref{sec:crate-stub-backend:decomp}). \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -116,17 +132,20 @@ All builders take \code{self} by value and return it, so they chain. None can fa
 
 \subsection{Backend implementation}\label{sec:crate-stub-backend:impl}
 
-\src{crates/stub-backend/src/lib.rs:78-128}
+\src{crates/stub-backend/src/lib.rs:112-179}
 
 \begin{center}
 \begin{tabularx}{\textwidth}{@{}l L@{}}
 \toprule
 Method & Exact behaviour \\
 \midrule
-\code{start} & If \code{force_unreachable} is \code{Some(f)}: returns
+\code{start} & First pushes \code{(program, args)} onto \code{programs_started}. If
+\code{force_unreachable} is \code{Some(f)}: returns
 \code{Err(Unreachable { distribution: f.clone() })} --- the \emph{configured} name, not the
-\code{distribution} argument. Otherwise resets \code{polls_so_far = 0} and
-\code{cancelled = false} and returns \code{Ok(())}. \code{program} and \code{args} are ignored. \\
+\code{distribution} argument. Otherwise, if simulated decomposition is on, creates directories
+as in \cref{sec:crate-stub-backend:decomp}; then resets \code{polls_so_far = 0} and
+\code{cancelled = false} and returns \code{Ok(())}. \code{program} and \code{args} do not
+otherwise change behaviour. \\
 \code{poll_output} & Streaming mode: \code{batches.pop_front().unwrap_or_default()}. Delay mode:
 if \code{polls_so_far >= delay_polls}, \code{std::mem::take(&mut self.output)} (the lines once,
 then empty for ever); otherwise an empty \code{Vec}. \\
@@ -209,6 +228,28 @@ consumed output or batches.
 \code{BackendError::Unreachable { distribution: "Ubuntu" }}. Because \code{force_unreachable} is a
 public field, it can also be set or cleared on an existing value.
 
+\subsection{Simulated decomposition}\label{sec:crate-stub-backend:decomp}
+
+With \code{with_simulated_decomposition(n, marker)} set, each successful \code{start} looks for a
+\cli{-case} argument and takes the following argument as the case directory \(d\) (private
+\code{case_dir_from_args}, \src{crates/stub-backend/src/lib.rs:99-104}). Without a \cli{-case}
+argument nothing is created. Then, by \code{program}:
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+\code{program} & Effect on disk \\
+\midrule
+\cli{decomposePar} & \code{create_dir_all(d/processor<i>)} for \(i = 0,\dots,n-1\) \\
+\cli{reconstructParMesh}, \cli{reconstructPar} & \code{create_dir_all(d/<marker>)}: a mesh test
+passes \file{constant/polyMesh}, a solve test passes the final time directory, e.g.\ \file{1000} \\
+anything else (including \cli{mpirun}) & nothing \\
+\bottomrule
+\end{tabularx}
+\end{center}
+File-system errors are ignored. The directories are empty: no mesh, field or log content is
+fabricated. The stub never refuses to decompose an already decomposed case, unlike \OF{}'s
+\cli{decomposePar} without \cli{-force} (\cref{sec:crate-run-control:limits}).
+
 \section{Usage examples}\label{sec:crate-stub-backend:examples}
 
 \begin{rustcode}
@@ -244,7 +285,7 @@ let backend = stub_backend::StubBackend::new()
     ])
     .with_exit_code(0);
 let mut session =
-    RunSession::start("Ubuntu", std::path::Path::new("/tmp/case"), Box::new(backend)).unwrap();
+    RunSession::start("Ubuntu", std::path::Path::new("/tmp/case"), Box::new(backend), 1).unwrap();
 assert_eq!(session.poll(), RunEvent::Progress);
 \end{rustcode}
 
@@ -256,9 +297,9 @@ case (\cref{ch:cli-reference}).
 \section{Tests}\label{sec:crate-stub-backend:tests}
 
 \begin{center}
-\begin{tabularx}{\textwidth}{@{}l L@{}}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.45\textwidth} L@{}}
 \toprule
-Test (\file{src/lib.rs:130-184}) & What it proves \\
+Test (\file{src/lib.rs:181-276}) & What it proves \\
 \midrule
 \code{test_forced_unreachable_returns_named_error} & \code{start} returns \code{Unreachable { distribution: "Ubuntu" }}. \\
 \code{test_default_succeeds} & A default stub's \code{start} is \code{Ok}. \\
@@ -267,6 +308,10 @@ for exactly \code{delay_polls} calls, output is held back until then, then exit 
 appear. \\
 \code{test_cancel_stops_further_output} (\tor{TOR-02-eWkXWt8}) & After \code{cancel},
 \code{try_wait} is \code{Some(Ok(-1))} and, with an unreached delay, no output appears. \\
+\code{test_simulated_decomposition_creates_processor_dirs_and_reconstructed_marker}
+(\tor{TOR-02-beIdTso}, \tor{TOR-04-RGQuJRC}) & \cli{decomposePar} with \(n=4\) creates exactly
+\file{processor0}--\file{processor3}; \cli{reconstructParMesh} creates
+\file{constant/polyMesh}; \code{programs_started} has 2 entries, the first \cli{decomposePar}. \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -276,13 +321,18 @@ Streaming mode has no test inside this crate; the \crate{run-control} session te
 \section{Limitations and simplifications}\label{sec:crate-stub-backend:limits}
 
 \begin{itemize}
-  \item \code{program} and \code{args} are ignored, so the stub cannot check that a caller passed
-    the right command line.
+  \item \code{program} and \code{args} are recorded in \code{programs_started} but do not change
+    the stub's answers (apart from simulated decomposition). Once the stub is boxed into a
+    \code{RunSession} or passed to \code{run_mesh_sequence} by value, the record is no longer
+    reachable; only tests that keep their own handle can inspect it.
+  \item One configuration serves every \code{start}: in a multi-stage parallel run, each stage
+    gets the same exit code and delay, and \code{with_output} lines go to the first stage only.
   \item \code{try_wait} never yields \code{Some(Err(_))}; that caller branch is untestable with
     the stub.
   \item Output set with \code{with_output} is consumed once; restarting the stub does not
     replay it.
   \item The exit code after \code{cancel} is always \(-1\).
+  \item \code{programs_started} grows without bound for the life of the stub.
 \end{itemize}
 
 \section{Notes on discrepancies}\label{sec:crate-stub-backend:notes}
@@ -307,9 +357,10 @@ Source file & Item & Documented in \\
 \file{src/lib.rs} & \code{pub struct StubBackend}, \code{pub force_unreachable} & \cref{sec:crate-stub-backend:fields} \\
  & \code{pub fn new}, \code{pub fn forced_unreachable} & \cref{sec:crate-stub-backend:builders} \\
  & \code{pub fn with_output}, \code{with_exit_code}, \code{with_delay_polls}, \code{with_output_per_poll} & \cref{sec:crate-stub-backend:builders,sec:crate-stub-backend:semantics} \\
+ & \code{pub programs_started}, \code{pub fn with_simulated_decomposition}, private \code{case_dir_from_args} & \cref{sec:crate-stub-backend:fields,sec:crate-stub-backend:decomp} \\
  & \code{impl Default for StubBackend} & \cref{sec:crate-stub-backend:builders} \\
  & \code{impl Backend for StubBackend} & \cref{sec:crate-stub-backend:impl,sec:crate-stub-backend:semantics} \\
- & \code{mod tests} (4 tests) & \cref{sec:crate-stub-backend:tests} \\
+ & \code{mod tests} (5 tests) & \cref{sec:crate-stub-backend:tests} \\
 \bottomrule
 \end{tabularx}
 \end{center}

@@ -265,16 +265,21 @@ a shell string itself.
 \begin{table}[H]
 \centering
 \caption{Every OpenFOAM invocation in StokesFOAM 0.1.0}\label{tab:getting-started:invocations}
-\begin{tabularx}{\textwidth}{@{}L l l l@{}}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.3\textwidth} l l L@{}}
 \toprule
 Caller & Distribution & Program & Arguments \\
 \midrule
 Mesh Workspace \ui{Mesh} button: \code{run_mesh_sequence} \src{crates/meshing/src/runner.rs}
   & \code{Ubuntu} & \code{blockMesh}, then & \code{-case <case_dir>} \\
-  & & \code{snappyHexMesh}, then & \code{-case <case_dir>} \\
+  & & \code{decomposePar}, then & \code{-case <case_dir>} \\
+  & & \code{mpirun}, then & \code{-np <N> snappyHexMesh -parallel} \code{-case <case_dir>} \\
+  & & \code{reconstructParMesh}, then & \code{-case <case_dir>} \\
   & & \code{checkMesh} & \code{-case <case_dir>} \\
 Run \& Monitor \ui{Run} button: \code{RunSession::start} \src{crates/run-control/src/session.rs}
-  & \code{Ubuntu} & \code{simpleFoam} & \code{-case <case_dir>} \\
+  & \code{Ubuntu} & \code{simpleFoam} ($N=1$) & \code{-case <case_dir>} \\
+  & & or \code{decomposePar}, then & \code{-case <case_dir>} \\
+  & & \code{mpirun}, then & \code{-np <N> simpleFoam -parallel} \code{-case <case_dir>} \\
+  & & \code{reconstructPar} & \code{-case <case_dir>} \\
 \cli{stokesfoam run-script <file> --headless}: \code{run_script} \src{crates/app/src/cli.rs}
   & \code{Ubuntu} & \code{simpleFoam} (one per variant) & \code{-case <variant_dir>} \\
 \bottomrule
@@ -478,8 +483,9 @@ You can also run \cli{cargo run --release} from the repository root (the \crate{
   \item \textbf{The workflow bar} has six tabs: \ui{Geometry}, \ui{Mesh}, \ui{Case Setup},
     \ui{Run \& Monitor}, \ui{Post-Processing}, and \ui{History \& Trust}. \ui{Case Setup} stays
     disabled until a mesh passes the quality gate or an override is recorded. \ui{Run \& Monitor}
-    stays disabled until the wizard has written a case. \ui{History \& Trust} shows
-    \uistr{This workflow area is built by a later epic.}~\planned{}
+    stays disabled until the wizard has written a case. \ui{History \& Trust} shows the change
+    history, or \uistr{No changes recorded yet for this case.} until something is recorded
+    (\cref{sec:user-reliability:history}).
   \item \textbf{The Geometry Workspace} opens in its Empty state: \uistr{No geometry imported
     yet.} with \ui{Import Geometry\ldots}, \ui{New Project}, and \ui{Open Project\ldots} buttons.
   \item \textbf{The native menu bar} has \menu{File}, \menu{Edit}, \menu{View}, \menu{Window},
@@ -551,7 +557,7 @@ Project file & \file{<project dir>/<name>.stokesfoam.json} & \src{crates/app/src
 Crash lock file & \file{<project dir>/<name>.lock} & \src{crates/project-store/src/lock.rs} \\
 Recovery segments (every \SI{30}{\second}) & \file{<name>.recovery-a.json}, \file{<name>.recovery-b.json}
   & \src{crates/project-store/src/autosave.rs} \\
-Change log (mesh-gate overrides) & \file{<project dir>/<name>.history.jsonl} & \src{crates/app/src/change_log.rs} \\
+Change history (mesh-gate overrides, suppressions) & \file{<project dir>/<name>.history.jsonl} & \src{crates/change-history/src/lib.rs} \\
 Run History (interactive) & \file{<project dir>/<name>.runs.json} & \src{crates/app/src/gui.rs} \\
 \OF{} case & \texttt{\%TEMP\%\textbackslash stokesfoam-case\textbackslash} (\file{system/},
   \file{constant/}, \file{0/}, time directories, \file{mesh-run.log}, \file{<run_id>.log})

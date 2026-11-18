@@ -2,11 +2,13 @@
 \index{run-control@\texttt{run-control}}
 
 \begin{notebox}[Scope]
-Source: \file{crates/run-control/} --- \file{src/lib.rs} (4 lines), \file{src/residual.rs}
-(152), \file{src/session.rs} (263), \file{src/history.rs} (138), \file{src/sweep.rs} (348), and
-\file{Cargo.toml}. Documented as of \file{develop} at commit
-\code{6b1e62e} (version 0.1.0). The crate itself was built by Epic
-YptOlU9 (Run Control \& Monitoring) and hardened by commit \code{5cfbcca}.
+Source: \file{crates/run-control/} --- \file{src/lib.rs} (6 lines), \file{src/residual.rs}
+(152), \file{src/session.rs} (654), \file{src/force_coeffs.rs} (275), \file{src/convergence.rs}
+(118), \file{src/history.rs} (138), \file{src/sweep.rs} (351), and \file{Cargo.toml}.
+Documented as of \file{develop} at commit \code{d42498d} (version 0.1.0). The crate itself was
+built by Epic YptOlU9 (Run Control \& Monitoring), hardened by commit \code{5cfbcca}, and
+extended by Epic cWg5k62 (Geometry, Mesh \& Run Depth) with live force coefficients, a
+monitored-quantity convergence criterion and parallel runs.
 \end{notebox}
 
 \section{Purpose and position in the pipeline}\label{sec:crate-run-control:purpose}
@@ -16,9 +18,14 @@ YptOlU9 (Run Control \& Monitoring) and hardened by commit \code{5cfbcca}.
 \begin{itemize}
   \item \code{residual} parses \cli{simpleFoam}'s per-iteration residual lines into samples and
     tests convergence against fixed criteria.
-  \item \code{session} drives one \cli{simpleFoam} process over the \code{Backend} trait
+  \item \code{session} drives one \cli{simpleFoam} run over the \code{Backend} trait
     (\cref{ch:crate-wsl2-bridge}) with no thread of its own --- \code{RunSession::poll} is called
-    once per UI frame.
+    once per UI frame. With more than one core it runs \cli{decomposePar}, then
+    \cli{mpirun -np N simpleFoam -parallel}, then \cli{reconstructPar}.
+  \item \code{force_coeffs} finds and parses the \code{forceCoeffs} function object's output file
+    (both the \OF{} 11 and the \OF{} v2406 layouts) into Cl/Cd/Cm samples.
+  \item \code{convergence} is a second convergence test on a monitored quantity (Cl, Cd or Cm):
+    the spread over the last \(n\) samples relative to their mean.
   \item \code{history} is the one Run History shared by interactive and headless runs, saved as
     JSON through \code{project_store::atomic_write} (\cref{ch:crate-project-store}).
   \item \code{sweep} implements \cli{stokesfoam run-script --headless}: it parses a TOML sweep
@@ -39,6 +46,8 @@ Dependency & Kind & Used for \\
 \midrule
 \crate{wsl2-bridge} & normal & \code{Backend}, \code{BackendError} \\
 \crate{project-store} & normal & \code{atomic_write::save_json} / \code{load_json} in \code{RunHistory} \\
+\crate{case-writer} & normal & \code{dict_writer::write_decompose_par_dict} for a parallel run
+(added by Epic cWg5k62) \\
 \code{serde} 1 (derive) & normal & \code{Serialize}/\code{Deserialize} on history types and the raw sweep file \\
 \code{serde_json} 1 & normal & \file{sweep_params.json} \\
 \code{toml} 0.8 & normal & Sweep-script parsing; \code{toml::Table} rows \\
@@ -51,7 +60,8 @@ Dependency & Kind & Used for \\
 \begin{itemize}
   \item \file{crates/app/src/screens/run_monitoring.rs} --- \code{RunSession}, \code{RunEvent},
     \code{RunHistory}, \code{RunRecord}, \code{RunSource}, \code{RunStatusRecord},
-    \code{ResidualSample} (the Run \& Monitoring screen, S-04).
+    \code{ResidualSample}, \code{ConvergenceCriterion}, \code{MonitoredQuantity},
+    \code{ForceCoeffSample} (the Run \& Monitoring screen, S-04).
   \item \file{crates/app/src/cli.rs} --- \code{parse_sweep_file}, \code{generate_case_variants},
     \code{run_sweep}, \code{CaseOutcome} and the history types (\code{run_script},
     \code{record_headless_history}).
@@ -69,7 +79,7 @@ pub const VELOCITY_CRITERION: f64 = 1e-4;  // fvSolution residualControl { U 1e-
 \src{crates/run-control/src/residual.rs:11-14}
 
 These match the values \crate{case-writer} writes into \file{system/fvSolution}
-\src{crates/case-writer/src/dict_writer.rs:73}. They are compile-time constants; the crate
+\src{crates/case-writer/src/dict_writer.rs:90}. They are compile-time constants; the crate
 does not read \file{fvSolution}.
 
 \subsection{ResidualSample}
@@ -172,8 +182,9 @@ Let \(s\) be a sample, \(D(s)\) the set of field names present in \code{s.fields
 All four fields must be present: a sample with only \texttt{p} is never converged. The
 comparison is strict (\(<\)). Other fields (\texttt{k}, \texttt{epsilon}) are ignored.
 
-\code{RunSession} applies \cref{eq:crate-run-control:converged} only once, when the process
-exits: with exit code \(e\) and last sample \(s_{\text{last}}\),
+\code{RunSession} applies \cref{eq:crate-run-control:converged} only once, when the solver
+(and, for a parallel run, \cli{reconstructPar}) has exited: with solver exit code \(e\) and last
+sample \(s_{\text{last}}\),
 \begin{equation}\label{eq:crate-run-control:verdict}
   \text{status} =
   \begin{cases}
@@ -182,6 +193,10 @@ exits: with exit code \(e\) and last sample \(s_{\text{last}}\),
     \text{Failed}    & e \neq 0 .
   \end{cases}
 \end{equation}
+This is the private \code{finish_after_solve} \src{crates/run-control/src/session.rs:331-340}.
+Since Epic cWg5k62 there is a second, independent route to Converged while the solver is still
+running: the monitored-quantity criterion of \cref{sec:crate-run-control:monitored}, which
+\code{poll} checks before \code{try_wait} on every Solving-stage poll.
 
 \begin{figure}[htbp]
 \centering
@@ -243,71 +258,190 @@ pub enum RunEvent {
     NoChange,
 }
 \end{rustcode}
-\src{crates/run-control/src/session.rs:17-36}
+\src{crates/run-control/src/session.rs:25-44}
 
 \code{RunStatus} is the session's current state; \code{RunEvent} is what one \code{poll} call
-observed.
+observed. The \code{RunStatus} doc comments predate the monitored-quantity criterion:
+\code{Converged} is now also set while the process is still running, when that criterion fires
+(\cref{sec:crate-run-control:monitored}). In a parallel run, \code{Progress} is also returned
+for a stage change (Decomposing to Solving, Solving to Reconstructing).
 
 \subsection{RunSession}
 
 \begin{rustcode}
 pub struct RunSession {
     backend: Box<dyn Backend + Send>,
+    distribution: String,
+    case_dir: PathBuf,
+    num_cores: u32,
+    stage: Stage,                       // private enum: Decomposing | Solving | Reconstructing
     accumulator: ResidualAccumulator,
     samples: Vec<ResidualSample>,
+    force_coeff_samples: Vec<ForceCoeffSample>,
     log_text: String,
     pub status: RunStatus,
+    /// Set directly after start() returns, before the first poll().
+    pub convergence_criterion: Option<ConvergenceCriterion>,
+    /// The name of the criterion that triggered a monitored-quantity convergence.
+    pub converged_criterion_name: Option<String>,
 }
 
 impl RunSession {
-    pub fn start(distribution: &str, case_dir: &std::path::Path,
-                 backend: Box<dyn Backend + Send>) -> Result<Self, BackendError>;
+    pub fn start(distribution: &str, case_dir: &Path,
+                 backend: Box<dyn Backend + Send>, num_cores: u32)
+                 -> Result<Self, BackendError>;
     pub fn poll(&mut self) -> RunEvent;
     pub fn cancel(&mut self);
     pub fn samples(&self) -> &[ResidualSample];
+    pub fn force_coeff_samples(&self) -> &[ForceCoeffSample];
     pub fn log_text(&self) -> &str;
 }
 \end{rustcode}
-\src{crates/run-control/src/session.rs:38-134}
+\src{crates/run-control/src/session.rs:46-362}
 
-\paragraph{\texttt{start}.} Converts \code{case_dir} to a string with \code{to_string_lossy}. If
-it contains a shell metacharacter (\cref{sec:crate-run-control:security}), returns
-\code{Err(BackendError::ProcessError(..))} without touching the backend. Otherwise calls
-\code{backend.start(distribution, "simpleFoam", &["-case", case_dir])}; a backend error (for
-example \code{Unreachable}) is returned unchanged and no session exists
-(\tor{TOR-04-g5MAzhl}). On success the status is \code{Running} with no samples and an empty log.
+\paragraph{\texttt{start}} \src{crates/run-control/src/session.rs:81-128}. Clamps
+\code{num_cores} to at least 1 and converts \code{case_dir} to a string with
+\code{to_string_lossy}. If it contains a shell metacharacter
+(\cref{sec:crate-run-control:security}), returns \code{Err(BackendError::ProcessError(..))}
+without touching the backend. Then:
+\begin{itemize}
+  \item \code{num_cores = 1}: calls \code{backend.start(distribution, "simpleFoam",
+    &["-case", case_dir])} and enters stage \code{Solving} --- the exact single-process path the
+    crate had before Epic cWg5k62 (\tor{TOR-04-RGQuJRC}).
+  \item \code{num_cores > 1}: writes \file{system/decomposeParDict} through
+    \code{case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores)}
+    (\cref{sec:crate-case-writer:decompose}); an I/O failure becomes
+    \code{ProcessError("could not write decomposeParDict: <io error>")}. Then calls
+    \code{backend.start(distribution, "decomposePar", &["-case", case_dir])} and enters stage
+    \code{Decomposing}.
+\end{itemize}
+A backend error (for example \code{Unreachable}) is returned unchanged and no session exists
+(\tor{TOR-04-g5MAzhl}). On success the status is \code{Running} with no samples, no force
+coefficients, an empty log and no convergence criterion. The caller sets
+\code{convergence_criterion} on the returned value before the first \code{poll}.
 
-\paragraph{\texttt{poll}.} Non-blocking; see \cref{alg:crate-run-control:poll}.
+\paragraph{\texttt{poll}.} Non-blocking; dispatches on the stage
+(\cref{alg:crate-run-control:poll}).
 
 \paragraph{\texttt{cancel}.} Calls \code{backend.cancel()}, ignoring its result, and sets
 \code{status = Stopped} unconditionally --- also from a terminal state. It does not touch the
 case directory, so time directories already written stay on disk and a later run resumes from
-them through \code{startFrom latestTime} (\tor{TOR-04-J9U9MFT}).
+them through \code{startFrom latestTime} (\tor{TOR-04-J9U9MFT}). In a parallel run it kills
+whichever stage's process is current; it does not run \cli{reconstructPar}.
 
-\paragraph{\texttt{samples}, \texttt{log\_text}.} Every finalized sample, and every output line
-received so far, each followed by a newline.
+\paragraph{\texttt{samples}, \texttt{force\_coeff\_samples}, \texttt{log\_text}.} Every
+finalized residual sample; every Cl/Cd/Cm sample read from the \code{forceCoeffs} output file so
+far (\tor{TOR-04-PAzJ5Rl}); and every output line received so far from every stage, each followed
+by a newline.
 
 \begin{algo}[RunSession::poll]\label{alg:crate-run-control:poll}
 \begin{enumerate}
   \item If \code{status != Running}, return \code{NoChange}.
-  \item \code{lines = backend.poll_output()}; append each to \code{log_text} with a newline;
-    \(\textit{progressed} \gets\) \code{lines} is non-empty.
-  \item Feed \code{lines} to the accumulator; append finalized samples;
-    \(\textit{progressed} \mathrel{|}= \) any were finalized.
-  \item Match \code{backend.try_wait()}:
+  \item \textbf{Stage Decomposing} (\code{poll_decomposing}, line 196): append
+    \code{backend.poll_output()} to \code{log_text}. Match \code{backend.try_wait()}:
+    \code{Some(Ok(0))}: append \texttt{Running simpleFoam in parallel on N processes}, call
+    \code{backend.start(distribution, "mpirun", &["-np", N, "simpleFoam", "-parallel",
+    "-case", case_dir])}; on success enter Solving and return \code{Progress}, on error status
+    \code{Failed} and return \code{Failed(format!("{e:?}"))}. \code{Some(Ok(code))}: status
+    \code{Failed}, return \code{Failed("decomposePar exited with code {code}")}.
+    \code{Some(Err(e))}: \code{Failed(format!("{e:?}"))}. \code{None}: \code{NoChange} (output
+    alone never gives \code{Progress} in this stage).
+  \item \textbf{Stage Solving} (\code{poll_solving}, line 268):
   \begin{enumerate}
-    \item \code{Some(Ok(code))}: push \code{accumulator.finish()} if any; then apply
-      \cref{eq:crate-run-control:verdict} and return \code{Converged},
-      \code{FinishedNotConverged}, or \code{Failed("solver exited with code {code}")}.
-    \item \code{Some(Err(e))}: status \code{Failed}; return \code{Failed(format!("{e:?}"))}.
-    \item \code{None}: return \code{Progress} if \textit{progressed}, else \code{NoChange}.
+    \item \code{lines = backend.poll_output()}; append each to \code{log_text};
+      \(\textit{progressed} \gets\) \code{lines} is non-empty.
+    \item Feed \code{lines} to the accumulator; append finalized samples;
+      \(\textit{progressed} \mathrel{|}= \) any were finalized.
+    \item \(\textit{progressed} \mathrel{|}= \) \code{poll_force_coeffs()}
+      (\cref{alg:crate-run-control:tail}).
+    \item If \code{check_monitored_convergence()} fires
+      (\cref{alg:crate-run-control:monitored}), return \code{Converged} --- without calling
+      \code{try_wait}.
+    \item Match \code{backend.try_wait()}:
+    \begin{enumerate}
+      \item \code{Some(Ok(code))}: push \code{accumulator.finish()} if any. If
+        \(\text{code} \neq 0\): status \code{Failed}, return
+        \code{Failed("solver exited with code {code}")}. If \code{num_cores > 1}: start
+        \code{reconstructPar -case <case_dir>}, enter Reconstructing and return
+        \code{Progress} (a start error gives \code{Failed}). Otherwise apply
+        \cref{eq:crate-run-control:verdict} and return \code{Converged} or
+        \code{FinishedNotConverged}.
+      \item \code{Some(Err(e))}: status \code{Failed}; return \code{Failed(format!("{e:?}"))}.
+      \item \code{None}: return \code{Progress} if \textit{progressed}, else \code{NoChange}.
+    \end{enumerate}
   \end{enumerate}
+  \item \textbf{Stage Reconstructing} (\code{poll_reconstructing}, line 243): append output to
+    \code{log_text}. \code{Some(Ok(0))}: apply \cref{eq:crate-run-control:verdict} to the
+    \emph{solver's} last residual sample and return \code{Converged} or
+    \code{FinishedNotConverged}. \code{Some(Ok(code))}: \code{Failed("reconstructPar exited with
+    code {code}")}. \code{Some(Err(e))}: \code{Failed(format!("{e:?}"))}. \code{None}:
+    \code{NoChange}.
 \end{enumerate}
 \end{algo}
 
-Output is drained \emph{before} \code{try_wait}, and once the status leaves \code{Running} no
-further output is read. Lines the backend buffers after the exit-detecting poll are therefore
-lost (\cref{sec:crate-wsl2-bridge:limits}).
+Output is drained \emph{before} \code{try_wait}, and once a stage's process has exited no
+further output from it is read. Lines the backend buffers after the exit-detecting poll are
+therefore lost from the log, or, because \code{Wsl2Bridge} keeps one shared output queue across
+\code{start} calls, appear at the start of the next stage's output
+(\cref{sec:crate-wsl2-bridge:limits}). Decomposition and reconstruction output goes into
+\code{log_text} but is never fed to the residual accumulator.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=8mm and 10mm,font=\small]
+  \node[sfbox] (start) {\code{start}\\\scriptsize\code{num_cores}};
+  \node[sfdec,right=of start] (n) {\(N>1\)?};
+  \node[sfbox,right=of n,yshift=10mm] (dec) {Decomposing\\\scriptsize\cli{decomposePar -case}};
+  \node[sfbox,right=of n,yshift=-10mm] (solve1) {Solving\\\scriptsize\cli{simpleFoam -case}};
+  \node[sfbox,right=of dec] (solveN) {Solving\\\scriptsize\cli{mpirun -np N simpleFoam -parallel -case}};
+  \node[sfbox,below=of solveN] (rec) {Reconstructing\\\scriptsize\cli{reconstructPar -case}};
+  \node[sfbox,below=of rec,fill=green!5] (verdict) {verdict\\\cref{eq:crate-run-control:verdict}};
+  \draw[sfarrow] (start) -- (n);
+  \draw[sfarrow] (n) |- node[sfnote,pos=0.25,left]{yes; write decomposeParDict} (dec);
+  \draw[sfarrow] (n) |- node[sfnote,pos=0.25,left]{no} (solve1);
+  \draw[sfarrow] (dec) -- node[sfnote,above]{exit 0} (solveN);
+  \draw[sfarrow] (solveN) -- node[sfnote,right]{exit 0} (rec);
+  \draw[sfarrow] (rec) -- node[sfnote,right]{exit 0} (verdict);
+  \draw[sfarrow] (solve1) -| node[sfnote,pos=0.3,below]{exit 0} (verdict);
+\end{tikzpicture}
+\caption{RunSession stages. A non-zero exit or a start error in any stage gives Failed; a
+monitored-quantity convergence in either Solving stage gives Converged directly, skipping
+reconstruction.}
+\label{fig:crate-run-control:stages}
+\end{figure}
+
+\subsection{Force-coefficient tailing and the monitored criterion}\label{sec:crate-run-control:monitored}
+\index{force coefficients}\index{convergence criteria!monitored quantity}
+
+\begin{algo}[poll\_force\_coeffs]\label{alg:crate-run-control:tail}
+\begin{enumerate}
+  \item \code{force_coeffs::find_force_coeffs_file(case_dir)}
+    (\cref{sec:crate-run-control:forcecoeffs}); none found: return \code{false}.
+  \item \code{read_force_coeffs_samples(path)}; read error: return \code{false}.
+  \item If the parsed sample count differs from the stored count, replace the stored samples
+    with the parsed ones and return \code{true}; otherwise return \code{false}.
+\end{enumerate}
+\end{algo}
+\src{crates/run-control/src/session.rs:135-147}. The whole file is re-read on every Solving-stage
+poll (once per UI frame); the code comment argues the file is small enough that this is simpler
+than a byte-offset tail. A file rewritten with the same number of rows but different values is
+not picked up.
+
+\begin{algo}[check\_monitored\_convergence]\label{alg:crate-run-control:monitored}
+\begin{enumerate}
+  \item If \code{convergence_criterion} is \code{None}, return \code{false}.
+  \item Map every stored \code{ForceCoeffSample} to \code{criterion.quantity.value(sample)}.
+  \item If \code{convergence::is_converged(values, criterion)}
+    (\cref{eq:crate-run-control:spread}): call \code{backend.cancel()} (result ignored), set
+    \code{status = Converged} and \code{converged_criterion_name =
+    Some(quantity.label())} (\texttt{"Cl"}, \texttt{"Cd"} or \texttt{"Cm"}), and return
+    \code{true}.
+\end{enumerate}
+\end{algo}
+\src{crates/run-control/src/session.rs:153-176}. This is \tor{TOR-04-vLvHbD1}'s ``stop it with a
+final write'': the code relies on the \file{controlDict} that \code{meshing::case_writer} wrote
+(\code{writeControl timeStep; writeInterval 1;}) having already written every iteration, so no
+extra write is requested before the kill.
 
 \begin{figure}[htbp]
 \centering
@@ -321,16 +455,133 @@ lost (\cref{sec:crate-wsl2-bridge:limits}).
   \node[state,accepting] (X) [below right=of R, xshift=18mm] {Failed};
   \node[state,accepting] (S) [below=of R, yshift=-14mm] {Stopped};
   \path (R) edge[loop above] node[lbl]{Progress / NoChange\\(try\_wait = None)} (R)
-        (R) edge node[lbl,sloped]{exit 0 \(\wedge\) \(C(s_{\text{last}})\)} (C)
+        (R) edge node[lbl,sloped]{exit 0 \(\wedge\) \(C(s_{\text{last}})\), or monitored} (C)
         (R) edge node[lbl]{exit 0 \(\wedge \neg C\)} (F)
         (R) edge node[lbl,sloped,below]{exit \(\neq 0\) or wait error} (X)
         (R) edge node[lbl]{\code{cancel()}} (S);
   \draw[sfdash] (C.east) to[out=-30,in=0,looseness=1.6] node[lbl,right,pos=0.6]{\code{cancel()}} (S.east);
   \node[sfnote,text width=50mm,anchor=north west] at ($(X.south)+(-20mm,-6mm)$) {In every state except Running, \code{poll} returns \code{NoChange}. \code{cancel()} moves any state, terminal ones included, to Stopped.};
 \end{tikzpicture}
-\caption{RunSession state machine (RunStatus) with the RunEvent returned by poll.}
+\caption{RunSession state machine (RunStatus) with the RunEvent returned by poll. ``Exit''
+means the last stage's exit (\cref{fig:crate-run-control:stages}); ``monitored'' is the
+monitored-quantity criterion, which kills the running process.}
 \label{fig:crate-run-control:states}
 \end{figure}
+
+\section{Module force\_coeffs}\label{sec:crate-run-control:forcecoeffs}
+\index{forceCoeffs function object}
+
+Source: \file{crates/run-control/src/force_coeffs.rs} (\tor{TOR-04-PAzJ5Rl}). The module doc
+states that both column layouts are taken from \OF's published function-object documentation
+and have \emph{not} been confirmed against a real run of either distribution.
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ForceCoeffSample { pub iteration: u32, pub cl: f64, pub cd: f64, pub cm: f64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForceCoeffsFileFormat {
+    OpenFoam11, // forceCoeffs.dat:  Time Cm Cd Cl Cl(f) Cl(r)
+    Esi,        // coefficient.dat:  Time Cd Cs Cl CmRoll CmPitch CmYaw ...
+}
+impl ForceCoeffsFileFormat { pub fn detect(path: &Path) -> Self; }
+
+pub fn parse_force_coeffs_text(text: &str, format: ForceCoeffsFileFormat) -> Vec<ForceCoeffSample>;
+pub fn read_force_coeffs_samples(path: &Path) -> Option<Vec<ForceCoeffSample>>;
+pub fn find_force_coeffs_file(case_dir: &Path) -> Option<PathBuf>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitoredQuantity { Cl, Cd, Cm }
+impl MonitoredQuantity {
+    pub fn label(&self) -> &'static str;              // "Cl", "Cd", "Cm"
+    pub fn value(&self, sample: &ForceCoeffSample) -> f64;
+}
+\end{rustcode}
+\src{crates/run-control/src/force_coeffs.rs:15-142}
+
+\begin{itemize}
+  \item \code{detect} looks only at the file name: exactly \file{forceCoeffs.dat} is
+    \code{OpenFoam11}; \emph{any} other name (including \file{coefficient.dat}) is \code{Esi}.
+  \item \code{read_force_coeffs_samples} returns \code{None} only if the file cannot be read as
+    UTF-8 text; otherwise it detects the layout and parses.
+  \item \code{value} picks \code{cl}, \code{cd} or \code{cm}; \code{label} is used both as the
+    combo-box text and as the converged-criterion name.
+\end{itemize}
+
+\begin{algo}[parse\_force\_coeffs\_text]\label{alg:crate-run-control:fcparse}
+\begin{enumerate}
+  \item Skip blank lines and lines whose first non-blank character is \texttt{\#} (the header).
+  \item Split the line on whitespace. Require at least 4 columns (\code{OpenFoam11}) or 6
+    (\code{Esi}); otherwise skip the line.
+  \item Parse column 0 as \code{f64} time \(t\). \code{OpenFoam11}: \(C_m, C_d, C_l\) from
+    columns 1, 2, 3. \code{Esi}: \(C_d\) from column 1, \(C_l\) from column 3, and \(C_m\) from
+    column 5 (\texttt{CmPitch}). Any parse failure skips the line.
+  \item Emit \code{ForceCoeffSample { iteration: t as u32, cl, cd, cm }}.
+\end{enumerate}
+\end{algo}
+
+The \code{t as u32} cast truncates a fractional time and saturates (a negative time or NaN
+becomes 0). For the steady \cli{simpleFoam} cases this crate runs, the time column is the
+iteration number. Malformed lines are dropped silently.
+
+\begin{algo}[find\_force\_coeffs\_file]\label{alg:crate-run-control:fcfind}
+Depth-first walk of \file{<case_dir>/postProcessing} in \code{std::fs::read_dir} order (not
+sorted): recurse into each sub-directory as it is met; return the first regular file named
+\file{coefficient.dat} or \file{forceCoeffs.dat}. Unreadable directories are skipped;
+\code{None} if \file{postProcessing} is absent or nothing matches.
+\end{algo}
+\src{crates/run-control/src/force_coeffs.rs:98-117}
+
+\OF{} nests the file as \file{postProcessing/<functionObjectName>/<startTime>/<file>}
+(\cref{ch:file-formats}). The file is produced only if the case's \file{controlDict} contains a
+\code{forceCoeffs} function object; \crate{case-writer} has a writer for one
+(\code{append_force_coeffs_function_object}, \cref{sec:crate-case-writer:forcecoeffs}), but no
+production code calls it (\cref{sec:crate-run-control:limits}).
+
+\section{Module convergence}\label{sec:crate-run-control:convergence-module}
+
+Source: \file{crates/run-control/src/convergence.rs} (\tor{TOR-04-vLvHbD1}).
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConvergenceCriterion {
+    pub quantity: MonitoredQuantity,
+    pub tolerance_percent: f64,
+    pub window: usize,
+}
+const SPREAD_DENOMINATOR_FLOOR: f64 = 1e-6;   // private
+pub fn spread_percent(values: &[f64]) -> Option<f64>;
+pub fn is_converged(values: &[f64], criterion: &ConvergenceCriterion) -> bool;
+\end{rustcode}
+\src{crates/run-control/src/convergence.rs:8-48}
+
+Let \(v_1,\dots,v_m\) be a non-empty sequence of samples of the monitored quantity,
+\(\bar v = \tfrac1m\sum_i v_i\) their arithmetic mean, and \(\delta = 10^{-6}\) the denominator
+floor. \code{spread_percent} returns
+\begin{equation}\label{eq:crate-run-control:spread}
+  S(v_1,\dots,v_m) \;=\; 100\,\frac{\max_i v_i - \min_i v_i}{\max\bigl(\abs{\bar v},\,\delta\bigr)},
+\end{equation}
+and \code{None} for an empty slice. With window \(w\) (\code{window}) and tolerance \(\tau\) in
+percent (\code{tolerance_percent}), a series of \(n\) samples is converged if and only if
+\begin{equation}\label{eq:crate-run-control:monitored}
+  w > 0 \;\wedge\; n \ge w \;\wedge\; S(v_{n-w+1},\dots,v_n) < \tau .
+\end{equation}
+Only the trailing \(w\) samples count; earlier samples, however wild, do not. The comparison is
+strict.
+
+\paragraph{Near-zero mean.} Before the floor was added, a mean of exactly zero made
+\code{spread_percent} return \code{None}, which \code{is_converged} treats as ``not converged''
+--- so a quantity such as \(C_m\) that settles around zero could never converge. The floor only
+ever enlarges the denominator, so a quantity with \(\abs{\bar v} \ge \delta\) is unaffected.
+When \(\abs{\bar v} < \delta\), \cref{eq:crate-run-control:monitored} reduces to an
+\emph{absolute} test on the spread:
+\begin{equation}\label{eq:crate-run-control:abs-spread}
+  \max_i v_i - \min_i v_i \;<\; \tau \cdot 10^{-8}.
+\end{equation}
+For the default \(\tau = 0.1\) that is a spread below \(10^{-9}\), which a real solver's \(C_m\)
+history is unlikely to reach; the unit test uses \(\tau = 1\) and a spread of \(10^{-9}\).
+A \(C_m\) whose mean is small but above \(\delta\) (say \(10^{-4}\)) still gets a relative test
+that is very strict in absolute terms.
 
 \section{Module history}\label{sec:crate-run-control:history}
 \index{Run History}
@@ -536,7 +787,7 @@ pub fn run_sweep(
     make_backend: impl Fn(usize) -> Box<dyn Backend + Send> + Send + Sync + 'static,
 ) -> SweepReport;
 \end{rustcode}
-\src{crates/run-control/src/sweep.rs:109-193}
+\src{crates/run-control/src/sweep.rs:109-196}
 
 With \(N\) = \code{variant_dirs.len()} and \(C\) = \code{concurrency}, the number of worker
 threads is
@@ -561,7 +812,9 @@ any instant \(t\) is bounded by
   \begin{enumerate}
     \item Pop the front of the queue (holding the lock only for the pop); if empty, exit.
     \item \code{backend = make_backend(i)}.
-    \item \code{RunSession::start(distribution, dir, backend)}. On \code{Err}: \code{failed += 1},
+    \item \code{RunSession::start(distribution, dir, backend, 1)} --- always one core: a sweep's
+      parallelism comes from running several cases at once, never from decomposing one case.
+      No monitored-quantity criterion is set. On \code{Err}: \code{failed += 1},
       outcome \code{failed = true}, \code{log_path = None}.
     \item On \code{Ok}: call \code{session.poll()} repeatedly, with no sleep, until the status
       leaves \code{Running}. Write \code{session.log_text()} to \file{<dir>/run.log}
@@ -617,6 +870,12 @@ Source & Text \\
 \midrule
 \code{RunSession::start}, unsafe path & see the listing below \\
 \code{RunSession::poll}, non-zero exit & \uistr{solver exited with code \{code\}} \\
+\code{RunSession::poll}, parallel stages & \uistr{decomposePar exited with code \{code\}};
+\uistr{reconstructPar exited with code \{code\}} \\
+\code{RunSession::start}, parallel & \uistr{could not write decomposeParDict: \{io error\}}
+(inside \code{ProcessError}) \\
+\code{RunSession::poll}, log line (not an error) & \uistr{Running simpleFoam in parallel on
+\{N\} processes} \\
 \code{RunSession::poll}, wait error & the \code{Debug} form of the \code{BackendError}, e.g.
 \texttt{ProcessError("...")} \\
 \code{parse_sweep_file} & the three messages in \cref{sec:crate-run-control:script} \\
@@ -627,7 +886,7 @@ Source & Text \\
 \begin{textcode}
 case path '<case_dir>' contains characters that are not safe to pass to the WSL2 distribution; rename the project folder and try again.
 \end{textcode}
-\src{crates/run-control/src/session.rs:57-60}
+\src{crates/run-control/src/session.rs:89-94}
 
 The GUI does not show these strings directly: it maps any start failure or \code{Failed} event
 to \code{ErrorBanner::solver_stopped_unexpectedly()} (\cref{ch:crate-app}).
@@ -640,10 +899,16 @@ Interactive use, one \code{poll} per frame:
 use run_control::session::{RunEvent, RunSession, RunStatus};
 
 let backend: Box<dyn wsl2_bridge::Backend + Send> = Box::new(wsl2_bridge::Wsl2Bridge::new());
-let mut session = RunSession::start("Ubuntu", case_dir, backend)?;   // Err => show banner
+let mut session = RunSession::start("Ubuntu", case_dir, backend, 4)?; // Err => show banner
+// optional: stop once Cd varies by < 0.1 % over the last 100 samples
+session.convergence_criterion = Some(run_control::convergence::ConvergenceCriterion {
+    quantity: run_control::force_coeffs::MonitoredQuantity::Cd,
+    tolerance_percent: 0.1,
+    window: 100,
+});
 // every UI frame:
 match session.poll() {
-    RunEvent::Progress => { /* redraw plot from session.samples() */ }
+    RunEvent::Progress => { /* redraw from samples() and force_coeff_samples() */ }
     RunEvent::Converged => { /* switch to Post-Processing */ }
     RunEvent::FinishedNotConverged | RunEvent::Failed(_) => { /* record outcome */ }
     RunEvent::NoChange => {}
@@ -702,6 +967,45 @@ with converged residuals plus exit 0 gives \code{RunEvent::Converged}. \\
 backend's \code{Unreachable} error. \\
 \code{test_start_rejects_case_path_with_shell_metacharacters} & A path containing
 \texttt{; rm -rf} is rejected before reaching the backend. \\
+\code{test_parallel_run_decomposes_runs_parallel_and_reconstructs} (\tor{TOR-04-RGQuJRC}) & With 4
+cores and \code{with_simulated_decomposition(4, "1000")}: \file{processor0}--\file{processor3}
+exist after \code{start}, \file{decomposeParDict} names 4 subdomains, three polls give
+\code{Progress}, \code{Progress}, \code{FinishedNotConverged}, and \file{1000} exists. \\
+\code{test_force_coeffs_file_is_tailed_into_live_samples} (\tor{TOR-04-PAzJ5Rl}) & A
+\file{forceCoeffs.dat} row appears as a sample after one poll; a second row written later is the
+last sample after the next poll. \\
+\code{test_force_coeffs_file_tails_the_esi_layout_too} (\tor{TOR-04-PAzJ5Rl}) & A
+\file{coefficient.dat} row is read with \(C_m\) from \texttt{CmPitch}. \\
+\code{test_monitored_quantity_convergence_stops_run_and_names_criterion} (\tor{TOR-04-vLvHbD1}) &
+100 rows with a 0.05\,\% Cd spread and a Cd/0.1\,\%/100 criterion: the first poll returns
+\code{Converged}, status Converged, name \texttt{"Cd"}, with no residual lines at all. \\
+\multicolumn{2}{@{}l}{\file{force_coeffs.rs}} \\
+\code{test_parse_openfoam11_layout} & \texttt{Time Cm Cd Cl Cl(f) Cl(r)} rows parse with
+trailing columns ignored. \\
+\code{test_parse_esi_layout} & \texttt{Time Cd Cs Cl CmRoll CmPitch CmYaw} rows: \(C_m\) is
+\texttt{CmPitch}, not \texttt{CmRoll}. \\
+\code{test_detect_format_from_file_name} & \file{forceCoeffs.dat} is OpenFoam11,
+\file{coefficient.dat} is Esi. \\
+\code{test_read_force_coeffs_samples_detects_format_from_real_file} & Layout detected from a
+real file name on disk. \\
+\code{test_find_force_coeffs_file_walks_nested_directories},
+\code{test_find_force_coeffs_file_also_finds_openfoam11_name},
+\code{test_find_force_coeffs_file_returns_none_when_absent} & The walk finds either name under
+\file{postProcessing/forceCoeffs1/0}, and returns \code{None} without the directory. \\
+\code{test_monitored_quantity_value_selects_the_right_field} & \code{value} maps Cl, Cd, Cm to
+the right field. \\
+\multicolumn{2}{@{}l}{\file{convergence.rs}} \\
+\code{test_is_converged_once_spread_under_tolerance} (\tor{TOR-04-vLvHbD1}) & 0.05\,\% spread
+over 100 samples converges at 0.1\,\%; 0.2\,\% does not. \\
+\code{test_is_converged_requires_a_full_window} & 50 samples never converge with
+\(w = 100\). \\
+\code{test_is_converged_only_considers_the_trailing_window} & An outlier before the window is
+ignored. \\
+\code{test_spread_percent_of_empty_is_none} & Empty slice gives \code{None}. \\
+\code{test_near_zero_mean_quantity_can_still_converge} & 99 zeros and one \(10^{-9}\) converge
+at \(\tau = 1\) (the near-zero-mean fix). \\
+\code{test_spread_percent_of_zero_mean_values_is_some} & \([-1, 1]\) gives \code{Some};
+\([0, 0]\) gives \code{Some(0.0)}. \\
 \multicolumn{2}{@{}l}{\file{history.rs}} \\
 \code{test_history_lists_interactive_and_headless_runs_with_source_and_log_path} (\tor{TOR-04-5XAwmFI}) &
 Interactive and headless records co-exist with their sources and log paths. \\
@@ -721,13 +1025,44 @@ in-flight counter when \code{try_wait} first returns \code{Some}. \\
 
 \begin{warningbox}[Known limitations]
 \begin{itemize}
-  \item \textbf{Raw Windows path, no \OF{} environment.} \code{RunSession::start} passes
+  \item \textbf{Raw Windows path, no \OF{} environment.} Still true at \code{d42498d}: every
+    stage (\cli{simpleFoam}, \cli{decomposePar}, \cli{mpirun}, \cli{reconstructPar}) receives
     \code{case_dir.to_string_lossy()} as the \cli{-case} argument --- the raw Windows path, with
-    no \file{/mnt/c/...} translation --- and nothing sources an \OF{} environment before
-    \cli{simpleFoam} runs (\cref{sec:crate-wsl2-bridge:limits}).
-  \item \textbf{Not validated against real WSL2.} The residual-line format and the whole run path
+    no \file{/mnt/c/...} translation \src{crates/run-control/src/session.rs:88} --- and nothing
+    sources an \OF{} environment before the program runs (\cref{sec:crate-wsl2-bridge:limits}).
+  \item \textbf{Not validated against real WSL2.} The residual-line format, both
+    \code{forceCoeffs} file layouts, and the whole run path (including the parallel sequence)
     have only been exercised with \code{StubBackend}; real-WSL2 validation has not happened yet.
 \end{itemize}
+\end{warningbox}
+
+\begin{warningbox}[Known defect: no forceCoeffs function object is ever written]
+\code{case_writer::dict_writer::append_force_coeffs_function_object} has no caller outside its
+own tests at \code{d42498d}: neither \code{dict_writer::write_case} nor anything in \crate{app}
+adds \code{forceCoeffs1} to \file{controlDict}. Only the per-patch \code{forces} objects are
+written (\cref{sec:crate-case-writer:forces}), and they produce \file{forces.dat} /
+\file{force.dat}, not the \file{forceCoeffs.dat} / \file{coefficient.dat} that
+\code{find_force_coeffs_file} looks for. In a real run started from the GUI the
+force-coefficient samples therefore stay empty, and a monitored-quantity criterion can never
+fire --- silently, since a missing file is not an error. The tests pass because they write the
+\file{.dat} file by hand.
+\end{warningbox}
+
+\begin{warningbox}[Known defect: monitored convergence skips reconstruction]
+In a parallel run, \code{check_monitored_convergence} kills \cli{mpirun} and sets
+\code{Converged} directly \src{crates/run-control/src/session.rs:162-170}; the
+\code{Reconstructing} stage is never entered. The time directories written so far exist only
+under \file{processor*}, and the case root is not updated, although the GUI switches to
+Post-Processing on \code{Converged}. The same applies to \ui{Stop} during a parallel run.
+\end{warningbox}
+
+\begin{warningbox}[Likely defect: a second decomposition (unverified)]
+\code{decomposePar} is started without \cli{-force}. Parallel meshing
+(\code{meshing::runner::run_mesh_sequence}) always decomposes the case and
+\cli{reconstructParMesh} does not remove the \file{processor*} directories, so a parallel solve
+on the same case meets existing processor directories. \OF's \cli{decomposePar} is documented to
+refuse an already decomposed case unless \cli{-force} is given; the stub backend does not model
+this, and it has not been checked against a real run.
 \end{warningbox}
 
 \begin{itemize}
@@ -738,6 +1073,17 @@ in-flight counter when \code{try_wait} first returns \code{Some}. \\
     not produce samples.
   \item The verdict uses only the last sample; trailing output after the exit-detecting poll is
     not read.
+  \item \code{find_force_coeffs_file} returns the first match in unsorted directory order. After
+    a restart (\code{startFrom latestTime}) \OF{} starts a new
+    \file{postProcessing/<name>/<startTime>/} directory, and the walk may keep returning the
+    older file, so the plot and the monitored criterion can follow the previous run's data.
+  \item The monitored criterion's floor makes a near-zero-mean quantity (typically \(C_m\))
+    converge only when its absolute spread is below \(\tau\cdot10^{-8}\)
+    (\cref{eq:crate-run-control:abs-spread}).
+  \item The force-coefficient file is re-read in full on every Solving-stage poll; a file
+    rewritten with the same row count is not re-read into the samples.
+  \item In the Decomposing and Reconstructing stages, \code{poll} returns \code{NoChange} even when
+    output arrived, and that output is not parsed.
   \item Sweep workers busy-poll (\code{poll} in a loop with no sleep), so each worker keeps a CPU
     core busy for the length of its case.
   \item Combination values are not applied to any dictionary; every variant runs the same base
@@ -762,7 +1108,7 @@ fn contains_shell_metacharacters(s: &str) -> bool {
     s.contains([';', '&', '|', '$', '`', '"', '\'', '<', '>', '\n'])
 }
 \end{rustcode}
-\src{crates/run-control/src/session.rs:12-15}
+\src{crates/run-control/src/session.rs:20-23}
 
 Why it exists: \code{Backend::start} passes every argument separately, so no Windows shell
 string is ever built, but \code{Wsl2Bridge} invokes \cli{wsl.exe} without \cli{-e}/\cli{--exec},
@@ -772,7 +1118,8 @@ would otherwise reach that shell. The check rejects the ten characters
 \code{; & | $ ` " '}, \code{<}, \code{>} and newline; other characters with shell meaning
 (spaces, parentheses, \code{*}, \code{?}, \code{~}, \code{!}, carriage return) are not rejected.
 Because \code{run_sweep} uses \code{RunSession::start}, sweep variant paths get the same check;
-\code{meshing::runner} does not.
+\code{meshing::runner} does not. The check runs once in \code{start}; the later
+\cli{mpirun} and \cli{reconstructPar} stages re-use the same, already checked, case path.
 
 The same commit added \code{log_path_within_case_dir} in \crate{app}'s \file{gui.rs}, which
 canonicalizes a Run History \code{log_path} and refuses to open it unless it lies inside the
@@ -784,7 +1131,14 @@ itself does not validate paths.
 \begin{itemize}
   \item \file{docs/architecture.md} section 5 says \code{RunSession} marks a run Converged ``once
     its residuals cross the written \file{fvSolution} criteria''. The criteria are hard-coded
-    constants that only match the written file, and they are checked only at exit.
+    constants that only match the written file, and they are checked only at exit (the
+    monitored-quantity criterion is separate).
+  \item The doc comment on \code{RunStatus::Converged} (``exited 0 and the last sample met the
+    convergence criteria'') does not cover the monitored-quantity route, where the process is
+    killed rather than exiting 0.
+  \item The epic handoff for cWg5k62 says the Run \& Monitoring screen shows a live Cl/Cd/Cm plot
+    ``tailed from the \code{forceCoeffs} function object's output file''; nothing writes that
+    function object into a real case (see the known defect above).
   \item The CLI table in \file{docs/architecture.md} section 4 still says \cli{run-script} is
     ``wired only'' and exits 1; the sweep is now fully implemented (exit 0 when the sweep ran,
     2 for an invalid script, 1 if variants cannot be generated).
@@ -802,15 +1156,21 @@ Source file & Item & Documented in \\
 \midrule
 \endhead
 \file{Cargo.toml} & dependencies & \cref{sec:crate-run-control:deps} \\
-\file{src/lib.rs} & \code{pub mod history, residual, session, sweep} & \cref{sec:crate-run-control:purpose} \\
+\file{src/lib.rs} & \code{pub mod convergence, force_coeffs, history, residual, session, sweep} & \cref{sec:crate-run-control:purpose} \\
 \file{src/residual.rs} & \code{pub const PRESSURE_CRITERION}, \code{VELOCITY_CRITERION} & \cref{sec:crate-run-control:residual} \\
  & \code{pub struct ResidualSample} & \cref{sec:crate-run-control:residual} \\
  & \code{pub struct ResidualAccumulator}, \code{feed}, \code{finish} & \cref{sec:crate-run-control:residual,sec:crate-run-control:format} \\
  & \code{pub fn is_converged} & \cref{sec:crate-run-control:convergence} \\
 \file{src/session.rs} & \code{pub enum RunStatus}, \code{pub enum RunEvent} & \cref{sec:crate-run-control:session} \\
- & \code{pub struct RunSession}, \code{pub status} & \cref{sec:crate-run-control:session} \\
- & \code{start}, \code{poll}, \code{cancel}, \code{samples}, \code{log_text} & \cref{sec:crate-run-control:session} \\
+ & \code{pub struct RunSession}, \code{pub status}, \code{pub convergence_criterion}, \code{pub converged_criterion_name} & \cref{sec:crate-run-control:session} \\
+ & \code{start}, \code{poll}, \code{cancel}, \code{samples}, \code{force_coeff_samples}, \code{log_text} & \cref{sec:crate-run-control:session} \\
+ & private \code{Stage}, \code{poll_decomposing}, \code{poll_solving}, \code{poll_reconstructing}, \code{finish_after_solve} & \cref{sec:crate-run-control:session,sec:crate-run-control:convergence} \\
+ & private \code{poll_force_coeffs}, \code{check_monitored_convergence} & \cref{sec:crate-run-control:monitored} \\
  & private \code{contains_shell_metacharacters} & \cref{sec:crate-run-control:security} \\
+\file{src/force_coeffs.rs} & \code{pub struct ForceCoeffSample}, \code{pub enum ForceCoeffsFileFormat}, \code{detect} & \cref{sec:crate-run-control:forcecoeffs} \\
+ & \code{pub fn parse_force_coeffs_text}, \code{read_force_coeffs_samples}, \code{find_force_coeffs_file} & \cref{sec:crate-run-control:forcecoeffs} \\
+ & \code{pub enum MonitoredQuantity}, \code{label}, \code{value} & \cref{sec:crate-run-control:forcecoeffs} \\
+\file{src/convergence.rs} & \code{pub struct ConvergenceCriterion}, \code{pub fn spread_percent}, \code{pub fn is_converged}, private \code{SPREAD_DENOMINATOR_FLOOR} & \cref{sec:crate-run-control:convergence-module} \\
 \file{src/history.rs} & \code{pub enum RunStatusRecord}, \code{pub enum RunSource} & \cref{sec:crate-run-control:history} \\
  & \code{pub struct RunRecord}, \code{pub struct RunHistory} & \cref{sec:crate-run-control:history} \\
  & \code{push}, \code{update_status}, \code{save}, \code{load} & \cref{sec:crate-run-control:history} \\
@@ -819,6 +1179,6 @@ Source file & Item & Documented in \\
  & \code{pub fn generate_case_variants} & \cref{sec:crate-run-control:sweep} \\
  & \code{pub struct CaseOutcome}, \code{pub struct SweepReport} & \cref{sec:crate-run-control:sweep} \\
  & \code{pub fn run_sweep} & \cref{sec:crate-run-control:pool} \\
-all & \code{mod tests} (11 tests) & \cref{sec:crate-run-control:tests} \\
+all & \code{mod tests} (29 tests) & \cref{sec:crate-run-control:tests} \\
 \bottomrule
 \end{longtable}

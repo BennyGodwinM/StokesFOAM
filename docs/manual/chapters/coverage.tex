@@ -9,20 +9,20 @@ per file but their items are excluded.
 \section{Source files}\label{sec:coverage:files}
 {\small\begin{longtable}{@{}p{0.55\linewidth}p{0.4\linewidth}@{}}
 \toprule \textbf{Source file} & \textbf{Documented in} \\ \midrule \endhead
-\file{crates/app/src/change_log.rs} & crate-app, file-formats, getting-started, glossary, user-mesh \\
-\file{crates/app/src/cli.rs} & cli-reference, crate-app, crate-run-control, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-run \\
-\file{crates/app/src/gui.rs} & crate-app, crate-post-processing, developer-guide, file-formats, getting-started, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\file{crates/app/src/cli.rs} & cli-reference, crate-app, crate-change-history, crate-run-control, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-run \\
+\file{crates/app/src/gui.rs} & crate-app, crate-change-history, crate-meshing, crate-post-processing, developer-guide, file-formats, getting-started, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \file{crates/app/src/lib.rs} & crate-app \\
 \file{crates/app/src/logging.rs} & cli-reference, crate-app, developer-guide, getting-started, troubleshooting, tutorial \\
 \file{crates/app/src/main.rs} & cli-reference, crate-app, getting-started \\
 \file{crates/app/src/project.rs} & crate-app, file-formats, troubleshooting, user-interface \\
-\file{crates/app/src/project_state.rs} & crate-app, developer-guide, file-formats, glossary, user-interface, user-reliability \\
+\file{crates/app/src/project_state.rs} & crate-app, crate-meshing, developer-guide, file-formats, glossary, user-geometry, user-interface, user-reliability \\
 \file{crates/app/src/screens/case_setup_wizard.rs} & crate-case-writer, developer-guide, tutorial, user-case-setup \\
-\file{crates/app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry, file-formats, getting-started, tutorial, user-geometry, user-interface, user-reliability \\
-\file{crates/app/src/screens/mesh_workspace.rs} & crate-meshing, file-formats, getting-started, tutorial, user-mesh \\
+\file{crates/app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry, file-formats, getting-started, tutorial, user-geometry, user-interface, user-mesh, user-reliability \\
+\file{crates/app/src/screens/history_trust.rs} & crate-app, crate-change-history, file-formats, glossary, user-reliability \\
+\file{crates/app/src/screens/mesh_workspace.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, file-formats, getting-started, tutorial, user-geometry, user-mesh \\
 \file{crates/app/src/screens/mod.rs} & developer-guide \\
-\file{crates/app/src/screens/post_processing.rs} & crate-post-processing, getting-started, tutorial, user-post \\
-\file{crates/app/src/screens/run_monitoring.rs} & crate-run-control, file-formats, getting-started, tutorial, user-run \\
+\file{crates/app/src/screens/post_processing.rs} & crate-app, crate-post-processing, getting-started, tutorial, user-post \\
+\file{crates/app/src/screens/run_monitoring.rs} & crate-app, crate-run-control, file-formats, getting-started, tutorial, user-run \\
 \file{crates/app/src/single_instance.rs} & crate-app, getting-started, user-reliability \\
 \file{crates/app/src/test_support.rs} & crate-app, developer-guide, getting-started \\
 \file{crates/app/src/theme.rs} & crate-app, developer-guide, glossary, user-interface \\
@@ -31,25 +31,33 @@ per file but their items are excluded.
 \file{crates/app/src/widgets/mod.rs} & crate-app \\
 \file{crates/app/tests/cli.rs} & cli-reference, developer-guide \\
 \file{crates/app/tests/geometry_workspace.rs} & developer-guide \\
-\file{crates/case-writer/src/dict_writer.rs} & crate-case-writer, crate-run-control, file-formats, getting-started, glossary, theory, tutorial, user-case-setup \\
+\file{crates/case-writer/src/dict_writer.rs} & crate-case-writer, crate-meshing, crate-run-control, file-formats, getting-started, glossary, theory, troubleshooting, tutorial, user-case-setup, user-mesh, user-run \\
+\file{crates/case-writer/src/forces_function_object.rs} & crate-case-writer, crate-post-processing, file-formats, glossary, theory, user-case-setup, user-post \\
+\file{crates/case-writer/src/functions_block.rs} & crate-case-writer, file-formats, user-case-setup \\
 \file{crates/case-writer/src/lib.rs} & crate-case-writer \\
 \file{crates/case-writer/src/wizard_state.rs} & crate-case-writer, theory, user-case-setup \\
-\file{crates/geometry/src/domain.rs} & crate-geometry, glossary, theory, user-geometry \\
+\file{crates/change-history/src/lib.rs} & crate-change-history, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-mesh, user-reliability \\
+\file{crates/geometry/src/domain.rs} & crate-geometry, glossary, theory, user-geometry, user-mesh \\
 \file{crates/geometry/src/lib.rs} & crate-geometry \\
 \file{crates/geometry/src/mesh.rs} & crate-geometry, file-formats, theory \\
 \file{crates/geometry/src/patch.rs} & crate-geometry, theory, user-geometry \\
 \file{crates/geometry/src/repair.rs} & crate-geometry, theory \\
 \file{crates/geometry/src/stl.rs} & crate-geometry, file-formats, glossary, introduction, theory, troubleshooting, user-geometry \\
 \file{crates/geometry/src/watertight.rs} & crate-geometry, theory, user-geometry \\
-\file{crates/meshing/src/case_writer.rs} & crate-meshing, file-formats, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh \\
+\file{crates/geometry/src/wrap.rs} & crate-geometry, theory, troubleshooting, user-geometry \\
+\file{crates/meshing/src/case_writer.rs} & crate-geometry, crate-meshing, file-formats, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh \\
+\file{crates/meshing/src/layer_coverage.rs} & crate-meshing, file-formats, theory, user-mesh \\
 \file{crates/meshing/src/lib.rs} & crate-meshing \\
 \file{crates/meshing/src/quality_parser.rs} & crate-meshing, file-formats, getting-started, glossary, theory, user-mesh \\
-\file{crates/meshing/src/runner.rs} & crate-meshing, crate-wsl2-bridge, developer-guide, file-formats, getting-started, introduction, troubleshooting, user-mesh \\
+\file{crates/meshing/src/runner.rs} & crate-case-writer, crate-meshing, crate-wsl2-bridge, developer-guide, file-formats, getting-started, introduction, troubleshooting, user-mesh \\
 \file{crates/meshing/src/suggested_fix.rs} & crate-meshing, user-mesh \\
+\file{crates/meshing/src/yplus.rs} & crate-meshing, theory, user-mesh \\
 \file{crates/post-processing/src/cut_plane.rs} & crate-post-processing, glossary, user-post \\
+\file{crates/post-processing/src/derived_fields.rs} & crate-post-processing, file-formats, glossary, theory, user-post \\
 \file{crates/post-processing/src/field_reader.rs} & crate-post-processing, file-formats, troubleshooting, user-post \\
+\file{crates/post-processing/src/forces_reader.rs} & crate-post-processing, file-formats, glossary, theory, user-post \\
 \file{crates/post-processing/src/lib.rs} & crate-post-processing \\
-\file{crates/post-processing/src/poly_mesh.rs} & crate-post-processing, developer-guide, file-formats, user-post \\
+\file{crates/post-processing/src/poly_mesh.rs} & crate-post-processing, developer-guide, file-formats, theory, user-post \\
 \file{crates/post-processing/src/report.rs} & crate-post-processing, file-formats, user-post \\
 \file{crates/project-store/src/atomic_write.rs} & crate-project-store, file-formats, user-reliability \\
 \file{crates/project-store/src/autosave.rs} & crate-project-store, file-formats, getting-started, glossary, troubleshooting, user-reliability \\
@@ -57,36 +65,34 @@ per file but their items are excluded.
 \file{crates/project-store/src/lock.rs} & crate-project-store, file-formats, getting-started, glossary, user-reliability \\
 \file{crates/project-store/src/run_lock.rs} & crate-project-store, crate-run-control, troubleshooting \\
 \file{crates/project-store/src/undo.rs} & crate-project-store, user-reliability \\
+\file{crates/run-control/src/convergence.rs} & crate-run-control, glossary, theory, user-run \\
+\file{crates/run-control/src/force_coeffs.rs} & crate-run-control, file-formats, glossary, theory, user-run \\
 \file{crates/run-control/src/history.rs} & cli-reference, crate-run-control, file-formats, glossary, user-run \\
 \file{crates/run-control/src/lib.rs} & crate-run-control \\
 \file{crates/run-control/src/residual.rs} & crate-run-control, glossary, theory, user-run \\
-\file{crates/run-control/src/session.rs} & crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, introduction, theory, troubleshooting, user-run \\
+\file{crates/run-control/src/session.rs} & crate-case-writer, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, introduction, theory, troubleshooting, user-run \\
 \file{crates/run-control/src/sweep.rs} & cli-reference, crate-run-control, file-formats, glossary, troubleshooting, user-run \\
-\file{crates/stub-backend/src/lib.rs} & crate-stub-backend, developer-guide \\
-\file{crates/wsl2-bridge/src/lib.rs} & crate-wsl2-bridge, developer-guide, getting-started, introduction, troubleshooting \\
+\file{crates/stub-backend/src/lib.rs} & crate-stub-backend, crate-wsl2-bridge, developer-guide \\
+\file{crates/wsl2-bridge/src/lib.rs} & crate-wsl2-bridge, developer-guide, getting-started, glossary, introduction, theory, troubleshooting, user-mesh, user-run \\
 \bottomrule\end{longtable}}
 
 \section{Public items}\label{sec:coverage:items}
 {\small\begin{longtable}{@{}p{0.31\linewidth}p{0.07\linewidth}p{0.26\linewidth}p{0.26\linewidth}@{}}
 \toprule \textbf{Item} & \textbf{Kind} & \textbf{Defined in} & \textbf{Documented in} \\ \midrule \endhead
-\code{append_entry} & fn & \file{app/src/change_log.rs} & crate-app, file-formats \\
-\code{now_rfc3339} & fn & \file{app/src/change_log.rs} & crate-app, file-formats \\
-\code{ChangeLogEntry} & struct & \file{app/src/change_log.rs} & crate-app, file-formats \\
 \code{EXIT_INVALID_INVOCATION} & const & \file{app/src/cli.rs} & cli-reference, crate-app, developer-guide \\
 \code{EXIT_OPERATIONAL_FAILURE} & const & \file{app/src/cli.rs} & cli-reference, crate-app, developer-guide \\
 \code{EXIT_SUCCESS} & const & \file{app/src/cli.rs} & cli-reference, crate-app, developer-guide \\
 \code{Command} & enum & \file{app/src/cli.rs} & cli-reference, crate-app, crate-wsl2-bridge, developer-guide, getting-started, troubleshooting \\
-\code{parse} & fn & \file{app/src/cli.rs} & cli-reference, crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, user-case-setup, user-geometry \\
+\code{parse} & fn & \file{app/src/cli.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, troubleshooting, user-case-setup, user-geometry \\
 \code{run_script} & fn & \file{app/src/cli.rs} & cli-reference, crate-app, crate-run-control, crate-stub-backend, crate-wsl2-bridge, getting-started \\
 \code{Cli} & struct & \file{app/src/cli.rs} & cli-reference, crate-app \\
-\code{run} & fn & \file{app/src/gui.rs} & cli-reference, crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
-\code{change_log} & mod & \file{app/src/lib.rs} & crate-app, file-formats, getting-started, glossary, user-mesh \\
-\code{cli} & mod & \file{app/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-mesh, user-post, user-run \\
-\code{gui} & mod & \file{app/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
-\code{logging} & mod & \file{app/src/lib.rs} & cli-reference, crate-app, crate-wsl2-bridge, developer-guide, getting-started, troubleshooting, tutorial \\
-\code{project} & mod & \file{app/src/lib.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
-\code{project_state} & mod & \file{app/src/lib.rs} & crate-app, crate-meshing, crate-project-store, developer-guide, file-formats, glossary, troubleshooting, user-interface, user-reliability \\
-\code{screens} & mod & \file{app/src/lib.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{run} & fn & \file{app/src/gui.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{cli} & mod & \file{app/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-mesh, user-post, user-run \\
+\code{gui} & mod & \file{app/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{logging} & mod & \file{app/src/lib.rs} & cli-reference, crate-app, crate-change-history, crate-wsl2-bridge, developer-guide, getting-started, troubleshooting, tutorial \\
+\code{project} & mod & \file{app/src/lib.rs} & crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{project_state} & mod & \file{app/src/lib.rs} & crate-app, crate-meshing, crate-project-store, developer-guide, file-formats, glossary, troubleshooting, user-geometry, user-interface, user-reliability \\
+\code{screens} & mod & \file{app/src/lib.rs} & crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{single_instance} & mod & \file{app/src/lib.rs} & crate-app, getting-started, user-reliability \\
 \code{test_support} & mod & \file{app/src/lib.rs} & cli-reference, crate-app, developer-guide, getting-started \\
 \code{theme} & mod & \file{app/src/lib.rs} & crate-app, developer-guide, getting-started, glossary, user-interface \\
@@ -94,26 +100,27 @@ per file but their items are excluded.
 \code{widgets} & mod & \file{app/src/lib.rs} & crate-app, crate-wsl2-bridge, developer-guide, glossary, troubleshooting, user-run \\
 \code{init} & fn & \file{app/src/logging.rs} & cli-reference, crate-app, developer-guide \\
 \code{ALL} & const & \file{app/src/project.rs} & crate-app, crate-case-writer \\
-\code{Units} & enum & \file{app/src/project.rs} & crate-app, crate-geometry, file-formats, tutorial, user-interface \\
-\code{create} & fn & \file{app/src/project.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-project-store, crate-wsl2-bridge, file-formats, getting-started, troubleshooting, tutorial, user-interface, user-reliability \\
+\code{Units} & enum & \file{app/src/project.rs} & crate-app, crate-geometry, crate-meshing, file-formats, theory, tutorial, user-interface \\
+\code{create} & fn & \file{app/src/project.rs} & crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-project-store, crate-wsl2-bridge, developer-guide, file-formats, getting-started, troubleshooting, tutorial, user-geometry, user-interface, user-reliability \\
 \code{name_problem} & fn & \file{app/src/project.rs} & crate-app, developer-guide, file-formats \\
 \code{to_meters} & fn & \file{app/src/project.rs} & crate-app \\
-\code{Project} & struct & \file{app/src/project.rs} & crate-app, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-geometry, user-interface, user-reliability \\
+\code{Project} & struct & \file{app/src/project.rs} & crate-app, crate-meshing, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-geometry, user-interface, user-reliability \\
 \code{apply} & fn & \file{app/src/project_state.rs} & crate-app, crate-meshing, crate-post-processing, crate-run-control, developer-guide, theory, troubleshooting \\
 \code{capture} & fn & \file{app/src/project_state.rs} & crate-app, developer-guide, getting-started \\
-\code{validate} & fn & \file{app/src/project_state.rs} & cli-reference, crate-app, crate-run-control, developer-guide, file-formats, glossary \\
+\code{validate} & fn & \file{app/src/project_state.rs} & cli-reference, crate-app, crate-post-processing, crate-run-control, developer-guide, file-formats, glossary \\
 \code{GeometryState} & struct & \file{app/src/project_state.rs} & crate-app, file-formats \\
 \code{MeshState} & struct & \file{app/src/project_state.rs} & crate-app, file-formats \\
-\code{ProjectState} & struct & \file{app/src/project_state.rs} & crate-app, crate-geometry, crate-meshing, crate-project-store, developer-guide, file-formats, glossary \\
+\code{ProjectState} & struct & \file{app/src/project_state.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-project-store, developer-guide, file-formats, glossary \\
 \code{ScreenState} & enum & \file{app/src/screens/case_setup_wizard.rs} & crate-app, developer-guide, glossary \\
 \code{WizardStep} & enum & \file{app/src/screens/case_setup_wizard.rs} & crate-app \\
 \code{inlet_velocity_field_id} & fn & \file{app/src/screens/case_setup_wizard.rs} & crate-app, developer-guide \\
 \code{render_empty_state} & fn & \file{app/src/screens/case_setup_wizard.rs} & crate-app, developer-guide \\
 \code{render_populated_state} & fn & \file{app/src/screens/case_setup_wizard.rs} & crate-app, developer-guide \\
-\code{start} & fn & \file{app/src/screens/case_setup_wizard.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-run \\
+\code{start} & fn & \file{app/src/screens/case_setup_wizard.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-reliability, user-run \\
 \code{CaseSetupWizard} & struct & \file{app/src/screens/case_setup_wizard.rs} & crate-app, developer-guide \\
 \code{MIN_WINDOW_SIZE} & const & \file{app/src/screens/geometry_workspace.rs} & crate-app, getting-started \\
 \code{RETRY_LABEL} & const & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
+\code{WRAP_RESOLUTION_ERROR} & const & \file{app/src/screens/geometry_workspace.rs} & crate-app, user-geometry \\
 \code{RecoverChoice} & enum & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{ScreenState} & enum & \file{app/src/screens/geometry_workspace.rs} & crate-app, developer-guide, glossary \\
 \code{add_refinement_box} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
@@ -127,7 +134,7 @@ per file but their items are excluded.
 \code{domain_dimensions_meters} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry \\
 \code{empty_state_button_label} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{empty_state_text} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
-\code{fit} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry, developer-guide, getting-started, troubleshooting \\
+\code{fit} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry, developer-guide, getting-started, troubleshooting, user-post \\
 \code{format_count} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{geometry_tree_lines} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{import_from_path} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
@@ -147,62 +154,98 @@ per file but their items are excluded.
 \code{render_populated_state} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, developer-guide \\
 \code{render_preview} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{render_recover_dialog} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, user-reliability \\
-\code{repair} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, user-geometry, user-interface, user-reliability \\
+\code{render_wrap_panel} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, user-geometry \\
+\code{repair} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-mesh, user-reliability \\
 \code{select_face} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{submit_new_project} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
+\code{submit_wrap} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app, user-geometry \\
 \code{to_model} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{to_screen} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{unsupported_format_error} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{validate_new_project_name} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
+\code{wrap_resolution_field_id} & fn & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{GeometryWorkspace} & struct & \file{app/src/screens/geometry_workspace.rs} & crate-app, crate-geometry, developer-guide, file-formats \\
 \code{ImportOutcome} & struct & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
 \code{PreviewTransform} & struct & \file{app/src/screens/geometry_workspace.rs} & crate-app \\
+\code{EMPTY_STATE_TEXT} & const & \file{app/src/screens/history_trust.rs} & crate-app \\
+\code{ScreenState} & enum & \file{app/src/screens/history_trust.rs} & crate-app, developer-guide, glossary \\
+\code{log} & fn & \file{app/src/screens/history_trust.rs} & cli-reference, crate-app, crate-change-history, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{open} & fn & \file{app/src/screens/history_trust.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{render_empty_state} & fn & \file{app/src/screens/history_trust.rs} & crate-app, developer-guide \\
+\code{render_loading_state} & fn & \file{app/src/screens/history_trust.rs} & crate-app, developer-guide \\
+\code{render_populated_state} & fn & \file{app/src/screens/history_trust.rs} & crate-app, developer-guide \\
+\code{HistoryTrust} & struct & \file{app/src/screens/history_trust.rs} & crate-app \\
 \code{DEFAULT_DISTRIBUTION} & const & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide, getting-started, glossary \\
 \code{VIEW_LOG_LABEL} & const & \file{app/src/screens/mesh_workspace.rs} & crate-app \\
 \code{ScreenState} & enum & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide, glossary \\
 \code{begin_mesh} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide \\
+\code{calculate_yplus} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app \\
 \code{cancel_mesh} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app \\
 \code{case_setup_unlocked} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide, glossary \\
-\code{checks} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, crate-meshing, crate-post-processing, crate-project-store, crate-stub-backend, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, user-interface, user-mesh, user-reliability \\
+\code{check_material_point} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, crate-geometry, glossary, theory, user-geometry, user-mesh \\
+\code{checks} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-reliability, user-run \\
+\code{layer_coverage} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, crate-meshing, file-formats, theory, troubleshooting, user-interface, user-mesh \\
 \code{poll_mesh} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app \\
+\code{render_core_count_field} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app \\
 \code{render_empty_state} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide \\
 \code{render_loading_state} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide \\
 \code{render_populated_state} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide \\
-\code{submit_override} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, file-formats, glossary \\
+\code{render_yplus_calculator} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app \\
+\code{submit_override} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app, crate-change-history, file-formats, glossary \\
 \code{toggle_highlighted_check} & fn & \file{app/src/screens/mesh_workspace.rs} & crate-app \\
-\code{MeshWorkspace} & struct & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide, file-formats, glossary \\
+\code{MeshWorkspace} & struct & \file{app/src/screens/mesh_workspace.rs} & crate-app, crate-change-history, crate-meshing, developer-guide, file-formats, glossary \\
 \code{PopulatedAction} & struct & \file{app/src/screens/mesh_workspace.rs} & crate-app, developer-guide \\
 \code{case_setup_wizard} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-case-writer, developer-guide, tutorial, user-case-setup \\
-\code{geometry_workspace} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-geometry, developer-guide, file-formats, getting-started, tutorial, user-geometry, user-interface, user-reliability \\
-\code{mesh_workspace} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-meshing, crate-stub-backend, crate-wsl2-bridge, file-formats, getting-started, tutorial, user-mesh \\
-\code{post_processing} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-post-processing, getting-started, glossary, tutorial, user-post \\
+\code{geometry_workspace} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-geometry, developer-guide, file-formats, getting-started, tutorial, user-geometry, user-interface, user-mesh, user-reliability \\
+\code{history_trust} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-change-history, developer-guide, file-formats, glossary, user-reliability \\
+\code{mesh_workspace} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-stub-backend, crate-wsl2-bridge, file-formats, getting-started, tutorial, user-geometry, user-mesh \\
+\code{post_processing} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-case-writer, crate-post-processing, getting-started, glossary, tutorial, user-post \\
 \code{run_monitoring} & mod & \file{app/src/screens/mod.rs} & crate-app, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, tutorial, user-run \\
+\code{ALL} & const & \file{app/src/screens/post_processing.rs} & crate-app, crate-case-writer \\
+\code{K} & const & \file{app/src/screens/post_processing.rs} & crate-app, crate-geometry, developer-guide, getting-started, troubleshooting, tutorial, user-case-setup, user-geometry, user-mesh \\
+\code{NU} & const & \file{app/src/screens/post_processing.rs} & introduction \\
+\code{P0} & const & \file{app/src/screens/post_processing.rs} & crate-case-writer \\
+\code{DerivedField} & enum & \file{app/src/screens/post_processing.rs} & crate-app \\
 \code{ScreenState} & enum & \file{app/src/screens/post_processing.rs} & crate-app, developer-guide, glossary \\
 \code{add_cut_plane} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
 \code{cell_count} & fn & \file{app/src/screens/post_processing.rs} & crate-app, crate-post-processing \\
+\code{derived_cell_values} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{derived_wall_face_values} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
 \code{draw_viewport_overlay} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{force_breakdown} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
 \code{format_field_value} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
 \code{handle_click} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{label} & fn & \file{app/src/screens/post_processing.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{maybe_open} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
-\code{open} & fn & \file{app/src/screens/post_processing.rs} & crate-app, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{open} & fn & \file{app/src/screens/post_processing.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{picked_field_values} & fn & \file{app/src/screens/post_processing.rs} & crate-app, crate-post-processing \\
 \code{render_empty_state} & fn & \file{app/src/screens/post_processing.rs} & crate-app, developer-guide \\
 \code{render_error_state} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{render_field_selector} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{render_force_breakdown} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
 \code{render_loading_state} & fn & \file{app/src/screens/post_processing.rs} & crate-app, developer-guide \\
 \code{render_readout_and_preview} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{selected_field_value_text} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{wall_patch_names} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
+\code{write_fixture} & fn & \file{app/src/screens/post_processing.rs} & crate-app \\
 \code{PostProcessing} & struct & \file{app/src/screens/post_processing.rs} & crate-app, crate-post-processing \\
 \code{DEFAULT_DISTRIBUTION} & const & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide, getting-started, glossary \\
 \code{RunMonitoringEvent} & enum & \file{app/src/screens/run_monitoring.rs} & crate-app \\
 \code{ScreenState} & enum & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide, glossary \\
+\code{apply_convergence_criterion} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide \\
 \code{begin_run} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide, file-formats \\
+\code{converged_criterion_name} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, crate-run-control \\
+\code{force_coeff_samples} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, crate-run-control \\
 \code{poll} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide \\
 \code{render_empty_state} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide \\
 \code{render_loading_state} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide \\
 \code{render_populated_state} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide \\
-\code{samples} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, crate-run-control, user-run \\
-\code{stop} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, crate-geometry, crate-project-store, crate-wsl2-bridge, theory, tutorial, user-run \\
+\code{render_run_settings} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app \\
+\code{samples} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, crate-run-control, glossary, theory, user-run \\
+\code{stop} & fn & \file{app/src/screens/run_monitoring.rs} & crate-app, crate-geometry, crate-project-store, crate-run-control, crate-wsl2-bridge, developer-guide, theory, tutorial, user-run \\
 \code{PopulatedAction} & struct & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide \\
 \code{RunMonitoring} & struct & \file{app/src/screens/run_monitoring.rs} & crate-app, developer-guide, file-formats \\
+\code{RunSettingsAction} & struct & \file{app/src/screens/run_monitoring.rs} & crate-app \\
 \code{DEFAULT_LOCK_NAME} & const & \file{app/src/single_instance.rs} & crate-app \\
 \code{acquire} & fn & \file{app/src/single_instance.rs} & crate-app, crate-project-store \\
 \code{should_show_window} & fn & \file{app/src/single_instance.rs} & crate-app \\
@@ -221,31 +264,41 @@ per file but their items are excluded.
 \code{tokens} & fn & \file{app/src/theme.rs} & crate-app, crate-post-processing, developer-guide \\
 \code{Tokens} & struct & \file{app/src/theme.rs} & crate-app, developer-guide, glossary \\
 \code{Rgb} & type & \file{app/src/theme.rs} & crate-app \\
-\code{new} & fn & \file{app/src/viewport.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{new} & fn & \file{app/src/viewport.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{orbit} & fn & \file{app/src/viewport.rs} & crate-app, developer-guide, tutorial, user-mesh, user-post \\
 \code{screen_to_ray} & fn & \file{app/src/viewport.rs} & crate-app, crate-post-processing, user-post \\
 \code{set_highlighted_cells} & fn & \file{app/src/viewport.rs} & crate-app \\
 \code{set_mesh} & fn & \file{app/src/viewport.rs} & crate-app \\
-\code{ui} & fn & \file{app/src/viewport.rs} & cli-reference, crate-app, crate-case-writer, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{ui} & fn & \file{app/src/viewport.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{ui_with_response} & fn & \file{app/src/viewport.rs} & crate-app \\
 \code{zoom} & fn & \file{app/src/viewport.rs} & crate-app, tutorial, user-mesh, user-post, user-run \\
 \code{MeshViewport} & struct & \file{app/src/viewport.rs} & crate-app \\
 \code{OrbitCamera} & struct & \file{app/src/viewport.rs} & crate-app, crate-post-processing \\
 \code{display_text} & fn & \file{app/src/widgets/error_banner.rs} & crate-app \\
-\code{new} & fn & \file{app/src/widgets/error_banner.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{new} & fn & \file{app/src/widgets/error_banner.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{solver_stopped_unexpectedly} & fn & \file{app/src/widgets/error_banner.rs} & crate-app, crate-run-control, crate-wsl2-bridge \\
-\code{ui} & fn & \file{app/src/widgets/error_banner.rs} & cli-reference, crate-app, crate-case-writer, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{ui} & fn & \file{app/src/widgets/error_banner.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{wsl2_unreachable} & fn & \file{app/src/widgets/error_banner.rs} & crate-app, crate-wsl2-bridge \\
 \code{ErrorBanner} & struct & \file{app/src/widgets/error_banner.rs} & crate-app, crate-run-control, crate-wsl2-bridge, developer-guide, glossary \\
 \code{error_banner} & mod & \file{app/src/widgets/mod.rs} & crate-app, crate-wsl2-bridge, developer-guide, glossary, troubleshooting, user-run \\
-\code{write_case} & fn & \file{case-writer/src/dict_writer.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, file-formats, glossary, theory \\
-\code{dict_writer} & mod & \file{case-writer/src/lib.rs} & crate-app, crate-case-writer, crate-run-control, developer-guide, file-formats, getting-started, glossary, theory, tutorial, user-case-setup \\
+\code{append_force_coeffs_function_object} & fn & \file{case-writer/src/dict_writer.rs} & crate-case-writer, crate-run-control, developer-guide, file-formats \\
+\code{decompose_par_dict_text} & fn & \file{case-writer/src/dict_writer.rs} & crate-case-writer, file-formats, theory \\
+\code{write_case} & fn & \file{case-writer/src/dict_writer.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-run-control, developer-guide, file-formats, glossary, theory \\
+\code{write_decompose_par_dict} & fn & \file{case-writer/src/dict_writer.rs} & crate-case-writer, crate-meshing, crate-run-control, developer-guide, file-formats, troubleshooting, user-mesh, user-run \\
+\code{ForceCoeffsConfig} & struct & \file{case-writer/src/dict_writer.rs} & crate-case-writer, theory \\
+\code{append_forces_function_objects} & fn & \file{case-writer/src/forces_function_object.rs} & crate-case-writer \\
+\code{forces_function_object_text} & fn & \file{case-writer/src/forces_function_object.rs} & crate-case-writer \\
+\code{find_functions_block_close} & fn & \file{case-writer/src/functions_block.rs} & crate-case-writer \\
+\code{insert_or_append_functions_entry} & fn & \file{case-writer/src/functions_block.rs} & crate-case-writer, developer-guide \\
+\code{is_valid_openfoam_word} & fn & \file{case-writer/src/functions_block.rs} & crate-case-writer, crate-geometry, crate-meshing, developer-guide, file-formats, theory \\
+\code{dict_writer} & mod & \file{case-writer/src/lib.rs} & crate-app, crate-case-writer, crate-meshing, crate-run-control, developer-guide, file-formats, getting-started, glossary, theory, troubleshooting, tutorial, user-case-setup, user-mesh, user-run \\
+\code{forces_function_object} & mod & \file{case-writer/src/lib.rs} & crate-case-writer, crate-post-processing, file-formats, glossary, theory, user-case-setup, user-post \\
 \code{wizard_state} & mod & \file{case-writer/src/lib.rs} & crate-case-writer, glossary, theory, user-case-setup \\
 \code{ALL} & const & \file{case-writer/src/wizard_state.rs} & crate-app, crate-case-writer \\
 \code{PatchRole} & enum & \file{case-writer/src/wizard_state.rs} & crate-case-writer, glossary \\
 \code{SolverFamily} & enum & \file{case-writer/src/wizard_state.rs} & crate-case-writer, glossary \\
 \code{all_errors} & fn & \file{case-writer/src/wizard_state.rs} & crate-app, crate-case-writer, developer-guide, introduction \\
-\code{label} & fn & \file{case-writer/src/wizard_state.rs} & cli-reference, crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{label} & fn & \file{case-writer/src/wizard_state.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{missing_patch_roles} & fn & \file{case-writer/src/wizard_state.rs} & crate-case-writer \\
 \code{seed_patch_roles} & fn & \file{case-writer/src/wizard_state.rs} & crate-case-writer \\
 \code{validate_boundary_conditions} & fn & \file{case-writer/src/wizard_state.rs} & crate-case-writer \\
@@ -253,18 +306,49 @@ per file but their items are excluded.
 \code{PatchAssignment} & struct & \file{case-writer/src/wizard_state.rs} & crate-case-writer \\
 \code{SchemeDefaults} & struct & \file{case-writer/src/wizard_state.rs} & crate-case-writer, glossary, theory \\
 \code{WizardState} & struct & \file{case-writer/src/wizard_state.rs} & crate-app, crate-case-writer, developer-guide, introduction, theory \\
+\code{append_entry} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, file-formats, user-mesh \\
+\code{dependents_of} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history \\
+\code{diff} & fn & \file{change-history/src/lib.rs} & crate-change-history, crate-geometry, crate-post-processing, theory \\
+\code{effective_patch_referenced} & fn & \file{change-history/src/lib.rs} & crate-change-history \\
+\code{entries} & fn & \file{change-history/src/lib.rs} & crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-post-processing, crate-run-control, crate-stub-backend, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-case-setup, user-interface, user-post, user-reliability \\
+\code{field_edit} & fn & \file{change-history/src/lib.rs} & crate-change-history, file-formats \\
+\code{field_edit_creating_patch} & fn & \file{change-history/src/lib.rs} & crate-change-history \\
+\code{field_edit_referencing_patch} & fn & \file{change-history/src/lib.rs} & crate-change-history \\
+\code{history_path} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, file-formats \\
+\code{is_empty} & fn & \file{change-history/src/lib.rs} & crate-change-history, crate-geometry \\
+\code{is_suppressed} & fn & \file{change-history/src/lib.rs} & crate-change-history \\
+\code{len} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, crate-geometry, crate-post-processing, crate-run-control \\
+\code{load} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, troubleshooting, user-post, user-reliability \\
+\code{new} & fn & \file{change-history/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{now_rfc3339} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, developer-guide, file-formats \\
+\code{persist_from} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, file-formats \\
+\code{rebuild_full} & fn & \file{change-history/src/lib.rs} & crate-change-history \\
+\code{record} & fn & \file{change-history/src/lib.rs} & cli-reference, crate-app, crate-change-history, crate-geometry, crate-post-processing, crate-run-control, crate-stub-backend, developer-guide, file-formats, glossary, introduction, user-mesh, user-reliability, user-run \\
+\code{resolve_and_suppress} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, file-formats \\
+\code{suppress} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, developer-guide, file-formats, glossary, introduction, troubleshooting, user-interface, user-reliability \\
+\code{truncate} & fn & \file{change-history/src/lib.rs} & crate-app, crate-change-history, crate-project-store \\
+\code{ChangeEntry} & struct & \file{change-history/src/lib.rs} & crate-app, crate-change-history, developer-guide, file-formats, user-mesh \\
+\code{ChangeLog} & struct & \file{change-history/src/lib.rs} & crate-app, crate-change-history, developer-guide, file-formats \\
+\code{DependencyConflict} & struct & \file{change-history/src/lib.rs} & crate-app, crate-change-history \\
+\code{SuppressOutcome} & struct & \file{change-history/src/lib.rs} & crate-change-history \\
+\code{MaterialPointProblem} & enum & \file{geometry/src/domain.rs} & crate-geometry \\
 \code{around_mesh} & fn & \file{geometry/src/domain.rs} & crate-app, crate-geometry, crate-meshing, theory \\
-\code{dimensions} & fn & \file{geometry/src/domain.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, file-formats, glossary, theory, user-case-setup \\
-\code{DomainBox} & struct & \file{geometry/src/domain.rs} & crate-app, crate-geometry, crate-meshing, file-formats, glossary, theory \\
+\code{check_material_point} & fn & \file{geometry/src/domain.rs} & crate-app, crate-geometry, glossary, theory, user-geometry, user-mesh \\
+\code{dimensions} & fn & \file{geometry/src/domain.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, file-formats, glossary, theory, user-case-setup \\
+\code{point_in_box} & fn & \file{geometry/src/domain.rs} & crate-geometry, theory \\
+\code{point_in_mesh} & fn & \file{geometry/src/domain.rs} & crate-geometry, theory \\
+\code{world_bounds} & fn & \file{geometry/src/domain.rs} & crate-app, crate-geometry, theory, user-mesh \\
+\code{DomainBox} & struct & \file{geometry/src/domain.rs} & crate-app, crate-geometry, crate-meshing, file-formats, glossary, theory, user-mesh \\
 \code{RefinementBox} & struct & \file{geometry/src/domain.rs} & crate-app, crate-geometry, crate-meshing, file-formats, glossary, theory \\
-\code{domain} & mod & \file{geometry/src/lib.rs} & crate-app, crate-geometry, crate-meshing, crate-project-store, crate-run-control, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-reliability, user-run \\
-\code{mesh} & mod & \file{geometry/src/lib.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability \\
-\code{patch} & mod & \file{geometry/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-geometry, crate-meshing, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh \\
-\code{repair} & mod & \file{geometry/src/lib.rs} & crate-app, crate-geometry, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, user-geometry, user-interface, user-reliability \\
+\code{domain} & mod & \file{geometry/src/lib.rs} & crate-app, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-mesh, user-reliability, user-run \\
+\code{mesh} & mod & \file{geometry/src/lib.rs} & crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability \\
+\code{patch} & mod & \file{geometry/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability \\
+\code{repair} & mod & \file{geometry/src/lib.rs} & crate-app, crate-geometry, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-mesh, user-reliability \\
 \code{stl} & mod & \file{geometry/src/lib.rs} & crate-app, crate-geometry, crate-meshing, crate-post-processing, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-mesh \\
-\code{watertight} & mod & \file{geometry/src/lib.rs} & crate-geometry, developer-guide, glossary, theory, user-geometry, user-interface \\
+\code{watertight} & mod & \file{geometry/src/lib.rs} & crate-geometry, developer-guide, glossary, introduction, theory, tutorial, user-geometry, user-interface, user-mesh \\
+\code{wrap} & mod & \file{geometry/src/lib.rs} & crate-app, crate-geometry, crate-post-processing, crate-project-store, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-mesh \\
 \code{bounding_box} & fn & \file{geometry/src/mesh.rs} & crate-geometry \\
-\code{center} & fn & \file{geometry/src/mesh.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, glossary, user-case-setup, user-geometry, user-interface, user-post, user-reliability \\
+\code{center} & fn & \file{geometry/src/mesh.rs} & cli-reference, crate-app, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, glossary, theory, user-case-setup, user-geometry, user-interface, user-post, user-reliability \\
 \code{extent} & fn & \file{geometry/src/mesh.rs} & crate-app, crate-geometry, crate-meshing, developer-guide, glossary, theory, user-geometry \\
 \code{half_extents} & fn & \file{geometry/src/mesh.rs} & crate-geometry, file-formats \\
 \code{triangle_centroid} & fn & \file{geometry/src/mesh.rs} & crate-geometry, theory \\
@@ -273,41 +357,61 @@ per file but their items are excluded.
 \code{TriangleMesh} & struct & \file{geometry/src/mesh.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, file-formats \\
 \code{faces_in_box} & fn & \file{geometry/src/patch.rs} & crate-app, crate-geometry, theory \\
 \code{name_patch} & fn & \file{geometry/src/patch.rs} & crate-app, crate-geometry \\
-\code{Patch} & struct & \file{geometry/src/patch.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface \\
+\code{Patch} & struct & \file{geometry/src/patch.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post \\
 \code{PatchSet} & struct & \file{geometry/src/patch.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, file-formats, glossary \\
 \code{close_loop} & fn & \file{geometry/src/repair.rs} & crate-geometry, theory \\
-\code{repair} & fn & \file{geometry/src/repair.rs} & crate-app, crate-geometry, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, user-geometry, user-interface, user-reliability \\
+\code{repair} & fn & \file{geometry/src/repair.rs} & crate-app, crate-geometry, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, tutorial, user-geometry, user-interface, user-mesh, user-reliability \\
 \code{volume_change_percent} & fn & \file{geometry/src/repair.rs} & crate-geometry, theory \\
 \code{RepairReport} & struct & \file{geometry/src/repair.rs} & crate-app, crate-geometry, file-formats \\
 \code{StlError} & enum & \file{geometry/src/stl.rs} & crate-app, crate-geometry, crate-meshing \\
 \code{is_supported_extension} & fn & \file{geometry/src/stl.rs} & crate-geometry, file-formats \\
-\code{parse} & fn & \file{geometry/src/stl.rs} & cli-reference, crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, user-case-setup, user-geometry \\
+\code{parse} & fn & \file{geometry/src/stl.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, developer-guide, file-formats, troubleshooting, user-case-setup, user-geometry \\
 \code{parse_bytes} & fn & \file{geometry/src/stl.rs} & crate-geometry \\
 \code{parse_bytes_cancelable} & fn & \file{geometry/src/stl.rs} & crate-geometry \\
 \code{parse_cancelable} & fn & \file{geometry/src/stl.rs} & crate-app, crate-geometry, file-formats \\
-\code{write} & fn & \file{geometry/src/stl.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-interface, user-post, user-reliability \\
+\code{write} & fn & \file{geometry/src/stl.rs} & crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{open_edge_loops} & fn & \file{geometry/src/watertight.rs} & crate-app, crate-geometry, glossary, theory \\
 \code{OpenEdgeLoop} & struct & \file{geometry/src/watertight.rs} & crate-geometry \\
-\code{is_valid_openfoam_word} & fn & \file{meshing/src/case_writer.rs} & crate-geometry, crate-meshing, file-formats, theory \\
-\code{write_case} & fn & \file{meshing/src/case_writer.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, file-formats, glossary, theory \\
-\code{case_writer} & mod & \file{meshing/src/lib.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, developer-guide, file-formats, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh \\
+\code{WrapError} & enum & \file{geometry/src/wrap.rs} & crate-app, crate-geometry \\
+\code{point_to_mesh_distance} & fn & \file{geometry/src/wrap.rs} & crate-geometry, theory \\
+\code{wrap_surface} & fn & \file{geometry/src/wrap.rs} & crate-app, crate-geometry, glossary, theory \\
+\code{WrapReport} & struct & \file{geometry/src/wrap.rs} & crate-app, crate-geometry, file-formats \\
+\code{is_valid_openfoam_word} & fn & \file{meshing/src/case_writer.rs} & crate-case-writer, crate-geometry, crate-meshing, developer-guide, file-formats, theory \\
+\code{write_case} & fn & \file{meshing/src/case_writer.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-run-control, developer-guide, file-formats, glossary, theory \\
+\code{parse_layer_addition_log} & fn & \file{meshing/src/layer_coverage.rs} & crate-meshing \\
+\code{LayerCoverage} & struct & \file{meshing/src/layer_coverage.rs} & crate-meshing, file-formats \\
+\code{case_writer} & mod & \file{meshing/src/lib.rs} & crate-app, crate-case-writer, crate-geometry, crate-meshing, crate-run-control, developer-guide, file-formats, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh \\
+\code{layer_coverage} & mod & \file{meshing/src/lib.rs} & crate-app, crate-meshing, file-formats, theory, troubleshooting, user-interface, user-mesh \\
 \code{quality_parser} & mod & \file{meshing/src/lib.rs} & crate-meshing, file-formats, getting-started, glossary, theory, troubleshooting, user-mesh \\
-\code{runner} & mod & \file{meshing/src/lib.rs} & crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, introduction, troubleshooting, user-mesh \\
+\code{runner} & mod & \file{meshing/src/lib.rs} & crate-case-writer, crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, user-interface, user-mesh \\
 \code{suggested_fix} & mod & \file{meshing/src/lib.rs} & crate-meshing, glossary, user-mesh \\
+\code{yplus} & mod & \file{meshing/src/lib.rs} & crate-app, crate-meshing, crate-post-processing, glossary, theory, troubleshooting, tutorial, user-interface, user-mesh \\
 \code{parse_checkmesh_output} & fn & \file{meshing/src/quality_parser.rs} & crate-meshing, getting-started, glossary, theory \\
 \code{QualityCheck} & struct & \file{meshing/src/quality_parser.rs} & crate-meshing, file-formats \\
-\code{MeshStage} & enum & \file{meshing/src/runner.rs} & crate-meshing, file-formats, glossary \\
-\code{log_from_stage} & fn & \file{meshing/src/runner.rs} & crate-app, crate-meshing, file-formats \\
-\code{program} & fn & \file{meshing/src/runner.rs} & crate-app, crate-meshing, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, user-reliability \\
-\code{run_mesh_sequence} & fn & \file{meshing/src/runner.rs} & crate-app, crate-meshing, crate-wsl2-bridge, developer-guide, getting-started \\
+\code{MeshStage} & enum & \file{meshing/src/runner.rs} & crate-app, crate-meshing, developer-guide, file-formats, glossary \\
+\code{log_from_stage} & fn & \file{meshing/src/runner.rs} & crate-app, crate-meshing, developer-guide, file-formats \\
+\code{program} & fn & \file{meshing/src/runner.rs} & crate-app, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, user-geometry, user-reliability \\
+\code{run_mesh_sequence} & fn & \file{meshing/src/runner.rs} & crate-app, crate-case-writer, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started \\
 \code{MeshRunOutcome} & struct & \file{meshing/src/runner.rs} & crate-app, crate-meshing, file-formats \\
 \code{suggest_fix} & fn & \file{meshing/src/suggested_fix.rs} & crate-meshing, glossary \\
 \code{SuggestedFix} & struct & \file{meshing/src/suggested_fix.rs} & crate-meshing \\
-\code{Axis} & enum & \file{post-processing/src/cut_plane.rs} & crate-geometry, crate-post-processing, developer-guide \\
+\code{CF_FORMULA_STATEMENT} & const & \file{meshing/src/yplus.rs} & crate-app, crate-meshing \\
+\code{YPlusError} & enum & \file{meshing/src/yplus.rs} & crate-meshing \\
+\code{first_layer_thickness_m} & fn & \file{meshing/src/yplus.rs} & crate-app, crate-meshing, theory \\
+\code{YPlusInputs} & struct & \file{meshing/src/yplus.rs} & crate-meshing \\
+\code{Axis} & enum & \file{post-processing/src/cut_plane.rs} & crate-case-writer, crate-geometry, crate-post-processing, developer-guide, file-formats, theory \\
 \code{default_cut_plane} & fn & \file{post-processing/src/cut_plane.rs} & crate-post-processing \\
 \code{nearest_cell} & fn & \file{post-processing/src/cut_plane.rs} & crate-app, crate-post-processing \\
 \code{ray_plane_intersection} & fn & \file{post-processing/src/cut_plane.rs} & crate-app, crate-post-processing, developer-guide \\
 \code{CutPlane} & struct & \file{post-processing/src/cut_plane.rs} & crate-post-processing \\
+\code{parse_kinematic_viscosity} & fn & \file{post-processing/src/derived_fields.rs} & crate-post-processing, file-formats, theory \\
+\code{q_criterion} & fn & \file{post-processing/src/derived_fields.rs} & crate-post-processing, theory \\
+\code{read_case_kinematic_viscosity} & fn & \file{post-processing/src/derived_fields.rs} & crate-app, crate-post-processing, file-formats \\
+\code{total_pressure} & fn & \file{post-processing/src/derived_fields.rs} & crate-post-processing, theory \\
+\code{velocity_jacobian} & fn & \file{post-processing/src/derived_fields.rs} & crate-app, crate-post-processing, developer-guide, theory \\
+\code{vorticity_magnitude} & fn & \file{post-processing/src/derived_fields.rs} & crate-post-processing, theory \\
+\code{wall_shear_and_y_plus} & fn & \file{post-processing/src/derived_fields.rs} & crate-post-processing, theory \\
+\code{WallShearSample} & struct & \file{post-processing/src/derived_fields.rs} & crate-post-processing \\
 \code{FieldData} & enum & \file{post-processing/src/field_reader.rs} & crate-post-processing \\
 \code{FieldValue} & enum & \file{post-processing/src/field_reader.rs} & crate-post-processing \\
 \code{find_latest_time_dir} & fn & \file{post-processing/src/field_reader.rs} & crate-app, crate-post-processing, file-formats, glossary \\
@@ -315,61 +419,87 @@ per file but their items are excluded.
 \code{read_result_fields} & fn & \file{post-processing/src/field_reader.rs} & crate-app, crate-post-processing, file-formats \\
 \code{value_at} & fn & \file{post-processing/src/field_reader.rs} & crate-post-processing \\
 \code{ResultFields} & struct & \file{post-processing/src/field_reader.rs} & crate-post-processing \\
+\code{read_all_patch_forces} & fn & \file{post-processing/src/forces_reader.rs} & crate-app, crate-post-processing, file-formats, theory \\
+\code{read_patch_forces} & fn & \file{post-processing/src/forces_reader.rs} & crate-post-processing, file-formats \\
+\code{total} & fn & \file{post-processing/src/forces_reader.rs} & cli-reference, crate-app, crate-geometry, crate-post-processing, crate-run-control, developer-guide, file-formats, glossary, introduction, theory, tutorial, user-interface, user-post, user-run \\
+\code{ForceMomentComponents} & struct & \file{post-processing/src/forces_reader.rs} & crate-post-processing, theory \\
+\code{PatchForces} & struct & \file{post-processing/src/forces_reader.rs} & crate-app, crate-post-processing \\
 \code{PostProcessingError} & enum & \file{post-processing/src/lib.rs} & crate-post-processing \\
 \code{cut_plane} & mod & \file{post-processing/src/lib.rs} & crate-app, crate-post-processing, developer-guide, glossary, user-post \\
+\code{derived_fields} & mod & \file{post-processing/src/lib.rs} & crate-app, crate-post-processing, developer-guide, file-formats, glossary, theory, troubleshooting, user-post \\
 \code{field_reader} & mod & \file{post-processing/src/lib.rs} & crate-post-processing, file-formats, glossary, troubleshooting, user-post \\
-\code{poly_mesh} & mod & \file{post-processing/src/lib.rs} & crate-app, crate-post-processing, developer-guide, file-formats, glossary, troubleshooting, user-post \\
-\code{report} & mod & \file{post-processing/src/lib.rs} & crate-app, crate-geometry, crate-post-processing, crate-run-control, crate-wsl2-bridge, developer-guide, file-formats, introduction, tutorial, user-geometry, user-interface, user-post \\
-\code{compute_cell_centers} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing, developer-guide, file-formats \\
-\code{load_poly_mesh} & fn & \file{post-processing/src/poly_mesh.rs} & crate-app, crate-post-processing, file-formats, glossary \\
+\code{forces_reader} & mod & \file{post-processing/src/lib.rs} & crate-case-writer, crate-post-processing, developer-guide, file-formats, glossary, theory, troubleshooting, user-post \\
+\code{poly_mesh} & mod & \file{post-processing/src/lib.rs} & crate-app, crate-post-processing, developer-guide, file-formats, glossary, theory, troubleshooting, user-post \\
+\code{report} & mod & \file{post-processing/src/lib.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, crate-wsl2-bridge, developer-guide, file-formats, introduction, tutorial, user-geometry, user-interface, user-mesh, user-post, user-reliability \\
+\code{build_wall_faces} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing, theory \\
+\code{compute_cell_centers} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing, developer-guide, file-formats, theory \\
+\code{compute_cell_neighbours} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing \\
+\code{load_poly_mesh} & fn & \file{post-processing/src/poly_mesh.rs} & crate-app, crate-post-processing, developer-guide, file-formats, glossary \\
+\code{parse_boundary} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing, file-formats \\
 \code{parse_faces} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing, file-formats \\
 \code{parse_owner_or_neighbour} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing, file-formats \\
 \code{parse_points} & fn & \file{post-processing/src/poly_mesh.rs} & crate-post-processing, file-formats \\
+\code{BoundaryPatchDef} & struct & \file{post-processing/src/poly_mesh.rs} & crate-post-processing \\
 \code{PolyMesh} & struct & \file{post-processing/src/poly_mesh.rs} & crate-post-processing \\
+\code{WallFace} & struct & \file{post-processing/src/poly_mesh.rs} & crate-post-processing \\
 \code{generate_report_text} & fn & \file{post-processing/src/report.rs} & crate-app, crate-post-processing, file-formats \\
 \code{write_report} & fn & \file{post-processing/src/report.rs} & crate-app, crate-post-processing, file-formats \\
 \code{atomic_write} & fn & \file{project-store/src/atomic_write.rs} & crate-project-store, crate-run-control, file-formats, glossary, troubleshooting, user-reliability \\
-\code{load_json} & fn & \file{project-store/src/atomic_write.rs} & crate-app, crate-project-store, crate-run-control, file-formats \\
+\code{load_json} & fn & \file{project-store/src/atomic_write.rs} & crate-app, crate-meshing, crate-project-store, crate-run-control, file-formats \\
 \code{save_json} & fn & \file{project-store/src/atomic_write.rs} & crate-app, crate-project-store, crate-run-control, file-formats \\
 \code{tmp_path_for} & fn & \file{project-store/src/atomic_write.rs} & crate-project-store, file-formats \\
 \code{AUTOSAVE_INTERVAL} & const & \file{project-store/src/autosave.rs} & crate-project-store, file-formats, glossary \\
 \code{Generation} & enum & \file{project-store/src/autosave.rs} & crate-app, crate-project-store, crate-wsl2-bridge, developer-guide, file-formats \\
-\code{next} & fn & \file{project-store/src/autosave.rs} & crate-app, crate-geometry, crate-post-processing, crate-project-store, crate-run-control, developer-guide, glossary, introduction, troubleshooting, user-geometry, user-mesh, user-reliability, user-run \\
+\code{next} & fn & \file{project-store/src/autosave.rs} & crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-post-processing, crate-project-store, crate-run-control, crate-wsl2-bridge, developer-guide, file-formats, glossary, introduction, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-reliability, user-run \\
 \code{recover} & fn & \file{project-store/src/autosave.rs} & crate-app, crate-project-store, file-formats, troubleshooting \\
 \code{should_autosave} & fn & \file{project-store/src/autosave.rs} & crate-app, crate-project-store, file-formats \\
 \code{write_recovery_segment} & fn & \file{project-store/src/autosave.rs} & crate-app, crate-project-store, file-formats \\
 \code{RecoveryOutcome} & struct & \file{project-store/src/autosave.rs} & crate-project-store, file-formats \\
 \code{atomic_write} & mod & \file{project-store/src/lib.rs} & crate-project-store, crate-run-control, file-formats, glossary, troubleshooting, user-reliability \\
-\code{autosave} & mod & \file{project-store/src/lib.rs} & crate-app, crate-project-store, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-interface, user-reliability \\
-\code{lock} & mod & \file{project-store/src/lib.rs} & cli-reference, crate-app, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-geometry, user-interface, user-reliability \\
+\code{autosave} & mod & \file{project-store/src/lib.rs} & crate-app, crate-project-store, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-geometry, user-interface, user-reliability \\
+\code{lock} & mod & \file{project-store/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-reliability \\
 \code{run_lock} & mod & \file{project-store/src/lib.rs} & crate-project-store, crate-run-control, glossary, troubleshooting \\
-\code{undo} & mod & \file{project-store/src/lib.rs} & crate-app, crate-project-store, developer-guide, file-formats, glossary, introduction, troubleshooting, user-case-setup, user-geometry, user-interface, user-reliability \\
+\code{undo} & mod & \file{project-store/src/lib.rs} & crate-app, crate-change-history, crate-project-store, developer-guide, file-formats, glossary, introduction, troubleshooting, user-case-setup, user-geometry, user-interface, user-reliability \\
 \code{acquire_lock} & fn & \file{project-store/src/lock.rs} & crate-project-store, file-formats \\
 \code{release_lock} & fn & \file{project-store/src/lock.rs} & crate-app, crate-project-store, file-formats \\
 \code{was_unclean_shutdown} & fn & \file{project-store/src/lock.rs} & crate-app, crate-project-store, file-formats \\
 \code{attempt_delete} & fn & \file{project-store/src/run_lock.rs} & crate-project-store \\
 \code{attempt_rerun} & fn & \file{project-store/src/run_lock.rs} & crate-project-store \\
-\code{Run} & struct & \file{project-store/src/run_lock.rs} & cli-reference, crate-app, crate-case-writer, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-interface, user-post, user-run \\
+\code{Run} & struct & \file{project-store/src/run_lock.rs} & cli-reference, crate-app, crate-case-writer, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, tutorial, user-case-setup, user-interface, user-mesh, user-post, user-run \\
 \code{RunLockedError} & struct & \file{project-store/src/run_lock.rs} & crate-project-store \\
 \code{can_redo} & fn & \file{project-store/src/undo.rs} & crate-project-store \\
 \code{can_undo} & fn & \file{project-store/src/undo.rs} & crate-project-store \\
-\code{new} & fn & \file{project-store/src/undo.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
-\code{push} & fn & \file{project-store/src/undo.rs} & crate-app, crate-geometry, crate-project-store, crate-run-control, developer-guide \\
+\code{new} & fn & \file{project-store/src/undo.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{push} & fn & \file{project-store/src/undo.rs} & crate-app, crate-change-history, crate-geometry, crate-project-store, crate-run-control, developer-guide \\
 \code{redo} & fn & \file{project-store/src/undo.rs} & crate-app, crate-project-store, developer-guide, introduction, user-interface, user-reliability \\
-\code{undo} & fn & \file{project-store/src/undo.rs} & crate-app, crate-project-store, developer-guide, file-formats, glossary, introduction, troubleshooting, user-case-setup, user-geometry, user-interface, user-reliability \\
+\code{undo} & fn & \file{project-store/src/undo.rs} & crate-app, crate-change-history, crate-project-store, developer-guide, file-formats, glossary, introduction, troubleshooting, user-case-setup, user-geometry, user-interface, user-reliability \\
 \code{UndoStack} & struct & \file{project-store/src/undo.rs} & crate-app, crate-project-store, developer-guide, glossary \\
+\code{is_converged} & fn & \file{run-control/src/convergence.rs} & cli-reference, crate-run-control, glossary, theory \\
+\code{spread_percent} & fn & \file{run-control/src/convergence.rs} & crate-run-control \\
+\code{ConvergenceCriterion} & struct & \file{run-control/src/convergence.rs} & crate-app, crate-run-control \\
+\code{ForceCoeffsFileFormat} & enum & \file{run-control/src/force_coeffs.rs} & crate-run-control \\
+\code{MonitoredQuantity} & enum & \file{run-control/src/force_coeffs.rs} & crate-app, crate-run-control \\
+\code{detect} & fn & \file{run-control/src/force_coeffs.rs} & crate-app, crate-geometry, crate-project-store, crate-run-control \\
+\code{find_force_coeffs_file} & fn & \file{run-control/src/force_coeffs.rs} & crate-run-control, file-formats \\
+\code{label} & fn & \file{run-control/src/force_coeffs.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{parse_force_coeffs_text} & fn & \file{run-control/src/force_coeffs.rs} & crate-run-control \\
+\code{read_force_coeffs_samples} & fn & \file{run-control/src/force_coeffs.rs} & crate-run-control \\
+\code{value} & fn & \file{run-control/src/force_coeffs.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, file-formats, getting-started, glossary, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{ForceCoeffSample} & struct & \file{run-control/src/force_coeffs.rs} & crate-run-control \\
 \code{RunSource} & enum & \file{run-control/src/history.rs} & cli-reference, crate-run-control, file-formats \\
 \code{RunStatusRecord} & enum & \file{run-control/src/history.rs} & crate-run-control, file-formats \\
-\code{load} & fn & \file{run-control/src/history.rs} & crate-app, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, troubleshooting \\
-\code{push} & fn & \file{run-control/src/history.rs} & crate-app, crate-geometry, crate-project-store, crate-run-control, developer-guide \\
-\code{save} & fn & \file{run-control/src/history.rs} & crate-app, crate-meshing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, troubleshooting, tutorial, user-interface, user-reliability \\
+\code{load} & fn & \file{run-control/src/history.rs} & crate-app, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, troubleshooting, user-post, user-reliability \\
+\code{push} & fn & \file{run-control/src/history.rs} & crate-app, crate-change-history, crate-geometry, crate-project-store, crate-run-control, developer-guide \\
+\code{save} & fn & \file{run-control/src/history.rs} & crate-app, crate-meshing, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, troubleshooting, tutorial, user-geometry, user-interface, user-reliability \\
 \code{update_status} & fn & \file{run-control/src/history.rs} & crate-run-control \\
 \code{RunHistory} & struct & \file{run-control/src/history.rs} & cli-reference, crate-app, crate-post-processing, crate-project-store, crate-run-control, developer-guide, file-formats \\
 \code{RunRecord} & struct & \file{run-control/src/history.rs} & cli-reference, crate-app, crate-project-store, crate-run-control, file-formats, glossary \\
-\code{history} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, troubleshooting, user-case-setup, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{convergence} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-meshing, crate-run-control, developer-guide, file-formats, glossary, introduction, theory, user-interface, user-post, user-reliability, user-run \\
+\code{force_coeffs} & mod & \file{run-control/src/lib.rs} & crate-case-writer, crate-run-control, file-formats, glossary, theory, troubleshooting, user-run \\
+\code{history} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-change-history, crate-project-store, crate-run-control, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, user-case-setup, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{residual} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-run-control, crate-stub-backend, developer-guide, glossary, introduction, theory, tutorial, user-interface, user-run \\
-\code{session} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, user-case-setup, user-interface, user-reliability, user-run \\
-\code{sweep} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-run \\
+\code{session} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-meshing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, introduction, theory, troubleshooting, user-case-setup, user-interface, user-reliability, user-run \\
+\code{sweep} & mod & \file{run-control/src/lib.rs} & cli-reference, crate-app, crate-change-history, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, troubleshooting, user-run \\
 \code{PRESSURE_CRITERION} & const & \file{run-control/src/residual.rs} & crate-run-control, file-formats, glossary, theory \\
 \code{VELOCITY_CRITERION} & const & \file{run-control/src/residual.rs} & crate-run-control, file-formats, glossary, theory \\
 \code{feed} & fn & \file{run-control/src/residual.rs} & crate-run-control \\
@@ -377,14 +507,15 @@ per file but their items are excluded.
 \code{is_converged} & fn & \file{run-control/src/residual.rs} & cli-reference, crate-run-control, glossary, theory \\
 \code{ResidualAccumulator} & struct & \file{run-control/src/residual.rs} & crate-run-control, glossary \\
 \code{ResidualSample} & struct & \file{run-control/src/residual.rs} & crate-run-control \\
-\code{RunEvent} & enum & \file{run-control/src/session.rs} & crate-run-control, crate-stub-backend, crate-wsl2-bridge \\
+\code{RunEvent} & enum & \file{run-control/src/session.rs} & crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide \\
 \code{RunStatus} & enum & \file{run-control/src/session.rs} & crate-run-control \\
-\code{cancel} & fn & \file{run-control/src/session.rs} & crate-app, crate-geometry, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, glossary, user-mesh \\
+\code{cancel} & fn & \file{run-control/src/session.rs} & crate-app, crate-geometry, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, glossary, troubleshooting, user-mesh \\
+\code{force_coeff_samples} & fn & \file{run-control/src/session.rs} & crate-app, crate-run-control \\
 \code{log_text} & fn & \file{run-control/src/session.rs} & crate-meshing, crate-run-control, file-formats \\
 \code{poll} & fn & \file{run-control/src/session.rs} & crate-app, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide \\
-\code{samples} & fn & \file{run-control/src/session.rs} & crate-app, crate-run-control, user-run \\
-\code{start} & fn & \file{run-control/src/session.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-run \\
-\code{RunSession} & struct & \file{run-control/src/session.rs} & cli-reference, crate-app, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, introduction \\
+\code{samples} & fn & \file{run-control/src/session.rs} & crate-app, crate-run-control, glossary, theory, user-run \\
+\code{start} & fn & \file{run-control/src/session.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, tutorial, user-case-setup, user-geometry, user-interface, user-mesh, user-reliability, user-run \\
+\code{RunSession} & struct & \file{run-control/src/session.rs} & cli-reference, crate-app, crate-case-writer, crate-post-processing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, introduction \\
 \code{generate_case_variants} & fn & \file{run-control/src/sweep.rs} & cli-reference, crate-app, crate-run-control, file-formats, glossary \\
 \code{parse_sweep_file} & fn & \file{run-control/src/sweep.rs} & cli-reference, crate-app, crate-run-control \\
 \code{run_sweep} & fn & \file{run-control/src/sweep.rs} & cli-reference, crate-app, crate-run-control, crate-wsl2-bridge, file-formats \\
@@ -393,19 +524,22 @@ per file but their items are excluded.
 \code{SweepFile} & struct & \file{run-control/src/sweep.rs} & cli-reference, crate-run-control \\
 \code{SweepReport} & struct & \file{run-control/src/sweep.rs} & cli-reference, crate-run-control \\
 \code{forced_unreachable} & fn & \file{stub-backend/src/lib.rs} & cli-reference, crate-app, crate-meshing, crate-stub-backend, crate-wsl2-bridge, developer-guide \\
-\code{new} & fn & \file{stub-backend/src/lib.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{new} & fn & \file{stub-backend/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{with_delay_polls} & fn & \file{stub-backend/src/lib.rs} & crate-meshing, crate-stub-backend, crate-wsl2-bridge, developer-guide \\
 \code{with_exit_code} & fn & \file{stub-backend/src/lib.rs} & cli-reference, crate-app, crate-meshing, crate-stub-backend, crate-wsl2-bridge, developer-guide \\
-\code{with_output} & fn & \file{stub-backend/src/lib.rs} & crate-stub-backend, crate-wsl2-bridge, developer-guide \\
+\code{with_output} & fn & \file{stub-backend/src/lib.rs} & crate-meshing, crate-stub-backend, crate-wsl2-bridge, developer-guide \\
 \code{with_output_per_poll} & fn & \file{stub-backend/src/lib.rs} & crate-stub-backend, crate-wsl2-bridge, developer-guide \\
+\code{with_simulated_decomposition} & fn & \file{stub-backend/src/lib.rs} & crate-meshing, crate-run-control, crate-stub-backend, developer-guide \\
 \code{StubBackend} & struct & \file{stub-backend/src/lib.rs} & cli-reference, crate-app, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, glossary \\
 \code{BackendError} & enum & \file{wsl2-bridge/src/lib.rs} & cli-reference, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary \\
-\code{new} & fn & \file{wsl2-bridge/src/lib.rs} & cli-reference, crate-app, crate-geometry, crate-meshing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
+\code{default_core_count_from} & fn & \file{wsl2-bridge/src/lib.rs} & crate-wsl2-bridge \\
+\code{detected_default_core_count} & fn & \file{wsl2-bridge/src/lib.rs} & crate-app, crate-meshing, crate-wsl2-bridge, user-mesh, user-run \\
+\code{new} & fn & \file{wsl2-bridge/src/lib.rs} & cli-reference, crate-app, crate-case-writer, crate-change-history, crate-geometry, crate-meshing, crate-post-processing, crate-project-store, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, file-formats, getting-started, glossary, theory, troubleshooting, user-geometry, user-interface, user-mesh, user-post, user-reliability, user-run \\
 \code{Wsl2Bridge} & struct & \file{wsl2-bridge/src/lib.rs} & crate-app, crate-meshing, crate-run-control, crate-wsl2-bridge, developer-guide, getting-started, glossary \\
 \code{Backend} & trait & \file{wsl2-bridge/src/lib.rs} & cli-reference, crate-app, crate-meshing, crate-run-control, crate-stub-backend, crate-wsl2-bridge, developer-guide, getting-started, glossary, introduction \\
 \bottomrule\end{longtable}}
 
-\paragraph{Summary.} 334 of 334 public items are mentioned by name in at least one chapter.
+\paragraph{Summary.} 458 of 458 public items are mentioned by name in at least one chapter.
 The check is a whole-word text match, so it confirms that each name appears, not that the
 description is correct. Generic names such as \code{new} or \code{parse} match easily. The
 per-chapter Coverage sections, written by hand, map each item to the section that

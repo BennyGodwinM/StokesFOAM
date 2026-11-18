@@ -1,0 +1,586 @@
+\chapter{Crate reference: change-history}\label{ch:crate-change-history}
+\index{change-history@\texttt{change-history}}\index{change history}
+
+\begin{notebox}[Scope]
+Source: \file{crates/change-history/} --- one source file, \file{src/lib.rs} (618 lines), plus
+\file{Cargo.toml}. Documented as of \file{develop} at commit \code{d42498d} (version 0.1.0).
+Built by Epic notBBDU (Change History \& Rollback). The History \& Trust screen that uses it is
+described in \cref{sec:user-reliability:history} (user view) and in \cref{ch:crate-app} (shell
+wiring).
+\end{notebox}
+
+\section{Purpose and position in the pipeline}\label{sec:crate-change-history:purpose}
+
+\crate{change-history} holds the project's change log: an ordered, append-only record of edits
+to a case, stored as JSON lines in \file{<project_dir>/<project_name>.history.jsonl}. On top of
+that record it provides:
+\begin{itemize}
+  \item field-level entries (field, old value, new value, timestamp) \tor{TOR-06-euXu5ZG};
+  \item a \emph{suppress-and-replay} engine: any single change can be suppressed, and the case's
+    field values are rebuilt as if that change had never been made \tor{TOR-06-iTPXv3J};
+  \item dependency detection between changes through named patches: a suppression that would
+    break a later change is refused and the dependent change is named \tor{TOR-06-XJQfbcf};
+  \item conflict resolution that clears the dependent's reference and then suppresses
+    \tor{TOR-06-yOALijI};
+  \item a record of every suppression as a new entry of its own \tor{TOR-06-gIrS165}.
+\end{itemize}
+
+The crate replaces the walking-skeleton module \file{crates/app/src/change_log.rs}, which was
+deleted when this crate was added. That module wrote the same file with a four-field
+\code{ChangeLogEntry}. \code{ChangeEntry} is a strict superset of it, and every field added since
+is \code{#[serde(default)]}, so files written before Epic notBBDU still load
+\src{crates/change-history/src/lib.rs:5-9}. \code{now_rfc3339} and \code{append_entry} moved here
+unchanged in behaviour.
+
+\paragraph{Design rule: the log is never rewritten.}
+Suppressing a change, or resolving a dependency conflict, never edits an earlier line. Each is
+recorded as a new entry (\code{kind} \code{"suppression"} or \code{"dependency_resolution"}) that
+\emph{marks} an earlier change. ``Is change \#\(N\) suppressed?'' and ``which patch does change
+\#\(N\) reference now?'' are always derived by scanning the log, never stored as mutable flags
+\src{crates/change-history/src/lib.rs:11-16}.
+
+The crate does no logging, starts no threads, and spawns no processes. Its only I/O is opening
+the history file for reading or appending.
+
+\section{Dependencies and reverse dependencies}\label{sec:crate-change-history:deps}
+
+\paragraph{Dependencies.} \code{serde} 1 (with \code{derive}) and \code{serde_json} 1. Version
+and edition come from the workspace (\code{version.workspace = true}). The crate is listed in the
+workspace \file{Cargo.toml} \code{members} between \crate{run-control} and
+\crate{post-processing}.
+
+\paragraph{Reverse dependencies.}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Crate / file & Use \\
+\midrule
+\crate{app} \file{screens/history_trust.rs} & \code{ChangeLog::load}, \code{entries},
+\code{len}, \code{is_empty}, \code{is_suppressed}, \code{dependents_of}, \code{suppress},
+\code{resolve_and_suppress}, \code{persist_from}, \code{truncate};
+\code{DependencyConflict}. Tests use \code{append_entry} and the \code{ChangeEntry}
+constructors. \\
+\crate{app} \file{screens/mesh_workspace.rs} & \code{append_entry} and \code{ChangeEntry} in
+\code{submit_override}, which writes the \code{"mesh_quality_override"} entry
+\src{crates/app/src/screens/mesh_workspace.rs:339}. \\
+\crate{app} \file{gui.rs} & \code{now_rfc3339} for the \code{started_at} of an interactive run
+\src{crates/app/src/gui.rs:963}. \\
+\crate{app} \file{cli.rs} & \code{now_rfc3339} for headless sweep records
+\src{crates/app/src/cli.rs:143}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+No other workspace crate depends on it, and it depends on no workspace crate.
+
+% ---------------------------------------------------------------------
+\section{Data model}\label{sec:crate-change-history:model}
+
+\subsection{ChangeEntry}\label{sec:crate-change-history:entry}
+\index{ChangeEntry@\texttt{ChangeEntry}}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChangeEntry {
+    pub timestamp: String,
+    pub kind: String,
+    pub description: String,
+    #[serde(default)] pub justification: Option<String>,
+    #[serde(default)] pub field: Option<String>,
+    #[serde(default)] pub old_value: Option<String>,
+    #[serde(default)] pub new_value: Option<String>,
+    #[serde(default)] pub patch_created: Option<String>,
+    #[serde(default)] pub patch_referenced: Option<String>,
+    #[serde(default)] pub suppresses: Option<u64>,
+    #[serde(default)] pub resolves: Option<u64>,
+}
+\end{rustcode}
+\src{crates/change-history/src/lib.rs:23-53}
+
+\begin{longtable}{@{}p{0.18\textwidth}p{0.2\textwidth}p{0.54\textwidth}@{}}
+\caption{Fields of ChangeEntry.}\label{tab:crate-change-history:fields}\\
+\toprule
+Field & Type & Meaning \\
+\midrule
+\endfirsthead
+\toprule
+Field & Type & Meaning \\
+\midrule
+\endhead
+\code{timestamp} & \code{String} & UTC time, \code{YYYY-MM-DDTHH:MM:SSZ}
+(\cref{sec:crate-change-history:time}). Required when deserializing. \\
+\code{kind} & \code{String} & What sort of entry this is (\cref{tab:crate-change-history:kinds}).
+Required. \\
+\code{description} & \code{String} & Free text. Required when deserializing; the field-edit
+constructors leave it empty (\code{""}). \\
+\code{justification} & \code{Option<String>} & The user's reason. Set only by the mesh-quality
+override. \\
+\code{field} & \code{Option<String>} & The edited field, for example \code{"Inlet BC (wing)"}.
+\code{None} for entries that are not field edits (the mesh override,
+\code{"dependency_resolution"}). \\
+\code{old_value}, \code{new_value} & \code{Option<String>} & The value before and after the
+edit, as display strings. The crate never parses them. \\
+\code{patch_created} & \code{Option<String>} & Name of a patch this edit created. A later entry
+can depend on it. \\
+\code{patch_referenced} & \code{Option<String>} & Name of a patch this edit depends on. On a
+\code{"dependency_resolution"} entry, the dependent's new reference (always \code{None} in this
+build). \\
+\code{suppresses} & \code{Option<u64>} & Only on \code{"suppression"}: the 1-based ordinal of the
+suppressed change. \\
+\code{resolves} & \code{Option<u64>} & Only on \code{"dependency_resolution"}: the 1-based
+ordinal of the dependent change whose reference this entry replaces. \\
+\bottomrule
+\end{longtable}
+
+The three required fields have no \code{#[serde(default)]}, so a line that lacks any of them
+fails to load. The \code{Option} fields have no \code{skip_serializing_if}, so every entry is
+written with all eleven keys, unset ones as \code{null} (\cref{sec:file-formats:history}).
+
+\paragraph{Ordinals.} ``Change \#\(N\)'' means the entry at 1-based position \(N\) in the file.
+There is no stored id. Ordinals are stable because the log is only ever appended to.
+
+\begin{table}[htbp]
+\centering
+\caption{Values of ChangeEntry::kind written by the code.}\label{tab:crate-change-history:kinds}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+\code{kind} & Written by & Role \\
+\midrule
+\code{"field_edit"} & the three \code{ChangeEntry} constructors & An ordinary edit. Takes part in
+replay. No production code creates one yet (\cref{sec:crate-change-history:limits}). \\
+\code{"mesh_quality_override"} & \code{MeshWorkspace::submit_override} & The quality-gate
+override, with \code{description} \code{"Mesh quality gate overridden"} and the justification.
+No \code{field}, so it does not affect replay. \\
+\code{"suppression"} & \code{ChangeLog::suppress}, \code{resolve_and_suppress} & Marks change
+\code{suppresses} as suppressed. A \emph{meta} entry: skipped by replay. \\
+\code{"dependency_resolution"} & \code{ChangeLog::resolve_and_suppress} & Replaces change
+\code{resolves}'s effective patch reference. Also a meta entry. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Constructors}\label{sec:crate-change-history:ctors}
+
+\begin{rustcode}
+impl ChangeEntry {
+    pub fn field_edit(field, old_value, new_value) -> Self;
+    pub fn field_edit_creating_patch(field, old_value, new_value, patch_created) -> Self;
+    pub fn field_edit_referencing_patch(field, old_value, new_value, patch_referenced) -> Self;
+}
+\end{rustcode}
+\src{crates/change-history/src/lib.rs:55-97}
+
+All arguments are \code{impl Into<String>}. \code{field_edit} stamps \code{now_rfc3339()}, sets
+\code{kind = "field_edit"} and the three \code{Some} values, and leaves everything else at its
+\code{Default} (empty \code{description}, all other options \code{None}). The other two call
+\code{field_edit} and add \code{patch_created} or \code{patch_referenced}.
+
+\subsection{DependencyConflict and SuppressOutcome}\label{sec:crate-change-history:results}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub struct DependencyConflict { pub suppressed_id: u64, pub dependent_ids: Vec<u64> }
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct SuppressOutcome { pub suppressed_id: u64, pub changed_fields: Vec<String> }
+\end{rustcode}
+\src{crates/change-history/src/lib.rs:151-166}
+
+\code{DependencyConflict} is the error of \code{ChangeLog::suppress}: the change that was to be
+suppressed and every live change that depends on it, in ascending order.
+\code{SuppressOutcome} is the success value: the suppressed change and the sorted names of the
+fields whose replayed value differs before and after (\tor{TOR-06-iTPXv3J}'s diff). Neither type
+implements \code{Display} or \code{std::error::Error}.
+
+\subsection{ChangeLog}\label{sec:crate-change-history:log}
+\index{ChangeLog@\texttt{ChangeLog}}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChangeLog { entries: Vec<ChangeEntry> }
+\end{rustcode}
+\src{crates/change-history/src/lib.rs:168-173}
+
+An in-memory view of one project's history file. The only field is private; callers read it
+through \code{entries()}.
+
+% ---------------------------------------------------------------------
+\section{Free functions}\label{sec:crate-change-history:free}
+
+\begin{rustcode}
+pub fn now_rfc3339() -> String;
+pub fn append_entry(project_dir: &Path, project_name: &str, entry: &ChangeEntry) -> io::Result<()>;
+pub fn history_path(project_dir: &Path, project_name: &str) -> PathBuf;
+pub fn diff(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Vec<String>;
+\end{rustcode}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Function & Behaviour \\
+\midrule
+\code{history_path(dir, name)} & \file{<dir>/<name>.history.jsonl}
+\src{crates/change-history/src/lib.rs:147}. No validation of \code{name}. \\
+\code{append_entry(dir, name, e)} & Serialises \code{e} with \code{serde_json::to_string}
+(compact), opens the file with \code{append(true).create(true)}, and writes the JSON plus
+a newline with one \code{writeln!} \src{crates/change-history/src/lib.rs:136}. A
+serialisation failure becomes \code{io::ErrorKind::InvalidData}. The directory must exist; it is
+not created. \\
+\code{now_rfc3339()} & Current UTC time as \code{YYYY-MM-DDTHH:MM:SSZ}
+(\cref{sec:crate-change-history:time}). \\
+\code{diff(before, after)} & Every key of either map whose value differs (including a key
+present in only one map), sorted and de-duplicated \src{crates/change-history/src/lib.rs:374}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Timestamps}\label{sec:crate-change-history:time}
+\index{timestamp}
+
+\code{now_rfc3339} \src{crates/change-history/src/lib.rs:103} takes the whole seconds \(s\)
+since the Unix epoch from \code{SystemTime::now()}. A clock before 1970 yields \(s = 0\)
+(\code{unwrap_or_default}). It splits \(s\) into a day count and a time of day,
+\begin{equation}
+  D = \left\lfloor s / 86400 \right\rfloor, \qquad t = s \bmod 86400,
+  \qquad (h, m, \sigma) = \bigl(\lfloor t/3600 \rfloor,\ \lfloor t/60 \rfloor \bmod 60,\ t \bmod 60\bigr),
+  \label{eq:crate-change-history:split}
+\end{equation}
+where \(h\), \(m\) and \(\sigma\) are the hour, minute and second. The private
+\code{civil_from_days} converts \(D\) to a proleptic-Gregorian date with Howard Hinnant's
+algorithm, using 400-year eras of 146\,097 days and a year that starts on 1~March so that the
+leap day falls last:
+
+\begin{algo}[civil\_from\_days]\label{alg:crate-change-history:civil}
+\begin{enumerate}
+  \item Shift the epoch to 0000-03-01: \(z = D + 719468\).
+  \item Era: \(e = \lfloor z / 146097 \rfloor\) (the code rounds toward \(-\infty\) for negative
+    \(z\)). Day of era: \(d_e = z - 146097\,e \in [0, 146096]\).
+  \item Year of era:
+    \(y_e = \bigl\lfloor (d_e - \lfloor d_e/1460 \rfloor + \lfloor d_e/36524 \rfloor
+      - \lfloor d_e/146096 \rfloor) / 365 \bigr\rfloor \in [0, 399]\).
+  \item Day of (March-based) year:
+    \(d_y = d_e - (365\,y_e + \lfloor y_e/4 \rfloor - \lfloor y_e/100 \rfloor) \in [0, 365]\).
+  \item Month index \(m_p = \lfloor (5 d_y + 2)/153 \rfloor \in [0, 11]\);
+    day \(= d_y - \lfloor (153\,m_p + 2)/5 \rfloor + 1\);
+    month \(= m_p + 3\) if \(m_p < 10\), else \(m_p - 9\).
+  \item Year \(= y_e + 400\,e\), plus 1 if the month is January or February.
+\end{enumerate}
+\end{algo}
+
+The result is formatted as \code{{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z}.
+There are no fractional seconds and no time-zone offset other than \code{Z}. Tests pin day 0 to
+1970-01-01 and day 19\,723 to 2024-01-01.
+
+% ---------------------------------------------------------------------
+\section{ChangeLog methods}\label{sec:crate-change-history:methods}
+
+\begin{longtable}{@{}p{0.34\textwidth}p{0.6\textwidth}@{}}
+\caption{Public methods of ChangeLog (crates/change-history/src/lib.rs, lines 175--371).}\label{tab:crate-change-history:methods}\\
+\toprule
+Method & Behaviour \\
+\midrule
+\endfirsthead
+\toprule
+Method & Behaviour \\
+\midrule
+\endhead
+\code{new()} & An empty log (same as \code{Default}). \\
+\code{load(dir, name) -> io::Result<Self>} & Reads the whole history file. \code{NotFound}
+gives an empty log, not an error (\tor{TOR-06-4WlJ8AX}). Blank or whitespace-only lines are
+skipped. Any other line that does not parse as a \code{ChangeEntry} fails the whole load with
+\code{InvalidData}; other read errors pass through \src{crates/change-history/src/lib.rs:182}. \\
+\code{entries() -> &[ChangeEntry]} & All entries in file order. \\
+\code{is_empty()}, \code{len()} & Entry count, meta entries included. \\
+\code{truncate(len)} & Drops every entry from index \code{len} onward. Used to undo an in-memory
+suppression whose disk write failed. \\
+\code{record(entry) -> u64} & Pushes \code{entry} in memory only and returns its ordinal
+(the new length). Nothing is written to disk. \\
+\code{is_suppressed(id) -> bool} & True if any \code{"suppression"} entry has
+\code{suppresses == Some(id)}. \\
+\code{effective_patch_referenced(id)} & The \code{patch_referenced} of the \emph{last}
+\code{"dependency_resolution"} entry with \code{resolves == Some(id)}, if any; otherwise change
+\code{id}'s own \code{patch_referenced}; \code{None} if \code{id} is out of range. \\
+\code{dependents_of(id) -> Vec<u64>} & If change \code{id} has a \code{patch_created} \(p\):
+every other change, not suppressed, whose effective reference equals \(p\), ascending. Otherwise
+empty. \\
+\code{rebuild_full() -> BTreeMap<String, String>} & Replays the log into the case's current
+field values (\cref{eq:crate-change-history:replay}). \\
+\code{suppress(id)} & \cref{alg:crate-change-history:suppress}. Returns
+\code{Result<SuppressOutcome, DependencyConflict>}. \\
+\code{resolve_and_suppress(id) -> SuppressOutcome} & \cref{alg:crate-change-history:resolve}.
+Never fails. \\
+\code{persist_from(dir, name, start) -> io::Result<()>} & Appends \code{entries[start..]} to the
+history file, one compact JSON line each, through one open handle
+\src{crates/change-history/src/lib.rs:353}. Panics if \code{start > len()} (slice index). \\
+\bottomrule
+\end{longtable}
+
+\code{suppress} and \code{resolve_and_suppress} change only the in-memory log. The caller must
+call \code{persist_from} with the length from before the call, and on failure \code{truncate}
+back to it. The History \& Trust screen does exactly this (\cref{sec:crate-change-history:usage}).
+
+% ---------------------------------------------------------------------
+\section{Algorithms}\label{sec:crate-change-history:algorithms}
+
+\subsection{Replay}\label{sec:crate-change-history:replay}
+\index{replay}
+
+Let the log hold entries \(e_1, \dots, e_n\). Call an entry \emph{meta} if its kind is
+\code{"suppression"} or \code{"dependency_resolution"}, and let
+\(S = \{\, k : \exists j,\ e_j \text{ is a suppression with } \texttt{suppresses} = k \,\}\) be
+the suppressed ordinals. The live entries are
+\(L = \{\, i : e_i \text{ not meta},\ i \notin S,\ e_i.\texttt{field} \neq \text{None},\
+e_i.\texttt{new\_value} \neq \text{None} \,\}\). For each field name \(f\) written by a live
+entry, the rebuilt value is the last live write:
+\begin{equation}
+  V(f) = e_{i^\ast}.\texttt{new\_value}, \qquad
+  i^\ast = \max \{\, i \in L : e_i.\texttt{field} = f \,\}.
+  \label{eq:crate-change-history:replay}
+\end{equation}
+\code{rebuild_full} returns \(V\) as a sorted map \src{crates/change-history/src/lib.rs:267}.
+A field with no live write is absent from the map. Suppressing the only write to a field
+therefore removes the field; it does not restore that write's \code{old_value}.
+
+\subsection{Suppression}\label{sec:crate-change-history:suppress}
+\index{suppression}
+
+\begin{algo}[suppress(id)]\label{alg:crate-change-history:suppress}
+\begin{enumerate}
+  \item \(P \leftarrow\) \code{dependents_of(id)}.
+  \item If \(P \neq \emptyset\): return \code{Err(DependencyConflict { suppressed_id: id,
+    dependent_ids: P })}. The log is not touched (\tor{TOR-06-XJQfbcf}).
+  \item \(V_{\text{before}} \leftarrow\) \code{rebuild_full()}.
+  \item Push a new entry: \code{kind "suppression"}, \code{description}
+    \code{"Suppression of change #<id>"}, \code{suppresses = id}, \code{field}
+    \code{"change #<id>"}, \code{old_value} = change \code{id}'s \code{field} (or
+    \code{"change #<id>"} if it has none), \code{new_value "suppressed"}, current timestamp
+    (\tor{TOR-06-gIrS165}).
+  \item \(V_{\text{after}} \leftarrow\) \code{rebuild_full()}; return \code{Ok} with a
+    \code{SuppressOutcome} whose \code{suppressed_id} is \code{id} and whose
+    \code{changed_fields} is \code{diff}\((V_{\text{before}}, V_{\text{after}})\)
+    (\tor{TOR-06-iTPXv3J}).
+\end{enumerate}
+\end{algo}
+
+\code{suppress} does not check that \code{id} is in range, that the target is not already
+suppressed, or that it is not itself a meta entry. Each such call appends another suppression
+entry (\cref{sec:crate-change-history:limits}). There is no operation that lifts a suppression.
+
+\subsection{Dependency detection and resolution}\label{sec:crate-change-history:deps-algo}
+\index{dependency conflict}
+
+A dependency is a name match: change \(j\) depends on change \(i\) when \(e_i\) created patch
+\(p\) (\code{patch_created = p}), \(j \neq i\), \(j \notin S\), and the effective reference of
+\(j\) is \(p\). The effective reference is the latest resolution for \(j\) if one exists,
+otherwise \(e_j\)'s own \code{patch_referenced}. Order is not checked: a change \emph{before}
+\(i\) that references \(p\) also counts.
+
+\begin{algo}[resolve\_and\_suppress(id)]\label{alg:crate-change-history:resolve}
+\begin{enumerate}
+  \item \(V_{\text{before}} \leftarrow\) \code{rebuild_full()}.
+  \item For each \(j \in\) \code{dependents_of(id)}, push a \code{"dependency_resolution"} entry
+    with \code{resolves = j}, \code{patch_referenced = None} and \code{description}
+    \code{"Change #<j> updated to resolve its dependency on change #<id>"}. This clears \(j\)'s
+    effective reference (\tor{TOR-06-yOALijI}).
+  \item Push the suppression entry and compute the diff exactly as in steps 4--5 of
+    \cref{alg:crate-change-history:suppress}.
+\end{enumerate}
+\end{algo}
+
+Resolution changes only the dependency bookkeeping. The dependent change's own field value is
+not modified and stays live in replay.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=8mm and 12mm]
+  \node[sfbox] (req) {\code{suppress(id)}};
+  \node[sfdec,below=of req] (dep) {dependents\\of \code{id}?};
+  \node[sfbox,right=18mm of dep,draw=sfWarn] (err) {\code{Err(DependencyConflict)}\\\footnotesize log unchanged};
+  \node[sfbox,below=of dep] (push) {append \code{"suppression"} entry};
+  \node[sfbox,below=of push,draw=sfOk] (ok) {\code{Ok(SuppressOutcome)}\\\footnotesize fields that changed};
+  \node[sfbox,below=of err] (res) {\code{resolve_and_suppress(id)}:\\\footnotesize append one \code{"dependency_resolution"}\\\footnotesize per dependent};
+  \draw[sfarrow] (req) -- (dep);
+  \draw[sfarrow] (dep) -- node[above,sfnote]{yes} (err);
+  \draw[sfarrow] (dep) -- node[left,sfnote]{no} (push);
+  \draw[sfdash] (err) -- node[right,sfnote]{caller resolves} (res);
+  \draw[sfarrow] (res) |- (push);
+  \draw[sfarrow] (push) -- (ok);
+\end{tikzpicture}
+\caption{Suppression with and without a dependency conflict. Every path only appends entries.}
+\label{fig:crate-change-history:suppress}
+\end{figure}
+
+\subsection{Worked example}\label{sec:crate-change-history:example}
+
+The tests use a 50-entry log in which change \#37 is
+\code{field_edit_creating_patch("Inlet BC (wing)", "15 m/s", "20 m/s", "farfield")}, change \#41
+is \code{field_edit_referencing_patch("Outlet BC (farfield)", "0 Pa", "101325 Pa", "farfield")},
+and the other 48 are plain \code{field_<i>} edits.
+\begin{enumerate}
+  \item \code{suppress(37)} returns \code{Err} with \code{dependent_ids = [41]}; the log still
+    has 50 entries.
+  \item \code{resolve_and_suppress(37)} appends entry \#51 (\code{"dependency_resolution"},
+    \code{resolves = 41}) and entry \#52 (\code{"suppression"}, \code{suppresses = 37},
+    \code{field "change #37"}, \code{old_value "Inlet BC (wing)"}, \code{new_value
+    "suppressed"}).
+  \item Now \code{is_suppressed(37)}, \code{effective_patch_referenced(41) == None},
+    \code{dependents_of(37)} is empty, and \code{"Inlet BC (wing)"} is gone from
+    \code{rebuild_full()}. \code{"Outlet BC (farfield)"} is still \code{"101325 Pa"}.
+\end{enumerate}
+
+\subsection{Cost}\label{sec:crate-change-history:cost}
+
+\code{is_suppressed} and \code{effective_patch_referenced} scan the whole log, so they are
+\(O(n)\). \code{dependents_of} and \code{rebuild_full} call one of them per entry, so they are
+\(O(n^2)\), and \code{suppress} calls \code{rebuild_full} twice. The History \& Trust screen calls
+\code{is_suppressed} once per row on every frame, which is \(O(n^2)\) work per frame. This is
+negligible for the tens of entries the tests use; it has not been measured for large logs.
+
+% ---------------------------------------------------------------------
+\section{Error handling}\label{sec:crate-change-history:errors}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Situation & Result \\
+\midrule
+History file missing & \code{load}: empty log, \code{Ok}. \\
+Unreadable file (permissions, lock) & \code{load}: the \code{io::Error} from
+\code{read_to_string}. \\
+A malformed line, or a line missing \code{timestamp}/\code{kind}/\code{description} &
+\code{load}: \code{InvalidData} wrapping the \code{serde_json} error. Earlier good lines are
+discarded too. \\
+Not valid UTF-8 & \code{load}: \code{InvalidData} from \code{read_to_string}. \\
+Directory does not exist & \code{append_entry}, \code{persist_from}: \code{NotFound} from
+\code{open}. \\
+Write fails part-way in \code{persist_from} & The error is returned at once. Lines already
+written stay on disk (\cref{sec:crate-change-history:limits}). \\
+Suppression blocked & \code{suppress}: \code{Err(DependencyConflict)}; nothing appended. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The crate never panics on bad input, with one exception: \code{persist_from} with
+\code{start > len()}.
+
+% ---------------------------------------------------------------------
+\section{How the app uses it}\label{sec:crate-change-history:usage}
+
+\begin{rustcode}
+// History & Trust screen (crates/app/src/screens/history_trust.rs)
+let log = ChangeLog::load(&project_dir, &project_name)?;      // open(): Empty / Populated / Error
+if log.dependents_of(id).is_empty() { /* confirm dialog */ } else { /* conflict dialog */ }
+
+let start = log.len();
+log.suppress(id)?;            // or: log.resolve_and_suppress(id);
+if log.persist_from(&project_dir, &project_name, start).is_err() {
+    log.truncate(start);      // never show an effect that was not saved
+}
+
+// Mesh Workspace override (crates/app/src/screens/mesh_workspace.rs)
+change_history::append_entry(&dir, &name, &ChangeEntry {
+    timestamp: change_history::now_rfc3339(),
+    kind: "mesh_quality_override".to_string(),
+    description: "Mesh quality gate overridden".to_string(),
+    justification: Some(justification.to_string()),
+    ..Default::default()
+})?;
+\end{rustcode}
+
+The project directory and name come from \code{StokesFoamApp::project_dir_and_name}: Documents
+and the project name when a project is open, otherwise the system temp directory and
+\code{"untitled"} (\cref{sec:file-formats:history}).
+
+% ---------------------------------------------------------------------
+\section{Tests}\label{sec:crate-change-history:tests}
+
+All 11 tests are in \code{mod tests} of \file{src/lib.rs}. File-system tests use a unique
+directory under the system temp directory and delete it afterwards.
+
+\begin{longtable}{@{}p{0.47\textwidth}p{0.48\textwidth}@{}}
+\toprule
+Test & What it proves \\
+\midrule
+\endhead
+\code{test_civil_from_days_known_dates} & Day 0 is 1970-01-01; day 19\,723 is 2024-01-01. \\
+\code{test_now_rfc3339_has_expected_shape} & 20 characters, ends in \code{Z}. \\
+\code{test_append_entry_is_additive} & Two appends give two lines that round-trip. \\
+\code{test_legacy_entry_without_new_fields_still_parses} & A four-field pre-notBBDU line loads;
+the new fields are \code{None}. \\
+\code{test_tor_06_eu_xu5zg_records_fifty_edits_in_order_with_field_old_new_timestamp}
+(\tor{TOR-06-euXu5ZG}) & 50 \code{record}ed edits keep order, field, old, new and a
+timestamp. \\
+\code{test_tor_06_4wl_j8ax_zero_recorded_changes_is_empty} (\tor{TOR-06-4WlJ8AX}) & Loading
+from a directory with no file gives an empty log. \\
+\code{test_tor_06_i_tp_xv3j_suppress_with_no_dependency_rebuilds_and_diffs_exactly}
+(\tor{TOR-06-iTPXv3J}) & Suppressing \#37 of 50 gives \code{changed_fields = ["field_37"]} and
+removes it from replay. \\
+\code{test_tor_06_xj_qfbcf_suppress_blocked_names_dependent_change} (\tor{TOR-06-XJQfbcf}) &
+\#41 references \#37's patch: \code{suppress(37)} fails naming \code{[41]}; \#37 is not
+suppressed. \\
+\code{test_tor_06_yo_al_ij_i_resolve_and_suppress_updates_dependent_consistently}
+(\tor{TOR-06-yOALijI}) & After \code{resolve_and_suppress(37)}, \#37 is suppressed, \#41's
+reference is \code{None}, and \#37 has no dependents. \\
+\code{test_tor_06_g_ir_s165_suppression_recorded_as_new_entry} (\tor{TOR-06-gIrS165}) &
+Exactly one entry is appended, with kind \code{"suppression"}, \code{suppresses = 37}, and
+\#37 in the description. \\
+\code{test_persist_from_appends_only_new_entries} & Persist 50, suppress, persist from 50:
+reloading gives 51 entries with \#37 suppressed. \\
+\bottomrule
+\end{longtable}
+
+Eight further tests in \file{crates/app/src/screens/history_trust.rs} exercise the crate through
+the screen (\cref{sec:user-reliability:history}). There is no test of a malformed line in the
+middle of a valid file, of a suppression of an out-of-range or meta entry, or of a partial
+\code{persist_from} failure.
+
+% ---------------------------------------------------------------------
+\section{Limitations and defects}\label{sec:crate-change-history:limits}
+
+\begin{warningbox}[Known limitations]
+\begin{itemize}
+  \item \textbf{Nothing records field edits yet.} The only production writer is the mesh-quality
+    override, which has no \code{field}. No screen calls the \code{field_edit} constructors or
+    \code{record}, so in the running application replay (\code{rebuild_full}) and the diff
+    always see an empty field map, and no change ever has a dependent. Case Setup Wizard edits
+    are not recorded.\planned{}
+  \item \textbf{Replay is not applied to the case.} \code{rebuild_full} returns a map of display
+    strings. Nothing writes it back to \code{ProjectState} or to the \OF{} case files. In
+    particular, suppressing a mesh-quality override does not re-lock Case Setup.
+  \item \textbf{No un-suppress.} Nothing removes or reverses a suppression. Suppressing a
+    \code{"suppression"} entry through the API appends another entry but does not lift the
+    first, because \code{is_suppressed} ignores whether the marking entry is itself suppressed.
+  \item \textbf{No range or state checks in \code{suppress}.} \code{suppress(0)} or an id beyond
+    the end appends a suppression for a change that does not exist; suppressing an already
+    suppressed change appends a duplicate. The UI never offers these.
+  \item \textbf{Partial persist.} If \code{persist_from} writes some of several new lines and
+    then fails (possible with \code{resolve_and_suppress}), the caller truncates the in-memory
+    log but the lines already written stay on disk and reappear on the next \code{load}.
+  \item \textbf{One bad line hides the whole log.} \code{load} fails on the first malformed
+    line; there is no skip-and-report.
+  \item \textbf{No locking or \code{fsync}.} Two writers may interleave lines, and appends are
+    not flushed to stable storage.
+\end{itemize}
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:crate-change-history:coverage}
+
+\begin{longtable}{@{}p{0.2\textwidth}p{0.5\textwidth}p{0.25\textwidth}@{}}
+\toprule
+Source file & Item & Documented in \\
+\midrule
+\endhead
+\file{Cargo.toml} & package, dependencies & \cref{sec:crate-change-history:deps} \\
+\file{src/lib.rs} & \code{pub struct ChangeEntry} (11 \code{pub} fields) & \cref{sec:crate-change-history:entry} \\
+ & \code{ChangeEntry::field_edit}, \code{field_edit_creating_patch}, \code{field_edit_referencing_patch} & \cref{sec:crate-change-history:ctors} \\
+ & \code{pub fn now_rfc3339}, private \code{civil_from_days} & \cref{sec:crate-change-history:time} \\
+ & \code{pub fn append_entry}, \code{history_path}, \code{diff} & \cref{sec:crate-change-history:free} \\
+ & \code{pub struct DependencyConflict}, \code{SuppressOutcome} & \cref{sec:crate-change-history:results} \\
+ & \code{pub struct ChangeLog} & \cref{sec:crate-change-history:log} \\
+ & \code{ChangeLog::new}, \code{load}, \code{entries}, \code{is_empty}, \code{len}, \code{truncate}, \code{record}, \code{is_suppressed}, \code{effective_patch_referenced}, \code{dependents_of}, \code{rebuild_full}, \code{suppress}, \code{resolve_and_suppress}, \code{persist_from} & \cref{sec:crate-change-history:methods,sec:crate-change-history:algorithms} \\
+ & private \code{entry}, \code{force_suppress}, \code{push_suppression_entry} & \cref{sec:crate-change-history:suppress} \\
+ & \code{mod tests} (11 tests) & \cref{sec:crate-change-history:tests} \\
+\bottomrule
+\end{longtable}

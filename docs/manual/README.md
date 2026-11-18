@@ -1,7 +1,7 @@
 # StokesFOAM Manual (LaTeX)
 
 This is the complete user, reference, theory and developer manual for StokesFOAM v0.1.0 as
-built. It runs to about 290 pages, with TikZ/pgfplots figures and labelled equations. The source
+built on `develop` at commit `d42498d`. It runs to about 400 pages, with TikZ/pgfplots figures and labelled equations. The source
 is LaTeX: [`stokesfoam-manual.tex`](stokesfoam-manual.tex) is the master file,
 [`preamble.tex`](preamble.tex) holds all packages and macros, and each chapter is a file in
 [`chapters/`](chapters/).
@@ -29,8 +29,8 @@ builds with no errors and no undefined references.
 | --- | --- |
 | I. Using StokesFOAM | `introduction`, `getting-started`, `user-interface`, `user-geometry`, `user-mesh`, `user-case-setup`, `user-run`, `user-post`, `user-reliability`, `tutorial`, `troubleshooting` |
 | II. Reference | `cli-reference`, `file-formats` |
-| III. Theory and Numerical Methods | `theory` (RANS/k–ε, SIMPLE, residuals and convergence, mesh-quality metrics, geometry algorithms) |
-| IV. Developer Manual | `developer-guide`, then one chapter per crate: `crate-app`, `crate-geometry`, `crate-meshing`, `crate-case-writer`, `crate-run-control`, `crate-post-processing`, `crate-project-store`, `crate-wsl2-bridge`, `crate-stub-backend` |
+| III. Theory and Numerical Methods | `theory` (RANS/k–ε, SIMPLE, residuals and convergence, force coefficients and monitored-quantity convergence, mesh-quality metrics, first-cell height for a target y+, geometry algorithms incl. surface wrap and material-point tests, post-processing derived fields and forces) |
+| IV. Developer Manual | `developer-guide`, then one chapter per crate: `crate-app`, `crate-geometry`, `crate-meshing`, `crate-case-writer`, `crate-run-control`, `crate-post-processing`, `crate-project-store`, `crate-change-history`, `crate-wsl2-bridge`, `crate-stub-backend` |
 | Appendices | `glossary`, `coverage` (generated: every source file and every `pub` item mapped to the chapters that document it) |
 
 ## Maintaining it

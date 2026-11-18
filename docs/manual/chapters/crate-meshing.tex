@@ -2,13 +2,17 @@
 \index{meshing crate}
 
 The \crate{meshing} crate is the pure-Rust meshing core of \SF{}. It writes the minimal \OF{}
-case that the meshing utilities need, runs \cli{blockMesh}, \cli{snappyHexMesh} and
-\cli{checkMesh} in sequence over the \code{wsl2_bridge::Backend} trait with progress and
-cancellation, parses the mesh-quality summary, and maps known failure patterns to a documented
-remedy. Its source is \file{crates/meshing/} (workspace version 0.1.0, Rust edition 2021).
+case that the meshing utilities need, runs \cli{blockMesh}, then \cli{decomposePar}, a parallel
+\cli{snappyHexMesh} under \cli{mpirun}, \cli{reconstructParMesh} and finally \cli{checkMesh}, in
+sequence over the \code{wsl2_bridge::Backend} trait with progress and cancellation. It parses
+the mesh-quality summary and the per-patch layer-coverage summary, maps known failure patterns
+to a documented remedy, and provides the $y^+$ first-cell-height calculator shown on the Mesh
+Workspace. Its source is \file{crates/meshing/} (workspace version 0.1.0, Rust edition 2021).
+Documented as of \file{develop} at commit \code{d42498d}.
 
-The cell-size relation, domain geometry and quality-metric definitions used here are derived in
-\cref{ch:theory}.
+The cell-size relation, domain geometry, quality-metric definitions, the $y^+$ relations and the
+layer-coverage definition used here are derived in \cref{ch:theory}
+(\cref{sec:theory:yplus} for the last two).
 
 % ---------------------------------------------------------------------
 \section{Purpose and position in the pipeline}\label{sec:crate-meshing:purpose}
@@ -16,21 +20,24 @@ The cell-size relation, domain geometry and quality-metric definitions used here
 \crate{meshing} backs the Mesh Workspace (screen S-02). It takes the \crate{geometry} state
 (\code{TriangleMesh}, \code{DomainBox}, refinement boxes, \code{PatchSet}), writes
 \file{system/controlDict}, \file{system/blockMeshDict}, \file{system/snappyHexMeshDict} and
-\file{constant/triSurface/geometry.stl}, then drives the three \OF{} utilities. Its parsed
-quality checks gate the Case Setup tab in the application (every check passes, or a justified
-override is recorded).
+\file{constant/triSurface/geometry.stl}. At the start of a run it also writes
+\file{system/decomposeParDict} through \crate{case-writer}. It then drives the five \OF{} stages
+of \cref{alg:crate-meshing:sequence}. Its parsed quality checks gate the Case Setup tab in the
+application (every check passes, or a justified override is recorded). The $y^+$ calculator
+(\cref{sec:crate-meshing:yplus}) is independent of the run: it is a pure function the screen
+calls when the user clicks \ui{Calculate}.
 
 \begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[node distance=7mm and 9mm]
   \node[sfbox] (geo) {\crate{geometry}\\mesh, patches, boxes};
-  \node[sfbox,right=of geo,line width=1.2pt,fill=sfAccent!10] (mesh) {\crate{meshing}\\case\_writer, runner,\\quality\_parser, suggested\_fix};
+  \node[sfbox,right=of geo,line width=1.2pt,fill=sfAccent!10] (mesh) {\crate{meshing}\\case\_writer, runner,\\quality\_parser, suggested\_fix,\\layer\_coverage, yplus};
   \node[sfbox,right=of mesh] (cw) {\crate{case-writer}};
   \node[sfbox,below=of mesh] (bridge) {\crate{wsl2-bridge}\\\code{Backend} trait};
   \node[sfbox,below=of bridge] (of) {\OF{} under WSL2\\(or \crate{stub-backend} in tests)};
   \node[sfbox,above=of mesh] (app) {\crate{app}\\Mesh Workspace (S-02)};
   \draw[sfarrow] (geo) -- (mesh);
-  \draw[sfarrow] (mesh) -- node[sfnote,above]{controlDict,\\mesh} (cw);
+  \draw[sfarrow] (mesh) -- node[sfnote,above]{controlDict, mesh;\\calls decomposeParDict\\writer} (cw);
   \draw[sfarrow] (mesh) -- (bridge);
   \draw[sfarrow] (bridge) -- (of);
   \draw[sfdash] (app) -- (mesh);
@@ -39,8 +46,9 @@ override is recorded).
 \label{fig:crate-meshing:pipeline}
 \end{figure}
 
-The crate root \src{crates/meshing/src/lib.rs:1} declares four public modules:
-\code{case_writer}, \code{quality_parser}, \code{runner} and \code{suggested_fix}.
+The crate root \src{crates/meshing/src/lib.rs:1} declares six public modules:
+\code{case_writer}, \code{layer_coverage}, \code{quality_parser}, \code{runner},
+\code{suggested_fix} and \code{yplus}.
 
 \begin{notebox}[Name clash]
 The module \code{meshing::case_writer} (mesh dictionaries) is unrelated to the separate crate
@@ -59,6 +67,7 @@ edition.workspace = true
 [dependencies]
 geometry = { path = "../geometry" }
 wsl2-bridge = { path = "../wsl2-bridge" }
+case-writer = { path = "../case-writer" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
@@ -76,19 +85,26 @@ Dependency & Used for \\
 \midrule
 \crate{geometry} & \code{DomainBox}, \code{RefinementBox}, \code{TriangleMesh}, \code{BoundingBox}, \code{PatchSet}, \code{stl::write} \\
 \crate{wsl2-bridge} & The \code{Backend} trait (\code{start}, \code{poll_output}, \code{try_wait}, \code{cancel}) \\
-\crate{serde} & Derives on \code{MeshStage}, \code{MeshRunOutcome}, \code{QualityCheck} (persisted in \code{ProjectState}) \\
-\crate{stub-backend} (dev) & \code{StubBackend} in the runner tests \\
+\crate{case-writer} & \code{dict_writer::write_decompose_par_dict}, called once at the start of \code{run_mesh_sequence} (\cref{ch:crate-case-writer}) \\
+\crate{serde} & Derives on \code{MeshStage}, \code{MeshRunOutcome}, \code{QualityCheck}, \code{LayerCoverage} (persisted in \code{ProjectState}) \\
+\crate{stub-backend} (dev) & \code{StubBackend} in the runner tests, including \code{with_simulated_decomposition} and \code{programs_started} (\cref{ch:crate-stub-backend}) \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 The only workspace crate depending on \crate{meshing} is \crate{app}
 (\file{crates/app/Cargo.toml}): \file{screens/mesh_workspace.rs} calls
-\code{case_writer::write_case}, \code{runner::run_mesh_sequence} and
-\code{suggested_fix::suggest_fix}; \file{gui.rs} calls \code{runner::log_from_stage};
-\file{project_state.rs} calls \code{case_writer::is_valid_openfoam_word} and persists
-\code{MeshRunOutcome} and \code{QualityCheck}. \crate{run-control} and \crate{case-writer} do not
-depend on it, but rely on the \file{system/controlDict} it writes.
+\code{case_writer::write_case}, \code{runner::run_mesh_sequence},
+\code{suggested_fix::suggest_fix} and \code{yplus::first_layer_thickness_m}, shows
+\code{yplus::CF_FORMULA_STATEMENT}, and reads \code{MeshRunOutcome::layer_coverage};
+\file{gui.rs} calls \code{runner::log_from_stage}; \file{project_state.rs} calls
+\code{case_writer::is_valid_openfoam_word} and persists \code{MeshRunOutcome} (now including its
+\code{layer_coverage}) and \code{QualityCheck}. \crate{run-control} and \crate{case-writer} do not
+depend on it, but rely on the \file{system/controlDict} it writes. Since this release
+\crate{meshing} itself depends on \crate{case-writer}, and \crate{run-control}'s parallel solve
+writes the same \file{system/decomposeParDict} through the same function
+(\src{crates/case-writer/src/dict_writer.rs:171}), so meshing and solving decompose a case the
+same way.
 
 % ---------------------------------------------------------------------
 \section{Module case\_writer}\label{sec:crate-meshing:case-writer}\index{blockMeshDict}\index{snappyHexMeshDict}
@@ -431,16 +447,21 @@ not write the top-level switches \code{castellatedMesh}, \code{snap} and \code{a
 inside the surface entry rather than in a \code{regions} sub-dictionary, and the STL has a
 single solid, so the patch names do not correspond to STL regions; refinement boxes are not
 referenced in \code{refinementRegions}. Whether \cli{snappyHexMesh} accepts the file is for the
-validation gate to establish.
+validation gate to establish. All of this is unchanged at \code{d42498d}
+\src{crates/meshing/src/case_writer.rs:148}. In particular, the material point that the Mesh
+Workspace now checks before meshing (\cref{sec:user-mesh:material-point}) is \emph{not} written
+as \code{locationInMesh}.
 \end{warningbox}
 
 % ---------------------------------------------------------------------
 \section{Module runner}\label{sec:crate-meshing:runner}\index{mesh stage sequence}
 
 Source: \file{crates/meshing/src/runner.rs}. It drives \cli{blockMesh}, then
-\cli{snappyHexMesh}, then \cli{checkMesh} over the \code{Backend} trait, reporting progress and
-the failing stage, and honouring cancellation (\tor{TOR-02-yyvFKQN}, \tor{TOR-02-eWkXWt8},
-\tor{TOR-02-8ZWRzWX}).
+\cli{decomposePar}, a parallel \cli{snappyHexMesh} launched through \cli{mpirun},
+\cli{reconstructParMesh}, and finally \cli{checkMesh} over the \code{Backend} trait. It reports
+progress and the failing stage, honours cancellation, and parses the quality checks and the
+layer-coverage rows from the combined log (\tor{TOR-02-yyvFKQN}, \tor{TOR-02-eWkXWt8},
+\tor{TOR-02-8ZWRzWX}, \tor{TOR-02-beIdTso}, \tor{TOR-02-5cX7LFj}).
 
 \subsection{MeshStage}
 
@@ -448,7 +469,9 @@ the failing stage, and honouring cancellation (\tor{TOR-02-yyvFKQN}, \tor{TOR-02
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MeshStage {
     BlockMesh,
+    DecomposePar,
     SnappyHexMesh,
+    ReconstructParMesh,
     CheckMesh,
 }
 
@@ -456,10 +479,18 @@ impl MeshStage {
     pub fn program(&self) -> &'static str
 }
 \end{rustcode}
-\src{crates/meshing/src/runner.rs:11} \src{crates/meshing/src/runner.rs:18}
+\src{crates/meshing/src/runner.rs:13} \src{crates/meshing/src/runner.rs:26}
 
-\code{program()} returns \code{"blockMesh"}, \code{"snappyHexMesh"} or \code{"checkMesh"}
-respectively: the executable name passed to the backend and the text of the stage's log marker.
+\code{program()} returns \code{"blockMesh"}, \code{"decomposePar"}, \code{"snappyHexMesh"},
+\code{"reconstructParMesh"} or \code{"checkMesh"} respectively. For every stage except
+\code{SnappyHexMesh} this is the executable passed to the backend. For \code{SnappyHexMesh} the
+executable is \cli{mpirun} and \code{"snappyHexMesh"} appears among its arguments
+(\cref{alg:crate-meshing:sequence}). In all five cases it is the text of the stage's log marker
+and the program name shown in the application's failure banner.
+
+\code{DecomposePar} and \code{ReconstructParMesh} are new in this release. Because the enum is
+serialised by variant name, a project file written by this build can name them in
+\code{stage_failed}; an older build cannot read such a file.
 
 \subsection{MeshRunOutcome}
 
@@ -469,22 +500,39 @@ pub struct MeshRunOutcome {
     pub stage_failed: Option<MeshStage>,
     pub log_text: String,
     pub checks: Vec<QualityCheck>,
+    pub layer_coverage: Vec<LayerCoverage>,
     pub cancelled: bool,
 }
 \end{rustcode}
-\src{crates/meshing/src/runner.rs:40}
+\src{crates/meshing/src/runner.rs:50}
 
 \begin{description}[style=nextline]
   \item[\code{stage_failed}] \code{None} on success (every stage exited 0) and on cancellation.
-    \code{Some(stage)} names the first stage that failed; later stages never run.
+    \code{Some(stage)} names the first stage that failed; later stages never run. It is also
+    \code{Some(MeshStage::DecomposePar)} when \file{system/decomposeParDict} could not be
+    written, before any process starts.
   \item[\code{log_text}] Combined output of every stage that ran. Before each stage a marker line
-    \code{=== <program> ===} is appended; each output line is followed by a newline.
+    \code{=== <program> ===} is appended; each output line is followed by a newline. The
+    \cli{snappyHexMesh} section additionally starts with the line
+    \uistr{Running snappyHexMesh in parallel on \textit{N} processes}.
   \item[\code{checks}] Parsed by \code{quality_parser::parse_checkmesh_output}; empty unless
     \cli{checkMesh} ran and exited 0.
+  \item[\code{layer_coverage}] Parsed by \code{layer_coverage::parse_layer_addition_log}
+    (\cref{sec:crate-meshing:layers}) from the whole \code{log_text} on every exit path except
+    a \file{decomposeParDict} write failure. Empty if no line matched.
   \item[\code{cancelled}] \code{true} if the run was stopped by the cancellation flag.
 \end{description}
 
-\code{Default} is ``no failure, empty log, no checks, not cancelled''.
+\code{Default} is ``no failure, empty log, no checks, no layer rows, not cancelled''.
+
+\begin{warningbox}[Project files saved before this release]
+\code{layer_coverage} carries no \code{serde(default)} attribute, so a stored
+\code{MeshRunOutcome} that lacks the key does not deserialise. \code{ProjectState} persists
+\code{last_outcome: Option<MeshRunOutcome>} \src{crates/app/src/project_state.rs:31}, so a
+project file saved by an earlier build after a mesh run is expected to fail to load:
+\code{load_json} returns an error and \ui{Open Project\ldots} silently does nothing
+\src{crates/app/src/gui.rs:1180}. This was read from the code, not reproduced.
+\end{warningbox}
 
 \subsection{run\_mesh\_sequence}
 
@@ -493,70 +541,115 @@ pub fn run_mesh_sequence(
     backend: &mut (impl Backend + ?Sized),
     distribution: &str,
     case_dir: &Path,
+    num_cores: u32,
     cancelled: &AtomicBool,
 ) -> MeshRunOutcome
 \end{rustcode}
-\src{crates/meshing/src/runner.rs:57}
+\src{crates/meshing/src/runner.rs:73}
 
 \code{backend} may be a \code{dyn Backend} (the application passes
 \code{Box<dyn Backend + Send>}). \code{distribution} is the WSL2 distribution name.
-\code{case_dir} is passed to each utility as \cli{-case <path>}. \code{cancelled} is polled
-throughout. The call blocks until the sequence ends; the application runs it on a background
-thread.
+\code{case_dir} is used twice: on the host, to write \file{system/decomposeParDict}, and as the
+\cli{-case <path>} argument of every utility. \code{num_cores} is the number of MPI ranks for
+\cli{snappyHexMesh} and the \code{numberOfSubdomains} written to \file{decomposeParDict}; the
+application passes \code{MeshWorkspace::num_cores}. \code{cancelled} is polled throughout. The
+call blocks until the sequence ends; the application runs it on a background thread.
 
 \begin{algo}[Mesh stage sequence]\label{alg:crate-meshing:sequence}
-For each stage in the order \cli{blockMesh}, \cli{snappyHexMesh}, \cli{checkMesh}:
 \begin{enumerate}
-  \item Append \code{=== <program> ===} and a newline to the log.
-  \item Call \code{backend.start(distribution, program, ["-case", case_dir])}, where the path is
-    \code{case_dir.to_string_lossy()} as one separate argument (no shell string). If
-    \code{start} returns an error, return with \code{stage_failed = Some(stage)}. The
-    \code{BackendError} itself is discarded.
-  \item Poll loop:
+  \item Replace $n$ = \code{num_cores} by $\max(n, 1)$. A value of 0 is silently
+    raised to 1 (\src{crates/meshing/src/runner.rs:80}).
+  \item Call \code{case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores)}.
+    It creates \file{system/} if needed and writes \file{system/decomposeParDict} with
+    \code{numberOfSubdomains <num_cores>;} and \code{method scotch;}. On an I/O error, return at
+    once with \code{stage_failed = Some(DecomposePar)}, \code{log_text} set to
+    \uistr{could not write decomposeParDict: \{e\}} and a newline, no checks, no layer rows and
+    \code{cancelled = false}. No process is started.
+  \item For each of the five stages, in this order --- \cli{blockMesh}, \cli{decomposePar},
+    \cli{snappyHexMesh}, \cli{reconstructParMesh} and \cli{checkMesh}:
   \begin{enumerate}
-    \item If \code{cancelled} is set (relaxed load), call \code{backend.cancel()} (its result is
-      ignored) and return immediately with \code{cancelled = true}, \code{stage_failed = None},
-      and the checks collected so far (always empty in practice).
-    \item Append every line from \code{poll_output()} to the log.
-    \item \code{try_wait()}: \code{Some(Ok(code))} ends the loop with that code;
-      \code{Some(Err(_))} ends it with code $-1$; \code{None} sleeps \SI{20}{\milli\second} and
-      loops.
+    \item Append \code{=== <program> ===} and a newline to the log.
+    \item Start the stage. Every argument is a separate list element (no shell string); the
+      path is \code{case_dir.to_string_lossy()}.
+      \begin{itemize}
+        \item \code{SnappyHexMesh}: first append
+          \uistr{Running snappyHexMesh in parallel on \textit{N} processes} and a newline to the
+          log, then call \code{backend.start(distribution, "mpirun", ["-np", N,
+          "snappyHexMesh", "-parallel", "-case", case_dir])}.
+        \item Every other stage: \code{backend.start(distribution, program, ["-case",
+          case_dir])}.
+      \end{itemize}
+      If \code{start} returns an error, parse the layer rows from the log and return with
+      \code{stage_failed = Some(stage)}. The \code{BackendError} itself is discarded.
+    \item Poll loop:
+    \begin{enumerate}
+      \item If \code{cancelled} is set (relaxed load), call \code{backend.cancel()} (its result
+        is ignored), parse the layer rows from the log, and return immediately with
+        \code{cancelled = true}, \code{stage_failed = None}, and the checks collected so far
+        (always empty in practice).
+      \item Append every line from \code{poll_output()} to the log.
+      \item \code{try_wait()}: \code{Some(Ok(code))} ends the loop with that code;
+        \code{Some(Err(_))} ends it with code $-1$; \code{None} sleeps \SI{20}{\milli\second}
+        and loops.
+    \end{enumerate}
+    \item Drain \code{poll_output()} once more into the log.
+    \item If the exit code is not 0, parse the layer rows and return with
+      \code{stage_failed = Some(stage)}.
+    \item If the stage is \cli{checkMesh}, set \code{checks} to
+      \code{parse_checkmesh_output(&log_text)}.
   \end{enumerate}
-  \item Drain \code{poll_output()} once more into the log.
-  \item If the exit code is not 0, return with \code{stage_failed = Some(stage)}.
-  \item If the stage is \cli{checkMesh}, set \code{checks} to
-    \code{parse_checkmesh_output(&log_text)}.
+  \item Parse the layer rows from the whole log and return success: \code{stage_failed = None},
+    \code{cancelled = false}.
 \end{enumerate}
-Return success: \code{stage_failed = None}, \code{cancelled = false}.
 \end{algo}
+
+\textbf{One path for every core count.} The doc comment states that \code{num_cores = 1} ``still
+goes through decompose/reconstruct'', a single-rank \cli{mpirun -np 1 snappyHexMesh -parallel}
+run, so there is one code path regardless of core count. This differs from
+\crate{run-control}'s parallel solve, which only decomposes when \code{num_cores > 1}
+(\src{crates/run-control/src/session.rs:96}), and from the epic hand-off note
+(\file{docs/implementation-plan/session-handoffs/epic-cWg5k62-implemented.md}), which says a
+core count of 1 keeps meshing on the single-process path. The code is authoritative.
 
 \begin{figure}[htbp]
 \centering
-\begin{tikzpicture}[node distance=6mm and 10mm]
-  \node[sfstate] (bm) {blockMesh};
-  \node[sfstate,right=of bm] (sh) {snappyHexMesh};
-  \node[sfstate,right=of sh] (cm) {checkMesh};
-  \node[sfbox,right=of cm,fill=green!5] (ok) {parse checks\\success};
-  \node[sfbox,below=14mm of sh,fill=orange!8] (fail) {\code{stage_failed = Some(stage)}};
+\begin{tikzpicture}[node distance=5mm and 1.8mm,every node/.append style={font=\scriptsize}]
+  \node[sfbox,fill=black!4] (dict) {write\\decomposePar-\\Dict};
+  \node[sfstate,right=of dict] (bm) {blockMesh};
+  \node[sfstate,right=of bm] (dp) {decomposePar};
+  \node[sfstate,right=of dp] (sh) {mpirun -np $N$\\snappyHexMesh\\-parallel};
+  \node[sfstate,right=of sh] (rp) {reconstruct-\\ParMesh};
+  \node[sfstate,right=of rp] (cm) {checkMesh};
+  \node[sfbox,below=6mm of cm,fill=green!5] (ok) {parse checks,\\layer rows; success};
+  \node[sfbox,below=16mm of sh,fill=orange!8] (fail) {\code{stage_failed = Some(stage)}};
   \node[sfbox,above=12mm of sh,fill=violet!6] (cancel) {\code{backend.cancel()}\\\code{cancelled = true}};
-  \draw[sfarrow] (bm) -- node[sfnote,above]{exit 0} (sh);
-  \draw[sfarrow] (sh) -- node[sfnote,above]{exit 0} (cm);
-  \draw[sfarrow] (cm) -- node[sfnote,above]{exit 0} (ok);
-  \foreach \s in {bm,sh,cm} {
+  \draw[sfarrow] (dict) -- (bm);
+  \draw[sfarrow] (bm) -- (dp);
+  \draw[sfarrow] (dp) -- (sh);
+  \draw[sfarrow] (sh) -- (rp);
+  \draw[sfarrow] (rp) -- (cm);
+  \draw[sfarrow] (cm) -- node[sfnote,right]{exit 0} (ok);
+  \draw[sfarrow,draw=sfWarn] (dict.south) |- node[sfnote,pos=0.25,left]{I/O error} (fail.west);
+  \foreach \s in {bm,dp,sh,rp,cm} {
     \draw[sfarrow,draw=sfWarn] (\s.south) -- (fail);
     \draw[sfdash,draw=sfPlanned] (\s.north) -- (cancel);
   }
   \node[sfnote,below=1mm of fail] {start error, non-zero exit, or wait error ($-1$)};
   \node[sfnote,above=1mm of cancel] {flag checked before every poll (every \SI{20}{\milli\second})};
 \end{tikzpicture}
-\caption{Mesh stage sequence with failure and cancellation exits.}
+\caption{Mesh stage sequence with failure and cancellation exits. Arrows between stages mean
+``exit 0''.}
 \label{fig:crate-meshing:sequence}
 \end{figure}
 
 \textbf{Timing.} Cancellation latency is bounded by one poll interval (\SI{20}{\milli\second})
 plus the time taken by \code{poll_output}/\code{try_wait}. Because \code{start} is called before
-the first flag check of each stage, a flag already set when the function is entered still starts
-\cli{blockMesh} once and then cancels it.
+the first flag check of each stage, a flag already set when the function is entered still writes
+\file{decomposeParDict}, starts \cli{blockMesh} once and then cancels it.
+
+\textbf{Cancelling the parallel stage.} \code{backend.cancel()} on \code{Wsl2Bridge} acts on the
+\cli{wsl.exe} child process it spawned. Whether that also stops the \cli{mpirun} ranks inside
+the distribution has not been verified.
 
 \textbf{Panics.} None in this function.
 
@@ -565,7 +658,7 @@ the first flag check of each stage, a flag already set when the function is ente
 \begin{rustcode}
 pub fn log_from_stage(log_text: &str, stage: MeshStage) -> &str
 \end{rustcode}
-\src{crates/meshing/src/runner.rs:31}
+\src{crates/meshing/src/runner.rs:41}
 Returns the slice of \code{log_text} starting at the first occurrence of
 \code{=== <program> ===} for \code{stage}, so opening the result really opens the log at the
 failing stage (\tor{TOR-02-8ZWRzWX}). If the marker is not found it returns the whole text.
@@ -583,6 +676,8 @@ The parser recognises a fixed line pattern, not \cli{checkMesh}'s native output.
 comment says a real run's output ``is expected to be post-processed into this shape before
 being handed here (or this parser extended once validated against real output)''. No such
 post-processing exists in the crate: \code{run_mesh_sequence} passes the raw combined log.
+Still true at \code{d42498d} \src{crates/meshing/src/quality_parser.rs:8}
+\src{crates/meshing/src/runner.rs:177}.
 \end{warningbox}
 
 \subsection{QualityCheck}
@@ -707,6 +802,181 @@ whereas the generator writes surface level \code{(0 0)}; the text comes from the
 not derived from the current dictionary.
 
 % ---------------------------------------------------------------------
+\section{Module layer\_coverage}\label{sec:crate-meshing:layers}\index{layer coverage}
+
+Source: \file{crates/meshing/src/layer_coverage.rs}. Parses a layer-addition summary into
+per-patch coverage percentages (\tor{TOR-02-5cX7LFj}). The coverage of a patch is defined in
+\cref{eq:theory:layer-coverage}.
+
+\begin{warningbox}[Input format]
+Like \code{quality_parser}, this module recognises one fixed line shape, not
+\cli{snappyHexMesh}'s native output. The module comment says the real layer-addition table's
+column layout ``varies across OpenFOAM versions and is not confirmed against a real run'', and
+that a real run must be ``post-processed into it (or this parser extended once validated)''
+\src{crates/meshing/src/layer_coverage.rs:1}. No such post-processing exists:
+\code{run_mesh_sequence} passes the raw combined log. In addition, the generated
+\file{snappyHexMeshDict} requests no layers (\texttt{addLayersControls \{ layers \{ \} \}},
+\cref{sec:crate-meshing:files}), so a real run adds no layers to report. With the real backend
+the Layer Coverage rows are therefore expected to be empty.
+\end{warningbox}
+
+\subsection{LayerCoverage}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerCoverage {
+    pub patch: String,
+    pub percent: f64,
+}
+\end{rustcode}
+\src{crates/meshing/src/layer_coverage.rs:15}
+
+\begin{description}[style=nextline]
+  \item[\code{patch}] The patch name as written before the colon, trimmed.
+  \item[\code{percent}] Percentage (0 to 100, per the doc comment) of the patch's faces that
+    received the full number of layers. The value is not range-checked: a line reporting
+    120\,\% or $-5$\,\% is kept as written.
+\end{description}
+
+\subsection{parse\_layer\_addition\_log}
+
+\begin{rustcode}
+pub fn parse_layer_addition_log(text: &str) -> Vec<LayerCoverage>
+\end{rustcode}
+\src{crates/meshing/src/layer_coverage.rs:21}
+
+Accepted line shape:
+\begin{textcode}
+<patch>: <percent>% of faces have full layer coverage
+\end{textcode}
+
+\begin{algo}[Layer-coverage parsing]\label{alg:crate-meshing:layers}
+For each line of \code{text}:
+\begin{enumerate}
+  \item Split at the first \code{:}; skip the line if there is none. The left part, trimmed, is
+    the patch name.
+  \item Trim the rest. It must end with the exact text
+    \code{of faces have full layer coverage}, else skip.
+  \item Strip that suffix and trim; the remainder must end with \texttt{\%}, else skip.
+  \item Strip the \texttt{\%} and trim; the remainder must parse as \code{f64}, else skip.
+  \item Push \texttt{LayerCoverage \{ patch, percent \}}.
+\end{enumerate}
+\end{algo}
+
+Properties: rows appear in input order, one per matching line, so a patch reported twice gives
+two rows; the patch name is not checked against the project's patches or against
+\code{is_valid_openfoam_word}; malformed lines are skipped without error; the function never
+fails. Because \code{run_mesh_sequence} parses the whole combined log, a matching line printed by
+any stage (not only \cli{snappyHexMesh}) produces a row. Cost is $O(n)$ in the text length.
+
+Example (from the unit test):
+\begin{textcode}
+Layer addition
+wing: 97.3% of faces have full layer coverage
+fuselage: 88.1% of faces have full layer coverage
+\end{textcode}
+gives the rows (\code{wing}, 97.3) and (\code{fuselage}, 88.1).
+
+% ---------------------------------------------------------------------
+\section{Module yplus}\label{sec:crate-meshing:yplus}\index{y+ calculator}\index{first cell height}
+
+Source: \file{crates/meshing/src/yplus.rs}. The $y^+$ first-layer-thickness calculator of the
+Mesh Workspace (\tor{TOR-02-Ioz8qju}). It estimates the height of the first wall-adjacent cell
+that gives a target $y^+$ on a flat plate, using the skin-friction correlation
+$C_f = 0.026\,\mathrm{Re}^{-1/7}$ (\cref{sec:theory:yplus}). The module comment calls this ``a
+standard, documented engineering estimate'', not confirmed against a real boundary-layer solve.
+
+\subsection{CF\_FORMULA\_STATEMENT}
+
+\begin{rustcode}
+pub const CF_FORMULA_STATEMENT: &str =
+    "Uses the flat-plate skin-friction estimate Cf = 0.026 Re^(-1/7).";
+\end{rustcode}
+\src{crates/meshing/src/yplus.rs:12}
+The exact sentence the Mesh Workspace shows under the calculator's \ui{Calculate} button.
+
+\subsection{YPlusInputs}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct YPlusInputs {
+    pub freestream_speed_mps: f64,
+    pub reference_length_m: f64,
+    pub density_kg_m3: f64,
+    pub kinematic_viscosity_m2s: f64,
+    pub target_y_plus: f64,
+}
+\end{rustcode}
+\src{crates/meshing/src/yplus.rs:16}
+
+\begin{table}[htbp]
+\centering
+\caption{Fields of YPlusInputs.}
+\label{tab:crate-meshing:yplus-inputs}
+\begin{tabularx}{\linewidth}{@{}l c l L@{}}
+\toprule
+Field & Symbol & Unit & Meaning \\
+\midrule
+\code{freestream_speed_mps} & $U_\infty$ & \si{\metre\per\second} & Free-stream speed \\
+\code{reference_length_m} & $L$ & \si{\metre} & Length on which the Reynolds number is based \\
+\code{density_kg_m3} & $\rho$ & \si{\kilogram\per\cubic\metre} & Fluid density \\
+\code{kinematic_viscosity_m2s} & $\nu$ & \si{\square\metre\per\second} & Kinematic viscosity \\
+\code{target_y_plus} & $y^+$ & --- & Desired dimensionless wall distance of the first cell centre \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Units are carried only by the field-name suffixes; the values are raw \code{f64} (no
+units-of-measure type). \code{YPlusInputs} is not serde-serialisable and is not persisted.
+
+\subsection{YPlusError}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YPlusError {
+    NonPositiveInput,
+}
+\end{rustcode}
+\src{crates/meshing/src/yplus.rs:25}
+\code{NonPositiveInput} is returned when any of the five inputs is zero or negative. The doc
+comment states there is ``no silent fallback or clamping''. \code{YPlusError} does not implement
+\code{Display} or \code{std::error::Error}; the application maps it to its own message.
+
+\subsection{first\_layer\_thickness\_m}
+
+\begin{rustcode}
+pub fn first_layer_thickness_m(inputs: &YPlusInputs) -> Result<f64, YPlusError>
+\end{rustcode}
+\src{crates/meshing/src/yplus.rs:32}
+
+\begin{algo}[First-cell height for a target y+]\label{alg:crate-meshing:yplus}
+\begin{enumerate}
+  \item If any of $U_\infty$, $L$, $\rho$, $\nu$, $y^+$ is $\le 0$, return
+    \code{Err(NonPositiveInput)}.
+  \item $\mathrm{Re} = U_\infty L / \nu$ (\cref{eq:theory:yplus-re}).
+  \item $C_f = 0.026\,\mathrm{Re}^{-1/7}$, computed as \code{0.026 * reynolds.powf(-1.0 / 7.0)}
+    (\cref{eq:theory:yplus-cf}).
+  \item $\tau_w = C_f \cdot \tfrac12 \rho U_\infty^2$ (\cref{eq:theory:yplus-tau}).
+  \item $u_\tau = \sqrt{\tau_w/\rho}$ (\cref{eq:theory:yplus-utau}).
+  \item Return $\Delta y_1 = y^+ \nu / u_\tau$ in metres (\cref{eq:theory:yplus-y1}).
+\end{enumerate}
+\end{algo}
+
+\textbf{Properties.} $\rho$ cancels between steps 4 and 5, so the result does not depend on the
+density; the density only has to be positive to pass the check
+(\cref{eq:theory:yplus-closed}). Non-finite inputs are not rejected: \code{NaN} fails every
+\code{<= 0.0} comparison and so passes the check and yields \code{NaN}; an infinite speed
+gives $C_f = 0$ and $\tau_w = 0\cdot\infty$, also \code{NaN}. The application only passes values
+parsed from text fields, and \code{"NaN"} and \code{"inf"} parse as \code{f64}, so the screen can
+show such a result. No panics. Cost $O(1)$.
+
+\textbf{Worked example} (the \tor{TOR-02-Ioz8qju} case and the unit test): $U_\infty =
+\SI{50}{\metre\per\second}$, $L = \SI{1}{\metre}$, $\rho = \SI{1.225}{\kilogram\per\cubic\metre}$,
+$\nu = \SI{1.5e-5}{\square\metre\per\second}$, $y^+ = 1$ give $\mathrm{Re} = 3.33\times10^6$,
+$C_f = 3.04\times10^{-3}$, $\tau_w = \SI{4.66}{\pascal}$, $u_\tau = \SI{1.95}{\metre\per\second}$
+and $\Delta y_1 = \SI{7.69e-6}{\metre}$. The test accepts a relative error of at most 1\,\%.
+
+% ---------------------------------------------------------------------
 \section{Error messages}\label{sec:crate-meshing:errors}
 
 \begin{table}[htbp]
@@ -721,15 +991,25 @@ Source & Text \\
 \code{write_case}, I/O & The \code{std::io::Error} text from the OS \\
 \code{write_case}, STL write & \code{StlError} display, e.g.\ \uistr{I/O error: \ldots} \\
 \code{suggest_fix} & \uistr{Add a refinement level near the wing trailing edge (level 5 $\rightarrow$ 6).} \\
+\code{run_mesh_sequence}, \file{decomposeParDict} write failed & \uistr{could not write decomposeParDict: \{e\}} (the whole \code{log_text}; \code{stage_failed = Some(DecomposePar)}) \src{crates/meshing/src/runner.rs:84} \\
+\code{run_mesh_sequence}, log line & \uistr{Running snappyHexMesh in parallel on \{num\_cores\} processes} (informational, at the start of the \cli{snappyHexMesh} section) \src{crates/meshing/src/runner.rs:105} \\
+\code{first_layer_thickness_m} & \code{YPlusError::NonPositiveInput} (no text) \\
+\code{yplus::CF_FORMULA_STATEMENT} & \uistr{Uses the flat-plate skin-friction estimate Cf = 0.026 Re\textasciicircum{}(-1/7).} (informational) \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\code{run_mesh_sequence} produces no message text; failures are reported through
-\code{stage_failed}. In the application, a \code{write_case} error is shown as
+Apart from those two log lines, \code{run_mesh_sequence} produces no message text; failures are
+reported through \code{stage_failed}. In the application, a \code{write_case} error is shown as
 \uistr{Could not start meshing: the case files could not be written.} followed by the error and
 \uistr{Check the project folder is writable and try again.}
-(\file{crates/app/src/screens/mesh_workspace.rs}).
+\src{crates/app/src/screens/mesh_workspace.rs:139}. A failed stage, including
+\code{DecomposePar} for a \file{decomposeParDict} write failure, is shown as
+\uistr{Mesh generation failed: \{program\} exited with an error.} with
+\code{program = stage.program()} \src{crates/app/src/screens/mesh_workspace.rs:229}; for a
+\file{decomposeParDict} write failure that text is misleading, because \cli{decomposePar} never
+ran. The application maps \code{YPlusError::NonPositiveInput} to
+\uistr{Every value must be greater than 0.} \src{crates/app/src/screens/mesh_workspace.rs:291}.
 
 % ---------------------------------------------------------------------
 \section{Usage examples}\label{sec:crate-meshing:examples}
@@ -754,7 +1034,8 @@ fn mesh(mesh: &TriangleMesh, patches: &PatchSet) -> std::io::Result<()> {
 
     let mut backend = Wsl2Bridge::new();
     let cancelled = AtomicBool::new(false); // set from another thread to cancel
-    let outcome = run_mesh_sequence(&mut backend, "Ubuntu", case_dir, &cancelled);
+    let num_cores = wsl2_bridge::detected_default_core_count(); // logical cores - 1, min 1
+    let outcome = run_mesh_sequence(&mut backend, "Ubuntu", case_dir, num_cores, &cancelled);
 
     if outcome.cancelled {
         println!("cancelled");
@@ -763,6 +1044,9 @@ fn mesh(mesh: &TriangleMesh, patches: &PatchSet) -> std::io::Result<()> {
     } else {
         for c in &outcome.checks {
             println!("{}: {} (limit {}) passed={}", c.name, c.value, c.limit, c.passed);
+        }
+        for row in &outcome.layer_coverage {
+            println!("{}: {:.1}% full layer coverage", row.patch, row.percent);
         }
         if let Some(fix) = suggest_fix(&outcome.checks) {
             println!("suggested: {}", fix.remedy);
@@ -773,7 +1057,26 @@ fn mesh(mesh: &TriangleMesh, patches: &PatchSet) -> std::io::Result<()> {
 \end{rustcode}
 
 In tests, replace \code{Wsl2Bridge::new()} with \code{stub_backend::StubBackend::new()} and its
-builders (\code{with_exit_code}, \code{with_delay_polls}, \code{forced_unreachable}).
+builders (\code{with_exit_code}, \code{with_delay_polls}, \code{forced_unreachable},
+\code{with_output}, \code{with_simulated_decomposition}). Because \code{run_mesh_sequence} now
+writes \file{system/decomposeParDict} into \code{case_dir} before anything else, tests must pass
+a writable directory; the runner tests use a unique directory under the system temp folder
+instead of the former \file{/tmp/case}.
+
+The $y^+$ calculator is a pure function:
+\begin{rustcode}
+use meshing::yplus::{first_layer_thickness_m, YPlusInputs, CF_FORMULA_STATEMENT};
+
+let y1 = first_layer_thickness_m(&YPlusInputs {
+    freestream_speed_mps: 50.0,
+    reference_length_m: 1.0,
+    density_kg_m3: 1.225,
+    kinematic_viscosity_m2s: 1.5e-5,
+    target_y_plus: 1.0,
+})
+.expect("inputs are positive"); // Err(YPlusError::NonPositiveInput) if any input <= 0
+println!("{CF_FORMULA_STATEMENT} First-layer thickness: {y1:.3e} m"); // 7.69e-6 m
+\end{rustcode}
 
 % ---------------------------------------------------------------------
 \section{Tests}\label{sec:crate-meshing:tests}
@@ -795,9 +1098,16 @@ case\_writer & \code{test_write_case_produces_expected_dict_content} & Cell coun
 case\_writer & \code{test_write_case_rejects_patch_name_with_dict_injection_characters} & Injection name rejected; no snappyHexMeshDict written \\
 case\_writer & \code{test_is_valid_openfoam_word} & Word rule (\cref{tab:crate-meshing:word}) \\
 runner & \code{test_log_from_stage_drops_earlier_stages} & \tor{TOR-02-8ZWRzWX}: slice starts at the marker \\
-runner & \code{test_successful_run_has_no_failed_stage} & \tor{TOR-02-yyvFKQN}: exit 0 everywhere \\
+runner & \code{test_successful_run_has_no_failed_stage} & \tor{TOR-02-yyvFKQN}: exit 0 in all five stages (\code{num_cores} 1) \\
 runner & \code{test_unreachable_backend_reports_blockmesh_as_failed_stage} & \tor{TOR-02-8ZWRzWX}: start failure names blockMesh \\
 runner & \code{test_cancelled_flag_stops_the_run} & \tor{TOR-02-eWkXWt8}: cancelled, no failed stage \\
+runner & \code{test_parallel_mesh_decomposes_runs_parallel_and_reconstructs} & \tor{TOR-02-beIdTso}: with 4 cores, \file{processor0}--\file{processor3} and \file{constant/polyMesh} exist (fabricated by the stub), the log names 4 processes, the started programs are exactly \code{blockMesh}, \code{decomposePar}, \code{mpirun}, \code{reconstructParMesh}, \code{checkMesh}, and \file{decomposeParDict} contains \code{numberOfSubdomains 4;} \\
+runner & \code{test_layer_coverage_rows_are_parsed_from_the_log} & \tor{TOR-02-5cX7LFj}: two layer lines give two rows with exact percentages \\
+layer\_coverage & \code{test_parse_layer_addition_log_extracts_named_patch_rows} & \tor{TOR-02-5cX7LFj}: \code{wing} 97.3, \code{fuselage} 88.1 \\
+layer\_coverage & \code{test_parse_layer_addition_log_skips_unrelated_lines} & Non-matching lines (including \code{Some other diagnostic: 12}) skipped \\
+yplus & \code{test_first_layer_thickness_matches_tor_example} & \tor{TOR-02-Ioz8qju}: within 1\,\% of \SI{7.69e-6}{\metre} \\
+yplus & \code{test_formula_statement_names_cf_formula} & \tor{TOR-02-Ioz8qju}: statement contains \code{Cf = 0.026 Re^(-1/7)} \\
+yplus & \code{test_non_positive_inputs_are_rejected} & Zero speed, negative viscosity, zero $y^+$ give \code{NonPositiveInput} \\
 quality\_parser & \code{test_parse_checkmesh_output_matches_wireframe_example} & \tor{TOR-02-O3QQncJ}: 4 rows, 3 failed, range passes \\
 quality\_parser & \code{test_parse_checkmesh_output_extracts_failed_cells_per_check} & \tor{TOR-02-Yo3vqyT}: per-check cell lists \\
 suggested\_fix & \code{test_known_failure_pattern_names_documented_remedy} & \tor{TOR-02-tJ0k0k0} \\
@@ -805,24 +1115,51 @@ suggested\_fix & \code{test_unmatched_pattern_returns_none} & Other patterns giv
 \bottomrule
 \end{longtable}
 
-Not covered: a failing exit code from a later stage, \code{try_wait} errors, the exact text of
-the generated dictionaries, and real \OF{} acceptance (validation gate).
+Not covered: a failing exit code from a later stage (including \code{DecomposePar} and
+\code{ReconstructParMesh}), a \file{decomposeParDict} write failure, \code{try_wait} errors,
+non-finite $y^+$ inputs, a zero or negative density or reference length (only speed, viscosity
+and $y^+$ are exercised), the exact text of the generated dictionaries, and real \OF{} acceptance
+of the parallel sequence and of the layer-coverage line shape (validation gate). The parallel test
+asserts that processor directories exist after the run, not at the moment \cli{snappyHexMesh}
+starts; the start order is asserted separately through \code{programs_started}.
 
 % ---------------------------------------------------------------------
 \section{Known limitations}\label{sec:crate-meshing:limits}
 
+All items below were re-checked against \code{d42498d}; \file{case_writer.rs},
+\file{quality_parser.rs} and \file{suggested_fix.rs} are unchanged since \code{6b1e62e}.
 \begin{itemize}
-  \item \textbf{Fixed resolution}: $20^3$ background cells, surface level \code{(0 0)}, no layers.
+  \item \textbf{Fixed resolution}: $20^3$ background cells, surface level \code{(0 0)}, no layers
+    \src{crates/meshing/src/case_writer.rs:148}.
   \item \textbf{Refinement boxes have no effect} (not referenced in \code{refinementRegions}).
   \item \textbf{Named patches are not mapped to surface regions}: face indices are ignored and the
     STL is one solid.
   \item \textbf{No \texttt{locationInMesh}} and no top-level step switches in
-    \file{snappyHexMeshDict}.
+    \file{snappyHexMeshDict}. The material point checked by the Mesh Workspace is not written to
+    the dictionary, so the check gates a value \cli{snappyHexMesh} never receives.
   \item \textbf{Windows path passed as} \cli{-case}: \code{run_mesh_sequence} passes
-    \code{case_dir.to_string_lossy()} unchanged. No Windows-to-WSL path translation is done in
-    this crate or in \code{Wsl2Bridge::start}.
+    \code{case_dir.to_string_lossy()} unchanged, now also to \cli{mpirun}. No Windows-to-WSL path
+    translation is done in this crate or in \code{Wsl2Bridge::start}.
   \item \textbf{Quality parsing runs over the whole combined log}, not only the \cli{checkMesh}
-    section, and only recognises the post-processed line shape.
+    section, and only recognises the post-processed line shape. The same holds for layer-coverage
+    parsing.
+  \item \textbf{Layer coverage cannot be non-empty from a real run}: no layers are requested, and
+    the parsed line shape is not \cli{snappyHexMesh}'s native table
+    (\cref{sec:crate-meshing:layers}).
+  \item \textbf{Parallel sequence not validated}: the \cli{mpirun}, \cli{decomposePar} and
+    \cli{reconstructParMesh} invocations are checked only against the stub backend. Points the
+    validation gate has to settle include: \cli{snappyHexMesh} is run without \cli{-overwrite},
+    so it writes its steps to new time directories; \cli{reconstructParMesh} is run without
+    \cli{-constant} or \cli{-latestTime}; and \cli{checkMesh} is run without a time selector.
+    Which mesh \cli{checkMesh} then reads has not been confirmed.
+  \item \textbf{Silent clamp of the core count}: \code{num_cores = 0} becomes 1 without an error
+    \src{crates/meshing/src/runner.rs:80}, and there is no upper bound in this crate (the
+    application's field allows 1--256).
+  \item \textbf{Misleading stage for a dictionary-write failure}: a \file{decomposeParDict} I/O
+    error is reported as \code{stage_failed = Some(DecomposePar)}, which the application shows as
+    \cli{decomposePar} having exited with an error.
+  \item \textbf{$y^+$ inputs are raw \code{f64}} with units only in field names; non-finite
+    inputs are not rejected; density has no effect on the result.
   \item \textbf{Backend error detail is discarded}: a start failure only sets \code{stage_failed}.
   \item \textbf{Single remedy rule} in \code{suggest_fix}.
   \item \textbf{Non-atomic writes} in \code{write_case}.
@@ -852,10 +1189,12 @@ Source file & Pub items & Section \\
 Source file & Pub items & Section \\
 \midrule
 \endhead
-\file{Cargo.toml} & dependencies & \cref{sec:crate-meshing:deps} \\
-\file{src/lib.rs} & \code{mod case_writer}, \code{mod quality_parser}, \code{mod runner}, \code{mod suggested_fix} & \cref{sec:crate-meshing:purpose} \\
+\file{Cargo.toml} & dependencies (including \crate{case-writer}) & \cref{sec:crate-meshing:deps} \\
+\file{src/lib.rs} & \code{mod case_writer}, \code{mod layer_coverage}, \code{mod quality_parser}, \code{mod runner}, \code{mod suggested_fix}, \code{mod yplus} & \cref{sec:crate-meshing:purpose} \\
 \file{src/case_writer.rs} & \code{is_valid_openfoam_word}, \code{write_case} & \cref{sec:crate-meshing:case-writer} \\
-\file{src/runner.rs} & \code{MeshStage} (\code{BlockMesh}, \code{SnappyHexMesh}, \code{CheckMesh}), \code{MeshStage::program}, \code{log_from_stage}, \code{MeshRunOutcome} (\code{stage_failed}, \code{log_text}, \code{checks}, \code{cancelled}), \code{run_mesh_sequence} & \cref{sec:crate-meshing:runner} \\
+\file{src/runner.rs} & \code{MeshStage} (\code{BlockMesh}, \code{DecomposePar}, \code{SnappyHexMesh}, \code{ReconstructParMesh}, \code{CheckMesh}), \code{MeshStage::program}, \code{log_from_stage}, \code{MeshRunOutcome} (\code{stage_failed}, \code{log_text}, \code{checks}, \code{layer_coverage}, \code{cancelled}), \code{run_mesh_sequence} & \cref{sec:crate-meshing:runner} \\
+\file{src/layer_coverage.rs} & \code{LayerCoverage} (\code{patch}, \code{percent}), \code{parse_layer_addition_log} & \cref{sec:crate-meshing:layers} \\
+\file{src/yplus.rs} & \code{CF_FORMULA_STATEMENT}, \code{YPlusInputs} (\code{freestream_speed_mps}, \code{reference_length_m}, \code{density_kg_m3}, \code{kinematic_viscosity_m2s}, \code{target_y_plus}), \code{YPlusError} (\code{NonPositiveInput}), \code{first_layer_thickness_m} & \cref{sec:crate-meshing:yplus} \\
 \file{src/quality_parser.rs} & \code{QualityCheck} (\code{name}, \code{value}, \code{limit}, \code{passed}, \code{failed_cells}), \code{parse_checkmesh_output} & \cref{sec:crate-meshing:quality} \\
 \file{src/suggested_fix.rs} & \code{SuggestedFix} (\code{remedy}), \code{suggest_fix} & \cref{sec:crate-meshing:fix} \\
 \bottomrule

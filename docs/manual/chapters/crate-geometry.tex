@@ -3,11 +3,16 @@
 
 The \crate{geometry} crate is the pure-Rust surface-geometry core of \SF{}. It provides STL
 import and export, the shared triangle-mesh type, the watertight (open-edge-loop) check, hole
-repair, named patches with box-select, and domain and refinement box sizing. Its source is
-\file{crates/geometry/} (workspace version 0.1.0, Rust edition 2021).
+repair, a voxel-grid surface wrap for surfaces that repair cannot close, named patches with
+box-select, domain and refinement box sizing, and the material-point placement check that gates
+meshing. Its source is \file{crates/geometry/} (workspace version 0.1.0, Rust edition 2021).
+Documented as of \file{develop} at commit \code{d42498d}. The surface wrap (\file{src/wrap.rs})
+and the material-point check (the second half of \file{src/domain.rs}) arrived with Epic cWg5k62
+(PR \#24).
 
 The mathematics behind the algorithms in this chapter (signed volume, centroid, open-edge
-condition, fan triangulation, welding tolerance) is collected in \cref{ch:theory}.
+condition, fan triangulation, welding tolerance, point-to-surface distance, voxel wrap,
+ray-casting parity) is collected in \cref{ch:theory}.
 
 % ---------------------------------------------------------------------
 \section{Purpose and position in the pipeline}\label{sec:crate-geometry:purpose}
@@ -21,7 +26,7 @@ no STEP parser \src{crates/geometry/src/stl.rs:221}.
 \centering
 \begin{tikzpicture}[node distance=9mm and 12mm]
   \node[sfbox] (file) {STL file\\(ASCII or binary)};
-  \node[sfbox,right=of file,line width=1.2pt,fill=sfAccent!10] (geo) {\crate{geometry}\\parse, check, repair,\\patches, boxes};
+  \node[sfbox,right=of file,line width=1.2pt,fill=sfAccent!10] (geo) {\crate{geometry}\\parse, check, repair,\\wrap, patches, boxes,\\material point};
   \node[sfbox,right=of geo] (mesh) {\crate{meshing}\\blockMesh, snappyHexMesh,\\checkMesh};
   \node[sfbox,below=of mesh] (cw) {\crate{case-writer}\\fvSchemes, fvSolution,\\0/ fields};
   \node[sfbox,left=of cw] (run) {\crate{run-control}\\simpleFoam};
@@ -39,8 +44,9 @@ no STEP parser \src{crates/geometry/src/stl.rs:221}.
 \label{fig:crate-geometry:pipeline}
 \end{figure}
 
-The crate root \src{crates/geometry/src/lib.rs:1} declares six public modules: \code{domain},
-\code{mesh}, \code{patch}, \code{repair}, \code{stl} and \code{watertight}. Nothing is
+The crate root \src{crates/geometry/src/lib.rs:1} declares seven public modules: \code{domain},
+\code{mesh}, \code{patch}, \code{repair}, \code{stl}, \code{watertight} and \code{wrap}
+\src{crates/geometry/src/lib.rs:7}. Nothing is
 re-exported at the crate root, so every item is addressed by module path, for example
 \code{geometry::stl::parse}.
 
@@ -93,7 +99,7 @@ Dependent & Items used \\
 \midrule
 \crate{meshing} & \code{domain::DomainBox}, \code{domain::RefinementBox}, \code{mesh::TriangleMesh}, \code{mesh::BoundingBox}, \code{patch::PatchSet}, \code{stl::write} \\
 \crate{case-writer} & \code{patch::PatchSet} (to seed one boundary-condition role per patch) \\
-\crate{app} & \code{stl::parse_cancelable}, \code{stl::is_supported_extension}, \code{stl::StlError}, \code{watertight::open_edge_loops}, \code{repair::repair}, \code{repair::RepairReport}, \code{patch::faces_in_box}, \code{patch::PatchSet}, \code{domain::*}, \code{mesh::TriangleMesh} (Geometry and Mesh Workspaces, viewport, project state) \\
+\crate{app} & \code{stl::parse_cancelable}, \code{stl::is_supported_extension}, \code{stl::StlError}, \code{watertight::open_edge_loops}, \code{repair::repair}, \code{repair::RepairReport}, \code{wrap::wrap_surface}, \code{wrap::WrapReport}, \code{wrap::WrapError}, \code{patch::faces_in_box}, \code{patch::PatchSet}, \code{domain::*} (including \code{DomainBox::world_bounds}, \code{check_material_point} and \code{MaterialPointProblem}), \code{mesh::TriangleMesh} (Geometry and Mesh Workspaces, viewport, project state) \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -707,7 +713,8 @@ Cost $O(T)$; there is no spatial index.
 \section{Module domain}\label{sec:crate-geometry:domain}\index{domain box}
 
 Source: \file{crates/geometry/src/domain.rs}. The domain box sized in chord multiples
-(\tor{TOR-01-Mni3Uff}) and a refinement box sized from the mesh (\tor{TOR-01-uyJdbzz}).
+(\tor{TOR-01-Mni3Uff}), a refinement box sized from the mesh (\tor{TOR-01-uyJdbzz}), the domain
+box's world-space corners, and the material-point placement check (\tor{TOR-02-LHT4CV6}).
 
 \begin{rustcode}
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -751,11 +758,381 @@ A refinement box is an axis-aligned box given as centre plus half-extents in mod
 (\code{center = bbox.center()}, \code{half_extents = bbox.half_extents()}), with no padding. For an
 empty mesh the values are non-finite.
 
+\subsection{Domain world bounds}\label{sec:crate-geometry:world-bounds}
+
+\begin{rustcode}
+impl DomainBox {
+    pub fn world_bounds(&self, mesh: &TriangleMesh) -> ([f32; 3], [f32; 3])
+}
+\end{rustcode}
+\src{crates/geometry/src/domain.rs:43}
+
+Returns the $(\min,\max)$ corners of the background domain box around \code{mesh}, in model
+units. It computes the bounding box, takes the chord $c$ as \code{bbox.extent(0)}, calls
+\code{dimensions(c)} to get $(u,d)$, narrows both to \code{f32}, and returns
+\begin{align*}
+  \min &= (x^B_{\min}-u,\ y^B_{\min}-u,\ z^B_{\min}-u), &
+  \max &= (x^B_{\max}+d,\ y^B_{\max}+u,\ z^B_{\max}+u),
+\end{align*}
+which is \cref{eq:theory:domain-box}. The doc comment states the formula deliberately mirrors
+\code{meshing::case_writer::block_mesh_dict_text} \src{crates/meshing/src/case_writer.rs:105}, so
+the material-point check tests the same box that \cli{blockMesh} builds. The two are written
+independently (one in \code{f32} here, one in \code{f64} in \crate{meshing}); nothing but this
+comment and \code{test_world_bounds_applies_chord_margins} keeps them in step. Cost $O(V)$. No
+validation: a negative chord multiple gives an inverted box, and an empty mesh gives non-finite
+corners.
+
+\subsection{Material-point check}\label{sec:crate-geometry:material-point}\index{material point}
+
+The \emph{material point} is a point the user places in the fluid region. \cli{snappyHexMesh}
+keeps the mesh region that contains it. Requirement \tor{TOR-02-LHT4CV6} says meshing must be
+blocked, with no mesher process started, when the point is inside the geometry or outside the
+domain. This module supplies the geometric tests; the Mesh Workspace turns the result into an
+error banner (\cref{ch:crate-app}).
+
+\begin{rustcode}
+pub fn point_in_box(point: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool
+pub fn point_in_mesh(point: [f32; 3], mesh: &TriangleMesh) -> bool
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialPointProblem {
+    /// The material point is inside the (closed) geometry -- meshing would fill the wrong
+    /// region.
+    InsideGeometry,
+    /// The material point falls outside the domain box.
+    OutsideDomain,
+}
+
+pub fn check_material_point(
+    point: [f32; 3],
+    mesh: &TriangleMesh,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+) -> Option<MaterialPointProblem>
+\end{rustcode}
+\src{crates/geometry/src/domain.rs:63} \src{crates/geometry/src/domain.rs:121}
+\src{crates/geometry/src/domain.rs:138} \src{crates/geometry/src/domain.rs:148}
+
+\begin{table}[htbp]
+\centering
+\caption{Public material-point items of the domain module.}
+\label{tab:crate-geometry:material-point}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Item & Behaviour \\
+\midrule
+\code{point_in_box} & \code{true} when $\min_k \le p_k \le \max_k$ on all three axes
+  (\cref{eq:theory:point-in-box}). Bounds are \emph{inclusive}: a point on a face of the box
+  counts as inside. The doc comment says ``strictly within'' and then ``(inclusive)''; the code
+  is inclusive. A NaN coordinate fails every comparison, so it is reported as outside. $O(1)$. \\
+\code{point_in_mesh} & Ray-casting parity test (\cref{alg:crate-geometry:ray-parity}). Returns
+  \code{true} when the ray from \code{point} crosses the surface an odd number of times. Only
+  meaningful for a closed mesh. $O(T)$. Panics on an out-of-range triangle index. \\
+\code{MaterialPointProblem} & What is wrong with the point. Not serde-serialisable and has no
+  \code{Display}; the user-facing text lives in \crate{app}. \\
+\code{check_material_point} & Returns \code{Some(InsideGeometry)} if \code{point_in_mesh}, else
+  \code{Some(OutsideDomain)} if not \code{point_in_box}, else \code{None}. The order follows the
+  requirement's scenarios: a point that is both inside the geometry and outside the domain (only
+  possible for a degenerate domain) reports \code{InsideGeometry}. $O(T)$. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{algo}[Point in closed surface by ray-casting parity, \code{point_in_mesh}]\label{alg:crate-geometry:ray-parity}
+\src{crates/geometry/src/domain.rs:121}
+\begin{enumerate}
+  \item Widen \code{point} to \code{f64} as the ray origin $\vect p$. Fix the direction
+    $\vect r = (1,\ 10^{-3},\ 10^{-4})$. It is not normalised and is tilted slightly off every
+    grid axis so that, for the common axis-aligned test fixture, the ray does not run exactly
+    along a triangle edge or through a vertex.
+  \item For every triangle, widen its three vertices to \code{f64} and run the private
+    \code{ray_triangle_intersect} (M\"oller--Trumbore, \cref{eq:theory:moller-trumbore},
+    \src{crates/geometry/src/domain.rs:84}). It returns no hit when the determinant satisfies
+    $\abs{a} < 10^{-9}$ (ray parallel to the triangle's plane), when the first barycentric
+    coordinate is outside $[0,1]$, when the second is negative or the two sum above $1$, or when
+    the ray parameter satisfies $t \le 10^{-9}$ (hit behind or at the origin).
+  \item Count the hits $n$ in a \code{u32}. Return $n \bmod 2 = 1$
+    (\cref{eq:theory:ray-parity}).
+\end{enumerate}
+\end{algo}
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.31\linewidth}\centering
+\begin{tikzpicture}[scale=0.9]
+  \draw[thick,fill=black!10] (0,0) -- (2.4,0.2) -- (2.6,1.8) -- (0.3,2.0) -- cycle;
+  \fill[sfAccent] (1.0,1.0) circle (2pt);
+  \draw[sfarrow] (1.0,1.0) -- (3.4,1.12);
+  \fill[sfWarn] (2.53,1.08) circle (1.5pt);
+  \node[sfnote,below] at (1.3,-0.1) {$n=1$: inside};
+\end{tikzpicture}
+\caption{Odd count: inside.}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.31\linewidth}\centering
+\begin{tikzpicture}[scale=0.9]
+  \draw[thick,fill=black!10] (0.8,0) -- (2.4,0.2) -- (2.6,1.8) -- (0.9,2.0) -- cycle;
+  \fill[sfAccent] (0.1,1.0) circle (2pt);
+  \draw[sfarrow] (0.1,1.0) -- (3.4,1.16);
+  \fill[sfWarn] (0.86,1.04) circle (1.5pt);
+  \fill[sfWarn] (2.53,1.12) circle (1.5pt);
+  \node[sfnote,below] at (1.6,-0.1) {$n=2$: outside};
+\end{tikzpicture}
+\caption{Even count: outside.}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.31\linewidth}\centering
+\begin{tikzpicture}[scale=0.9]
+  \draw[thick,fill=black!10,even odd rule] (0,0) rectangle (2.8,2.0) (0.4,0.4) rectangle (2.4,1.6);
+  \fill[sfAccent] (1.2,1.0) circle (2pt);
+  \draw[sfarrow] (1.2,1.0) -- (3.4,1.1);
+  \fill[sfWarn] (2.4,1.05) circle (1.5pt);
+  \fill[sfWarn] (2.8,1.07) circle (1.5pt);
+  \node[sfnote,below] at (1.4,-0.1) {hollow shell: $n=2$};
+\end{tikzpicture}
+\caption{Point in the cavity of a wrapped shell: reported outside.}
+\end{subfigure}
+\caption{Ray-casting parity (\cref{alg:crate-geometry:ray-parity}) in a 2D cross-section. Dots
+mark crossings. Panel (c) is the shape a surface wrap produces around a closed body
+(\cref{sec:crate-geometry:wrap}).}
+\label{fig:crate-geometry:ray-parity}
+\end{figure}
+
+\paragraph{Limitations of the parity test.}
+\begin{itemize}
+  \item \textbf{Closed surface assumed.} For an open mesh (one that still has open-edge loops)
+    the parity has no geometric meaning; the doc comment states the precondition that repair or
+    wrap has closed the surface first. Nothing checks it, and the Mesh Workspace calls the test
+    on whatever mesh is imported.
+  \item \textbf{Edge and vertex hits.} The barycentric tests are inclusive at both ends
+    ($0 \le u \le 1$, $v \ge 0$, $u+v \le 1$). A ray that passes exactly through an edge shared
+    by two triangles is counted twice, and one through a vertex is counted once per incident
+    triangle, which flips the parity. The jittered direction makes this unlikely, not
+    impossible.
+  \item \textbf{Absolute tolerances.} Both $10^{-9}$ thresholds are absolute, not scaled to the
+    mesh. The determinant $a$ scales with the square of the edge length, so a triangle with edges
+    shorter than about $3\times10^{-5}$ model units (for example a fine STL authored in metres) is
+    treated as parallel and its crossing is missed. A point within $10^{-9}$ of the surface along
+    the ray is not counted as crossing it.
+  \item \textbf{Hollow shells.} A surface produced by \code{wrap_surface} around a closed body is
+    a shell with an inner cavity (\cref{sec:crate-geometry:wrap}). A point in that cavity, which is
+    inside the original body, sees two crossings and is reported outside, so
+    \code{check_material_point} returns \code{None} for it
+    (\cref{fig:crate-geometry:ray-parity}(c)). This follows from the code; no test covers it.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\section{Module wrap}\label{sec:crate-geometry:wrap}\index{surface wrap}\index{wrap|see{surface wrap}}
+
+Source: \file{crates/geometry/src/wrap.rs}. Replaces a surface that repair cannot close with a
+new surface that is watertight by construction, built from a voxel grid at the user's wrap
+resolution, and reports the largest distance of the new surface from the original
+(\tor{TOR-01-gjbVCHn}, \tor{TOR-01-15Ha9W0}). The input mesh is never mutated; the caller
+decides whether to replace its geometry with the result.
+
+\subsection{WrapError and WrapReport}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapError {
+    /// TOR-01-15Ha9W0: `resolution` was zero or negative.
+    NonPositiveResolution,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WrapReport {
+    pub largest_deviation: f64,
+    pub remaining_open_loops: usize,
+}
+\end{rustcode}
+\src{crates/geometry/src/wrap.rs:24} \src{crates/geometry/src/wrap.rs:30}
+
+\begin{description}[style=nextline]
+  \item[\code{WrapError::NonPositiveResolution}] Returned when \code{resolution} is zero,
+    negative or NaN. It is the only variant. \code{WrapError} implements neither \code{Display}
+    nor \code{std::error::Error} and is not serde-serialisable; the user-facing text
+    \uistr{Enter a wrap resolution greater than 0 mm.} lives in \crate{app}.
+  \item[\code{largest_deviation}] The largest distance, in model units, from any vertex of the
+    wrapped surface to the nearest triangle of the original mesh
+    (\cref{eq:theory:wrap-deviation}). It is $0$ when the wrapped surface has no vertices.
+  \item[\code{remaining_open_loops}] \code{watertight::open_edge_loops(&wrapped).len()},
+    recomputed after wrapping rather than assumed, so a caller never relies on an unchecked
+    claim.
+\end{description}
+
+\subsection{point\_to\_mesh\_distance}
+
+\begin{rustcode}
+pub fn point_to_mesh_distance(p: [f32; 3], mesh: &TriangleMesh) -> f64
+\end{rustcode}
+\src{crates/geometry/src/wrap.rs:112}
+The unsigned Euclidean distance from \code{p} to the closest point of any triangle of \code{mesh}
+(\cref{eq:theory:point-surface-distance}), computed in \code{f64}. It is a brute-force minimum
+over all triangles, $O(T)$, with no spatial index. For a mesh with no triangles it returns
+$+\infty$. Panics on an out-of-range triangle index.
+
+The per-triangle distance is the private \code{point_to_triangle_distance}
+\src{crates/geometry/src/wrap.rs:43}, the standard closest-point-on-triangle construction. It
+classifies $\vect p$ against the Voronoi regions of the triangle $(\vect a,\vect b,\vect c)$ using
+the dot products $d_1 \ldots d_6$ of $\vect p - \vect a$, $\vect p - \vect b$ and
+$\vect p - \vect c$ with the edges $\vect b-\vect a$ and $\vect c-\vect a$, and returns the distance
+to the closest vertex (regions $a$, $b$, $c$), the closest point on an edge (regions $ab$, $ac$,
+$bc$), or the orthogonal projection onto the plane (interior). A degenerate (zero-area) triangle
+reaches the interior branch with a zero denominator only if no vertex or edge region matched
+first; this case is not tested.
+
+\subsection{wrap\_surface}
+
+\begin{rustcode}
+pub fn wrap_surface(
+    mesh: &TriangleMesh,
+    resolution: f64,
+) -> Result<(TriangleMesh, WrapReport), WrapError>
+\end{rustcode}
+\src{crates/geometry/src/wrap.rs:131}
+
+\code{resolution} is the voxel edge length $h$ in model units. The function returns the wrapped
+surface and its report, or \code{Err(NonPositiveResolution)} before doing any work.
+
+\begin{algo}[Voxel wrap, \code{wrap_surface}]\label{alg:crate-geometry:wrap}
+\src{crates/geometry/src/wrap.rs:131}
+\begin{enumerate}
+  \item \textbf{Validate.} If $h \le 0$ or $h$ is NaN, return
+    \code{Err(WrapError::NonPositiveResolution)}. Infinite $h$ is accepted.
+  \item \textbf{Grid.} Take the bounding box of \code{mesh}. The grid origin is the box minimum
+    moved out by one cell, $\vect o = \vect b_{\min} - h(1,1,1)$; the covered extent on axis $k$ is
+    $e_k + 2h$, where $e_k$ is the bounding-box extent. The number of grid \emph{corners} on axis
+    $k$ is $N_k = \lceil (e_k+2h)/h \rceil + 1$, and corner $(i,j,k)$ sits at
+    $\vect o + h\,(i,j,k)$, narrowed to \code{f32} (\cref{eq:theory:wrap-grid}). The one-cell
+    margin gives the shell room to close around the mesh's extremities.
+  \item \textbf{Corner distances.} The distance from each corner to the original mesh
+    (\code{point_to_mesh_distance}) is computed lazily and memoised in a
+    \code{HashMap<(i32, i32, i32), f64>}.
+  \item \textbf{Occupancy.} A cell is \emph{occupied} when \emph{all eight} of its corners are
+    within $h$ of the original surface (distance $\le h$, \cref{eq:theory:wrap-occupancy}).
+    Occupancy is memoised in a second hash map. Requiring every corner, rather than the cell
+    centre, bounds every emitted vertex's deviation by $h$ with no extra slack term.
+  \item \textbf{Boundary faces.} For every cell $(i,j,k)$ with $0 \le i < N_x-1$ (and likewise in
+    $j$, $k$) that is occupied, look at its six face neighbours. A neighbour outside the corner
+    range $[0,N_k)$ counts as unoccupied. For each unoccupied neighbour, emit the shared square
+    face as two triangles $(q_0,q_1,q_2)$ and $(q_0,q_2,q_3)$, with corners listed in a fixed
+    order per direction so that every face's normal points out of the occupied set (checked by
+    hand for all six directions).
+  \item \textbf{Weld.} Each face corner is mapped to a vertex index through a
+    \code{HashMap<(i32, i32, i32), u32>} keyed on its grid index, so adjacent faces share
+    vertices exactly (no floating-point comparison).
+  \item \textbf{Report.} \code{largest_deviation} is the maximum of
+    \code{point_to_mesh_distance} over all emitted vertices (folded from $0$);
+    \code{remaining_open_loops} is \code{open_edge_loops(&wrapped).len()}.
+\end{enumerate}
+\end{algo}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=7mm,y=7mm]
+  % occupied band
+  \fill[sfAccent!18] (0,2) rectangle (9,3);
+  % grid
+  \draw[black!25] (0,0) grid (9,5);
+  % original surface: two segments with a small gap
+  \draw[very thick,black] (0.5,2.5) -- (4.3,2.5);
+  \draw[very thick,black] (4.7,2.5) -- (8.5,2.5);
+  % wrapped boundary
+  \draw[sfAccent,line width=1.6pt] (0,2) rectangle (9,3);
+  % annotations
+  \draw[<->] (9.3,2) -- node[right,sfnote]{$h$} (9.3,3);
+  \node[sfnote,above] at (4.5,2.55) {gap $<h$};
+  \draw[sfdash] (4.3,2.5) -- (4.3,3.6); \draw[sfdash] (4.7,2.5) -- (4.7,3.6);
+  \fill[sfWarn] (2,3) circle (2pt);
+  \node[sfnote,above] at (2,3.05) {corner, distance $\tfrac12 h \le h$};
+  \fill[black!50] (2,1) circle (2pt);
+  \node[sfnote,below] at (2,0.95) {corner, distance $\tfrac32 h > h$};
+  \node[sfnote,anchor=west] at (0,-0.6) {shaded: occupied cells (all corners within $h$);
+    blue outline: wrapped surface};
+\end{tikzpicture}
+\caption{Voxel wrap (\cref{alg:crate-geometry:wrap}) in a 2D cross-section, schematic. The open
+surface (black) has a gap narrower than $h$. Only cells whose every corner lies within $h$ of the
+surface are occupied, so the band bridges the gap, and the boundary of the occupied set is a
+closed outline.}
+\label{fig:crate-geometry:wrap}
+\end{figure}
+
+\paragraph{Guarantees.}
+\begin{itemize}
+  \item \textbf{Deviation bound.} Every emitted vertex is a corner of an occupied cell, so its
+    distance to the original surface is at most $h$, and \code{largest_deviation} $\le h$
+    (\cref{eq:theory:wrap-deviation}). This bound is one-sided:
+    it measures the wrapped surface's distance from the original, not the original's distance
+    from the wrapped surface, and only at vertices, not across the faces.
+  \item \textbf{No open edges.} The output is the boundary of a union of cubes, with corners
+    welded by grid index. Every emitted edge is shared by an even number (2 or 4) of emitted
+    faces, so \code{open_edge_loops} finds no edge used exactly once and
+    \code{remaining_open_loops} is $0$ for every input. Where two occupied cells touch only along
+    an edge, that edge is used by four faces: the surface is then \emph{non-manifold} there. The
+    module comment's claim of ``a closed 2-manifold mesh regardless of the occupancy pattern'' is
+    therefore stronger than the code delivers; the watertight check
+    (\cref{eq:theory:watertight}) does not flag edges used more than twice.
+  \item \textbf{Gap bridging.} A gap narrower than about $h$ is bridged, because cells across it
+    still have every corner within $h$ of one side or the other. A much wider gap is not.
+\end{itemize}
+
+\paragraph{Shape of the result.} The occupied set is a band of cells hugging the surface on
+\emph{both} sides. For a closed body larger than a few cells, interior cells further than $h$ from
+the surface are unoccupied, so the wrapped surface is a \emph{shell}: an outer surface plus an
+inner cavity surface, roughly $h$ to $2h$ apart. All faces are axis-aligned, so curved surfaces
+become stair-stepped. The triangle count grows with the surface area divided by $h^2$.
+
+\paragraph{Empty result.} \code{wrap_surface} does not check that any cell was occupied. If none
+is, it returns \code{Ok} with an empty mesh, \code{largest_deviation = 0} and
+\code{remaining_open_loops = 0}. This happens for infinite $h$ (the corner count becomes
+$1$ per axis, so there are no cells) and, by the arithmetic of steps 2--4, for an $h$ much larger
+than the body: for a \num{4}-unit cube and $h=100$ no cell has all eight corners within $h$. A
+caller that trusts \code{remaining_open_loops = 0} as success then replaces the geometry with
+nothing. No test covers this.
+
+\paragraph{Cost.} The number of grid corners is $\prod_k N_k \approx \prod_k (e_k/h + 3)$, and each
+corner distance is $O(T)$. Corner distances are memoised but computed for \emph{every} cell
+corner, because the loop visits every cell. Time is therefore $O(T\,\prod_k N_k)$ and memory
+$O(\prod_k N_k)$ for the hash maps. A body \num{1000} units across wrapped at $h=1$ needs about
+$10^9$ corner evaluations, each against every triangle. The function is single-threaded and has
+no cancellation flag.
+
+% ---------------------------------------------------------------------
+\section{Units in the wrap and material-point code}\label{sec:crate-geometry:wrap-units}
+
+As everywhere in this crate, \code{resolution}, \code{largest_deviation}, the material point and
+the domain bounds are raw \code{f32}/\code{f64} model units. The application labels the wrap
+resolution field and the report in millimetres (\uistr{Wrap resolution (mm)}) but passes the
+typed number to \code{wrap_surface} unchanged, without converting by the project's length unit;
+see \cref{ch:crate-app}.
+
 % ---------------------------------------------------------------------
 \section{Error messages}\label{sec:crate-geometry:errors}
 
 All text this crate produces is carried by \code{StlError}. The displayed form prefixes
-\uistr{I/O error: } or \uistr{malformed STL: } to the payload.
+\uistr{I/O error: } or \uistr{malformed STL: } to the payload. The two newer error types,
+\code{WrapError} (\cref{sec:crate-geometry:wrap}) and \code{MaterialPointProblem}
+(\cref{sec:crate-geometry:material-point}), carry no text at all; \crate{app} maps them to the
+messages in \cref{tab:crate-geometry:app-texts}.
+
+\begin{table}[htbp]
+\centering
+\caption{Application text for the wrap and material-point results (defined in \crate{app}).}
+\label{tab:crate-geometry:app-texts}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Result & Text shown \\
+\midrule
+\code{WrapError::NonPositiveResolution}, or a resolution that does not parse as \code{f64} &
+  \uistr{Enter a wrap resolution greater than 0 mm.}
+  \src{crates/app/src/screens/geometry_workspace.rs:464} \\
+\code{MaterialPointProblem::InsideGeometry} & \uistr{Cannot mesh: the material point is inside
+  the geometry, so the wrong region would be meshed.} / \uistr{Move the material point into the
+  fluid region on the Geometry Workspace (S-01).} \src{crates/app/src/screens/mesh_workspace.rs:273} \\
+\code{MaterialPointProblem::OutsideDomain} & \uistr{Cannot mesh: the material point is outside
+  the domain.} / \uistr{Move the material point inside the domain box on the Geometry Workspace
+  (S-01).} \src{crates/app/src/screens/mesh_workspace.rs:279} \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 \begin{longtable}{@{}p{0.36\linewidth} l p{0.44\linewidth}@{}}
 \caption{StlError payloads, verbatim.}\label{tab:crate-geometry:errors}\\
@@ -837,6 +1214,36 @@ fn prepare(path: &Path) -> Result<(), StlError> {
 }
 \end{rustcode}
 
+Wrapping a surface that repair could not close, then checking a material point against the
+result:
+
+\begin{rustcode}
+use geometry::domain::{check_material_point, DomainBox, MaterialPointProblem};
+use geometry::mesh::TriangleMesh;
+use geometry::wrap::{wrap_surface, WrapError};
+
+fn wrap_and_check(mesh: &TriangleMesh) -> Result<(), WrapError> {
+    // Resolution in model units; Err(NonPositiveResolution) for <= 0 or NaN.
+    let (wrapped, report) = wrap_surface(mesh, 2.0)?;
+    // Not checked by wrap_surface: an empty result also reports 0 open loops.
+    assert!(!wrapped.triangles.is_empty(), "wrap occupied no cells");
+    println!(
+        "{} open loops, largest deviation {:.3}",
+        report.remaining_open_loops, report.largest_deviation
+    );
+
+    let domain = DomainBox { upstream_chords: 10.0, downstream_chords: 20.0 };
+    let (min, max) = domain.world_bounds(&wrapped);
+    let point = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0]; // near the inlet corner
+    match check_material_point(point, &wrapped, min, max) {
+        Some(MaterialPointProblem::InsideGeometry) => println!("move it out of the body"),
+        Some(MaterialPointProblem::OutsideDomain) => println!("move it into the domain"),
+        None => println!("material point OK"),
+    }
+    Ok(())
+}
+\end{rustcode}
+
 Parsing from memory:
 
 \begin{rustcode}
@@ -885,11 +1292,28 @@ patch & \code{test_name_single_selection_as_patch} & \tor{TOR-01-38BVSPM} \\
 patch & \code{test_name_range_selection_as_one_patch} & 50 faces become one patch \\
 domain & \code{test_domain_dimensions_match_chord_multiples} & \tor{TOR-01-Mni3Uff}: within 0.01\,\% \\
 domain & \code{test_refinement_box_matches_mesh_bounding_box} & \tor{TOR-01-uyJdbzz}: within 1\,\% \\
+domain & \code{test_point_in_mesh_classifies_inside_and_outside} & \tor{TOR-02-LHT4CV6}: unit-cube centre inside; $(5,5,5)$ and $(-1,0.5,0.5)$ outside \\
+domain & \code{test_point_in_box} & Inside, on the boundary (counts as inside), and outside \\
+domain & \code{test_check_material_point_reports_inside_geometry} & \tor{TOR-02-LHT4CV6}: \code{InsideGeometry} \\
+domain & \code{test_check_material_point_reports_outside_domain} & \tor{TOR-02-LHT4CV6}: \code{OutsideDomain} \\
+domain & \code{test_check_material_point_reports_none_when_placed_correctly} & \code{None} for a point outside the cube and inside the domain \\
+domain & \code{test_world_bounds_applies_chord_margins} & Unit cube, $U=1$, $D=2$: $x\in[-1,3]$, $y\in[-1,2]$ \\
+wrap & \code{test_wrap_closes_open_surface_within_resolution_bound} & \tor{TOR-01-gjbVCHn}: fixture with $\ge 3$ open loops (two open boxes 4 units wide, overlapping by 0.5, plus a stray triangle) wrapped at $h=2$; 0 loops, deviation $\le 2$, independent recomputation within 1\,\% \\
+wrap & \code{test_wrap_rejects_non_positive_resolution} & \tor{TOR-01-15Ha9W0}: $h=0$ and $h=-1$ give \code{NonPositiveResolution} \\
+wrap & \code{test_point_to_triangle_distance_of_point_above_centroid} & Point 1 unit above an interior point: distance 1 within $10^{-9}$ \\
 \bottomrule
 \end{longtable}
 
+The ``independent recomputation'' in the wrap test calls the same \code{point_to_mesh_distance}
+the implementation uses, so it checks the maximum bookkeeping, not the distance primitive. The
+application-level tests that drive these functions through the Geometry and Mesh Workspaces are
+listed in \cref{ch:crate-app}.
+
 Not covered: empty-mesh bounding boxes, NaN or infinite coordinates, welding of $-0.0$, padded
-binary files, multi-solid ASCII files, and \code{faces_in_box} with reversed bounds.
+binary files, multi-solid ASCII files, \code{faces_in_box} with reversed bounds, a wrap that
+occupies no cells (infinite or very coarse resolution), NaN resolution, wrap output on a closed
+body (the hollow shell), non-manifold wrap edges, ray hits exactly on a shared edge or vertex, and
+\code{point_in_mesh} on an open mesh.
 
 % ---------------------------------------------------------------------
 \section{Known limitations}\label{sec:crate-geometry:limits}
@@ -908,7 +1332,18 @@ binary files, multi-solid ASCII files, and \code{faces_in_box} with reversed bou
   \item \textbf{Fan triangulation} is correct only for roughly planar or convex holes, and fill
     winding is not reconciled with the surrounding surface, which can also make
     \code{volume_magnitude} misstate the post-repair volume.
-  \item \textbf{Unclosed chains are never repaired.}
+  \item \textbf{Unclosed chains are never repaired.} Repair still leaves them open; the surface
+    wrap (\cref{sec:crate-geometry:wrap}) is the way to close such a surface, at the cost of
+    replacing it.
+  \item \textbf{Voxel wrap is approximate and brute force.} The wrapped surface is stair-stepped,
+    a hollow shell around closed bodies, possibly non-manifold, and possibly empty for a very
+    coarse or infinite resolution. Its cost is $O(T)$ per grid corner with no spatial index and no
+    cancellation (\cref{sec:crate-geometry:wrap}).
+  \item \textbf{Deviation is one-sided and vertex-sampled.} \code{largest_deviation} bounds how
+    far the wrapped vertices are from the original, not how far the original is from the wrap.
+  \item \textbf{Parity test assumes a closed, non-hollow surface} and can miscount on exact
+    edge or vertex hits and on very small triangles
+    (\cref{sec:crate-geometry:material-point}).
   \item \textbf{No validation in \texorpdfstring{\code{name_patch}}{name_patch}} and no
     de-duplication of names or faces.
   \item \textbf{Chord is the bounding-box $x$-extent}, a documented simplification.
@@ -926,8 +1361,15 @@ binary files, multi-solid ASCII files, and \code{faces_in_box} with reversed bou
     \src{crates/geometry/src/mesh.rs:61}.
   \item The architecture document says the geometry state types are ``now serde-serializable''.
     That holds for \code{TriangleMesh}, \code{Patch}, \code{PatchSet}, \code{RepairReport},
-    \code{DomainBox} and \code{RefinementBox}, but not for \code{BoundingBox},
-    \code{OpenEdgeLoop} or \code{StlError}.
+    \code{WrapReport}, \code{DomainBox} and \code{RefinementBox}, but not for
+    \code{BoundingBox}, \code{OpenEdgeLoop}, \code{StlError}, \code{WrapError} or
+    \code{MaterialPointProblem}.
+  \item The \file{wrap.rs} module comment says the boundary-of-a-voxel-set construction ``is
+    always a closed 2-manifold mesh''. It always has zero open-edge loops, but it can be
+    non-manifold where occupied cells meet only along an edge
+    (\cref{sec:crate-geometry:wrap}).
+  \item The \code{point_in_box} doc comment says ``strictly within'' but the comparison is
+    inclusive.
   \item The architecture document lists \file{stl.rs}'s functions as \code{parse},
     \code{parse_bytes}, \code{write} and \code{is_supported_extension}; the code also exposes
     \code{parse_cancelable} and \code{parse_bytes_cancelable}, and the application uses
@@ -949,12 +1391,13 @@ Source file & Pub items & Section \\
 \midrule
 \endhead
 \file{Cargo.toml} & dependencies & \cref{sec:crate-geometry:deps} \\
-\file{src/lib.rs} & \code{mod domain}, \code{mod mesh}, \code{mod patch}, \code{mod repair}, \code{mod stl}, \code{mod watertight} & \cref{sec:crate-geometry:purpose} \\
+\file{src/lib.rs} & \code{mod domain}, \code{mod mesh}, \code{mod patch}, \code{mod repair}, \code{mod stl}, \code{mod watertight}, \code{mod wrap} & \cref{sec:crate-geometry:purpose} \\
 \file{src/mesh.rs} & \code{TriangleMesh} (\code{vertices}, \code{triangles}), \code{TriangleMesh::triangle_centroid}, \code{TriangleMesh::bounding_box}, \code{TriangleMesh::volume_magnitude}, \code{BoundingBox} (\code{min}, \code{max}), \code{BoundingBox::extent}, \code{BoundingBox::center}, \code{BoundingBox::half_extents} & \cref{sec:crate-geometry:mesh} \\
 \file{src/stl.rs} & \code{StlError} (\code{Io}, \code{Malformed}, \code{Cancelled}), \code{parse}, \code{parse_cancelable}, \code{parse_bytes}, \code{parse_bytes_cancelable}, \code{is_supported_extension}, \code{write} & \cref{sec:crate-geometry:stl} \\
 \file{src/watertight.rs} & \code{OpenEdgeLoop} (\code{vertices}, \code{closed}), \code{open_edge_loops} & \cref{sec:crate-geometry:watertight} \\
 \file{src/repair.rs} & \code{RepairReport} (\code{loops_fixed}, \code{volume_before}, \code{volume_after}, \code{remaining_open_loops}), \code{RepairReport::volume_change_percent}, \code{close_loop}, \code{repair} & \cref{sec:crate-geometry:repair} \\
 \file{src/patch.rs} & \code{Patch} (\code{name}, \code{face_indices}), \code{PatchSet} (\code{patches}), \code{PatchSet::name_patch}, \code{faces_in_box} & \cref{sec:crate-geometry:patch} \\
-\file{src/domain.rs} & \code{DomainBox} (\code{upstream_chords}, \code{downstream_chords}), \code{DomainBox::dimensions}, \code{RefinementBox} (\code{center}, \code{half_extents}), \code{RefinementBox::around_mesh} & \cref{sec:crate-geometry:domain} \\
+\file{src/domain.rs} & \code{DomainBox} (\code{upstream_chords}, \code{downstream_chords}), \code{DomainBox::dimensions}, \code{DomainBox::world_bounds}, \code{RefinementBox} (\code{center}, \code{half_extents}), \code{RefinementBox::around_mesh}, \code{point_in_box}, \code{point_in_mesh}, \code{MaterialPointProblem} (\code{InsideGeometry}, \code{OutsideDomain}), \code{check_material_point}; private \code{ray_triangle_intersect}, \code{sub}, \code{cross}, \code{dot} & \cref{sec:crate-geometry:domain,sec:crate-geometry:world-bounds,sec:crate-geometry:material-point} \\
+\file{src/wrap.rs} & \code{WrapError} (\code{NonPositiveResolution}), \code{WrapReport} (\code{largest_deviation}, \code{remaining_open_loops}), \code{point_to_mesh_distance}, \code{wrap_surface}; private \code{point_to_triangle_distance} & \cref{sec:crate-geometry:wrap,sec:crate-geometry:wrap-units} \\
 \bottomrule
 \end{longtable}

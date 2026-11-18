@@ -2,9 +2,11 @@
 \index{wsl2-bridge@\texttt{wsl2-bridge}}
 
 \begin{notebox}[Scope]
-Source: \file{crates/wsl2-bridge/} --- one source file, \file{src/lib.rs} (164 lines), plus
+Source: \file{crates/wsl2-bridge/} --- one source file, \file{src/lib.rs} (191 lines), plus
 \file{Cargo.toml}. Documented as of \file{develop} at commit
-\code{6b1e62e} (version 0.1.0).
+\code{d42498d} (version 0.1.0). Epic cWg5k62 added the default-core-count functions
+(\cref{sec:crate-wsl2-bridge:cores}); the \code{Backend} trait and \code{Wsl2Bridge} are
+unchanged.
 \end{notebox}
 
 \section{Purpose and position in the pipeline}\label{sec:crate-wsl2-bridge:purpose}
@@ -18,15 +20,18 @@ Source: \file{crates/wsl2-bridge/} --- one source file, \file{src/lib.rs} (164 l
     \src{crates/wsl2-bridge/src/lib.rs:21}.
   \item \code{Wsl2Bridge}\index{Wsl2Bridge@\texttt{Wsl2Bridge}} implements it by running
     \cli{wsl.exe -d <distribution> <program> <args...>} with stdout and stderr piped into a
-    shared, thread-fed buffer \src{crates/wsl2-bridge/src/lib.rs:45}.
+    shared, thread-fed buffer \src{crates/wsl2-bridge/src/lib.rs:65}.
   \item The fast-test double, \code{StubBackend}, lives in a separate crate
     (\cref{ch:crate-stub-backend}) and implements the same trait.
 \end{itemize}
 
-The Mesh Workspace (\cli{blockMesh}, \cli{snappyHexMesh}, \cli{checkMesh}, via
-\code{meshing::runner}) and the Run \& Monitoring screen and headless sweeps (\cli{simpleFoam},
-via \code{run_control::session::RunSession}, \cref{ch:crate-run-control}) all drive \OF{}
-through this trait. Nothing else in the workspace spawns \cli{wsl.exe}.
+The Mesh Workspace (\cli{blockMesh}, \cli{decomposePar}, \cli{mpirun ... snappyHexMesh
+-parallel}, \cli{reconstructParMesh}, \cli{checkMesh}, via \code{meshing::runner}) and the
+Run \& Monitoring screen and headless sweeps (\cli{simpleFoam}, or for a parallel run
+\cli{decomposePar}, \cli{mpirun ... simpleFoam -parallel} and \cli{reconstructPar}, via
+\code{run_control::session::RunSession}, \cref{ch:crate-run-control}) all drive \OF{} through
+this trait. Nothing else in the workspace spawns \cli{wsl.exe}. Both callers re-use one backend
+value for all their stages.
 
 \begin{figure}[htbp]
 \centering
@@ -62,15 +67,15 @@ Crate & Kind & What it uses \\
 \crate{stub-backend} & normal & Implements \code{Backend}; returns \code{BackendError}. \\
 \crate{meshing} & normal & \code{run_mesh_sequence} takes a \code{Backend} \src{crates/meshing/src/runner.rs:8}. \\
 \crate{run-control} & normal & \code{RunSession} holds a \code{Box<dyn Backend + Send>}; \code{run_sweep} takes a backend factory. \\
-\crate{app} & normal & \code{Wsl2Bridge::new()} in \file{gui.rs} (\code{start_solver_run}, \code{start_mesh_run}) and \file{cli.rs} (\code{run_script}, real path); \code{Backend}/\code{BackendError} in \file{screens/mesh_workspace.rs}, \file{screens/run_monitoring.rs} and \code{gui.rs::simulate_wsl2_error_debug}. \\
+\crate{app} & normal & \code{Wsl2Bridge::new()} in \file{gui.rs} (\code{start_solver_run}, \code{start_mesh_run}) and \file{cli.rs} (\code{run_script}, real path); \code{Backend}/\code{BackendError} in \file{screens/mesh_workspace.rs}, \file{screens/run_monitoring.rs} and \code{gui.rs::simulate_wsl2_error_debug}; \code{detected_default_core_count} for the core-count fields of \file{screens/mesh_workspace.rs} and \file{screens/run_monitoring.rs}. \\
 \bottomrule
 \end{tabularx}
 \end{center}
 
 \section{Public API}\label{sec:crate-wsl2-bridge:api}
 
-The crate root exports exactly three items: \code{BackendError}, \code{Backend} and
-\code{Wsl2Bridge}.
+The crate root exports exactly five items: \code{BackendError}, \code{Backend},
+\code{Wsl2Bridge}, \code{default_core_count_from} and \code{detected_default_core_count}.
 
 \subsection{BackendError}\label{sec:crate-wsl2-bridge:error}
 \index{BackendError@\texttt{BackendError}}
@@ -157,7 +162,7 @@ impl Wsl2Bridge { pub fn new() -> Self; }
 impl Default for Wsl2Bridge { fn default() -> Self { Self::new() } }
 impl Backend for Wsl2Bridge { /* see below */ }
 \end{rustcode}
-\src{crates/wsl2-bridge/src/lib.rs:45-64}
+\src{crates/wsl2-bridge/src/lib.rs:64-83}
 
 \code{new()} and \code{default()} create a bridge with no process and an empty shared output
 queue; they do no I/O and cannot fail. The fields are private and there is no accessor for the
@@ -169,16 +174,16 @@ child's PID. \code{Wsl2Bridge} is \code{Send} (an \code{Option<std::process::Chi
 \toprule
 Method & Behaviour and return value & Errors / panics \\
 \midrule
-\code{start} \src{lib.rs:67} & Builds and spawns the \cli{wsl.exe} command
+\code{start} \src{lib.rs:86} & Builds and spawns the \cli{wsl.exe} command
 (\cref{sec:crate-wsl2-bridge:command}), spawns one reader thread per pipe, stores the
 \code{Child}; returns \code{Ok(())}. & \code{ProcessError(e.to_string())} if
 \code{Command::spawn} fails (for example \cli{wsl.exe} not found). \\
-\code{poll_output} \src{lib.rs:114} & Locks the shared queue and drains it completely; returns
+\code{poll_output} \src{lib.rs:133} & Locks the shared queue and drains it completely; returns
 the lines oldest first. & Panics if the mutex is poisoned (\code{lock().unwrap()}). \\
-\code{try_wait} \src{lib.rs:119} & \code{None} if no child was ever started; otherwise
+\code{try_wait} \src{lib.rs:138} & \code{None} if no child was ever started; otherwise
 \code{Child::try_wait}: \code{None} running, \code{Some(Ok(status.code().unwrap_or(-1)))}
 exited. & \code{Some(Err(ProcessError(..)))} if the OS wait call fails. \\
-\code{cancel} \src{lib.rs:128} & No child: \code{Ok(())} (no-op). Otherwise
+\code{cancel} \src{lib.rs:147} & No child: \code{Ok(())} (no-op). Otherwise
 \code{Child::kill()}. It does not reap the child. & \code{ProcessError(e.to_string())} if
 \code{kill} fails. \\
 \bottomrule
@@ -187,6 +192,29 @@ exited. & \code{Some(Err(ProcessError(..)))} if the OS wait call fails. \\
 
 A process that exits without an exit code (\code{ExitStatus::code()} is \code{None}) is
 reported as \(-1\).
+
+\subsection{Default core count}\label{sec:crate-wsl2-bridge:cores}
+\index{core count}
+
+\begin{rustcode}
+pub fn default_core_count_from(available_cores: u32) -> u32;
+pub fn detected_default_core_count() -> u32;
+\end{rustcode}
+\src{crates/wsl2-bridge/src/lib.rs:45-62} (\tor{TOR-02-beIdTso}, \tor{TOR-04-RGQuJRC})
+
+The default number of processes for parallel meshing and a parallel solve. With \(c\) the number
+of cores passed in,
+\begin{equation}\label{eq:crate-wsl2-bridge:cores}
+  N_\text{default}(c) = \max(c - 1,\; 1),
+\end{equation}
+computed with \code{saturating_sub}, so \(c = 0\) and \(c = 1\) both give 1 and \(c = 8\) gives 7
+(the TOR's own example). \code{detected_default_core_count} applies this to
+\code{std::thread::available_parallelism()}, which reports \emph{logical} cores (hardware
+threads), not the physical cores the TOR names; the doc comment records this as an accepted
+approximation because \code{std} has no portable physical-core query. On an 8-core machine with
+SMT the default is therefore 15, not 7. If \code{available_parallelism} fails, \(c = 2\) is
+assumed (default 1). The functions live in this crate because both \crate{meshing}'s and
+\crate{run-control}'s callers already depend on it; they do not spawn anything.
 
 \section{The Backend lifecycle protocol}\label{sec:crate-wsl2-bridge:lifecycle}
 \index{Backend trait!lifecycle}
@@ -198,7 +226,7 @@ in between. Both real callers follow it:
 \begin{itemize}
   \item \code{meshing::runner::run_mesh_sequence} runs on its own background thread, sleeps
     \SI{20}{\milli\second} between polls, and drains \code{poll_output} once more after the exit
-    is seen \src{crates/meshing/src/runner.rs:100-110}.
+    is seen \src{crates/meshing/src/runner.rs:137-163}.
   \item \code{RunSession::poll} is called once per UI frame with no thread of its own, or in a
     tight loop by a sweep worker (\cref{ch:crate-run-control}).
 \end{itemize}
@@ -249,8 +277,10 @@ at the buffer, not necessarily the order in which the child wrote them.
 \paragraph{Re-use.} Calling \code{start} again on the same bridge replaces \code{child} without
 killing or waiting on the previous process, and keeps the same shared queue, so lines still
 arriving from the previous reader threads mix into the new run's output.
-\code{run_mesh_sequence} re-uses one backend across its three stages, but strictly one after
-another, each only after the previous \code{try_wait} returned \code{Some}.
+\code{run_mesh_sequence} re-uses one backend across its five stages and a parallel
+\code{RunSession} across its three, but strictly one after another, each only after the previous
+\code{try_wait} returned \code{Some}. Lines the previous stage's reader threads queue after that
+point therefore appear at the start of the next stage's output.
 
 \section{Command construction and pipe reading}\label{sec:crate-wsl2-bridge:command}
 
@@ -263,7 +293,7 @@ for a in args {
 cmd.stdout(Stdio::piped());
 cmd.stderr(Stdio::piped());
 \end{rustcode}
-\src{crates/wsl2-bridge/src/lib.rs:73-79}
+\src{crates/wsl2-bridge/src/lib.rs:92-98}
 
 So \code{start("Ubuntu", "simpleFoam", &["-case".into(), case_dir])} spawns the argument vector
 \begin{textcode}
@@ -290,7 +320,7 @@ Windows-to-WSL path translation & none --- arguments are passed exactly as given
 
 After \code{spawn}, the stdout and stderr handles are \code{take()}n from the \code{Child},
 boxed as \code{Box<dyn std::io::Read + Send>}, and each is moved into its own
-\code{std::thread::spawn}ed reader \src{crates/wsl2-bridge/src/lib.rs:85-108}:
+\code{std::thread::spawn}ed reader \src{crates/wsl2-bridge/src/lib.rs:104-127}:
 
 \begin{rustcode}
 let reader = BufReader::new(pipe_reader);
@@ -308,7 +338,7 @@ for line in reader.lines().map_while(Result::ok) {
   \item The queue is an unbounded \code{VecDeque<String>}.
 \end{itemize}
 
-The in-code rationale (lines 85--87): reading on separate threads is what makes
+The in-code rationale (lines 104--106): reading on separate threads is what makes
 \code{poll_output} non-blocking; otherwise the UI thread would stall on the pipe every frame.
 
 \section{Threading model}\label{sec:crate-wsl2-bridge:threads}
@@ -319,7 +349,7 @@ The in-code rationale (lines 85--87): reading on separate threads is what makes
 Thread & Created by & Lifetime and shared state \\
 \midrule
 Caller (UI thread or a mesh/sweep worker) & --- & Owns the \code{Wsl2Bridge}; every method takes
-\code{\&mut self}. \\
+\code{&mut self}. \\
 stdout reader & \code{start} & Until stdout EOF or a read error; locks the queue once per line. \\
 stderr reader & \code{start} & Until stderr EOF or a read error; locks the queue once per line. \\
 \bottomrule
@@ -375,15 +405,17 @@ fn make_backend(use_stub: bool) -> Box<dyn wsl2_bridge::Backend + Send> {
 \section{Tests}\label{sec:crate-wsl2-bridge:tests}
 
 \begin{center}
-\begin{tabularx}{\textwidth}{@{}l L@{}}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.45\textwidth} L@{}}
 \toprule
-Test (\file{src/lib.rs:138-164}) & What it proves \\
+Test (\file{src/lib.rs:157-191}) & What it proves \\
 \midrule
 \code{test_unreachable_error_carries_distribution_name} & \code{Unreachable} carries the
 distribution name it was built with. \\
 \code{test_fresh_bridge_has_no_running_process} & On a fresh bridge, \code{try_wait()} is
 \code{None}, \code{poll_output()} is empty and \code{cancel()} is \code{Ok(())} --- no panic
 without a child. \\
+\code{test_default_core_count_is_physical_cores_minus_one} (\tor{TOR-04-RGQuJRC}) &
+\code{default_core_count_from} gives 7 for 8, and 1 for 1 and for 0. \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -396,12 +428,15 @@ validation gate's job. The trait is exercised indirectly through \code{StubBacke
 
 \begin{warningbox}[Known limitations]
 \begin{itemize}
-  \item \textbf{Raw Windows path.} Every caller passes the case directory as the raw Windows
-    path string (\code{case_dir.to_string_lossy()}). No translation to a \file{/mnt/c/...}
-    path is done anywhere in the workspace.
-  \item \textbf{No \OF{} environment is sourced.} Neither the bridge nor its callers source an
-    \OF{} \file{bashrc}; \code{program} must already be on the path in the distribution's
-    default environment.
+  \item \textbf{Raw Windows path.} Still true at \code{d42498d}. Every caller passes the case
+    directory as the raw Windows path string (\code{case_dir.to_string_lossy()}, for example
+    \src{crates/run-control/src/session.rs:88} and \src{crates/meshing/src/runner.rs:103}),
+    including the new \cli{decomposePar}, \cli{mpirun}, \cli{reconstructParMesh} and
+    \cli{reconstructPar} calls. No translation to a \file{/mnt/c/...} path is done anywhere in
+    the workspace.
+  \item \textbf{No \OF{} environment is sourced.} Still true. Neither the bridge nor its callers
+    source an \OF{} \file{bashrc}; \code{program} (now including \cli{mpirun}) must already be on
+    the path in the distribution's default environment \src{crates/wsl2-bridge/src/lib.rs:92-98}.
   \item \textbf{Not yet validated against real WSL2.} Every automated test uses
     \code{StubBackend}. A run against a real WSL2 distribution with \OF{} v2406 or \OF{} 11
     is the nightly/weekly validation gate's job, and that has not happened yet.
@@ -409,8 +444,10 @@ validation gate's job. The trait is exercised indirectly through \code{StubBacke
 \end{warningbox}
 
 \begin{enumerate}
-  \item \textbf{\code{Unreachable} is never produced by the real bridge.} \code{start} fails only
-    if \cli{wsl.exe} itself cannot be spawned. A missing or stopped distribution makes
+  \item \textbf{\code{Unreachable} is never produced by the real bridge} (still true at
+    \code{d42498d}; the only constructor is \src{crates/stub-backend/src/lib.rs:122}).
+    \code{start} fails only if \cli{wsl.exe} itself cannot be spawned
+    \src{crates/wsl2-bridge/src/lib.rs:100-102}. A missing or stopped distribution makes
     \cli{wsl.exe} start and then exit non-zero, which callers see as an ordinary non-zero exit
     code. The GUI's unreachable banner is reachable today only via
     \code{StubBackend::forced_unreachable}.
@@ -422,7 +459,10 @@ validation gate's job. The trait is exercised indirectly through \code{StubBacke
   \item Unbounded buffer; no timeouts; a second \code{start} neither kills nor reaps the first
     child; \code{Drop} is not implemented, so dropping a bridge does not kill a running child.
   \item \code{cancel} kills the Windows-side \cli{wsl.exe} process. Whether the Linux process
-    tree inside the distribution also ends is not handled by this crate.
+    tree inside the distribution also ends is not handled by this crate. This matters more for a
+    parallel run, where \cli{mpirun} has \(N\) solver processes beneath it.
+  \item \code{detected_default_core_count} counts logical, not physical, cores
+    (\cref{sec:crate-wsl2-bridge:cores}).
 \end{enumerate}
 
 \section{Security notes}\label{sec:crate-wsl2-bridge:security}
@@ -432,13 +472,13 @@ validation gate's job. The trait is exercised indirectly through \code{StubBacke
     \code{Command::arg} call; this crate never concatenates a command string or invokes
     \cli{cmd /c} or \cli{sh -c} itself, as the Security Baseline in \file{CLAUDE.md} requires.
   \item \textbf{\cli{wsl.exe} runs without \cli{-e}/\cli{--exec}.} \code{start} builds
-    \cli{wsl.exe -d <distro> <program> <args...>} with no \cli{-e} \src{crates/wsl2-bridge/src/lib.rs:74}.
+    \cli{wsl.exe -d <distro> <program> <args...>} with no \cli{-e} \src{crates/wsl2-bridge/src/lib.rs:93}.
     Without \cli{-e}, WSL hands the command line to the distribution's default shell, which
     parses it again. So ``no shell string'' holds on the Windows side only: no Windows shell is
     involved and each argument is a separate argv entry for \cli{wsl.exe}, but the Linux shell
     still re-parses the arguments, and shell metacharacters in an argument can be reinterpreted
     there. This is the reason given in the hardening comment
-    \src{crates/run-control/src/session.rs:8-15}. The defence (commit \code{5cfbcca}) is
+    \src{crates/run-control/src/session.rs:16-23}. The defence (commit \code{5cfbcca}) is
     \emph{not in this crate}: \code{RunSession::start} rejects case paths containing any of
     \code{; & | $ ` " ' < >} or a newline before calling \code{Backend::start}
     (\cref{sec:crate-run-control:security}). \code{meshing::runner::run_mesh_sequence} passes
@@ -475,7 +515,8 @@ Source file & Item & Documented in \\
  & \code{pub struct Wsl2Bridge} & \cref{sec:crate-wsl2-bridge:wsl2bridge} \\
  & \code{pub fn Wsl2Bridge::new}, \code{impl Default} & \cref{sec:crate-wsl2-bridge:wsl2bridge} \\
  & \code{impl Backend for Wsl2Bridge} & \cref{sec:crate-wsl2-bridge:wsl2bridge,sec:crate-wsl2-bridge:command,sec:crate-wsl2-bridge:threads} \\
- & \code{mod tests} (2 tests) & \cref{sec:crate-wsl2-bridge:tests} \\
+ & \code{pub fn default_core_count_from}, \code{pub fn detected_default_core_count} & \cref{sec:crate-wsl2-bridge:cores} \\
+ & \code{mod tests} (3 tests) & \cref{sec:crate-wsl2-bridge:tests} \\
 \bottomrule
 \end{tabularx}
 \end{center}

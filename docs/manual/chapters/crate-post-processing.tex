@@ -2,12 +2,16 @@
 \index{post-processing@\texttt{post-processing}}
 
 \begin{notebox}[Scope and status]
-Source: \file{crates/post-processing/} --- \file{src/lib.rs} (12 lines),
-\file{src/poly_mesh.rs} (273), \file{src/field_reader.rs} (248), \file{src/cut_plane.rs} (107),
-\file{src/report.rs} (72), and \file{Cargo.toml}.
+Source: \file{crates/post-processing/} --- \file{src/lib.rs} (14 lines),
+\file{src/poly_mesh.rs} (767), \file{src/field_reader.rs} (248), \file{src/cut_plane.rs} (107),
+\file{src/report.rs} (72), \file{src/derived_fields.rs} (361), \file{src/forces_reader.rs}
+(351), and \file{Cargo.toml}. Documented as of \file{develop} at commit \code{d42498d}.
 
-This crate belongs to Epic jNF7Dy7 (Post-Processing). It was merged into \file{develop} with PR \#17
-(feature commit \code{54efe6e}) and is the newest crate in the workspace.
+The crate was created by Epic jNF7Dy7 (Post-Processing), merged into \file{develop} with PR \#17
+(feature commit \code{54efe6e}). Epic QS1WSmb (Results Depth) added \code{derived_fields},
+\code{forces_reader}, the boundary/wall-face and adjacency parts of \code{poly_mesh}, and the
+mesh-consistency checks. It was merged with PR \#23 (feature commit \code{d02a946}, merge
+\code{b310eeb}).
 \end{notebox}
 
 \section{Purpose and position in the pipeline}\label{sec:crate-post-processing:purpose}
@@ -19,10 +23,17 @@ from a plain WSL terminal reads the same as one solved through the GUI
 (\tor{TOR-05-jOrfkkV}).
 
 \begin{itemize}
-  \item \code{poly_mesh} parses \file{constant/polyMesh/} (\file{points}, \file{faces}, \file{owner}, \file{neighbour}) and
-    approximates cell centres.
+  \item \code{poly_mesh} parses \file{constant/polyMesh/} (\file{points}, \file{faces}, \file{owner}, \file{neighbour}, and
+    \file{boundary} if present), checks that the files agree with each other, approximates cell
+    centres, builds the cell adjacency, and extracts the faces of every \code{type wall;} patch.
   \item \code{field_reader} picks the latest time directory and parses the \code{internalField} of
     \file{U}, \file{p}, \file{k} and \file{epsilon}.
+  \item \code{derived_fields} computes total pressure, vorticity magnitude, Q-criterion, wall
+    shear stress and \(y^+\) from \file{U}, \file{p}, the mesh and the case's \(\nu\)
+    (\tor{TOR-05-qfryvEN}).
+  \item \code{forces_reader} reads the per-patch output of \OF's \code{forces} function object
+    and assembles the Force Breakdown rows (\tor{TOR-05-2qbyXRx}). It does not integrate any
+    force itself.
   \item \code{cut_plane} defines an axis-aligned plane, intersects a pick ray with it, and
     finds the nearest cell centre.
   \item \code{report} formats and writes the plain-text report.
@@ -42,10 +53,18 @@ a run converges, \crate{app} switches to the Post-Processing tab and calls
   \item \file{crates/app/src/screens/post_processing.rs} --- \code{find_latest_time_dir},
     \code{read_result_fields}, \code{load_poly_mesh}, \code{default_cut_plane},
     \code{ray_plane_intersection}, \code{nearest_cell}, \code{FieldValue},
-    \code{ResultFields}, \code{PolyMesh}, \code{CutPlane}, \code{generate_report_text}.
+    \code{ResultFields}, \code{PolyMesh}, \code{CutPlane}, \code{generate_report_text};
+    from QS1WSmb also \code{derived_fields::total_pressure}, \code{velocity_jacobian},
+    \code{vorticity_magnitude}, \code{q_criterion}, \code{read_case_kinematic_viscosity},
+    \code{wall_shear_and_y_plus}, \code{forces_reader::read_all_patch_forces} and
+    \code{PatchForces}.
   \item \file{crates/app/src/gui.rs} --- \code{generate_report_text} and \code{write_report}
     (\code{export_post_processing_report}).
 \end{itemize}
+
+\paragraph{File-level coupling.} \crate{case-writer} has no code dependency on this crate, but
+its \code{forces_function_object} module writes the \code{<patch>_forces} function objects whose
+output \code{forces_reader} reads (\cref{sec:crate-post-processing:forces}).
 
 \section{The error type}\label{sec:crate-post-processing:error}
 
@@ -58,12 +77,16 @@ pub enum PostProcessingError {
     Io(String),
 }
 \end{rustcode}
-\src{crates/post-processing/src/lib.rs:6-12}
+\src{crates/post-processing/src/lib.rs:8-14}
 
-\code{Incomplete} is returned for every parse failure and for unreadable field files.
-\code{Io(e.to_string())} is returned only by \code{load_poly_mesh} when a polyMesh file cannot
-be read. The type has no \code{Display} implementation and carries no user-facing text; the
-screen shows its own banner (\cref{sec:crate-post-processing:strings}).
+\code{Incomplete} is returned for every parse failure, for unreadable field files, for
+polyMesh files that disagree with each other (\cref{alg:crate-post-processing:validate}), for a
+non-positive or unparsable \(\nu\), and for missing or unparsable forces output.
+\code{Io(e.to_string())} is returned only by \code{load_poly_mesh} when a polyMesh file
+(including an existing \file{boundary}) cannot be read. The type has no \code{Display}
+implementation and carries no user-facing text. The screen shows its own banner
+(\cref{sec:crate-post-processing:strings}), and \code{read_all_patch_forces} replaces the error
+with a named \code{String} message (\cref{sec:crate-post-processing:forces}).
 
 \section{Module poly\_mesh}\label{sec:crate-post-processing:polymesh}
 \index{polyMesh}
@@ -152,14 +175,27 @@ written across several lines is not supported.
 \index{cell centre approximation}
 
 \begin{rustcode}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WallFace { pub owner_cell: usize, pub normal: [f64; 3], pub distance: f64 }
+
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct PolyMesh { pub cell_centers: Vec<[f64; 3]> }
+pub struct PolyMesh {
+    pub cell_centers: Vec<[f64; 3]>,
+    pub cell_neighbours: Vec<Vec<usize>>,                 // internal-face adjacency
+    pub wall_faces: BTreeMap<String, Vec<WallFace>>,      // keyed by patch name
+}
 
 pub fn compute_cell_centers(points: &[[f64; 3]], faces: &[Vec<usize>],
                             owner: &[usize], neighbour: &[usize]) -> Vec<[f64; 3]>;
 pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError>;
 \end{rustcode}
-\src{crates/post-processing/src/poly_mesh.rs:111-183}
+\src{crates/post-processing/src/poly_mesh.rs:111-186}
+
+\code{cell_neighbours} and \code{wall_faces} were added by Epic QS1WSmb
+(\cref{sec:crate-post-processing:adjacency,sec:crate-post-processing:wallfaces}).
+\code{wall_faces} is empty when the case has no \file{constant/polyMesh/boundary} file or no
+patch declares \code{type wall;}. In the source the map type is spelled
+\code{std::collections::BTreeMap}.
 
 In \OF's convention, \code{owner[f]} is the cell that owns face \(f\), and \code{neighbour}
 lists the second cell only for internal faces, which come first. The code treats face \(f\)
@@ -229,19 +265,166 @@ The fixture in \cref{fig:crate-post-processing:topology} is the test
 three z-normal faces. With the four side faces of each unit cube added the result would be the
 same by symmetry.
 
-\paragraph{\texttt{load\_poly\_mesh}.} Reads \file{<case_dir>/constant/polyMesh/points},
-\file{faces}, \file{owner} and \file{neighbour} in that order (a read failure is
-\code{Io(..)}, a parse failure \code{Incomplete}), then returns \code{PolyMesh} with the
-centres from \cref{eq:crate-post-processing:cellcentre}. Only point positions are discarded
-after use; the struct holds only \code{cell_centers}.
+\subsection{Loading and consistency checks}\label{sec:crate-post-processing:load}
 
-\begin{warningbox}[Possible panic on inconsistent files]
-\code{compute_cell_centers} indexes \code{owner[f]} for every face and \code{points[v]} for every
-vertex without bounds checks. If \file{owner} has fewer entries than \file{faces}, or a face
-refers to a point index beyond \file{points} (for example files from two different mesh writes),
-the call panics instead of returning \code{Incomplete}. A face with no vertices cannot come from
-\code{parse_faces}, but passed directly it would give NaN coordinates.
-\end{warningbox}
+\begin{algo}[load\_poly\_mesh]\label{alg:crate-post-processing:load}
+\begin{enumerate}
+  \item Read and parse \file{<case_dir>/constant/polyMesh/points}, \file{faces}, \file{owner}
+    and \file{neighbour}, in that order. A read failure is \code{Io(..)}, a parse failure
+    \code{Incomplete}.
+  \item Run \code{validate_mesh_consistency} (\cref{alg:crate-post-processing:validate}).
+  \item Compute the cell centres (\cref{eq:crate-post-processing:cellcentre}) and the cell
+    adjacency (\cref{sec:crate-post-processing:adjacency}).
+  \item If \file{constant/polyMesh/boundary} exists: read it (\code{Io} on failure), parse it
+    with \code{parse_boundary}, run \code{validate_boundary_consistency}, and build the wall
+    faces with \code{build_wall_faces} (\cref{alg:crate-post-processing:wallfaces}). Otherwise
+    \code{wall_faces} is empty.
+  \item Return \code{PolyMesh}. Point positions and the face lists are discarded.
+\end{enumerate}
+\end{algo}
+\src{crates/post-processing/src/poly_mesh.rs:403-428}
+
+\begin{algo}[Mesh-consistency validation]\label{alg:crate-post-processing:validate}
+\begin{enumerate}
+  \item \code{validate_mesh_consistency} (private) returns \code{Incomplete} if
+    \(\abs{\code{owner}} \ne \abs{\code{faces}}\) (every face needs exactly one owner), if
+    \(\abs{\code{neighbour}} > \abs{\code{owner}}\), or if any vertex index in any face is
+    \(\ge \abs{\code{points}}\).
+  \item \code{validate_boundary_consistency} (private) returns \code{Incomplete} for any patch
+    whose \code{startFace + nFaces} overflows \code{usize} (checked with \code{checked_add}) or
+    exceeds \(\abs{\code{faces}}\).
+\end{enumerate}
+\end{algo}
+\src{crates/post-processing/src/poly_mesh.rs:362-401}
+
+A malformed or still-being-written mesh therefore reaches the screen as \code{Incomplete} and
+shows the same Error state with \ui{Retry} as a partial time directory (\tor{TOR-05-NdYX1ws}).
+Neighbour cell indices are not range-checked, but none needs to be: the cell count is
+\(1 + \max(\code{owner} \cup \code{neighbour})\), so every index fits.
+
+\begin{notebox}[Former panic now guarded at load]
+Before Epic QS1WSmb, an \file{owner} shorter than \file{faces}, or a face referring to a point
+beyond \file{points}, made \code{load_poly_mesh} panic. The checks above now reject both before
+\code{compute_cell_centers} runs. \code{compute_cell_centers} itself still indexes
+\code{owner[f]} and \code{points[v]} without bounds checks, so a caller that passes
+inconsistent slices to it \emph{directly} can still panic. The crate-private
+\code{face_center} and \code{face_normal} helpers, used for wall faces, return
+\code{Incomplete} for an empty face or an out-of-range vertex index instead.
+\end{notebox}
+
+\subsection{Cell adjacency}\label{sec:crate-post-processing:adjacency}
+\index{cell adjacency}
+
+\begin{rustcode}
+pub fn compute_cell_neighbours(owner: &[usize], neighbour: &[usize]) -> Vec<Vec<usize>>;
+\end{rustcode}
+\src{crates/post-processing/src/poly_mesh.rs:188-205}
+
+The result has \(N_c = 1 + \max(\code{owner} \cup \code{neighbour})\) entries. For each internal
+face \(f < \abs{\code{neighbour}}\), with \(o = \code{owner}[f]\) and
+\(n = \code{neighbour}[f]\), \(n\) is pushed onto the list of \(o\) and \(o\) onto the list of
+\(n\). Boundary faces add nothing, and duplicates are not removed. This is the connectivity the
+divided-difference gradient walks (\cref{alg:crate-post-processing:gradient}). The function
+indexes \code{owner[f]} without a bounds check, which \cref{alg:crate-post-processing:validate}
+makes safe inside \code{load_poly_mesh}.
+
+\subsection{Boundary file and wall faces}\label{sec:crate-post-processing:wallfaces}
+\index{wall face}\index{boundary file}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundaryPatchDef { pub name: String, pub patch_type: String,
+                              pub n_faces: usize, pub start_face: usize }
+
+pub fn parse_boundary(text: &str) -> Result<Vec<BoundaryPatchDef>, PostProcessingError>;
+pub fn build_wall_faces(points: &[[f64; 3]], faces: &[Vec<usize>], owner: &[usize],
+                        cell_centers: &[[f64; 3]], boundary: &[BoundaryPatchDef])
+    -> Result<BTreeMap<String, Vec<WallFace>>, PostProcessingError>;
+pub(crate) fn face_center(points: &[[f64; 3]], face: &[usize])
+    -> Result<[f64; 3], PostProcessingError>;
+pub(crate) fn face_normal(points: &[[f64; 3]], face: &[usize])
+    -> Result<[f64; 3], PostProcessingError>;
+\end{rustcode}
+\src{crates/post-processing/src/poly_mesh.rs:207-360}
+
+\paragraph{Parsing \file{boundary}.} \code{parse_boundary} locates the list with
+\cref{alg:crate-post-processing:list}, so a \code{)} line inside a patch block would end the list
+early. In the list body it reads, for each patch, a name line, then lines up to the next
+line that is exactly \texttt{\}} (a \texttt{\{} line is skipped). For each entry line it removes trailing
+\code{;} characters and keeps the text after the prefix \code{type}, \code{nFaces} or
+\code{startFace}. Other entries (\code{inGroups}, \code{physicalType}, \ldots) are ignored. Each
+patch must have all three keys, and the number of patches must equal the declared count, or the
+result is \code{Incomplete}. Matching is by prefix, so a key that merely starts with
+\code{type} would also be taken as the type. The fixture shape is:
+\begin{foamcode}
+2
+(
+    inlet
+    {
+        type patch;
+        nFaces 1;
+        startFace 0;
+    }
+    walls
+    {
+        type wall;
+        nFaces 2;
+        startFace 1;
+    }
+)
+\end{foamcode}
+
+\paragraph{Face centre and normal.} \code{face_center} is the vertex mean of
+\cref{eq:crate-post-processing:facecentre}. \code{face_normal} uses Newell's method. For a face
+with vertices \(\vect{x}_0,\dots,\vect{x}_{m-1}\) and \(\vect{x}_m \equiv \vect{x}_0\),
+\begin{equation}\label{eq:crate-post-processing:newell}
+  \vect{N} = \sum_{i=0}^{m-1}
+  \begin{pmatrix}
+    (y_i - y_{i+1})(z_i + z_{i+1}) \\
+    (z_i - z_{i+1})(x_i + x_{i+1}) \\
+    (x_i - x_{i+1})(y_i + y_{i+1})
+  \end{pmatrix},
+  \qquad
+  \unitvec{n}_f =
+  \begin{cases}
+    \vect{N}/\norm{\vect{N}} & \norm{\vect{N}} > 0,\\
+    (0,0,0) & \text{otherwise.}
+  \end{cases}
+\end{equation}
+\(\vect{N}\) is twice the vector area of the face, and its direction follows the right-hand rule
+over the vertex order. In \OF's convention a boundary face's vertex order makes this point out
+of the domain. The code does not check or correct the sign, and nothing downstream depends on
+it, because \cref{eq:crate-post-processing:walldist} takes an absolute value and
+\cref{eq:crate-post-processing:tangential} is unchanged when \(\unitvec{n}\) flips.
+
+\begin{algo}[Wall-face extraction (build\_wall\_faces)]\label{alg:crate-post-processing:wallfaces}
+\begin{enumerate}
+  \item For each \code{BoundaryPatchDef} whose \code{patch_type} is exactly \code{wall} (other
+    types, including \code{patch} with a \code{physicalType wall}, are skipped):
+  \item Compute the face range \([s, s+n)\) from \code{startFace} \(s\) and \code{nFaces}
+    \(n\); an overflowing \(s+n\) is \code{Incomplete}.
+  \item For each face \(f\) in the range that also has an \code{owner} entry, look up the face
+    (missing is \code{Incomplete}) and the owner cell's centre \(\vect{x}_c\) (missing is
+    \code{Incomplete}). Compute \(\unitvec{n}_f\) (\cref{eq:crate-post-processing:newell}) and
+    the face centre \(\vect{x}_f\). The wall distance is
+    \begin{equation}\label{eq:crate-post-processing:walldist}
+      d_f = \abs{(\vect{x}_c - \vect{x}_f)\cdot\unitvec{n}_f}.
+    \end{equation}
+  \item Push a \code{WallFace} with \code{owner_cell} \(= \code{owner}[f]\), \code{normal}
+    \(= \unitvec{n}_f\) and \code{distance} \(= d_f\).
+  \item Insert the patch's list into the map under the patch name. A wall patch with
+    \code{nFaces 0} gets an empty list.
+\end{enumerate}
+\end{algo}
+
+\(\vect{x}_c\) is the approximate centre of \cref{eq:crate-post-processing:cellcentre}, so
+\(d_f\) inherits its approximation. The face-range bound and the vertex-index checks duplicate
+\cref{alg:crate-post-processing:validate} on purpose (``belt and braces'' in the source), so a
+caller that skips \code{load_poly_mesh} still gets \code{Incomplete} rather than a panic or a
+silently shortened list. One gap remains: the loop iterates over \code{owner} and stops at its
+end, so if \code{owner} is shorter than the face range, the trailing faces are silently skipped
+when \code{build_wall_faces} is called directly. Through \code{load_poly_mesh} this cannot
+happen, because \(\abs{\code{owner}} = \abs{\code{faces}} \ge s+n\).
 
 \section{Module field\_reader}\label{sec:crate-post-processing:fields}
 
@@ -345,6 +528,264 @@ file does not exist; read it (a read error is \code{Incomplete}); parse it with
 \code{Incomplete}, never a panic. Missing \emph{individual} fields are not an error. Other
 fields in the time directory (for example \file{nut}, \file{phi}) are ignored.
 
+\section{Module derived\_fields}\label{sec:crate-post-processing:derived}
+\index{derived field}\index{vorticity}\index{Q-criterion}\index{wall shear stress}\index{y+@$y^+$}
+
+Added by Epic QS1WSmb for \tor{TOR-05-qfryvEN}. Every function is pure except
+\code{read_case_kinematic_viscosity}, which reads two files. All quantities are
+\emph{kinematic} (per unit density), because \cli{simpleFoam}'s \file{p} is kinematic pressure
+\(p/\rho\). The full derivations, with every symbol defined, are in \cref{ch:theory}.
+
+\begin{rustcode}
+pub fn total_pressure(p: f64, u: [f64; 3]) -> f64;
+pub fn velocity_jacobian(cell: usize, poly_mesh: &PolyMesh,
+                         velocities: &[[f64; 3]]) -> [[f64; 3]; 3];
+pub fn vorticity_magnitude(jacobian: [[f64; 3]; 3]) -> f64;
+pub fn q_criterion(jacobian: [[f64; 3]; 3]) -> f64;
+pub fn parse_kinematic_viscosity(text: &str) -> Result<f64, PostProcessingError>;
+pub fn read_case_kinematic_viscosity(case_dir: &Path) -> Option<f64>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallShearSample { pub tau_w: f64, pub y_plus: f64 }
+pub fn wall_shear_and_y_plus(u_cell: [f64; 3], wall_face: &WallFace,
+                             nu: f64) -> WallShearSample;
+\end{rustcode}
+\src{crates/post-processing/src/derived_fields.rs:19-200}
+
+\subsection{Total pressure}
+
+With kinematic static pressure \(p\) (from \file{p}) and cell velocity
+\(\vect{U} = (u, v, w)\) (from \file{U}),
+\begin{equation}\label{eq:crate-post-processing:ptotal}
+  p_0 = p + \tfrac12 \norm{\vect{U}}^2 = p + \tfrac12\left(u^2 + v^2 + w^2\right).
+\end{equation}
+\src{crates/post-processing/src/derived_fields.rs:20-22}
+
+\subsection{Velocity gradient by divided differences}\label{sec:crate-post-processing:gradient}
+\index{divided-difference gradient}
+
+The module's documented key decision: the gradient is \emph{not} a Green--Gauss or
+least-squares reconstruction (those need face values on boundary faces, whose boundary
+conditions this crate does not read). Instead each component is a divided difference along the
+cell's adjacency links (\cref{sec:crate-post-processing:adjacency}).
+
+\begin{algo}[scalar\_gradient (private)]\label{alg:crate-post-processing:gradient}
+Inputs: a cell \(c\) with centre \(\vect{x}_c\) and value \(\phi_c\), the cell centres, the
+adjacency lists, and one value \(\phi\) per cell.
+\begin{enumerate}
+  \item If \(c\) has no centre or no value, return \((0,0,0)\). Neighbours with no centre or no
+    value are skipped. (These are \code{.get()} lookups, so a malformed index never panics.)
+  \item For each axis \(k \in \{x, y, z\}\):
+  \begin{enumerate}
+    \item For each neighbour \(n\) of \(c\), in adjacency order: let
+      \(\vect{\delta} = \vect{x}_n - \vect{x}_c\). Its dominant axis is
+      \(\argmax_j \abs{\delta_j}\) (\code{Iterator::max_by} with \code{total_cmp}, so on a tie the
+      \emph{last} maximal axis wins). Skip \(n\) unless its dominant axis is \(k\).
+    \item If \(\delta_k > 0\), record \((\delta^+, \phi^+) = (\delta_k, \phi_n)\); if
+      \(\delta_k < 0\), record \((\delta^-, \phi^-) = (\delta_k, \phi_n)\). A later neighbour on
+      the same side overwrites an earlier one, so with several (for example at a refinement
+      interface) only the last in adjacency order is used.
+    \item Set
+    \begin{equation}\label{eq:crate-post-processing:divdiff}
+      \frac{\partial\phi}{\partial x_k}\bigg|_c \approx
+      \begin{cases}
+        \dfrac{\phi^+ - \phi^-}{\delta^+ - \delta^-} & \text{both sides recorded (central)},\\[2ex]
+        \dfrac{\phi^+ - \phi_c}{\delta^+} & \text{only } +,\\[2ex]
+        \dfrac{\phi^- - \phi_c}{\delta^-} & \text{only } -,\\[1ex]
+        0 & \text{neither.}
+      \end{cases}
+    \end{equation}
+  \end{enumerate}
+\end{enumerate}
+\end{algo}
+\src{crates/post-processing/src/derived_fields.rs:24-76}
+
+Only the dominant component \(\delta_k\) of each offset is used. The other components are
+ignored, so on a skewed or non-orthogonal mesh the result is a first-order approximation. For a
+field that is affine in \(x_k\) and constant in the other directions, every branch of
+\cref{eq:crate-post-processing:divdiff} is exact, which is what the unit tests rely on. A cell
+with no neighbour along an axis (a one-cell-thick 2-D mesh in \(z\), say) gets a zero
+derivative along that axis.
+
+\code{velocity_jacobian(c, mesh, U)} applies the algorithm to each velocity component \(i\) and
+returns \(J_{ij} = \partial U_i/\partial x_j\) at \(c\). Each call copies the \(i\)-th component
+of \emph{all} cells into a new \code{Vec}, so one call costs \(O(N_c)\) time and memory even
+though only the cell and its neighbours are read (\cref{sec:crate-post-processing:limits}).
+\src{crates/post-processing/src/derived_fields.rs:78-95}
+
+\subsection{Vorticity and Q-criterion}
+
+From the Jacobian \(J\),
+\begin{gather}
+  \vect{\omega} = \nabla\times\vect{U} =
+  \bigl(J_{zy} - J_{yz},\; J_{xz} - J_{zx},\; J_{yx} - J_{xy}\bigr),
+  \qquad \code{vorticity_magnitude} = \norm{\vect{\omega}},
+  \label{eq:crate-post-processing:vorticity}\\
+  \bm{S} = \tfrac12\bigl(J + J^{\mathsf T}\bigr),\quad
+  \bm{\Omega} = \tfrac12\bigl(J - J^{\mathsf T}\bigr),\qquad
+  Q = \tfrac12\bigl(\norm{\bm{\Omega}}_F^2 - \norm{\bm{S}}_F^2\bigr),
+  \label{eq:crate-post-processing:q}
+\end{gather}
+where \(\norm{\cdot}_F\) is the Frobenius norm (\(\norm{\bm{A}}_F^2 = \sum_{ij} A_{ij}^2\)).
+In code indices, \(J_{zy}\) is \code{jacobian[2][1]}, and so on.
+\src{crates/post-processing/src/derived_fields.rs:97-119}
+
+\subsection{Kinematic viscosity}\label{sec:crate-post-processing:nu}
+\index{kinematic viscosity}
+
+\begin{algo}[parse\_kinematic\_viscosity]\label{alg:crate-post-processing:nu}
+\begin{enumerate}
+  \item Strip \code{//} comments. For each trimmed line that starts with \code{nu} followed by
+    whitespace or \code{[}:
+  \item Remove trailing \code{;} characters. If the rest contains \code{]}, take the text after
+    the last \code{]} (this skips \code{[0 2 -1 0 0 0 0]}); otherwise take all of it.
+  \item Parse it as \code{f64}. Failure is \code{Incomplete}. A value \(\le 0\) is
+    \code{Incomplete} (no silent fallback). Otherwise return it. Only the first matching line is
+    considered.
+  \item No matching line: \code{Incomplete}.
+\end{enumerate}
+\end{algo}
+\src{crates/post-processing/src/derived_fields.rs:121-152}
+
+Both \code{nu [0 2 -1 0 0 0 0] 0.01;} and \code{nu 0.01;} parse. The older named form
+\code{nu nu [0 2 -1 0 0 0 0] 0.01;} also parses (the text after \code{]} is taken). A
+\code{nu} entry nested inside a sub-dictionary (for example a non-Newtonian model's
+coefficients) is matched the same way, because the parser does not track braces.
+
+\code{read_case_kinematic_viscosity(case_dir)} tries \file{constant/transportProperties}
+(\OF{} v2406) and then \file{constant/physicalProperties} (\OF{} 11). It returns the first file
+that both reads and parses, or \code{None}. A file that exists but does not parse falls through
+to the next one. There is no default value.
+\src{crates/post-processing/src/derived_fields.rs:154-170}
+
+\subsection{Wall shear stress and \texorpdfstring{$y^+$}{y+}}\label{sec:crate-post-processing:wallshear}
+
+The module assumes a no-slip wall and a tangential velocity that rises linearly from zero at the
+wall face to the owner cell's value. For a \code{WallFace} with unit normal \(\unitvec{n}\) and
+distance \(d\) (\cref{eq:crate-post-processing:walldist}), owner-cell velocity
+\(\vect{U}_c\), and kinematic viscosity \(\nu\):
+\begin{align}
+  \vect{U}_t &= \vect{U}_c - (\vect{U}_c\cdot\unitvec{n})\,\unitvec{n},
+    \label{eq:crate-post-processing:tangential}\\
+  \tau_w &= \nu\,\frac{\norm{\vect{U}_t}}{\max(d, \epsilon_{\mathrm{mach}})},
+    \label{eq:crate-post-processing:tauw}\\
+  u_\tau &= \sqrt{\max(\tau_w, 0)}, \qquad y^+ = \frac{d\,u_\tau}{\nu},
+    \label{eq:crate-post-processing:yplus}
+\end{align}
+where \(\epsilon_{\mathrm{mach}} = \code{f64::EPSILON} \approx 2.2\times10^{-16}\) guards against
+division by zero. \(\tau_w\) is the \emph{magnitude} of the kinematic wall shear stress
+(\(\tau_w/\rho\), units \si{\metre\squared\per\second\squared}), not a vector. \(y^+\) uses the
+unclamped \(d\), so a zero distance gives \(y^+ = 0\). \(\nu\) is not checked here, so
+\(\nu = 0\) would give \(y^+ = \infty\) or NaN. The screen only calls this with a \(\nu\) that
+passed \cref{alg:crate-post-processing:nu}.
+\src{crates/post-processing/src/derived_fields.rs:172-200}
+
+This model is exact when the near-wall velocity is affine in the wall-normal distance, and first
+order otherwise. It ignores wall functions: with \code{nutkWallFunction}-type boundary
+conditions, \OF{}'s own \code{wallShearStress} uses \(\nu + \nu_t\) at the wall, so on a coarse
+wall-function mesh this \(\tau_w\) can differ from \OF's (background, not checked by the code).
+
+% ---------------------------------------------------------------------
+\section{Module forces\_reader}\label{sec:crate-post-processing:forces}
+\index{forces function object}\index{Force Breakdown}
+
+Added by Epic QS1WSmb for \tor{TOR-05-2qbyXRx}. The crate does not integrate pressure or
+viscous stress over wall faces. It reads the totals that \OF's \code{forces} function object
+writes. \crate{case-writer} adds one such object per Wall-role patch, named
+\code{<patch>_forces}, with \code{rho rhoInf; rhoInf 1;} and \code{CofR (0 0 0)}
+(\file{crates/case-writer/src/forces_function_object.rs}).
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ForceMomentComponents { pub pressure: [f64; 3], pub viscous: [f64; 3] }
+impl ForceMomentComponents { pub fn total(&self) -> [f64; 3]; }   // pressure + viscous
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PatchForces { pub patch: String,
+                         pub force: ForceMomentComponents,
+                         pub moment: ForceMomentComponents }
+
+pub fn read_patch_forces(case_dir: &Path, patch: &str)
+    -> Result<PatchForces, PostProcessingError>;
+pub fn read_all_patch_forces(case_dir: &Path, wall_patches: &[String])
+    -> Result<Vec<PatchForces>, String>;
+\end{rustcode}
+\src{crates/post-processing/src/forces_reader.rs:26-176}
+
+\code{total()} is the component-wise sum
+\(\vect{F} = \vect{F}_p + \vect{F}_v\); a private \code{add} sums two values the same way.
+
+\subsection{Recognised layouts}
+
+The latest output time directory is chosen with \code{find_latest_time_dir}
+(\cref{eq:crate-post-processing:latest}) applied to
+\file{<case_dir>/postProcessing/<patch>_forces}. In it, the last line that is not blank and
+does not start with \texttt{\#} (after leading whitespace) is parsed. Two layouts are recognised:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Layout & File(s) & Last data line \\
+\midrule
+\OF{} 11 (nested) & \file{forces.dat} & \code{t ((px py pz) (vx vy vz) (ox oy oz)) ((mpx mpy mpz) (mvx mvy mvz) (mox moy moz))} \\
+\OF{} v2406 (flat) & \file{force.dat} and \file{moment.dat} & \code{t Tx Ty Tz px py pz vx vy vz ox oy oz} in each file \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Here \(p\) is the pressure part, \(v\) the viscous part, \(o\) the porous part, \(T\) the total and
+\(m\) a moment. The nested parser splits the line on \code{(} and \code{)}, keeps every token
+that parses as \code{f64}, and requires exactly 19 numbers: the time, nine force numbers and nine
+moment numbers. The flat parser splits on whitespace and requires exactly 13 numbers. Porous
+and total values are read past but not stored; the total is recomputed by \code{total()}.
+\src{crates/post-processing/src/forces_reader.rs:64-121}
+
+\begin{algo}[read\_patch\_forces]\label{alg:crate-post-processing:forces}
+\begin{enumerate}
+  \item Find the latest numeric sub-directory of
+    \file{postProcessing/<patch>_forces}. None: \code{Incomplete}.
+  \item Try the nested layout: read \file{forces.dat}, take its last data line, parse 19
+    numbers. Force pressure \(=\) numbers 1--3, viscous 4--6; moment pressure 10--12, viscous
+    13--15 (0-based).
+  \item If that fails for any reason (file missing, unreadable, wrong count), try the flat
+    layout: both \file{force.dat} and \file{moment.dat} must exist and each last data line must
+    give 13 numbers. Pressure \(=\) numbers 4--6, viscous 7--9.
+  \item If both fail: \code{Incomplete}. Otherwise return \code{PatchForces}.
+\end{enumerate}
+\end{algo}
+\src{crates/post-processing/src/forces_reader.rs:123-140}
+
+Only the last line is read, so the table shows the forces at the latest written iteration, not
+an average. A half-written last line has the wrong number count and falls through to
+\code{Incomplete}. Both layouts are verified only against hand-written fixtures, not against
+real \OF{} 11 or v2406 output (the module comment assigns that to the nightly/weekly validation
+gate). In particular, if a real \OF{} 11 \file{forces.dat} omits the porous group, it has 13
+numbers, not 19, and would not be recognised.
+
+\subsection{Force Breakdown rows}
+
+\begin{algo}[read\_all\_patch\_forces]\label{alg:crate-post-processing:breakdown}
+\begin{enumerate}
+  \item For each name in \code{wall_patches}, in order, call \code{read_patch_forces}. On the
+    first failure return \code{Err} with the message
+\begin{textcode}
+No forces output found for patch '<patch>'. Expected postProcessing/<patch>_forces/<time>/forces.dat (OpenFOAM 11) or force.dat + moment.dat (OpenFOAM v2406).
+\end{textcode}
+    No partial table is returned.
+  \item Append a row named \code{Total} whose force and moment are the component-wise sums of
+    all rows:
+    \(\vect{F}^{\text{Total}}_{p} = \sum_{\text{patches}} \vect{F}_{p}\), and likewise for
+    \(\vect{F}_v\), \(\vect{M}_p\) and \(\vect{M}_v\).
+\end{enumerate}
+\end{algo}
+\src{crates/post-processing/src/forces_reader.rs:142-176}
+
+The values are what \OF{} wrote. Because \crate{case-writer} sets \code{rhoInf 1} and
+\cli{simpleFoam}'s pressure is kinematic, they are forces and moments per unit density
+(\si{\metre\tothe{4}\per\second\squared} and \si{\metre\tothe{5}\per\second\squared}), with
+moments about the origin. A patch named \code{Total} would collide with the summary row's name.
+
+% ---------------------------------------------------------------------
 \section{Module cut\_plane}\label{sec:crate-post-processing:cutplane}
 \index{cut plane}\index{ray--plane intersection}
 
@@ -476,12 +917,20 @@ from \code{picked_field_values}, formatted with one decimal (\code{{:.1}}) and n
 
 \section{Errors and user-facing strings}\label{sec:crate-post-processing:strings}
 
-The crate itself has no user-facing strings apart from the report text above. The banner the
-Post-Processing screen shows for any \code{find_latest_time_dir}, \code{read_result_fields} or
-\code{load_poly_mesh} failure is defined in \crate{app}
-\src{crates/app/src/screens/post_processing.rs:49-55}: problem \uistr{Could not read the result
+The crate's only user-facing strings are the report text above and the
+\code{read_all_patch_forces} message (\cref{alg:crate-post-processing:breakdown}), which the
+screen shows in place of the Force Breakdown table. The banner the Post-Processing screen shows
+for any \code{find_latest_time_dir}, \code{read_result_fields} or \code{load_poly_mesh} failure
+(now including the consistency checks of \cref{alg:crate-post-processing:validate} and a
+malformed \file{boundary}) is defined in \crate{app}
+\src{crates/app/src/screens/post_processing.rs:99-105}: problem \uistr{Could not read the result
 fields: the time directory is incomplete.}, action \uistr{Wait for the run to finish writing,
 then retry.}, button \ui{Retry} (\cref{ch:crate-app}).
+
+When no \(\nu\) is found, \crate{app} (not this crate) shows
+\uistr{\textit{Field} unavailable: no valid kinematic viscosity (nu > 0) found in
+constant/transportProperties or constant/physicalProperties.} for wall shear stress and \(y^+\)
+\src{crates/app/src/screens/post_processing.rs:278-287}.
 
 \section{Usage example}\label{sec:crate-post-processing:examples}
 
@@ -525,6 +974,57 @@ fixture of \cref{fig:crate-post-processing:topology} gives \((0.5,0.5,0.5)\) and
 \((0.5,0.5,1.5)\). \\
 \code{test_find_count_and_list_body_returns_none_on_truncated_file} & A list without \code{)} is
 \code{None}. \\
+\code{test_compute_cell_neighbours_only_links_cells_across_internal_faces} & In the two-cell
+fixture only the internal face links cells 0 and 1. \\
+\code{test_parse_boundary_reads_patch_type_nfaces_and_startface} & The \code{inlet}/\code{walls}
+fixture gives both patches' type, \code{nFaces} and \code{startFace}. \\
+\code{test_build_wall_faces_only_keeps_type_wall_patches} & A \code{patch} entry is dropped; the
+\code{wall} face has owner 0, distance 0.5 and \(\abs{n_z} = 1\). \\
+\code{test_face_center_rejects_an_out_of_range_vertex_index},
+\code{test_face_normal_rejects_an_out_of_range_vertex_index} & Both return \code{Incomplete}. \\
+\code{test_build_wall_faces_rejects_a_face_index_past_the_end_of_faces} & A wall range past
+\code{faces} is \code{Incomplete}. \\
+\code{test_validate_mesh_consistency_rejects_an_owner_count_that_does_not_match_faces},
+\code{test_validate_mesh_consistency_rejects_an_out_of_range_vertex_index} & Both give
+\code{Incomplete}. \\
+\code{test_validate_mesh_consistency_accepts_the_two_cell_fixture} & A consistent mesh passes. \\
+\code{test_validate_boundary_consistency_rejects_a_range_past_the_end_of_faces},
+\code{test_validate_boundary_consistency_rejects_start_face_plus_n_faces_overflow} & Both give
+\code{Incomplete}, the second with \code{startFace} 1 and \code{nFaces} equal to \code{usize::MAX}. \\
+\code{test_load_poly_mesh_reports_incomplete_for_a_malformed_owner_file} (\tor{TOR-05-NdYX1ws}) &
+End to end on disk: an \file{owner} shorter than \file{faces} is \code{Incomplete}, not a panic. \\
+\multicolumn{2}{@{}l}{\file{derived_fields.rs} (\tor{TOR-05-qfryvEN})} \\
+\code{test_total_pressure_adds_dynamic_head_to_kinematic_static_pressure} &
+\(p = 10\), \(\vect{U} = (2,0,0)\) gives 12. \\
+\code{test_vorticity_magnitude_matches_analytic_value_in_every_cell_of_rotation_fixture} &
+On a \(5\times2\) grid of unit cells with \(\vect{U} = (-ky, kx, 0)\), \(k = 2\), every cell
+(edge cells included) gives \(\norm{\vect{\omega}} = 2k\) within 0.1\,\%. \\
+\code{test_q_criterion_matches_analytic_value_in_every_cell_of_rotation_fixture} & Same
+fixture: \(Q = k^2\) within 0.1\,\%. \\
+\code{test_parse_kinematic_viscosity_reads_value_after_dimension_brackets},
+\code{test_parse_kinematic_viscosity_reads_bare_value_with_no_dimensions} & Both forms give
+0.01. \\
+\code{test_parse_kinematic_viscosity_rejects_non_positive_values} & \code{nu 0;} and
+\code{nu -0.01;} are \code{Incomplete}. \\
+\code{test_read_case_kinematic_viscosity_falls_back_to_physical_properties} & An \OF{} 11-style
+\file{physicalProperties} alone gives 0.02. \\
+\code{test_read_case_kinematic_viscosity_is_none_when_neither_file_exists} & \code{None}. \\
+\code{test_wall_shear_and_y_plus_match_analytic_linear_profile_within_tolerance} &
+\(\vect{U}_c = (-1, 3, 0)\), \(\unitvec{n} = (0,-1,0)\), \(d = 0.5\), \(\nu = 0.01\):
+\(\tau_w = \nu k\) and \(y^+ = d\sqrt{\nu k}/\nu\) within 0.1\,\%. \\
+\multicolumn{2}{@{}l}{\file{forces_reader.rs} (\tor{TOR-05-2qbyXRx})} \\
+\code{test_read_patch_forces_parses_nested_parens_layout} & Exact pressure and viscous force and
+moment from a nested \file{forces.dat}; \code{total()} is \((1.55, 0.21, 0)\). \\
+\code{test_read_all_patch_forces_includes_a_total_row_summing_every_patch} & Rows
+\code{wing}, \code{fuselage}, \code{Total}; Total pressure \((3,0,0)\), viscous \((0.3,0,0)\). \\
+\code{test_read_patch_forces_is_incomplete_not_a_crash_when_file_is_missing} & No output
+directory gives \code{Incomplete}. \\
+\code{test_read_patch_forces_parses_esi_v2406_flat_force_and_moment_files} & The flat
+\file{force.dat}/\file{moment.dat} pair gives the same components. \\
+\code{test_read_patch_forces_still_parses_nested_layout_when_flat_files_are_absent} & Nested
+layout alone works. \\
+\code{test_read_all_patch_forces_names_the_patch_when_no_output_exists_for_it} & The error
+message contains \code{fuselage}. \\
 \multicolumn{2}{@{}l}{\file{field_reader.rs}} \\
 \code{test_parse_field_file_uniform_scalar} & \code{uniform 0} answers 0.0 at any index. \\
 \code{test_parse_field_file_nonuniform_scalar} & Per-cell values; \code{None} past the end. \\
@@ -553,12 +1053,29 @@ The header line and both field lines appear verbatim. \\
   \item Only \file{constant/polyMesh} is read, never a \file{<time>/polyMesh}. The meshing runner
     calls \cli{snappyHexMesh} with only \cli{-case}; whether the final mesh ends up in
     \file{constant/polyMesh} is for real-backend validation to confirm.
-  \item Cell centres are approximate (\cref{sec:crate-post-processing:centres}); cross-file
-    inconsistencies can panic.
+  \item Cell centres are approximate (\cref{sec:crate-post-processing:centres}). Cross-file
+    inconsistencies are rejected by \code{load_poly_mesh}
+    (\cref{alg:crate-post-processing:validate}), but \code{compute_cell_centers} and
+    \code{compute_cell_neighbours} can still panic if called directly with inconsistent slices.
   \item Only four fields (\file{U}, \file{p}, \file{k}, \file{epsilon}) and only
     \code{internalField}; no interpolation --- the probe returns the nearest cell's value.
   \item The cut plane is always axis-aligned and, by default, the Z plane; picks are not clipped
     to the mesh; nearest-cell lookup is linear.
+  \item Derived-field gradients use only the dominant offset component of each adjacency link
+    and only the last neighbour on each side (\cref{alg:crate-post-processing:gradient}): exact
+    for axis-aligned affine fields, first order on skewed or refined meshes, and zero along an
+    axis with no neighbour.
+  \item \code{velocity_jacobian} copies a whole velocity component (\(N_c\) values) three times
+    per call. Evaluating it for every cell, as \crate{app} does, is \(O(N_c^2)\) time.
+  \item Wall shear stress and \(y^+\) use a linear no-slip profile to the owner cell centre,
+    with no wall-function or \(\nu_t\) contribution
+    (\cref{sec:crate-post-processing:wallshear}). Wall patches are recognised only by
+    \code{type wall;} in \file{boundary}. No crate in the workspace writes
+    \file{transportProperties} or \file{physicalProperties}, so for a case set up only by \SF{}
+    \code{read_case_kinematic_viscosity} returns \code{None} and both wall fields are
+    unavailable.
+  \item Forces are not computed here; only \OF's last written forces line is read, in one of two
+    layouts that have been checked only against hand-written fixtures.
 \end{itemize}
 
 \section{Notes on discrepancies}\label{sec:crate-post-processing:notes}
@@ -570,8 +1087,17 @@ The header line and both field lines appear verbatim. \\
     bounding-box center''; \crate{app} computes the bounding box of the approximate cell
     centres, not of the mesh points.
   \item The \code{PostProcessingError::Incomplete} doc comment and \tor{TOR-05-NdYX1ws} promise
-    ``never a crash''; that holds for field files but not for every inconsistent polyMesh
-    (warning box in \cref{sec:crate-post-processing:centres}).
+    ``never a crash''. Since Epic QS1WSmb this holds for every polyMesh inconsistency reached
+    through \code{load_poly_mesh} (\cref{sec:crate-post-processing:load}). It does not hold for
+    direct calls of \code{compute_cell_centers} or \code{compute_cell_neighbours}.
+  \item The module comment of \code{forces_reader} says the layouts are matched against ``a real
+    solver run'' only by the nightly/weekly validation gate. Until that runs, the Force
+    Breakdown table's \OF{} 11 and v2406 support is fixture-verified only.
+  \item The QS1WSmb handoff says the \code{.get()} lookups in \code{derived_fields} are safe
+    because the mesh ``always'' validates first. That is true for the adjacency, but the screen's
+    per-cell velocity and pressure vectors substitute zero for a cell whose value is missing or
+    of the wrong kind (\cref{ch:crate-app}), which is a silent fallback the code comments do not
+    mention.
 \end{itemize}
 
 \section{Coverage}\label{sec:crate-post-processing:coverage}
@@ -582,11 +1108,19 @@ Source file & Item & Documented in \\
 \midrule
 \endhead
 \file{Cargo.toml} & (no dependencies) & \cref{sec:crate-post-processing:deps} \\
-\file{src/lib.rs} & \code{pub mod cut_plane, field_reader, poly_mesh, report} & \cref{sec:crate-post-processing:purpose} \\
+\file{src/lib.rs} & \code{pub mod cut_plane, derived_fields, field_reader, forces_reader, poly_mesh, report} & \cref{sec:crate-post-processing:purpose} \\
  & \code{pub enum PostProcessingError} & \cref{sec:crate-post-processing:error} \\
 \file{src/poly_mesh.rs} & \code{pub(crate) strip_comments}, \code{find_count_and_list_body} & \cref{sec:crate-post-processing:polymesh} \\
  & \code{pub fn parse_points}, \code{parse_faces}, \code{parse_owner_or_neighbour} & \cref{sec:crate-post-processing:polymesh} \\
- & \code{pub struct PolyMesh}, \code{pub fn compute_cell_centers}, \code{pub fn load_poly_mesh} & \cref{sec:crate-post-processing:centres} \\
+ & \code{pub struct WallFace}, \code{pub struct PolyMesh}, \code{pub fn compute_cell_centers} & \cref{sec:crate-post-processing:centres} \\
+ & \code{pub fn load_poly_mesh}, private \code{validate_mesh_consistency}, \code{validate_boundary_consistency}, \code{read} & \cref{sec:crate-post-processing:load} \\
+ & \code{pub fn compute_cell_neighbours} & \cref{sec:crate-post-processing:adjacency} \\
+ & \code{pub struct BoundaryPatchDef}, \code{pub fn parse_boundary}, \code{pub fn build_wall_faces}, \code{pub(crate) face_center}, \code{face_normal} & \cref{sec:crate-post-processing:wallfaces} \\
+\file{src/derived_fields.rs} & \code{pub fn total_pressure}, \code{velocity_jacobian}, \code{vorticity_magnitude}, \code{q_criterion}, private \code{scalar_gradient} & \cref{sec:crate-post-processing:derived,sec:crate-post-processing:gradient} \\
+ & \code{pub fn parse_kinematic_viscosity}, \code{read_case_kinematic_viscosity} & \cref{sec:crate-post-processing:nu} \\
+ & \code{pub struct WallShearSample}, \code{pub fn wall_shear_and_y_plus} & \cref{sec:crate-post-processing:wallshear} \\
+\file{src/forces_reader.rs} & \code{pub struct ForceMomentComponents} (\code{total}, private \code{add}), \code{pub struct PatchForces} & \cref{sec:crate-post-processing:forces} \\
+ & \code{pub fn read_patch_forces}, \code{read_all_patch_forces}; private parsers, \code{last_data_line}, \code{total_row} & \cref{sec:crate-post-processing:forces} \\
 \file{src/field_reader.rs} & \code{pub enum FieldValue}, \code{pub enum FieldData}, \code{value_at} & \cref{sec:crate-post-processing:fields} \\
  & \code{pub fn parse_field_file} & \cref{sec:crate-post-processing:fields} \\
  & \code{pub fn find_latest_time_dir} & \cref{sec:crate-post-processing:fields} \\
@@ -594,6 +1128,6 @@ Source file & Item & Documented in \\
 \file{src/cut_plane.rs} & \code{pub enum Axis}, \code{pub struct CutPlane}, \code{pub fn default_cut_plane} & \cref{sec:crate-post-processing:cutplane} \\
  & \code{pub fn ray_plane_intersection}, \code{pub fn nearest_cell} & \cref{sec:crate-post-processing:cutplane} \\
 \file{src/report.rs} & \code{pub fn generate_report_text}, \code{pub fn write_report} & \cref{sec:crate-post-processing:report} \\
-all & \code{mod tests} (13 tests) & \cref{sec:crate-post-processing:tests} \\
+all & \code{mod tests} (40 tests: 16 \code{poly_mesh}, 9 \code{derived_fields}, 6 \code{forces_reader}, 5 \code{field_reader}, 2 \code{cut_plane}, 2 \code{report}) & \cref{sec:crate-post-processing:tests} \\
 \bottomrule
 \end{longtable}

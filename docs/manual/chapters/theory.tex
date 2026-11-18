@@ -2,9 +2,11 @@
 \index{theory}
 
 This chapter collects the mathematics behind what \SF{} sets up and checks. It covers the
-equations \cli{simpleFoam} solves, the SIMPLE algorithm and its convergence measures, the inlet
-turbulence quantities, the mesh-quality metrics, the meshing geometry, and the geometric
-algorithms of the \crate{geometry} crate.
+equations \cli{simpleFoam} solves, the SIMPLE algorithm and its convergence measures, the force
+and moment coefficients and the monitored-quantity convergence test, the inlet turbulence
+quantities, the mesh-quality metrics, the meshing geometry, the first-cell height for a target
+$y^+$, the geometric algorithms of the \crate{geometry} crate, and the post-processing derived
+fields and force breakdown.
 
 \begin{notebox}[Two kinds of statement]
 Each section separates two things.
@@ -23,7 +25,7 @@ Where a standard relation is shown but \SF{} neither computes nor requires it, i
 \centering
 \caption{Where each topic is computed.}
 \label{tab:theory:who}
-\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.3\linewidth} >{\raggedright\arraybackslash}p{0.18\linewidth} L@{}}
 \toprule
 Topic & Computed by & \SF{} source \\
 \midrule
@@ -35,6 +37,14 @@ Mesh-quality metrics & \OF{} (\cli{checkMesh}) & pass/fail rule in \file{crates/
 Domain box, background cell size & \SF{} & \file{crates/meshing/src/case_writer.rs}, \file{crates/geometry/src/domain.rs} \\
 Refinement-level cell size & \OF{} (\cli{snappyHexMesh}) & level written by \file{crates/meshing/src/case_writer.rs} \\
 Volume, centroid, open edges, fan fill, welding & \SF{} & \file{crates/geometry/src/} \\
+Surface wrap, material-point tests & \SF{} & \file{crates/geometry/src/wrap.rs}, \file{crates/geometry/src/domain.rs} \\
+First-cell height for a target $y^+$ & \SF{} & \file{crates/meshing/src/yplus.rs} \\
+Prism-layer coverage & \OF{} (\cli{snappyHexMesh}) & parsed by \file{crates/meshing/src/layer_coverage.rs} \\
+Force and moment coefficients & \OF{} (\code{forceCoeffs} function object) & read by \file{crates/run-control/src/force_coeffs.rs} \\
+Monitored-quantity convergence & \SF{} & \file{crates/run-control/src/convergence.rs} \\
+Derived fields: total pressure, vorticity, Q-criterion, $\tau_w$, $y^+$ & \SF{} & \file{crates/post-processing/src/derived_fields.rs} \\
+Wall-face normals and distances & \SF{} & \file{crates/post-processing/src/poly_mesh.rs} \\
+Pressure and viscous force and moment per patch & \OF{} (\code{forces} function object) & read by \file{crates/post-processing/src/forces_reader.rs} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -245,9 +255,13 @@ A sample is converged when
 \end{equation}
 with every one of the four fields present in the sample (a missing field means not converged)
 \src{crates/run-control/src/residual.rs:84}. The constants are \code{VELOCITY_CRITERION} $=10^{-4}$
-and \code{PRESSURE_CRITERION} $=10^{-3}$ \src{crates/run-control/src/residual.rs:12}. A run is
-marked converged when the process exits with code 0 and its last sample satisfies
-\cref{eq:theory:sf-converged} \src{crates/run-control/src/session.rs:99}.
+and \code{PRESSURE_CRITERION} $=10^{-3}$ \src{crates/run-control/src/residual.rs:12}.
+
+A run is marked converged when the solver (and, for a parallel run, \cli{reconstructPar}) exits
+with code 0 and the solver's last sample satisfies \cref{eq:theory:sf-converged}
+\src{crates/run-control/src/session.rs:331-340}, or earlier, while the solver is still running,
+when the optional monitored-quantity criterion of \cref{sec:theory:monitored} is met
+\src{crates/run-control/src/session.rs:153-176}.
 
 \begin{warningbox}[Initial versus final residual]
 \OF{}'s \code{residualControl} tests \emph{initial} residuals
@@ -256,6 +270,113 @@ marked converged when the process exits with code 0 and its last sample satisfie
 is typically about a tenth of the initial one, so \SF{}'s test is less strict per sample. It also
 uses strict inequality and requires all three velocity components to appear in the log.
 \end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Force and moment coefficients}\label{sec:theory:force-coeffs}
+\index{force coefficients}\index{lift coefficient}\index{drag coefficient}\index{moment coefficient}
+
+\emph{\OF{} (background).} \SF{} never integrates forces itself. It asks \OF{} to do so through
+function objects in \file{system/controlDict} (\cref{sec:crate-case-writer:functions}) and only
+reads the numbers back.
+
+Let $S$ be the set of boundary faces of the selected patches, $\vect S_f$ the area vector of
+face $f$ (magnitude equal to the face area $A_f$, pointing out of the fluid domain, i.e.\ into
+the body), $p_f$ the kinematic pressure on the face (\cref{sec:theory:rans}), $p_\text{ref}$
+\OF{}'s reference pressure (zero unless set), $\rho_\infty$ the reference density the function
+object is given (\code{rhoInf}), $\vect{\tau}_f$ the kinematic deviatoric viscous stress on the
+face (laminar plus turbulent, $\nu_\text{eff}$ of \cref{eq:theory:rans-mom}), $\vect x_f$ the
+face centre and $\vect x_\text{CofR}$ the moment centre (\code{CofR}). The pressure and viscous
+forces and their moments are
+\begin{align}
+  \vect F_p &= \rho_\infty \sum_{f\in S} (p_f-p_\text{ref})\,\vect S_f, \label{eq:theory:force-pressure}\\
+  \vect F_v &= -\rho_\infty \sum_{f\in S} \vect S_f\cdot\vect{\tau}_f, \label{eq:theory:force-viscous}\\
+  \vect M &= \sum_{f\in S} (\vect x_f-\vect x_\text{CofR})\times
+    \bigl(\rho_\infty (p_f-p_\text{ref})\,\vect S_f - \rho_\infty \vect S_f\cdot\vect{\tau}_f\bigr),
+    \label{eq:theory:moment}
+\end{align}
+with $\vect F = \vect F_p + \vect F_v$; $\vect M = \vect M_p + \vect M_v$ splits the same way.
+These are standard background: \SF{} does not evaluate them, and the exact expression \OF{} uses
+(its stress sign convention in particular) has not been checked against its source here. The
+\code{forces} objects \SF{} writes use $\rho_\infty = 1$ and $\vect x_\text{CofR} = (0,0,0)$, so
+the Force Breakdown table shows forces and moments per unit density
+(\si{\metre\tothe{4}\per\second\squared} and \si{\metre\tothe{5}\per\second\squared})
+\src{crates/case-writer/src/forces_function_object.rs:15-39}; \cref{sec:theory:post:forces}
+covers how \SF{} reads and sums them.
+
+The \code{forceCoeffs} function object non-dimensionalises these with the dynamic pressure
+\begin{equation}\label{eq:theory:dyn-pressure}
+  q_\infty = \tfrac12\,\rho_\infty U_\infty^2 ,
+\end{equation}
+where $U_\infty$ is the reference (free-stream) speed (\code{magUInf}), and with the reference
+area $A_\text{ref}$ (\code{Aref}) and reference length $\ell_\text{ref}$ (\code{lRef}). With unit
+vectors $\unitvec d$ (drag direction, \code{dragDir}), $\unitvec l$ (lift direction,
+\code{liftDir}) and $\unitvec a$ (pitch axis, \code{pitchAxis}),
+\begin{equation}\label{eq:theory:coeffs}
+  C_d = \frac{\vect F\cdot\unitvec d}{q_\infty A_\text{ref}},\qquad
+  C_l = \frac{\vect F\cdot\unitvec l}{q_\infty A_\text{ref}},\qquad
+  C_m = \frac{\vect M\cdot\unitvec a}{q_\infty A_\text{ref}\,\ell_\text{ref}} .
+\end{equation}
+Because $\vect F$ and $\vect M$ are proportional to $\rho_\infty$ for an incompressible case,
+$\rho_\infty$ cancels in \cref{eq:theory:coeffs}; it matters only for the dimensional forces.
+\OF{} v2406 reports the pitching moment as \texttt{CmPitch} (and also \texttt{CmRoll},
+\texttt{CmYaw} and a side-force coefficient \texttt{Cs}); \SF{} uses \texttt{CmPitch} as $C_m$
+\src{crates/run-control/src/force_coeffs.rs:68-73}. The exact column layouts are in
+\cref{ch:file-formats}.
+
+\emph{\SF{} (implemented, partly).} \code{case_writer::dict_writer::ForceCoeffsConfig} carries
+$\unitvec l, \unitvec d, \unitvec a, U_\infty, \rho_\infty, \ell_\text{ref}, A_\text{ref},
+\vect x_\text{CofR}$ into a \code{forceCoeffs1} entry
+\src{crates/case-writer/src/dict_writer.rs:183-233}, but at \code{d42498d} no production code
+creates one: the only values ever written are the unit test's ($\unitvec l = +z$,
+$\unitvec d = +x$, $\unitvec a = +y$, $U_\infty = 50$, $\rho_\infty = 1.225$,
+$\ell_\text{ref} = A_\text{ref} = 1$, $\vect x_\text{CofR} = \vect 0$). No reference value is
+collected from the user, so in a GUI-started run no coefficients exist
+(\cref{sec:crate-run-control:limits}).
+
+% ---------------------------------------------------------------------
+\section{Monitored-quantity convergence}\label{sec:theory:monitored}
+\index{convergence!monitored quantity}
+
+\emph{\SF{} (implemented).} Besides the residual test of \cref{eq:theory:sf-converged}, a run can
+be declared converged when an integral quantity has stopped changing --- the usual engineering
+test for a steady force. Let $v_1,\dots,v_n$ be the history of the chosen coefficient ($C_l$,
+$C_d$ or $C_m$ of \cref{eq:theory:coeffs}), one value per row of the \code{forceCoeffs} output,
+$w \ge 1$ the window length in samples (\code{window}), $\tau > 0$ the tolerance in percent
+(\code{tolerance_percent}), and $\delta = 10^{-6}$ a fixed floor
+(\code{SPREAD_DENOMINATOR_FLOOR}). Over the trailing window
+$W = \{v_{n-w+1},\dots,v_n\}$, with mean $\bar v_W = \tfrac1w\sum_{v\in W} v$,
+\begin{equation}\label{eq:theory:spread}
+  S_W = 100\,\frac{\max W - \min W}{\max\bigl(\abs{\bar v_W},\,\delta\bigr)} ,
+\end{equation}
+and the run is converged as soon as
+\begin{equation}\label{eq:theory:monitored-converged}
+  n \ge w \quad\wedge\quad S_W < \tau
+\end{equation}
+\src{crates/run-control/src/convergence.rs:21-48}. \SF{} then stops the solver at once. (In this
+section only, $\tau$ is the tolerance, not a stress, and $S_W$ is the spread, not a face set.)
+
+\paragraph{Why the floor.} A coefficient that settles near zero (often $C_m$) has a mean much
+smaller than its fluctuation, so the relative spread $(\max-\min)/\abs{\bar v}$ grows without
+bound, and at $\bar v = 0$ is undefined; before the floor was added such a quantity could
+never converge. Dividing by $\max(\abs{\bar v_W},\delta)$ leaves every quantity with
+$\abs{\bar v_W}\ge\delta$ unchanged and turns the test into an absolute one below that:
+\begin{equation}\label{eq:theory:monitored-abs}
+  \abs{\bar v_W} < \delta \;\Longrightarrow\;
+  \Bigl(S_W < \tau \iff \max W - \min W < \tau\cdot 10^{-8}\Bigr).
+\end{equation}
+With the screen's default $\tau = 0.1$ that is an absolute spread below $10^{-9}$, which is
+much stricter than a typical engineering tolerance on $C_m$; a near-zero $C_m$ is therefore
+rarely a practical choice of monitored quantity.
+
+\paragraph{Parallel runs.} A parallel run splits the mesh into $N$ sub-domains
+(\code{numberOfSubdomains N}, method \code{scotch}, a graph partitioner that balances cell
+counts while minimising the faces shared between sub-domains), solves them in $N$ MPI
+processes (\cli{mpirun -np N simpleFoam -parallel}), and reassembles the fields
+(\cli{reconstructPar}). The discretised equations are the same as in a serial run; only the
+linear-solver iterations differ slightly, so residual histories of serial and parallel runs are
+close but not identical. \SF{}'s default $N$ is the logical processor count minus one
+(\cref{eq:crate-wsl2-bridge:cores}) \src{crates/wsl2-bridge/src/lib.rs:49-62}. The
+\file{decomposeParDict} format is in \cref{sec:file-formats:decompose}.
 
 % ---------------------------------------------------------------------
 \section{Inlet turbulence quantities}\label{sec:theory:inlet}\index{turbulence intensity}
@@ -452,6 +573,112 @@ is applied inside them.
 \label{fig:theory:levels}
 \end{figure}
 
+
+% ---------------------------------------------------------------------
+\section{First-cell height for a target y+, and layer coverage}\label{sec:theory:yplus}
+\index{y+@$y^+$}\index{first cell height}\index{skin friction}\index{friction velocity}
+\index{layer coverage}
+
+\emph{Background.} Near a wall, the velocity profile of a turbulent boundary layer scales with
+the \emph{friction velocity} $u_\tau$ and the kinematic viscosity $\nu$. The dimensionless wall
+distance of a point at distance $y$ from the wall is
+\begin{equation}
+  y^+ = \frac{u_\tau\, y}{\nu},\qquad u_\tau = \sqrt{\frac{\tau_w}{\rho}},
+  \label{eq:theory:yplus-def}
+\end{equation}
+where $\tau_w$ is the wall shear stress (\si{\pascal}) and $\rho$ the fluid density
+(\si{\kilogram\per\cubic\metre}). Wall-resolved turbulence models want the first cell next to
+the wall at $y^+ \approx 1$; wall-function models want it in the log layer (roughly
+$30 \lesssim y^+ \lesssim 300$). Before a solve, $\tau_w$ is unknown, so it is estimated from a
+flat-plate skin-friction correlation.
+
+\emph{\SF{} (implemented).} \code{meshing::yplus::first_layer_thickness_m}
+\src{crates/meshing/src/yplus.rs:32} takes the free-stream speed $U_\infty$
+(\si{\metre\per\second}), a reference length $L$ (\si{\metre}), the density $\rho$, the kinematic
+viscosity $\nu$ (\si{\square\metre\per\second}) and a target $y^+$, all required to be strictly
+positive, and evaluates in order:
+\begin{align}
+  \mathrm{Re} &= \frac{U_\infty\, L}{\nu}, \label{eq:theory:yplus-re}\\
+  C_f &= 0.026\,\mathrm{Re}^{-1/7}, \label{eq:theory:yplus-cf}\\
+  \tau_w &= C_f\,\tfrac12\,\rho\,U_\infty^2, \label{eq:theory:yplus-tau}\\
+  u_\tau &= \sqrt{\tau_w/\rho}, \label{eq:theory:yplus-utau}\\
+  \Delta y_1 &= \frac{y^+\,\nu}{u_\tau}. \label{eq:theory:yplus-y1}
+\end{align}
+Here $\mathrm{Re}$ is the Reynolds number based on $L$, $C_f$ the (dimensionless) skin-friction
+coefficient, and $\Delta y_1$ the returned ``first-layer thickness'' in metres, which is
+\cref{eq:theory:yplus-def} solved for $y$. The correlation \cref{eq:theory:yplus-cf} is a
+turbulent flat-plate estimate; the code calls it ``a standard, documented engineering
+estimate'', names no source, and states that it has not been checked against a real
+boundary-layer solve. Applied with $\mathrm{Re}$ based on $L$, it estimates the skin friction at
+distance $L$ from the leading edge of a flat plate in zero pressure gradient. It does not account
+for curvature, pressure gradient, transition or separation.
+
+Substituting \cref{eq:theory:yplus-cf,eq:theory:yplus-tau,eq:theory:yplus-utau} into
+\cref{eq:theory:yplus-y1} gives $u_\tau = U_\infty\sqrt{C_f/2}$, so $\rho$ cancels, and
+\begin{equation}
+  \frac{\Delta y_1}{L}
+  = \frac{y^+}{\mathrm{Re}\,\sqrt{C_f/2}}
+  = \frac{y^+}{\sqrt{0.013}}\;\mathrm{Re}^{-13/14}
+  \approx 8.77\,y^+\,\mathrm{Re}^{-13/14}.
+  \label{eq:theory:yplus-closed}
+\end{equation}
+Consequences: the result does not depend on the density (it only has to be positive to pass the
+input check), it is proportional to the target $y^+$, and for fixed $L$ it falls roughly as
+$1/U_\infty$.
+
+\emph{Worked example} (\tor{TOR-02-Ioz8qju}, and the unit test
+\code{test_first_layer_thickness_matches_tor_example}): $U_\infty = \SI{50}{\metre\per\second}$,
+$L = \SI{1}{\metre}$, $\rho = \SI{1.225}{\kilogram\per\cubic\metre}$,
+$\nu = \SI{1.5e-5}{\square\metre\per\second}$, $y^+ = 1$:
+$\mathrm{Re} = 3.33\times10^{6}$, $C_f = 3.04\times10^{-3}$, $\tau_w = \SI{4.66}{\pascal}$,
+$u_\tau = \SI{1.95}{\metre\per\second}$, $\Delta y_1 = \SI{7.69e-6}{\metre}$.
+
+\emph{Convention.} $\Delta y_1$ is the wall distance at which $y^+$ reaches the target. If a
+solver evaluates $y^+$ at the first cell \emph{centre}, a first cell of height $\Delta y_1$
+gives about half the target $y^+$; the calculator does not apply that factor. The
+Post-Processing screen evaluates $y^+$ a posteriori at the first cell centre
+(\cref{eq:theory:yplus}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.75\linewidth,height=6.5cm,
+  xmode=log,ymode=log,
+  xlabel={Reynolds number $\mathrm{Re} = U_\infty L/\nu$},
+  ylabel={$\Delta y_1 / L$},
+  xmin=1e4,xmax=1e8,ymin=1e-7,ymax=1e-1,
+  grid=major,legend pos=north east,legend cell align=left]
+  \addplot[thick,sfAccent,domain=1e4:1e8,samples=2] {1/sqrt(0.013)*exp(-13/14*ln(x))};
+  \addlegendentry{$y^+ = 1$}
+  \addplot[thick,sfWarn,dashed,domain=1e4:1e8,samples=2] {30/sqrt(0.013)*exp(-13/14*ln(x))};
+  \addlegendentry{$y^+ = 30$}
+  \addplot[thick,sfOk,dotted,domain=1e4:1e8,samples=2] {100/sqrt(0.013)*exp(-13/14*ln(x))};
+  \addlegendentry{$y^+ = 100$}
+  \addplot[only marks,mark=*,mark size=2pt,black] coordinates {(3.333e6,7.69e-6)};
+  \addlegendentry{TOR example ($L=\SI{1}{m}$)}
+\end{axis}
+\end{tikzpicture}
+\caption{First-cell height relative to the reference length versus Reynolds number,
+\cref{eq:theory:yplus-closed}, for three target $y^+$ values. The marker is the
+\tor{TOR-02-Ioz8qju} example.}
+\label{fig:theory:yplus}
+\end{figure}
+
+\emph{Layer coverage --- \OF{} (background).} During its layer-addition phase,
+\cli{snappyHexMesh} extrudes prism layers from wall patches. Where extrusion would violate the
+mesh-quality limits, it adds fewer layers or none. For a patch $p$ with $N_p$ faces, of which
+$N_p^{\text{full}}$ received the full requested number of layers, the \emph{layer coverage} is
+\begin{equation}
+  C_p = 100\,\frac{N_p^{\text{full}}}{N_p}\ \%,\qquad 0 \le C_p \le 100.
+  \label{eq:theory:layer-coverage}
+\end{equation}
+\emph{\SF{} (implemented).} \SF{} does not compute $C_p$. It reads one number per patch from log
+lines of the form \texttt{<patch>: <percent>\% of faces have full layer coverage}
+\src{crates/meshing/src/layer_coverage.rs:21} and shows it unchanged
+(\cref{sec:crate-meshing:layers}). The value is not checked to lie in $[0,100]$. The generated
+\file{snappyHexMeshDict} requests no layers, so with real \OF{} no layers are added and no such
+line is expected.
+
 % ---------------------------------------------------------------------
 \section{Geometric algorithms}\label{sec:theory:geometry}
 
@@ -575,6 +802,333 @@ Patch names written to \OF{} dictionaries must match the word grammar
   \label{eq:theory:word}
 \end{equation}
 
+\subsection{Point-to-surface distance and the voxel wrap}\index{surface wrap}
+
+\emph{\SF{} (implemented).} The distance from a point $\vect p$ to a triangle $T$ and to a surface
+$\mathcal T$ (a set of triangles) are
+\begin{equation}
+  d(\vect p, T) = \min_{\vect q\in T}\norm{\vect p-\vect q},\qquad
+  d(\vect p, \mathcal T) = \min_{T\in\mathcal T} d(\vect p, T),
+  \label{eq:theory:point-surface-distance}
+\end{equation}
+where $\vect q$ ranges over the closed triangle (interior, edges and vertices). $d(\vect p,T)$ is
+evaluated by locating the closest point $\vect q^\ast$ in one of the seven Voronoi regions of $T$
+(three vertices, three edges, interior) \src{crates/geometry/src/wrap.rs:43}, and
+$d(\vect p,\mathcal T)$ by a brute-force minimum over all triangles
+\src{crates/geometry/src/wrap.rs:112}. For $\mathcal T=\varnothing$ it is $+\infty$.
+
+Let $h>0$ be the wrap resolution (model units), $\vect b_{\min}$ the minimum corner of the
+surface's bounding box and $e_k$ its extent on axis $k\in\{x,y,z\}$. The grid has origin
+$\vect o$, $N_k$ corners on axis $k$, and corners $\vect g_{ijk}$:
+\begin{equation}
+  \vect o = \vect b_{\min} - h\,(1,1,1),\qquad
+  N_k = \left\lceil \frac{e_k + 2h}{h} \right\rceil + 1,\qquad
+  \vect g_{ijk} = \vect o + h\,(i,\,j,\,k),
+  \label{eq:theory:wrap-grid}
+\end{equation}
+with integer indices $0\le i<N_x$, $0\le j<N_y$, $0\le k<N_z$ \src{crates/geometry/src/wrap.rs:131}.
+Cell $C_{ijk}$ is the cube with $\vect g_{ijk}$ as its minimum corner and the eight corners
+$\vect g_{i+\alpha,\,j+\beta,\,k+\gamma}$, $\alpha,\beta,\gamma\in\{0,1\}$. The occupied set is
+\begin{equation}
+  \mathcal O = \bigl\{\, C_{ijk} : d(\vect g, \mathcal T) \le h \ \text{for all eight corners } \vect g \text{ of } C_{ijk} \,\bigr\}.
+  \label{eq:theory:wrap-occupancy}
+\end{equation}
+The wrapped surface $\mathcal W$ is the boundary of the union of occupied cubes: every square
+face shared by a cell in $\mathcal O$ and a cell not in $\mathcal O$ (or lying on the edge of the
+grid), split into two triangles. Every vertex $\vect v$ of $\mathcal W$ is a corner of some cell in
+$\mathcal O$, so the reported deviation satisfies
+\begin{equation}
+  \delta = \max_{\vect v\in V(\mathcal W)} d(\vect v, \mathcal T) \;\le\; h,
+  \label{eq:theory:wrap-deviation}
+\end{equation}
+where $V(\mathcal W)$ is the vertex set of $\mathcal W$ and $\delta=0$ when it is empty. The bound
+is one-sided (distance of $\mathcal W$ from $\mathcal T$, not of $\mathcal T$ from $\mathcal W$) and
+is sampled at vertices only. Because $\mathcal W$ is the boundary of a union of cubes with
+vertices identified by grid index, every edge has an even use count $m(e)\in\{2,4\}$
+(\cref{eq:theory:edge-count}), so $E_b=\varnothing$ and $\mathcal W$ is watertight in the sense of
+\cref{eq:theory:watertight}; $m(e)=4$ (two cubes touching along an edge only) is non-manifold
+and is not flagged.
+
+\emph{Why the corner rule.} A per-centre rule ($d(\text{centre},\mathcal T)\le h$) would only bound
+a corner's distance by $h + \tfrac{\sqrt3}{2}h$, since a corner is $\tfrac{\sqrt3}{2}h$ from the
+centre and $d(\cdot,\mathcal T)$ is 1-Lipschitz. Testing all corners removes that slack. The price
+is that the occupied band can be thin or empty: a cell is occupied only if its whole diagonal
+fits within the $h$-neighbourhood of $\mathcal T$, and for $h$ large compared with the body no cell
+qualifies.
+
+\emph{Background only.} Production wrappers (for example shrink-wrap or level-set methods) fill
+the inside of the outermost shell and smooth the result; \SF{} does neither, so its wrap of a
+closed body is a hollow shell about $h$ to $2h$ thick with axis-aligned faces.
+
+\subsection{Material-point tests: box membership and ray-casting parity}\index{material point}
+
+\emph{\SF{} (implemented).} With domain corners $\vect m$ and $\vect M$ from
+\cref{eq:theory:domain-box} (\code{DomainBox::world_bounds},
+\src{crates/geometry/src/domain.rs:43}), a point $\vect p$ is in the domain when
+\begin{equation}
+  m_k \le p_k \le M_k \qquad \text{for } k\in\{x,y,z\},
+  \label{eq:theory:point-in-box}
+\end{equation}
+inclusive on every face \src{crates/geometry/src/domain.rs:63}.
+
+Inside-ness of $\vect p$ with respect to a closed surface $\mathcal T$ uses the ray
+$\vect x(t) = \vect p + t\,\vect r$, $t>0$, with the fixed, unnormalised direction
+$\vect r=(1,\,10^{-3},\,10^{-4})$. For a triangle with vertices $\vect v_0,\vect v_1,\vect v_2$, the
+M\"oller--Trumbore test \src{crates/geometry/src/domain.rs:84} computes
+\begin{equation}
+\begin{gathered}
+  \vect e_1 = \vect v_1-\vect v_0,\quad \vect e_2 = \vect v_2-\vect v_0,\quad
+  \vect w = \vect r\times\vect e_2,\quad a = \vect e_1\cdot\vect w,\quad
+  \vect s = \vect p-\vect v_0,\quad \vect q = \vect s\times\vect e_1,\\
+  \beta = \frac{\vect s\cdot\vect w}{a},\qquad
+  \gamma = \frac{\vect r\cdot\vect q}{a},\qquad
+  t = \frac{\vect e_2\cdot\vect q}{a},
+\end{gathered}
+  \label{eq:theory:moller-trumbore}
+\end{equation}
+where $\vect e_1,\vect e_2$ are edge vectors, $a$ is the determinant (zero when the ray is
+parallel to the triangle's plane), $\beta,\gamma$ are the barycentric coordinates of the hit
+point (weights of $\vect v_1$ and $\vect v_2$), and $t$ is the ray parameter of the hit. The ray
+hits $T$ when
+$\abs{a}\ge\varepsilon$, $0\le\beta\le1$, $\gamma\ge0$, $\beta+\gamma\le1$ and $t>\varepsilon$, with
+the absolute tolerance $\varepsilon=10^{-9}$. With $n$ the number of triangles hit,
+\begin{equation}
+  \vect p \text{ inside } \mathcal T \iff n \equiv 1 \pmod 2,
+  \label{eq:theory:ray-parity}
+\end{equation}
+\src{crates/geometry/src/domain.rs:121}. This is the Jordan--Brouwer parity argument: a ray
+leaving a bounded region through a closed surface crosses it an odd number of times. It holds
+only when $\mathcal T$ is closed, the ray avoids edges and vertices (the inclusive bounds on
+$\beta,\gamma$ count an edge hit once per adjacent triangle), and no crossing is missed by the
+absolute $\varepsilon$ (since $a$ scales with the square of the edge length, triangles with edges
+below about $\sqrt{\varepsilon}\approx3\times10^{-5}$ model units are skipped). The material point
+is rejected as \emph{inside the geometry} when \cref{eq:theory:ray-parity} holds, and otherwise as
+\emph{outside the domain} when \cref{eq:theory:point-in-box} fails
+\src{crates/geometry/src/domain.rs:148}.
+
+
+% ---------------------------------------------------------------------
+\section{Post-processing derived quantities}\label{sec:theory:post}
+\index{derived field}\index{vorticity}\index{Q-criterion}\index{wall shear stress}\index{y+@$y^+$}
+
+This section covers the five derived fields of the Post-Processing screen (\tor{TOR-05-qfryvEN})
+and the Force Breakdown table (\tor{TOR-05-2qbyXRx}). The derived fields are \emph{\SF{}
+(implemented)}. The forces themselves are \emph{\OF{} (background)}: \SF{} only reads them.
+
+\paragraph{Notation.} Cells are indexed \(c = 0,\dots,N_c-1\). \(\vect{x}_c\) is the
+approximate centre of cell \(c\), the mean of the vertex-mean centres of all faces that touch it
+(\cref{eq:crate-post-processing:cellcentre}). \(\vect{U}_c = (u, v, w)\) is the value of the
+velocity \(\vect u\) of \cref{eq:theory:rans-mom} stored for cell \(c\) in the latest time
+directory, and \(p_c\) the pressure. As in \cref{sec:theory:rans}, \(p\) is the \emph{kinematic}
+pressure \(p_{\text{static}}/\rho\) (\si{\metre\squared\per\second\squared}), with \(\rho\) the
+constant fluid density, and every derived quantity below is kinematic too. \(\nu\) is the
+(laminar) kinematic viscosity (\si{\metre\squared\per\second}) read from the case.
+\(\unitvec{e}_k\) is the unit vector along axis \(k \in \{x,y,z\}\). In this section \(c\) is a
+cell index, not the chord of \cref{sec:theory:domain}.
+
+\subsection{Total pressure}
+\emph{\SF{} (implemented)} \src{crates/post-processing/src/derived_fields.rs:20}
+\begin{equation}
+  p_{0,c} = p_c + \tfrac12\,\norm{\vect{U}_c}^2
+          = p_c + \tfrac12\left(u_c^2 + v_c^2 + w_c^2\right).
+  \label{eq:theory:ptotal}
+\end{equation}
+This is Bernoulli's total head per unit density. \(p_0\) is constant along a streamline in
+steady inviscid flow, so losses show up as a drop in \(p_0\).
+
+\subsection{Velocity gradient}\label{sec:theory:post:grad}
+\emph{\SF{} (implemented)} \src{crates/post-processing/src/derived_fields.rs:24-95}
+
+Vorticity and \(Q\) need the velocity-gradient tensor \(J_{ij} = \partial U_i / \partial x_j\)
+(\(i\) is the velocity component, \(j\) the direction). \SF{} does not use \OF's Green--Gauss
+gradient. For each cell \(c\), each scalar \(\phi \in \{u, v, w\}\) and each axis \(k\), it
+looks at the cells \(n\) that share an internal face with \(c\). Let
+\(\vect{\delta}_n = \vect{x}_n - \vect{x}_c\). A neighbour belongs to axis \(k\) if \(k\) is the
+dominant component of \(\vect{\delta}_n\), i.e.\ \(k = \argmax_j \abs{\delta_{n,j}}\). Among
+those, let \(n^+\) be the last (in adjacency order) with \(\delta_{n,k} > 0\) and \(n^-\) the last
+with \(\delta_{n,k} < 0\). Writing \(\delta^\pm = \delta_{n^\pm,k}\) (signed) and
+\(\phi^\pm = \phi_{n^\pm}\),
+\begin{equation}
+  \left.\frac{\partial\phi}{\partial x_k}\right|_c \approx
+  \begin{cases}
+    \dfrac{\phi^+ - \phi^-}{\delta^+ - \delta^-} & n^+ \text{ and } n^- \text{ exist (central)},\\[2ex]
+    \dfrac{\phi^+ - \phi_c}{\delta^+} & \text{only } n^+ \text{ (one-sided)},\\[2ex]
+    \dfrac{\phi^- - \phi_c}{\delta^-} & \text{only } n^- \text{ (one-sided)},\\[1ex]
+    0 & \text{neither.}
+  \end{cases}
+  \label{eq:theory:divdiff}
+\end{equation}
+\textbf{Accuracy.} If \(\phi\) is affine, \(\phi(\vect{x}) = a + \vect{g}\cdot\vect{x}\), every
+branch returns \(g_k\) exactly provided the offsets \(\vect{\delta}\) are parallel to
+\(\unitvec{e}_k\) (an axis-aligned hexahedral mesh), because the other components of
+\(\vect{\delta}\) are dropped. On a skewed, non-orthogonal or refined mesh the dropped components
+make it a first-order approximation. A one-cell-thick direction (a 2-D case) has no neighbours
+along that axis, so its derivatives are 0.
+
+\subsection{Vorticity}
+\emph{\SF{} (implemented)} \src{crates/post-processing/src/derived_fields.rs:97-103}
+\begin{equation}
+  \begin{aligned}
+  \vect{\omega} = \nabla\times\vect{U}
+  &= \bigl(J_{zy} - J_{yz},\; J_{xz} - J_{zx},\; J_{yx} - J_{xy}\bigr)\\
+  &= \left(\frac{\partial w}{\partial y} - \frac{\partial v}{\partial z},\;
+          \frac{\partial u}{\partial z} - \frac{\partial w}{\partial x},\;
+          \frac{\partial v}{\partial x} - \frac{\partial u}{\partial y}\right),
+  \qquad \omega = \norm{\vect{\omega}}.
+  \end{aligned}
+  \label{eq:theory:vorticity}
+\end{equation}
+The screen shows \(\omega\) (\si{\per\second}). For the rigid rotation
+\(\vect{U} = (-ky, kx, 0)\) used by the tests, \(\omega = 2k\).
+
+\subsection{Q-criterion}
+\emph{\SF{} (implemented)} \src{crates/post-processing/src/derived_fields.rs:105-119}
+
+Split \(J\) into its symmetric strain-rate part \(\bm{S}\) and antisymmetric rotation-rate part
+\(\bm{\Omega}\):
+\begin{equation}
+  \bm{S} = \tfrac12\left(J + J^{\mathsf T}\right),\qquad
+  \bm{\Omega} = \tfrac12\left(J - J^{\mathsf T}\right),\qquad
+  Q = \tfrac12\left(\norm{\bm{\Omega}}_F^2 - \norm{\bm{S}}_F^2\right),
+  \label{eq:theory:q}
+\end{equation}
+where \(\norm{\bm{A}}_F^2 = \sum_{i,j} A_{ij}^2\) is the squared Frobenius norm. \(Q > 0\) marks
+regions where rotation dominates strain, the usual vortex-core indicator. Units
+\si{\per\second\squared}. For the rigid rotation above, \(\bm{S} = 0\) and \(Q = k^2\).
+
+\subsection{Wall normal, wall distance}\label{sec:theory:post:wall}
+\emph{\SF{} (implemented)} \src{crates/post-processing/src/poly_mesh.rs:207-360}
+
+A wall face \(f\) is any face of a patch declared \code{type wall;} in
+\file{constant/polyMesh/boundary}. Let its vertices be \(\vect{x}_0,\dots,\vect{x}_{m-1}\), with
+\(\vect{x}_m \equiv \vect{x}_0\). Its unit normal comes from Newell's method:
+\begin{equation}
+  \vect{N}_f = \sum_{i=0}^{m-1}
+  \begin{pmatrix}
+    (y_i - y_{i+1})(z_i + z_{i+1}) \\
+    (z_i - z_{i+1})(x_i + x_{i+1}) \\
+    (x_i - x_{i+1})(y_i + y_{i+1})
+  \end{pmatrix},\qquad
+  \unitvec{n}_f = \frac{\vect{N}_f}{\norm{\vect{N}_f}}\quad(\unitvec{n}_f = \vect{0}\text{ if } \vect{N}_f = \vect{0}).
+  \label{eq:theory:newell}
+\end{equation}
+For a planar face, \(\vect{N}_f = 2\vect{S}_f\), where \(\vect{S}_f\) is the face area vector
+(magnitude equal to the face area \(A_f\), direction normal to the face by the right-hand rule over
+the vertex order). In \OF's convention boundary faces are ordered so that \(\vect{S}_f\) points
+out of the domain. With \(\vect{x}_f\) the vertex mean of the face and \(\vect{x}_c\) the centre of
+the owner cell, the wall distance is the normal projection
+\begin{equation}
+  d_f = \abs{(\vect{x}_c - \vect{x}_f)\cdot\unitvec{n}_f}.
+  \label{eq:theory:walldist}
+\end{equation}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=1.6,font=\small]
+  % wall face (in perspective as a slab edge) and the owner cell
+  \fill[sfPaper] (0,0) rectangle (3,1.6);
+  \draw[black!40] (0,0) rectangle (3,1.6);
+  \fill[black!15] (-0.4,-0.25) -- (3.4,-0.25) -- (3,0) -- (0,0) -- cycle;
+  \draw[very thick,sfAccent] (0,0) -- (3,0) node[right,text=black]{wall face \(f\)};
+  \node[below,sfnote] at (1.5,-0.27) {domain boundary (\code{type wall;})};
+  % vertices
+  \foreach \x in {0,3}{\fill (\x,0) circle (0.9pt);}
+  \node[below left] at (0,0) {\(\vect{x}_0\)};
+  \node[below right] at (3,0) {\(\vect{x}_1\)};
+  % face centre and normal
+  \fill[sfAccent] (1.5,0) circle (1.3pt);
+  \node[above left,sfAccent] at (1.5,0) {\(\vect{x}_f\)};
+  \draw[-{Stealth},thick,sfWarn] (1.5,0) -- (1.5,-0.75)
+    node[right,text=sfWarn]{\(\unitvec{n}_f\) (outward), \(\vect{S}_f = A_f\,\unitvec{n}_f\)};
+  % owner cell centre
+  \fill (2.1,0.8) circle (1.3pt) node[above right]{\(\vect{x}_c\) (owner cell)};
+  \draw[sfdash] (1.5,0) -- (2.1,0.8);
+  \draw[sfdash] (2.1,0.8) -- (2.1,0);
+  \draw[{Stealth}-{Stealth}] (2.35,0) -- node[right]{\(d_f\)} (2.35,0.8);
+  % velocity decomposition
+  \draw[-{Stealth},thick] (2.1,0.8) -- (2.9,1.2) node[right]{\(\vect{U}_c\)};
+  \draw[-{Stealth},thick,sfOk] (2.1,0.8) -- (2.9,0.8) node[below right,text=sfOk]{\(\vect{U}_t\)};
+  \draw[black!40] (2.9,0.8) -- (2.9,1.2);
+  % linear profile
+  \draw[sfOk,thin] (0.3,0) -- (0.3,0.8);
+  \draw[-{Stealth},sfOk] (0.3,0.2) -- (0.5,0.2);
+  \draw[-{Stealth},sfOk] (0.3,0.4) -- (0.7,0.4);
+  \draw[-{Stealth},sfOk] (0.3,0.6) -- (0.9,0.6);
+  \draw[-{Stealth},sfOk] (0.3,0.8) -- (1.1,0.8);
+  \node[sfnote,align=left,anchor=west] at (-0.2,1.25) {assumed linear profile,\\\(\vect{U}_t = 0\) at the wall};
+\end{tikzpicture}
+\caption{Wall-face geometry used for wall shear stress and \(y^+\). Newell's method gives the
+face normal \(\unitvec{n}_f\) (parallel to the area vector \(\vect{S}_f\)); the wall distance
+\(d_f\) is the projection of \(\vect{x}_c - \vect{x}_f\) on it; and the owner-cell velocity
+\(\vect{U}_c\) is split into its normal and tangential parts.}
+\label{fig:theory:wallface}
+\end{figure}
+
+\subsection{Wall shear stress and \texorpdfstring{$y^+$}{y+}}
+\emph{\SF{} (implemented)} \src{crates/post-processing/src/derived_fields.rs:172-200}
+
+Assume no slip and a tangential velocity that varies linearly from zero at the wall to the
+owner-cell value. With the symbols of \cref{eq:theory:yplus-def} (wall shear stress \(\tau_w\),
+density \(\rho\), friction velocity \(u_\tau\)), \SF{} evaluates
+\begin{align}
+  \vect{U}_t &= \vect{U}_c - (\vect{U}_c\cdot\unitvec{n}_f)\,\unitvec{n}_f, \label{eq:theory:ut}\\
+  \frac{\tau_w}{\rho} &= \nu\left.\frac{\partial U_t}{\partial n}\right|_w
+         \approx \nu\,\frac{\norm{\vect{U}_t}}{\max(d_f,\ \epsilon_{\mathrm{mach}})}, \label{eq:theory:tauw}\\
+  u_\tau &= \sqrt{\max(\tau_w/\rho,\ 0)}, \qquad
+  y^+ = \frac{d_f\,u_\tau}{\nu}, \label{eq:theory:yplus}
+\end{align}
+with \(\epsilon_{\mathrm{mach}} = 2^{-52} \approx 2.2\times10^{-16}\) (\code{f64::EPSILON}).
+These are \cref{eq:theory:yplus-def} evaluated a posteriori with \(y = d_f\). The screen's wall
+shear stress is the kinematic magnitude \(\tau_w/\rho\) (\si{\metre\squared\per\second\squared});
+multiply by \(\rho\) for pascals. \(u_\tau\) is the friction velocity (\si{\metre\per\second}),
+and \(y^+\) the dimensionless distance of the owner-cell centre from the wall --- the cell-centre
+convention noted in \cref{sec:theory:yplus}. \(\nu\) is the laminar kinematic viscosity only:
+the turbulent viscosity \(\nu_t\) and any wall function are not included. The values are exact
+when the near-wall velocity is affine in \(d\), and first order otherwise.
+
+\emph{\OF{} (background).} \OF's \cli{wallShearStress} function object evaluates
+\(-\vect{S}_f\cdot\bm{R}_{\text{eff}}/A_f\) with the effective (laminar plus turbulent) stress, and
+with wall functions \(\nu_t\) at the wall is set so that the log law holds. On a coarse
+wall-function mesh (\(y^+ \gtrsim 30\)) the two can therefore differ substantially.
+
+\paragraph{Where \(\nu\) comes from.} The first of \file{constant/transportProperties}
+(\OF{} v2406) and \file{constant/physicalProperties} (\OF{} 11) that holds a line
+\code{nu [dims] value;} or \code{nu value;} with value \(> 0\)
+\src{crates/post-processing/src/derived_fields.rs:121-170}. There is no default.
+
+\subsection{Force and moment breakdown}\label{sec:theory:post:forces}
+\emph{\OF{} (background); \SF{} reads and sums.}
+
+For each Wall-role patch \(P\), \SF{} asks \OF{} for a \code{forces} function object with
+\code{rho rhoInf; rhoInf 1;} and \code{CofR (0 0 0)}
+(\file{crates/case-writer/src/forces_function_object.rs}). \OF{} then reports, per patch, the
+pressure and viscous parts of the force and their moments about
+\(\vect{x}_{\mathrm{CofR}} = \vect{0}\): \cref{eq:theory:force-pressure,eq:theory:force-viscous,eq:theory:moment}
+with the face set \(S\) restricted to the faces of \(P\) and \(\rho_\infty = 1\),
+\begin{align}
+  \vect{F}_{p,P} &= \sum_{f \in P} (p_f - p_{\mathrm{ref}})\,\vect{S}_f, &
+  \vect{F}_{v,P} &= -\sum_{f \in P} \vect{S}_f\cdot\vect{\tau}_f,
+    \label{eq:theory:forces}\\
+  \vect{M}_{p,P} &= \sum_{f \in P} \vect{x}_f\times (p_f - p_{\mathrm{ref}})\,\vect{S}_f, &
+  \vect{M}_{v,P} &= -\sum_{f \in P} \vect{x}_f\times (\vect{S}_f\cdot\vect{\tau}_f).
+    \label{eq:theory:moments}
+\end{align}
+The symbols are those of \cref{sec:theory:force-coeffs}. With \(\rho_\infty = 1\) and kinematic
+\(p\), the values are per unit density (\si{\metre\tothe{4}\per\second\squared} for force,
+\si{\metre\tothe{5}\per\second\squared} for moment).
+
+\emph{\SF{} (implemented)} \src{crates/post-processing/src/forces_reader.rs:32-176}. From the
+last line written for each patch, \SF{} takes \(\vect{F}_{p,P}\), \(\vect{F}_{v,P}\),
+\(\vect{M}_{p,P}\), \(\vect{M}_{v,P}\) (porous parts are read past and dropped) and computes
+\begin{equation}
+  \vect{F}_P = \vect{F}_{p,P} + \vect{F}_{v,P},\quad
+  \vect{M}_P = \vect{M}_{p,P} + \vect{M}_{v,P},\quad
+  \vect{F}_{p}^{\text{Total}} = \sum_P \vect{F}_{p,P}
+  \label{eq:theory:force-total}
+\end{equation}
+(likewise for \(\vect{F}_v\), \(\vect{M}_p\) and \(\vect{M}_v\)). To convert to newtons and
+newton-metres, multiply by the physical density \(\rho\).
+
 % ---------------------------------------------------------------------
 \section{Coverage}\label{sec:theory:coverage}
 
@@ -591,15 +1145,26 @@ Source file & Items & Section \\
 \file{crates/case-writer/src/dict_writer.rs} & \code{write_case} (fvSchemes, fvSolution, turbulenceProperties, inlet $k$) & \cref{sec:theory:rans,sec:theory:keps,sec:theory:simple,sec:theory:inlet} \\
 \file{crates/case-writer/src/wizard_state.rs} & \code{SchemeDefaults}, \code{WizardState} inputs & \cref{sec:theory:rans,sec:theory:inlet} \\
 \file{crates/run-control/src/residual.rs} & \code{PRESSURE_CRITERION}, \code{VELOCITY_CRITERION}, \code{is_converged}, residual-line parsing & \cref{sec:theory:residuals} \\
-\file{crates/run-control/src/session.rs} & exit-code and convergence decision & \cref{sec:theory:residuals} \\
+\file{crates/run-control/src/session.rs} & exit-code and convergence decision, monitored-quantity stop & \cref{sec:theory:residuals,sec:theory:monitored} \\
 \file{crates/meshing/src/quality_parser.rs} & \code{parse_checkmesh_output}, limit rule & \cref{sec:theory:mesh-quality} \\
 \file{crates/meshing/src/case_writer.rs} & \code{write_case} (domain box, cell size, levels), \code{is_valid_openfoam_word} & \cref{sec:theory:domain,sec:theory:geometry} \\
-\file{crates/geometry/src/domain.rs} & \code{DomainBox::dimensions}, \code{RefinementBox::around_mesh} & \cref{sec:theory:domain} \\
+\file{crates/geometry/src/domain.rs} & \code{DomainBox::dimensions}, \code{DomainBox::world_bounds}, \code{RefinementBox::around_mesh}, \code{point_in_box}, \code{point_in_mesh}, \code{check_material_point} & \cref{sec:theory:domain,sec:theory:geometry} \\
+\file{crates/geometry/src/wrap.rs} & \code{point_to_mesh_distance}, \code{wrap_surface} & \cref{sec:theory:geometry} \\
 \file{crates/geometry/src/mesh.rs} & \code{triangle_centroid}, \code{volume_magnitude} & \cref{sec:theory:geometry} \\
 \file{crates/geometry/src/repair.rs} & \code{volume_change_percent}, \code{close_loop} & \cref{sec:theory:geometry} \\
 \file{crates/geometry/src/watertight.rs} & \code{open_edge_loops} & \cref{sec:theory:geometry} \\
 \file{crates/geometry/src/stl.rs} & vertex welding & \cref{sec:theory:geometry} \\
 \file{crates/geometry/src/patch.rs} & \code{faces_in_box} & \cref{sec:theory:geometry} \\
 \file{crates/app/src/viewport.rs} & \code{flat_normal} & \cref{sec:theory:geometry} \\
+\file{crates/meshing/src/yplus.rs} & \code{first_layer_thickness_m} & \cref{sec:theory:yplus} \\
+\file{crates/meshing/src/layer_coverage.rs} & layer-coverage log parsing & \cref{sec:theory:yplus} \\
+\file{crates/run-control/src/convergence.rs} & spread test, \code{SPREAD_DENOMINATOR_FLOOR} & \cref{sec:theory:monitored} \\
+\file{crates/run-control/src/force_coeffs.rs} & \code{CmPitch} as $C_m$ & \cref{sec:theory:force-coeffs} \\
+\file{crates/case-writer/src/forces_function_object.rs} & \code{rhoInf 1}, \code{CofR} & \cref{sec:theory:force-coeffs,sec:theory:post:forces} \\
+\file{crates/case-writer/src/dict_writer.rs} & \code{ForceCoeffsConfig}, \code{decompose_par_dict_text} & \cref{sec:theory:force-coeffs,sec:theory:monitored} \\
+\file{crates/wsl2-bridge/src/lib.rs} & default core count & \cref{sec:theory:monitored} \\
+\file{crates/post-processing/src/derived_fields.rs} & \code{total_pressure}, \code{velocity_jacobian}, \code{vorticity_magnitude}, \code{q_criterion}, \code{parse_kinematic_viscosity}, \code{wall_shear_and_y_plus} & \cref{sec:theory:post} \\
+\file{crates/post-processing/src/poly_mesh.rs} & \code{face_normal} (Newell), \code{face_center}, \code{build_wall_faces}, \code{compute_cell_centers} & \cref{sec:theory:post:wall} \\
+\file{crates/post-processing/src/forces_reader.rs} & \code{ForceMomentComponents::total}, \code{read_all_patch_forces} (Total row) & \cref{sec:theory:post:forces} \\
 \bottomrule
 \end{longtable}

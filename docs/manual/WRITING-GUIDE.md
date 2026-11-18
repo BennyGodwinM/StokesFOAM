@@ -16,7 +16,7 @@ macros live in `docs/manual/preamble.tex`. Read the preamble before writing anyt
 - Quote UI strings and error messages exactly: `\uistr{...}` inline, or a `textcode` listing for
   long or multi-line text.
 - Cite sources with `\src{crates/geometry/src/stl.rs:42}` (repo-relative path plus optional line).
-- The manual documents `develop` at commit `6b1e62e`. When you update a chapter after code
+- The manual documents `develop` at commit `d42498d`. When you update a chapter after code
   changes, update its "Documented as of" line too.
 
 ## Typesetting rules

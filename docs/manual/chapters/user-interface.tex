@@ -10,9 +10,10 @@ The audience is a CFD engineer who already knows \OF{} and its dictionaries but 
 check the result by hand.
 
 \begin{notebox}[Scope]
-Everything here describes behaviour that exists in the code. That includes the Post-Processing
-screen (\cref{ch:user-post}), the newest addition. Features
-that are planned but not built are collected in \cref{sec:user-interface:not-yet}.
+Everything here describes behaviour that exists in the code at \file{develop} commit
+\code{d42498d}, including the History \& Trust screen (\cref{ch:user-reliability}), the newest
+addition. Features that are planned but not built are collected in
+\cref{sec:user-interface:not-yet}.
 \end{notebox}
 
 % ---------------------------------------------------------------------
@@ -178,7 +179,8 @@ Tab & Page heading & Enabled when \\
   \ui{Solve} and the write succeeded). \\
 \ui{Post-Processing} & Post-Processing & Always. The screen shows an empty state until results
   exist on disk. \\
-\ui{History \& Trust} & History \& Trust & Always. It is a placeholder in this build. \\
+\ui{History \& Trust} & History \& Trust & Always. It shows the change history
+  (\cref{sec:user-reliability:history}). \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -315,14 +317,25 @@ Saved & Not saved \\
 \midrule
 \begin{minipage}[t]{0.45\textwidth}\raggedright
 Project name and unit; imported triangles and file name; watertight count and repair report;
-patches; domain chord multiples; refinement boxes; the last mesh run (checks and log); the
+patches; domain chord multiples; refinement boxes; the last mesh run (checks, layer-coverage
+rows and log); the
 mesh-quality override flag.
 \end{minipage} &
-Case Setup Wizard entries; run state and residual plot; Post-Processing cut plane and picked
-point; window size and layout. \\
+Case Setup Wizard entries; run state, residual and force-coefficient plots; the Run settings
+(\uistr{Core count}, monitored-quantity criterion); the material point; the Mesh Workspace's
+\uistr{Parallel core count} and $y^+$ calculator inputs (they reset when \SF{} starts); the
+surface-wrap report; Post-Processing cut plane, picked point and selected field; window size
+and layout. \\
 \bottomrule
 \end{tabularx}
 \end{table}
+
+\begin{warningbox}[Project files from before commit d42498d]
+A project saved by an earlier build after a mesh run is expected not to open in this build,
+because the stored mesh result lacks the new \code{layer_coverage} key
+(\cref{sec:crate-meshing:runner}). \ui{Open Project\ldots} then does nothing and shows no
+message.
+\end{warningbox}
 
 \subsection{Files on disk}\label{sec:user-interface:files}
 
@@ -335,7 +348,7 @@ point; window size and layout. \\
 .2 Wing.stokesfoam.json.lock\DTcomment{present while open}.
 .2 Wing.recovery-a.json\DTcomment{autosave, alternating}.
 .2 Wing.recovery-b.json.
-.2 Wing.history.jsonl\DTcomment{mesh-override records}.
+.2 Wing.history.jsonl\DTcomment{change history (overrides, suppressions)}.
 .2 Wing.runs.json\DTcomment{Run History}.
 .1 \%TEMP\%\textbackslash{}stokesfoam-case\textbackslash{}\DTcomment{the OpenFOAM case (shared)}.
 .2 system\textbackslash{}\DTcomment{controlDict, blockMeshDict, snappyHexMeshDict, fvSchemes, fvSolution}.
@@ -385,6 +398,21 @@ initial focus on its safe option, as listed below:
   \item \uistr{Override mesh-quality gate?} focuses \ui{Cancel}.
   \item \uistr{Recover Project?} focuses \ui{Recover}.
 \end{itemize}
+
+A rejected form moves focus to the field that needs fixing: the New Project name field, and the
+\uistr{Wrap resolution (mm)} field on the Geometry tab when \ui{Confirm} is clicked with an empty,
+zero, negative or non-numeric value (\cref{sec:user-geometry:wrap}). The wrap panel is drawn
+inline on the page rather than as a dialog, so \kbd{Esc} does not close it; use \ui{Cancel}.
+
+Two newer forms do not meet that rule yet. The Run \& Monitoring \uistr{Run settings} editor
+validates its two text fields on \ui{Apply}, but the screen discards the message, so no error
+appears next to the field and focus does not move (\cref{sec:user-run:settings},
+\src{crates/app/src/gui.rs:813}). The Mesh Workspace's $y^+$ calculator shows its message below
+\ui{Calculate} rather than next to the field, and does not move focus
+(\cref{sec:user-mesh:yplus}). The \uistr{Core count} and \uistr{Parallel core count} controls are
+egui drag-number fields: click one (or \kbd{Tab} to it and press \kbd{Enter}) to type a value;
+both are clamped to 1--256. The Post-Processing \ui{Field} drop-down and the History \& Trust
+table's buttons are reached with \kbd{Tab} like any other control.
 
 \Cref{tab:user-interface:shortcuts} lists every shortcut and mouse gesture.
 
@@ -445,13 +473,19 @@ are \textbf{not built} in version 0.1.0:
   \item \textbf{\menu{Settings > OpenFOAM}.} Several error messages point to this dialog, but it
         does not exist. The WSL2 distribution is fixed at \uistr{Ubuntu}, and there is no
         choice between \OF{} v2406 and \OF{}~11. \planned
-  \item \textbf{History \& Trust.} The change-history browser and rollback, convergence
-        studies, Richardson extrapolation and GCI, and credibility records are not built. The
-        tab shows \uistr{This workflow area is built by a later epic.} \planned
+  \item \textbf{History \& Trust: numerical trust.} The tab shows the change history and lets
+        you suppress a change (\cref{sec:user-reliability:history}), but convergence studies,
+        Richardson extrapolation and GCI, and credibility records are not built. Field-level
+        edits (for example Case Setup entries) are not yet recorded in the history. \planned
   \item \textbf{More solver families.} Only \uistr{Steady incompressible RANS (simpleFoam)} is
         offered. There are no transient, LES, compressible or multiphase families. \planned
   \item \textbf{Post-Processing visualisation.} The result mesh, field contours and plane
-        orientation controls are not built. The cut plane is always Z-normal. \planned
+        orientation controls are not built. The cut plane is always Z-normal. Derived fields
+        (total pressure, vorticity, Q-criterion, wall shear stress, \(y^+\)) and the Force
+        Breakdown table \emph{are} built, but only as text: one value line and one table
+        (\cref{sec:user-post:derived,sec:user-post:forces}). Contour plots of them, a per-face
+        wall view, a user-set moment centre, and derived fields in the exported report are not
+        built. \planned
   \item \textbf{File menu project commands, a theme switch, and the Properties and Log panels.}
         \planned
   \item \textbf{Window and layout restore, and the automatic crash-recovery prompt at launch.}

@@ -4,9 +4,12 @@
 \begin{notebox}[Scope]
 Source: \file{crates/app/} --- the library \crate{app} (\file{src/lib.rs}) and the binary
 \cli{stokesfoam} (\file{src/main.rs}), 18 source files under \file{src/}, two integration-test
-files under \file{tests/}, and \file{Cargo.toml}. Documented as of \file{develop} at commit \code{6b1e62e} (version 0.1.0). The Post-Processing
-screen (\file{src/screens/post_processing.rs}) and its \file{gui.rs} wiring arrived with Epic
-jNF7Dy7 (PR \#17, merged).
+files under \file{tests/}, and \file{Cargo.toml}. Documented as of \file{develop} at commit
+\code{d42498d} (version 0.1.0). The Post-Processing screen (\file{src/screens/post_processing.rs})
+and its \file{gui.rs} wiring arrived with Epic jNF7Dy7 (PR \#17) and were extended by Epic
+QS1WSmb (PR \#23); Epic notBBDU added the History \& Trust screen
+(\file{src/screens/history_trust.rs}); Epic cWg5k62 (PR \#24) added the surface wrap, the
+material-point gate, parallel meshing and running, the $y^+$ calculator and the run settings.
 This chapter is developer-oriented: it documents types, functions and control flow. The
 screen-by-screen walkthrough is in the user chapters; the command line is in
 \cref{ch:cli-reference} and on-disk formats in \cref{ch:file-formats}.
@@ -29,7 +32,6 @@ screen-by-screen walkthrough is in the user chapters; the command line is in
 .3 single\_instance.rs\DTcomment{OS lock + loopback focus signal}.
 .3 project.rs\DTcomment{\code{Units}, \code{Project}, name validation}.
 .3 project\_state.rs\DTcomment{\code{ProjectState} snapshot + validation}.
-.3 change\_log.rs\DTcomment{JSON-lines change history}.
 .3 theme.rs\DTcomment{colour tokens, contrast, \code{egui::Visuals}}.
 .3 viewport.rs\DTcomment{\code{egui-wgpu} 3D view, \code{OrbitCamera}}.
 .3 test\_support.rs\DTcomment{debug-only environment switches}.
@@ -40,6 +42,7 @@ screen-by-screen walkthrough is in the user chapters; the command line is in
 .4 case\_setup\_wizard.rs\DTcomment{S-03}.
 .4 run\_monitoring.rs\DTcomment{S-04}.
 .4 post\_processing.rs\DTcomment{S-05}.
+.4 history\_trust.rs\DTcomment{S-06}.
 .3 widgets/.
 .4 mod.rs.
 .4 error\_banner.rs.
@@ -71,7 +74,7 @@ crate; plain boxes on the right are other workspace crates.
   \node[mod, right=of si] (theme) {theme};
   \node[mod, right=of theme] (vp) {viewport};
   \node[mod, below=of si] (ps) {project\_state};
-  \node[mod, right=of ps] (cl) {change\_log};
+  \node[ext, right=of ps] (cl) {change-history (crate)};
   \node[mod, right=of cl] (eb) {widgets::error\_banner};
   \node[mod, below=of ps] (proj) {project};
   % screens
@@ -80,7 +83,8 @@ crate; plain boxes on the right are other workspace crates.
   \node[mod, right=of s2] (s3) {S-03 case setup};
   \node[mod, right=of s3] (s4) {S-04 run};
   \node[mod, right=of s4] (s5) {S-05 post};
-  \node[draw=sfAccent,dashed,rounded corners,fit=(s1)(s2)(s3)(s4)(s5),inner sep=3pt,
+  \node[mod, below=3mm of s1] (s6) {S-06 history};
+  \node[draw=sfAccent,dashed,rounded corners,fit=(s1)(s2)(s3)(s4)(s5)(s6),inner sep=3pt,
         label={[sfnote]below:screens/}] (screens) {};
   % externals (left column)
   \node[ext, left=12mm of cli, yshift=6mm] (xrc) {run-control};
@@ -109,7 +113,7 @@ crate; plain boxes on the right are other workspace crates.
   \draw[use] (cli) -- (xrc);
   \draw[use] (cli) -- (xwsl);
   \draw[use] (cli) -- (xstub);
-  \draw[use,dashed] (screens.west) -- node[sfnote,above,sloped]{all five} (xps.east);
+  \draw[use,dashed] (screens.west) -- node[sfnote,above,sloped]{all six} (xps.east);
 \end{tikzpicture}
 \caption{Module dependencies inside the app crate. The dashed arrow summarises the screens'
 use of workspace crates, listed in \cref{tab:crate-app:screen-deps}.}
@@ -124,14 +128,15 @@ use of workspace crates, listed in \cref{tab:crate-app:screen-deps}.}
 \toprule
 Module & Uses \\
 \midrule
-\code{cli} & \crate{run-control} (\code{sweep}, \code{history}), \crate{wsl2-bridge}, \crate{stub-backend}, \code{change_log} \\
-\code{gui} & \crate{project-store}, \crate{case-writer}, \crate{post-processing}, \crate{meshing}, \crate{wsl2-bridge}, \crate{stub-backend}, every screen, \code{viewport}, \code{theme}, \code{single_instance}, \code{project_state}, \code{change_log}, \code{error_banner} \\
+\code{cli} & \crate{run-control} (\code{sweep}, \code{history}), \crate{wsl2-bridge}, \crate{stub-backend}, \crate{change-history} (\code{now_rfc3339}) \\
+\code{gui} & \crate{project-store}, \crate{case-writer}, \crate{post-processing}, \crate{meshing}, \crate{wsl2-bridge}, \crate{stub-backend}, every screen, \code{viewport}, \code{theme}, \code{single_instance}, \code{project_state}, \crate{change-history}, \code{error_banner} \\
 \code{project_state} & \code{project}, S-01, S-02, \crate{geometry}, \crate{meshing} \\
 S-01 \code{geometry_workspace} & \code{project}, \code{error_banner}, \crate{geometry} \\
-S-02 \code{mesh_workspace} & \code{error_banner}, \code{change_log}, \crate{meshing}, \crate{geometry}, \crate{wsl2-bridge} \\
+S-02 \code{mesh_workspace} & \code{error_banner}, \crate{change-history}, \crate{meshing} (incl.\ \code{yplus}, \code{layer_coverage}), \crate{geometry} (incl.\ \code{domain::check_material_point}), \crate{wsl2-bridge} (\code{detected_default_core_count}) \\
 S-03 \code{case_setup_wizard} & \crate{case-writer}, \crate{geometry} \\
 S-04 \code{run_monitoring} & \code{error_banner}, \crate{run-control}, \crate{wsl2-bridge}, \code{egui_plot} \\
 S-05 \code{post_processing} & \code{error_banner}, \crate{post-processing} \\
+S-06 \code{history_trust} & \code{error_banner}, \crate{change-history} \\
 \code{viewport} & \crate{geometry}, \code{wgpu}, \code{egui-wgpu}, \code{glam}, \code{bytemuck} \\
 \code{test_support} & nothing; nothing calls it (\cref{sec:crate-app:test-support}) \\
 \bottomrule
@@ -146,7 +151,8 @@ its defaults), \code{egui} 0.28, \code{egui_plot} 0.28, \code{egui-wgpu} 0.28, \
 \code{glow} 0.13, \code{bytemuck} 1 (\code{derive}), \code{glam} 0.29, \code{egui_dock} 0.13,
 \code{muda} 0.13, \code{rfd} 0.14, \code{single-instance} 0.3, \code{raw-window-handle} 0.6,
 \code{serde} 1, \code{serde_json} 1, \code{dirs} 5; Windows only: \code{dark-light} 1;
-dev: \code{assert_cmd} 2, \code{predicates} 3.
+dev: \code{assert_cmd} 2, \code{predicates} 3. Workspace path dependencies include
+\crate{change-history}, added by Epic notBBDU (\cref{ch:crate-change-history}).
 
 \begin{warningbox}[eframe persistence is not enabled]
 \code{cargo tree -p app -e features -i eframe} shows \code{eframe}'s features as
@@ -371,6 +377,8 @@ Field & Type & Purpose \\
 \code{case_setup} & \code{CaseSetupWizard} & S-03 state \\
 \code{run_monitoring} & \code{RunMonitoring} & S-04 state \\
 \code{post_processing} & \code{PostProcessing} & S-05 state \\
+\code{history_trust} & \code{HistoryTrust} & S-06 state \\
+\code{history_trust_opened} & \code{bool} & S-06 has read the history file for the current project \\
 \code{viewport} & \code{MeshViewport} & Mesh Workspace 3D view \\
 \code{post_viewport} & \code{MeshViewport} & Post-Processing 3D view \\
 \code{show_about} & \code{bool} & About window visible \\
@@ -496,10 +504,22 @@ is moved out with \code{std::mem::replace} for the call) \\
 2 & \code{render_case_setup_wizard(ui)} \\
 3 & \code{render_run_monitoring(ui)} \\
 4 & \code{render_post_processing(ui, wgpu_render_state)} \\
-5 & label \uistr{This workflow area is built by a later epic.} \\
+5 & \code{render_history_trust(ui)} \src{crates/app/src/gui.rs:860} \\
 \bottomrule
 \end{tabularx}
 \end{center}
+
+The chain's final \code{else}, which shows \uistr{This workflow area is built by a later epic.},
+is now unreachable: tabs 0--5 are all wired.
+
+\code{render_history_trust} opens the screen lazily. If \code{history_trust_opened} is false it
+calls \code{history_trust.open(dir, name)} with \code{project_dir_and_name()} and sets the flag;
+then it dispatches on \code{history_trust.state}: Loading and Empty call the static renderers,
+Error renders the stored banner and calls \code{open} again when its \ui{Retry} button is
+clicked, and Populated calls \code{render_populated_state}. \code{set_open_project} clears the
+flag \src{crates/app/src/gui.rs:339}, so the file is re-read after a project is created or
+opened. Nothing else clears it: an override recorded on the Mesh tab after the History \& Trust
+tab was shown does not appear until the next project switch or restart.
 
 \code{default_dock_layout()} \src{crates/app/src/gui.rs:128} starts with \ui{3D Viewport},
 splits right at fraction 0.75 for \ui{Properties}, splits the viewport node left at 0.22 for
@@ -537,7 +557,10 @@ labels clear and return to Empty.
 mesh, \code{viewport.ui}, hint \uistr{Click a failed check below to highlight its cells above.},
 then \code{render_populated_state}: row $\Rightarrow$ \code{toggle_highlighted_check}, fix
 $\Rightarrow$ \code{start_mesh_run}, override $\Rightarrow$
-\code{submit_override(project_dir_and_name())}. \\
+\code{submit_override(project_dir_and_name())}. The Empty state also draws
+\code{render_core_count_field}, and every state ends with \code{render_yplus_calculator}
+(\cref{sec:crate-app:s02}). The \ui{OK} button of the material-point banners takes the generic
+non-\uistr{View log} branch, which clears the error and returns to Empty. \\
 \code{render_case_setup_wizard} &
 \emph{Empty}: family chosen $\Rightarrow$ \code{start(family, &geometry.patches)}.
 \emph{Error}: red label \uistr{Could not write the case. Check the project folder is writable and try again.}
@@ -551,14 +574,19 @@ otherwise the wizard; Solve $\Rightarrow$ \code{write_case(&mesh.case_dir, &wiza
 \emph{Error}: banner click $\Rightarrow$ Empty.
 \emph{Populated}: \code{poll()}, populated state: Stop $\Rightarrow$ \code{stop()}, history row
 $\Rightarrow$ \code{open_run_log(i)}. On \code{Converged}:
-\code{post_processing.open(&mesh.case_dir, &name)} and \code{active_tab = 4}. \\
+\code{post_processing.open(&mesh.case_dir, &name)} and \code{active_tab = 4}. In the Empty state
+it also renders \code{render_run_settings} and, on \ui{Apply}, calls
+\code{apply_convergence_criterion} --- discarding its \code{Err} (\code{let _ = ...},
+\src{crates/app/src/gui.rs:813}), so validation messages are never shown. \\
 \code{render_post_processing} &
 Always \code{maybe_open(&mesh.case_dir, &name)} first.
 \emph{Empty}: link $\Rightarrow$ \code{active_tab = 3}.
 \emph{Loading}: loading state (never reached; see \cref{sec:crate-app:s05}).
 \emph{Error}: Retry $\Rightarrow$ \code{open} again.
 \emph{Populated}: \ui{Add Cut Plane}, \ui{Export Report\ldots}, \code{post_viewport.ui_with_response};
-a click $\Rightarrow$ \code{screen_to_ray} then \code{handle_click}; overlay; readout. \\
+a click $\Rightarrow$ \code{screen_to_ray} then \code{handle_click}; overlay; readout; then
+\code{render_field_selector} and \code{render_force_breakdown} (Epic QS1WSmb)
+\src{crates/app/src/gui.rs:885-934}. \\
 \bottomrule
 \end{longtable}
 
@@ -734,8 +762,10 @@ Report (default name \file{<case_name>-report.txt}, filter \uistr{Text}: \file{t
 Method & Behaviour \\
 \midrule
 \endhead
-\code{start_mesh_run} & clones mesh, domain, refinement boxes and patches;
-\code{mesh.begin_mesh(..., || Box::new(Wsl2Bridge::new()))}; no-op without a mesh \\
+\code{start_mesh_run} & clones mesh, domain, refinement boxes and patches; copies
+\code{geometry.material_point} into \code{mesh.material_point} \src{crates/app/src/gui.rs:1001};
+\code{mesh.begin_mesh(..., || Box::new(Wsl2Bridge::new()))}; no-op without a mesh. The copy is
+the only hand-off, so the Mesh tab always checks the value currently shown on the Geometry tab \\
 \code{start_solver_run} & history path \file{<dir>/<name>.runs.json} from
 \code{project_dir_and_name}; \code{begin_run(&mesh.case_dir, history, now_rfc3339(), Wsl2Bridge)} \\
 \code{open_mesh_log} & writes \file{<case_dir>/mesh-run.log} (the last log, sliced from the
@@ -871,16 +901,17 @@ check is returned:
 \end{longtable}
 
 % =====================================================================
-\section{change\_log.rs}\label{sec:crate-app:change-log}
+\section{Change history (moved out of this crate)}\label{sec:crate-app:change-log}
 
-\code{ChangeLogEntry { timestamp, kind, description, justification: Option<String> }}
-\src{crates/app/src/change_log.rs:15}. \code{append_entry(dir, name, &entry)} opens
-\file{<dir>/<name>.history.jsonl} in append/create mode and writes one compact JSON line.
-\code{now_rfc3339()} formats the current UTC time as \code{YYYY-MM-DDTHH:MM:SSZ}. With $s$ the
-whole seconds since the Unix epoch, it splits $D = \lfloor s / 86400 \rfloor$ days and
-$t = s \bmod 86400$ seconds of the day, and converts $D$ to a proleptic-Gregorian date with
-Hinnant's \code{civil_from_days} (shift $z = D + 719468$, 400-year eras of 146097 days). The only
-writer of entries is \code{MeshWorkspace::submit_override}. Format: \cref{sec:file-formats:history}.
+\file{src/change_log.rs} was deleted by Epic notBBDU and \code{pub mod change_log} removed from
+\file{src/lib.rs}. Its contents (\code{now_rfc3339}, \code{append_entry}, and the entry type,
+now \code{ChangeEntry}, a superset of the old \code{ChangeLogEntry}) live in the
+\crate{change-history} crate (\cref{ch:crate-change-history}). In this crate:
+\code{MeshWorkspace::submit_override} writes the \code{"mesh_quality_override"} entry with
+\code{change_history::append_entry} \src{crates/app/src/screens/mesh_workspace.rs:339};
+\file{gui.rs} and \file{cli.rs} call \code{change_history::now_rfc3339} for run timestamps; and
+the S-06 screen (\cref{sec:crate-app:s06}) reads and appends to the log. Format:
+\cref{sec:file-formats:history}.
 
 % =====================================================================
 \section{theme.rs}\label{sec:crate-app:theme}
@@ -1085,7 +1116,7 @@ distance are reset every such frame.
 \section{Screens}\label{sec:crate-app:screens}
 
 Each screen is a plain state struct plus \code{render_*} functions called by both \file{gui.rs}
-and the tests. S-01, S-02, S-04 and S-05 use \code{ScreenState { Loading, Empty, Error, Populated }};
+and the tests. S-01, S-02, S-04, S-05 and S-06 use \code{ScreenState { Loading, Empty, Error, Populated }};
 S-03 uses \code{{ Empty, Error, Populated }}. Every \code{Default} starts in Empty.
 
 \subsection{S-01 geometry\_workspace.rs}\label{sec:crate-app:s01}
@@ -1096,7 +1127,9 @@ Free items \src{crates/app/src/screens/geometry_workspace.rs}: \code{RETRY_LABEL
 \code{PreviewTransform} (\code{fit}, \code{to_screen}, \code{to_model}: XY top-down, uniform
 scale, $y$ flipped); \code{RecoverChoice { Recovered, Discarded }}; stable ids
 \code{new_project_name_field_id()}, \code{new_project_open_button_id()},
-\code{recover_button_id()}.
+\code{recover_button_id()}, \code{wrap_resolution_field_id()} (\code{"stokesfoam.wrap.resolution_field"},
+the id focus moves to on a rejected wrap resolution,
+\src{crates/app/src/screens/geometry_workspace.rs:238}).
 
 \code{GeometryWorkspace} public fields (default in brackets): \code{state} [Empty],
 \code{new_project_dialog_open}, \code{new_project_name}, \code{new_project_name_error},
@@ -1109,7 +1142,12 @@ scale, $y$ flipped); \code{RecoverChoice { Recovered, Discarded }}; stable ids
 \code{repair_started_at}, \code{selected_faces}, \code{preview_transform},
 \code{preview_drag_start}, \code{patches}, \code{patch_naming_dialog_open},
 \code{new_patch_name}, \code{domain} [upstream 10, downstream 20 chords],
-\code{refinement_boxes}.
+\code{refinement_boxes}, \code{material_point: [f32; 3]} [$(0,0,0)$], \code{wrap_dialog_open}
+[false], \code{wrap_resolution_mm: String} [empty], \code{wrap_resolution_error:
+Option<String>}, \code{wrap_focus_resolution_field} [false], \code{wrap_report:
+Option<WrapReport>} \src{crates/app/src/screens/geometry_workspace.rs:164}. None of the new
+fields is in \code{ProjectState} (\cref{sec:crate-app:project-state}), so the material point and
+the wrap report are neither saved, autosaved, nor restored by Undo.
 
 \begin{longtable}{@{}p{0.32\textwidth} p{0.63\textwidth}@{}}
 \toprule
@@ -1125,6 +1163,9 @@ Method & Behaviour \\
 \code{poll_import} / \code{cancel_import} & apply result / set cancel flag and return to Empty \\
 \code{import_from_path} & blocking import (headless, tests) \\
 \code{repair}, \code{begin_repair}, \code{poll_repair} & synchronous / background repair \\
+\code{WRAP_RESOLUTION_ERROR} (associated const) & \uistr{Enter a wrap resolution greater than 0 mm.} \src{crates/app/src/screens/geometry_workspace.rs:464} \\
+\code{submit_wrap} & No mesh $\Rightarrow$ false. Parses \code{wrap_resolution_mm.trim()} as \code{f64}; a parse failure or \code{WrapError::NonPositiveResolution} sets \code{wrap_resolution_error} and \code{wrap_focus_resolution_field}, returns false, mesh untouched. On success, \emph{synchronously on the calling (UI) thread}: \code{watertight_loop_count = remaining_open_loops}, store \code{wrap_report}, replace \code{imported_mesh}, clear error, close panel, clear \code{selected_faces}; returns true. Does \emph{not} clear \code{repair_report} or \code{patches} and does not convert units: the ``mm'' value goes to \code{wrap_surface} as model units \src{crates/app/src/screens/geometry_workspace.rs:471} \\
+\code{render_wrap_panel} & Nothing without a mesh. Closed: \ui{Wrap Surface} (opens, clears the error). Open: label \uistr{Wrap resolution (mm)}, \code{TextEdit} with \code{wrap_resolution_field_id()} (requests focus when the flag is set, then clears it), red error label (\code{rgb(0xC0,0x40,0x40)}), \ui{Cancel} (close, clear error), \ui{Confirm} (\code{submit_wrap}). Then, if a report exists: \uistr{Wrapped surface: \{n\} open-edge loops \textperiodcentered{} largest deviation \{x:.3\} mm} \src{crates/app/src/screens/geometry_workspace.rs:740} \\
 \code{select_face(face, add)} & replace or extend the selection \\
 \code{box_select_screen(a, b)} & \code{faces_in_box(mesh, 0, 1, min, max)} via \code{preview_transform} \\
 \code{name_selected_as_patch(name)} & \code{patches.name_patch}, clear selection \\
@@ -1137,7 +1178,7 @@ Method & Behaviour \\
 \code{render_new_project_dialog} & name field, error, units, \ui{Create}/\ui{Cancel}/Escape; I/O failure text \uistr{Could not create the project file (\textless e\textgreater). Choose a different name.} \\
 \code{default_project_dir} & \code{dirs::document_dir()}, else the temp directory \\
 \code{render_recover_dialog} & \uistr{An unclean shutdown was detected.}, \ui{Recover} (initial focus), \ui{Discard}; Escape $\Rightarrow$ Recovered \\
-\code{render_populated_state}, \code{render_preview} & populated content; preview draws edges up to \num{20000} triangles, sampled centroids above \\
+\code{render_populated_state}, \code{render_preview} & populated content in this order: summary, repair report, loop count, \ui{Repair} and its confirmation, separator, \code{render_wrap_panel}, separator, box-select prompt and preview, face list, patches, Domain \& Refinement, separator, \uistr{Material point (checked before meshing --- TOR-02-LHT4CV6)} with \uistr{X}/\uistr{Y}/\uistr{Z} \code{DragValue}s (speed 0.1, no range) \src{crates/app/src/screens/geometry_workspace.rs:784}; preview draws edges up to \num{20000} triangles, sampled centroids above \\
 \bottomrule
 \end{longtable}
 
@@ -1148,23 +1189,55 @@ Constants \code{VIEW_LOG_LABEL = "View log"}, \code{DEFAULT_DISTRIBUTION = "Ubun
 \code{mesh_cancelled}, \code{last_outcome}, \code{highlighted_check}, \code{override_recorded},
 \code{override_dialog_open}, \code{override_justification}, \code{override_needs_initial_focus},
 \code{override_validation_error}, \code{case_dir} (default \file{stokesfoam-case} under the
-system temp directory). \code{PopulatedAction { row_clicked, apply_fix, override_submitted }}.
+system temp directory). Added by Epic cWg5k62 \src{crates/app/src/screens/mesh_workspace.rs:66}:
+\begin{itemize}
+  \item \code{material_point: [f32; 3]} (default origin), copied from
+    \code{GeometryWorkspace::material_point} by \code{start_mesh_run} just before
+    \code{begin_mesh} \src{crates/app/src/gui.rs:1001} (\tor{TOR-02-LHT4CV6});
+  \item \code{num_cores: u32}, default \code{wsl2_bridge::detected_default_core_count()}
+    (\tor{TOR-02-beIdTso}). The doc comment says it is ``shared with Run \& Monitoring's own
+    default''; in fact only the default function is shared. \code{RunMonitoring::num_cores} is a
+    separate field and the two are never synchronised;
+  \item the $y^+$ calculator's text fields \code{yplus_freestream_speed},
+    \code{yplus_reference_length}, \code{yplus_density}, \code{yplus_viscosity},
+    \code{yplus_target_y_plus} (all \code{String}, default empty) and
+    \code{yplus_result: Option<Result<f64, String>>} (\tor{TOR-02-Ioz8qju}).
+\end{itemize}
+None of the new fields is in \code{ProjectState}, so none is saved with a project or restored by
+undo or recovery. \code{PopulatedAction { row_clicked, apply_fix, override_submitted }}.
 
 \begin{longtable}{@{}p{0.3\textwidth} p{0.65\textwidth}@{}}
 \toprule
 Method & Behaviour \\
 \midrule
 \endhead
-\code{begin_mesh(...)} & \code{meshing::case_writer::write_case(case_dir, ...)}; then clear override and highlight, thread runs \code{run_mesh_sequence(backend, "Ubuntu", case_dir, cancelled)}; Loading \\
+\code{begin_mesh(...)} & First \code{check_material_point}; on a problem, set that banner and Error and return (no file written, \code{make_backend} never called). Then \code{meshing::case_writer::write_case(case_dir, ...)}; then clear override and highlight; the thread runs \code{run_mesh_sequence(backend, "Ubuntu", case_dir, num_cores, cancelled)}; Loading \\
 \code{poll_mesh}, \code{cancel_mesh} & apply outcome / cancel to Empty \\
 \code{case_setup_unlocked} & override recorded, or no failed stage and all checks passed \\
 \code{checks}, \code{toggle_highlighted_check(i)} & check list; select/deselect, returns failed cells \\
-\code{submit_override(dir, name)} & empty justification $\Rightarrow$ \uistr{Enter a one-line justification before overriding.}; else append \code{mesh_quality_override} entry, set \code{override_recorded} \\
+\code{layer_coverage()} & \code{last_outcome}'s \code{layer_coverage} rows, or an empty slice (\tor{TOR-02-5cX7LFj}) \\
+\code{check_material_point(mesh, domain, point)} (associated fn) & \code{domain.world_bounds(mesh)}, then \code{geometry::domain::check_material_point}; \code{InsideGeometry} $\Rightarrow$ banner \uistr{Cannot mesh: the material point is inside the geometry, so the wrong region would be meshed.} / \uistr{Move the material point into the fluid region on the Geometry Workspace (S-01).} / \uistr{OK}; \code{OutsideDomain} $\Rightarrow$ \uistr{Cannot mesh: the material point is outside the domain.} / \uistr{Move the material point inside the domain box on the Geometry Workspace (S-01).} / \uistr{OK}; else \code{None} \src{crates/app/src/screens/mesh_workspace.rs:266} \\
+\code{calculate_yplus()} & Parses the five fields in order (trimmed, \code{f64}); the first failure sets \code{Err("Enter a valid number for <field>.")} with \textit{field} \code{freestream speed}, \code{reference length}, \code{density}, \code{kinematic viscosity} or \code{target y-plus}; then \code{yplus::first_layer_thickness_m}, mapping \code{NonPositiveInput} to \code{Err("Every value must be greater than 0.")}; stores the result in \code{yplus_result} \src{crates/app/src/screens/mesh_workspace.rs:291} \\
+\code{submit_override(dir, name)} & empty justification $\Rightarrow$ \uistr{Enter a one-line justification before overriding.}; else \code{change_history::append_entry} of a \code{ChangeEntry} with \code{kind "mesh_quality_override"} (other new fields default), set \code{override_recorded} \\
 \code{render_empty_state} & \uistr{No mesh generated yet.} + \ui{Mesh} \\
+\code{render_core_count_field} & \uistr{Parallel core count} label and an \code{egui::DragValue} on \code{num_cores}, range 1--256; drawn only in the Empty state by \code{render_mesh_workspace} \src{crates/app/src/gui.rs:705} \\
 \code{render_loading_state} & \uistr{Generating mesh\ldots}, spinner, \ui{Cancel} from \SI{10}{s} \\
-\code{render_populated_state} & Check/Value/Limit/Status grid, \ui{Suggested Fix} + \ui{Apply and Re-mesh}, \ui{Override\ldots} or \uistr{Case Setup is unlocked.}, override window with \ui{Override and Solve} \\
+\code{render_populated_state} & Check/Value/Limit/Status grid; if \code{layer_coverage()} is non-empty, a separator, \uistr{Layer Coverage} and a Patch/Full-coverage faces grid with \texttt{\{:.1\}\%} values; \ui{Suggested Fix} + \ui{Apply and Re-mesh}; \ui{Override\ldots} or \uistr{Case Setup is unlocked.}; override window with \ui{Override and Solve} \\
+\code{render_yplus_calculator} & Separator, \uistr{y-plus calculator}, a five-row grid of labels (\uistr{Freestream speed (m/s)}, \uistr{Reference length (m)}, \uistr{Density (kg/m\textasciicircum{}3)}, \uistr{Kinematic viscosity (m\textasciicircum{}2/s)}, \uistr{Target y-plus}) and single-line text edits, a \ui{Calculate} button (calls \code{calculate_yplus}), the label \code{yplus::CF_FORMULA_STATEMENT}, then \uistr{First-layer thickness: \{value:.3e\} m} or the error in red (\code{rgb(0xC0, 0x40, 0x40)}); drawn after every state by \code{render_mesh_workspace} \src{crates/app/src/gui.rs:762} \\
 \bottomrule
 \end{longtable}
+
+The private \code{failure_banner(stage)} now takes the program name from
+\code{MeshStage::program()} instead of its own match, so it covers the two new stages
+(\cli{decomposePar}, \cli{reconstructParMesh}) automatically.
+
+\begin{warningbox}[S-02 accessibility gaps introduced by Epic cWg5k62]
+The $y^+$ fields are \code{egui::Grid} label/text-edit pairs with no programmatic label
+association (\code{labelled_by} is not used); the validation message appears below
+\ui{Calculate}, not next to the offending field; focus does not move to the first invalid field.
+These fall short of the \emph{Forms} UX baseline in \file{CLAUDE.md}. The Parallel core count
+\code{DragValue} likewise has only an adjacent label.
+\end{warningbox}
 
 \subsection{S-03 case\_setup\_wizard.rs}\label{sec:crate-app:s03}
 
@@ -1186,32 +1259,87 @@ latter is rendered next to its field.
 \subsection{S-04 run\_monitoring.rs}\label{sec:crate-app:s04}
 
 \code{RunMonitoringEvent { None, Converged }};
-\code{PopulatedAction { stop_clicked, history_row_clicked }}. Fields: \code{state},
-\code{error}, \code{run_started_at}, private \code{session}, \code{history: RunHistory}, private
-\code{current_run_id}, \code{case_dir}, private \code{history_path} (default
-\file{stokesfoam.runs.json} in the temp directory). Run ids are \code{run-<n>-<pid>}.
+\code{PopulatedAction { stop_clicked, history_row_clicked }};
+\code{RunSettingsAction { apply_convergence_clicked }} (new, Epic cWg5k62). Fields:
+\code{state}, \code{error}, \code{run_started_at}, private \code{session}, \code{history:
+RunHistory}, private \code{current_run_id}, \code{case_dir}, private \code{history_path} (default
+\file{stokesfoam.runs.json} in the temp directory), and since Epic cWg5k62:
+\begin{itemize}
+  \item \code{num_cores: u32} --- default \code{wsl2_bridge::detected_default_core_count()}
+    (\tor{TOR-04-RGQuJRC}); passed to \code{RunSession::start}.
+  \item \code{convergence_criterion: Option<ConvergenceCriterion>} --- the applied criterion,
+    default \code{None}; copied onto the session in \code{begin_run} (\tor{TOR-04-vLvHbD1}).
+  \item The editor state, kept as text so an in-progress edit is not coerced:
+    \code{convergence_quantity} (default \code{MonitoredQuantity::Cd}),
+    \code{convergence_tolerance_percent} (\texttt{"0.1"}), \code{convergence_window}
+    (\texttt{"100"}), \code{convergence_enabled} (\code{false}).
+\end{itemize}
+Run ids are \code{run-<n>-<pid>}.
 
 \begin{longtable}{@{}p{0.25\textwidth} p{0.7\textwidth}@{}}
 \toprule
 Method & Behaviour \\
 \midrule
 \endhead
-\code{begin_run} & load history if readable; \code{RunSession::start("Ubuntu", case_dir, backend)}; Ok: push a \code{Running}/\code{Interactive} record, save, Loading; Err: \code{solver_stopped_unexpectedly()}, Error \\
-\code{poll} & Progress $\Rightarrow$ Populated once a sample exists; Converged $\Rightarrow$ finish (Converged), returns \code{Converged}; FinishedNotConverged $\Rightarrow$ finish (Finished); Failed $\Rightarrow$ banner, Error, finish (Failed) \\
+\code{begin_run} & load history if readable; \code{RunSession::start("Ubuntu", case_dir, backend,
+num_cores)}; Ok: set \code{session.convergence_criterion}, push a \code{Running}/\code{Interactive}
+record, save, Loading; Err: \code{solver_stopped_unexpectedly()}, Error \\
+\code{apply_convergence_criterion} & if not \code{convergence_enabled}: criterion \code{None},
+\code{Ok}. Else parse tolerance (\code{f64}) and window (\code{usize}) from the trimmed text and
+require both \(> 0\); on success store the criterion. \code{Err} strings, verbatim:
+\uistr{Enter a valid tolerance percentage.}, \uistr{Enter a valid iteration window (a whole
+number).}, \uistr{Enter a tolerance percentage greater than 0.}, \uistr{Enter an iteration window
+greater than 0.} On \code{Err} the earlier criterion is kept
+\src{crates/app/src/screens/run_monitoring.rs:152-179} \\
+\code{force_coeff_samples} & the session's Cl/Cd/Cm samples, or empty \\
+\code{converged_criterion_name} & the session's \code{converged_criterion_name} (\texttt{"Cl"},
+\texttt{"Cd"} or \texttt{"Cm"}) once a monitored-quantity convergence fired \\
+\code{poll} & Progress \(\Rightarrow\) Populated once a residual sample exists; Converged
+\(\Rightarrow\) Populated, finish (Converged), returns \code{Converged}; FinishedNotConverged
+\(\Rightarrow\) finish (Finished); Failed \(\Rightarrow\) banner, Error, finish (Failed) \\
 \code{stop} & cancel the session, finish (Stopped) \\
 \code{samples} & residual samples \\
-render methods & \uistr{No run started yet.} + \ui{Run}; \uistr{Starting solver\ldots}; residual plot (one line per field), \ui{Stop}, \ui{Run History} grid \\
+\code{render_run_settings} & \uistr{Run settings}; \uistr{Core count} with a
+\code{DragValue} clamped to 1--256; check box \uistr{Stop on monitored quantity}; when ticked, a
+grid with \uistr{Quantity} (combo box \uistr{Cl}/\uistr{Cd}/\uistr{Cm}), \uistr{Tolerance (\%)},
+\uistr{Window (iterations)} and an \ui{Apply} button that sets
+\code{apply_convergence_clicked} \\
+render methods & \uistr{No run started yet.} + \ui{Run}; \uistr{Starting solver\ldots};
+status line (\uistr{Converged --- \textit{name}} once a monitored-quantity convergence fired,
+else \uistr{Iteration \textit{N} \(\cdot\) Status: Running} / \uistr{Status: Running}), residual
+plot (one line per field), \uistr{Force coefficients} plot (lines \uistr{Cl}, \uistr{Cd},
+\uistr{Cm}; axes \uistr{Iteration}/\uistr{Coefficient}), \ui{Stop}, \ui{Run History} grid \\
 \bottomrule
 \end{longtable}
+
+The run settings are shown only in the Empty state (\code{gui.rs::render_run_monitoring}), so
+they cannot be changed once a run has started. Neither \code{num_cores} nor the criterion is
+saved in the project file. \code{MeshWorkspace} has its own \code{num_cores} field with the same
+default; the two are independent.
 
 The private \code{finish_run} writes the session log to \file{<case_dir>/<run_id>.log} and updates
 the record's status and log path.
 
 \subsection{S-05 post\_processing.rs}\label{sec:crate-app:s05}
 
-Added by Epic jNF7Dy7 (PR \#17, merged into \file{develop}). Fields:
-\code{state}, \code{error}, \code{case_dir}, \code{case_name}, \code{poly_mesh}, \code{fields},
-\code{cut_plane}, \code{picked_point}, private \code{picked_screen_pos}.
+Added by Epic jNF7Dy7 (PR \#17) and extended by Epic QS1WSmb (PR \#23), both merged into
+\file{develop}. Fields: \code{state}, \code{error}, \code{case_dir}, \code{case_name},
+\code{poly_mesh}, \code{fields}, \code{cut_plane}, \code{picked_point}, private
+\code{picked_screen_pos}, and from QS1WSmb \code{selected_field: DerivedField} (default
+\code{TotalPressure}) and \code{nu: Option<f64>}
+\src{crates/app/src/screens/post_processing.rs:61-97}.
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedField { TotalPressure, Vorticity, QCriterion, WallShearStress, YPlus }
+impl DerivedField {
+    pub const ALL: [DerivedField; 5];      // in the order above
+    pub fn label(&self) -> &'static str;   // "Total pressure", "Vorticity", "Q-criterion",
+                                           // "Wall shear stress", "y+"
+    fn is_wall_based(&self) -> bool;       // WallShearStress | YPlus
+}
+\end{rustcode}
+\src{crates/app/src/screens/post_processing.rs:16-51}
 
 \begin{longtable}{@{}p{0.27\textwidth} p{0.68\textwidth}@{}}
 \toprule
@@ -1219,17 +1347,113 @@ Item & Behaviour \\
 \midrule
 \endhead
 \code{maybe_open} & no-op if the case dir is unchanged and not Empty; Empty without further reads unless the latest numeric time directory is $> 0$; else \code{open} \\
-\code{open} & clear plane and pick; \code{find_latest_time_dir} $\to$ \code{read_result_fields} $\to$ \code{load_poly_mesh}; any failure $\Rightarrow$ incomplete banner, Error \\
+\code{open} & clear plane and pick; \code{find_latest_time_dir} $\to$ \code{read_result_fields} $\to$ \code{load_poly_mesh} (which now also rejects inconsistent polyMesh files and reads \file{boundary}); any failure $\Rightarrow$ incomplete banner, Error. On success \code{nu = read_case_kinematic_viscosity(case_dir)} (a missing \code{nu} is not an error) \\
 \code{add_cut_plane} & $z$-normal plane through the bounding-box centre of the cell centres \\
 \code{handle_click} & \code{ray_plane_intersection} with the plane; store point and screen position \\
 \code{picked_field_values} & \code{nearest_cell} then each field's value, formatted \\
 \code{cell_count} & number of cell centres \\
 \code{format_field_value} & scalar \code{{:.1}}; vector \code{({:.1}, {:.1}, {:.1})} \\
+private \code{velocities_per_cell}, \code{pressures_per_cell} & one value per cell from \file{U} / \file{p}; \code{None} if the field is absent. A cell whose value is missing or of the wrong kind becomes \((0,0,0)\) / \(0\) (silent fallback) \\
+\code{derived_cell_values(field)} & for \code{TotalPressure}, \code{Vorticity}, \code{QCriterion}: one value per cell from \code{derived_fields} (\cref{sec:crate-post-processing:derived}); \code{None} for wall-based fields or a missing \file{p}/\file{U} \\
+\code{derived_wall_face_values(field)} & for \code{WallShearStress}, \code{YPlus}: one value per wall face, all wall patches flattened in patch-name order; \code{None} if \code{nu} or \file{U} is missing. A face whose owner cell has no velocity is skipped \\
+\code{selected_field_value_text} & wall-based and \code{nu} is \code{None}: \uistr{\textless label\textgreater{} unavailable: no valid kinematic viscosity (nu > 0) found in constant/transportProperties or constant/physicalProperties.}; wall-based otherwise: the \emph{first} wall face's value; cell-based: the value at \code{nearest_cell(picked_point)}, or \code{None} with no pick. Format \code{"{label} = {value:.4}"} \\
+\code{wall_patch_names} & keys of \code{poly_mesh.wall_faces} (patches with \code{type wall;}) \\
+\code{force_breakdown} & \code{None} with no wall patch; else \code{read_all_patch_forces(case_dir, wall_patch_names())} (\cref{sec:crate-post-processing:forces}) \\
+private \code{format_vec3} & \code{({:.3}, {:.3}, {:.3})} \\
 render methods & \uistr{No converged run to inspect yet.} + \ui{Go to Run \& Monitor}; \uistr{Loading fields\ldots}; error banner; translucent strip overlay and a \SI{5}{px} yellow dot; \uistr{Case: \textless name\textgreater, simpleFoam, \textless n\textgreater{} cells.} \\
+\code{render_field_selector} & \code{egui::ComboBox::from_label("Field")} listing \code{DerivedField::ALL} by \code{label()}, then a label with \code{selected_field_value_text()} if \code{Some} \\
+\code{render_force_breakdown} & nothing if \code{force_breakdown()} is \code{None}; the error string as a label on \code{Err}; else a striped \code{egui::Grid} with headers \uistr{Patch}, \uistr{Pressure force}, \uistr{Viscous force}, \uistr{Total force}, \uistr{Pressure moment}, \uistr{Viscous moment}, \uistr{Total moment} and one row per \code{PatchForces} (last row \code{Total}) \\
 \bottomrule
 \end{longtable}
 
 Nothing sets \code{state = Loading}; \code{open} is synchronous.
+
+\begin{warningbox}[Per-frame cost of the QS1WSmb additions]
+\code{render_field_selector} and \code{render_force_breakdown} run on every repaint of the
+Populated state and cache nothing.
+\begin{itemize}
+  \item With a cell-based derived field selected and a point picked,
+    \code{selected_field_value_text} calls \code{derived_cell_values}, which evaluates the field
+    for \emph{every} cell to read one value. For \code{Vorticity} and \code{QCriterion} each cell
+    calls \code{velocity_jacobian}, which copies all \(N_c\) values of three velocity components,
+    so a single frame is \(O(N_c^2)\) time. The default \code{TotalPressure} is \(O(N_c)\).
+  \item With a wall-based field selected, all wall faces are evaluated per frame (and
+    \code{velocities_per_cell} allocates \(N_c\) entries) to show one value.
+  \item \code{force_breakdown} re-reads every wall patch's forces files from disk on every frame.
+\end{itemize}
+This conflicts with the CLAUDE.md responsiveness budget (frame time under \SI{50}{ms}) for
+realistic meshes. The tests use 1- and 10-cell fixtures and do not measure it.
+\end{warningbox}
+
+\subsection{S-06 history\_trust.rs}\label{sec:crate-app:s06}
+\index{HistoryTrust@\texttt{HistoryTrust}}
+
+Added by Epic notBBDU. The Change History region of the History \& Trust screen
+(wireframe \file{docs/product-vision-planning/ux/wireframes/S-06-history-trust.html}); the
+convergence and credibility regions are Epic KbcEj8T~\planned{}. User view:
+\cref{sec:user-reliability:history}. Engine: \cref{ch:crate-change-history}.
+
+\begin{sloppypar}
+\code{pub const EMPTY_STATE_TEXT = "No changes recorded yet for this case."}
+\src{crates/app/src/screens/history_trust.rs:21}. \code{pub enum ScreenState { Loading, Empty,
+Error, Populated }}. \code{pub struct HistoryTrust} fields: \code{pub state}, \code{pub error:
+Option<ErrorBanner>}, private \code{log: ChangeLog}, \code{project_dir} (default
+\file{stokesfoam-case} under the temp directory), \code{project_name} (default
+\code{"untitled"}), \code{pub conflict_dialog: Option<DependencyConflict>}, private
+\code{conflict_needs_initial_focus}, \code{pub confirm_suppress_dialog: Option<u64>}, private
+\code{confirm_suppress_needs_initial_focus}, and \code{pub persist_error: Option<ErrorBanner>}.
+\end{sloppypar}
+
+\begin{longtable}{@{}p{0.3\textwidth} p{0.65\textwidth}@{}}
+\toprule
+Method & Behaviour \\
+\midrule
+\endhead
+\code{open(dir, name)} & Sets Loading, stores \code{dir}/\code{name}, closes both dialogs and
+clears \code{persist_error}, then \code{ChangeLog::load}: \code{Ok} $\Rightarrow$ Empty or
+Populated; \code{Err} (any kind) $\Rightarrow$ Error with banner \uistr{Could not load the change
+history: the history log could not be read.} / \uistr{Open the project folder to check for a
+lock file.} / \ui{Retry} \src{crates/app/src/screens/history_trust.rs:68}. Synchronous. \\
+\code{log()} & \code{&ChangeLog}. \\
+\code{render_loading_state} (static) & \uistr{Loading change history\ldots} \\
+\code{render_empty_state} (static) & \code{EMPTY_STATE_TEXT} \\
+\code{render_populated_state} & \code{persist_error} banner if set (its \ui{Dismiss} clears it);
+\uistr{\textless n\textgreater{} changes recorded}; striped \code{egui::Grid}
+\code{"history_trust_change_table"} with headers \uistr{\#}, \uistr{Field},
+\uistr{Old $\rightarrow$ New}, \uistr{Time}, \uistr{Actions}. Field falls back to \code{kind};
+missing values show \uistr{---}. Actions: \ui{Suppress this change} for a non-meta, unsuppressed
+entry; \uistr{Suppressed}; else \uistr{---}. Then \kbd{Esc} closes whichever dialog is open, and
+the dialogs are drawn \src{crates/app/src/screens/history_trust.rs:115}. \\
+private \code{request_suppress(id)} & \code{dependents_of(id)} empty $\Rightarrow$ open the
+confirm dialog; else open the conflict dialog with a \code{DependencyConflict}. Either sets its
+initial-focus flag. \\
+private \code{render_confirm_suppress_dialog} & \code{egui::Window} \uistr{Suppress change
+\#\textless id\textgreater?}, body \uistr{This rebuilds the case as if this change had never
+been made. The suppression itself is recorded in the change history and can be undone.},
+\ui{Cancel} (focused on the first frame) and \ui{Suppress} (calls \code{apply_suppress}). \\
+private \code{render_conflict_dialog} & \code{egui::Window} \uistr{Change \textless
+deps\textgreater{} depends on change \#\textless id\textgreater}, body \uistr{Suppressing change
+\#\textless id\textgreater{} would break change \textless deps\textgreater, which depends on it.
+Resolve this before suppressing.}, \ui{Cancel} (focused) and \ui{Resolve and Suppress}.
+\code{<deps>} is the dependents as \code{#41, #45}. \\
+private \code{apply_suppress(id)} & \code{start = len()}; \code{suppress(id)}: \code{Ok}
+$\Rightarrow$ \code{persist_or_rollback(start)}; \code{Err(conflict)} $\Rightarrow$ open the
+conflict dialog. \\
+private \code{confirm_resolve_and_suppress(id)} & Close the conflict dialog;
+\code{resolve_and_suppress(id)}; \code{persist_or_rollback(start)}. \\
+private \code{persist_or_rollback(start)} & \code{persist_from(dir, name, start)}; on error
+\code{truncate(start)} and set \code{persist_error} to \uistr{Could not save the suppression to
+disk: \textless io error\textgreater.} / \uistr{Check the project folder is writable and try
+again.} / \ui{Dismiss} \src{crates/app/src/screens/history_trust.rs:295}. \\
+\bottomrule
+\end{longtable}
+
+Both dialogs are plain \code{egui::Window}s (not collapsible, not resizable), so they are not
+modal: the grid stays interactive behind them, and \kbd{Tab} is not confined to the dialog. The
+confirm dialog's claim that the suppression ``can be undone'' is not backed by code: there is no
+un-suppress, and suppressions are outside \code{ProjectState}, so \kbd{Ctrl+Z} does not reach
+them. The Epic notBBDU handoff's statement that suppression is reversible through the generic
+\code{ProjectState} undo hook is likewise not borne out by \file{project_state.rs}.
 
 % =====================================================================
 \section{widgets/error\_banner.rs}\label{sec:crate-app:banner}
@@ -1255,7 +1479,11 @@ Constructor / site & Problem & Next action & Button \\
 \code{solver_stopped_unexpectedly()} & \uistr{The solver process stopped unexpectedly: WSL2 distribution became unreachable.} & \uistr{Open Settings \textgreater{} OpenFOAM to check the distribution.} & \uistr{Retry} \\
 \code{unsupported_format_error()} (S-01) & \uistr{Could not import this file: unsupported format.} & \uistr{Choose an STL file.} & \uistr{Retry} \\
 \code{incomplete_error_banner()} (S-05, private) & \uistr{Could not read the result fields: the time directory is incomplete.} & \uistr{Wait for the run to finish writing, then retry.} & \uistr{Retry} \\
-\code{failure_banner(stage)} (S-02, private) & \uistr{Mesh generation failed: \textless program\textgreater{} exited with an error.} & \uistr{See the log for the failing stage.} & \uistr{View log} \\
+\code{failure_banner(stage)} (S-02, private) & \uistr{Mesh generation failed: \textless program\textgreater{} exited with an error.} (\textit{program}: \code{blockMesh}, \code{decomposePar}, \code{snappyHexMesh}, \code{reconstructParMesh} or \code{checkMesh}; \code{decomposePar} also when \file{decomposeParDict} could not be written) & \uistr{See the log for the failing stage.} & \uistr{View log} \\
+S-02 material point inside geometry & \uistr{Cannot mesh: the material point is inside the geometry, so the wrong region would be meshed.} & \uistr{Move the material point into the fluid region on the Geometry Workspace (S-01).} & \uistr{OK} \\
+S-02 material point outside domain & \uistr{Cannot mesh: the material point is outside the domain.} & \uistr{Move the material point inside the domain box on the Geometry Workspace (S-01).} & \uistr{OK} \\
+S-06 \code{open} failure & \uistr{Could not load the change history: the history log could not be read.} & \uistr{Open the project folder to check for a lock file.} & \uistr{Retry} \\
+S-06 \code{persist_or_rollback} failure & \uistr{Could not save the suppression to disk: \textless io error\textgreater.} & \uistr{Check the project folder is writable and try again.} & \uistr{Dismiss} \\
 S-01 import thread died & \uistr{Could not import this file: the import stopped unexpectedly.} & \uistr{Try the import again.} & \uistr{Retry} \\
 S-01 parse error & \uistr{Could not import this file: the STL data is unreadable (\textless StlError\textgreater).} & \uistr{Choose a valid STL file.} & \uistr{Retry} \\
 S-01 repair thread died & \uistr{Could not repair this mesh: the repair stopped unexpectedly.} & \uistr{Re-import the file and try repairing again.} & \uistr{Retry} \\
@@ -1309,16 +1537,50 @@ Location & What is tested \\
 \file{src/single_instance.rs} & second acquire is not first; focus signal reaches the listener \\
 \file{src/project.rs} & file round-trip; traversal names rejected; unit conversion \\
 \file{src/project_state.rs} & save/load and capture/apply round-trips; six \code{validate} cases \\
-\file{src/change_log.rs} & known dates; timestamp shape; append is additive \\
 \file{src/theme.rs} & contrast thresholds for tokens and rendered visuals \\
 \file{src/viewport.rs} & orbit clamp; zoom positive; centre ray hits pivot; highlight flags \\
 \file{src/widgets/error_banner.rs} & WSL2 text; exact solver-stopped text \\
-\file{src/screens/*.rs} & 21 (S-01), 8 (S-02), 4 (S-03), 4 (S-04), 5 (S-05) unit tests \\
+\file{src/screens/*.rs} & 24 (S-01), 13 (S-02), 4 (S-03), 9 (S-04), 10 (S-05), 8 (S-06) unit
+tests (\texttt{\#[test]} count at \code{d42498d}) \\
 \file{tests/geometry_workspace.rs} & 9 \code{egui::Context}-level tests (states, focus, form validation, progress, \num{1000000}-triangle import, minimum size) \\
 \file{tests/cli.rs} & 6 \code{assert_cmd} tests, \cref{sec:cli-reference:tests} \\
 \bottomrule
 \end{tabularx}
 \end{center}
+
+Tests added by Epic cWg5k62 in the S-01 and S-02 modules:
+
+\begin{longtable}{@{}p{0.07\textwidth} p{0.47\textwidth} p{0.40\textwidth}@{}}
+\toprule
+Screen & Test & Covers \\
+\midrule
+\endhead
+S-01 & \code{test_wrap_closes_imported_mesh_and_reports_deviation} & \tor{TOR-01-gjbVCHn}: real import of a cube with one hole, wrap at \code{"2"}: 0 loops, panel closed, deviation $\le 2$ \\
+S-01 & \code{test_wrap_rejects_zero_resolution_and_moves_focus} & \tor{TOR-01-15Ha9W0}: \code{"0"} gives the exact text, focus flag set, mesh and loop count unchanged \\
+S-01 & \code{test_wrap_rejects_negative_resolution} & \code{"-5"} gives the exact text \\
+S-02 & \code{test_begin_mesh_blocked_when_material_point_inside_geometry} & \tor{TOR-02-LHT4CV6}: exact banner text, backend factory never called \\
+S-02 & \code{test_begin_mesh_blocked_when_material_point_outside_domain} & \tor{TOR-02-LHT4CV6}: exact banner text, backend factory never called \\
+S-02 & \code{test_begin_mesh_proceeds_when_material_point_placed_correctly} & default point with the open one-triangle test mesh reaches Loading \\
+S-02 & \code{test_calculate_yplus_from_fields_matches_tor_example} & \tor{TOR-02-Ioz8qju}: within 1\,\% of \SI{7.69e-6}{m} \\
+S-02 & \code{test_calculate_yplus_rejects_invalid_field} & named-field error text \\
+S-02 & \code{test_layer_coverage_exposes_last_outcome_rows} & \tor{TOR-02-5cX7LFj} \\
+\bottomrule
+\end{longtable}
+
+The five S-05 tests added by Epic QS1WSmb are
+\code{test_derived_fields_match_analytic_reference_fixture_within_tolerance}
+(\tor{TOR-05-qfryvEN}: a real $5\times2\times1$ unit-cell polyMesh with a \code{walls} patch at
+$y=0$, $\vect U = (-ky, kx, 0)$ with $k = 2$, uniform $p = 10$ and $\nu = 0.01$; every cell and
+wall face within \SI{0.1}{\percent}), \code{test_force_breakdown_lists_every_wall_patch_and_a_total_row}
+(\tor{TOR-05-2qbyXRx}), \code{test_selected_field_value_text_names_wall_field_unavailable_without_nu},
+\code{test_open_reads_nu_from_physical_properties_when_transport_properties_is_absent} and
+\code{test_force_breakdown_names_the_patch_with_no_forces_output}.
+
+The eight S-06 tests (\file{src/screens/history_trust.rs}) cover the Empty text, 50 edits listed
+in order, a malformed file entering Error with \ui{Retry}, suppression without dependency
+persisted across a reopen, the dependency dialog naming \#41, Resolve and Suppress persisted
+consistently, the confirm dialog cancelled by \kbd{Esc} through a real \code{egui::Context}
+frame, and rollback plus a named banner when the write fails.
 
 % =====================================================================
 \section{Notes and discrepancies}\label{sec:crate-app:notes}
@@ -1334,7 +1596,7 @@ Differences from \file{docs/architecture.md} and other observations:
     Windows; Redo displays \kbd{Ctrl+Y} while the app binds \kbd{Ctrl+Shift+Z}.
   \item \textbf{CLI table stale.} architecture.md \S4 still describes \cli{run-script} as
     ``wired only \ldots{} exit 1''; it is implemented (\cref{ch:cli-reference}).
-  \item \textbf{Dispatch.} architecture.md \S6 mentions tabs 0 and 1 only; tabs 0--4 are wired.
+  \item \textbf{Dispatch.} architecture.md \S6 mentions tabs 0 and 1 only; tabs 0--5 are wired.
   \item \textbf{Shared GPU buffer.} \code{GpuResources} is keyed by type in
     \code{CallbackResources}, so both \code{MeshViewport} instances share one vertex buffer; and
     \code{post_viewport.set_mesh} is never called, so the Post-Processing view draws whatever the
@@ -1346,6 +1608,27 @@ Differences from \file{docs/architecture.md} and other observations:
   \item \textbf{test\_support} switches are unused.
   \item \textbf{Paths given to \OF.} \cli{-case} receives the Windows path string; no WSL path
     translation happens in this crate or in \crate{wsl2-bridge}.
+  \item \textbf{History \& Trust.} The view is read once per project
+    (\cref{sec:crate-app:dispatch}); the confirm dialog promises an undo that does not exist;
+    and suppressing a mesh override has no effect on \code{override_recorded}
+    (\cref{sec:crate-app:s06}, \cref{sec:crate-change-history:limits}).
+  \item \textbf{Wrap side effects.} \code{submit_wrap} keeps \code{patches}, whose face indices now
+    refer to the wrapped mesh's unrelated triangles; an index past the new triangle count makes the
+    saved project fail \code{ProjectState::validate} on reopen or recovery. It also keeps the stale
+    \code{repair_report}; \code{finish_import} and \code{ProjectState::apply} (Undo) do not clear
+    \code{wrap_report}; and a background repair finishing after a wrap overwrites the wrapped mesh
+    (\code{poll_repair}). The wrap runs on the UI thread with no progress indicator or cancel,
+    contrary to the Progress-feedback baseline in \file{CLAUDE.md}, and it replaces the geometry
+    without the confirmation the Destructive-actions baseline asks for.
+  \item \textbf{Material point not persisted or forwarded.} \code{material_point} is not in
+    \code{ProjectState}, and \code{meshing::case_writer} writes no \code{locationInMesh}, so the
+    checked point never reaches \cli{snappyHexMesh}. Its default $(0,0,0)$ is a silent default for a
+    physical input.
+  \item \textbf{Wrap resolution units.} The field and report say ``mm'' but the value is passed to
+    \code{wrap_surface} in model units with no conversion by \code{length_units()}.
+  \item \textbf{Run settings errors discarded.} \file{gui.rs} ignores the \code{Err} of
+    \code{apply_convergence_criterion} (\cref{sec:crate-app:dispatch}); the two core-count fields
+    (S-02, S-04) are independent.
 \end{enumerate}
 
 % =====================================================================
@@ -1363,25 +1646,25 @@ File & \code{pub} items & Section \\
 \endhead
 \file{Cargo.toml} & --- & \ref{sec:crate-app:deps} \\
 \file{src/main.rs} & (\code{fn main}, private) & \ref{sec:crate-app:startup} \\
-\file{src/lib.rs} & \code{pub mod} change\_log, cli, gui, logging, project, project\_state, screens, single\_instance, test\_support, theme, viewport, widgets & \ref{sec:crate-app:layout} \\
+\file{src/lib.rs} & \code{pub mod} cli, gui, logging, project, project\_state, screens, single\_instance, test\_support, theme, viewport, widgets & \ref{sec:crate-app:layout} \\
 \file{src/cli.rs} & \code{Cli}, \code{Command}, \code{EXIT_SUCCESS}, \code{EXIT_OPERATIONAL_FAILURE}, \code{EXIT_INVALID_INVOCATION}, \code{run_script}, \code{parse} & \ref{sec:crate-app:cli} \\
 \file{src/logging.rs} & \code{init} & \ref{sec:crate-app:logging} \\
 \file{src/gui.rs} & \code{run} & \ref{sec:crate-app:gui} \\
 \file{src/single_instance.rs} & \code{InstanceGuard} (\code{is_first}), \code{DEFAULT_LOCK_NAME}, \code{acquire}, \code{signal_focus}, \code{spawn_focus_listener}, \code{should_show_window} & \ref{sec:crate-app:single-instance} \\
 \file{src/project.rs} & \code{Units} (\code{ALL}, \code{to_meters}, \code{Display}), \code{name_problem}, \code{Project}, \code{create} & \ref{sec:crate-app:project} \\
 \file{src/project_state.rs} & \code{GeometryState}, \code{MeshState}, \code{ProjectState} (\code{validate}, \code{capture}, \code{apply}) & \ref{sec:crate-app:project-state} \\
-\file{src/change_log.rs} & \code{ChangeLogEntry}, \code{now_rfc3339}, \code{append_entry} & \ref{sec:crate-app:change-log} \\
 \file{src/theme.rs} & \code{Rgb}, \code{Tokens}, \code{DARK}, \code{LIGHT}, \code{Mode} (\code{follow_system}, \code{tokens}), \code{contrast_ratio}, \code{egui_visuals} & \ref{sec:crate-app:theme} \\
 \file{src/viewport.rs} & \code{OrbitCamera} (\code{orbit}, \code{zoom}, \code{screen_to_ray}), \code{MeshViewport} (\code{new}, \code{set_mesh}, \code{set_highlighted_cells}, \code{screen_to_ray}, \code{ui}, \code{ui_with_response}) & \ref{sec:crate-app:viewport} \\
 \file{src/test_support.rs} & \code{TestSwitches} (\code{fault}, \code{latency_ms}, \code{from_env}), \code{test_project_dir} & \ref{sec:crate-app:test-support} \\
 \file{src/widgets/mod.rs} & \code{pub mod error_banner} & \ref{sec:crate-app:banner} \\
 \file{src/widgets/error_banner.rs} & \code{ErrorBanner} (\code{new}, \code{wsl2_unreachable}, \code{solver_stopped_unexpectedly}, \code{display_text}, \code{ui}) & \ref{sec:crate-app:banner} \\
-\file{src/screens/mod.rs} & \code{pub mod} for the five screens & \ref{sec:crate-app:screens} \\
-\file{src/screens/geometry_workspace.rs} & \code{RETRY_LABEL}, \code{ImportOutcome}, \code{format_count}, \code{PreviewTransform} (\code{fit}, \code{to_screen}, \code{to_model}), \code{MIN_WINDOW_SIZE}, \code{ScreenState}, \code{RecoverChoice}, \code{GeometryWorkspace} and its 31 \code{pub} methods, \code{new_project_name_field_id}, \code{new_project_open_button_id}, \code{recover_button_id} & \ref{sec:crate-app:s01} \\
-\file{src/screens/mesh_workspace.rs} & \code{VIEW_LOG_LABEL}, \code{DEFAULT_DISTRIBUTION}, \code{ScreenState}, \code{MeshWorkspace} (\code{begin_mesh}, \code{poll_mesh}, \code{cancel_mesh}, \code{case_setup_unlocked}, \code{checks}, \code{toggle_highlighted_check}, \code{submit_override}, \code{render_empty_state}, \code{render_loading_state}, \code{render_populated_state}), \code{PopulatedAction} & \ref{sec:crate-app:s02} \\
+\file{src/screens/mod.rs} & \code{pub mod} for the six screens & \ref{sec:crate-app:screens} \\
+\file{src/screens/geometry_workspace.rs} & \code{RETRY_LABEL}, \code{ImportOutcome}, \code{format_count}, \code{PreviewTransform} (\code{fit}, \code{to_screen}, \code{to_model}), \code{MIN_WINDOW_SIZE}, \code{ScreenState}, \code{RecoverChoice}, \code{GeometryWorkspace} and its 31 \code{pub} methods, \code{new_project_name_field_id}, \code{new_project_open_button_id}, \code{recover_button_id}, \code{wrap_resolution_field_id}; \code{WRAP_RESOLUTION_ERROR}, \code{submit_wrap}, \code{render_wrap_panel}, \code{material_point} & \ref{sec:crate-app:s01} \\
+\file{src/screens/mesh_workspace.rs} & \code{VIEW_LOG_LABEL}, \code{DEFAULT_DISTRIBUTION}, \code{ScreenState}, \code{MeshWorkspace} (fields incl.\ \code{material_point}, \code{num_cores}, \code{yplus_freestream_speed}, \code{yplus_reference_length}, \code{yplus_density}, \code{yplus_viscosity}, \code{yplus_target_y_plus}, \code{yplus_result}; methods \code{begin_mesh}, \code{poll_mesh}, \code{cancel_mesh}, \code{case_setup_unlocked}, \code{checks}, \code{layer_coverage}, \code{check_material_point}, \code{calculate_yplus}, \code{toggle_highlighted_check}, \code{submit_override}, \code{render_empty_state}, \code{render_core_count_field}, \code{render_yplus_calculator}, \code{render_loading_state}, \code{render_populated_state}), \code{PopulatedAction} & \ref{sec:crate-app:s02} \\
 \file{src/screens/case_setup_wizard.rs} & \code{ScreenState}, \code{WizardStep}, \code{CaseSetupWizard} (\code{render_empty_state}, \code{start}, \code{render_populated_state}), \code{inlet_velocity_field_id} & \ref{sec:crate-app:s03} \\
-\file{src/screens/run_monitoring.rs} & \code{DEFAULT_DISTRIBUTION}, \code{ScreenState}, \code{RunMonitoringEvent}, \code{PopulatedAction}, \code{RunMonitoring} (\code{begin_run}, \code{poll}, \code{stop}, \code{samples}, \code{render_empty_state}, \code{render_loading_state}, \code{render_populated_state}) & \ref{sec:crate-app:s04} \\
-\file{src/screens/post_processing.rs} & \code{ScreenState}, \code{PostProcessing} (\code{maybe_open}, \code{open}, \code{add_cut_plane}, \code{handle_click}, \code{picked_field_values}, \code{cell_count}, \code{render_empty_state}, \code{render_loading_state}, \code{render_error_state}, \code{draw_viewport_overlay}, \code{render_readout_and_preview}), \code{format_field_value} & \ref{sec:crate-app:s05} \\
+\file{src/screens/run_monitoring.rs} & \code{DEFAULT_DISTRIBUTION}, \code{ScreenState}, \code{RunMonitoringEvent}, \code{PopulatedAction}, \code{RunSettingsAction}, \code{RunMonitoring} (fields incl.\ \code{num_cores}, \code{convergence_criterion}, \code{convergence_quantity}, \code{convergence_tolerance_percent}, \code{convergence_window}, \code{convergence_enabled}; \code{begin_run}, \code{apply_convergence_criterion}, \code{force_coeff_samples}, \code{converged_criterion_name}, \code{poll}, \code{stop}, \code{samples}, \code{render_empty_state}, \code{render_loading_state}, \code{render_run_settings}, \code{render_populated_state}) & \ref{sec:crate-app:s04} \\
+\file{src/screens/post_processing.rs} & \code{DerivedField} (\code{ALL}, \code{label}), \code{ScreenState}, \code{PostProcessing} (\code{maybe_open}, \code{open}, \code{derived_cell_values}, \code{derived_wall_face_values}, \code{selected_field_value_text}, \code{wall_patch_names}, \code{force_breakdown}, \code{add_cut_plane}, \code{handle_click}, \code{picked_field_values}, \code{cell_count}, \code{render_empty_state}, \code{render_loading_state}, \code{render_error_state}, \code{draw_viewport_overlay}, \code{render_field_selector}, \code{render_force_breakdown}, \code{render_readout_and_preview}), \code{format_field_value}; test-only helper \code{rotation_fixture::write_fixture} (writes a $5\times2\times1$ hexahedral test case with an analytic velocity field) & \ref{sec:crate-app:s05} \\
+\file{src/screens/history_trust.rs} & \code{ScreenState}, \code{EMPTY_STATE_TEXT}, \code{HistoryTrust} (\code{open}, \code{log}, \code{render_loading_state}, \code{render_empty_state}, \code{render_populated_state}; \code{pub} fields \code{state}, \code{error}, \code{conflict_dialog}, \code{confirm_suppress_dialog}, \code{persist_error}) & \ref{sec:crate-app:s06} \\
 \file{tests/cli.rs} & --- & \ref{sec:crate-app:tests} \\
 \file{tests/geometry_workspace.rs} & --- & \ref{sec:crate-app:tests} \\
 \bottomrule

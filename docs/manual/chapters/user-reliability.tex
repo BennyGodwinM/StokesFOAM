@@ -1,9 +1,10 @@
-\chapter{Undo, Autosave and Recovery}\label{ch:user-reliability}
+\chapter{Undo, Change History and Recovery}\label{ch:user-reliability}
 \index{reliability}
 
-This chapter covers the features that protect your work: undo and redo, save-on-edit, the
-30-second autosave, crash recovery, single-instance behaviour, and window-layout restore. It
-says plainly which parts are active in the version 0.1.0 build.
+This chapter covers the features that protect your work: undo and redo, the change history on
+the \ui{History \& Trust} tab, save-on-edit, the 30-second autosave, crash recovery,
+single-instance behaviour, and window-layout restore. It says plainly which parts are active in
+the version 0.1.0 build. Documented as of \file{develop} at commit \code{d42498d}.
 
 % ---------------------------------------------------------------------
 \section{Undo and redo}\label{sec:user-reliability:undo}
@@ -27,15 +28,229 @@ under ``Saved'' in \cref{tab:user-interface:saved}:
   \item a completed mesh run, and a recorded override;
   \item creating or opening a project.
 \end{itemize}
-Undo does \emph{not} cover Case Setup Wizard entries, solver runs, Post-Processing picks, or
-files already written to the case folder. A new edit after an undo clears the redo stack. The
-history lasts only for the current session.
+Undo does \emph{not} cover Case Setup Wizard entries, solver runs, Post-Processing picks,
+suppressions made on the \ui{History \& Trust} tab (\cref{sec:user-reliability:history}), or
+files already written to the case folder. Undoing a mesh override re-locks \ui{Case Setup}, but
+the override's line in the change-history file stays. A new edit after an undo clears the redo
+stack. The undo history lasts only for the current session.
 
 \begin{notebox}
 Undo restores data, not the screen state. For example, undoing an import removes the geometry
 but can leave the Geometry screen in its Populated layout with nothing to show. Import again,
 or redo, to continue.
 \end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Change history: the History \& Trust tab}\label{sec:user-reliability:history}
+\index{change history}\index{History \& Trust}\index{suppression}
+
+The change history is a permanent, append-only record of changes to a case. Unlike undo, it is
+kept on disk and survives restarts. The sixth workflow-bar tab, \ui{History \& Trust}, shows
+it. The tab is always enabled. Its page heading and window title are \uistr{History \& Trust}
+\src{crates/app/src/gui.rs:63}. In this build the tab contains only the Change History region;
+the rest of the planned screen is described in \cref{sec:user-reliability:history-planned}.
+
+\subsection{What is recorded, and where}\label{sec:user-reliability:history-file}
+
+The history is the file \file{<name>.history.jsonl} in your \file{Documents} folder, where
+\file{<name>} is the open project's name. With no project open it is
+\texttt{\%TEMP\%\textbackslash{}untitled.history.jsonl}. Each line is one entry; the format is in
+\cref{sec:file-formats:history}.
+
+In version 0.1.0 the application writes two kinds of entry:
+\begin{itemize}
+  \item a \textbf{mesh-quality override}, each time you confirm \ui{Override and Solve} on the
+    Mesh tab (\cref{sec:user-mesh:override});
+  \item a \textbf{suppression} (and, if needed, a \textbf{dependency resolution}), each time you
+    suppress a change on this tab.
+\end{itemize}
+The engine also supports field-level edits (field, old value, new value, time) and dependencies
+between them, but no screen records field edits yet. Case Setup Wizard entries, for example,
+are not recorded.~\planned{}
+
+\subsection{Opening the tab}\label{sec:user-reliability:history-open}
+
+The history file is read the first time you show the tab after launch, and again the first time
+you show it after creating or opening a project \src{crates/app/src/gui.rs:860}. It is
+\emph{not} re-read while you stay on the same project, so an override you record after viewing
+the tab does not appear until you open or create a project again or restart \SF.
+
+\begin{table}[htbp]
+\centering
+\caption{States of the History \& Trust tab.}\label{tab:user-reliability:history-states}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+State & What you see \\
+\midrule
+Loading & \uistr{Loading change history\ldots}. The file is read at once, so in practice you
+never see this state. \\
+Empty & \uistr{No changes recorded yet for this case.} This is shown when the file does not
+exist yet, or exists but holds no entries. \\
+Error & In red: \uistr{Could not load the change history: the history log could not be read.},
+then \uistr{Open the project folder to check for a lock file.} and a \ui{Retry} button, which
+reads the file again. \\
+Populated & \uistr{\textless n\textgreater{} changes recorded}, then the Change History table.
+\(n\) counts every line, including suppression and resolution records. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The Change History table}\label{sec:user-reliability:history-table}
+
+The table is striped and has one row per entry, oldest first
+\src{crates/app/src/screens/history_trust.rs:124}:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Column & Content \\
+\midrule
+\ui{\#} & The change number: the entry's position in the file, starting at 1. Dialogs and
+records refer to changes as \uistr{change \#37}. \\
+\ui{Field} & The edited field. For entries that are not field edits it shows the entry's kind
+instead, for example \uistr{mesh\_quality\_override} or \uistr{dependency\_resolution}. \\
+\ui{Old $\rightarrow$ New} & \uistr{\textless old\textgreater{} $\rightarrow$
+\textless new\textgreater}. A missing value shows as \uistr{---}. \\
+\ui{Time} & When the entry was written, in UTC, for example \uistr{2026-11-17T14:03:12Z}. \\
+\ui{Actions} & \ui{Suppress this change} for a change that can still be suppressed;
+\uistr{Suppressed} for one that has been; \uistr{---} for suppression and resolution records,
+which cannot be suppressed. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A mesh override therefore appears as \uistr{mesh\_quality\_override} with
+\uistr{--- $\rightarrow$ ---}. Its justification is not shown in the table; read it in the file.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
+  \draw[thick] (0,0) rectangle (140,50);
+  \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,45) {History \& Trust};
+  \node[anchor=west] at (2,38) {3 changes recorded};
+  \foreach \y/\c in {28/black!6,18/black!0,8/black!6} \fill[\c] (2,\y-4) rectangle (138,\y+4);
+  \node[anchor=west,font=\scriptsize\sffamily\bfseries] at (3,33) {\#};
+  \node[anchor=west,font=\scriptsize\sffamily\bfseries] at (10,33) {Field};
+  \node[anchor=west,font=\scriptsize\sffamily\bfseries] at (42,33) {Old $\rightarrow$ New};
+  \node[anchor=west,font=\scriptsize\sffamily\bfseries] at (74,33) {Time};
+  \node[anchor=west,font=\scriptsize\sffamily\bfseries] at (108,33) {Actions};
+  \node[anchor=west] at (3,28) {1}; \node[anchor=west] at (10,28) {mesh\_quality\_override};
+  \node[anchor=west] at (42,28) {--- $\rightarrow$ ---}; \node[anchor=west] at (74,28) {2026-11-17T14:03:12Z};
+  \node[anchor=west] at (108,28) {Suppressed};
+  \node[anchor=west] at (3,18) {2}; \node[anchor=west] at (10,18) {mesh\_quality\_override};
+  \node[anchor=west] at (42,18) {--- $\rightarrow$ ---}; \node[anchor=west] at (74,18) {2026-11-17T15:20:41Z};
+  \node[draw,rounded corners=1pt,anchor=west] at (108,18) {Suppress this change};
+  \node[anchor=west] at (3,8) {3}; \node[anchor=west] at (10,8) {change \#1};
+  \node[anchor=west] at (42,8) {change \#1 $\rightarrow$ suppressed}; \node[anchor=west] at (74,8) {2026-11-17T15:31:07Z};
+  \node[anchor=west] at (108,8) {---};
+\end{tikzpicture}
+\caption{Schematic of the History \& Trust tab after the first of two recorded overrides was
+suppressed. Row 3 is the suppression record itself. Times are illustrative.}
+\label{fig:user-reliability:history}
+\end{figure}
+
+\subsection{Suppressing a change}\label{sec:user-reliability:suppress}
+
+Suppressing a change rebuilds the case's recorded field values as if that change had never
+been made, without touching any other change. Click \ui{Suppress this change} on the row. What
+happens next depends on whether a later change depends on it.
+
+\paragraph{No dependency.} A dialog titled \uistr{Suppress change \#\textless N\textgreater?}
+opens \src{crates/app/src/screens/history_trust.rs:221}:
+\begin{textcode}
+This rebuilds the case as if this change had never been made. The suppression itself is
+recorded in the change history and can be undone.
+\end{textcode}
+\ui{Cancel} has focus and is the safe default; \kbd{Esc} also cancels. \ui{Suppress} applies the
+suppression. The row then shows \uistr{Suppressed}, and a new row is added at the bottom with
+\ui{Field} \uistr{change \#\textless N\textgreater} and \ui{Old $\rightarrow$ New}
+\uistr{\textless original field\textgreater{} $\rightarrow$ suppressed}. That new row is the
+permanent record of the suppression.
+
+\paragraph{A later change depends on it.} A change can create a named patch, and a later
+change can refer to that patch. If you try to suppress the change that created a patch while
+another unsuppressed change still refers to it, \SF{} does not suppress anything. It names the
+dependency in a dialog instead \src{crates/app/src/screens/history_trust.rs:180}. For change
+\#37, with change \#41 depending on it:
+\begin{textcode}
+Title:  Change #41 depends on change #37
+Body:   Suppressing change #37 would break change #41, which depends on it. Resolve this
+        before suppressing.
+Buttons: [Cancel]  [Resolve and Suppress]
+\end{textcode}
+With several dependents the list reads \uistr{\#41, \#45}. \ui{Cancel} has focus and is the safe
+default; \kbd{Esc} also cancels. \ui{Resolve and Suppress} clears each dependent change's
+reference to the patch, recording one \uistr{dependency\_resolution} row per dependent (its
+\ui{Old $\rightarrow$ New} is \uistr{--- $\rightarrow$ ---}), and then suppresses the change as
+above. The dependent changes themselves stay in effect.
+
+In this build no screen records patch-creating edits, so in practice the dependency dialog
+does not appear; it is exercised by the automated tests.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=7mm and 10mm,font=\small]
+  \node[sfbox] (click) {\ui{Suppress this change}};
+  \node[sfdec,below=of click] (dep) {another change\\depends on it?};
+  \node[sfbox,left=14mm of dep] (conf) {\uistr{Suppress change \#N?}};
+  \node[sfbox,right=14mm of dep] (conflict) {dependency dialog\\\footnotesize\uistr{Change \#M depends on change \#N}};
+  \node[sfbox,below=of conf] (sup) {suppression row added;\\row shows \uistr{Suppressed}};
+  \node[sfbox,below=of conflict] (res) {resolution row(s) added};
+  \node[sfbox,below=17mm of dep,draw=black!40] (none) {nothing changes};
+  \draw[sfarrow] (click) -- (dep);
+  \draw[sfarrow] (dep) -- node[above,sfnote]{no} (conf);
+  \draw[sfarrow] (dep) -- node[above,sfnote]{yes} (conflict);
+  \draw[sfarrow] (conf) -- node[left,sfnote]{\ui{Suppress}} (sup);
+  \draw[sfarrow] (conflict) -- node[right,sfnote]{\ui{Resolve and Suppress}} (res);
+  \draw[sfarrow] (res) -- (sup);
+  \draw[sfdash] (conf) -- node[sfnote,below left]{\ui{Cancel}/\kbd{Esc}} (none);
+  \draw[sfdash] (conflict) -- node[sfnote,below right]{\ui{Cancel}/\kbd{Esc}} (none);
+\end{tikzpicture}
+\caption{What happens when you click \ui{Suppress this change}.}
+\label{fig:user-reliability:suppress-flow}
+\end{figure}
+
+\paragraph{If the suppression cannot be saved.} The new rows are written to the history file
+at once. If the write fails, the table goes back to how it was, and a banner reads
+\uistr{Could not save the suppression to disk: \textless reason\textgreater.} with
+\uistr{Check the project folder is writable and try again.} and a \ui{Dismiss} button
+\src{crates/app/src/screens/history_trust.rs:295}. The reason is the operating system's error
+text.
+
+\begin{warningbox}[Limitations of suppression in this build]
+\begin{itemize}
+  \item \textbf{Suppression cannot be undone}, despite the dialog's wording. There is no
+    un-suppress action, and \kbd{Ctrl+Z} does not reverse it, because suppressions are not part
+    of the undo snapshot (\cref{sec:user-reliability:undo}).
+  \item \textbf{Suppressing a mesh override does not re-lock Case Setup.} The suppression is
+    recorded, but nothing feeds it back into the Mesh tab. To withdraw an override, use
+    \kbd{Ctrl+Z} in the same session, or run \ui{Mesh} again.
+  \item \textbf{No effect on the \OF{} case.} Because only overrides are recorded today,
+    suppressing a change does not alter any case file.
+  \item \textbf{The dialogs are not modal.} The table behind a dialog stays clickable. Clicking
+    another row's \ui{Suppress this change} replaces the open confirmation with one for that
+    row.
+\end{itemize}
+\end{warningbox}
+
+\subsection{When the history cannot be read}\label{sec:user-reliability:history-error}
+
+The Error state appears when the file exists but cannot be read, for example because another
+program holds it open, or when any line in it is not a valid entry. A single bad line hides the
+whole history. Despite the message's hint about a lock file, a damaged line is the more likely
+cause if you have edited the file by hand. Close \SF, make a copy of the file, open it in a
+text editor, remove or repair the bad line, and click \ui{Retry}. Each line must be one JSON
+object containing at least \code{timestamp}, \code{kind} and \code{description}
+(\cref{sec:file-formats:history}).
+
+\subsection{Planned parts of the screen}\label{sec:user-reliability:history-planned}
+
+\begin{plannedbox}
+The History \& Trust screen will also hold mesh convergence studies with Richardson
+extrapolation and the Grid Convergence Index, and credibility records attached to the report
+(Epic KbcEj8T). Recording of Case Setup field edits, so that suppressing one changes the case,
+is not built either.
+\end{plannedbox}
 
 % ---------------------------------------------------------------------
 \section{Save on every edit}\label{sec:user-reliability:save}
@@ -149,6 +364,9 @@ Source file & Documented in \\
 \midrule
 \file{crates/app/src/gui.rs} (\code{with_undo_snapshot}, \code{maybe_autosave}, \code{handle_recover_result}, \code{PersistedState}) & \cref{sec:user-reliability:undo,sec:user-reliability:save,sec:user-reliability:autosave,sec:user-reliability:recovery,sec:user-reliability:layout} \\
 \file{crates/app/src/project_state.rs} & \cref{sec:user-reliability:undo} \\
+\file{crates/app/src/gui.rs} (\code{render_history_trust}, \code{history_trust_opened}) & \cref{sec:user-reliability:history,sec:user-reliability:history-open} \\
+\file{crates/app/src/screens/history_trust.rs} & \cref{sec:user-reliability:history-open,sec:user-reliability:history-table,sec:user-reliability:suppress,sec:user-reliability:history-error} \\
+\file{crates/change-history/src/lib.rs} & \cref{sec:user-reliability:history-file,sec:user-reliability:suppress}; developer detail in \cref{ch:crate-change-history} \\
 \file{crates/app/src/screens/geometry_workspace.rs} (\code{render_recover_dialog}) & \cref{sec:user-reliability:recovery} \\
 \file{crates/app/src/single_instance.rs} & \cref{sec:user-reliability:single} \\
 \file{crates/project-store/src/undo.rs} & \cref{sec:user-reliability:undo} \\

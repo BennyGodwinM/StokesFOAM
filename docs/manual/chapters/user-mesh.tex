@@ -1,10 +1,13 @@
 \chapter{Mesh Workspace (S-02)}\label{ch:user-mesh}
 \index{Mesh Workspace}
 
-The Mesh Workspace writes a minimal \OF{} case from your geometry and runs \cli{blockMesh},
-then \cli{snappyHexMesh}, then \cli{checkMesh} inside WSL2. It then shows a mesh-quality table.
-The \ui{Case Setup} tab stays locked until every check passes, or until you record a justified
-override. The page heading is \uistr{Mesh}.
+The Mesh Workspace checks your material point, writes a minimal \OF{} case from your geometry,
+and runs \cli{blockMesh}, \cli{decomposePar}, a parallel \cli{snappyHexMesh},
+\cli{reconstructParMesh} and \cli{checkMesh} inside WSL2. It then shows a mesh-quality table and,
+when the log contains layer data, a Layer Coverage table. The \ui{Case Setup} tab stays locked
+until every check passes, or until you record a justified override. A $y^+$ calculator for
+choosing the first boundary-layer cell height sits below the screen in every state. The page
+heading is \uistr{Mesh}. Documented as of \file{develop} at commit \code{d42498d}.
 
 % ---------------------------------------------------------------------
 \section{Screen states}\label{sec:user-mesh:states}
@@ -17,17 +20,22 @@ override. The page heading is \uistr{Mesh}.
 \toprule
 State & What you see \\
 \midrule
-Empty & \uistr{No mesh generated yet.} and the button \ui{Mesh}. \\
+Empty & \uistr{No mesh generated yet.}, the button \ui{Mesh}, and the field
+  \uistr{Parallel core count} (\cref{sec:user-mesh:cores}). \\
 Loading & \uistr{Generating mesh\ldots} with a spinner from the start. After \SI{10}{s} a
   \ui{Cancel} button appears. \\
-Error & A failure banner. Its button is either \ui{View log} (when a stage failed) or
-  \ui{Retry} (when the case could not be written or the run stopped unexpectedly). \\
+Error & A banner naming the problem and the next step. Its button is \ui{View log} (when a
+  stage failed), \ui{OK} (when the material point is misplaced) or \ui{Retry} (when the case
+  could not be written or the run stopped unexpectedly). \\
 Populated & The 3D viewport, the hint \uistr{Click a failed check below to highlight its cells
-  above.}, the Mesh Check table, an optional Suggested Fix card, and the override control or
-  \uistr{Case Setup is unlocked.} \\
+  above.}, the Mesh Check table, the Layer Coverage table if any rows were parsed, an optional
+  Suggested Fix card, and the override control or \uistr{Case Setup is unlocked.} \\
 \bottomrule
 \end{tabularx}
 \end{table}
+
+In every state the $y^+$ calculator (\cref{sec:user-mesh:yplus}) is drawn below the
+state-specific content \src{crates/app/src/gui.rs:762}.
 
 \begin{figure}[htbp]
 \centering
@@ -40,8 +48,8 @@ Populated & The 3D viewport, the hint \uistr{Click a failed check below to highl
   \draw[sfarrow] (loading) -- node[above,sfnote]{all stages exit 0} (pop);
   \draw[sfarrow] (loading.north) to[bend right=35] node[above,sfnote]{\ui{Cancel} ($t>\SI{10}{s}$)} (empty.north);
   \draw[sfarrow] (loading) -- node[right,sfnote]{a stage exits $\neq0$} (err);
-  \draw[sfarrow] (empty.south) |- node[pos=0.3,left,sfnote,align=right]{case files\\not written} (err.west);
-  \draw[sfarrow] (err.east) -| node[pos=0.3,below,sfnote]{\ui{Retry} returns to Empty} ++(18mm,0) |- (empty.south east);
+  \draw[sfarrow] (empty.south) |- node[pos=0.3,left,sfnote,align=right]{material point\\misplaced, or\\case files\\not written} (err.west);
+  \draw[sfarrow] (err.east) -| node[pos=0.3,below,sfnote]{\ui{OK}/\ui{Retry} return to Empty} ++(18mm,0) |- (empty.south east);
   \draw[sfarrow] (pop.north) to[bend right=25] node[above,sfnote]{\ui{Apply and Re-mesh}} (loading.north east);
 \end{tikzpicture}
 \caption{Mesh Workspace state transitions. \ui{View log} opens the log but leaves the screen in
@@ -51,24 +59,38 @@ Error. Switch tabs and back, or start a new run, to leave Error.}
 
 \begin{warningbox}
 \ui{Mesh} does nothing at all if no geometry has been imported. It shows no message. Import an
-STL on the Geometry tab first.
+STL on the Geometry tab first. (Still true at \code{d42498d}: \src{crates/app/src/gui.rs:992}.)
 \end{warningbox}
 
 % ---------------------------------------------------------------------
 \section{Generating a mesh}\label{sec:user-mesh:generate}
-\index{blockMesh}\index{snappyHexMesh}\index{checkMesh}
+\index{blockMesh}\index{snappyHexMesh}\index{checkMesh}\index{decomposePar}\index{reconstructParMesh}
 
 Clicking \ui{Mesh} does the following:
 \begin{enumerate}
+  \item The material point you set on the Geometry tab is copied to this screen and checked
+        (\cref{sec:user-mesh:material-point}). If it is misplaced, meshing stops here: no file is
+        written and no \OF{} process starts.
   \item Every patch name is checked against the \OF{} word rule
         (\cref{sec:user-geometry:patches}).
   \item These files are written into \texttt{\%TEMP\%\textbackslash{}stokesfoam-case}:
         \file{system/controlDict}, \file{system/blockMeshDict},
         \file{system/snappyHexMeshDict} and \file{constant/triSurface/geometry.stl}.
-  \item In the WSL2 distribution \uistr{Ubuntu}, these three commands run in sequence:
-        \cli{blockMesh -case <dir>}, \cli{snappyHexMesh -case <dir>} and
-        \cli{checkMesh -case <dir>}. If a stage exits non-zero, the later stages are skipped.
   \item Starting a run clears any earlier override and any highlighted check.
+  \item On a background thread, \file{system/decomposeParDict} is written with your
+        \uistr{Parallel core count} $N$ as \code{numberOfSubdomains} and the \code{scotch}
+        method.
+  \item In the WSL2 distribution \uistr{Ubuntu}, these five commands run in sequence, where
+        \code{<dir>} is the case folder:
+        \begin{enumerate}
+          \item \cli{blockMesh -case <dir>}
+          \item \cli{decomposePar -case <dir>}
+          \item \cli{mpirun -np N snappyHexMesh -parallel -case <dir>}
+          \item \cli{reconstructParMesh -case <dir>}
+          \item \cli{checkMesh -case <dir>}
+        \end{enumerate}
+        If a stage exits non-zero, the later stages are skipped. The parallel stages always run,
+        even with a core count of 1 (a single-process \cli{mpirun -np 1} run).
 \end{enumerate}
 
 The \file{controlDict} written here is also the one \cli{simpleFoam} reads later:
@@ -84,9 +106,80 @@ writeInterval   1;
 and uses these quality limits: \code{maxNonOrtho 70}, \code{maxBoundarySkewness 20},
 \code{maxInternalSkewness 4}.
 
+\begin{warningbox}[Not yet confirmed against real OpenFOAM]
+The parallel sequence has only been tested against \SF{}'s stub backend. Whether \cli{mpirun}
+is on the path inside your distribution, which mesh \cli{reconstructParMesh} and
+\cli{checkMesh} pick up after a parallel \cli{snappyHexMesh} run, and whether \ui{Cancel} also
+stops the \cli{mpirun} processes inside WSL2, have not been verified
+(\cref{sec:crate-meshing:limits}). If the parallel stages fail on your installation, read the
+log (\cref{sec:user-mesh:log}).
+\end{warningbox}
+
 \paragraph{Progress and cancel.} The spinner shows from the start. \ui{Cancel} appears once
 the run has lasted \SI{10}{s}. Cancelling kills the running stage within milliseconds and
-returns to Empty. Any files already written stay on disk.
+returns to Empty. Any files already written stay on disk, including any \file{processor*}
+folders created by \cli{decomposePar}.
+
+% ---------------------------------------------------------------------
+\section{Material point check}\label{sec:user-mesh:material-point}
+\index{material point}
+
+The material point tells the mesher which side of your surface is fluid. You set it on the
+Geometry tab (\cref{sec:user-geometry:material-point}) under
+\uistr{Material point (checked before meshing --- TOR-02-LHT4CV6)}, with three fields
+\uistr{X}, \uistr{Y} and \uistr{Z} (drag or type; drag step 0.1 model units)
+\src{crates/app/src/screens/geometry_workspace.rs:966}. It starts at the origin $(0,0,0)$
+each time \SF{} starts, and it is not saved with the project.
+
+When you click \ui{Mesh} \src{crates/app/src/screens/mesh_workspace.rs:125}, the point is checked
+in this order (\tor{TOR-02-LHT4CV6}):
+\begin{enumerate}
+  \item \textbf{Inside the geometry?} A ray is cast from the point and its crossings with your
+        imported surface triangles are counted; an odd count means inside. If inside, the
+        banner reads
+        \begin{quote}
+        \uistr{Cannot mesh: the material point is inside the geometry, so the wrong region would
+        be meshed.}\\
+        \uistr{Move the material point into the fluid region on the Geometry Workspace (S-01).}
+        \end{quote}
+  \item \textbf{Outside the domain box?} The domain box is the same box \cli{blockMesh} meshes
+        (\cref{sec:user-geometry:domain}), boundaries included. If outside, the banner reads
+        \begin{quote}
+        \uistr{Cannot mesh: the material point is outside the domain.}\\
+        \uistr{Move the material point inside the domain box on the Geometry Workspace (S-01).}
+        \end{quote}
+\end{enumerate}
+Both banners have an \ui{OK} button, which returns the screen to Empty. Move the point on the
+Geometry tab and click \ui{Mesh} again.
+
+\begin{warningbox}[What the check does not do]
+\begin{itemize}
+  \item The point is only checked. It is \emph{not} written into \file{snappyHexMeshDict} as
+        \code{locationInMesh}, so \cli{snappyHexMesh} does not receive it
+        (\cref{sec:crate-meshing:limits}).
+  \item The inside test counts surface crossings, so it is only reliable for a closed
+        (watertight) surface. Repair or wrap the surface first (\cref{sec:user-geometry:repair}).
+  \item The default point $(0,0,0)$ is often wrong for real geometry. Set it explicitly.
+\end{itemize}
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Parallel core count}\label{sec:user-mesh:cores}
+\index{core count}\index{parallel meshing}
+
+In the Empty state, under the \ui{Mesh} button, the field \uistr{Parallel core count} sets how
+many processes \cli{snappyHexMesh} runs on (\tor{TOR-02-beIdTso})
+\src{crates/app/src/screens/mesh_workspace.rs:366}. Drag or type a whole number from 1 to 256.
+The field is not shown in the Loading, Error or Populated states.
+
+The default is the number of logical processors Windows reports, minus one, and never less
+than 1 (for example, 8 logical processors give 7). On a processor with hyper-threading, logical
+processors outnumber physical cores, so the default can be higher than ``physical cores minus
+one''. If Windows cannot report a count, the default is 1.
+
+The value is used for the next \ui{Mesh} run only. It is not saved with the project, and it is
+a separate setting from the core count on the Run \& Monitoring screen
+(\cref{ch:user-run}): changing one does not change the other.
 
 % ---------------------------------------------------------------------
 \section{The Mesh Check table}\label{sec:user-mesh:checks}
@@ -104,7 +197,8 @@ The table is filled by reading \cli{checkMesh} output lines of the form
 \code{<Check name>: <value> (limit <limit>) [cells: i,j,k]}. This format has not been
 confirmed against a real \cli{checkMesh} run. If no line matches, the table has no rows, and
 because no check failed, \ui{Case Setup} unlocks. Always read \cli{checkMesh}'s own output in
-the log to judge mesh quality.
+the log to judge mesh quality. (Still true at \code{d42498d}:
+\src{crates/meshing/src/quality_parser.rs:8}.)
 \end{warningbox}
 
 \subsection{Highlighting failed cells}\label{sec:user-mesh:highlight}
@@ -122,6 +216,30 @@ by one directional light.
   \item \textbf{Zoom:} scroll while the pointer is over the viewport.
 \end{itemize}
 If no GPU renderer is available, the area reads \uistr{3D viewport (no GPU render state)}.
+
+% ---------------------------------------------------------------------
+\section{Layer Coverage}\label{sec:user-mesh:layers}
+\index{layer coverage}
+
+Below the Mesh Check table, a \uistr{Layer Coverage} table lists, for each wall patch named in
+the log, the share of its faces that received the full number of boundary layers
+(\tor{TOR-02-5cX7LFj}) \src{crates/app/src/screens/mesh_workspace.rs:456}. The coverage is
+defined in \cref{eq:theory:layer-coverage}. The columns are \uistr{Patch} and
+\uistr{Full-coverage faces}, the latter as a percentage with one decimal, for example
+\uistr{97.3\%}. Rows appear in log order. The whole table, heading included, is hidden when no
+row was parsed.
+
+The rows come from log lines of exactly this form:
+\begin{textcode}
+wing: 97.3% of faces have full layer coverage
+\end{textcode}
+
+\begin{warningbox}[You will normally see no Layer Coverage table]
+\SF{}'s \file{snappyHexMeshDict} currently requests no boundary layers, and real
+\cli{snappyHexMesh} prints its layer summary as a table, not in the line form above. With real
+\OF{} the Layer Coverage table is therefore not expected to appear. A missing table does not
+mean the layers are fine: there are none (\cref{sec:crate-meshing:layers}).
+\end{warningbox}
 
 % ---------------------------------------------------------------------
 \section{Suggested Fix}\label{sec:user-mesh:fix}
@@ -163,9 +281,12 @@ The override is appended as one JSON line to \file{<project>.history.jsonl} in
 \texttt{\%TEMP\%\textbackslash{}untitled.history.jsonl}. The line looks like this:
 \begin{jsoncode}
 {"timestamp":"2026-11-17T14:03:22Z","kind":"mesh_quality_override",
- "description":"Mesh quality gate overridden","justification":"<your text>"}
+ "description":"Mesh quality gate overridden","justification":"<your text>",
+ "field":null,"old_value":null,"new_value":null,"patch_created":null,
+ "patch_referenced":null,"suppresses":null,"resolves":null}
 \end{jsoncode}
-The next \ui{Mesh} run clears the override.
+(On disk it is a single line.) The override then appears on the \ui{History \& Trust} tab
+(\cref{sec:user-reliability:history}). The next \ui{Mesh} run clears the override.
 
 \begin{figure}[htbp]
 \centering
@@ -192,9 +313,73 @@ The next \ui{Mesh} run clears the override.
   \node[anchor=west,draw,rounded corners=1pt] at (2,5) {Override\ldots};
 \end{tikzpicture}
 \caption{Schematic of the Mesh Workspace in its Populated state with one failed check selected
-(the values are illustrative). The selected row's cells are recoloured in the viewport.}
+(the values are illustrative). The selected row's cells are recoloured in the viewport. No Layer
+Coverage table is shown because no layer rows were parsed; the $y^+$ calculator below the screen
+is omitted.}
 \label{fig:user-mesh:populated}
 \end{figure}
+
+% ---------------------------------------------------------------------
+\section{The y+ calculator}\label{sec:user-mesh:yplus}
+\index{y+ calculator}\index{first cell height}
+
+The calculator estimates the height of the first cell next to a wall that gives a chosen $y^+$
+(\tor{TOR-02-Ioz8qju}) \src{crates/app/src/screens/mesh_workspace.rs:375}. It sits under a
+separator with the label \uistr{y-plus calculator}, below the rest of the screen, in every
+state. It does not change the mesh settings: \SF{} does not yet add boundary layers, so use the
+result when you set up layers yourself.
+
+\begin{table}[htbp]
+\centering
+\caption{y+ calculator fields. Enter SI values; each field is plain text.}
+\label{tab:user-mesh:yplus}
+\begin{tabularx}{\textwidth}{@{}l c L@{}}
+\toprule
+Field label & Symbol & Meaning \\
+\midrule
+\uistr{Freestream speed (m/s)} & $U_\infty$ & Speed of the oncoming flow \\
+\uistr{Reference length (m)} & $L$ & Length the Reynolds number is based on, e.g.\ the chord \\
+\uistr{Density (kg/m\textasciicircum{}3)} & $\rho$ & Fluid density. Must be positive, but does not change the result \\
+\uistr{Kinematic viscosity (m\textasciicircum{}2/s)} & $\nu$ & e.g.\ \num{1.5e-5} for air near room temperature \\
+\uistr{Target y-plus} & $y^+$ & Desired dimensionless distance of the first cell from the wall, e.g.\ 1 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Click \ui{Calculate}. Under the button the sentence
+\uistr{Uses the flat-plate skin-friction estimate Cf = 0.026 Re\textasciicircum{}(-1/7).} is
+always shown. After a calculation one more line follows:
+\begin{itemize}
+  \item On success: \uistr{First-layer thickness: \textit{value} m}, with the value in
+        scientific notation with three decimals, for example
+        \uistr{First-layer thickness: 7.692e-6 m}.
+  \item If a field is empty or not a number, in red:
+        \uistr{Enter a valid number for \textit{field}.}, where \textit{field} is
+        \uistr{freestream speed}, \uistr{reference length}, \uistr{density},
+        \uistr{kinematic viscosity} or \uistr{target y-plus}. Only the first bad field, in the
+        order of the table, is named. The message is shown under the button, not next to the
+        field, and focus does not move.
+  \item If every field is a number but one is zero or negative, in red:
+        \uistr{Every value must be greater than 0.}
+\end{itemize}
+Leading and trailing spaces are ignored. Scientific notation such as \code{1.5e-5} is accepted.
+The words \code{NaN} and \code{inf} are also accepted as numbers and give a meaningless result.
+The values typed are kept while \SF{} runs, but are not saved with the project.
+
+The formula behind the result is derived in \cref{sec:theory:yplus}: from the Reynolds number
+$\mathrm{Re} = U_\infty L/\nu$ it estimates the skin-friction coefficient
+$C_f = 0.026\,\mathrm{Re}^{-1/7}$, then the friction velocity
+$u_\tau = U_\infty\sqrt{C_f/2}$, and returns the first-cell height $\Delta y_1 = y^+\nu/u_\tau$.
+
+\begin{tipbox}[Worked example]
+$U_\infty = 50$, $L = 1$, $\rho = 1.225$, $\nu = \num{1.5e-5}$, $y^+ = 1$ gives
+\uistr{First-layer thickness: 7.692e-6 m}, that is, about \SI{7.7}{\micro\metre}.
+\end{tipbox}
+
+\begin{notebox}[An estimate, not a guarantee]
+The correlation is a flat-plate turbulent-boundary-layer estimate. The $y^+$ achieved on your
+geometry varies along the surface. Check the actual $y^+$ after a solve.
+\end{notebox}
 
 % ---------------------------------------------------------------------
 \section{Mesh logs}\label{sec:user-mesh:log}
@@ -203,12 +388,19 @@ The next \ui{Mesh} run clears the override.
 When a stage fails, the banner reads
 \uistr{Mesh generation failed: \textit{stage} exited with an error.} and
 \uistr{See the log for the failing stage.}, where \textit{stage} is \cli{blockMesh},
-\cli{snappyHexMesh} or \cli{checkMesh}. \ui{View log} writes \file{mesh-run.log} into the case
-folder and opens it in Notepad. The file starts at the failing stage's marker line, for example
-\code{=== snappyHexMesh ===}, and runs to the end of the captured output. Each stage's output is
-the interleaved stdout and stderr of the \cli{wsl.exe} process.
+\cli{decomposePar}, \cli{snappyHexMesh}, \cli{reconstructParMesh} or \cli{checkMesh}. If
+\SF{} could not write \file{system/decomposeParDict}, the banner also names
+\cli{decomposePar}, although that command never ran; the log then contains only
+\uistr{could not write decomposeParDict: \textit{reason}}.
 
-\src{crates/app/src/screens/mesh_workspace.rs}\quad \src{crates/meshing/src/runner.rs:55}\quad
+\ui{View log} writes \file{mesh-run.log} into the case folder and opens it in Notepad. The file
+starts at the failing stage's marker line, for example \code{=== snappyHexMesh ===}, and runs to
+the end of the captured output. Each stage's output is the interleaved stdout and stderr of the
+\cli{wsl.exe} process. The \cli{snappyHexMesh} section starts with the line
+\uistr{Running snappyHexMesh in parallel on \textit{N} processes}; its marker is
+\code{=== snappyHexMesh ===} even though the command run is \cli{mpirun}.
+
+\src{crates/app/src/screens/mesh_workspace.rs}\quad \src{crates/meshing/src/runner.rs:73}\quad
 \src{crates/meshing/src/quality_parser.rs}\quad \src{crates/meshing/src/suggested_fix.rs}
 
 % ---------------------------------------------------------------------
@@ -218,13 +410,19 @@ the interleaved stdout and stderr of the \cli{wsl.exe} process.
 \toprule
 Source file & Documented in \\
 \midrule
-\file{crates/app/src/screens/mesh_workspace.rs} & \cref{sec:user-mesh:states,sec:user-mesh:checks,sec:user-mesh:fix,sec:user-mesh:override} \\
-\file{crates/app/src/gui.rs} (\code{render_mesh_workspace}, \code{open_mesh_log}) & \cref{sec:user-mesh:states,sec:user-mesh:log} \\
+\file{crates/app/src/screens/mesh_workspace.rs} & \cref{sec:user-mesh:states,sec:user-mesh:material-point,sec:user-mesh:cores,sec:user-mesh:checks,sec:user-mesh:layers,sec:user-mesh:fix,sec:user-mesh:override,sec:user-mesh:yplus} \\
+\file{crates/app/src/gui.rs} (\code{render_mesh_workspace}, \code{start_mesh_run}, \code{open_mesh_log}) & \cref{sec:user-mesh:states,sec:user-mesh:material-point,sec:user-mesh:log} \\
+\file{crates/app/src/screens/geometry_workspace.rs} (material point editor) & \cref{sec:user-mesh:material-point} \\
 \file{crates/app/src/viewport.rs} & \cref{sec:user-mesh:viewport,sec:user-mesh:highlight} \\
-\file{crates/app/src/change_log.rs} & \cref{sec:user-mesh:override} \\
+\file{crates/change-history/src/lib.rs} (\code{append_entry}, \code{ChangeEntry}) & \cref{sec:user-mesh:override} \\
+\file{crates/geometry/src/domain.rs} (\code{check_material_point}, \code{DomainBox::world_bounds}) & \cref{sec:user-mesh:material-point} \\
+\file{crates/wsl2-bridge/src/lib.rs} (\code{detected_default_core_count}) & \cref{sec:user-mesh:cores} \\
+\file{crates/case-writer/src/dict_writer.rs} (\code{write_decompose_par_dict}) & \cref{sec:user-mesh:generate} \\
 \file{crates/meshing/src/case_writer.rs} & \cref{sec:user-mesh:generate} \\
 \file{crates/meshing/src/runner.rs} & \cref{sec:user-mesh:generate,sec:user-mesh:log} \\
 \file{crates/meshing/src/quality_parser.rs} & \cref{sec:user-mesh:checks} \\
+\file{crates/meshing/src/layer_coverage.rs} & \cref{sec:user-mesh:layers} \\
+\file{crates/meshing/src/yplus.rs} & \cref{sec:user-mesh:yplus} \\
 \file{crates/meshing/src/suggested_fix.rs} & \cref{sec:user-mesh:fix} \\
 \bottomrule
 \end{tabularx}

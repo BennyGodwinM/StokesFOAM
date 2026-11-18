@@ -2,13 +2,16 @@
 \index{Post-Processing}
 
 \begin{notebox}[Status of this screen]
-Post-Processing (Epic jNF7Dy7) was merged into \file{develop} with PR~\#17. It is newer than the other screens and has the most gaps,
-which this chapter points out.
+Post-Processing (Epic jNF7Dy7) was merged into \file{develop} with PR~\#17. The derived fields
+and the Force Breakdown table (Epic QS1WSmb, Results Depth) were merged with PR~\#23. Both are
+built. The screen still has gaps, which this chapter points out. Documented as of
+\file{develop} at commit \code{d42498d}.
 \end{notebox}
 
 Post-Processing reads a solved case's newest time directory \emph{straight from disk}. It lets
-you add a cut plane, pick a point on it to read the field values there, and export a short text
-report. The page heading is \uistr{Post-Processing}, and the tab is always enabled.
+you add a cut plane, pick a point on it to read the field values there, show one of five
+derived fields, see a per-patch breakdown of pressure and viscous forces, and export a short
+text report. The page heading is \uistr{Post-Processing}, and the tab is always enabled.
 
 % ---------------------------------------------------------------------
 \section{Results come from disk}\label{sec:user-post:disk}
@@ -16,9 +19,15 @@ report. The page heading is \uistr{Post-Processing}, and the tab is always enabl
 
 The screen does not use any in-app run data. It reads the files \OF{} itself wrote:
 \begin{itemize}
-  \item \file{constant/polyMesh/points}, \file{faces}, \file{owner} and \file{neighbour};
+  \item \file{constant/polyMesh/points}, \file{faces}, \file{owner} and \file{neighbour}, and
+        \file{constant/polyMesh/boundary} if it exists (to find the wall patches);
   \item from the time directory with the largest numeric name, whichever of \file{U},
-        \file{p}, \file{k} and \file{epsilon} are present (at least one must be).
+        \file{p}, \file{k} and \file{epsilon} are present (at least one must be);
+  \item the kinematic viscosity \code{nu} from \file{constant/transportProperties} (\OF{}
+        v2406) or, failing that, \file{constant/physicalProperties} (\OF{} 11), for wall shear
+        stress and \(y^+\);
+  \item for each wall patch, the output of its \code{forces} function object under
+        \file{postProcessing/<patch>_forces/<time>/}, for the Force Breakdown table.
 \end{itemize}
 Because of this, a case you solved yourself from a WSL terminal reads exactly the same as one
 solved through \SF, as long as it lives in the folder this screen looks at. That folder is the
@@ -52,8 +61,10 @@ Error & \uistr{Could not read the result fields: the time directory is incomplet
   \uistr{Wait for the run to finish writing, then retry.}, and \ui{Retry}. \ui{Retry} reads
   everything from disk again. \\
 Populated & \ui{Add Cut Plane}, \ui{Export Report\ldots}, the viewport, the hint
-  \uistr{Click a point in the viewport to read a field value there.}, the point readout, and a
-  case summary line (\cref{fig:user-post:populated}). \\
+  \uistr{Click a point in the viewport to read a field value there.}, the point readout, a
+  case summary line, the \ui{Field} selector with its value line
+  (\cref{sec:user-post:derived}), and the Force Breakdown table or its message
+  (\cref{sec:user-post:forces}); see \cref{fig:user-post:populated}. \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -71,8 +82,9 @@ Populated & \ui{Add Cut Plane}, \ui{Export Report\ldots}, the viewport, the hint
   \draw[sfarrow] (err.west) -| node[pos=0.25,below,sfnote]{\ui{Retry}} ([xshift=6mm]empty.south);
   \draw[sfdash] (pop.north) to[bend right=30] node[above,sfnote]{run Converged: re-read} (read.north);
 \end{tikzpicture}
-\caption{Post-Processing states. Once the screen has left Empty, it does not look at the disk
-again on its own. Use \ui{Retry} (from Error) or a new convergence to refresh it.}
+\caption{Post-Processing states. Once the screen has left Empty, it does not re-read the mesh
+or the fields on its own. Use \ui{Retry} (from Error) or a new convergence to refresh them. The
+Force Breakdown table is the exception: it re-reads its files on every repaint.}
 \label{fig:user-post:states}
 \end{figure}
 
@@ -81,8 +93,16 @@ The Error state appears whenever any of the following is true:
   \item no time directory can be listed;
   \item the newest time directory has none of \file{U}, \file{p}, \file{k} and \file{epsilon};
   \item a field file is truncated, binary, or uses a form the parser does not accept;
-  \item a \file{polyMesh} file is missing or unreadable.
+  \item a \file{polyMesh} file is missing or unreadable, or \file{boundary} exists but cannot
+        be read or parsed;
+  \item the \file{polyMesh} files disagree with each other: \file{owner} has a different number
+        of entries from \file{faces}, \file{neighbour} has more entries than \file{owner}, a
+        face uses a point number beyond \file{points}, or a patch in \file{boundary} runs past
+        the last face. This usually means the mesh was still being written, or the files come
+        from two different mesh runs.
 \end{itemize}
+A missing \code{nu} or missing forces output does \emph{not} cause the Error state. They only
+affect the derived-field line and the Force Breakdown table.
 Despite the wording, the time directory is not always ``incomplete''. Also note that
 \cli{snappyHexMesh} is run without \cli{-overwrite}. With real \OF{} it may therefore write its
 mesh into numbered time directories, which can bring up this error before any solve. See
@@ -171,6 +191,158 @@ the summary line reads \uistr{Case: \textit{project name}, simpleFoam, \textit{N
 no project open, the name is \uistr{untitled}.
 
 % ---------------------------------------------------------------------
+\section{Derived fields}\label{sec:user-post:derived}
+\index{derived field}\index{Field selector}
+
+Below the case summary line is a drop-down labelled \ui{Field}. It lists five derived fields,
+in this order: \uistr{Total pressure}, \uistr{Vorticity}, \uistr{Q-criterion},
+\uistr{Wall shear stress} and \uistr{y+}. \uistr{Total pressure} is selected when the screen
+opens. Under the drop-down, one line shows the selected field's value as
+\uistr{\textit{Field} = \textit{value}}, with four decimals, for example
+\uistr{Vorticity = 4.0000}. No units are shown.
+
+\begin{table}[htbp]
+\centering
+\caption{The derived fields. All values are kinematic (divided by density), because
+\cli{simpleFoam} writes kinematic pressure.}
+\label{tab:user-post:derived}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Field & Shown for & What it is \\
+\midrule
+\uistr{Total pressure} & picked point & \(p + \tfrac12\norm{\vect{U}}^2\) in the nearest cell. Needs
+  \file{p} and \file{U}. \\
+\uistr{Vorticity} & picked point & Magnitude of the curl of \(\vect{U}\) in the nearest cell. Needs
+  \file{U}. \\
+\uistr{Q-criterion} & picked point & \(Q = \tfrac12(\norm{\bm{\Omega}}^2 - \norm{\bm{S}}^2)\), with \(\bm{S}\) and \(\bm{\Omega}\) the
+  strain-rate and rotation-rate parts of the velocity gradient:
+  positive where rotation dominates strain (vortex cores). Needs \file{U}. \\
+\uistr{Wall shear stress} & first wall face & Kinematic wall shear stress magnitude
+  \(\tau_w/\rho\). Needs \file{U}, \code{nu} and a wall patch. \\
+\uistr{y+} & first wall face & Dimensionless wall distance of the first cell. Needs \file{U},
+  \code{nu} and a wall patch. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The formulas and their approximations are in \cref{sec:crate-post-processing:derived}. In short:
+gradients come from differences between neighbouring cell centres, and the wall values assume
+the velocity rises linearly from zero at the wall to the value in the first cell. They are
+exact for simple linear flows and approximate otherwise. They do not include wall-function
+effects, so on a coarse wall-function mesh they can differ from \OF's own
+\cli{wallShearStress} and \cli{yPlus} utilities.
+
+\paragraph{When the value line is shown.}
+\begin{itemize}
+  \item \uistr{Total pressure}, \uistr{Vorticity} and \uistr{Q-criterion} need a picked point.
+    Until you add a cut plane and click in the viewport, no value line appears. The value is
+    that of the cell nearest the picked point, as for the point readout
+    (\cref{sec:user-post:pick}).
+  \item \uistr{Wall shear stress} and \uistr{y+} do not need a pick. The line shows the value at
+    the \emph{first} wall face only: the first face of the wall patch whose name sorts first
+    alphabetically. It is not a minimum, maximum or average, and there is no per-face or
+    per-patch view.
+  \item If a needed field is missing (no \file{p} for total pressure, no \file{U} for any of
+    them), or the case has no wall patch, the line is simply absent. No message is shown.
+  \item If no valid \code{nu} was found, selecting \uistr{Wall shear stress} or \uistr{y+} shows:
+\begin{textcode}
+Wall shear stress unavailable: no valid kinematic viscosity (nu > 0) found in constant/transportProperties or constant/physicalProperties.
+\end{textcode}
+    (with \texttt{y+} in place of \texttt{Wall shear stress} for \uistr{y+}). Add a line such as
+    \code{nu [0 2 -1 0 0 0 0] 1.5e-05;} to one of those files. \code{nu} is read only when the
+    screen opens the case, which happens when a run converges (or on \ui{Retry} from the Error
+    state); the Populated state has no reload control, so a run must converge again, or the
+    application be restarted, before the new value is used.
+\end{itemize}
+
+A \emph{wall patch} is any patch declared \code{type wall;} in
+\file{constant/polyMesh/boundary}. The patch roles you set in Case Setup are not consulted.
+
+\begin{warningbox}[\SF{} does not write \texttt{nu}]
+In this build no part of \SF{} writes \file{constant/transportProperties} or
+\file{constant/physicalProperties} (a search of \file{crates/} at \code{d42498d} finds those
+names only in the post-processing reader). For a case set up entirely by \SF{}, \uistr{Wall
+shear stress} and \uistr{y+} therefore show the ``unavailable'' message above unless you add
+the file yourself. Cases prepared from an \OF{} tutorial already have it.
+\end{warningbox}
+
+\begin{warningbox}[Slow with large meshes]
+While a point is picked and \uistr{Vorticity} or \uistr{Q-criterion} is selected, the screen
+recomputes the field for \emph{every} cell on every repaint, and each cell's computation copies
+the whole velocity field. The work grows with the square of the cell count, so on a mesh of
+more than a few thousand cells the window can become unresponsive. Select
+\uistr{Total pressure} before picking on a large mesh. See \cref{ch:crate-app}.
+\end{warningbox}
+
+The derived fields are not written to the exported report (\cref{sec:user-post:report}).
+
+% ---------------------------------------------------------------------
+\section{Force Breakdown}\label{sec:user-post:forces}
+\index{Force Breakdown}\index{forces function object}
+
+Below the field selector is the Force Breakdown table. It has no heading of its own. Its
+columns are \uistr{Patch}, \uistr{Pressure force}, \uistr{Viscous force}, \uistr{Total force},
+\uistr{Pressure moment}, \uistr{Viscous moment} and \uistr{Total moment}. There is one row for
+each wall patch, in alphabetical order, and a last row \uistr{Total} that adds them all up.
+Each cell is an \((x, y, z)\) vector with three decimals, for example
+\uistr{(1.500, 0.200, 0.000)}. Total force is pressure plus viscous force, and likewise for the
+moments.
+
+\begin{table}[htbp]
+\centering
+\caption{Example Force Breakdown table (values from the unit-test fixture).}
+\label{tab:user-post:forces}
+\scriptsize
+\begin{tabular}{@{}llll@{}}
+\toprule
+Patch & Pressure force & Viscous force & Total force \\
+\midrule
+fuselage & (2.000, 0.000, 0.000) & (0.200, 0.000, 0.000) & (2.200, 0.000, 0.000) \\
+wing & (1.000, 0.000, 0.000) & (0.100, 0.000, 0.000) & (1.100, 0.000, 0.000) \\
+Total & (3.000, 0.000, 0.000) & (0.300, 0.000, 0.000) & (3.300, 0.000, 0.000) \\
+\midrule
+Patch & Pressure moment & Viscous moment & Total moment \\
+\midrule
+fuselage & (0.000, 0.000, 0.000) & (0.000, 0.000, 0.000) & (0.000, 0.000, 0.000) \\
+wing & (0.000, 0.000, 0.000) & (0.000, 0.000, 0.000) & (0.000, 0.000, 0.000) \\
+Total & (0.000, 0.000, 0.000) & (0.000, 0.000, 0.000) & (0.000, 0.000, 0.000) \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\normalsize On screen all seven columns are in one row per patch; the table is split in two
+here only to fit the page.
+\end{table}
+
+\paragraph{Where the numbers come from.} \SF{} does not compute these forces. When it writes the
+case, it adds an \OF{} \code{forces} function object named \code{<patch>_forces} for every
+patch you gave the \uistr{Wall} role in Case Setup, with moments about the origin
+\((0, 0, 0)\) and reference density 1. \OF{} then writes the totals while it solves, and the
+table shows the \emph{last} line written. Because the density is 1 and \cli{simpleFoam}'s
+pressure is kinematic, the values are forces and moments per unit density: multiply by your
+fluid density (for example \SI{1.225}{\kilo\gram\per\cubic\metre} for air) to get newtons and
+newton-metres. The moment centre cannot be changed (\planned).
+
+The table re-reads the files on every repaint, so it follows a run that is still writing.
+Both \OF{} 11's single \file{forces.dat} and \OF{} v2406's \file{force.dat} plus
+\file{moment.dat} are read. Both layouts have been tested only against hand-written examples,
+not yet against real solver output.
+
+\paragraph{When the table is not shown.}
+\begin{itemize}
+  \item If the mesh has no \code{type wall;} patch, nothing is shown at all.
+  \item If any wall patch has no readable forces output, the whole table is replaced by one
+    line naming the first such patch:
+\begin{textcode}
+No forces output found for patch 'wing'. Expected postProcessing/wing_forces/<time>/forces.dat (OpenFOAM 11) or force.dat + moment.dat (OpenFOAM v2406).
+\end{textcode}
+    This happens before the solver has written its first output, for a case solved outside
+    \SF{} without these function objects, and for any patch that is a wall in the mesh but was
+    not given the \uistr{Wall} role in Case Setup (only Wall-role patches get a function
+    object). The message stays until every wall patch has output.
+\end{itemize}
+
+% ---------------------------------------------------------------------
 \section{Exporting a report}\label{sec:user-post:report}
 \index{report}
 
@@ -191,7 +363,7 @@ the file cannot be written, nothing is reported. Check that the file exists.
 \begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
-  \draw[thick] (0,0) rectangle (120,80);
+  \draw[thick] (0,-31) rectangle (120,80);
   \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,76) {Post-Processing};
   \node[anchor=west,draw,rounded corners=1pt] at (2,69) {Add Cut Plane};
   \node[anchor=west,draw,rounded corners=1pt] at (25,69) {Export Report\ldots};
@@ -203,9 +375,33 @@ the file cannot be written, nothing is reported. Check that the file exists.
   \node[anchor=west] at (2,15) {Point (0.12, 0.03, 0.50) $\cdot$ U = (24.8, 0.3, 0.0) $\cdot$ epsilon = 0.4 $\cdot$ k = 0.1 $\cdot$ p = -12.7};
   \draw (0,10) -- (120,10);
   \node[anchor=west] at (2,5) {Case: Wing, simpleFoam, 842114 cells.};
+  \node[anchor=west,draw,rounded corners=1pt] (fsel) at (2,-2) {Total pressure $\blacktriangledown$};
+  \node[anchor=west] at (fsel.east) {Field};
+  \node[anchor=west] at (2,-8) {Total pressure = 298.3500};
+  \begin{scope}[font=\tiny\sffamily]
+    \node[anchor=west] at (2,-14) {Patch};
+    \node[anchor=west] at (16,-14) {Pressure force};
+    \node[anchor=west] at (34,-14) {Viscous force};
+    \node[anchor=west] at (52,-14) {Total force};
+    \node[anchor=west] at (70,-14) {Pressure moment};
+    \node[anchor=west] at (88,-14) {Viscous moment};
+    \node[anchor=west] at (104,-14) {Total moment};
+    \fill[black!8] (1,-22) rectangle (119,-18);
+    \node[anchor=west] at (2,-20) {wing};
+    \node[anchor=west] at (16,-20) {(1.500, 0.200, \ldots)};
+    \node[anchor=west] at (34,-20) {(0.050, 0.010, \ldots)};
+    \node[anchor=west] at (52,-20) {(1.550, 0.210, \ldots)};
+    \node[anchor=west] at (70,-20) {\ldots};
+    \node[anchor=west] at (2,-26) {Total};
+    \node[anchor=west] at (16,-26) {(1.500, 0.200, \ldots)};
+    \node[anchor=west] at (34,-26) {(0.050, 0.010, \ldots)};
+    \node[anchor=west] at (52,-26) {(1.550, 0.210, \ldots)};
+    \node[anchor=west] at (70,-26) {\ldots};
+  \end{scope}
 \end{tikzpicture}
-\caption{Schematic of Post-Processing in its Populated state, with a cut plane (the blue band)
-and a picked point (the yellow dot). The values are examples.}
+\caption{Schematic of Post-Processing in its Populated state, with a cut plane (the blue band),
+a picked point (the yellow dot), the \ui{Field} selector, and a one-patch Force Breakdown table.
+The values are examples.}
 \label{fig:user-post:populated}
 \end{figure}
 
@@ -213,18 +409,16 @@ and a picked point (the yellow dot). The values are examples.}
 \section{History \& Trust tab}\label{sec:user-post:trust}
 \index{History \& Trust}
 
-The sixth tab is always enabled. In version 0.1.0 it shows only its heading,
-\uistr{History \& Trust}, and the text \uistr{This workflow area is built by a later epic.}
+The sixth tab is always enabled. In version 0.1.0 it shows the Change History: a table of the
+entries in \file{<project>.history.jsonl}, with a \ui{Suppress this change} action. It is
+described in \cref{sec:user-reliability:history}.
 
 \begin{plannedbox}
-These History \& Trust features are planned:
+These further History \& Trust features are planned (Epic KbcEj8T):
 \begin{itemize}
-  \item a change-history browser with diff and rollback, reading the existing
-        \file{<project>.history.jsonl} log, which today records only mesh-quality overrides;
   \item mesh convergence studies with Richardson extrapolation and the Grid Convergence Index;
   \item credibility records, and attaching them to the report.
 \end{itemize}
-Until then, read \file{<project>.history.jsonl} in a text editor to see recorded overrides.
 \end{plannedbox}
 
 \src{crates/app/src/screens/post_processing.rs}\quad
@@ -239,10 +433,13 @@ Until then, read \file{<project>.history.jsonl} in a text editor to see recorded
 \toprule
 Source file & Documented in \\
 \midrule
-\file{crates/app/src/screens/post_processing.rs} & \cref{sec:user-post:states,sec:user-post:pick} \\
+\file{crates/app/src/screens/post_processing.rs} & \cref{sec:user-post:states,sec:user-post:pick,sec:user-post:derived,sec:user-post:forces} \\
 \file{crates/app/src/gui.rs} (\code{render_post_processing}, \code{export_post_processing_report}) & \cref{sec:user-post:states,sec:user-post:report,sec:user-post:trust} \\
 \file{crates/post-processing/src/field_reader.rs} & \cref{sec:user-post:disk,sec:user-post:states} \\
-\file{crates/post-processing/src/poly_mesh.rs} & \cref{sec:user-post:disk,sec:user-post:pick} \\
+\file{crates/post-processing/src/poly_mesh.rs} & \cref{sec:user-post:disk,sec:user-post:states,sec:user-post:pick,sec:user-post:derived} \\
+\file{crates/post-processing/src/derived_fields.rs} & \cref{sec:user-post:derived} \\
+\file{crates/post-processing/src/forces_reader.rs} & \cref{sec:user-post:forces} \\
+\file{crates/case-writer/src/forces_function_object.rs} (what is written) & \cref{sec:user-post:forces} \\
 \file{crates/post-processing/src/cut_plane.rs} & \cref{sec:user-post:pick} \\
 \file{crates/post-processing/src/report.rs} & \cref{sec:user-post:report} \\
 \file{crates/app/src/viewport.rs} (\code{screen_to_ray}) & \cref{sec:user-post:pick} \\

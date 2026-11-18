@@ -1,7 +1,8 @@
 \chapter{Troubleshooting}\label{ch:troubleshooting}
 \index{troubleshooting}
 
-This chapter first lists every user-facing message in \SF{} 0.1.0, quoted exactly, with where
+This chapter first lists every user-facing message in \SF{} 0.1.0 (\file{develop} at commit
+\code{d42498d}), quoted exactly, with where
 it appears, what causes it, and what to do. It then covers WSL2 and \OF{} setup problems, where
 the logs are, how to recover a project by hand, and leftover lock files.
 
@@ -43,8 +44,9 @@ Message (verbatim) & Where & Cause & What to do \\
   files (\cref{sec:troubleshooting:recovery}). \ui{Retry} opens the \emph{Import Geometry}
   dialog, not Open Project. Press \kbd{Esc} there, then click \ui{Open Project\ldots}. \\
 (no message) & \ui{Open Project\ldots} & The file name does not end in
-  \file{.stokesfoam.json}, or the file is not valid JSON. & Use the real project file. Rename a
-  copied file so it ends in \file{.stokesfoam.json}. \\
+  \file{.stokesfoam.json}, the file is not valid JSON, or it is a project saved by a build
+  before \code{d42498d} after a mesh run (\cref{sec:troubleshooting:old-project}). & Use the
+  real project file. Rename a copied file so it ends in \file{.stokesfoam.json}. \\
 \midrule
 \multicolumn{4}{@{}l}{\textbf{Geometry Workspace (S-01)}}\\
 \uistr{Could not import this file: unsupported format.} / \uistr{Choose an STL file.}
@@ -62,6 +64,19 @@ Message (verbatim) & Where & Cause & What to do \\
 \uistr{Could not repair this mesh: the repair stopped unexpectedly.} / \uistr{Re-import the
   file and try repairing again.} [\ui{Retry}] & Geometry, Error & The background repair thread
   ended without a result. & \ui{Retry} reopens the import dialog. Re-import and repair again. \\
+\uistr{Enter a wrap resolution greater than 0 mm.} & Wrap Surface panel, under the field & The
+  wrap resolution is empty, not a number, zero, negative or NaN. Focus moves to the field and the
+  geometry is unchanged. & Type a positive number and click \ui{Confirm}. The value is in the
+  STL's own units, not converted from mm (\cref{sec:user-geometry:wrap}). \\
+(no message) \uistr{Wrapped surface: 0 open-edge loops $\cdot$ largest deviation 0.000 mm} and
+  the preview is empty & Geometry, after \ui{Confirm} & The resolution was so coarse (or
+  \code{inf}) that no grid cube had all its corners near the surface, so the wrap produced an
+  empty surface. & Press \kbd{Ctrl+Z} at once to get the geometry back, then wrap with a smaller
+  resolution. \\
+(no message) the window stops responding after \ui{Confirm} on the wrap panel & Geometry &
+  The wrap runs on the UI thread and its cost grows with $(\text{size}/h)^3$ times the triangle
+  count. There is no progress indicator or cancel. & Wait, or end the process and recover the
+  autosave (\cref{sec:troubleshooting:recovery}). Use a coarser resolution next time. \\
 \uistr{WSL2 distribution 'Ubuntu' was not found.} / \uistr{Open Settings > OpenFOAM to choose
   a distribution.} [\ui{Open Settings > OpenFOAM}] & Geometry, Error (debug builds only) &
   Produced on purpose by \ui{Simulate WSL2 error (debug)}. & Demonstration only. The button
@@ -69,6 +84,19 @@ Message (verbatim) & Where & Cause & What to do \\
   leave this state. \\
 \midrule
 \multicolumn{4}{@{}l}{\textbf{Mesh Workspace (S-02)}}\\
+\uistr{Cannot mesh: the material point is inside the geometry, so the wrong region would be
+  meshed.} / \uistr{Move the material point into the fluid region on the Geometry Workspace
+  (S-01).} [\ui{OK}] & Mesh, Error & The material point lies inside the imported surface (odd
+  number of ray crossings). Checked before any case file is written or process started. The
+  default $(0,0,0)$ often triggers it. & Click \ui{OK}, go to the Geometry tab, and move the
+  \uistr{Material point} X/Y/Z fields into the fluid, for example just upstream of the body
+  (\cref{sec:user-geometry:material-point}). On a surface with open-edge loops the test is
+  unreliable: repair or wrap first. \\
+\uistr{Cannot mesh: the material point is outside the domain.} / \uistr{Move the material point
+  inside the domain box on the Geometry Workspace (S-01).} [\ui{OK}] & Mesh, Error & The material
+  point lies outside the \cli{blockMesh} domain box (\cref{eq:user-geometry:box}). & Click
+  \ui{OK} and move the point between the body and the domain boundary, or increase the chord
+  multiples. \\
 \uistr{Could not start meshing: the case files could not be written.} / \uistr{\textit{detail}
   Check the project folder is writable and try again.} [\ui{Retry}] & Mesh, Error & Writing the
   case into \texttt{\%TEMP\%\textbackslash{}stokesfoam-case} failed. The most common
@@ -76,12 +104,16 @@ Message (verbatim) & Where & Cause & What to do \\
   digits, underscore; must not start with a digit)}. & For a bad patch name, undo it
   (\kbd{Ctrl+Z}) or re-import, and rename with letters, digits and underscores only. The
   ``project folder'' advice does not apply then. Otherwise check that \%TEMP\% is writable. \\
-\uistr{Mesh generation failed: \textit{blockMesh / snappyHexMesh / checkMesh} exited with an
-  error.} / \uistr{See the log for the failing stage.} [\ui{View log}] & Mesh, Error & That
-  stage could not be started, or it exited non-zero. A missing WSL distribution, \OF{} not on
-  PATH, or a case-path problem all appear as a \cli{blockMesh} failure. & Click \ui{View log}
-  and read the output from the stage marker onwards. See \cref{sec:troubleshooting:wsl}. An
-  empty log after the marker means \cli{wsl.exe} itself could not be started. \\
+\uistr{Mesh generation failed: \textit{blockMesh / decomposePar / snappyHexMesh /
+  reconstructParMesh / checkMesh} exited with an error.} / \uistr{See the log for the failing
+  stage.} [\ui{View log}] & Mesh, Error & That stage could not be started, or it exited
+  non-zero. A missing WSL distribution, \OF{} not on PATH, or a case-path problem all appear as
+  a \cli{blockMesh} failure. A \cli{snappyHexMesh} failure can also mean \cli{mpirun} is
+  missing. \cli{decomposePar} is also named when \file{system/decomposeParDict} could not be
+  written; the log then reads \uistr{could not write decomposeParDict: \textit{reason}}. & Click
+  \ui{View log} and read the output from the stage marker onwards. See
+  \cref{sec:troubleshooting:wsl,sec:troubleshooting:parallel}. An empty log after the marker
+  means \cli{wsl.exe} itself could not be started. \\
 \uistr{Mesh generation failed: the run stopped unexpectedly.} / \uistr{Try meshing again.}
   [\ui{Retry}] & Mesh, Error & The meshing thread ended without a result. & Retry. Check the
   console log. \\
@@ -89,6 +121,11 @@ Message (verbatim) & Where & Cause & What to do \\
   for an Error state with no stored message. It is not expected in practice. & Retry. \\
 \uistr{Enter a one-line justification before overriding.} & Override dialog, under the field &
   \ui{Override and Solve} was clicked with an empty justification. & Type a reason. \\
+\uistr{Enter a valid number for \textit{field}.} & Mesh, under \ui{Calculate} (red) & A $y^+$
+  calculator field is empty or not a number; only the first such field is named. & Type a
+  number in that field, e.g.\ \code{1.5e-5}. \\
+\uistr{Every value must be greater than 0.} & Mesh, under \ui{Calculate} (red) & A $y^+$
+  calculator value is zero or negative. & Enter positive values in all five fields. \\
 (dialog stays open, no message) & Override dialog & The change-history file could not be
   written. & Check that \file{Documents} (or \%TEMP\% with no project open) is writable. \\
 \midrule
@@ -120,14 +157,61 @@ Message (verbatim) & Where & Cause & What to do \\
   \texttt{\%TEMP\%\textbackslash{}stokesfoam-case}, so a user name with an apostrophe is a
   typical trigger. & Renaming the project does not help. Point \code{TMP} and \code{TEMP} at a
   plain folder before launching (\cref{sec:troubleshooting:path}). \\
+\uistr{decomposePar exited with code \textit{N}}, \uistr{reconstructPar exited with code
+  \textit{N}}, \uistr{could not write decomposeParDict: \textit{reason}} & Not shown on screen.
+  They produce the banner above. & A parallel run (\uistr{Core count} above 1) failed in
+  decomposition, reconstruction, or writing \file{system/decomposeParDict}. & Open the run log;
+  see \cref{sec:troubleshooting:decompose}. For the last one, check the case folder is
+  writable. \\
+\uistr{Enter a valid tolerance percentage.}, \uistr{Enter a valid iteration window (a whole
+  number).}, \uistr{Enter a tolerance percentage greater than 0.}, \uistr{Enter an iteration
+  window greater than 0.} & Not shown on screen (Run settings, \ui{Apply}) & The tolerance or
+  window is not a positive number; the earlier setting is kept. & See
+  \cref{sec:troubleshooting:apply}. \\
 \midrule
 \multicolumn{4}{@{}l}{\textbf{Post-Processing (S-05)}}\\
 \uistr{Could not read the result fields: the time directory is incomplete.} / \uistr{Wait for
   the run to finish writing, then retry.} [\ui{Retry}] & Post-Processing, Error & The newest
   time directory has no \file{U}/\file{p}/\file{k}/\file{epsilon}, a field is truncated, binary
-  or compressed, or \file{constant/polyMesh} is missing or unreadable. & Wait for the write to
+  or compressed, \file{constant/polyMesh} is missing or unreadable, \file{boundary} exists but
+  does not parse, or the polyMesh files disagree (\file{owner} count \(\ne\) \file{faces} count,
+  a point index past \file{points}, a patch range past the last face). & Wait for the write to
   finish and click \ui{Retry}. Otherwise make sure the newest time directory is a solver
-  output written in ASCII (see \cref{sec:troubleshooting:snappy}). \\
+  output written in ASCII and that all polyMesh files come from the same mesh run (see
+  \cref{sec:troubleshooting:snappy}). \\
+\uistr{Wall shear stress unavailable: no valid kinematic viscosity (nu > 0) found in
+  constant/transportProperties or constant/physicalProperties.} (or \uistr{y+ unavailable:
+  \ldots}) & Post-Processing, value line under \ui{Field} & Neither file exists, or neither has a
+  \code{nu} line with a positive number. \SF{} does not write these files. & Add
+  \code{nu [0 2 -1 0 0 0 0] <value>;} to \file{constant/transportProperties} (\OF{} v2406) or
+  \file{constant/physicalProperties} (\OF{} 11), then let a run converge again or restart \SF{}
+  (\code{nu} is read only when the case is opened). \\
+\uistr{No forces output found for patch '\textit{patch}'. Expected
+  postProcessing/\textit{patch}\_forces/<time>/forces.dat (OpenFOAM 11) or force.dat +
+  moment.dat (OpenFOAM v2406).} & Post-Processing, in place of the Force Breakdown table & A
+  \code{type wall;} patch in the mesh has no readable \code{forces} output: the solver has not
+  written yet; the case was run without \SF's function objects; the patch was not given the
+  \uistr{Wall} role in Case Setup; or the last line has an unexpected number of values. &
+  Wait for the first write (the table refreshes itself). Give every wall patch the
+  \uistr{Wall} role and re-run, or add a \code{<patch>_forces} \code{forces} function object
+  to \file{system/controlDict}. See \cref{sec:file-formats:forces} for the accepted layouts. \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{History \& Trust (S-06)}}\\
+\uistr{Could not load the change history: the history log could not be read.} /
+  \uistr{Open the project folder to check for a lock file.} [\ui{Retry}] & History \& Trust,
+  Error & \file{<project>.history.jsonl} exists but could not be read (held open by another
+  program, no permission), or one of its lines is not a valid entry. & Close other programs
+  using the file and click \ui{Retry}. If it still fails, back the file up and repair or
+  remove the bad line in a text editor (\cref{sec:user-reliability:history-error}). \\
+\uistr{No changes recorded yet for this case.} & History \& Trust, Empty & No history file
+  yet, or it is empty. Also shown if you recorded an override after first viewing the tab: the
+  tab re-reads the file only after a project is opened or created. & Normal. To see a new
+  override, reopen the project or restart. \\
+\uistr{Could not save the suppression to disk: \textless reason\textgreater.} /
+  \uistr{Check the project folder is writable and try again.} [\ui{Dismiss}] & History \&
+  Trust, above the table & Writing the suppression lines failed; the suppression was undone in
+  the table. & Make the project folder (\file{Documents}, or \%TEMP\% with no project)
+  writable, then suppress again. \\
 \midrule
 \multicolumn{4}{@{}l}{\textbf{Recovery}}\\
 \uistr{Recovery was incomplete.} / \uistr{\textit{reason}} [\ui{Dismiss}] & Geometry, after
@@ -139,8 +223,6 @@ Message (verbatim) & Where & Cause & What to do \\
 \uistr{3D viewport (no GPU render state)} & Mesh / Post viewport & No \code{wgpu} renderer is
   available, for example over Remote Desktop or with an old GPU driver. & Update the GPU
   driver and run \SF{} locally. \\
-\uistr{This workflow area is built by a later epic.} & History \& Trust & This tab is not
-  built yet. & --- \\
 \midrule
 \multicolumn{4}{@{}l}{\textbf{Command line (stderr unless noted)}}\\
 \code{Error: sweep file not found. Check the path and try again.} & \cli{run-script}, exit 2 &
@@ -172,7 +254,9 @@ either of the two project-name messages above \\
 \uistr{patch name '\textit{x}' is not a valid name (letters, digits, underscore; must not start with a digit)} \\
 \uistr{the imported mesh contains a non-finite vertex coordinate} \\
 \uistr{the imported mesh has a triangle referencing vertex \textit{i}, but only \textit{n} vertices exist} \\
-\uistr{patch '\textit{x}' references face \textit{i}, but the mesh has only \textit{n} triangles} \\
+\uistr{patch '\textit{x}' references face \textit{i}, but the mesh has only \textit{n}
+  triangles} (also caused by naming patches and then running a surface wrap, which renumbers
+  every face; \cref{sec:user-geometry:wrap}) \\
 \uistr{patches are recorded but no mesh was imported} \\
 \uistr{a refinement box contains a non-finite value} \\
 \uistr{the domain box contains a non-finite value} \\
@@ -239,8 +323,12 @@ Every \OF{} tool is started like this:
 \begin{textcode}
 wsl.exe -d Ubuntu <program> -case <case folder as a Windows path>
 \end{textcode}
-\code{<program>} is \cli{blockMesh}, \cli{snappyHexMesh}, \cli{checkMesh} or
-\cli{simpleFoam}. Each argument is passed separately, never as one shell string. \SF{} does
+\code{<program>} is \cli{blockMesh}, \cli{decomposePar}, \cli{reconstructParMesh},
+\cli{reconstructPar}, \cli{checkMesh} or \cli{simpleFoam}. The parallel steps run
+\cli{wsl.exe -d Ubuntu mpirun -np <N> snappyHexMesh -parallel -case <case folder>} (every mesh
+run) and \cli{wsl.exe -d Ubuntu mpirun -np <N> simpleFoam -parallel -case <case folder>} (a run
+with core count above 1), so \cli{mpirun} (Open MPI) must be on the same non-interactive PATH
+as the \OF{} tools. Each argument is passed separately, never as one shell string. \SF{} does
 \emph{not} source an \OF{} \file{bashrc}, does \emph{not} translate the path to
 \file{/mnt/c/...}, and cannot choose another distribution. Standard output and standard error
 are captured line by line. To reproduce exactly what \SF{} sees, run the same command in
@@ -297,7 +385,7 @@ source /usr/lib/openfoam/openfoam2406/etc/bashrc      # OpenFOAM v2406 (openfoam
 exec "$FOAM_APPBIN/$(basename "$0")" "$@"
 EOF
 sudo chmod +x /usr/local/bin/of-wrap
-for t in blockMesh snappyHexMesh checkMesh simpleFoam; do
+for t in blockMesh decomposePar snappyHexMesh reconstructParMesh reconstructPar checkMesh simpleFoam; do
   sudo ln -sf /usr/local/bin/of-wrap /usr/local/bin/$t
 done
 \end{bashcode}
@@ -330,13 +418,77 @@ $env:TMP = 'C:\sftemp'; $env:TEMP = 'C:\sftemp'
 \end{pscode}
 The case folder then becomes \texttt{C:\textbackslash{}sftemp\textbackslash{}stokesfoam-case}.
 
+\subsection{Parallel meshing fails}\label{sec:troubleshooting:parallel}
+Every mesh run decomposes the case and runs \cli{snappyHexMesh} under \cli{mpirun}, even with a
+core count of 1 (\cref{sec:user-mesh:generate}). Check in PowerShell:
+\begin{pscode}
+wsl.exe -d Ubuntu which mpirun decomposePar reconstructParMesh
+\end{pscode}
+If \cli{mpirun} is missing, install the MPI that your \OF{} build uses, or make it reachable
+the same way as the \OF{} tools (\cref{sec:troubleshooting:path-of}). If \cli{decomposePar}
+fails, the log usually names \file{system/decomposeParDict}; \SF{} writes it with
+\code{method scotch}, which needs the Scotch decomposition library of your \OF{} installation.
+Old \file{processor*} folders from a previous run with a different core count can make
+\cli{decomposePar} refuse to run; delete them from
+\texttt{\%TEMP\%\textbackslash{}stokesfoam-case} and mesh again. Whether \ui{Cancel} also stops
+\cli{mpirun} processes inside WSL2 has not been verified; if \cli{snappyHexMesh} keeps using
+CPU after a cancel, run \cli{wsl.exe -d Ubuntu pkill snappyHexMesh}. This whole sequence has only
+been tested against the stub backend. A parallel \emph{run} has its own checks
+(\cref{sec:troubleshooting:decompose}).
+
+\subsection{Parallel run fails at once}\label{sec:troubleshooting:decompose}
+With \uistr{Core count} above 1, a run starts with \cli{decomposePar}. If the banner appears
+straight away, open the run's log from Run History and look at the first lines.
+\begin{itemize}
+  \item \texttt{command not found} for \cli{mpirun}: install Open MPI in the distribution (it
+    normally comes with \OF{}), or set \uistr{Core count} to 1.
+  \item The case is already decomposed: parallel meshing leaves \file{processor0},
+    \file{processor1}, \ldots{} in the case folder, and \SF{} runs \cli{decomposePar} without
+    \cli{-force}. \OF{} is expected to refuse in that situation (not yet confirmed against a
+    real run). Delete the \file{processor*} folders, or set \uistr{Core count} to 1, and click
+    \ui{Run} again.
+\end{itemize}
+
+\subsection{Results look unchanged after a parallel run}\label{sec:troubleshooting:reconstruct}
+If a parallel run was stopped with \ui{Stop}, or stopped by the monitored-quantity criterion,
+\cli{reconstructPar} did not run: the new time directories exist only inside
+\file{processor*}. Run it by hand, then reopen Post-Processing:
+\begin{pscode}
+wsl.exe -d Ubuntu reconstructPar -case <case folder>
+\end{pscode}
+
+\subsection{The Force coefficients plot is empty}\label{sec:troubleshooting:no-coeffs}
+In this build \SF{} does not add a \code{forceCoeffs} function object to the case, so \OF{}
+writes no \file{forceCoeffs.dat}/\file{coefficient.dat} and the plot stays empty; the
+monitored-quantity criterion then never fires. This is expected (\cref{sec:user-run:settings}).
+To get coefficients, add a \code{forceCoeffs} entry to the \code{functions} block of
+\file{system/controlDict} by hand before \ui{Run}, using the keys in
+\cref{sec:crate-case-writer:forcecoeffs}. If the plot shows values from an earlier run after a
+restart, delete the older \file{postProcessing/<name>/<time>} folder.
+
+\subsection{Apply in Run settings does nothing}\label{sec:troubleshooting:apply}
+\ui{Apply} silently ignores a tolerance or window that is not a positive number, keeping the
+previous setting. Type plain numbers (for example \texttt{0.1} and \texttt{100}) and click
+\ui{Apply} again.
+
 \subsection{Post-Processing errors right after meshing}\label{sec:troubleshooting:snappy}
-\cli{snappyHexMesh} is run without \cli{-overwrite}. Real \OF{} then writes the snapped mesh
+\cli{snappyHexMesh} is run (in parallel) without \cli{-overwrite}, and
+\cli{reconstructParMesh} without \cli{-constant}. Real \OF{} then probably writes the snapped mesh
 into new numbered time directories (for example \file{1/polyMesh}, \file{2/polyMesh}) instead of
 \file{constant/polyMesh}. Post-Processing treats any time directory above 0 as a finished run,
 so it may show ``the time directory is incomplete''. Later, \cli{simpleFoam} with
 \code{startFrom latestTime} would start from that mesh-only directory. In the terminal route,
 use \cli{snappyHexMesh -overwrite}.
+
+\subsection{Post-Processing is slow or freezes}\label{sec:troubleshooting:post-slow}
+\index{Post-Processing!slow}
+
+If the window stops responding on Post-Processing after you pick a point, check the \ui{Field}
+drop-down. With \uistr{Vorticity} or \uistr{Q-criterion} selected, the screen recomputes the
+field over the whole mesh on every repaint at a cost that grows with the square of the cell
+count. Select \uistr{Total pressure} (the default) before picking on meshes larger than a few
+thousand cells, or avoid picking. The Force Breakdown table also re-reads its files on every
+repaint, which is cheap for a few patches. See \cref{sec:crate-app:s05}.
 
 \subsection{Disk use}
 \file{controlDict} sets \code{writeInterval 1} with \code{writeControl timeStep}, so
@@ -349,6 +501,20 @@ hand.
 The quality parser expects lines shaped like \code{Skewness: 1.2 (limit 4)}
 (\cref{sec:user-mesh:checks}). If \cli{checkMesh}'s real output does not match, the table has no
 rows, and the gate opens. Read \cli{checkMesh}'s own summary in the mesh log before going on.
+
+\subsection{No Layer Coverage table}
+\SF{} does not request boundary layers, and the Layer Coverage parser expects lines shaped like
+\texttt{wing: 97.3\% of faces have full layer coverage}, which real \cli{snappyHexMesh} does not
+print (\cref{sec:user-mesh:layers}). A missing table is expected. It does not mean layer
+addition succeeded.
+
+\subsection{An older project will not open}\label{sec:troubleshooting:old-project}
+A project saved by a build before commit \code{d42498d} after a mesh run lacks the
+\code{layer_coverage} key that this build requires in \code{mesh.last_outcome}. Deserialising
+it fails, and \ui{Open Project\ldots} then does nothing, with no message
+\src{crates/app/src/gui.rs:1180} (read from the code, not reproduced). Workaround: in a copy of
+the \file{.stokesfoam.json} file, add \texttt{"layer\_coverage": []} inside
+\code{"last_outcome"}, then open the copy.
 
 % ---------------------------------------------------------------------
 \section{Logs}\label{sec:troubleshooting:logs}
@@ -369,7 +535,8 @@ Mesh log & \file{mesh-run.log} in the case folder. It is written, and opened in 
 Solver logs & \file{run-<N>-<PID>.log} in the case folder, one per finished interactive run.
   Click the run id in Run History to open it. \\
 Sweep logs & \file{case-NNNN/run.log} in each sweep variant. \\
-Change history & \file{<project>.history.jsonl} (one JSON line per mesh override). \\
+Change history & \file{<project>.history.jsonl} (one JSON line per mesh override, suppression or
+  dependency resolution; shown on the \ui{History \& Trust} tab). \\
 Run history & \file{<project>.runs.json} (a JSON array of run records). \\
 \bottomrule
 \end{tabularx}
@@ -444,15 +611,18 @@ Source file & Documented in \\
 \file{crates/app/src/widgets/error_banner.rs} & \cref{sec:troubleshooting:catalogue} \\
 \file{crates/app/src/gui.rs} (banners, open/recover paths) & \cref{sec:troubleshooting:catalogue,sec:troubleshooting:recovery} \\
 \file{crates/app/src/project.rs}, \file{project_state.rs} & \cref{sec:troubleshooting:catalogue} \\
-\file{crates/app/src/screens/*.rs} (all five screens) & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/app/src/screens/*.rs} (all six screens) & \cref{sec:troubleshooting:catalogue} \\
 \file{crates/app/src/cli.rs}, \file{crates/run-control/src/sweep.rs} & \cref{sec:troubleshooting:catalogue} \\
 \file{crates/app/src/logging.rs} & \cref{sec:troubleshooting:logs} \\
 \file{crates/geometry/src/stl.rs} & \cref{tab:troubleshooting:stl} \\
-\file{crates/meshing/src/case_writer.rs}, \file{runner.rs}, \file{quality_parser.rs} & \cref{sec:troubleshooting:catalogue,sec:troubleshooting:snappy} \\
-\file{crates/run-control/src/session.rs} & \cref{sec:troubleshooting:path,sec:troubleshooting:catalogue} \\
+\file{crates/meshing/src/case_writer.rs}, \file{runner.rs}, \file{quality_parser.rs}, \file{yplus.rs}, \file{layer_coverage.rs} & \cref{sec:troubleshooting:catalogue,sec:troubleshooting:snappy,sec:troubleshooting:parallel} \\
+\file{crates/geometry/src/wrap.rs}, \file{domain.rs} & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/run-control/src/session.rs} (incl.\ parallel stages), \file{force_coeffs.rs} & \cref{sec:troubleshooting:path,sec:troubleshooting:catalogue,sec:troubleshooting:decompose,sec:troubleshooting:no-coeffs,sec:troubleshooting:apply} \\
+\file{crates/case-writer/src/dict_writer.rs} (\code{write_decompose_par_dict}) & \cref{sec:troubleshooting:decompose} \\
+\file{crates/change-history/src/lib.rs} & \cref{sec:troubleshooting:catalogue,sec:troubleshooting:logs} \\
 \file{crates/wsl2-bridge/src/lib.rs} & \cref{sec:troubleshooting:invocation,sec:troubleshooting:distro,sec:troubleshooting:path-of,sec:troubleshooting:winpath} \\
 \file{crates/project-store/src/autosave.rs}, \file{lock.rs}, \file{atomic_write.rs} & \cref{sec:troubleshooting:recovery,sec:troubleshooting:locks} \\
-\file{crates/post-processing/src/field_reader.rs}, \file{poly_mesh.rs} & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/post-processing/src/field_reader.rs}, \file{poly_mesh.rs}, \file{derived_fields.rs}, \file{forces_reader.rs} & \cref{sec:troubleshooting:catalogue,sec:troubleshooting:post-slow} \\
 \file{crates/project-store/src/run_lock.rs} & Not user-facing: \uistr{this run is locked} is not reachable from the UI in this build. \\
 \bottomrule
 \end{tabularx}

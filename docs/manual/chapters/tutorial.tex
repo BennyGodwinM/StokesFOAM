@@ -25,6 +25,7 @@ Check that WSL2 can run \OF{} the same way \SF{} calls it. Run these in PowerShe
 \begin{pscode}
 wsl -l -v                              # an "Ubuntu" distribution must be listed, VERSION 2
 wsl.exe -d Ubuntu blockMesh -help      # must print blockMesh usage, not "command not found"
+wsl.exe -d Ubuntu which mpirun decomposePar reconstructParMesh   # meshing runs these too
 wsl.exe -d Ubuntu simpleFoam -help
 \end{pscode}
 If either command fails, fix it first using \cref{sec:troubleshooting:wsl}. You also need an STL
@@ -52,6 +53,12 @@ millimetres, with the chord along $+x$.
         \ui{Repair}. Check that the result line,
         \uistr{Repaired: \ldots{} volume change \ldots\%}, shows a small volume change. A large
         one means the STL had real gaps that should be fixed in CAD.
+  \item If loops remain after the repair, you can click \ui{Wrap Surface}, enter a
+        \uistr{Wrap resolution (mm)} slightly larger than the widest gap (for example \code{2}),
+        and click \ui{Confirm}. The geometry becomes a blocky but watertight surface and the line
+        \uistr{Wrapped surface: 0 open-edge loops $\cdot$ largest deviation \ldots{} mm} appears.
+        Wrap \emph{before} naming patches, because the wrap renumbers every face
+        (\cref{sec:user-geometry:wrap}). Fixing the gaps in CAD is still the better route.
 \end{enumerate}
 
 \section{Step 3: Name the patches}\label{sec:tutorial:patches}
@@ -74,12 +81,26 @@ Made a mistake? Press \kbd{Ctrl+Z}.
         \uistr{Domain: 1000.00 mm upstream $\cdot$ 2000.00 mm downstream}
         (\cref{eq:user-geometry:lengths}).
   \item Click \ui{Add Refinement Box}. \uistr{Refinement box 1} appears.
+  \item At the bottom of the screen, under \uistr{Material point (checked before meshing ---
+        TOR-02-LHT4CV6)}, set the point so it lies in the air, not in the wing, and inside the
+        domain. With the wing's leading edge at $x=0$, enter \uistr{X} $=-50$ and keep
+        \uistr{Y} and \uistr{Z} at the wing's mid-height. The default $(0,0,0)$ may lie on or
+        inside the wing, and \ui{Mesh} then stops with \uistr{Cannot mesh: the material point is
+        inside the geometry, so the wrong region would be meshed.}
+        (\cref{sec:user-geometry:material-point}). The point is not saved with the project; set
+        it again after reopening.
 \end{enumerate}
 
 \section{Step 5: Mesh}\label{sec:tutorial:mesh}
 \begin{enumerate}
-  \item Click the \ui{Mesh} tab, then the \ui{Mesh} button. \uistr{Generating mesh\ldots} and a
-        spinner appear. After \SI{10}{s} you can \ui{Cancel}.
+  \item Click the \ui{Mesh} tab. Under the \ui{Mesh} button, check \uistr{Parallel core count};
+        the default is your logical processor count minus one (\cref{sec:user-mesh:cores}).
+  \item Click the \ui{Mesh} button. \uistr{Generating mesh\ldots} and a spinner appear. \SF{}
+        runs \cli{blockMesh}, \cli{decomposePar}, \cli{snappyHexMesh} in parallel,
+        \cli{reconstructParMesh} and \cli{checkMesh}. After \SI{10}{s} you can \ui{Cancel}. If a
+        banner starting \uistr{Cannot mesh: the material point\ldots} appears instead, click
+        \ui{OK}, move the point on the Geometry tab as the banner says (Step~4,
+        \cref{sec:user-mesh:material-point}), and click \ui{Mesh} again.
   \item On success, the 3D viewport and the Mesh Check table appear. Drag to orbit and scroll
         to zoom.
   \item If every row says \uistr{Pass}, the screen shows \uistr{Case Setup is unlocked.}, and
@@ -88,7 +109,14 @@ Made a mistake? Press \kbd{Ctrl+Z}.
         Either improve the geometry and mesh again, or click \ui{Override\ldots}, type a
         justification, and click \ui{Override and Solve}.
   \item If a banner such as \uistr{Mesh generation failed: blockMesh exited with an error.}
-        appears instead, click \ui{View log} and go to \cref{sec:troubleshooting:wsl}.
+        appears instead, click \ui{View log} and go to \cref{sec:troubleshooting:wsl} (or
+        \cref{sec:troubleshooting:parallel} if \cli{decomposePar}, \cli{snappyHexMesh} or
+        \cli{reconstructParMesh} is named).
+  \item Optional: in the \uistr{y-plus calculator} below, enter your free-stream speed, chord in
+        metres, density, kinematic viscosity and target $y^+$, and click \ui{Calculate} to get
+        a first-cell height for later layer settings (\cref{sec:user-mesh:yplus}). For
+        \SI{50}{m/s}, \SI{0.1}{m}, 1.225, \num{1.5e-5} and $y^+=1$ it shows
+        \uistr{First-layer thickness: 6.526e-6 m}.
 \end{enumerate}
 
 \section{Step 6: Set up the case}\label{sec:tutorial:case}
@@ -105,15 +133,24 @@ Made a mistake? Press \kbd{Ctrl+Z}.
         \code{Gauss linear corrected}) and click \ui{Next}.
   \item \textbf{Review:} check the roles and \uistr{Inlet velocity: 25 m/s}, then click
         \ui{Solve}. The screen shows
-        \uistr{Case written --- no manual dictionary edit required.}
+        \uistr{Case written --- no manual dictionary edit required.} \ui{Solve} also adds a
+        \code{forces} function object for every Wall patch to \file{system/controlDict}, which
+        Post-Processing's Force Breakdown table reads.
 \end{enumerate}
 
 \section{Step 7: Run and monitor}\label{sec:tutorial:run}
 \begin{enumerate}
-  \item Open \ui{Run \& Monitor} and click \ui{Run}. \uistr{Starting solver\ldots} is shown
-        until the first iteration is parsed.
+  \item Open \ui{Run \& Monitor}. Under \uistr{Run settings}, leave \uistr{Core count} at its
+        default (logical processors minus one) for a parallel run, or set it to 1 for a single
+        process --- choose 1 if \cli{mpirun} is not installed in your distribution, or if you
+        meshed in parallel and \cli{decomposePar} refuses the already decomposed case
+        (\cref{sec:troubleshooting:decompose}). Leave \uistr{Stop on monitored quantity}
+        unticked: it needs force coefficients, which this build does not request.
+  \item Click \ui{Run}. \uistr{Starting solver\ldots} is shown until the first iteration is
+        parsed; for a parallel run this includes the decomposition step.
   \item The residual plot then fills in, one line per field, and the status line counts
-        iterations.
+        iterations. The \uistr{Force coefficients} plot below it stays empty in this build
+        (\cref{sec:user-run:settings}).
   \item When \cref{eq:user-run:converged} holds as the solver exits, the run is recorded as
         \uistr{Converged}, and \SF{} switches to \ui{Post-Processing} by itself.
   \item To stop early, click \ui{Stop}. The run is recorded as \uistr{Stopped}.
@@ -130,7 +167,20 @@ Made a mistake? Press \kbd{Ctrl+Z}.
   \item Click in the viewport. A yellow dot marks the click, and a line such as
         \uistr{Point (0.12, 0.03, 0.50) $\cdot$ U = (24.8, 0.3, 0.0) $\cdot$ \ldots} appears.
         If nothing appears, orbit the view a little and click again.
-  \item Click \ui{Export Report\ldots} and save \file{WingStudy-report.txt}.
+  \item Below the case summary, the \ui{Field} drop-down shows \uistr{Total pressure}, and the
+        line under it shows \uistr{Total pressure = \textit{value}} for the picked point. You
+        can choose \uistr{Vorticity} or \uistr{Q-criterion} instead; on a large mesh this can
+        make the window slow (\cref{sec:user-post:derived}). \uistr{Wall shear stress} and
+        \uistr{y+} need \code{nu} in \file{constant/transportProperties}, which \SF{} does not
+        write, so for this case they show \uistr{\ldots{} unavailable: no valid kinematic
+        viscosity \ldots}.
+  \item Below that is the Force Breakdown table: one row per wall patch and a \uistr{Total}
+        row, with pressure, viscous and total force and moment, per unit density and about the
+        origin (\cref{sec:user-post:forces}). If a line \uistr{No forces output found for
+        patch \ldots} appears instead, check that every wall patch has the \uistr{Wall} role in
+        Case Setup.
+  \item Click \ui{Export Report\ldots} and save \file{WingStudy-report.txt}. The report holds
+        the picked point's raw field values only, not the derived fields or forces.
 \end{enumerate}
 
 \section{Terminal fallback}\label{sec:tutorial:terminal}
@@ -148,10 +198,21 @@ cd /mnt/c/Users/<you>/AppData/Local/Temp/stokesfoam-case
 blockMesh && snappyHexMesh -overwrite && checkMesh
 simpleFoam
 \end{bashcode}
+The serial commands above are simpler by hand than what \SF{} does: it runs
+\cli{snappyHexMesh} in parallel, between \cli{decomposePar} and \cli{reconstructParMesh}. If
+you later run \cli{decomposePar} yourself, first delete any \file{processor*} folders that
+\SF{} left in the case folder.
+
 For Post-Processing, \file{0/} must hold field files for every patch in
 \file{constant/polyMesh/boundary}, and the fields must be written in ASCII. When
 \cli{simpleFoam} has written a time directory, open the \ui{Post-Processing} tab. If it already
 shows an error, click \ui{Retry}.
+
+For the Force Breakdown table, the \code{<patch>_forces} function objects that \SF{} added to
+\file{system/controlDict} in Step~6 run with \cli{simpleFoam} as usual and write under
+\file{postProcessing/}. For wall shear stress and \(y^+\), \file{constant/transportProperties}
+(v2406) or \file{constant/physicalProperties} (\OF{} 11) must contain \code{nu}; \cli{simpleFoam}
+itself needs that file too.
 
 \section{Coverage}\label{sec:tutorial:coverage}
 

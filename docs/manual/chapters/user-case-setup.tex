@@ -198,8 +198,18 @@ Clicking \ui{Solve} validates again and then writes these files into the case fo
   \item \file{constant/turbulenceProperties} (\code{simulationType RAS;} with the chosen
         \code{RASModel})
   \item \file{0/U}, \file{0/p}, \file{0/k} and \file{0/epsilon}
+  \item into the existing \file{system/controlDict} (written when you meshed), a
+        \code{functions} block with one \code{forces} function object per patch whose role is
+        \uistr{Wall}, named \code{<patch>_forces}, with the moment centre at the origin
+        \((0\;0\;0)\) and reference density 1. These give the Force Breakdown table in
+        Post-Processing its data (\cref{ch:user-post}). The moment centre cannot be changed in
+        this build.
 \end{itemize}
-Nothing is written if validation fails. On success, the screen reads
+Nothing is written if validation fails. A Wall patch whose name is not a valid \OF{} word
+(letters, digits and \texttt{\_}, not starting with a digit) makes \ui{Solve} fail with the
+Error state after the other files have been written; patch names created in \SF{} already
+follow this rule. No \code{forceCoeffs} (Cl/Cd/Cm) function object is written
+(\cref{sec:user-run:settings}). On success, the screen reads
 \uistr{Case written --- no manual dictionary edit required.}, and the \ui{Run \& Monitor} tab
 unlocks. \ui{Solve} does not start the solver. Go to \ui{Run \& Monitor} and click \ui{Run}
 (\cref{ch:user-run}).
@@ -229,7 +239,8 @@ inlet velocity.}
 \end{figure}
 
 \src{crates/app/src/screens/case_setup_wizard.rs}\quad
-\src{crates/case-writer/src/wizard_state.rs}\quad \src{crates/case-writer/src/dict_writer.rs}
+\src{crates/case-writer/src/wizard_state.rs}\quad \src{crates/case-writer/src/dict_writer.rs}\quad
+\src{crates/case-writer/src/forces_function_object.rs}
 
 % ---------------------------------------------------------------------
 \section{Coverage}\label{sec:user-case-setup:coverage}
@@ -242,5 +253,6 @@ Source file & Documented in \\
 \file{crates/app/src/gui.rs} (\code{render_case_setup_wizard}) & \cref{sec:user-case-setup:states,sec:user-case-setup:review} \\
 \file{crates/case-writer/src/wizard_state.rs} & \cref{sec:user-case-setup:roles,sec:user-case-setup:bc,sec:user-case-setup:numerics} \\
 \file{crates/case-writer/src/dict_writer.rs} & \cref{sec:user-case-setup:k,sec:user-case-setup:numerics,sec:user-case-setup:review} \\
+\file{crates/case-writer/src/forces_function_object.rs}, \file{crates/case-writer/src/functions_block.rs} & \cref{sec:user-case-setup:review} \\
 \bottomrule
 \end{tabularx}

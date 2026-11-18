@@ -81,11 +81,20 @@ not built yet are marked \planned{}.
   One copy of a sweep's base case, with that row's values in \file{sweep_params.json}, written to
   \file{<sweep stem>-variants/case-NNNN/} by \code{run_control::sweep::generate_case_variants}.
 
+\item[Cd, Cl, Cm (force coefficients)]\index{force coefficients}\index{drag coefficient}\index{lift coefficient}\index{moment coefficient}
+  Drag, lift and pitching-moment coefficients: force (or moment) along a reference direction
+  divided by \(\tfrac12\rho_\infty U_\infty^2 A_\text{ref}\) (times \(\ell_\text{ref}\) for the
+  moment), \cref{eq:theory:coeffs}. \OF{}'s \code{forceCoeffs} function object computes them; the
+  Run \& Monitoring screen plots them \src{crates/run-control/src/force_coeffs.rs}. For \OF{}
+  v2406, \(C_m\) is the \texttt{CmPitch} column.
+
 \item[Change log / change history]\index{change log}\index{change history}
-  The ordered record of edits to a project. Built so far: a minimal append-only JSON-lines file,
-  \file{<name>.history.jsonl}, which receives mesh quality-gate overrides
-  \src{crates/app/src/change_log.rs}. The browsable history with selective rollback and replay
-  is \planned{} (Epic notBBDU, screen S-06).
+  The ordered, append-only record of changes to a project, stored as JSON lines in
+  \file{<name>.history.jsonl} and owned by the \crate{change-history} crate
+  \src{crates/change-history/src/lib.rs}. It receives mesh quality-gate overrides and
+  suppression records, and is shown on the \ui{History \& Trust} tab (S-06), where a change can
+  be suppressed (\cref{sec:user-reliability:history}). Recording of field-level edits from the
+  other screens is \planned{}.
 
 \item[Change Record]\index{Change Record}
   A TOML file in \file{docs/requirements/changes/} that records why a merged TOR was reworded,
@@ -93,7 +102,7 @@ not built yet are marked \planned{}.
   never edited.
 
 \item[checkMesh]\index{checkMesh}
-  \OF{}'s mesh-quality diagnostic utility. It is the third mesh stage in \SF{}. Its output feeds
+  \OF{}'s mesh-quality diagnostic utility. It is the last of the five mesh stages in \SF{}. Its output feeds
   the Mesh Check table through \code{parse_checkmesh_output}. That parser has been tested only
   against fixture text (\cref{sec:getting-started:limits}).
 
@@ -112,11 +121,13 @@ not built yet are marked \planned{}.
 \item[controlDict]\index{controlDict}
   \file{system/controlDict}, the dictionary for run time, time step, and output. \SF{} writes
   \code{startFrom latestTime}, \code{endTime 1000}, \code{deltaT 1}, and
-  \code{writeInterval 1} \src{crates/meshing/src/case_writer.rs}.
+  \code{writeInterval 1} \src{crates/meshing/src/case_writer.rs}. The Case Setup Wizard adds a
+  \code{functions} block with one \code{forces} function object per wall patch
+  \src{crates/case-writer/src/forces_function_object.rs}.
 
 \item[Convergence criterion]\index{convergence}
   A run is \emph{Converged} when, in the last iteration sample, every velocity component's
-  initial residual is below $10^{-4}$ and the pressure residual is below $10^{-3}$:
+  \emph{final} residual is below $10^{-4}$ and the pressure residual is below $10^{-3}$:
   \begin{equation}
     r_{U_x},\,r_{U_y},\,r_{U_z} < 10^{-4}\quad\text{and}\quad r_p < 10^{-3}
     \label{eq:glossary:convergence}
@@ -124,7 +135,14 @@ not built yet are marked \planned{}.
   (\code{VELOCITY_CRITERION}, \code{PRESSURE_CRITERION}, \code{is_converged},
   \src{crates/run-control/src/residual.rs}). The same limits are written to \file{fvSolution}'s
   \code{residualControl}, so \code{simpleFoam} also stops on its own. A run that exits 0 without
-  meeting \cref{eq:glossary:convergence} is \emph{Finished}.
+  meeting \cref{eq:glossary:convergence} is \emph{Finished}. Since Epic cWg5k62 a run can also
+  be stopped as Converged by a \emph{monitored-quantity criterion} (see that entry).
+
+\item[Core count (parallel)]\index{core count}
+  The number of MPI processes a parallel mesh or run uses. The Mesh Workspace's
+  \uistr{Parallel core count} (\cref{sec:user-mesh:cores}) and the Run \& Monitoring screen's
+  \uistr{Core count} are separate settings. Both default to the number of logical processors
+  minus one, at least 1 \src{crates/wsl2-bridge/src/lib.rs}.
 
 \item[Credibility record]\index{credibility record}
   \planned{} (Epic KbcEj8T) An explicit record of which numerical-trust checks were and were not
@@ -136,10 +154,38 @@ not built yet are marked \planned{}.
   (\cref{eq:developer-guide:rayplane}), and the field values of the nearest cell centre are shown
   \src{crates/post-processing/src/cut_plane.rs}.
 
+\item[decomposePar, reconstructPar, reconstructParMesh]\index{decomposePar}\index{reconstructPar}\index{reconstructParMesh}
+  \OF{} utilities for parallel work. \cli{decomposePar} splits a case into \file{processor0}
+  \ldots{} \file{processor<N-1>} sub-cases according to \file{system/decomposeParDict}, so a
+  solver or mesher can run on $N$ MPI processes; \cli{reconstructPar} merges the per-processor
+  results back into the case root, and \cli{reconstructParMesh} does the same for the meshes of a
+  parallel mesher run. \SF{} runs \cli{decomposePar} as the second mesh stage on every mesh run,
+  even for $N=1$, and \cli{reconstructParMesh} after the parallel \cli{snappyHexMesh}
+  (\cref{sec:crate-meshing:runner}); it runs \cli{decomposePar} and \cli{reconstructPar} around
+  \cli{mpirun -np N simpleFoam -parallel} when the run's core count is above 1
+  \src{crates/run-control/src/session.rs}.
+
+\item[decomposeParDict]\index{decomposeParDict}
+  The dictionary that sets \code{numberOfSubdomains} and the decomposition \code{method}. \SF{}
+  writes it with the core count and \code{method scotch}
+  (\cref{sec:file-formats:decompose}).
+
 \item[Deferral gate]\index{Deferral gate}
   A peak-workflow planning checkpoint. It decides whether work a TOR needs but no epic owns is
   done now or deferred to a named successor epic. For example, it decided to build the 3D
   viewport during REIorbV.
+
+\item[Dependency conflict]\index{dependency conflict}
+  A suppression that would break another change: change \(j\) depends on change \(i\) when
+  \(i\) created a named patch that \(j\) still refers to. \SF{} refuses the suppression and
+  names the dependent change; \ui{Resolve and Suppress} clears the reference first
+  (\cref{sec:crate-change-history:deps-algo}).
+
+\item[Derived field]\index{derived field}
+  A quantity Post-Processing computes from \file{U}, \file{p}, the mesh and \code{nu} rather
+  than reading from disk: total pressure, vorticity, Q-criterion, wall shear stress and
+  \(y^+\), chosen in the \ui{Field} drop-down (\cref{sec:user-post:derived})
+  \src{crates/post-processing/src/derived_fields.rs}.
 
 \item[Discretisation schemes (Gauss linear, Gauss upwind, \ldots)]\index{fvSchemes!schemes}
   Finite-volume interpolation rules in \file{fvSchemes}. \code{Gauss linear} is second-order
@@ -168,6 +214,29 @@ not built yet are marked \planned{}.
 \item[Feature file]\index{feature file}
   \file{docs/requirements/NN-<area>.feature.md}: Gherkin \code{Scenario:} blocks, one per TOR,
   each with Given/When/Then. There are eight: 01 geometry through 08 reliability.
+
+\item[Force Breakdown]\index{Force Breakdown}
+  The Post-Processing table of pressure, viscous and total force and moment per wall patch, plus
+  a \uistr{Total} row. The numbers come from \OF's \code{forces} function object, not from \SF{}
+  (\cref{sec:user-post:forces}) \src{crates/post-processing/src/forces_reader.rs}.
+
+\item[forces, forceCoeffs (function objects)]\index{forces function object}\index{forceCoeffs function object}
+  \OF{} function objects, configured in \file{controlDict}'s \code{functions} block, that
+  integrate pressure and viscous forces and moments over named patches while the solver runs
+  (\code{type forces;}) and turn them into coefficients (\code{type forceCoeffs;}). \SF{} writes
+  one \code{forces} object per Wall-role patch, named \code{<patch>_forces}, with
+  \code{rhoInf 1} and moment centre \((0,0,0)\)
+  \src{crates/case-writer/src/forces_function_object.rs}; it has a writer for
+  \code{forceCoeffs} that nothing calls yet \src{crates/case-writer/src/dict_writer.rs}.
+
+\item[Friction velocity]\index{friction velocity}
+  $u_\tau = \sqrt{\tau_w/\rho}$, the velocity scale of the near-wall flow, from the wall shear
+  stress $\tau_w$ and density $\rho$. Used by the $y^+$ calculator
+  (\cref{eq:theory:yplus-utau}) and by Post-Processing's $y^+$ (\cref{eq:theory:yplus}).
+
+\item[Function object]\index{function object}
+  A piece of \OF{} code that runs alongside the solver, configured in
+  \file{system/controlDict}, and writes its results under \file{postProcessing/}.
 
 \item[fvSchemes]\index{fvSchemes}
   \file{system/fvSchemes}, which selects time, gradient, divergence, Laplacian, interpolation,
@@ -213,15 +282,33 @@ not built yet are marked \planned{}.
   \SF{} writes \code{RASModel kEpsilon} to \file{constant/turbulenceProperties}, and
   \file{0/k} and \file{0/epsilon} from the inlet turbulence intensity.
 
+\item[Kinematic viscosity]\index{kinematic viscosity}
+  \(\nu = \mu/\rho\) (\si{\metre\squared\per\second}), the \code{nu} entry of
+  \file{constant/transportProperties} (\OF{} v2406) or \file{constant/physicalProperties}
+  (\OF{} 11). Post-Processing needs it for wall shear stress and \(y^+\); there is no default.
+
 \item[latestTime]\index{latestTime}
   The \code{controlDict} value \code{startFrom latestTime}: a restarted solver continues from the
   newest time directory. Because of this, a run stopped with \ui{Stop} can be resumed
   (\tor{TOR-04-J9U9MFT}).
 
+\item[Layer coverage]\index{layer coverage}
+  For one wall patch, the percentage of its faces that received the full number of prism layers
+  during \cli{snappyHexMesh}'s layer-addition phase (\cref{eq:theory:layer-coverage}). The Mesh
+  Workspace shows it in the \uistr{Layer Coverage} table when the mesh log contains it
+  (\cref{sec:user-mesh:layers}). \SF{} currently requests no layers.
+
 \item[Lock file]\index{lock file}
   \file{<name>.lock}, created when a project opens and removed only on a clean exit
   (\code{on_exit}). If it is present at the next launch, the previous run did not shut down
   cleanly, and the \uistr{Recover Project?} dialog opens \src{crates/project-store/src/lock.rs}.
+
+\item[Material point]\index{material point}
+  A point in the fluid region that tells \code{snappyHexMesh} which side of the surface to mesh.
+  \SF{} lets you set it on the Geometry tab and blocks meshing if it is inside the geometry or
+  outside the domain box (\code{geometry::domain::check_material_point}, \tor{TOR-02-LHT4CV6}).
+  In this build it is not yet written to \file{snappyHexMeshDict} as \code{locationInMesh} and is
+  not saved in the project file.
 
 \item[Mesh quality gate]\index{mesh quality gate}
   The rule that the Case Setup tab stays disabled until every Mesh Check passes or a justified
@@ -230,6 +317,17 @@ not built yet are marked \planned{}.
 \item[momentumTransport]\index{momentumTransport}
   The name \OF{} 11 uses for the turbulence dictionary that \OF{} v2406 calls
   \file{turbulenceProperties}. \SF{} does not write it yet.
+
+\item[Monitored-quantity criterion]\index{convergence!monitored quantity}
+  An optional convergence test on Cl, Cd or Cm: converged when, over the last \(w\) samples, the
+  spread \(\max-\min\) is below \(\tau\) percent of \(\max(\abs{\text{mean}}, 10^{-6})\),
+  \cref{eq:theory:monitored-converged}. When it fires, \SF{} stops the solver and marks the run
+  \uistr{Converged --- \textit{quantity}} \src{crates/run-control/src/convergence.rs}.
+
+\item[mpirun]\index{mpirun}
+  The MPI launcher. \SF{} runs \cli{mpirun -np <N> snappyHexMesh -parallel -case <dir>} for the
+  meshing stage (\cref{sec:crate-meshing:runner}) and \cli{mpirun -np N simpleFoam -parallel} for
+  a parallel run. It must be on the non-interactive PATH of the WSL2 distribution.
 
 \item[Non-orthogonality]\index{non-orthogonality}\index{mesh quality!non-orthogonality}
   The angle between the vector $\vect{d}$ joining two neighbouring cell centres and the face
@@ -264,7 +362,11 @@ not built yet are marked \planned{}.
 \item[polyMesh]\index{polyMesh}
   \file{constant/polyMesh/}, \OF{}'s mesh: \file{points}, \file{faces}, \file{owner},
   \file{neighbour}, and \file{boundary}. \code{post_processing::poly_mesh::load_poly_mesh} reads
-  the first four.
+  the first four, and \file{boundary} too if it exists (for the wall faces).
+
+\item[postProcessing directory]\index{postProcessing directory}
+  The case sub-folder where \OF{} function objects write their output. Each object writes to
+  its own path, \file{postProcessing/<object name>/<start time>/<file>.dat}.
 
 \item[ProjectState]\index{ProjectState}
   The complete saved, undoable, and recoverable snapshot of the Geometry and Mesh screens
@@ -272,6 +374,11 @@ not built yet are marked \planned{}.
 
 \item[Project file]\index{project file}
   \file{<name>.stokesfoam.json} in the Documents folder: a serialised \code{ProjectState}.
+
+\item[Q-criterion]\index{Q-criterion}
+  \(Q = \tfrac12(\norm{\bm{\Omega}}_F^2 - \norm{\bm{S}}_F^2)\), half the difference between the
+  squared rotation-rate and strain-rate norms of the velocity gradient; \(Q > 0\) marks vortex
+  cores (\cref{eq:theory:q}).
 
 \item[RANS]\index{RANS}
   Reynolds-Averaged Navier--Stokes. For steady incompressible flow with kinematic pressure $p$,
@@ -326,9 +433,9 @@ not built yet are marked \planned{}.
 \item[S-01 \ldots{} S-06, S-APP, S-WIN (screen IDs)]\index{screen ID}
   The screen inventory in \file{docs/product-vision-planning/ux/screens.md}: S-01 Geometry
   Workspace, S-02 Mesh Workspace, S-03 Case Setup Wizard, S-04 Run \& Monitoring, S-05
-  Post-Processing, S-06 History \& Trust (\planned{}), S-APP the application menu, and S-WIN the
-  main window. Each data-bearing screen maps to one module in \file{crates/app/src/screens/},
-  except S-06.
+  Post-Processing, S-06 History \& Trust (Change History region built; convergence and
+  credibility regions \planned{}), S-APP the application menu, and S-WIN the main window. Each
+  data-bearing screen maps to one module in \file{crates/app/src/screens/}.
 
 \item[Screen state]\index{screen state}
   One of \code{Loading}, \code{Empty}, \code{Error}, or \code{Populated}. Each screen module has
@@ -349,14 +456,21 @@ not built yet are marked \planned{}.
   How far a face's centre lies from the point where the line joining the two cell centres
   crosses that face, relative to the cell size. It is one of the four named Mesh Checks.
 
+\item[Skin-friction coefficient]\index{skin friction}
+  $C_f = \tau_w / (\tfrac12 \rho U_\infty^2)$, the wall shear stress made dimensionless by the
+  free-stream dynamic pressure. The $y^+$ calculator estimates it as
+  $C_f = 0.026\,\mathrm{Re}^{-1/7}$ (\cref{eq:theory:yplus-cf}).
+
 \item[snappyHexMesh]\index{snappyHexMesh}
   \OF{}'s surface-conforming mesher. It castellates the \code{blockMesh} background mesh around
   \file{constant/triSurface} geometry, snaps it to the surface, and optionally adds layers. It is
-  the second mesh stage in \SF{}, run without \cli{-overwrite}.
+  the third mesh stage in \SF{} (after \cli{blockMesh} and \cli{decomposePar}), run in parallel
+  through \cli{mpirun} without \cli{-overwrite}.
 
 \item[snappyHexMeshDict]\index{snappyHexMeshDict}
-  The dictionary that controls \code{snappyHexMesh}: geometry, refinement regions, and the
-  \code{locationInMesh}. \SF{} generates it from the patches and refinement boxes.
+  The dictionary that controls \code{snappyHexMesh}: geometry, refinement regions, and normally
+  the \code{locationInMesh} (the material point). \SF{} generates it from the patches and
+  refinement boxes; it does not yet write \code{locationInMesh}.
 
 \item[Status sidecar]\index{status sidecar}
   \file{docs/implementation-plan/status/epic-<id>.md}: an epic's status, owner, dates, handoff
@@ -381,6 +495,19 @@ not built yet are marked \planned{}.
   pattern (\code{meshing::suggested_fix::suggest_fix}). The only pattern so far is
   non-orthogonality failing on its own.
 
+\item[Suppression]\index{suppression}
+  Removing the effect of one recorded change without touching the others: the case's recorded
+  field values are replayed as if that change had never been made. The suppression is itself
+  a new change-history entry, and in this build cannot be undone
+  (\cref{sec:user-reliability:suppress}).
+
+\item[Surface wrap]\index{surface wrap}
+  Replacing a surface that repair cannot close with a new, watertight surface: the outside
+  faces of every grid cube (edge length = the wrap resolution) whose corners all lie within one
+  resolution of the original surface (\code{geometry::wrap::wrap_surface},
+  \tor{TOR-01-gjbVCHn}). It reports the largest distance of the new surface's vertices from the
+  original, which never exceeds the resolution (\cref{eq:theory:wrap-deviation}).
+
 \item[Sweep script]\index{sweep script}
   A TOML file with \code{base_case}, \code{concurrency} ($\ge 1$), and one
   \code{[[combinations]]} table per case, run by headless mode
@@ -403,6 +530,10 @@ not built yet are marked \planned{}.
   7-character string. Example: \tor{TOR-05-jOrfkkV}. IDs are immutable and never reused. Tests
   and code comments cite them.
 
+\item[Total pressure]\index{total pressure}
+  \(p + \tfrac12\norm{\vect{U}}^2\), static plus dynamic pressure. In \SF{} both are kinematic
+  (divided by density) (\cref{eq:theory:ptotal}).
+
 \item[Tracing sidecar]\index{tracing sidecar}
   \file{NN-*.feature.tracing.json}: for each TOR, the vision sections, ConOps scenario steps,
   and \file{CLAUDE.md} lines it traces to.
@@ -424,6 +555,19 @@ not built yet are marked \planned{}.
   The ratio of neighbouring cell volumes. It is one of the four named checks in \SF{}'s
   fixture-based quality parser.
 
+\item[Vorticity]\index{vorticity}
+  \(\nabla\times\vect{U}\); Post-Processing shows its magnitude (\cref{eq:theory:vorticity}).
+
+\item[Wall face]\index{wall face}
+  A boundary face of a patch declared \code{type wall;} in \file{constant/polyMesh/boundary}.
+  Post-Processing stores, for each, its owner cell, unit normal and the owner-centre distance
+  (\cref{eq:theory:walldist}).
+
+\item[Wall shear stress]\index{wall shear stress}
+  \(\tau_w\), the tangential stress the flow exerts on a wall. Post-Processing shows the
+  kinematic magnitude \(\tau_w/\rho \approx \nu\,\norm{\vect{U}_t}/d\) at a wall face
+  (\cref{eq:theory:tauw}).
+
 \item[Watertight / open-edge loop]\index{watertight}\index{open-edge loop}
   A surface is watertight when every edge is shared by exactly two triangles. Edges used once
   form \emph{open-edge loops} (holes). \code{geometry::watertight::open_edge_loops} counts them,
@@ -442,7 +586,12 @@ not built yet are marked \planned{}.
   The dimensionless wall distance $y^+ = u_\tau y/\nu$, where $y$ is the distance from the wall,
   $\nu$ the kinematic viscosity, and $u_\tau = \sqrt{\tau_w/\rho}$ the friction velocity from
   the wall shear stress $\tau_w$ and density $\rho$. It is used to judge near-wall mesh
-  resolution. It appears in the ConOps; \SF{} 0.1.0 does not compute it.
+  resolution: wall functions usually want $30 \lesssim y^+$, resolved near-wall meshes
+  $y^+ \approx 1$. \SF{} uses it twice. Before meshing, the Mesh Workspace's $y^+$ calculator
+  \emph{estimates} the first-cell height for a target $y^+$ from a flat-plate correlation
+  (\cref{sec:user-mesh:yplus,sec:theory:yplus}). After solving, Post-Processing \emph{computes}
+  $y^+$ at each wall face from the solved velocity, with $y$ the owner-cell-centre distance
+  (\cref{eq:theory:yplus}).
 
 \end{description}
 
@@ -462,13 +611,14 @@ Source & Entries \\
 \file{docs/product-vision-planning/concept-of-operations.md} \S9, \file{ux/screens.md} & ConOps, screen IDs, $y^+$, GCI, credibility record \\
 \file{docs/requirements-specification.md} & requirement ID prefixes \\
 \file{docs/requirements/**}, \file{docs/implementation-plan/**} & TOR, feature file, tracing sidecar, Change Record, epic, status sidecar, handoff, Deferral gate \\
-\file{crates/meshing/src/*.rs} & blockMesh, snappyHexMesh, checkMesh, quality checks, suggested fix, controlDict \\
-\file{crates/case-writer/src/*.rs} & fvSchemes, fvSolution, turbulenceProperties, schemes, patch role, $k$--$\varepsilon$ \\
-\file{crates/run-control/src/*.rs} & simpleFoam, residual, convergence, Run History, sweep script, case variant \\
-\file{crates/post-processing/src/*.rs} & polyMesh, owner/neighbour, internalField, time directory, cut plane \\
+\file{crates/meshing/src/*.rs} & blockMesh, snappyHexMesh, checkMesh, quality checks, suggested fix, controlDict, decomposePar, reconstructParMesh, mpirun, core count, layer coverage, $y^+$, friction velocity, skin-friction coefficient \\
+\file{crates/case-writer/src/*.rs} & fvSchemes, fvSolution, turbulenceProperties, schemes, patch role, $k$--$\varepsilon$, function object, forces, forceCoeffs, decomposeParDict \\
+\file{crates/run-control/src/*.rs} & simpleFoam, residual, convergence, Run History, sweep script, case variant, force coefficients, monitored quantity, core count, decomposePar, reconstructPar, postProcessing directory \\
+\file{crates/post-processing/src/*.rs} & polyMesh, owner/neighbour, internalField, time directory, cut plane, derived field, Force Breakdown, forces function object, kinematic viscosity, Q-criterion, total pressure, vorticity, wall face, wall shear stress, $y^+$ \\
 \file{crates/project-store/src/*.rs} & atomic write, autosave, recovery segment, lock file, undo stack, run lock \\
-\file{crates/geometry/src/*.rs} & STL, STEP, watertight, repair, patch, chord, domain/refinement box \\
-\file{crates/wsl2-bridge}, \file{crates/stub-backend} & Backend, stub backend, distribution, WSL2 \\
-\file{crates/app/src/**} & workflow bar, screen state, ErrorBanner, theme token, ProjectState, change log \\
+\file{crates/geometry/src/*.rs} & STL, STEP, watertight, repair, surface wrap, patch, chord, domain/refinement box, material point \\
+\file{crates/change-history/src/lib.rs}, \file{crates/app/src/screens/history_trust.rs} & change log, suppression, dependency conflict \\
+\file{crates/wsl2-bridge}, \file{crates/stub-backend} & Backend, stub backend, distribution, WSL2, core count \\
+\file{crates/app/src/**} & workflow bar, screen state, ErrorBanner, theme token, ProjectState \\
 \bottomrule
 \end{longtable}

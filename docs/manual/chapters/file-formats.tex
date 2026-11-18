@@ -3,10 +3,10 @@
 
 \begin{notebox}[Scope]
 Every file \SF{} reads or writes, with schemas derived from the \code{serde} types and writer
-functions in \crate{app}, \crate{project-store}, \crate{run-control}, \crate{meshing},
-\crate{case-writer}, \crate{post-processing} and \crate{geometry}. Documented as of
-\file{develop} at commit \code{6b1e62e} (version 0.1.0), which includes the post-processing
-readers and the report export (PR \#17, merged).
+functions in \crate{app}, \crate{project-store}, \crate{change-history}, \crate{run-control},
+\crate{meshing}, \crate{case-writer}, \crate{post-processing} and \crate{geometry}. Documented as
+of \file{develop} at commit \code{d42498d} (version 0.1.0), which includes the change history,
+geometry/mesh/run depth and results depth epics.
 \end{notebox}
 
 % =====================================================================
@@ -43,7 +43,7 @@ File & Written by & Format & Section \\
 \midrule
 \endhead
 \file{<name>.stokesfoam.json} & \crate{app} (via \code{project_store::atomic_write}) & JSON & \ref{sec:file-formats:project} \\
-\file{<name>.history.jsonl} & \crate{app} \code{change_log} & JSON lines & \ref{sec:file-formats:history} \\
+\file{<name>.history.jsonl} & \crate{change-history} (via \crate{app}) & JSON lines & \ref{sec:file-formats:history} \\
 \file{<name>.runs.json} & \crate{run-control} \code{history} & JSON & \ref{sec:file-formats:runs} \\
 \file{<name>.recovery-a.json}, \file{-b.json} & \crate{project-store} \code{autosave} & JSON & \ref{sec:file-formats:recovery} \\
 \file{<name>.stokesfoam.json.lock} & \crate{project-store} \code{lock} & empty & \ref{sec:file-formats:lock} \\
@@ -52,6 +52,10 @@ window state (\code{eframe} storage) & \crate{app} (inactive) & JSON in RON & \r
 case files under \file{stokesfoam-case/} & \crate{meshing}, \crate{case-writer}, \crate{geometry}, \OF{} & \OF{} ASCII & \ref{sec:file-formats:case} \\
 \file{mesh-run.log}, \file{<run_id>.log} & \crate{app} & text & \ref{sec:file-formats:logs} \\
 \file{constant/polyMesh/*}, \file{<time>/*} & \OF{}; read by \crate{post-processing} & \OF{} ASCII & \ref{sec:file-formats:post} \\
+\file{constant/transportProperties}, \file{constant/physicalProperties} (\code{nu} only) & \OF{} case; read by \crate{post-processing} & \OF{} ASCII & \ref{sec:file-formats:post} \\
+\file{system/decomposeParDict} & \crate{case-writer} & \OF{} ASCII & \ref{sec:file-formats:decompose} \\
+\file{postProcessing/<patch>_forces/<time>/forces.dat}, \file{force.dat}, \file{moment.dat} & \OF{} \code{forces} function object; read by \crate{post-processing} & text columns & \ref{sec:file-formats:forces} \\
+\file{postProcessing/.../forceCoeffs.dat} or \file{coefficient.dat} & \OF{} \code{forceCoeffs} function object; read by \crate{run-control} & text columns & \ref{sec:file-formats:forcecoeffs-dat} \\
 \file{<case>-report.txt} & \crate{post-processing} \code{report} & text & \ref{sec:file-formats:report} \\
 sweep script, variants, \file{sweep_params.json}, \file{run.log} & user / \crate{run-control} & TOML, JSON, text & \ref{sec:file-formats:sweep} \\
 imported \file{*.stl} & user; read by \crate{geometry} & STL & \ref{sec:file-formats:stl} \\
@@ -130,7 +134,7 @@ JSON path & Type & Meaning / Rust source \\
 \code{...[].center}, \code{...[].half_extents} & \code{[f32, f32, f32]} & box centre and half sizes \\
 \code{mesh} & object & \code{MeshState} \\
 \code{mesh.last_outcome} & object \textbar{} null & \code{MeshRunOutcome} \\
-\code{...stage_failed} & \code{"BlockMesh"} \textbar{} \code{"SnappyHexMesh"} \textbar{} \code{"CheckMesh"} \textbar{} null & first failed stage \\
+\code{...stage_failed} & \code{"BlockMesh"} \textbar{} \code{"DecomposePar"} \textbar{} \code{"SnappyHexMesh"} \textbar{} \code{"ReconstructParMesh"} \textbar{} \code{"CheckMesh"} \textbar{} null & first failed stage (\code{"DecomposePar"} also when \file{decomposeParDict} could not be written) \\
 \code{...log_text} & string & combined log with \code{=== <program> ===} markers \\
 \code{...checks[]} & array & \code{QualityCheck} \\
 \code{...checks[].name} & string & \code{Non-orthogonality}, \code{Skewness}, \code{Aspect ratio} or \code{Volume ratio} \\
@@ -138,6 +142,9 @@ JSON path & Type & Meaning / Rust source \\
 \code{...checks[].limit} & string & limit as text (may be a range, e.g. \code{0.01-1}) \\
 \code{...checks[].passed} & boolean & check result \\
 \code{...checks[].failed_cells} & array of unsigned & failing cell indices \\
+\code{...layer_coverage} & array (\textbf{required key}) & \code{Vec<LayerCoverage>}, parsed from the mesh log; usually empty \\
+\code{...layer_coverage[].patch} & string & patch name as written in the log line \\
+\code{...layer_coverage[].percent} & number (\code{f64}) & percentage of the patch's faces with full layer coverage (not range-checked) \\
 \code{...cancelled} & boolean & run was cancelled \\
 \code{mesh.override_recorded} & boolean & justified quality-gate override recorded \\
 \bottomrule
@@ -145,6 +152,16 @@ JSON path & Type & Meaning / Rust source \\
 
 Only Geometry and Mesh Workspace state is stored. Case Setup choices, run state and
 post-processing state are not.
+
+\begin{notebox}[Not stored in the project file]
+A surface wrap (\cref{sec:user-geometry:wrap}) changes only \code{geometry.imported_mesh} and
+\code{geometry.watertight_loop_count}; its \code{WrapReport} (although serde-serialisable) is not
+saved, and \code{geometry.repair_report} and \code{geometry.patches} are left as they were. Because
+the wrap renumbers every triangle, a patch whose \code{face_indices} exceed the wrapped mesh's
+triangle count makes \code{validate} reject the file on the next open or recovery. The material
+point (\cref{sec:user-geometry:material-point}) is not stored anywhere on disk.
+\src{crates/app/src/project_state.rs:19} \src{crates/app/src/project_state.rs:83}
+\end{notebox}
 
 Example (the round-trip fixture of \file{crates/app/src/project_state.rs}, as \code{save_json}
 writes it):
@@ -232,6 +249,7 @@ writes it):
           "failed_cells": []
         }
       ],
+      "layer_coverage": [],
       "cancelled": false
     },
     "override_recorded": false
@@ -239,34 +257,88 @@ writes it):
 }
 \end{jsoncode}
 
+\begin{warningbox}[Older project files]
+\code{layer_coverage} has no \code{serde(default)}, so a \code{mesh.last_outcome} object
+without that key fails to deserialise, so \code{load_json} rejects the whole project file and
+\ui{Open Project\ldots} silently does nothing \src{crates/meshing/src/runner.rs:62}
+\src{crates/app/src/gui.rs:1180}. Project files written before commit
+\code{d42498d} that contain a mesh outcome are therefore expected not to open. To recover one by
+hand, add \texttt{"layer\_coverage": []} to \code{mesh.last_outcome}. This was read from the code,
+not reproduced. The material point, the parallel core count and the $y^+$ calculator inputs are
+not stored in the project file.
+\end{warningbox}
+
 % =====================================================================
 \section{Change log: <name>.history.jsonl}\label{sec:file-formats:history}
-\index{change log}
+\index{change log}\index{change history}
 
-Written by \code{change_log::append_entry} \src{crates/app/src/change_log.rs:57} to
-\file{<project folder>/<name>.history.jsonl}, opened in append-and-create mode: one compact JSON
-object per line, never rewritten. The only writer today is the mesh-quality override
-(\code{MeshWorkspace::submit_override}). Nothing in the application reads the file back.
+The change history of a project, owned by the \crate{change-history} crate
+(\cref{ch:crate-change-history}). Path: \file{<project folder>/<name>.history.jsonl}
+(\code{history_path} \src{crates/change-history/src/lib.rs:147}); the app uses Documents and the
+project name, or the system temp directory and \code{untitled} with no project open.
 
-\begin{center}
-\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\paragraph{Encoding.} UTF-8 JSON lines: one compact JSON object per line, each ended by a
+newline. The file is only ever opened in append-and-create mode (\code{append_entry},
+\code{ChangeLog::persist_from}); no line is ever rewritten or removed. Suppressions and
+dependency resolutions are recorded as new lines that refer to earlier lines by position.
+
+\paragraph{Writers.} \code{MeshWorkspace::submit_override} (one \code{"mesh_quality_override"}
+line per confirmed override) and the History \& Trust screen (a \code{"suppression"} line per
+suppression, preceded by one \code{"dependency_resolution"} line per resolved dependent).
+\paragraph{Reader.} The History \& Trust screen, through \code{ChangeLog::load}
+\src{crates/change-history/src/lib.rs:182}.
+
+\begin{longtable}{@{}p{0.2\textwidth}p{0.17\textwidth}p{0.56\textwidth}@{}}
+\caption{Keys of one change-history line, in the order they are written.}\label{tab:file-formats:history}\\
 \toprule
-Field & Type & Meaning \\
+Key & Type & Meaning \\
 \midrule
-\code{timestamp} & string & UTC, \code{YYYY-MM-DDTHH:MM:SSZ} (\code{now_rfc3339}) \\
-\code{kind} & string & \code{"mesh_quality_override"} \\
-\code{description} & string & \code{"Mesh quality gate overridden"} \\
-\code{justification} & string \textbar{} null & the trimmed, non-empty justification \\
+\endfirsthead
+\toprule
+Key & Type & Meaning \\
+\midrule
+\endhead
+\code{timestamp} & string & UTC, \code{YYYY-MM-DDTHH:MM:SSZ} (\code{now_rfc3339}). Required. \\
+\code{kind} & string & \code{"mesh_quality_override"}, \code{"suppression"},
+\code{"dependency_resolution"}, or \code{"field_edit"} (supported, not yet written by any
+screen). Required. \\
+\code{description} & string & Free text. Required (may be empty). \\
+\code{justification} & string \textbar{} null & The override's trimmed, non-empty reason. \\
+\code{field} & string \textbar{} null & Edited field; on a suppression \code{"change #<N>"}. \\
+\code{old_value} & string \textbar{} null & Value before; on a suppression, the suppressed
+change's \code{field} (or \code{"change #<N>"}). \\
+\code{new_value} & string \textbar{} null & Value after; on a suppression \code{"suppressed"}. \\
+\code{patch_created} & string \textbar{} null & Patch this change created. \\
+\code{patch_referenced} & string \textbar{} null & Patch this change depends on; on a
+dependency resolution, the dependent's new reference (always \code{null}). \\
+\code{suppresses} & integer \textbar{} null & On a suppression: the 1-based line number of the
+suppressed change. \\
+\code{resolves} & integer \textbar{} null & On a dependency resolution: the 1-based line number
+of the dependent change. \\
 \bottomrule
-\end{tabularx}
-\end{center}
+\end{longtable}
+
+\code{"Change #N"} means line \(N\) of the file, counting from 1 and including every kind of
+line. All eleven keys are written on every new line; unset ones are \code{null}. On reading,
+the last eight keys may be missing (they default to \code{null}), so files written before Epic
+notBBDU, whose lines have only the first four keys, still load. A line missing
+\code{timestamp}, \code{kind} or \code{description}, or not valid JSON, makes the whole file fail
+to load; blank lines are skipped; a missing file is an empty history.
 
 \begin{jsoncode}
-{"timestamp":"2026-11-17T14:03:12Z","kind":"mesh_quality_override","description":"Mesh quality gate overridden","justification":"Skewness on trailing edge only; accepted for a first look"}
+{"timestamp":"2026-11-17T14:03:12Z","kind":"mesh_quality_override","description":"Mesh quality gate overridden","justification":"Skewness on trailing edge only; accepted for a first look","field":null,"old_value":null,"new_value":null,"patch_created":null,"patch_referenced":null,"suppresses":null,"resolves":null}
+{"timestamp":"2026-11-17T15:31:07Z","kind":"suppression","description":"Suppression of change #1","justification":null,"field":"change #1","old_value":"change #1","new_value":"suppressed","patch_created":null,"patch_referenced":null,"suppresses":1,"resolves":null}
 \end{jsoncode}
 
-(Timestamp and justification are illustrative; the other values are the fixed strings the
-code writes.)
+A dependency resolution line, as written by \code{resolve_and_suppress} for dependent \#41 of
+change \#37:
+\begin{jsoncode}
+{"timestamp":"2026-11-17T15:40:00Z","kind":"dependency_resolution","description":"Change #41 updated to resolve its dependency on change #37","justification":null,"field":null,"old_value":null,"new_value":null,"patch_created":null,"patch_referenced":null,"suppresses":null,"resolves":41}
+\end{jsoncode}
+
+(Timestamps and the justification are illustrative; the other values are the strings the code
+writes. In the first example the override has no \code{field}, so the suppression's
+\code{old_value} falls back to \code{"change #1"}.)
 
 % =====================================================================
 \section{Run history: <name>.runs.json}\label{sec:file-formats:runs}
@@ -425,21 +497,26 @@ restored on relaunch.
 \dirtree{%
 .1 \%TEMP\%/stokesfoam-case/.
 .2 system/.
-.3 controlDict\DTcomment{\crate{meshing} \code{case_writer}}.
+.3 controlDict\DTcomment{\crate{meshing} \code{case_writer}; \code{functions} block added by \crate{case-writer}}.
 .3 blockMeshDict\DTcomment{\crate{meshing} \code{case_writer}}.
 .3 snappyHexMeshDict\DTcomment{\crate{meshing} \code{case_writer}}.
+.3 decomposeParDict\DTcomment{\crate{case-writer} \code{write_decompose_par_dict}}.
 .3 fvSchemes\DTcomment{\crate{case-writer} \code{dict_writer}}.
 .3 fvSolution\DTcomment{\crate{case-writer} \code{dict_writer}}.
 .2 constant/.
 .3 triSurface/.
 .4 geometry.stl\DTcomment{\crate{meshing} via \crate{geometry} \code{stl::write}}.
 .3 turbulenceProperties\DTcomment{\crate{case-writer} \code{dict_writer}}.
-.3 polyMesh/\DTcomment{written by \OF{}; read by \crate{post-processing}}.
+.3 polyMesh/\DTcomment{written by \OF{}; read by \crate{post-processing} (incl.\ \file{boundary})}.
 .4 points, faces, owner, neighbour, \ldots.
 .2 0/.
 .3 U, p, k, epsilon\DTcomment{\crate{case-writer} \code{dict_writer}}.
 .2 <time>/\DTcomment{written by \OF{} solvers; read by \crate{post-processing}}.
 .3 U, p, k, epsilon, \ldots.
+.2 processor0/ \ldots{} processor<N-1>/\DTcomment{written by \cli{decomposePar}; never deleted by \SF{}}.
+.2 postProcessing/\DTcomment{written by \OF{} function objects}.
+.3 <patch>\_forces/<time>/\DTcomment{read by \crate{post-processing} \code{forces_reader}}.
+.3 forceCoeffs1/<time>/\DTcomment{read by \crate{run-control} \code{force_coeffs} (never configured)}.
 .2 mesh-run.log\DTcomment{\crate{app} \code{open_mesh_log}, on \ui{View log}}.
 .2 run-<n>-<pid>.log\DTcomment{\crate{app} \code{RunMonitoring::finish_run}}.
 }
@@ -453,14 +530,23 @@ restored on relaunch.
     \src{crates/meshing/src/case_writer.rs:37} creates \file{system/} and
     \file{constant/triSurface/} and (over)writes \file{controlDict}, \file{blockMeshDict},
     \file{snappyHexMeshDict} and \file{geometry.stl}. It first rejects any patch name that is not
-    an \OF{} word. Then \cli{blockMesh}, \cli{snappyHexMesh} and \cli{checkMesh} run, each as
-    \cli{wsl.exe -d Ubuntu <program> -case <case dir>}.
+    an \OF{} word. Then, on the meshing thread, \code{run_mesh_sequence} writes
+    \file{system/decomposeParDict} (\code{numberOfSubdomains} = the \uistr{Parallel core count},
+    raised to at least 1) and runs \cli{blockMesh}, \cli{decomposePar},
+    \cli{mpirun -np <N> snappyHexMesh -parallel}, \cli{reconstructParMesh} and \cli{checkMesh},
+    each as \cli{wsl.exe -d Ubuntu <program> <args> -case <case dir>}
+    \src{crates/meshing/src/runner.rs:73}. The decomposition runs even for $N=1$.
   \item \ui{Solve} on the Case Setup Review step: \code{case_writer::dict_writer::write_case}
     \src{crates/case-writer/src/dict_writer.rs:12} validates first and writes nothing on error;
     otherwise it creates \file{system/}, \file{constant/}, \file{0/} and writes the seven files
-    below. \file{controlDict} and the mesh dictionaries are not rewritten.
-  \item \ui{Run}: \cli{simpleFoam -case <case dir>}; time directories and \file{polyMesh} are
-    \OF's output, not \SF's.
+    below. The mesh dictionaries are not touched; \file{controlDict} is read back and a
+    \code{functions} block with one \code{forces} object per Wall patch is inserted
+    (\cref{sec:file-formats:functions}).
+  \item \ui{Run}: with core count 1, \cli{simpleFoam -case <case dir>}; with $N>1$,
+    \file{system/decomposeParDict} is (over)written, then \cli{decomposePar -case <case dir>},
+    \cli{mpirun -np N simpleFoam -parallel -case <case dir>} and
+    \cli{reconstructPar -case <case dir>} run in turn. Time directories, \file{polyMesh},
+    \file{processor*} and \file{postProcessing} are \OF's output, not \SF's.
 \end{itemize}
 No file named \file{transportProperties} or \file{physicalProperties} is written by any crate.
 Plain \code{std::fs::write} is used for all case files (not atomic).
@@ -615,8 +701,10 @@ meshQualityControls
 \end{foamcode}
 
 The file contains no \code{castellatedMesh}/\code{snap}/\code{addLayers} switches and no
-\code{locationInMesh}. The module comment states the dictionary text follows documented \OF{}
-syntax and has not been confirmed against a real run.
+\code{locationInMesh}. The material point that the Mesh Workspace checks before meshing
+(\tor{TOR-02-LHT4CV6}, \cref{sec:user-geometry:material-point}) is not written here. The module
+comment states the dictionary text follows documented \OF{} syntax and has not been confirmed
+against a real run.
 
 \subsection{constant/triSurface/geometry.stl (meshing, via geometry)}
 
@@ -635,6 +723,9 @@ facet normal 0 0 0
 endfacet
 endsolid geometry
 \end{textcode}
+
+After a surface wrap this file holds the wrapped surface: axis-aligned facets on a grid of the
+chosen wrap resolution (\cref{sec:crate-geometry:wrap}).
 
 \subsection{system/fvSchemes (case-writer)}
 
@@ -793,17 +884,97 @@ boundaryField
 \code{object epsilon}.
 \end{warningbox}
 
+\subsection{system/controlDict functions block (case-writer)}\label{sec:file-formats:functions}
+\index{controlDict!functions block}
+
+\code{dict_writer::write_case} inserts into \file{controlDict} one \code{forces} function object
+per patch whose role is Wall \src{crates/case-writer/src/forces_function_object.rs:15-74}. If the
+file already has a top-level \texttt{functions \{ ... \}} block it is inserted before that block's
+closing brace; otherwise a new block is appended after a blank line
+\src{crates/case-writer/src/functions_block.rs:71-80}. For one wall patch \code{wing} the
+appended text is:
+
+\begin{foamcode}
+functions
+{
+    wing_forces
+    {
+        type            forces;
+        libs            ("libforces.so");
+        patches         (wing);
+        rho             rhoInf;
+        rhoInf          1;
+        CofR            (0 0 0);
+        writeControl    writeTime;
+        writeInterval   1;
+    }
+}
+\end{foamcode}
+
+\code{writeTime} means the forces are written whenever fields are written, which with the meshing
+\file{controlDict} (\code{writeControl timeStep; writeInterval 1;}) is every iteration. A wall
+patch name that is not an \OF{} word is rejected and nothing is inserted. Calling
+\code{write_case} twice inserts the blocks twice; re-meshing rewrites \file{controlDict} without
+them. The output format is in \cref{sec:file-formats:forces}.
+
+A second writer, \code{dict_writer::append_force_coeffs_function_object}
+\src{crates/case-writer/src/dict_writer.rs:203-233}, inserts a \code{forceCoeffs1} entry into the
+same block (see \cref{sec:crate-case-writer:forcecoeffs} for the full entry and its keys
+\code{liftDir}, \code{dragDir}, \code{pitchAxis}, \code{magUInf}, \code{lRef}, \code{Aref},
+\code{CofR}, \code{rhoInf}, \code{writeControl timeStep}). \textbf{No production code calls it at
+\code{d42498d}}, so a case written by \SF{} has no \code{forceCoeffs1}. A user who adds one by
+hand gets live Cl/Cd/Cm in Run \& Monitoring.
+
+\subsection{system/decomposeParDict (case-writer, for meshing and solving)}
+\label{sec:file-formats:decompose}\index{decomposeParDict}
+
+Written by \code{case_writer::dict_writer::write_decompose_par_dict(case_dir, n)}
+\src{crates/case-writer/src/dict_writer.rs:164-177}, which creates \file{system/} if needed and
+overwrites the file with \code{std::fs::write} (not atomic). Every mesh run calls it first
+(\code{meshing::runner::run_mesh_sequence}, with $n$ = the Mesh Workspace's
+\uistr{Parallel core count}, so even for $n=1$); a run with core count $n>1$ calls it again with
+the Run \& Monitoring core count. The file on disk therefore reflects whichever ran last. For
+$n = 4$:
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      decomposeParDict;
+}
+
+numberOfSubdomains 4;
+
+method          scotch;
+\end{foamcode}
+\code{scotch} needs no further coefficients. No \code{distributed} or \code{roots} entries are
+written. \cli{decomposePar} then creates \file{processor0} \ldots{} \file{processor<N-1>} in the
+case folder; \cli{reconstructPar} (or \cli{reconstructParMesh} after meshing) writes the
+reassembled data back to the case root but does not delete the \file{processor*} folders. \SF{}
+never deletes them either.
+
 \subsection{Log files}\label{sec:file-formats:logs}
 
 \begin{description}
   \item[\file{mesh-run.log}] written by \code{open_mesh_log} only when \ui{View log} is clicked:
     the last mesh run's combined output, starting at the failing stage's
     \code{=== <program> ===} marker if a stage failed (whole log otherwise). Each stage's output
-    is preceded by \code{=== blockMesh ===}, \code{=== snappyHexMesh ===} or
-    \code{=== checkMesh ===}; stdout and stderr lines are interleaved in arrival order.
+    is preceded by \code{=== blockMesh ===}, \code{=== decomposePar ===},
+    \code{=== snappyHexMesh ===}, \code{=== reconstructParMesh ===} or
+    \code{=== checkMesh ===}; stdout and stderr lines are interleaved in arrival order. The
+    \cli{snappyHexMesh} section begins with
+    \texttt{Running snappyHexMesh in parallel on <N> processes} (the program actually run is
+    \cli{mpirun}). If \file{decomposeParDict} could not be written, the whole log is the single
+    line \texttt{could not write decomposeParDict: <error>}. Lines of the form
+    \texttt{<patch>: <percent>\% of faces have full layer coverage} anywhere in the log become
+    \code{layer_coverage} rows.
   \item[\file{run-<n>-<pid>.log}] written by \code{RunMonitoring::finish_run} when an
     interactive run converges, finishes, fails or is stopped: every output line of
-    \cli{simpleFoam}, newline-terminated. Its path is stored in the run history.
+    \cli{simpleFoam} --- for a parallel run, of \cli{decomposePar}, the line
+    \texttt{Running simpleFoam in parallel on N processes}, \cli{mpirun}/\cli{simpleFoam} and
+    \cli{reconstructPar}, in that order --- newline-terminated. Its path is stored in the run
+    history.
 \end{description}
 
 % =====================================================================
@@ -817,8 +988,9 @@ boundaryField
 \code{f64} with the largest value (\file{constant}, \file{system} and other non-numeric names are
 skipped). The screen treats the case as ``run'' only if that value is $> 0$.
 
-\paragraph{Mesh.} \code{load_poly_mesh} reads \file{constant/polyMesh/points}, \file{faces},
-\file{owner} and \file{neighbour}; all four are required. Recognised shape: \code{//} comments
+\paragraph{Mesh.} \code{load_poly_mesh} \src{crates/post-processing/src/poly_mesh.rs:403}
+reads \file{constant/polyMesh/points}, \file{faces}, \file{owner} and \file{neighbour}; all four
+are required. \file{boundary} is read too if it exists. Recognised shape: \code{//} comments
 are stripped; the first line consisting only of an integer $N$ that is followed by a line
 \code{(} opens the list; entries are one per line until a line \code{)}; the entry count must
 equal $N$. Entries:
@@ -831,9 +1003,40 @@ File & Entry & Parsed as \\
 \file{points} & \code{(x y z)} & three \code{f64} \\
 \file{faces} & \code{n(i0 i1 ... )} & point indices between the first \code{(} and the last character \\
 \file{owner}, \file{neighbour} & \code{i} & one cell index per line \\
+\file{boundary} & a name line, then \texttt{\{}, entry lines, \texttt{\}} & \code{type}, \code{nFaces}, \code{startFace} (all three required; other entries ignored) \\
 \bottomrule
 \end{tabularx}
 \end{center}
+
+\file{boundary} example as recognised (one entry per line; the compact
+\code{inlet { type patch; ... }} form on one line is \emph{not} recognised):
+\begin{foamcode}
+2
+(
+    inlet
+    {
+        type            patch;
+        nFaces          1;
+        startFace       0;
+    }
+    walls
+    {
+        type            wall;
+        inGroups        List<word> 1(wall);
+        nFaces          2;
+        startFace       1;
+    }
+)
+\end{foamcode}
+
+The files must also agree with each other, or the read fails with the same
+\uistr{Could not read the result fields: the time directory is incomplete.} banner:
+\file{owner} must have exactly as many entries as \file{faces}; \file{neighbour} no more than
+\file{owner}; every point index in \file{faces} must be below the number of points; and every
+patch's \code{startFace + nFaces} must not exceed the number of faces
+\src{crates/post-processing/src/poly_mesh.rs:362-401}. Patches with \code{type wall;} supply
+the wall faces for wall shear stress, \(y^+\) and the Force Breakdown table; a patch whose type
+is \code{patch} is not a wall even if it has \code{physicalType wall}.
 
 Cell centres are the mean of the centres of all faces touching the cell (via \code{owner} for
 every face and \code{neighbour} for internal faces), with the face centre the mean of its points:
@@ -848,6 +1051,101 @@ every face and \code{neighbour} for internal faces), with the face centre the me
 \code{nonuniform List<...>} followed by the count/list block above; a value is a scalar or a
 parenthesised three-vector. \code{boundaryField} is ignored. A missing or unparsable file yields
 the \uistr{Could not read the result fields: the time directory is incomplete.} banner.
+
+\paragraph{Kinematic viscosity.} \code{read_case_kinematic_viscosity}
+\src{crates/post-processing/src/derived_fields.rs:158} tries
+\file{constant/transportProperties} (\OF{} v2406), then \file{constant/physicalProperties}
+(\OF{} 11). In each, after stripping \code{//} comments, the first line that starts with
+\code{nu} followed by a space or \code{[} is used: trailing \code{;} is removed, the text after
+the last \code{]} (or the whole rest, without dimensions) must parse as a number greater than
+zero. Accepted:
+\begin{foamcode}
+nu              [0 2 -1 0 0 0 0] 1.5e-05;
+nu              1.5e-05;
+\end{foamcode}
+A file that is missing or does not yield a positive value is skipped. If neither does, wall
+shear stress and \(y^+\) are shown as unavailable; nothing else is affected.
+
+% =====================================================================
+\section{Function-object output: forces and forceCoeffs}\label{sec:file-formats:forces}
+\index{forces function object}
+
+\OF{} function objects in \file{system/controlDict} (\cref{sec:file-formats:functions}) write
+their results under \file{postProcessing/}. \SF{} reads two of them back: the per-patch
+\code{forces} output (Force Breakdown table) and the \code{forceCoeffs} output (live coefficient
+plot and monitored-quantity convergence). The formulas behind the numbers are in
+\cref{sec:theory:force-coeffs}.
+
+\subsection{forces output (read by post-processing)}\label{sec:file-formats:forces-dat}
+\index{forces.dat}
+
+\crate{case-writer} adds to \file{system/controlDict} one \code{forces} function object per
+Wall-role patch, named \code{<patch>_forces}, with \code{rho rhoInf; rhoInf 1;},
+\code{CofR (0 0 0)} and \code{writeControl writeTime}. \OF{} writes its output under
+\file{postProcessing/<patch>_forces/<startTime>/}. \code{read_patch_forces}
+\src{crates/post-processing/src/forces_reader.rs:126} picks the numerically largest
+\file{<startTime>} directory and reads only the \emph{last} line that is neither blank nor a
+\texttt{\#} comment. Two layouts are accepted, tried in this order.
+
+\paragraph{\OF{} 11: one file \file{forces.dat}.} Nested parentheses; exactly 19 numbers on the
+line (time, then pressure, viscous and porous force vectors, then the same three moment
+vectors):
+\begin{textcode}
+# Forces
+# Time forces(pressure,viscous,porous) moment(pressure,viscous,porous)
+1000 ((1.5 0.2 0.0) (0.05 0.01 0.0) (0 0 0)) ((0.3 0.1 0.02) (0.01 0.002 0.0) (0 0 0))
+\end{textcode}
+
+\paragraph{\OF{} v2406: two files \file{force.dat} and \file{moment.dat}.} Whitespace-separated;
+exactly 13 numbers on each line (time, total, pressure, viscous, porous; three components
+each). Both files must be present:
+\begin{textcode}
+# Force
+# Time total_x total_y total_z pressure_x pressure_y pressure_z viscous_x viscous_y viscous_z porous_x porous_y porous_z
+1000 1.55 0.21 0.0 1.5 0.2 0.0 0.05 0.01 0.0 0 0 0
+\end{textcode}
+
+Only the pressure and viscous vectors are kept. The total columns are ignored (the table
+recomputes pressure \(+\) viscous) and the porous columns are dropped. The examples above are the
+unit-test fixtures. Neither layout has been checked against output from a real \OF{} 11 or
+v2406 run; in particular a line with a different number of values (for example an \OF{} 11
+build that omits the porous group) is not recognised and is reported as missing output:
+\begin{textcode}
+No forces output found for patch '<patch>'. Expected postProcessing/<patch>_forces/<time>/forces.dat (OpenFOAM 11) or force.dat + moment.dat (OpenFOAM v2406).
+\end{textcode}
+
+\subsection{forceCoeffs output (read by run-control)}\label{sec:file-formats:forcecoeffs-dat}
+\index{forceCoeffs.dat}\index{coefficient.dat}
+
+\code{run_control::force_coeffs::find_force_coeffs_file} walks \file{postProcessing}
+depth-first, in unsorted directory order, and takes the first file named
+\file{forceCoeffs.dat} or \file{coefficient.dat} \src{crates/run-control/src/force_coeffs.rs:98-117}.
+The layout is chosen from the file name alone: exactly \file{forceCoeffs.dat} is read as
+\OF{} 11, anything else as v2406. The module doc says both layouts come from \OF's published
+documentation and were not checked against a real run.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L l@{}}
+\toprule
+Distribution & File & Columns (0-based) & Read as \(C_l, C_d, C_m\) \\
+\midrule
+\OF{} 11 & \file{forceCoeffs.dat} & \texttt{0 Time, 1 Cm, 2 Cd, 3 Cl, 4 Cl(f), 5 Cl(r)}; at least 4 columns required & cols 3, 2, 1 \\
+\OF{} v2406 & \file{coefficient.dat} & \texttt{0 Time, 1 Cd, 2 Cs, 3 Cl, 4 CmRoll, 5 CmPitch, 6 CmYaw, \ldots}; at least 6 columns required & cols 3, 1, 5 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Example rows (from the unit tests, \src{crates/run-control/src/force_coeffs.rs:151-188}):
+\begin{textcode}
+# Time Cm Cd Cl Cl(f) Cl(r)
+1 0.01 0.023 0.045 0.02 0.025
+
+# Time Cd Cs Cl CmRoll CmPitch CmYaw
+1 0.023 0.0 0.045 0.0 0.01 0.0
+\end{textcode}
+
+Blank lines and lines starting with \texttt{\#} are skipped; a row with too few columns or an
+unparsable number is skipped silently. The time is truncated to an integer iteration number.
 
 % =====================================================================
 \section{Exported report}\label{sec:file-formats:report}
@@ -926,7 +1224,10 @@ dialog also offers \file{.step}/\file{.stp}, which are rejected with
   \item Window state is never written (no \code{persistence} feature).
   \item \file{0/epsilon} duplicates \file{0/k}'s value and dimensions.
   \item No \file{transportProperties}/\file{physicalProperties} is written.
-  \item \cli{snappyHexMesh} is invoked with only \cli{-case <dir>} (no \cli{-overwrite}).
+  \item \cli{snappyHexMesh} is invoked as \cli{mpirun -np <N> snappyHexMesh -parallel -case <dir>}
+    (no \cli{-overwrite}); \cli{reconstructParMesh} is invoked with only \cli{-case <dir>} (no
+    \cli{-constant} or \cli{-latestTime}). Where the reconstructed mesh ends up has not been
+    checked against real \OF{}.
   \item The headless \code{base_case} is resolved relative to the working directory, while the
     variants directory is placed beside the script.
 \end{enumerate}
@@ -941,7 +1242,8 @@ Source file & Items documented & Section \\
 \endhead
 \file{crates/app/src/project.rs} & \code{Project}, \code{Units}, \code{create} & \ref{sec:file-formats:project} \\
 \file{crates/app/src/project_state.rs} & \code{ProjectState}, \code{GeometryState}, \code{MeshState}, \code{validate} & \ref{sec:file-formats:project} \\
-\file{crates/app/src/change_log.rs} & \code{ChangeLogEntry}, \code{append_entry}, \code{now_rfc3339} & \ref{sec:file-formats:history} \\
+\file{crates/change-history/src/lib.rs} & \code{ChangeEntry}, \code{append_entry}, \code{now_rfc3339}, \code{history_path}, \code{ChangeLog::load}, \code{ChangeLog::persist_from} & \ref{sec:file-formats:history} \\
+\file{crates/app/src/screens/history_trust.rs} & \code{open}, \code{persist_or_rollback} & \ref{sec:file-formats:history} \\
 \file{crates/app/src/gui.rs} & \code{PersistedState}, \code{STORAGE_KEY}, \code{open_mesh_log}, \code{export_post_processing_report}, \code{project_dir_and_name} & \ref{sec:file-formats:window}, \ref{sec:file-formats:logs}, \ref{sec:file-formats:report} \\
 \file{crates/app/src/cli.rs} & \code{record_headless_history} & \ref{sec:file-formats:runs} \\
 \file{crates/app/src/screens/geometry_workspace.rs} & \code{default_project_dir} & \ref{sec:file-formats:overview} \\
@@ -953,11 +1255,16 @@ Source file & Items documented & Section \\
 \file{crates/run-control/src/history.rs} & \code{RunStatusRecord}, \code{RunSource}, \code{RunRecord}, \code{RunHistory} & \ref{sec:file-formats:runs} \\
 \file{crates/run-control/src/sweep.rs} & \code{generate_case_variants}, \code{run_sweep} (\file{run.log}) & \ref{sec:file-formats:sweep} \\
 \file{crates/meshing/src/case_writer.rs} & \code{write_case}, \code{is_valid_openfoam_word} & \ref{sec:file-formats:case} \\
-\file{crates/meshing/src/runner.rs} & \code{MeshStage}, \code{MeshRunOutcome}, \code{log_from_stage} & \ref{sec:file-formats:project}, \ref{sec:file-formats:logs} \\
+\file{crates/meshing/src/runner.rs} & \code{MeshStage}, \code{MeshRunOutcome}, \code{log_from_stage}, \code{run_mesh_sequence} & \ref{sec:file-formats:project}, \ref{sec:file-formats:case}, \ref{sec:file-formats:logs} \\
+\file{crates/meshing/src/layer_coverage.rs} & \code{LayerCoverage} & \ref{sec:file-formats:project}, \ref{sec:file-formats:logs} \\
 \file{crates/meshing/src/quality_parser.rs} & \code{QualityCheck} & \ref{sec:file-formats:project} \\
-\file{crates/case-writer/src/dict_writer.rs} & \code{write_case} & \ref{sec:file-formats:case} \\
+\file{crates/case-writer/src/dict_writer.rs} & \code{write_case}, \code{write_decompose_par_dict}, \code{decompose_par_dict_text}, \code{append_force_coeffs_function_object} & \ref{sec:file-formats:case}, \ref{sec:file-formats:functions}, \ref{sec:file-formats:decompose} \\
+\file{crates/case-writer/src/forces_function_object.rs}, \file{functions_block.rs} & \code{forces} object text, \code{functions} block insertion & \ref{sec:file-formats:functions} \\
+\file{crates/run-control/src/force_coeffs.rs} & \code{find_force_coeffs_file}, column layouts & \ref{sec:file-formats:forcecoeffs-dat} \\
 \file{crates/post-processing/src/field_reader.rs} & \code{find_latest_time_dir}, \code{read_result_fields}, \code{parse_field_file} & \ref{sec:file-formats:post} \\
-\file{crates/post-processing/src/poly_mesh.rs} & \code{load_poly_mesh}, \code{parse_points}, \code{parse_faces}, \code{parse_owner_or_neighbour}, \code{compute_cell_centers} & \ref{sec:file-formats:post} \\
+\file{crates/post-processing/src/poly_mesh.rs} & \code{load_poly_mesh}, \code{parse_points}, \code{parse_faces}, \code{parse_owner_or_neighbour}, \code{parse_boundary}, \code{compute_cell_centers} & \ref{sec:file-formats:post} \\
+\file{crates/post-processing/src/derived_fields.rs} & \code{parse_kinematic_viscosity}, \code{read_case_kinematic_viscosity} & \ref{sec:file-formats:post} \\
+\file{crates/post-processing/src/forces_reader.rs} & \code{read_patch_forces}, \code{read_all_patch_forces} & \ref{sec:file-formats:forces} \\
 \file{crates/post-processing/src/report.rs} & \code{generate_report_text}, \code{write_report} & \ref{sec:file-formats:report} \\
 \file{crates/geometry/src/mesh.rs}, \file{patch.rs}, \file{domain.rs}, \file{repair.rs} & \code{TriangleMesh}, \code{PatchSet}, \code{Patch}, \code{DomainBox}, \code{RefinementBox}, \code{RepairReport} & \ref{sec:file-formats:project} \\
 \file{crates/geometry/src/stl.rs} & \code{write}, \code{parse_cancelable}, \code{is_supported_extension} & \ref{sec:file-formats:case}, \ref{sec:file-formats:stl} \\
