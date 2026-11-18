@@ -204,46 +204,55 @@ pub fn compute_cell_neighbours(owner: &[usize], neighbour: &[usize]) -> Vec<Vec<
     adjacency
 }
 
-/// Out-of-range vertex indices (a malformed `faces`/`points` pair) contribute nothing rather
-/// than panicking.
-pub(crate) fn face_center(points: &[[f64; 3]], face: &[usize]) -> [f64; 3] {
+/// An out-of-range vertex index is a malformed `faces`/`points` pair — `Incomplete`, never a
+/// silently partial average (the same error load_poly_mesh's own `validate_mesh_consistency`
+/// already rejects this against before either of these is called; this is strictly belt and
+/// braces, since a caller may one day reach it without going through that validation first).
+pub(crate) fn face_center(
+    points: &[[f64; 3]],
+    face: &[usize],
+) -> Result<[f64; 3], PostProcessingError> {
+    if face.is_empty() {
+        return Err(PostProcessingError::Incomplete);
+    }
     let mut sum = [0.0_f64; 3];
-    let mut n = 0.0_f64;
     for &idx in face {
-        let Some(p) = points.get(idx) else {
-            continue;
-        };
+        let p = points.get(idx).ok_or(PostProcessingError::Incomplete)?;
         sum[0] += p[0];
         sum[1] += p[1];
         sum[2] += p[2];
-        n += 1.0;
     }
-    if n == 0.0 {
-        return [0.0; 3];
-    }
-    [sum[0] / n, sum[1] / n, sum[2] / n]
+    let n = face.len() as f64;
+    Ok([sum[0] / n, sum[1] / n, sum[2] / n])
 }
 
 /// Newell's method — a robust unit normal for a planar polygon face, used only for its
 /// direction (orientation is not otherwise significant to the wall-shear magnitude this feeds).
-/// Out-of-range vertex indices contribute nothing rather than panicking.
-pub(crate) fn face_normal(points: &[[f64; 3]], face: &[usize]) -> [f64; 3] {
+/// An out-of-range vertex index is `Incomplete`, for the same reason as `face_center`.
+pub(crate) fn face_normal(
+    points: &[[f64; 3]],
+    face: &[usize],
+) -> Result<[f64; 3], PostProcessingError> {
+    if face.is_empty() {
+        return Err(PostProcessingError::Incomplete);
+    }
     let mut n = [0.0_f64; 3];
     let m = face.len();
     for i in 0..m {
-        let (Some(&p0), Some(&p1)) = (points.get(face[i]), points.get(face[(i + 1) % m])) else {
-            continue;
-        };
+        let p0 = points.get(face[i]).ok_or(PostProcessingError::Incomplete)?;
+        let p1 = points
+            .get(face[(i + 1) % m])
+            .ok_or(PostProcessingError::Incomplete)?;
         n[0] += (p0[1] - p1[1]) * (p0[2] + p1[2]);
         n[1] += (p0[2] - p1[2]) * (p0[0] + p1[0]);
         n[2] += (p0[0] - p1[0]) * (p0[1] + p1[1]);
     }
     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    if len > 0.0 {
+    Ok(if len > 0.0 {
         [n[0] / len, n[1] / len, n[2] / len]
     } else {
         [0.0, 0.0, 0.0]
-    }
+    })
 }
 
 /// One `constant/polyMesh/boundary` patch entry — `name { type …; nFaces …; startFace …; }`.
@@ -300,14 +309,19 @@ pub fn parse_boundary(text: &str) -> Result<Vec<BoundaryPatchDef>, PostProcessin
     Ok(patches)
 }
 
-/// Every `type wall;` patch's faces, as `WallFace`s keyed by patch name.
+/// Every `type wall;` patch's faces, as `WallFace`s keyed by patch name. A malformed
+/// `startFace`/`nFaces` range (overflowing, or indexing past `faces`/`owner`) or a malformed
+/// face/vertex within that range is `Incomplete`, never silently skipped — the same case
+/// `load_poly_mesh`'s own `validate_mesh_consistency`/`validate_boundary_consistency` already
+/// reject before this runs; this is strictly belt and braces for a caller that reaches it
+/// without going through that validation first.
 pub fn build_wall_faces(
     points: &[[f64; 3]],
     faces: &[Vec<usize>],
     owner: &[usize],
     cell_centers: &[[f64; 3]],
     boundary: &[BoundaryPatchDef],
-) -> std::collections::BTreeMap<String, Vec<WallFace>> {
+) -> Result<std::collections::BTreeMap<String, Vec<WallFace>>, PostProcessingError> {
     let mut wall_faces: std::collections::BTreeMap<String, Vec<WallFace>> =
         std::collections::BTreeMap::new();
     for patch in boundary {
@@ -315,11 +329,10 @@ pub fn build_wall_faces(
             continue;
         }
         let mut entries = Vec::new();
-        // `checked_add`: a malformed `boundary` file's `startFace`/`nFaces` could otherwise
-        // overflow `usize` here; treat that the same as an empty range rather than panicking.
-        let Some(face_range_end) = patch.start_face.checked_add(patch.n_faces) else {
-            continue;
-        };
+        let face_range_end = patch
+            .start_face
+            .checked_add(patch.n_faces)
+            .ok_or(PostProcessingError::Incomplete)?;
         let face_range = patch.start_face..face_range_end;
         for (face_idx, &owner_cell) in owner
             .iter()
@@ -327,14 +340,12 @@ pub fn build_wall_faces(
             .take(face_range.end)
             .skip(face_range.start)
         {
-            let Some(face) = faces.get(face_idx) else {
-                continue;
-            };
-            let Some(&cc) = cell_centers.get(owner_cell) else {
-                continue;
-            };
-            let normal = face_normal(points, face);
-            let fc = face_center(points, face);
+            let face = faces.get(face_idx).ok_or(PostProcessingError::Incomplete)?;
+            let cc = cell_centers
+                .get(owner_cell)
+                .ok_or(PostProcessingError::Incomplete)?;
+            let normal = face_normal(points, face)?;
+            let fc = face_center(points, face)?;
             let d = [cc[0] - fc[0], cc[1] - fc[1], cc[2] - fc[2]];
             let distance = (d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2]).abs();
             entries.push(WallFace {
@@ -345,7 +356,7 @@ pub fn build_wall_faces(
         }
         wall_faces.insert(patch.name.clone(), entries);
     }
-    wall_faces
+    Ok(wall_faces)
 }
 
 /// A malformed or still-being-written mesh (an out-of-range vertex/owner index, a count
@@ -404,7 +415,7 @@ pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> 
     let wall_faces = if boundary_path.exists() {
         let boundary = parse_boundary(&read(&boundary_path)?)?;
         validate_boundary_consistency(&boundary, faces.len())?;
-        build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary)
+        build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary)?
     } else {
         std::collections::BTreeMap::new()
     };
@@ -587,13 +598,53 @@ FoamFile
                 start_face: 0,
             },
         ];
-        let wall_faces = build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary);
+        let wall_faces =
+            build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary).unwrap();
         assert!(!wall_faces.contains_key("inlet"));
         let walls = wall_faces.get("walls").unwrap();
         assert_eq!(walls.len(), 1);
         assert_eq!(walls[0].owner_cell, 0);
         assert!((walls[0].distance - 0.5).abs() < 1e-9);
         assert!((walls[0].normal[2].abs() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_face_center_rejects_an_out_of_range_vertex_index() {
+        let points = vec![[0.0, 0.0, 0.0]];
+        assert_eq!(
+            face_center(&points, &[0, 5]),
+            Err(PostProcessingError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn test_face_normal_rejects_an_out_of_range_vertex_index() {
+        let points = vec![[0.0, 0.0, 0.0]];
+        assert_eq!(
+            face_normal(&points, &[0, 5]),
+            Err(PostProcessingError::Incomplete)
+        );
+    }
+
+    /// `build_wall_faces` itself (not just `load_poly_mesh`'s validation ahead of it) rejects a
+    /// wall patch whose face range runs past the end of `faces` — belt and braces for a caller
+    /// that reaches it without going through `validate_boundary_consistency` first.
+    #[test]
+    fn test_build_wall_faces_rejects_a_face_index_past_the_end_of_faces() {
+        let points = vec![[0.0, 0.0, 0.0]];
+        let faces: Vec<Vec<usize>> = vec![]; // no faces at all.
+        let owner = vec![0usize]; // but `owner` claims one exists.
+        let cell_centers = vec![[0.0, 0.0, 0.0]];
+        let boundary = vec![BoundaryPatchDef {
+            name: "walls".to_string(),
+            patch_type: "wall".to_string(),
+            n_faces: 1,
+            start_face: 0,
+        }];
+        assert_eq!(
+            build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary),
+            Err(PostProcessingError::Incomplete)
+        );
     }
 
     // --- Malformed-mesh validation (reviewer follow-up): an out-of-range index is the mesh

@@ -67,9 +67,15 @@ None against the TOR text. See Key Decisions for the documented approximations t
   returning `PostProcessingError::Incomplete` on failure — the same error TOR-05-NdYX1ws covers
   for a partial time-directory write, so the screen's Error state with Retry is what the user
   sees for a malformed or still-being-written mesh, never a silently wrong or partial derived
-  field (post-review follow-up; the `.get()`-based lookups the earlier security-review fix added
-  in `derived_fields.rs`/`build_wall_faces` stay as a second line of defense but should be
-  unreachable once this validation holds).
+  field (post-review follow-up). `face_center`, `face_normal`, and `build_wall_faces` were also
+  converted from silently skipping an out-of-range index to returning
+  `Result<_, PostProcessingError>` and propagating it — a further review round objected to the
+  silent-skip pattern existing at all, not just to whether it was reachable once this
+  validation holds; this is belt and braces for a caller that reaches them without going
+  through `load_poly_mesh` first. `derived_fields.rs`'s `.get()`-based lookups (from the
+  original security-review fix) are unaffected — they operate on `cell_neighbours`/
+  `velocities_per_cell`, which are always internally consistent by construction once the mesh
+  itself has validated.
 - **Wall patches are read from the mesh, not app state:** a wall patch is any
   `constant/polyMesh/boundary` entry with `type wall;`, independent of `case-writer`'s own
   Wall-role assignment — consistent with TOR-05-jOrfkkV's "a run the application did not start"
