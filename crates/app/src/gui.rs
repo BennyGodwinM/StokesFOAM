@@ -867,12 +867,16 @@ impl StokesFoamApp {
             self.history_trust.open_trust_regions(&case_dir);
             self.history_trust_opened = true;
         }
-        self.render_history_trust_change_log(ui);
-        // The convergence-study and credibility-record regions do not depend on the change
-        // log, so they show in every change-log state except a failed load.
-        if self.history_trust.state != HistoryScreenState::Error {
-            self.history_trust.render_trust_regions(ui);
-        }
+        // Layout floor: the change log has no height limit and the trust regions sit below
+        // it, so the screen body scrolls — every control stays reachable at 1024 × 768.
+        HistoryTrust::scroll_area().show(ui, |ui| {
+            self.render_history_trust_change_log(ui);
+            // The convergence-study and credibility-record regions do not depend on the change
+            // log, so they show in every change-log state except a failed load.
+            if self.history_trust.state != HistoryScreenState::Error {
+                self.history_trust.render_trust_regions(ui);
+            }
+        });
         // TOR-07-6iiNBJ9: "Attach to Report" puts the record into the Post-Processing (S-05)
         // Report Preview and the exported report.
         if let Some(lines) = self.history_trust.credibility.attach_request.take() {

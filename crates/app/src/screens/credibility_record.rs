@@ -505,4 +505,89 @@ pub(crate) mod tests {
         assert!(preview[0].starts_with("Case: plane.stl"));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Layout floor baseline: with the wireframe's 50 recorded changes above them, the
+    /// convergence-study region and the credibility card are below the bottom of a 1024 × 768
+    /// window — the screen body scrolls (`HistoryTrust::scroll_area`, as `gui.rs` renders it),
+    /// so "Attach to Report" and the last record row can still be reached.
+    #[test]
+    fn test_s06_trust_regions_reachable_at_minimum_window_size_with_50_changes() {
+        use crate::screens::history_trust::HistoryTrust;
+
+        let root = unique_dir("cred-layout-floor");
+        let base = root.join("case");
+        let studies = project_with_converged_run(&root, &base);
+        studies.save(&root, "proj").unwrap();
+        for i in 0..50 {
+            change_history::append_entry(
+                &root,
+                "proj",
+                &change_history::ChangeEntry::field_edit(format!("field{i}"), "1", "2"),
+            )
+            .unwrap();
+        }
+        let mut s06 = HistoryTrust::default();
+        s06.open(&root, "proj");
+        s06.open_trust_regions(&base);
+        s06.credibility.visible = true;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        // The painted text of one frame, with each label's top edge.
+        let mut frame = |events: Vec<egui::Event>| -> Vec<(String, f32)> {
+            time += 1.0 / 60.0;
+            ctx.begin_frame(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| {
+                ui.heading("History & Trust");
+                HistoryTrust::scroll_area().show(ui, |ui| {
+                    s06.render_populated_state(ui);
+                    s06.render_trust_regions(ui);
+                });
+            });
+            ctx.end_frame()
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let on_screen = |texts: &[(String, f32)], label: &str| {
+            texts
+                .iter()
+                .any(|(t, y)| t.starts_with(label) && *y >= 0.0 && *y < screen.height())
+        };
+
+        let first = frame(vec![]);
+        let first = frame(vec![]).into_iter().chain(first).collect::<Vec<_>>();
+        assert!(
+            !on_screen(&first, "Attach to Report"),
+            "the card starts below the window, so this test exercises scrolling"
+        );
+
+        let mut last = Vec::new();
+        for _ in 0..60 {
+            last = frame(vec![
+                egui::Event::PointerMoved(egui::pos2(500.0, 400.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -400.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        for _ in 0..10 {
+            last = frame(vec![]);
+        }
+        assert!(on_screen(&last, "Attach to Report"), "{last:?}");
+        assert!(on_screen(&last, "Validation basis"), "{last:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

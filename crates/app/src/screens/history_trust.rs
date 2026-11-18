@@ -106,6 +106,14 @@ impl HistoryTrust {
         &self.log
     }
 
+    /// Layout floor baseline: the scroll area the screen body (change log, then the trust
+    /// regions) renders in, so no control is clipped at the 1024 × 768 minimum window size.
+    pub fn scroll_area() -> egui::ScrollArea {
+        egui::ScrollArea::vertical()
+            .id_source("history_trust_scroll")
+            .auto_shrink([false, false])
+    }
+
     /// Epic KbcEj8T: loads the convergence-study and credibility-record regions for the case
     /// in `case_dir`. Independent of the change log — a study or a record is shown whether or
     /// not any change has been recorded.

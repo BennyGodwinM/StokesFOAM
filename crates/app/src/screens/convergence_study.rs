@@ -29,6 +29,11 @@ pub enum StudyPanelState {
 /// The Empty state's exact text.
 pub const EMPTY_TEXT: &str = "No convergence study yet for this case.";
 
+/// The stable id scope of the "New Convergence Study…" button (Keyboard & focus baseline).
+pub fn open_button_id() -> egui::Id {
+    egui::Id::new("stokesfoam.convergence_study.open_button")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormField {
     Quantities,
@@ -116,6 +121,9 @@ pub struct ConvergenceStudyPanel {
     /// The study shown in the card — the latest one for this case.
     pub current: Option<ConvergenceStudy>,
     running: Option<RunningStudy>,
+    /// The "New Convergence Study…" button's id, captured each frame; focus returns to it when
+    /// the form closes.
+    open_button: Option<egui::Id>,
     pub backend_factory: BackendFactory,
     pub num_cores: u32,
 }
@@ -132,6 +140,7 @@ impl Default for ConvergenceStudyPanel {
             form: None,
             current: None,
             running: None,
+            open_button: None,
             backend_factory: Arc::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             num_cores: wsl2_bridge::detected_default_core_count(),
         }
@@ -365,10 +374,15 @@ impl ConvergenceStudyPanel {
         self.poll();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mesh Convergence / GCI Study").strong());
-            let start = ui.add_enabled(
-                !self.is_running(),
-                egui::Button::new("New Convergence Study…"),
-            );
+            // Keyboard & focus baseline (TOR-01-21o2j3S pattern): the button carries a stable
+            // id so focus returns to it when the form it opens is closed.
+            let running = self.is_running();
+            let start = ui
+                .push_id(open_button_id(), |ui| {
+                    ui.add_enabled(!running, egui::Button::new("New Convergence Study…"))
+                })
+                .inner;
+            self.open_button = Some(start.id);
             if start.clicked() {
                 self.open_form();
             }
@@ -431,10 +445,19 @@ impl ConvergenceStudyPanel {
 
         if self.form.is_some() {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.form = None;
+                self.close_form(ui);
             } else {
                 self.render_form(ui);
             }
+        }
+    }
+
+    /// Closes the form and returns focus to the "New Convergence Study…" button that opened it
+    /// (Keyboard & focus baseline).
+    fn close_form(&mut self, ui: &egui::Ui) {
+        self.form = None;
+        if let Some(id) = self.open_button {
+            ui.memory_mut(|m| m.request_focus(id));
         }
     }
 
@@ -522,9 +545,11 @@ impl ConvergenceStudyPanel {
                 });
             });
         if cancel {
-            self.form = None;
-        } else if submit {
-            self.submit_form();
+            self.close_form(ui);
+        } else if submit && self.submit_form() {
+            if let Some(id) = self.open_button {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
         }
     }
 }
@@ -808,5 +833,45 @@ pub(crate) mod tests {
         assert!(!panel.submit_form());
         assert_eq!(panel.state(), StudyPanelState::Error);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Keyboard & focus baseline (TOR-01-21o2j3S pattern): a keyboard user tabs to "New
+    /// Convergence Study…" and presses Enter; focus moves into the form; on Escape the form
+    /// closes and focus returns to the button that opened it.
+    #[test]
+    fn test_form_close_returns_focus_to_new_study_button() {
+        let key = |k| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut panel = ConvergenceStudyPanel::default();
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![], |ui| panel.render(ui));
+        frame(&ctx, vec![key(egui::Key::Tab)], |ui| panel.render(ui));
+        let invoker = ctx.memory(|m| m.focused());
+        assert!(
+            invoker.is_some(),
+            "Tab reaches the New Convergence Study… button"
+        );
+        frame(&ctx, vec![key(egui::Key::Enter)], |ui| panel.render(ui));
+        frame(&ctx, vec![], |ui| panel.render(ui));
+        assert!(panel.form.is_some(), "Enter opens the form");
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            invoker,
+            "focus moves into the form"
+        );
+
+        frame(&ctx, vec![escape()], |ui| panel.render(ui));
+        frame(&ctx, vec![], |ui| panel.render(ui));
+        assert!(panel.form.is_none());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            invoker,
+            "focus returns to the New Convergence Study… button"
+        );
     }
 }

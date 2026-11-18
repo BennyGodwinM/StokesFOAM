@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wsl2_bridge::Backend;
 
+/// How long `run_study` waits between polls of a running solver.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// The refinement ratio between consecutive meshes of a study.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefinementRatio {
@@ -482,6 +485,9 @@ pub fn run_study(
                 return fail(study, i, "the study was cancelled".to_string(), on_update);
             }
             session.poll();
+            // Wait between polls, as the meshing runner does, rather than spinning a core for
+            // the whole solve (each poll drains every line the solver wrote meanwhile).
+            std::thread::sleep(POLL_INTERVAL);
         }
         let _ = std::fs::write(dir.join("run.log"), session.log_text());
         if !matches!(session.status, RunStatus::Converged | RunStatus::Finished) {
