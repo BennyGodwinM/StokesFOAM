@@ -1,0 +1,269 @@
+\chapter{Run \& Monitoring (S-04)}\label{ch:user-run}
+\index{Run \& Monitoring}
+
+This screen starts and stops \cli{simpleFoam} in the case the wizard wrote. It plots residuals
+live, decides convergence, and keeps a Run History. The page heading is
+\uistr{Run \& Monitor}. The tab unlocks once the Case Setup Wizard has written the case.
+
+% ---------------------------------------------------------------------
+\section{Screen states}\label{sec:user-run:states}
+
+\begin{table}[htbp]
+\centering
+\caption{Run \& Monitoring states and their visible text.}
+\label{tab:user-run:states}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+State & What you see \\
+\midrule
+Empty & \uistr{No run started yet.} and the button \ui{Run}. \\
+Loading & \uistr{Starting solver\ldots} and a spinner. This lasts until the first complete
+  residual iteration has been parsed. \\
+Error & \uistr{The solver process stopped unexpectedly: WSL2 distribution became unreachable.},
+  \uistr{Open Settings > OpenFOAM to check the distribution.}, and \ui{Retry}. \ui{Retry}
+  returns to Empty, and you click \ui{Run} to try again. \\
+Populated & A status line, the residual plot, \ui{Stop}, and the Run History table
+  (\cref{fig:user-run:populated}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=10mm and 18mm,font=\small]
+  \node[sfstate] (empty) {Empty};
+  \node[sfstate,right=of empty] (loading) {Loading};
+  \node[sfstate,right=of loading] (pop) {Populated};
+  \node[sfstate,below=15mm of loading] (err) {Error};
+  \node[sfstate,right=of pop,fill=green!5] (post) {Post-Processing\\\footnotesize(tab switch)};
+  \draw[sfarrow] (empty) -- node[above,sfnote]{\ui{Run}} (loading);
+  \draw[sfarrow] (loading) -- node[above,sfnote]{first sample} (pop);
+  \draw[sfarrow] (empty.south) |- node[pos=0.3,left,sfnote,align=right]{start\\failed} (err.west);
+  \draw[sfarrow] (loading) -- node[right,sfnote]{exit $\neq 0$} (err);
+  \draw[sfarrow] (pop.south) |- node[pos=0.3,right,sfnote]{exit $\neq 0$} (err.east);
+  \draw[sfarrow] (pop) -- node[above,sfnote]{Converged} (post);
+  \draw[sfdash] (err.south) -- ++(0,-6mm) -| node[pos=0.25,below,sfnote]{\ui{Retry}} (empty.south west);
+\end{tikzpicture}
+\caption{Run \& Monitoring states. \ui{Stop}, and a run that exits 0 without converging, both
+leave the screen in Populated.}
+\label{fig:user-run:states}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Starting a run}\label{sec:user-run:start}
+
+\ui{Run} executes the following inside WSL2:
+\begin{textcode}
+wsl.exe -d Ubuntu simpleFoam -case <case folder>
+\end{textcode}
+Each argument is passed separately, never as one shell string. As defence in depth, a case path
+containing any of \code{; & | $ ` " ' < >} or a newline is refused before anything starts
+(\cref{tab:troubleshooting:catalogue}). Because \file{controlDict} sets
+\code{startFrom latestTime}, a new run continues from the newest time directory.
+
+When the run starts, a \uistr{Running} record is added to the Run History file,
+\file{<project>.runs.json} in \file{Documents}. With no project open, the file is
+\texttt{\%TEMP\%\textbackslash{}untitled.runs.json}. If the solver process cannot be started at
+all, no record is written and the Error state is shown.
+
+% ---------------------------------------------------------------------
+\section{Live residual plot}\label{sec:user-run:plot}
+\index{residuals}
+
+\SF{} reads the solver's output as it arrives. A line \code{Time = N} starts iteration $N$, and
+every \code{Solving for <field>, ... Final residual = <r>, ...} line records the
+\emph{final} residual $r$ for that field. A sample is complete when the next \code{Time =} line
+arrives, or when the process exits. The plot draws one line per field (for example
+\code{Ux}, \code{Uy}, \code{Uz}, \code{p}, \code{k}, \code{epsilon}) against
+\uistr{Iteration}, with the vertical axis labelled \uistr{Residual}. The axis is linear, not
+logarithmic. You can drag, scroll and double-click the plot to pan, zoom and reset it.
+
+The status line reads \uistr{Iteration \textit{N} $\cdot$ Status: Running}. In this build it
+says \uistr{Running} even after a run has stopped or finished. Use the Run History
+\uistr{Status} column for the real state.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=0.85\textwidth,height=6cm,xlabel={Iteration},ylabel={Residual},
+  xmin=1,xmax=300,ymin=1e-6,ymax=1,legend pos=north east,legend cell align=left,
+  title={\small Illustrative only --- not output from a real run}]
+  \addplot[sfAccent,thick,domain=1:300,samples=60] {0.6*exp(-x/38)+2e-5};
+  \addlegendentry{Ux}
+  \addplot[sfOk,thick,domain=1:300,samples=60] {0.4*exp(-x/40)+1.5e-5};
+  \addlegendentry{Uy}
+  \addplot[sfWarn,thick,domain=1:300,samples=60] {0.5*exp(-x/55)+3e-4};
+  \addlegendentry{p}
+  \addplot[black!60,densely dotted,domain=1:300] {1e-3};
+  \addlegendentry{$p$ criterion $10^{-3}$}
+  \addplot[black!60,dashed,domain=1:300] {1e-4};
+  \addlegendentry{$U$ criterion $10^{-4}$}
+\end{semilogyaxis}
+\end{tikzpicture}
+\caption{An illustrative residual history with the convergence thresholds. The figure uses a
+logarithmic axis for readability. The in-app plot uses a linear axis.}
+\label{fig:user-run:residuals}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Convergence}\label{sec:user-run:converged}
+\index{convergence}
+
+When the solver process exits, the last sample decides the result. Let $r_f$ be the last final
+residual for field $f$. The run is \textbf{Converged} if and only if
+\begin{equation}
+  \text{exit code} = 0 \;\wedge\; \max\left(r_{U_x}, r_{U_y}, r_{U_z}\right) < 10^{-4}
+  \;\wedge\; r_p < 10^{-3},
+  \label{eq:user-run:converged}
+\end{equation}
+and all four fields must be present in that sample. The thresholds match the
+\code{residualControl} values written to \file{fvSolution} (\cref{sec:user-case-setup:numerics}).
+\code{k} and \code{epsilon} are not considered.
+
+\begin{notebox}
+\begin{itemize}
+  \item \OF's \code{residualControl} compares \emph{initial} residuals, whereas \SF{} compares
+        \emph{final} residuals. \cli{simpleFoam} can therefore stop on its own criterion while
+        \SF{} records the run as \uistr{Finished} rather than \uistr{Converged}, or the
+        other way round.
+  \item A case that never solves \code{Uz}, such as a 2D case, can never be marked Converged.
+\end{itemize}
+\end{notebox}
+
+On convergence, \SF{} writes the run log, marks the record \uistr{Converged}, loads the results
+into Post-Processing, and switches to the \ui{Post-Processing} tab. If the process exits 0
+without meeting \cref{eq:user-run:converged}, for example because it reached
+\code{endTime 1000}, the record becomes \uistr{Finished} and the screen stays where it is.
+
+% ---------------------------------------------------------------------
+\section{Stopping a run}\label{sec:user-run:stop}
+\index{Stop}
+
+\ui{Stop} kills the solver process, writes the log, and marks the record \uistr{Stopped}. The
+time directories already written stay on disk. With \code{startFrom latestTime}, a later run
+resumes from them.
+
+\begin{warningbox}
+After \ui{Stop}, or after a \uistr{Finished} run, the screen stays Populated with the
+\ui{Stop} button, and no \ui{Run} button is offered. You can only start another run from the
+GUI after an Error (via \ui{Retry}) or after restarting \SF{}.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Unexpected stops}\label{sec:user-run:failed}
+
+Every way a run can fail shows the same banner, \uistr{The solver process stopped
+unexpectedly: WSL2 distribution became unreachable.} The causes are:
+\begin{itemize}
+  \item the solver exiting with a non-zero code, which covers a missing executable, a
+        dictionary error, divergence, a missing distribution, or a case path WSL cannot open;
+  \item a failure while waiting on the process;
+  \item a failure to start \cli{wsl.exe};
+  \item a case path rejected for shell metacharacters.
+\end{itemize}
+The words ``WSL2 distribution became unreachable'' are therefore often \emph{not} the real
+cause. For any failure after the process started, open the run's log from Run History
+(\cref{sec:user-run:history}) to see what \OF{} printed. \Cref{sec:troubleshooting:wsl} walks
+through the common causes.
+
+% ---------------------------------------------------------------------
+\section{Run History}\label{sec:user-run:history}
+\index{Run History}
+
+The table is labelled \uistr{Run History}, with the columns \uistr{Run}, \uistr{Started},
+\uistr{Status} and \uistr{Source}:
+\begin{itemize}
+  \item \textbf{Run} is an id such as \code{run-0-12345} (counter and process id). Click it to
+        open that run's log.
+  \item \textbf{Started} is a UTC timestamp, e.g.\ \code{2026-11-17T14:03:22Z}.
+  \item \textbf{Status} is one of \uistr{Running}, \uistr{Converged}, \uistr{Finished},
+        \uistr{Failed} or \uistr{Stopped}.
+  \item \textbf{Source} is \uistr{Interactive}, or \uistr{Headless (\textit{script})} for a
+        sweep run.
+\end{itemize}
+The table is loaded from the history file when you click \ui{Run}. It is only visible in the
+Populated state.
+
+\paragraph{Opening logs.} When a run stops for any reason, its full output is written to
+\file{<case folder>/run-<N>-<PID>.log}. Clicking the row's id opens that file in Notepad. Nothing
+opens for a run that is still \uistr{Running}, or for a log path that lies outside the case
+folder (a safety check against a tampered history file).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
+  \draw[thick] (0,0) rectangle (120,96);
+  \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,92) {Run \& Monitor};
+  \node[anchor=west] at (2,85) {Iteration 214 $\cdot$ Status: Running};
+  \draw[fill=sfPaper] (8,44) rectangle (118,81);
+  \draw[sfAccent,thick] (8,79) .. controls (30,55) and (60,48) .. (118,46);
+  \draw[sfWarn,thick] (8,76) .. controls (35,62) and (60,55) .. (118,52);
+  \node[rotate=90] at (4,62) {Residual};
+  \node at (63,41) {Iteration};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,35) {Stop};
+  \draw (0,30) -- (120,30);
+  \node[anchor=west] at (2,27) {Run History};
+  \node[anchor=north west] at (2,24) {%
+    \begin{tabular}{@{}llll@{}}
+      \textbf{Run} & \textbf{Started} & \textbf{Status} & \textbf{Source}\\
+      \underline{run-0-8812} & 2026-11-17T13:40:05Z & Stopped & Interactive\\
+      \underline{run-1-8812} & 2026-11-17T14:03:22Z & Running & Interactive\\
+      \underline{case-0001} & 2026-11-16T22:10:41Z & Converged & Headless (sweep.toml)
+    \end{tabular}};
+\end{tikzpicture}
+\caption{Schematic of Run \& Monitoring in its Populated state. The values are examples.}
+\label{fig:user-run:populated}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Headless sweeps}\label{sec:user-run:headless}
+\index{headless mode}\index{sweep}
+
+The same run logic is available without the GUI:
+\begin{pscode}
+stokesfoam run-script sweep.toml --headless
+\end{pscode}
+The sweep file is TOML with three keys:
+\begin{tomlcode}
+base_case   = "C:/cases/wing"   # an existing, solver-ready OpenFOAM case
+concurrency = 2                 # >= 1; at most this many cases run at once
+
+[[combinations]]
+inlet_velocity = 10.0
+[[combinations]]
+inlet_velocity = 20.0
+\end{tomlcode}
+For each \code{[[combinations]]} row, the base case is copied to
+\file{<sweep folder>/<sweep name>-variants/case-NNNN/}, and the row is saved there as
+\file{sweep_params.json}. The values are \emph{not} applied to any dictionary yet, so every
+variant is identical (\planned). Each case runs \cli{simpleFoam} through WSL2 and writes
+\file{run.log} in its own folder. One case failing does not stop the others.
+
+Standard output gets one line per case, \code{case-0001: completed} or \code{case-0001: failed}.
+Progress goes to standard error: \code{Starting sweep: N case(s), concurrency C.} and
+\code{Sweep finished: a completed, b converged, c failed, of N total.} The exit code is 0
+whenever the sweep ran, even if some cases failed. It is 2 for a missing or invalid sweep file,
+and 1 if the variants could not be created. The results are added to
+\file{<base case parent>/<base case name>.runs.json}. The GUI shows that file only if it is the
+same file as the project's own, which in practice it rarely is. The \cli{--headless} flag is
+accepted, and the command behaves the same with or without it.
+
+\src{crates/app/src/screens/run_monitoring.rs}\quad \src{crates/run-control/src/session.rs:51}\quad
+\src{crates/run-control/src/residual.rs:84}\quad \src{crates/app/src/cli.rs:51}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:user-run:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/screens/run_monitoring.rs} & \cref{sec:user-run:states,sec:user-run:start,sec:user-run:plot,sec:user-run:stop,sec:user-run:history} \\
+\file{crates/app/src/gui.rs} (\code{render_run_monitoring}, \code{open_run_log}) & \cref{sec:user-run:converged,sec:user-run:history} \\
+\file{crates/app/src/widgets/error_banner.rs} & \cref{sec:user-run:failed} \\
+\file{crates/run-control/src/session.rs} & \cref{sec:user-run:start,sec:user-run:converged,sec:user-run:stop,sec:user-run:failed} \\
+\file{crates/run-control/src/residual.rs} & \cref{sec:user-run:plot,sec:user-run:converged} \\
+\file{crates/run-control/src/history.rs} & \cref{sec:user-run:history} \\
+\file{crates/run-control/src/sweep.rs}, \file{crates/app/src/cli.rs} & \cref{sec:user-run:headless} \\
+\bottomrule
+\end{tabularx}

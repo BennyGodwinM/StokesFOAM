@@ -1,0 +1,250 @@
+\chapter{Post-Processing (S-05) and History \& Trust}\label{ch:user-post}
+\index{Post-Processing}
+
+\begin{notebox}[Status of this screen]
+Post-Processing (Epic jNF7Dy7) was merged into \file{develop} with PR~\#17. It is newer than the other screens and has the most gaps,
+which this chapter points out.
+\end{notebox}
+
+Post-Processing reads a solved case's newest time directory \emph{straight from disk}. It lets
+you add a cut plane, pick a point on it to read the field values there, and export a short text
+report. The page heading is \uistr{Post-Processing}, and the tab is always enabled.
+
+% ---------------------------------------------------------------------
+\section{Results come from disk}\label{sec:user-post:disk}
+\index{terminal-solved case}
+
+The screen does not use any in-app run data. It reads the files \OF{} itself wrote:
+\begin{itemize}
+  \item \file{constant/polyMesh/points}, \file{faces}, \file{owner} and \file{neighbour};
+  \item from the time directory with the largest numeric name, whichever of \file{U},
+        \file{p}, \file{k} and \file{epsilon} are present (at least one must be).
+\end{itemize}
+Because of this, a case you solved yourself from a WSL terminal reads exactly the same as one
+solved through \SF, as long as it lives in the folder this screen looks at. That folder is the
+current case folder, \texttt{\%TEMP\%\textbackslash{}stokesfoam-case}
+(\cref{sec:user-interface:files}). There is no control to point the screen at another case.
+From WSL that folder is
+\file{/mnt/c/Users/<you>/AppData/Local/Temp/stokesfoam-case}.
+
+\paragraph{Supported formats.} Field files must be ASCII, with \code{internalField} either
+\code{uniform <value>;} or \code{nonuniform List<scalar|vector> N ( ... );}. Binary
+(\code{writeFormat binary}) files, compressed (\file{.gz}) files, and decomposed
+\file{processor*} directories are not read. Reconstruct the case and write it in ASCII first.
+
+% ---------------------------------------------------------------------
+\section{Screen states}\label{sec:user-post:states}
+
+\begin{table}[htbp]
+\centering
+\caption{Post-Processing states and their visible text.}
+\label{tab:user-post:states}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+State & What you see \\
+\midrule
+Empty & \uistr{No converged run to inspect yet.} and the link \ui{Go to Run \& Monitor}. Shown,
+  with no disk reads, until the case folder holds a time directory whose number is greater
+  than 0. \\
+Loading & \uistr{Loading fields\ldots} and a spinner. Reading is synchronous, so in practice
+  this state is not seen. \\
+Error & \uistr{Could not read the result fields: the time directory is incomplete.},
+  \uistr{Wait for the run to finish writing, then retry.}, and \ui{Retry}. \ui{Retry} reads
+  everything from disk again. \\
+Populated & \ui{Add Cut Plane}, \ui{Export Report\ldots}, the viewport, the hint
+  \uistr{Click a point in the viewport to read a field value there.}, the point readout, and a
+  case summary line (\cref{fig:user-post:populated}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=10mm and 22mm,font=\small]
+  \node[sfstate] (empty) {Empty};
+  \node[sfdec,right=of empty] (read) {read\\files};
+  \node[sfstate,right=of read] (pop) {Populated};
+  \node[sfstate,below=12mm of read] (err) {Error};
+  \draw[sfarrow] (empty) -- node[above,sfnote,align=center]{time dir $>0$\\appears} (read);
+  \draw[sfarrow] (read) -- node[above,sfnote]{all parsed} (pop);
+  \draw[sfarrow] (read) -- node[right,sfnote]{missing / partial / binary} (err);
+  \draw[sfarrow] (err.west) -| node[pos=0.25,below,sfnote]{\ui{Retry}} ([xshift=6mm]empty.south);
+  \draw[sfdash] (pop.north) to[bend right=30] node[above,sfnote]{run Converged: re-read} (read.north);
+\end{tikzpicture}
+\caption{Post-Processing states. Once the screen has left Empty, it does not look at the disk
+again on its own. Use \ui{Retry} (from Error) or a new convergence to refresh it.}
+\label{fig:user-post:states}
+\end{figure}
+
+The Error state appears whenever any of the following is true:
+\begin{itemize}
+  \item no time directory can be listed;
+  \item the newest time directory has none of \file{U}, \file{p}, \file{k} and \file{epsilon};
+  \item a field file is truncated, binary, or uses a form the parser does not accept;
+  \item a \file{polyMesh} file is missing or unreadable.
+\end{itemize}
+Despite the wording, the time directory is not always ``incomplete''. Also note that
+\cli{snappyHexMesh} is run without \cli{-overwrite}. With real \OF{} it may therefore write its
+mesh into numbered time directories, which can bring up this error before any solve. See
+\cref{sec:troubleshooting:wsl}.
+
+% ---------------------------------------------------------------------
+\section{Cut plane and point picking}\label{sec:user-post:pick}
+\index{cut plane}\index{picked point}
+
+\ui{Add Cut Plane} creates one axis-aligned plane, normal to $z$, through the centre of the
+bounding box of the cell centres:
+\begin{equation}
+  z_0 = \tfrac12\left(\min_i c_{i,z} + \max_i c_{i,z}\right),
+  \label{eq:user-post:z0}
+\end{equation}
+where $\vect{c}_i$ is the centre of cell $i$. Clicking \ui{Add Cut Plane} again recreates the
+same plane. The plane's orientation and position cannot be changed (\planned).
+
+Clicking in the viewport casts a ray $\vect{p}(t) = \vect{o} + t\,\vect{d}$ from the camera
+position $\vect{o}$ in the view direction $\vect{d}$ through the clicked pixel. The picked point
+is where the ray meets the plane:
+\begin{equation}
+  t^\ast = \frac{z_0 - o_z}{d_z},\qquad \vect{p}^\ast = \vect{o} + t^\ast\vect{d},
+  \qquad\text{valid if } \abs{d_z} \ge 10^{-9} \text{ and } t^\ast \ge 0.
+  \label{eq:user-post:ray}
+\end{equation}
+If the ray is parallel to the plane or the plane lies behind the camera, nothing is picked.
+Clicking before you have added a plane also does nothing. The values shown are those of the
+cell whose centre is nearest to the picked point:
+\begin{equation}
+  i^\ast = \argmin_i \norm{\vect{p}^\ast - \vect{c}_i}.
+  \label{eq:user-post:nearest}
+\end{equation}
+Each cell centre $\vect{c}_i$ is the average of the centres of every face that touches the cell.
+That is a simplification of the true volume-weighted centroid, and is close for well-shaped
+cells. Values are not interpolated.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x={(1cm,0cm)},y={(0.45cm,0.35cm)},z={(0cm,1cm)},font=\small]
+  % plane z = z0
+  \fill[sfAccent!12] (0,0,1.5) -- (6,0,1.5) -- (6,5,1.5) -- (0,5,1.5) -- cycle;
+  \draw[sfAccent] (0,0,1.5) -- (6,0,1.5) -- (6,5,1.5) -- (0,5,1.5) -- cycle;
+  \node[sfAccent,anchor=west] at (6,5,1.5) {cut plane $z=z_0$};
+  % cell centres
+  \foreach \x in {1,2,...,5} { \foreach \y in {1,2,3,4} {
+    \fill[black!45] (\x,\y,1.5) circle (1.2pt); } }
+  % camera and ray
+  \coordinate (o) at (-0.5,0.5,4.6);
+  \coordinate (p) at (3.3,2.6,1.5);
+  \fill (o) circle (2pt) node[above left]{camera $\vect{o}$};
+  \draw[sfarrow] (o) -- node[above,sloped,sfnote]{ray $\vect{o}+t\vect{d}$} (p);
+  \fill[yellow!80!black] (p) circle (2.5pt);
+  \node[anchor=north west] at (p) {$\vect{p}^\ast$};
+  % nearest cell
+  \draw[sfWarn,thick] (3,3,1.5) circle (3pt);
+  \draw[sfdash] (p) -- (3,3,1.5);
+  \node[sfWarn,anchor=south] at (3,3.2,1.6) {nearest $\vect{c}_{i^\ast}$};
+  % axes
+  \draw[->] (-1,-0.5,0) -- (0.2,-0.5,0) node[right]{$x$};
+  \draw[->] (-1,-0.5,0) -- (-1,0.7,0) node[above right]{$y$};
+  \draw[->] (-1,-0.5,0) -- (-1,-0.5,1) node[above]{$z$};
+\end{tikzpicture}
+\caption{Point picking. The click ray meets the Z-normal cut plane at $\vect{p}^\ast$, and the
+field values of the nearest cell centre $\vect{c}_{i^\ast}$ are shown.}
+\label{fig:user-post:pick}
+\end{figure}
+
+\paragraph{What the viewport shows.} In this build the Post-Processing viewport does not draw
+the result mesh or any field colours. It is a click target with the same orbit and zoom
+controls as the Mesh viewport (\cref{sec:user-mesh:viewport}). Once a plane exists, a
+translucent blue band across the middle half of the viewport shows that it is active. The band
+is drawn at a fixed screen position and does not track the plane's real location. After a
+successful pick, a yellow dot marks the clicked pixel. Because the plane is invisible, aim at
+the area where the geometry would appear. Orbit the camera if clicks pick nothing, which
+happens when the view is edge-on to the plane.
+
+\paragraph{Readout.} After a pick, a line shows the point and every loaded field:
+\begin{center}
+\uistr{Point (\textit{x}, \textit{y}, \textit{z}) $\cdot$ U = (\textit{u}, \textit{v},
+\textit{w}) $\cdot$ epsilon = \textit{e} $\cdot$ k = \textit{k} $\cdot$ p = \textit{p}}
+\end{center}
+Coordinates have two decimals and field values have \emph{one} decimal, so small quantities
+such as $k$ often show as \code{0.0}. Fields appear in alphabetical order. Under the readout,
+the summary line reads \uistr{Case: \textit{project name}, simpleFoam, \textit{N} cells.}. With
+no project open, the name is \uistr{untitled}.
+
+% ---------------------------------------------------------------------
+\section{Exporting a report}\label{sec:user-post:report}
+\index{report}
+
+\ui{Export Report\ldots} opens a native Save dialog with the file type \uistr{Text}
+(\file{*.txt}) and the suggested name \file{<project>-report.txt}. The file contains:
+\begin{textcode}
+Case: Wing, simpleFoam, 842,114 cells.
+Point (0.12, 0.03, 0.50)
+U = (24.8, 0.3, 0.0)
+epsilon = 0.4
+k = 0.1
+p = -12.7
+\end{textcode}
+The cell count in the file uses thousands separators, while the on-screen line does not. If no
+point has been picked, the file contains \code{Point (0.00, 0.00, 0.00)} and no field lines. If
+the file cannot be written, nothing is reported. Check that the file exists.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
+  \draw[thick] (0,0) rectangle (120,80);
+  \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,76) {Post-Processing};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,69) {Add Cut Plane};
+  \node[anchor=west,draw,rounded corners=1pt] at (25,69) {Export Report\ldots};
+  \draw[fill=black!75] (2,26) rectangle (118,64);
+  \fill[sfAccent!45,opacity=0.6] (2,35.5) rectangle (118,54.5);
+  \fill[yellow!80!black] (70,46) circle (1.2);
+  \node[text=white,sfnote] at (95,30) {click = pick, drag = orbit};
+  \node[anchor=west] at (2,21) {Click a point in the viewport to read a field value there.};
+  \node[anchor=west] at (2,15) {Point (0.12, 0.03, 0.50) $\cdot$ U = (24.8, 0.3, 0.0) $\cdot$ epsilon = 0.4 $\cdot$ k = 0.1 $\cdot$ p = -12.7};
+  \draw (0,10) -- (120,10);
+  \node[anchor=west] at (2,5) {Case: Wing, simpleFoam, 842114 cells.};
+\end{tikzpicture}
+\caption{Schematic of Post-Processing in its Populated state, with a cut plane (the blue band)
+and a picked point (the yellow dot). The values are examples.}
+\label{fig:user-post:populated}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{History \& Trust tab}\label{sec:user-post:trust}
+\index{History \& Trust}
+
+The sixth tab is always enabled. In version 0.1.0 it shows only its heading,
+\uistr{History \& Trust}, and the text \uistr{This workflow area is built by a later epic.}
+
+\begin{plannedbox}
+These History \& Trust features are planned:
+\begin{itemize}
+  \item a change-history browser with diff and rollback, reading the existing
+        \file{<project>.history.jsonl} log, which today records only mesh-quality overrides;
+  \item mesh convergence studies with Richardson extrapolation and the Grid Convergence Index;
+  \item credibility records, and attaching them to the report.
+\end{itemize}
+Until then, read \file{<project>.history.jsonl} in a text editor to see recorded overrides.
+\end{plannedbox}
+
+\src{crates/app/src/screens/post_processing.rs}\quad
+\src{crates/post-processing/src/cut_plane.rs}\quad
+\src{crates/post-processing/src/field_reader.rs}\quad
+\src{crates/post-processing/src/report.rs}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:user-post:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/screens/post_processing.rs} & \cref{sec:user-post:states,sec:user-post:pick} \\
+\file{crates/app/src/gui.rs} (\code{render_post_processing}, \code{export_post_processing_report}) & \cref{sec:user-post:states,sec:user-post:report,sec:user-post:trust} \\
+\file{crates/post-processing/src/field_reader.rs} & \cref{sec:user-post:disk,sec:user-post:states} \\
+\file{crates/post-processing/src/poly_mesh.rs} & \cref{sec:user-post:disk,sec:user-post:pick} \\
+\file{crates/post-processing/src/cut_plane.rs} & \cref{sec:user-post:pick} \\
+\file{crates/post-processing/src/report.rs} & \cref{sec:user-post:report} \\
+\file{crates/app/src/viewport.rs} (\code{screen_to_ray}) & \cref{sec:user-post:pick} \\
+\bottomrule
+\end{tabularx}

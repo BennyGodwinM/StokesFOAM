@@ -1,0 +1,1388 @@
+\chapter{Crate reference: app}\label{ch:crate-app}
+\index{app@\texttt{app} crate}
+
+\begin{notebox}[Scope]
+Source: \file{crates/app/} --- the library \crate{app} (\file{src/lib.rs}) and the binary
+\cli{stokesfoam} (\file{src/main.rs}), 18 source files under \file{src/}, two integration-test
+files under \file{tests/}, and \file{Cargo.toml}. Documented as of \file{develop} at commit \code{6b1e62e} (version 0.1.0). The Post-Processing
+screen (\file{src/screens/post_processing.rs}) and its \file{gui.rs} wiring arrived with Epic
+jNF7Dy7 (PR \#17, merged).
+This chapter is developer-oriented: it documents types, functions and control flow. The
+screen-by-screen walkthrough is in the user chapters; the command line is in
+\cref{ch:cli-reference} and on-disk formats in \cref{ch:file-formats}.
+\end{notebox}
+
+% =====================================================================
+\section{Crate layout and module structure}\label{sec:crate-app:layout}
+
+\begin{figure}[htbp]
+\centering
+\dirtree{%
+.1 crates/app/.
+.2 Cargo.toml\DTcomment{package \code{app}, \code{default-run = "stokesfoam"}}.
+.2 src/.
+.3 main.rs\DTcomment{bin \cli{stokesfoam}: parse argv, dispatch}.
+.3 lib.rs\DTcomment{lib \crate{app}: declares the modules (all \code{pub})}.
+.3 cli.rs\DTcomment{clap types, exit codes, headless sweep}.
+.3 logging.rs\DTcomment{\code{tracing} subscriber, startup line}.
+.3 gui.rs\DTcomment{\code{eframe} app shell}.
+.3 single\_instance.rs\DTcomment{OS lock + loopback focus signal}.
+.3 project.rs\DTcomment{\code{Units}, \code{Project}, name validation}.
+.3 project\_state.rs\DTcomment{\code{ProjectState} snapshot + validation}.
+.3 change\_log.rs\DTcomment{JSON-lines change history}.
+.3 theme.rs\DTcomment{colour tokens, contrast, \code{egui::Visuals}}.
+.3 viewport.rs\DTcomment{\code{egui-wgpu} 3D view, \code{OrbitCamera}}.
+.3 test\_support.rs\DTcomment{debug-only environment switches}.
+.3 screens/.
+.4 mod.rs.
+.4 geometry\_workspace.rs\DTcomment{S-01}.
+.4 mesh\_workspace.rs\DTcomment{S-02}.
+.4 case\_setup\_wizard.rs\DTcomment{S-03}.
+.4 run\_monitoring.rs\DTcomment{S-04}.
+.4 post\_processing.rs\DTcomment{S-05}.
+.3 widgets/.
+.4 mod.rs.
+.4 error\_banner.rs.
+.2 tests/.
+.3 cli.rs\DTcomment{\code{assert_cmd} tests of the binary}.
+.3 geometry\_workspace.rs\DTcomment{\code{egui::Context}-level S-01 tests}.
+}
+\caption{Files of the app crate.}
+\label{fig:crate-app:tree}
+\end{figure}
+
+\Cref{fig:crate-app:modules} shows which module uses which. Rounded boxes are modules of this
+crate; plain boxes on the right are other workspace crates.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=5mm and 6mm,
+  mod/.style={sfstate,font=\scriptsize,minimum height=6mm,inner sep=2pt},
+  ext/.style={sfbox,font=\scriptsize,minimum height=6mm,inner sep=2pt,fill=white},
+  use/.style={-{Stealth[length=1.6mm]},draw=black!55}]
+  % top row
+  \node[mod] (main) {main.rs};
+  \node[mod, below left=7mm and 18mm of main] (cli) {cli};
+  \node[mod, below=7mm of main] (log) {logging};
+  \node[mod, below right=7mm and 18mm of main] (gui) {gui};
+  % gui children
+  \node[mod, below=10mm of gui, xshift=-34mm] (si) {single\_instance};
+  \node[mod, right=of si] (theme) {theme};
+  \node[mod, right=of theme] (vp) {viewport};
+  \node[mod, below=of si] (ps) {project\_state};
+  \node[mod, right=of ps] (cl) {change\_log};
+  \node[mod, right=of cl] (eb) {widgets::error\_banner};
+  \node[mod, below=of ps] (proj) {project};
+  % screens
+  \node[mod, below=14mm of proj, xshift=-20mm] (s1) {S-01 geometry};
+  \node[mod, right=of s1] (s2) {S-02 mesh};
+  \node[mod, right=of s2] (s3) {S-03 case setup};
+  \node[mod, right=of s3] (s4) {S-04 run};
+  \node[mod, right=of s4] (s5) {S-05 post};
+  \node[draw=sfAccent,dashed,rounded corners,fit=(s1)(s2)(s3)(s4)(s5),inner sep=3pt,
+        label={[sfnote]below:screens/}] (screens) {};
+  % externals (left column)
+  \node[ext, left=12mm of cli, yshift=6mm] (xrc) {run-control};
+  \node[ext, below=2mm of xrc] (xwsl) {wsl2-bridge};
+  \node[ext, below=2mm of xwsl] (xstub) {stub-backend};
+  \node[ext, below=2mm of xstub] (xps) {project-store};
+  \node[ext, below=2mm of xps] (xgeo) {geometry};
+  \node[ext, below=2mm of xgeo] (xmesh) {meshing};
+  \node[ext, below=2mm of xmesh] (xcw) {case-writer};
+  \node[ext, below=2mm of xcw] (xpp) {post-processing};
+  % edges
+  \draw[use] (main) -- (cli);
+  \draw[use] (main) -- (log);
+  \draw[use] (main) -- (gui);
+  \draw[use] (gui) -- (si);
+  \draw[use] (gui) -- (theme);
+  \draw[use] (gui) -- (vp);
+  \draw[use] (gui) -- (ps);
+  \draw[use] (gui) -- (cl);
+  \draw[use] (gui) -- (eb);
+  \draw[use] (gui.east) to[out=-60,in=60] (screens.north east);
+  \draw[use] (ps) -- (proj);
+  \draw[use] (ps) -- (s1);
+  \draw[use] (ps) -- (s2);
+  \draw[use] (cli) -- (cl);
+  \draw[use] (cli) -- (xrc);
+  \draw[use] (cli) -- (xwsl);
+  \draw[use] (cli) -- (xstub);
+  \draw[use,dashed] (screens.west) -- node[sfnote,above,sloped]{all five} (xps.east);
+\end{tikzpicture}
+\caption{Module dependencies inside the app crate. The dashed arrow summarises the screens'
+use of workspace crates, listed in \cref{tab:crate-app:screen-deps}.}
+\label{fig:crate-app:modules}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Which workspace crates each app module uses.}
+\label{tab:crate-app:screen-deps}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Module & Uses \\
+\midrule
+\code{cli} & \crate{run-control} (\code{sweep}, \code{history}), \crate{wsl2-bridge}, \crate{stub-backend}, \code{change_log} \\
+\code{gui} & \crate{project-store}, \crate{case-writer}, \crate{post-processing}, \crate{meshing}, \crate{wsl2-bridge}, \crate{stub-backend}, every screen, \code{viewport}, \code{theme}, \code{single_instance}, \code{project_state}, \code{change_log}, \code{error_banner} \\
+\code{project_state} & \code{project}, S-01, S-02, \crate{geometry}, \crate{meshing} \\
+S-01 \code{geometry_workspace} & \code{project}, \code{error_banner}, \crate{geometry} \\
+S-02 \code{mesh_workspace} & \code{error_banner}, \code{change_log}, \crate{meshing}, \crate{geometry}, \crate{wsl2-bridge} \\
+S-03 \code{case_setup_wizard} & \crate{case-writer}, \crate{geometry} \\
+S-04 \code{run_monitoring} & \code{error_banner}, \crate{run-control}, \crate{wsl2-bridge}, \code{egui_plot} \\
+S-05 \code{post_processing} & \code{error_banner}, \crate{post-processing} \\
+\code{viewport} & \crate{geometry}, \code{wgpu}, \code{egui-wgpu}, \code{glam}, \code{bytemuck} \\
+\code{test_support} & nothing; nothing calls it (\cref{sec:crate-app:test-support}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{External dependencies}\label{sec:crate-app:deps}
+
+From \file{crates/app/Cargo.toml}: \code{clap} 4 (\code{derive}), \code{tracing} 0.1,
+\code{tracing-subscriber} 0.3 (\code{env-filter}), \code{eframe} 0.28 (feature \code{wgpu} plus
+its defaults), \code{egui} 0.28, \code{egui_plot} 0.28, \code{egui-wgpu} 0.28, \code{wgpu} 0.20,
+\code{glow} 0.13, \code{bytemuck} 1 (\code{derive}), \code{glam} 0.29, \code{egui_dock} 0.13,
+\code{muda} 0.13, \code{rfd} 0.14, \code{single-instance} 0.3, \code{raw-window-handle} 0.6,
+\code{serde} 1, \code{serde_json} 1, \code{dirs} 5; Windows only: \code{dark-light} 1;
+dev: \code{assert_cmd} 2, \code{predicates} 3.
+
+\begin{warningbox}[eframe persistence is not enabled]
+\code{cargo tree -p app -e features -i eframe} shows \code{eframe}'s features as
+\code{default}, \code{accesskit}, \code{default_fonts}, \code{glow}, \code{wayland},
+\code{web_screen_reader}, \code{x11} and \code{wgpu} --- \emph{not} \code{persistence}. In
+\code{eframe} 0.28 the storage handed to the app and every call to \code{App::save} are compiled
+only with that feature. The consequences are described in \cref{sec:crate-app:window-state}.
+\end{warningbox}
+
+% =====================================================================
+\section{Startup sequence}\label{sec:crate-app:startup}
+\index{startup sequence}
+
+\file{src/main.rs} \src{crates/app/src/main.rs:4} does three things:
+
+\begin{enumerate}
+  \item \code{cli::parse()} parses argv (\cref{sec:crate-app:cli}). Help and version output and
+    parse errors exit from inside \code{parse}, \emph{before} logging is initialised, so those
+    paths emit no log line.
+  \item It initialises logging with \code{logging::init()} (\cref{sec:crate-app:logging}) on every
+    remaining path; the first log line is \uistr{INFO StokesFOAM v0.1.0 starting}.
+  \item It dispatches on the subcommand:
+\end{enumerate}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+\code{cli.command} & Action \\
+\midrule
+\code{Some(SelfCheckLogging)} & one event per level (\uistr{self-check: debug level},
+\uistr{self-check: info level}, \uistr{self-check: warn level}, \uistr{self-check: error level}),
+then \code{exit(EXIT_SUCCESS)} \\
+\code{Some(RunScript { file, headless: _, stub_backend })} &
+\code{exit(cli::run_script(&file, stub_backend))}; the \code{headless} value is bound to
+\code{_} and never read \\
+\code{None} & \code{gui::run()}; \code{main} then returns normally (exit code 0) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Single-instance handling is not in \file{main.rs}; it is the first statement of
+\code{gui::run} (\cref{sec:crate-app:run}). The CLI subcommands therefore never take the
+single-instance lock.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=6mm and 8mm]
+  \node[sfstate] (start) {process start};
+  \node[sfbox, below=of start] (parse) {\code{cli::parse()}};
+  \node[sfdec, below=of parse] (pk) {parse\\result?};
+  \node[sfbox, left=14mm of pk] (help) {help/version text\\on stdout, exit 0};
+  \node[sfbox, right=14mm of pk] (bad) {usage hint on\\stderr, exit 2};
+  \node[sfbox, below=of pk] (log) {\code{logging::init()}};
+  \node[sfdec, below=of log] (cmd) {subcommand?};
+  \node[sfbox, left=12mm of cmd] (rs) {\code{run_script()}\\exit 0/1/2};
+  \node[sfbox, right=12mm of cmd] (scl) {4 log lines\\exit 0};
+  \node[sfbox, below=of cmd] (run) {\code{gui::run()}};
+  \node[sfdec, below=of run] (first) {first\\instance?};
+  \node[sfbox, right=12mm of first] (sig) {\code{signal_focus()}\\return, exit 0};
+  \node[sfbox, below=of first] (native) {\code{eframe::run_native}\\\code{StokesFoamApp::new}};
+  \draw[sfarrow] (start) -- (parse);
+  \draw[sfarrow] (parse) -- (pk);
+  \draw[sfarrow] (pk) -- node[sfnote,above]{help/version} (help);
+  \draw[sfarrow] (pk) -- node[sfnote,above]{error} (bad);
+  \draw[sfarrow] (pk) -- node[sfnote,right]{ok} (log);
+  \draw[sfarrow] (log) -- (cmd);
+  \draw[sfarrow] (cmd) -- node[sfnote,above]{run-script} (rs);
+  \draw[sfarrow] (cmd) -- node[sfnote,above]{self-check} (scl);
+  \draw[sfarrow] (cmd) -- node[sfnote,right]{none} (run);
+  \draw[sfarrow] (run) -- (first);
+  \draw[sfarrow] (first) -- node[sfnote,above]{no} (sig);
+  \draw[sfarrow] (first) -- node[sfnote,right]{yes} (native);
+\end{tikzpicture}
+\caption{Process startup from argv to the first frame.}
+\label{fig:crate-app:startup}
+\end{figure}
+
+% =====================================================================
+\section{cli.rs}\label{sec:crate-app:cli}
+
+User-facing behaviour, with captured output, is in \cref{ch:cli-reference}; this section is the
+code view \src{crates/app/src/cli.rs}.
+
+\begin{rustcode}
+#[derive(Parser, Debug)]
+#[command(name = "stokesfoam", version = concat!("v", env!("CARGO_PKG_VERSION")),
+          disable_help_subcommand = true)]
+pub struct Cli { #[command(subcommand)] pub command: Option<Command> }
+
+#[derive(clap::Subcommand, Debug)]
+pub enum Command {
+    RunScript { file: String,
+                #[arg(long)] headless: bool,
+                #[arg(long, hide = true)] stub_backend: bool },
+    #[command(hide = true)]
+    SelfCheckLogging,
+}
+\end{rustcode}
+
+clap derives the kebab-case names \cli{run-script}, \cli{--headless}, \cli{--stub-backend} and
+\cli{self-check-logging}. With \code{name = "stokesfoam"} and \code{version = "v0.1.0"}, clap
+prints \uistr{stokesfoam v0.1.0} for \cli{--version}.
+
+\begin{center}
+\begin{tabular}{@{}l c l@{}}
+\toprule
+Constant & Value & Meaning \\
+\midrule
+\code{EXIT_SUCCESS} & 0 & success \\
+\code{EXIT_OPERATIONAL_FAILURE} & 1 & operational failure \\
+\code{EXIT_INVALID_INVOCATION} & 2 & invalid invocation \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{\texorpdfstring{\code{pub fn parse() -> Cli}}{parse}} \src{crates/app/src/cli.rs:172}
+calls \code{Cli::try_parse()}. On \code{ErrorKind::DisplayHelp} or
+\code{ErrorKind::DisplayVersion} it prints clap's text with \code{print!} (stdout) and exits 0.
+Any other error prints \uistr{Try 'stokesfoam --help' for usage.} to stderr and exits 2; clap's
+own error description is discarded.
+
+\paragraph{\texorpdfstring{\code{pub fn run_script(file, stub_backend) -> i32}}{run\_script}}
+\src{crates/app/src/cli.rs:50} is the headless sweep:
+
+\begin{algo}[Headless sweep, \code{cli::run_script}]\label{alg:crate-app:run-script}
+\begin{enumerate}
+  \item \code{run_control::sweep::parse_sweep_file(file)}; on \code{Err(e)} print
+    \code{"Error: {e}"} to stderr and return 2.
+  \item Print \code{"Starting sweep: {n} case(s), concurrency {c}."} to stderr.
+  \item Variants directory $=$ \file{<parent of file>/<stem of file>-variants} (parent falls
+    back to \file{.}, stem to \file{sweep}). \code{generate_case_variants}; on \code{Err(e)}
+    print \code{"Error: could not generate case variants: {e}. Check the base case path and try again."}
+    and return 1.
+  \item Distribution is hard-coded \code{"Ubuntu"}. With \code{stub_backend}: case index 0 gets
+    \code{StubBackend::forced_unreachable("Ubuntu")}, every other case
+    \code{StubBackend::new().with_exit_code(0)}. Otherwise every case gets
+    \code{Wsl2Bridge::new()}. Call \code{run_sweep(&variants, concurrency, "Ubuntu", make_backend)}.
+  \item Sort the case outcomes by index; print one stdout line per case,
+    \code{"{name}: failed"} or \code{"{name}: completed"}, where \code{name} is the variant
+    directory's file name (\file{case-0001}, \ldots).
+  \item Print \code{"Sweep finished: {completed} completed, {converged} converged, {failed} failed, of {total} total."}
+    to stderr.
+  \item \code{record_headless_history(&sweep.base_case, file, &cases)}.
+  \item Return 0, however many cases failed.
+\end{enumerate}
+\end{algo}
+
+\paragraph{\texorpdfstring{\code{record_headless_history}}{record\_headless\_history}} (private,
+\src{crates/app/src/cli.rs:129}) loads \file{<base_case parent>/<base_case name>.runs.json} (an
+empty \code{RunHistory} if it cannot be loaded), pushes one \code{RunRecord} per case with
+\code{id} $=$ variant directory name, one shared \code{now_rfc3339()} timestamp, status
+\code{Failed}/\code{Converged}/\code{Finished}, \code{source = Headless(file)} (the argument
+exactly as typed) and the case's \file{run.log} path if written, then saves. It returns
+silently if the base case has no UTF-8 file name; save errors are ignored.
+
+% =====================================================================
+\section{logging.rs}\label{sec:crate-app:logging}
+\index{logging}
+
+\code{pub fn init()} \src{crates/app/src/logging.rs:12}:
+\begin{enumerate}
+  \item Filter: \code{EnvFilter::try_from_default_env()} (reads \code{RUST_LOG}), falling back
+    to \code{EnvFilter::new("info")}.
+  \item Install \code{tracing_subscriber::fmt()} with that filter, writer \code{std::io::stderr},
+    \code{with_ansi(false)} and the private formatter \code{LevelFirstFormat}.
+  \item Emit \code{tracing::info!("StokesFOAM v{} starting", CARGO_PKG_VERSION)}.
+\end{enumerate}
+
+\code{LevelFirstFormat} \src{crates/app/src/logging.rs:26} writes the level name, one space, the
+event's fields, and a newline: no timestamp, target, span, or ANSI colour. Real output of
+\cli{stokesfoam self-check-logging} with \code{RUST_LOG=debug}:
+
+\begin{textcode}
+INFO StokesFOAM v0.1.0 starting
+DEBUG self-check: debug level
+INFO self-check: info level
+WARN self-check: warn level
+ERROR self-check: error level
+\end{textcode}
+
+Without \code{RUST_LOG} the \code{DEBUG} line is filtered out. The startup line is an ordinary
+\code{INFO} event, so a stricter filter (\code{RUST_LOG=warn}) suppresses it as well.
+
+% =====================================================================
+\section{gui.rs: the application shell}\label{sec:crate-app:gui}
+
+\file{src/gui.rs} \src{crates/app/src/gui.rs} exposes one public item, \code{pub fn run()}.
+\code{StokesFoamApp}, \code{PersistedState} and all helpers are private.
+
+\subsection{run()}\label{sec:crate-app:run}
+
+\code{run} \src{crates/app/src/gui.rs:1153}:
+\begin{enumerate}
+  \item \code{single_instance::acquire(DEFAULT_LOCK_NAME)}.
+  \item If \code{!should_show_window(guard.is_first)}: \code{signal_focus(DEFAULT_LOCK_NAME)} and
+    return --- no window is created.
+  \item \code{NativeOptions} with a viewport built by
+    \code{ViewportBuilder::default().with_min_inner_size([1024.0, 768.0]).with_title("StokesFOAM")}
+    (the size is \code{MIN_WINDOW_SIZE} from S-01); everything else default.
+  \item \code{eframe::run_native("stokesfoam", options, creator)}; the result is discarded. The
+    creator registers \code{spawn_focus_listener} with a callback that sends
+    \code{ViewportCommand::Minimized(false)}, \code{ViewportCommand::Focus} and
+    \code{request_repaint()}, then constructs \code{StokesFoamApp::new(cc, guard)}.
+\end{enumerate}
+
+\subsection{StokesFoamApp fields}\label{sec:crate-app:fields}
+
+\begin{longtable}{@{}p{0.27\textwidth} p{0.30\textwidth} p{0.37\textwidth}@{}}
+\caption{Fields of StokesFoamApp (crates/app/src/gui.rs, line 88).}\label{tab:crate-app:fields}\\
+\toprule
+Field & Type & Purpose \\
+\midrule
+\endfirsthead
+\toprule
+Field & Type & Purpose \\
+\midrule
+\endhead
+\code{mode} & \code{theme::Mode} & Light or Dark, read once at startup \\
+\code{active_tab} & \code{usize} & index into \code{WORKFLOW_TABS} (0--5) \\
+\code{geometry} & \code{GeometryWorkspace} & S-01 state \\
+\code{mesh} & \code{MeshWorkspace} & S-02 state \\
+\code{case_setup} & \code{CaseSetupWizard} & S-03 state \\
+\code{run_monitoring} & \code{RunMonitoring} & S-04 state \\
+\code{post_processing} & \code{PostProcessing} & S-05 state \\
+\code{viewport} & \code{MeshViewport} & Mesh Workspace 3D view \\
+\code{post_viewport} & \code{MeshViewport} & Post-Processing 3D view \\
+\code{show_about} & \code{bool} & About window visible \\
+\code{undo} & \code{UndoStack<ProjectState>} & snapshot undo/redo \\
+\code{reduced_motion} & \code{bool} & OS reduce-motion preference \\
+\code{open_project_dir} & \code{Option<PathBuf>} & folder of the open project \\
+\code{open_project_name} & \code{Option<String>} & name of the open project \\
+\code{last_autosave} & \code{Instant} & time of the last autosave tick \\
+\code{recovery_generation} & \code{Generation} & recovery segment (A/B) written next \\
+\code{recovery_banner} & \code{Option<ErrorBanner>} & incomplete-recovery banner \\
+\code{_instance_guard} & \code{InstanceGuard} & holds the OS lock for the process lifetime \\
+\code{native_menu} & \code{muda::Menu} & native menu bar \\
+\code{native_menu_attached} & \code{bool} & menu attached to the window yet \\
+\code{about_menu_item_id} & \code{muda::MenuId} & id of \menu{Help > About StokesFOAM} \\
+\code{dock_state} & \code{DockState<String>} & Geometry tab dock layout \\
+\code{window_pos} & \code{Option<(f32, f32)>} & live outer-rect origin \\
+\code{window_size} & \code{Option<(f32, f32)>} & live outer-rect size \\
+\code{maximized} & \code{bool} & live maximized flag \\
+\code{pending_restore} & \code{Option<PersistedState>} & window state applied on frame 1 \\
+\bottomrule
+\end{longtable}
+
+\subsection{Construction}\label{sec:crate-app:new}
+
+\code{StokesFoamApp::new(cc, guard)} \src{crates/app/src/gui.rs:165}:
+\begin{enumerate}
+  \item \code{mode = Mode::follow_system()}; \code{set_visuals(egui_visuals(mode.tokens(), mode))}.
+  \item Read \code{PersistedState} from \code{cc.storage} under key
+    \code{"stokesfoam-window-state"} (JSON), else \code{PersistedState::default()}.
+  \item \code{build_native_menu()}.
+  \item If \code{last_project_dir} and \code{last_project_name} are both set: open the
+    \ui{Recover Project?} dialog when \code{lock::was_unclean_shutdown(<dir>/<name>.stokesfoam.json)}
+    is true; either way record them as the open project. The project file is not read and the
+    lock is not re-acquired here.
+  \item Every screen starts from \code{Default} (S-01 with \code{recover_dialog_open} as just
+    computed); \code{reduced_motion = detect_reduced_motion()};
+    \code{recovery_generation = Generation::A}; \code{dock_state = default_dock_layout()};
+    window fields copied from the persisted state; \code{pending_restore = Some(persisted)}.
+\end{enumerate}
+
+\subsection{Per-frame update order}\label{sec:crate-app:update}
+\index{frame update}
+
+\code{eframe::App::update} \src{crates/app/src/gui.rs:511} runs the steps of
+\cref{fig:crate-app:update} on every frame.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=4mm and 6mm, every node/.style={font=\scriptsize}]
+  \node[sfbox] (a) {\code{attach_native_menu_if_needed} (first frame: \code{init_for_hwnd})};
+  \node[sfbox, below=of a] (b) {\code{apply_pending_restore} (first frame only)};
+  \node[sfbox, below=of b] (c) {copy viewport \code{outer_rect} / \code{maximized} into window fields};
+  \node[sfbox, below=of c] (d) {\code{ViewportCommand::Title(window_title())}};
+  \node[sfbox, below=of d] (e) {drain \code{muda::MenuEvent}; About id $\Rightarrow$ \code{show_about}};
+  \node[sfbox, below=of e] (f) {\code{apply_reduced_motion}};
+  \node[sfdec, below=of f] (g) {Ctrl+Z\\pressed?};
+  \node[sfbox, left=10mm of g] (g1) {Shift held:\\\code{do_redo}};
+  \node[sfbox, right=10mm of g] (g2) {no Shift:\\\code{do_undo}};
+  \node[sfbox, below=of g] (h) {\code{maybe_autosave}};
+  \node[sfbox, below=of h] (i) {top panel \code{"workflow_bar"}: brand, six tabs, version button};
+  \node[sfbox, below=of i, fill=sfAccent!8] (j) {\code{with_undo_snapshot}( central panel: heading, tab dispatch )};
+  \node[sfbox, below=of j] (k) {About window if \code{show_about}};
+  \draw[sfarrow] (a)--(b); \draw[sfarrow] (b)--(c); \draw[sfarrow] (c)--(d);
+  \draw[sfarrow] (d)--(e); \draw[sfarrow] (e)--(f); \draw[sfarrow] (f)--(g);
+  \draw[sfarrow] (g)--node[sfnote,above]{yes}(g1); \draw[sfarrow] (g)--node[sfnote,above]{yes}(g2);
+  \draw[sfarrow] (g)--node[sfnote,right]{no}(h);
+  \draw[sfarrow] (g1)|-(h); \draw[sfarrow] (g2)|-(h);
+  \draw[sfarrow] (h)--(i); \draw[sfarrow] (i)--(j); \draw[sfarrow] (j)--(k);
+\end{tikzpicture}
+\caption{Order of work in StokesFoamApp::update.}
+\label{fig:crate-app:update}
+\end{figure}
+
+The remaining \code{eframe::App} methods:
+\begin{itemize}
+  \item \code{save(storage)} \src{crates/app/src/gui.rs:485} stores \code{PersistedState} as JSON
+    under \code{STORAGE_KEY} (but see \cref{sec:crate-app:window-state}).
+  \item \code{on_exit(_gl)} \src{crates/app/src/gui.rs:504} calls
+    \code{lock::release_lock(<dir>/<name>.stokesfoam.json)} when a project is open.
+\end{itemize}
+
+\subsection{Workflow bar and tab gating}\label{sec:crate-app:tabs}
+
+\code{WORKFLOW_TABS} $=$ \uistr{Geometry}, \uistr{Mesh}, \uistr{Case Setup},
+\uistr{Run \& Monitor}, \uistr{Post-Processing}, \uistr{History \& Trust}
+\src{crates/app/src/gui.rs:63}. The top panel uses \code{horizontal_wrapped} and contains a brand
+label (strong, \SI{16}{pt}), a separator, one \code{SelectableLabel} per tab added with
+\code{ui.add_enabled(tab_enabled(i), ...)}, and a button \uistr{StokesFOAM v0.1.0} that opens
+the About window.
+
+\begin{rustcode}
+fn tab_enabled(&self, index: usize) -> bool {
+    match index {
+        2 => self.mesh.case_setup_unlocked(), // Case Setup
+        3 => self.case_setup.solved,          // Run & Monitor
+        _ => true,
+    }
+}
+\end{rustcode}
+
+\code{case_setup_unlocked()} is true when an override was recorded, or the last mesh outcome has
+no failed stage and every check passed. \code{solved} becomes true when
+\code{case_writer::dict_writer::write_case} succeeds. Two paths change \code{active_tab} without
+consulting \code{tab_enabled}: convergence on Run \& Monitoring sets it to 4, and the
+Post-Processing Empty state's \ui{Go to Run \& Monitor} link sets it to 3.
+
+\code{page_heading_for_tab(0)} is \uistr{Geometry Workspace}; any other index maps to its
+\code{WORKFLOW_TABS} entry (clamped to the last). The window title is
+\uistr{StokesFOAM \textemdash{} \textless heading\textgreater}, sent every frame.
+
+\subsection{Screen dispatch and the Geometry dock layout}\label{sec:crate-app:dispatch}
+
+The central panel is an \code{if active_tab == N} chain, not a trait:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}c L@{}}
+\toprule
+Tab & Renderer \\
+\midrule
+0 & \code{DockArea::show_inside} with \code{GeometryDockViewer { app }} (\code{dock_state}
+is moved out with \code{std::mem::replace} for the call) \\
+1 & \code{render_mesh_workspace(ui, wgpu_render_state)} \\
+2 & \code{render_case_setup_wizard(ui)} \\
+3 & \code{render_run_monitoring(ui)} \\
+4 & \code{render_post_processing(ui, wgpu_render_state)} \\
+5 & label \uistr{This workflow area is built by a later epic.} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{default_dock_layout()} \src{crates/app/src/gui.rs:128} starts with \ui{3D Viewport},
+splits right at fraction 0.75 for \ui{Properties}, splits the viewport node left at 0.22 for
+\ui{Model Tree}, then below at 0.75 for \ui{Log}. \code{GeometryDockViewer} renders
+\code{render_geometry_workspace} in \ui{3D Viewport},
+\code{GeometryWorkspace::render_geometry_tree} in \ui{Model Tree}, \uistr{No selection.} in
+\ui{Properties}, and \uistr{StokesFOAM log output appears here.} in \ui{Log}.
+
+\begin{longtable}{@{}p{0.2\textwidth} p{0.75\textwidth}@{}}
+\caption{State dispatch inside each render method of gui.rs.}\label{tab:crate-app:render}\\
+\toprule
+Method & Behaviour per screen state \\
+\midrule
+\endfirsthead
+\toprule
+Method & Behaviour per screen state \\
+\midrule
+\endhead
+\code{render_geometry_workspace} &
+\emph{Empty}: empty state; button $\Rightarrow$ \code{open_import_dialog}.
+\emph{Loading}: \code{poll_import}; while running, loading state with Cancel
+$\Rightarrow$ \code{cancel_import}; repaint after \SI{100}{ms}.
+\emph{Error}: banner \code{geometry.error} (fallback \code{wsl2_unreachable("Ubuntu")}); a click
+when the label is \uistr{Retry} clears the error, returns to Empty and reopens the import dialog.
+\emph{Populated}: \code{render_populated_state}.
+Debug builds add \ui{Simulate WSL2 error (debug)}. Always ends with
+\code{render_new_project_and_recover_dialogs}. \\
+\code{render_mesh_workspace} &
+\emph{Empty}: \ui{Mesh} $\Rightarrow$ \code{start_mesh_run}.
+\emph{Loading}: \code{poll_mesh}; loading state, Cancel $\Rightarrow$ \code{cancel_mesh}.
+\emph{Error}: banner \code{mesh.error} (fallback \uistr{Mesh generation failed.} /
+\uistr{Try again.} / \uistr{Retry}); \uistr{View log} $\Rightarrow$ \code{open_mesh_log}, other
+labels clear and return to Empty.
+\emph{Populated}: \code{viewport.set_mesh} and \code{set_highlighted_cells} from the imported
+mesh, \code{viewport.ui}, hint \uistr{Click a failed check below to highlight its cells above.},
+then \code{render_populated_state}: row $\Rightarrow$ \code{toggle_highlighted_check}, fix
+$\Rightarrow$ \code{start_mesh_run}, override $\Rightarrow$
+\code{submit_override(project_dir_and_name())}. \\
+\code{render_case_setup_wizard} &
+\emph{Empty}: family chosen $\Rightarrow$ \code{start(family, &geometry.patches)}.
+\emph{Error}: red label \uistr{Could not write the case. Check the project folder is writable and try again.}
+and \ui{Retry} (back to Populated).
+\emph{Populated}: if \code{solved}, label \uistr{Case written \textemdash{} no manual dictionary edit required.};
+otherwise the wizard; Solve $\Rightarrow$ \code{write_case(&mesh.case_dir, &wizard)} (Ok sets
+\code{solved}, Err sets Error). \\
+\code{render_run_monitoring} &
+\emph{Empty}: \ui{Run} $\Rightarrow$ \code{start_solver_run}.
+\emph{Loading}: loading state, \code{poll()}.
+\emph{Error}: banner click $\Rightarrow$ Empty.
+\emph{Populated}: \code{poll()}, populated state: Stop $\Rightarrow$ \code{stop()}, history row
+$\Rightarrow$ \code{open_run_log(i)}. On \code{Converged}:
+\code{post_processing.open(&mesh.case_dir, &name)} and \code{active_tab = 4}. \\
+\code{render_post_processing} &
+Always \code{maybe_open(&mesh.case_dir, &name)} first.
+\emph{Empty}: link $\Rightarrow$ \code{active_tab = 3}.
+\emph{Loading}: loading state (never reached; see \cref{sec:crate-app:s05}).
+\emph{Error}: Retry $\Rightarrow$ \code{open} again.
+\emph{Populated}: \ui{Add Cut Plane}, \ui{Export Report\ldots}, \code{post_viewport.ui_with_response};
+a click $\Rightarrow$ \code{screen_to_ray} then \code{handle_click}; overlay; readout. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Native menu}\label{sec:crate-app:menu}
+\index{menu bar}
+
+\code{build_native_menu()} \src{crates/app/src/gui.rs:29} returns the \code{muda::Menu} and the
+custom About item. The menu is attached to the window's HWND on the first frame
+(\code{attach_native_menu_if_needed}; on non-Windows targets it only sets the flag).
+Accelerators are \code{muda} 0.13.5's predefined defaults for non-macOS targets; the \emph{Effect}
+column describes \code{muda}'s Windows backend.
+
+\begin{longtable}{@{}l l l p{0.38\textwidth}@{}}
+\caption{Native menu items.}\label{tab:crate-app:menu}\\
+\toprule
+Menu & Item & Shortcut shown & Effect \\
+\midrule
+\endfirsthead
+\toprule
+Menu & Item & Shortcut shown & Effect \\
+\midrule
+\endhead
+File & \ui{Close} & \kbd{Alt+F4} & \code{WM_CLOSE} to the window \\
+File & \ui{Quit} & --- & \code{PostQuitMessage(0)} \\
+Edit & \ui{Undo} & \kbd{Ctrl+Z} & none (no Windows handler for predefined Undo) \\
+Edit & \ui{Redo} & \kbd{Ctrl+Y} & none (no Windows handler for predefined Redo) \\
+Edit & separator & --- & --- \\
+Edit & \ui{Cut} & \kbd{Ctrl+X} & synthesised Ctrl+X key input \\
+Edit & \ui{Copy} & \kbd{Ctrl+C} & synthesised Ctrl+C \\
+Edit & \ui{Paste} & \kbd{Ctrl+V} & synthesised Ctrl+V \\
+Edit & \ui{Select All} & \kbd{Ctrl+A} & synthesised Ctrl+A \\
+View & \emph{(empty)} & --- & --- \\
+Window & \ui{Minimize} & \kbd{Ctrl+M} & \code{ShowWindow(SW_MINIMIZE)} \\
+Help & \ui{About StokesFOAM} & --- & \code{update()} matches its id $\Rightarrow$ \code{show_about} \\
+\bottomrule
+\end{longtable}
+
+Application undo is separate from the menu: \code{update()} checks
+\code{key_pressed(Key::Z) && modifiers.command} and calls \code{do_redo()} with Shift held,
+otherwise \code{do_undo()}. Nothing installs \code{muda}'s accelerator table into the message
+loop, so the menu shortcuts are display text; the keys reach \code{egui} as ordinary input.
+\kbd{Ctrl+Y} is not handled.
+
+\subsection{Window-state persistence}\label{sec:crate-app:window-state}
+\index{window state}
+
+\begin{rustcode}
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct PersistedState {
+    window_pos: Option<(f32, f32)>,
+    window_size: Option<(f32, f32)>,
+    maximized: bool,
+    active_tab: usize,
+    last_project_dir: Option<PathBuf>,
+    last_project_name: Option<String>,
+}
+const STORAGE_KEY: &str = "stokesfoam-window-state";
+\end{rustcode}
+
+Every frame \code{update()} copies the viewport's outer rectangle and maximized flag into the live
+fields. On the first frame \code{apply_pending_restore} \src{crates/app/src/gui.rs:237} sends
+\code{OuterPosition(clamped)} and \code{InnerSize(size)} if both were persisted, and
+\code{Maximized(true)} if \code{maximized}.
+
+\paragraph{Clamping rule.} Let $(x, y)$ be the remembered outer position, $(w, h)$ the remembered
+size, and $(M_x, M_y)$ the current monitor's size from \code{ViewportInfo::monitor_size}.
+\code{clamp_to_visible_display} \src{crates/app/src/gui.rs:429} returns $(x', y')$ with
+\begin{align}
+x' &= \min\bigl(\max(x, 0),\ \max(M_x - w, 0)\bigr), &
+y' &= \min\bigl(\max(y, 0),\ \max(M_y - h, 0)\bigr), \label{eq:crate-app:clamp}
+\end{align}
+so that
+\begin{equation}
+0 \le x' \le \max(M_x - w, 0), \qquad 0 \le y' \le \max(M_y - h, 0).
+\label{eq:crate-app:clamp-ineq}
+\end{equation}
+When the monitor size is unknown, $(x', y') = (x, y)$. Only one monitor, anchored at the origin,
+is considered.
+
+\begin{warningbox}[Not effective in the current build]
+Because \code{eframe}'s \code{persistence} feature is off (\cref{sec:crate-app:deps}),
+\code{cc.storage} is always \code{None} and \code{save} is never called. The defaults are always
+used, nothing is written, and --- because \code{last_project_dir}/\code{last_project_name} are
+never persisted --- the startup unclean-shutdown check of \cref{sec:crate-app:new} never has a
+project to check. The dock layout is not part of \code{PersistedState} at all.
+\end{warningbox}
+
+\subsection{Undo/redo snapshot hook}\label{sec:crate-app:undo}
+\index{undo}
+
+\begin{rustcode}
+fn with_undo_snapshot(&mut self, render: impl FnOnce(&mut Self)) {
+    let before = self.current_project_state();   // ProjectState::capture(..)
+    render(self);
+    let after = self.current_project_state();
+    if after != before {
+        self.undo.push(before);
+        if let (Some(dir), Some(name)) = (open_project_dir, open_project_name) {
+            let _ = save_json(&dir.join(format!("{name}.stokesfoam.json")), &after);
+        }
+    }
+}
+\end{rustcode}
+
+The whole central panel runs inside this hook every frame \src{crates/app/src/gui.rs:286}, so any
+change to the captured state (Geometry and Mesh Workspace fields only, \cref{sec:crate-app:project-state})
+pushes one undo entry and, with a project open, atomically rewrites the project file. The state
+is captured (cloned, including the imported mesh) twice per frame. \code{do_undo}/\code{do_redo}
+run from the keyboard handler \emph{before} the central panel, so applying a snapshot neither
+pushes an entry nor saves the project file.
+
+\subsection{Autosave}\label{sec:crate-app:autosave}
+
+\code{maybe_autosave} \src{crates/app/src/gui.rs:336} runs once per frame. With a project open
+and \code{should_autosave(last_autosave, now)} true (\SI{30}{s} elapsed), it sets
+\code{last_autosave = now}, writes the current \code{ProjectState} with
+\code{write_recovery_segment(dir, name, state, recovery_generation)} (errors ignored) and flips the
+generation (A $\leftrightarrow$ B). No thread is involved.
+
+\subsection{Project open, lock file and crash recovery}\label{sec:crate-app:recovery}
+\index{crash recovery}
+
+\begin{description}
+  \item[\code{open_project(dir, name)}] acquires \file{<dir>/<name>.stokesfoam.json.lock}
+    (error ignored), records the project and resets the autosave clock.
+  \item[New Project] When \code{geometry.project} changes from \code{None} to \code{Some} during
+    a frame, \code{render_new_project_and_recover_dialogs} calls
+    \code{open_project(default_project_dir(), name)} and immediately overwrites the bare
+    \code{Project} file written by \code{create_project_file} with the full \code{ProjectState}.
+  \item[Open Project\ldots] \code{open_existing_project} \src{crates/app/src/gui.rs:1114}: native
+    dialog with filter \uistr{StokesFOAM project} / \file{json}. It returns silently if cancelled,
+    if the name does not end in \file{.stokesfoam.json}, or if \code{load_json} fails.
+    \code{validate()} failure shows the banner \uistr{Could not open this project: the file is invalid.}
+    / \uistr{\textless problem\textgreater{} Choose a different file.} / \uistr{Retry}. Success:
+    \code{apply}, then \code{open_project(parent, name)}.
+  \item[Clean exit] \code{on_exit} releases the lock.
+  \item[Recovery] \code{handle_recover_result} \src{crates/app/src/gui.rs:1070}: \code{Discarded}
+    releases the lock; \code{Recovered} calls \code{autosave::recover::<ProjectState>}, validates
+    the state, applies it if valid, and otherwise records \uistr{the recovered state was rejected: \textless problem\textgreater}
+    (or appends \uistr{; the other segment was also rejected: \textless problem\textgreater} to an
+    existing message). Any message is shown as \uistr{Recovery was incomplete.} with a
+    \ui{Dismiss} button. Finally \code{open_project(dir, name)}.
+\end{description}
+
+\subsection{Dialogs and windows}\label{sec:crate-app:dialogs}
+
+All dialogs are \code{egui::Window}s, neither collapsible nor resizable.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L l@{}}
+\toprule
+Title & Opened by / body & Defined in \\
+\midrule
+\ui{About StokesFOAM} & menu or version button; \uistr{StokesFOAM v0.1.0}, \uistr{Theme: Dark (follows system)} (or Light), \ui{Close} & \file{gui.rs} \\
+\ui{New Project} & \ui{New Project} button; \code{render_new_project_dialog} & \file{gui.rs}, S-01 \\
+\ui{Recover Project?} & startup check; \code{render_recover_dialog} & \file{gui.rs}, S-01 \\
+\ui{Repair this mesh?} & S-01 \ui{Repair} & S-01 \\
+\ui{Name as patch} & S-01 context menu or \ui{Name selection as patch\ldots} & S-01 \\
+\ui{Override mesh-quality gate?} & S-02 \ui{Override\ldots} & S-02 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The \ui{New Project} and \ui{Open Project\ldots} buttons exist only inside the Geometry tab's
+\ui{3D Viewport} dock tab. Native (\code{rfd}) file dialogs: Import Geometry (filter
+\uistr{Geometry}: \file{stl}, \file{step}, \file{stp}), Open Project (\file{json}), Export
+Report (default name \file{<case_name>-report.txt}, filter \uistr{Text}: \file{txt}).
+
+\subsection{External processes and file actions}\label{sec:crate-app:actions}
+
+\begin{longtable}{@{}p{0.27\textwidth} p{0.68\textwidth}@{}}
+\toprule
+Method & Behaviour \\
+\midrule
+\endhead
+\code{start_mesh_run} & clones mesh, domain, refinement boxes and patches;
+\code{mesh.begin_mesh(..., || Box::new(Wsl2Bridge::new()))}; no-op without a mesh \\
+\code{start_solver_run} & history path \file{<dir>/<name>.runs.json} from
+\code{project_dir_and_name}; \code{begin_run(&mesh.case_dir, history, now_rfc3339(), Wsl2Bridge)} \\
+\code{open_mesh_log} & writes \file{<case_dir>/mesh-run.log} (the last log, sliced from the
+failing stage's marker by \code{log_from_stage}); spawns \cli{notepad <path>} on Windows \\
+\code{open_run_log(i)} & opens \code{records[i].log_path} with \cli{notepad} only if
+\code{log_path_within_case_dir} accepts it \\
+\code{export_post_processing_report} & \code{generate_report_text(name, "simpleFoam", cells, point or [0,0,0], values)},
+Save dialog, \code{write_report} (errors ignored) \\
+\code{project_dir_and_name} & \code{(default_project_dir(), project.name)}, or
+\code{(temp_dir(), "untitled")} without a project \\
+\code{simulate_wsl2_error_debug} & starts \code{StubBackend::forced_unreachable("Ubuntu")} and turns
+\code{Unreachable { distribution }} into \code{ErrorBanner::wsl2_unreachable} \\
+\bottomrule
+\end{longtable}
+
+\code{log_path_within_case_dir(log, case)} \src{crates/app/src/gui.rs:391} canonicalises both
+paths and returns the canonical log path only if it starts with the canonical case directory.
+
+\subsection{Reduced motion and helper functions}\label{sec:crate-app:helpers}
+
+\code{detect_reduced_motion()} \src{crates/app/src/gui.rs:453} calls
+\code{SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION = 0x1042, ...)} on Windows and returns
+true when the call succeeds and client-area animation is off; on other targets it returns false.
+\code{apply_reduced_motion(ctx, true)} sets \code{style.animation_time = 0.0} every frame.
+
+Other private helpers: \code{geometry_import_filter()} returns
+\code{("Geometry", ["stl", "step", "stp"])}; \code{about_dialog_version_text()} returns
+\code{"StokesFOAM v<version>"}; \code{window_title_for_tab}, \code{page_heading_for_tab}
+(\cref{sec:crate-app:tabs}).
+
+% =====================================================================
+\section{single\_instance.rs}\label{sec:crate-app:single-instance}
+\index{single instance}
+
+Two layers \src{crates/app/src/single_instance.rs}:
+\begin{enumerate}
+  \item \textbf{OS lock}: \code{SingleInstance::new(lock_name)} from the \code{single-instance}
+    crate; \code{is_single()} decides \code{is_first}. Failure to create the lock panics with
+    \uistr{failed to create single-instance lock}.
+  \item \textbf{Focus signal}: a loopback TCP socket. With $H$ the 64-bit
+    \code{DefaultHasher} digest of the lock name,
+    \begin{equation}
+      \text{port} = 49200 + \bigl(H(\text{lock\_name}) \bmod 15000\bigr) \in [49200, 64199].
+      \label{eq:crate-app:port}
+    \end{equation}
+    The first instance binds a listener on \code{127.0.0.1:port} (a failed bind leaves it
+    \code{None}); a second launch connects and writes the single byte \code{0x01}.
+\end{enumerate}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Item & Behaviour \\
+\midrule
+\code{DEFAULT_LOCK_NAME} & \code{"stokesfoam-single-instance"} \\
+\code{InstanceGuard} & \code{{ _lock, pub is_first: bool, listener: Option<TcpListener> }} \\
+\code{acquire(name)} & takes the lock; binds the listener only when first \\
+\code{signal_focus(name)} & connects and writes \code{[1u8]}; errors ignored \\
+\code{spawn_focus_listener(guard, on_signal)} & takes the listener; a thread calls \code{on_signal} once per accepted connection (after reading one byte); no-op without a listener \\
+\code{should_show_window(is_first)} & returns \code{is_first} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+% =====================================================================
+\section{project.rs}\label{sec:crate-app:project}
+
+\begin{rustcode}
+pub enum Units { Millimeters, Meters, Inches }    // Display: "mm", "m", "in"
+pub struct Project { pub name: String, pub units: Units }
+\end{rustcode}
+
+\code{Units::ALL} lists the three units; \code{to_meters} multiplies by $10^{-3}$, $1$ and
+$0.0254$ respectively. \code{name_problem(name)} \src{crates/app/src/project.rs:35} checks the
+trimmed name: empty gives \uistr{Enter a project name.}; any of the characters
+\verb!\ / : * ? " < > |!, a control character, or a trailing period gives
+
+\begin{textcode}
+Project names cannot contain \ / : * ? " < > | or end with a period. Remove those characters.
+\end{textcode}
+
+\code{create(dir, name, units)} \src{crates/app/src/project.rs:71} rejects such names
+(\code{ErrorKind::InvalidInput}) and otherwise writes the pretty-printed \code{Project} JSON to
+\file{<dir>/<trimmed name>.stokesfoam.json} with a plain, non-atomic \code{std::fs::write}.
+
+% =====================================================================
+\section{project\_state.rs}\label{sec:crate-app:project-state}
+\index{ProjectState@\texttt{ProjectState}}
+
+\code{ProjectState} is the single snapshot used for the project file, autosave segments and the
+undo stack \src{crates/app/src/project_state.rs:36}. Its JSON schema is in
+\cref{sec:file-formats:project}.
+
+\begin{rustcode}
+pub struct ProjectState { pub project: Option<Project>, pub geometry: GeometryState, pub mesh: MeshState }
+pub struct GeometryState {
+    pub imported_mesh: Option<TriangleMesh>, pub imported_file_name: Option<String>,
+    pub watertight_loop_count: usize, pub repair_report: Option<RepairReport>,
+    pub patches: PatchSet, pub domain: DomainBox, pub refinement_boxes: Vec<RefinementBox>,
+}
+pub struct MeshState { pub last_outcome: Option<MeshRunOutcome>, pub override_recorded: bool }
+\end{rustcode}
+
+\code{capture(&GeometryWorkspace, &MeshWorkspace)} clones exactly the same-named fields of the two
+screens (\code{project} from \code{geometry.project}); \code{apply} writes exactly those fields
+back and touches nothing else (screen state, dialogs, selection, case directory).
+
+\paragraph{Validation of untrusted state.} \code{validate()}
+\src{crates/app/src/project_state.rs:49} was added by commit \code{2598bf5} and is called on
+every opened project file and every recovered segment before \code{apply}. The first failing
+check is returned:
+
+\begin{longtable}{@{}c p{0.38\textwidth} p{0.52\textwidth}@{}}
+\caption{Checks made by ProjectState::validate, in order.}\label{tab:crate-app:validate}\\
+\toprule
+\# & Check & Error text \\
+\midrule
+\endfirsthead
+\toprule
+\# & Check & Error text \\
+\midrule
+\endhead
+1 & project name passes \code{name_problem} & the \code{name_problem} message \\
+2 & every patch name is an \OF{} word (first char ASCII letter or \code{_}, rest ASCII alphanumeric or \code{_}) & \uistr{patch name '\textless name\textgreater' is not a valid name (letters, digits, underscore; must not start with a digit)} \\
+3 & mesh vertices all finite & \uistr{the imported mesh contains a non-finite vertex coordinate} \\
+4 & triangle indices $<$ vertex count & \uistr{the imported mesh has a triangle referencing vertex \textless idx\textgreater, but only \textless n\textgreater{} vertices exist} \\
+5 & patch face indices $<$ triangle count & \uistr{patch '\textless name\textgreater' references face \textless idx\textgreater, but the mesh has only \textless n\textgreater{} triangles} \\
+6 & no mesh $\Rightarrow$ no patches & \uistr{patches are recorded but no mesh was imported} \\
+7 & refinement-box values finite & \uistr{a refinement box contains a non-finite value} \\
+8 & domain chord multiples finite & \uistr{the domain box contains a non-finite value} \\
+9 & every mesh-check value finite & \uistr{mesh check '\textless name\textgreater' has a non-finite measured value} \\
+\bottomrule
+\end{longtable}
+
+% =====================================================================
+\section{change\_log.rs}\label{sec:crate-app:change-log}
+
+\code{ChangeLogEntry { timestamp, kind, description, justification: Option<String> }}
+\src{crates/app/src/change_log.rs:15}. \code{append_entry(dir, name, &entry)} opens
+\file{<dir>/<name>.history.jsonl} in append/create mode and writes one compact JSON line.
+\code{now_rfc3339()} formats the current UTC time as \code{YYYY-MM-DDTHH:MM:SSZ}. With $s$ the
+whole seconds since the Unix epoch, it splits $D = \lfloor s / 86400 \rfloor$ days and
+$t = s \bmod 86400$ seconds of the day, and converts $D$ to a proleptic-Gregorian date with
+Hinnant's \code{civil_from_days} (shift $z = D + 719468$, 400-year eras of 146097 days). The only
+writer of entries is \code{MeshWorkspace::submit_override}. Format: \cref{sec:file-formats:history}.
+
+% =====================================================================
+\section{theme.rs}\label{sec:crate-app:theme}
+\index{theme tokens}
+
+\code{Tokens { paper, fill, line, mid, ink, accent }} are \code{(u8, u8, u8)} triples
+\src{crates/app/src/theme.rs:8}. \Cref{tab:crate-app:tokens} shows both token sets.
+
+\newcommand{\sfAppSwatch}[3]{\tikz[baseline=-0.6ex]\draw[black!40,fill={rgb,255:red,#1;green,#2;blue,#3}] (0,-1.3mm) rectangle (7mm,1.7mm);}
+
+\begin{table}[htbp]
+\centering
+\caption{Theme tokens. The last column names what egui\_visuals applies each token to.}
+\label{tab:crate-app:tokens}
+\small
+\begin{tabularx}{\textwidth}{@{}l c l c l L@{}}
+\toprule
+Token & \multicolumn{2}{c}{\code{DARK}} & \multicolumn{2}{c}{\code{LIGHT}} & Applied to \\
+\midrule
+\code{paper}  & \sfAppSwatch{21}{23}{26}    & \texttt{\#15171A} & \sfAppSwatch{241}{243}{244} & \texttt{\#F1F3F4} & not applied \\
+\code{fill}   & \sfAppSwatch{32}{35}{39}    & \texttt{\#202327} & \sfAppSwatch{255}{255}{255} & \texttt{\#FFFFFF} & \code{panel_fill}, \code{window_fill}, non-interactive \code{bg_fill} \\
+\code{line}   & \sfAppSwatch{111}{119}{126} & \texttt{\#6F777E} & \sfAppSwatch{123}{131}{138} & \texttt{\#7B838A} & \code{bg_stroke} of every widget state \\
+\code{mid}    & \sfAppSwatch{155}{163}{170} & \texttt{\#9BA3AA} & \sfAppSwatch{91}{99}{104}   & \texttt{\#5B6368} & inactive \code{fg_stroke} \\
+\code{ink}    & \sfAppSwatch{230}{232}{234} & \texttt{\#E6E8EA} & \sfAppSwatch{27}{30}{33}    & \texttt{\#1B1E21} & non-interactive \code{fg_stroke} \\
+\code{accent} & \sfAppSwatch{79}{168}{216}  & \texttt{\#4FA8D8} & \sfAppSwatch{30}{111}{163}  & \texttt{\#1E6FA3} & hyperlinks, selection fill/stroke, active \code{fg_stroke} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Contrast.} \code{contrast_ratio(a, b)} \src{crates/app/src/theme.rs:84} implements
+WCAG 2.x. For an 8-bit channel $c$, let $c_s = c/255$ and
+\begin{equation}
+  c_\ell = \begin{cases} c_s / 12.92, & c_s \le 0.03928,\\ \bigl((c_s + 0.055)/1.055\bigr)^{2.4}, & \text{otherwise,}\end{cases}
+  \qquad L = 0.2126\,R_\ell + 0.7152\,G_\ell + 0.0722\,B_\ell,
+  \label{eq:crate-app:luminance}
+\end{equation}
+\begin{equation}
+  \mathrm{CR}(a, b) = \frac{\max(L_a, L_b) + 0.05}{\min(L_a, L_b) + 0.05} \ge 1.
+  \label{eq:crate-app:contrast}
+\end{equation}
+Evaluating \cref{eq:crate-app:contrast} against \code{fill} (the colour \code{egui_visuals}
+paints panels with) gives, for DARK / LIGHT: \code{ink} 12.84 / 16.74, \code{line} 3.47 / 3.85,
+\code{accent} 5.95 / 5.44 (computed for this manual from the token values). The unit test
+\code{test_contrast_ratios} asserts $\ge 4.5$ for \code{ink} and $\ge 3$ for \code{line} and
+\code{accent}.
+
+\code{Mode::follow_system()} uses \code{dark_light::detect()} on Windows (Dark if it reports
+Dark, else Light) and returns Dark elsewhere. \code{egui_visuals(tokens, mode)} starts from
+\code{Visuals::dark()}/\code{light()} and overrides the fields listed in
+\cref{tab:crate-app:tokens}. The theme is applied once at startup. Several widgets still use the
+literal error red \code{Color32::from_rgb(0xC0, 0x40, 0x40)}.
+
+% =====================================================================
+\section{viewport.rs}\label{sec:crate-app:viewport}
+\index{viewport}\index{OrbitCamera@\texttt{OrbitCamera}}
+
+\subsection{GPU pipeline}
+
+\begin{itemize}
+  \item \code{Vertex} (28 bytes): \code{position: [f32; 3]} (offset 0, location 0),
+    \code{normal: [f32; 3]} (offset 12, location 1), \code{highlighted: f32} (offset 24,
+    location 2).
+  \item \code{CameraUniform { view_proj: [[f32; 4]; 4] }} at group 0, binding 0, vertex stage.
+  \item Pipeline \code{mesh_viewport_pipeline}: triangle list, no culling, \emph{no depth
+    attachment} (triangles draw in submission order), \code{BlendState::REPLACE}, target format
+    from the \code{egui-wgpu} render state.
+  \item \code{build_vertex_data} emits three vertices per triangle (non-indexed) with the flat
+    normal $\unitvec{n} = \frac{(\vect{b}-\vect{a}) \times (\vect{c}-\vect{a})}{\norm{(\vect{b}-\vect{a}) \times (\vect{c}-\vect{a})}}$
+    (zero vector if degenerate) and $h = 1$ for highlighted triangle indices, else 0.
+  \item \code{GpuResources} is inserted once into \code{egui_wgpu::CallbackResources}, keyed by
+    its type. \code{prepare} writes the camera uniform every frame and recreates the vertex
+    buffer only when the callback carries new vertex data; \code{paint} draws
+    \code{0..vertex_count}.
+\end{itemize}
+
+\subsection{Lighting}
+
+The WGSL fragment shader \src{crates/app/src/viewport.rs:58} computes, with interpolated normal
+$\vect{n}$ and highlight flag $h$:
+\begin{align}
+  \unitvec{l} &= \frac{(0.4,\ 0.8,\ 0.5)}{\norm{(0.4,\ 0.8,\ 0.5)}}, &
+  b &= \max\!\left(\frac{\vect{n}}{\norm{\vect{n}}} \cdot \unitvec{l},\ 0.15\right), \label{eq:crate-app:light}\\
+  \vect{c}_\text{base} &= \begin{cases}(0.85,\ 0.25,\ 0.20), & h > 0.5,\\ (0.55,\ 0.58,\ 0.62), & \text{otherwise,}\end{cases} &
+  \text{colour} &= (b\,\vect{c}_\text{base},\ 1). \notag
+\end{align}
+This is Lambertian diffuse with an ambient floor of 0.15 and one fixed directional light;
+$\unitvec{l}$ is in world space (normals are not transformed).
+
+\subsection{Orbit camera}
+
+\code{OrbitCamera { yaw, pitch, distance, pivot }} \src{crates/app/src/viewport.rs:192}
+holds yaw $\theta$, pitch $\varphi$, distance $d$ and pivot $\vect{p}$, with default $\theta = 0.6$, $\varphi = 0.5$, $d = 5$,
+$\vect{p} = \vect{0}$. Controls (\code{orbit}, \code{zoom}), with $(\Delta x, \Delta y)$ the drag
+delta in pixels and $s$ the vertical smooth-scroll delta:
+\begin{equation}
+  \theta \leftarrow \theta - 0.01\,\Delta x, \qquad
+  \varphi \leftarrow \operatorname{clamp}(\varphi + 0.01\,\Delta y,\ -1.5,\ 1.5), \qquad
+  d \leftarrow \max\bigl(d\,(1 - 0.002\,s),\ 0.01\bigr).
+  \label{eq:crate-app:orbit}
+\end{equation}
+
+\paragraph{Eye position.} Spherical to Cartesian about the pivot (\code{eye()}):
+\begin{equation}
+  \vect{e} = \vect{p} + d\,\bigl(\cos\varphi \sin\theta,\ \sin\varphi,\ \cos\varphi \cos\theta\bigr).
+  \label{eq:crate-app:eye}
+\end{equation}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=1.6,>=Stealth]
+  \coordinate (P) at (0,0);
+  \draw[->,black!60] (P) -- (2.0,0) node[right,font=\scriptsize]{$+x$};
+  \draw[->,black!60] (P) -- (0,1.6) node[above,font=\scriptsize]{$+y$ (up)};
+  \draw[->,black!60] (P) -- (-1.0,-0.8) node[below left,font=\scriptsize]{$+z$};
+  \coordinate (E) at (1.15,1.0);
+  \coordinate (F) at (1.15,-0.25);
+  \draw[sfdash,-] (E) -- (F);
+  \draw[sfdash,-] (P) -- (F);
+  \draw[very thick,sfAccent,->] (P) -- (E) node[above right,font=\scriptsize]{$\vect{e}$};
+  \fill (P) circle (0.8pt) node[below left,font=\scriptsize]{$\vect{p}$};
+  \node[font=\scriptsize] at (0.75,0.62) {$d$};
+  \draw[black!70] (0.45,-0.1) arc[start angle=-12,end angle=40,radius=0.45];
+  \node[font=\scriptsize] at (0.62,0.12) {$\varphi$};
+  \draw[black!70] (-0.35,-0.28) arc[start angle=220,end angle=345,radius=0.45];
+  \node[font=\scriptsize] at (0.05,-0.55) {$\theta$};
+  \node[sfnote,right] at (1.3,-0.3) {$\theta$ measured from $+z$ toward $+x$;\\$\varphi$ elevation above the $xz$ plane};
+\end{tikzpicture}
+\caption{Orbit-camera geometry of eq. (eye position): yaw about the up axis, pitch above the ground plane.}
+\label{fig:crate-app:orbit}
+\end{figure}
+
+\paragraph{View matrix.} \code{glam::Mat4::look_at_rh(e, p, Y)} with $\vect{u}_0 = (0,1,0)$:
+\begin{equation}
+  \unitvec{f} = \frac{\vect{p} - \vect{e}}{\norm{\vect{p} - \vect{e}}},\quad
+  \unitvec{s} = \frac{\unitvec{f} \times \vect{u}_0}{\norm{\unitvec{f} \times \vect{u}_0}},\quad
+  \unitvec{u} = \unitvec{s} \times \unitvec{f},\qquad
+  V = \begin{pmatrix}
+    s_x & s_y & s_z & -\unitvec{s}\cdot\vect{e}\\
+    u_x & u_y & u_z & -\unitvec{u}\cdot\vect{e}\\
+    -f_x & -f_y & -f_z & \unitvec{f}\cdot\vect{e}\\
+    0 & 0 & 0 & 1
+  \end{pmatrix}.
+  \label{eq:crate-app:view}
+\end{equation}
+
+\paragraph{Projection matrix.} \code{Mat4::perspective_rh(45.0_f32.to_radians(), a, 0.01, 1000.0)} with vertical
+field of view $\alpha = 45^\circ$, aspect $a = \max(\text{aspect}, 0.01)$, near $n = 0.01$ and far
+$f = 1000$ (right-handed, depth mapped to $[0, 1]$):
+\begin{equation}
+  g = \frac{1}{\tan(\alpha/2)},\quad r = \frac{f}{n - f},\qquad
+  P = \begin{pmatrix}
+    g/a & 0 & 0 & 0\\
+    0 & g & 0 & 0\\
+    0 & 0 & r & r\,n\\
+    0 & 0 & -1 & 0
+  \end{pmatrix},\qquad
+  M = P\,V.
+  \label{eq:crate-app:proj}
+\end{equation}
+$M$ is what \code{view_proj(aspect)} returns and what the vertex shader multiplies by
+(\code{clip_position = view_proj * vec4(position, 1)}).
+
+\paragraph{Screen-to-ray unprojection.} \code{screen_to_ray(pos, rect)}
+\src{crates/app/src/viewport.rs:246}. Let the rectangle have left/top $(\ell, t)$, width $W$
+and height $H$, and the click be at $(s_x, s_y)$:
+\begin{gather}
+  a = \frac{W}{\max(H, 1)},\qquad
+  x_\text{ndc} = 2\,\frac{s_x - \ell}{\max(W, 1)} - 1,\qquad
+  y_\text{ndc} = 1 - 2\,\frac{s_y - t}{\max(H, 1)}, \label{eq:crate-app:ndc}\\
+  \vect{q}_\pm = M^{-1} (x_\text{ndc},\ y_\text{ndc},\ \pm 1,\ 1)^{\mathsf T},\qquad
+  \vect{w}_\pm = \frac{(q_{\pm,x}, q_{\pm,y}, q_{\pm,z})}{q_{\pm,w}}, \label{eq:crate-app:unproject}\\
+  \text{origin} = \vect{e},\qquad
+  \text{direction} = \frac{\vect{w}_+ - \vect{w}_-}{\norm{\vect{w}_+ - \vect{w}_-}}. \label{eq:crate-app:ray}
+\end{gather}
+The code unprojects depth $\pm 1$ although \code{perspective_rh} maps depth to $[0, 1]$; both
+points still lie on the line through the eye and the clicked pixel ($z_\text{ndc} = -1$ lands at
+view depth $\approx n/2$, in front of the eye), so the normalised direction is that of the pixel's
+eye ray. Post-Processing intersects this ray with its analytic cut plane, never with triangles.
+
+\subsection{MeshViewport}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Method & Behaviour \\
+\midrule
+\code{new()} / \code{Default} & default camera, no vertex data, not dirty \\
+\code{set_mesh(&mesh)} & rebuild vertex data without highlight; $\vect{p} \leftarrow$ bounding-box centre; $d \leftarrow \max(2 \max_i \text{extent}_i,\ 1)$; mark dirty \\
+\code{set_highlighted_cells(&mesh, cells)} & rebuild vertex data with those triangles highlighted; mark dirty \\
+\code{screen_to_ray(pos, rect)} & passthrough to the camera \\
+\code{ui(ui, rs)} & \code{ui_with_response} with the response discarded \\
+\code{ui_with_response(ui, rs)} & allocate \code{available_width} $\times$ \SI{280}{px} with click-and-drag sense; drag $\Rightarrow$ \code{orbit}; hovered scroll $\Rightarrow$ \code{zoom}; without a render state draw a grey rectangle with \uistr{3D viewport (no GPU render state)}; otherwise register the paint callback \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{gui.rs} calls \code{set_mesh} and \code{set_highlighted_cells} every frame the Mesh
+Workspace Populated state renders, so the vertex buffer is re-uploaded and the camera's pivot and
+distance are reset every such frame.
+
+% =====================================================================
+\section{Screens}\label{sec:crate-app:screens}
+
+Each screen is a plain state struct plus \code{render_*} functions called by both \file{gui.rs}
+and the tests. S-01, S-02, S-04 and S-05 use \code{ScreenState { Loading, Empty, Error, Populated }};
+S-03 uses \code{{ Empty, Error, Populated }}. Every \code{Default} starts in Empty.
+
+\subsection{S-01 geometry\_workspace.rs}\label{sec:crate-app:s01}
+
+Free items \src{crates/app/src/screens/geometry_workspace.rs}: \code{RETRY_LABEL = "Retry"};
+\code{MIN_WINDOW_SIZE = (1024.0, 768.0)}; \code{format_count} (thousands separators);
+\code{ImportOutcome { file_name, result: Result<(TriangleMesh, usize), StlError> }};
+\code{PreviewTransform} (\code{fit}, \code{to_screen}, \code{to_model}: XY top-down, uniform
+scale, $y$ flipped); \code{RecoverChoice { Recovered, Discarded }}; stable ids
+\code{new_project_name_field_id()}, \code{new_project_open_button_id()},
+\code{recover_button_id()}.
+
+\code{GeometryWorkspace} public fields (default in brackets): \code{state} [Empty],
+\code{new_project_dialog_open}, \code{new_project_name}, \code{new_project_name_error},
+\code{new_project_focus_name_field}, \code{recover_dialog_open},
+\code{recover_needs_initial_focus} [true], \code{recover_result}, \code{error},
+\code{import_started_at}, \code{new_project_units} [Millimeters], \code{project},
+\code{imported_mesh}, \code{imported_file_name}, \code{watertight_loop_count} [0],
+\code{repair_report}, \code{pending_import}, \code{import_cancelled}, \code{repair_confirm_open},
+\code{repair_confirm_needs_initial_focus} [true], \code{pending_repair},
+\code{repair_started_at}, \code{selected_faces}, \code{preview_transform},
+\code{preview_drag_start}, \code{patches}, \code{patch_naming_dialog_open},
+\code{new_patch_name}, \code{domain} [upstream 10, downstream 20 chords],
+\code{refinement_boxes}.
+
+\begin{longtable}{@{}p{0.32\textwidth} p{0.63\textwidth}@{}}
+\toprule
+Method & Behaviour \\
+\midrule
+\endhead
+\code{validate_new_project_name} & \code{project::name_problem} \\
+\code{submit_new_project} & invalid: set error and focus flag, false; valid: close dialog, true \\
+\code{create_project_file(dir)} & \code{project::create} then set \code{project} \\
+\code{length_units} & the project's unit, or \code{None} \\
+\code{unsupported_format_error} & banner, \cref{sec:crate-app:banner} \\
+\code{begin_import(path)} & non-\file{.stl} $\Rightarrow$ Error; else thread: \code{parse_cancelable} + \code{open_edge_loops}; Loading \\
+\code{poll_import} / \code{cancel_import} & apply result / set cancel flag and return to Empty \\
+\code{import_from_path} & blocking import (headless, tests) \\
+\code{repair}, \code{begin_repair}, \code{poll_repair} & synchronous / background repair \\
+\code{select_face(face, add)} & replace or extend the selection \\
+\code{box_select_screen(a, b)} & \code{faces_in_box(mesh, 0, 1, min, max)} via \code{preview_transform} \\
+\code{name_selected_as_patch(name)} & \code{patches.name_patch}, clear selection \\
+\code{domain_dimensions}, \code{domain_dimensions_meters} & chord multiples times bounding-box $x$ extent (raw / in metres) \\
+\code{geometry_tree_lines}, \code{refinement_box_labels}, \code{render_geometry_tree} & Model Tree text \\
+\code{add_refinement_box} & push \code{RefinementBox::around_mesh} \\
+\code{progress_visibility(t)} & $(t \ge \SI{1}{s},\ t \ge \SI{10}{s})$ = (spinner, Cancel) \\
+\code{empty_state_text}, \code{empty_state_button_label} & \uistr{No geometry imported yet.}, \uistr{Import Geometry\ldots} \\
+\code{render_loading_state}, \code{render_empty_state} & as named \\
+\code{render_new_project_dialog} & name field, error, units, \ui{Create}/\ui{Cancel}/Escape; I/O failure text \uistr{Could not create the project file (\textless e\textgreater). Choose a different name.} \\
+\code{default_project_dir} & \code{dirs::document_dir()}, else the temp directory \\
+\code{render_recover_dialog} & \uistr{An unclean shutdown was detected.}, \ui{Recover} (initial focus), \ui{Discard}; Escape $\Rightarrow$ Recovered \\
+\code{render_populated_state}, \code{render_preview} & populated content; preview draws edges up to \num{20000} triangles, sampled centroids above \\
+\bottomrule
+\end{longtable}
+
+\subsection{S-02 mesh\_workspace.rs}\label{sec:crate-app:s02}
+
+Constants \code{VIEW_LOG_LABEL = "View log"}, \code{DEFAULT_DISTRIBUTION = "Ubuntu"}. Fields:
+\code{state}, \code{error}, \code{mesh_started_at}, private \code{pending_mesh} and
+\code{mesh_cancelled}, \code{last_outcome}, \code{highlighted_check}, \code{override_recorded},
+\code{override_dialog_open}, \code{override_justification}, \code{override_needs_initial_focus},
+\code{override_validation_error}, \code{case_dir} (default \file{stokesfoam-case} under the
+system temp directory). \code{PopulatedAction { row_clicked, apply_fix, override_submitted }}.
+
+\begin{longtable}{@{}p{0.3\textwidth} p{0.65\textwidth}@{}}
+\toprule
+Method & Behaviour \\
+\midrule
+\endhead
+\code{begin_mesh(...)} & \code{meshing::case_writer::write_case(case_dir, ...)}; then clear override and highlight, thread runs \code{run_mesh_sequence(backend, "Ubuntu", case_dir, cancelled)}; Loading \\
+\code{poll_mesh}, \code{cancel_mesh} & apply outcome / cancel to Empty \\
+\code{case_setup_unlocked} & override recorded, or no failed stage and all checks passed \\
+\code{checks}, \code{toggle_highlighted_check(i)} & check list; select/deselect, returns failed cells \\
+\code{submit_override(dir, name)} & empty justification $\Rightarrow$ \uistr{Enter a one-line justification before overriding.}; else append \code{mesh_quality_override} entry, set \code{override_recorded} \\
+\code{render_empty_state} & \uistr{No mesh generated yet.} + \ui{Mesh} \\
+\code{render_loading_state} & \uistr{Generating mesh\ldots}, spinner, \ui{Cancel} from \SI{10}{s} \\
+\code{render_populated_state} & Check/Value/Limit/Status grid, \ui{Suggested Fix} + \ui{Apply and Re-mesh}, \ui{Override\ldots} or \uistr{Case Setup is unlocked.}, override window with \ui{Override and Solve} \\
+\bottomrule
+\end{longtable}
+
+\subsection{S-03 case\_setup\_wizard.rs}\label{sec:crate-app:s03}
+
+\code{WizardStep { PatchRoles, BoundaryConditions, Numerics, Review }}. Fields: \code{state},
+\code{wizard: WizardState}, \code{step_index}, \code{step_error: Option<FieldError>},
+\code{needs_focus}, \code{case_dir} (unused by \file{gui.rs}, which passes \code{mesh.case_dir}),
+\code{solved}. \code{inlet_velocity_field_id()}.
+
+\code{render_empty_state} returns \code{SteadyIncompressibleRans} when the one family
+(\uistr{Steady incompressible RANS (simpleFoam)}) or \ui{Start} is clicked. \code{start} seeds one
+unassigned role per patch. \code{render_populated_state} shows
+\uistr{Step \textless n\textgreater{} of 4 \textperiodcentered{} \textless step\textgreater{} \textperiodcentered{} \textless family\textgreater},
+the step, and Back/Next; it returns true when \ui{Solve} is clicked with
+\code{wizard.all_errors()} empty. Next is blocked by the first unassigned patch
+(\uistr{Patch '\textless name\textgreater' has no boundary-condition role assigned.}) or a
+missing inlet velocity (\uistr{Inlet velocity is required. Enter a value in m/s.}); only the
+latter is rendered next to its field.
+
+\subsection{S-04 run\_monitoring.rs}\label{sec:crate-app:s04}
+
+\code{RunMonitoringEvent { None, Converged }};
+\code{PopulatedAction { stop_clicked, history_row_clicked }}. Fields: \code{state},
+\code{error}, \code{run_started_at}, private \code{session}, \code{history: RunHistory}, private
+\code{current_run_id}, \code{case_dir}, private \code{history_path} (default
+\file{stokesfoam.runs.json} in the temp directory). Run ids are \code{run-<n>-<pid>}.
+
+\begin{longtable}{@{}p{0.25\textwidth} p{0.7\textwidth}@{}}
+\toprule
+Method & Behaviour \\
+\midrule
+\endhead
+\code{begin_run} & load history if readable; \code{RunSession::start("Ubuntu", case_dir, backend)}; Ok: push a \code{Running}/\code{Interactive} record, save, Loading; Err: \code{solver_stopped_unexpectedly()}, Error \\
+\code{poll} & Progress $\Rightarrow$ Populated once a sample exists; Converged $\Rightarrow$ finish (Converged), returns \code{Converged}; FinishedNotConverged $\Rightarrow$ finish (Finished); Failed $\Rightarrow$ banner, Error, finish (Failed) \\
+\code{stop} & cancel the session, finish (Stopped) \\
+\code{samples} & residual samples \\
+render methods & \uistr{No run started yet.} + \ui{Run}; \uistr{Starting solver\ldots}; residual plot (one line per field), \ui{Stop}, \ui{Run History} grid \\
+\bottomrule
+\end{longtable}
+
+The private \code{finish_run} writes the session log to \file{<case_dir>/<run_id>.log} and updates
+the record's status and log path.
+
+\subsection{S-05 post\_processing.rs}\label{sec:crate-app:s05}
+
+Added by Epic jNF7Dy7 (PR \#17, merged into \file{develop}). Fields:
+\code{state}, \code{error}, \code{case_dir}, \code{case_name}, \code{poly_mesh}, \code{fields},
+\code{cut_plane}, \code{picked_point}, private \code{picked_screen_pos}.
+
+\begin{longtable}{@{}p{0.27\textwidth} p{0.68\textwidth}@{}}
+\toprule
+Item & Behaviour \\
+\midrule
+\endhead
+\code{maybe_open} & no-op if the case dir is unchanged and not Empty; Empty without further reads unless the latest numeric time directory is $> 0$; else \code{open} \\
+\code{open} & clear plane and pick; \code{find_latest_time_dir} $\to$ \code{read_result_fields} $\to$ \code{load_poly_mesh}; any failure $\Rightarrow$ incomplete banner, Error \\
+\code{add_cut_plane} & $z$-normal plane through the bounding-box centre of the cell centres \\
+\code{handle_click} & \code{ray_plane_intersection} with the plane; store point and screen position \\
+\code{picked_field_values} & \code{nearest_cell} then each field's value, formatted \\
+\code{cell_count} & number of cell centres \\
+\code{format_field_value} & scalar \code{{:.1}}; vector \code{({:.1}, {:.1}, {:.1})} \\
+render methods & \uistr{No converged run to inspect yet.} + \ui{Go to Run \& Monitor}; \uistr{Loading fields\ldots}; error banner; translucent strip overlay and a \SI{5}{px} yellow dot; \uistr{Case: \textless name\textgreater, simpleFoam, \textless n\textgreater{} cells.} \\
+\bottomrule
+\end{longtable}
+
+Nothing sets \code{state = Loading}; \code{open} is synchronous.
+
+% =====================================================================
+\section{widgets/error\_banner.rs}\label{sec:crate-app:banner}
+\index{ErrorBanner@\texttt{ErrorBanner}}
+
+\code{ErrorBanner { problem, next_action, action_label }}
+\src{crates/app/src/widgets/error_banner.rs:5}. \code{display_text()} is
+\code{"{problem} {next_action}"}; \code{ui()} draws \code{problem} in red, \code{next_action}
+plainly, and one button labelled \code{action_label}, returning its response.
+
+\begin{longtable}{@{}p{0.22\textwidth} p{0.33\textwidth} p{0.27\textwidth} p{0.1\textwidth}@{}}
+\caption{Every error banner the app constructs.}\label{tab:crate-app:banners}\\
+\toprule
+Constructor / site & Problem & Next action & Button \\
+\midrule
+\endfirsthead
+\toprule
+Constructor / site & Problem & Next action & Button \\
+\midrule
+\endhead
+\code{new(p, n, a)} & \textit{p} & \textit{n} & \textit{a} \\
+\code{wsl2_unreachable(d)} & \uistr{WSL2 distribution '\textless d\textgreater' was not found.} & \uistr{Open Settings \textgreater{} OpenFOAM to choose a distribution.} & \uistr{Open Settings \textgreater{} OpenFOAM} \\
+\code{solver_stopped_unexpectedly()} & \uistr{The solver process stopped unexpectedly: WSL2 distribution became unreachable.} & \uistr{Open Settings \textgreater{} OpenFOAM to check the distribution.} & \uistr{Retry} \\
+\code{unsupported_format_error()} (S-01) & \uistr{Could not import this file: unsupported format.} & \uistr{Choose an STL file.} & \uistr{Retry} \\
+\code{incomplete_error_banner()} (S-05, private) & \uistr{Could not read the result fields: the time directory is incomplete.} & \uistr{Wait for the run to finish writing, then retry.} & \uistr{Retry} \\
+\code{failure_banner(stage)} (S-02, private) & \uistr{Mesh generation failed: \textless program\textgreater{} exited with an error.} & \uistr{See the log for the failing stage.} & \uistr{View log} \\
+S-01 import thread died & \uistr{Could not import this file: the import stopped unexpectedly.} & \uistr{Try the import again.} & \uistr{Retry} \\
+S-01 parse error & \uistr{Could not import this file: the STL data is unreadable (\textless StlError\textgreater).} & \uistr{Choose a valid STL file.} & \uistr{Retry} \\
+S-01 repair thread died & \uistr{Could not repair this mesh: the repair stopped unexpectedly.} & \uistr{Re-import the file and try repairing again.} & \uistr{Retry} \\
+S-02 case write failed & \uistr{Could not start meshing: the case files could not be written.} & \uistr{\textless io error\textgreater{} Check the project folder is writable and try again.} & \uistr{Retry} \\
+S-02 mesh thread died & \uistr{Mesh generation failed: the run stopped unexpectedly.} & \uistr{Try meshing again.} & \uistr{Retry} \\
+\file{gui.rs} mesh fallback & \uistr{Mesh generation failed.} & \uistr{Try again.} & \uistr{Retry} \\
+\file{gui.rs} invalid project & \uistr{Could not open this project: the file is invalid.} & \uistr{\textless problem\textgreater{} Choose a different file.} & \uistr{Retry} \\
+\file{gui.rs} recovery & \uistr{Recovery was incomplete.} & the unrecoverable message & \uistr{Dismiss} \\
+\bottomrule
+\end{longtable}
+
+\code{<program>} is \code{blockMesh}, \code{snappyHexMesh} or \code{checkMesh}; \code{StlError}
+displays as \uistr{I/O error: \ldots}, \uistr{malformed STL: \ldots} or \uistr{import was cancelled}.
+The \ui{Open Settings > OpenFOAM} button has no handler (no Settings screen exists).
+
+% =====================================================================
+\section{test\_support.rs}\label{sec:crate-app:test-support}
+
+All switches are compiled only under \code{cfg(debug_assertions)}
+\src{crates/app/src/test_support.rs}; release builds return the disabled values.
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}L l L l@{}}
+\toprule
+Item & Variable & Debug parsing & Release \\
+\midrule
+\code{TestSwitches::from_env().fault} & \code{STOKESFOAM_TEST_FAULT} & true for \code{1} or case-insensitive \code{true} & false \\
+\code{TestSwitches::from_env().latency_ms} & \code{STOKESFOAM_TEST_LATENCY_MS} & parsed \code{u64}, else 0 & 0 \\
+\code{test_project_dir()} & \code{STOKESFOAM_TEST_PROJECT_DIR} & the value as a path & \code{None} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{warningbox}[Unused]
+A repository-wide search finds no caller of these functions outside \file{test_support.rs}, so
+setting the variables has no effect. Other debug-only behaviour: the
+\ui{Simulate WSL2 error (debug)} button (\cref{sec:crate-app:actions}). The hidden
+\cli{--stub-backend} flag and \cli{self-check-logging} subcommand are present in every build.
+\end{warningbox}
+
+% =====================================================================
+\section{Tests}\label{sec:crate-app:tests}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Location & What is tested \\
+\midrule
+\file{src/gui.rs} & log-path containment, About text, unique titles, one heading, \code{PersistedState} round-trip and clamping, standard menus and predefined Edit roles, undo/redo through the hook, reduced motion on/off, single-instance invariant, import filter \\
+\file{src/single_instance.rs} & second acquire is not first; focus signal reaches the listener \\
+\file{src/project.rs} & file round-trip; traversal names rejected; unit conversion \\
+\file{src/project_state.rs} & save/load and capture/apply round-trips; six \code{validate} cases \\
+\file{src/change_log.rs} & known dates; timestamp shape; append is additive \\
+\file{src/theme.rs} & contrast thresholds for tokens and rendered visuals \\
+\file{src/viewport.rs} & orbit clamp; zoom positive; centre ray hits pivot; highlight flags \\
+\file{src/widgets/error_banner.rs} & WSL2 text; exact solver-stopped text \\
+\file{src/screens/*.rs} & 21 (S-01), 8 (S-02), 4 (S-03), 4 (S-04), 5 (S-05) unit tests \\
+\file{tests/geometry_workspace.rs} & 9 \code{egui::Context}-level tests (states, focus, form validation, progress, \num{1000000}-triangle import, minimum size) \\
+\file{tests/cli.rs} & 6 \code{assert_cmd} tests, \cref{sec:cli-reference:tests} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+% =====================================================================
+\section{Notes and discrepancies}\label{sec:crate-app:notes}
+
+Differences from \file{docs/architecture.md} and other observations:
+\begin{enumerate}
+  \item \textbf{Window state is not persisted} (\cref{sec:crate-app:window-state}), although
+    architecture.md \S6 says it is. The startup crash-recovery check therefore cannot trigger.
+  \item \textbf{Case directory.} architecture.md \S3 says the case is written under
+    \file{<project-dir>/case/}. Every screen's \code{case_dir} defaults to
+    \file{stokesfoam-case} in the system temp directory and \file{gui.rs} never changes it.
+  \item \textbf{Menu.} The View menu is empty; Edit \ui{Undo}/\ui{Redo} menu clicks do nothing on
+    Windows; Redo displays \kbd{Ctrl+Y} while the app binds \kbd{Ctrl+Shift+Z}.
+  \item \textbf{CLI table stale.} architecture.md \S4 still describes \cli{run-script} as
+    ``wired only \ldots{} exit 1''; it is implemented (\cref{ch:cli-reference}).
+  \item \textbf{Dispatch.} architecture.md \S6 mentions tabs 0 and 1 only; tabs 0--4 are wired.
+  \item \textbf{Shared GPU buffer.} \code{GpuResources} is keyed by type in
+    \code{CallbackResources}, so both \code{MeshViewport} instances share one vertex buffer; and
+    \code{post_viewport.set_mesh} is never called, so the Post-Processing view draws whatever the
+    Mesh Workspace last uploaded.
+  \item \textbf{Project-relative paths.} \code{project_dir_and_name} always uses Documents, so for
+    a project opened from another folder the change log and run history land in Documents while
+    the project file, lock and recovery segments use the opened folder.
+  \item \textbf{Undo coverage} is limited to S-01/S-02 fields.
+  \item \textbf{test\_support} switches are unused.
+  \item \textbf{Paths given to \OF.} \cli{-case} receives the Windows path string; no WSL path
+    translation happens in this crate or in \crate{wsl2-bridge}.
+\end{enumerate}
+
+% =====================================================================
+\section{Coverage}\label{sec:crate-app:coverage}
+
+\begin{longtable}{@{}p{0.27\textwidth} p{0.5\textwidth} p{0.17\textwidth}@{}}
+\caption{Source files and public items of the app crate.}\label{tab:crate-app:coverage}\\
+\toprule
+File & \code{pub} items & Section \\
+\midrule
+\endfirsthead
+\toprule
+File & \code{pub} items & Section \\
+\midrule
+\endhead
+\file{Cargo.toml} & --- & \ref{sec:crate-app:deps} \\
+\file{src/main.rs} & (\code{fn main}, private) & \ref{sec:crate-app:startup} \\
+\file{src/lib.rs} & \code{pub mod} change\_log, cli, gui, logging, project, project\_state, screens, single\_instance, test\_support, theme, viewport, widgets & \ref{sec:crate-app:layout} \\
+\file{src/cli.rs} & \code{Cli}, \code{Command}, \code{EXIT_SUCCESS}, \code{EXIT_OPERATIONAL_FAILURE}, \code{EXIT_INVALID_INVOCATION}, \code{run_script}, \code{parse} & \ref{sec:crate-app:cli} \\
+\file{src/logging.rs} & \code{init} & \ref{sec:crate-app:logging} \\
+\file{src/gui.rs} & \code{run} & \ref{sec:crate-app:gui} \\
+\file{src/single_instance.rs} & \code{InstanceGuard} (\code{is_first}), \code{DEFAULT_LOCK_NAME}, \code{acquire}, \code{signal_focus}, \code{spawn_focus_listener}, \code{should_show_window} & \ref{sec:crate-app:single-instance} \\
+\file{src/project.rs} & \code{Units} (\code{ALL}, \code{to_meters}, \code{Display}), \code{name_problem}, \code{Project}, \code{create} & \ref{sec:crate-app:project} \\
+\file{src/project_state.rs} & \code{GeometryState}, \code{MeshState}, \code{ProjectState} (\code{validate}, \code{capture}, \code{apply}) & \ref{sec:crate-app:project-state} \\
+\file{src/change_log.rs} & \code{ChangeLogEntry}, \code{now_rfc3339}, \code{append_entry} & \ref{sec:crate-app:change-log} \\
+\file{src/theme.rs} & \code{Rgb}, \code{Tokens}, \code{DARK}, \code{LIGHT}, \code{Mode} (\code{follow_system}, \code{tokens}), \code{contrast_ratio}, \code{egui_visuals} & \ref{sec:crate-app:theme} \\
+\file{src/viewport.rs} & \code{OrbitCamera} (\code{orbit}, \code{zoom}, \code{screen_to_ray}), \code{MeshViewport} (\code{new}, \code{set_mesh}, \code{set_highlighted_cells}, \code{screen_to_ray}, \code{ui}, \code{ui_with_response}) & \ref{sec:crate-app:viewport} \\
+\file{src/test_support.rs} & \code{TestSwitches} (\code{fault}, \code{latency_ms}, \code{from_env}), \code{test_project_dir} & \ref{sec:crate-app:test-support} \\
+\file{src/widgets/mod.rs} & \code{pub mod error_banner} & \ref{sec:crate-app:banner} \\
+\file{src/widgets/error_banner.rs} & \code{ErrorBanner} (\code{new}, \code{wsl2_unreachable}, \code{solver_stopped_unexpectedly}, \code{display_text}, \code{ui}) & \ref{sec:crate-app:banner} \\
+\file{src/screens/mod.rs} & \code{pub mod} for the five screens & \ref{sec:crate-app:screens} \\
+\file{src/screens/geometry_workspace.rs} & \code{RETRY_LABEL}, \code{ImportOutcome}, \code{format_count}, \code{PreviewTransform} (\code{fit}, \code{to_screen}, \code{to_model}), \code{MIN_WINDOW_SIZE}, \code{ScreenState}, \code{RecoverChoice}, \code{GeometryWorkspace} and its 31 \code{pub} methods, \code{new_project_name_field_id}, \code{new_project_open_button_id}, \code{recover_button_id} & \ref{sec:crate-app:s01} \\
+\file{src/screens/mesh_workspace.rs} & \code{VIEW_LOG_LABEL}, \code{DEFAULT_DISTRIBUTION}, \code{ScreenState}, \code{MeshWorkspace} (\code{begin_mesh}, \code{poll_mesh}, \code{cancel_mesh}, \code{case_setup_unlocked}, \code{checks}, \code{toggle_highlighted_check}, \code{submit_override}, \code{render_empty_state}, \code{render_loading_state}, \code{render_populated_state}), \code{PopulatedAction} & \ref{sec:crate-app:s02} \\
+\file{src/screens/case_setup_wizard.rs} & \code{ScreenState}, \code{WizardStep}, \code{CaseSetupWizard} (\code{render_empty_state}, \code{start}, \code{render_populated_state}), \code{inlet_velocity_field_id} & \ref{sec:crate-app:s03} \\
+\file{src/screens/run_monitoring.rs} & \code{DEFAULT_DISTRIBUTION}, \code{ScreenState}, \code{RunMonitoringEvent}, \code{PopulatedAction}, \code{RunMonitoring} (\code{begin_run}, \code{poll}, \code{stop}, \code{samples}, \code{render_empty_state}, \code{render_loading_state}, \code{render_populated_state}) & \ref{sec:crate-app:s04} \\
+\file{src/screens/post_processing.rs} & \code{ScreenState}, \code{PostProcessing} (\code{maybe_open}, \code{open}, \code{add_cut_plane}, \code{handle_click}, \code{picked_field_values}, \code{cell_count}, \code{render_empty_state}, \code{render_loading_state}, \code{render_error_state}, \code{draw_viewport_overlay}, \code{render_readout_and_preview}), \code{format_field_value} & \ref{sec:crate-app:s05} \\
+\file{tests/cli.rs} & --- & \ref{sec:crate-app:tests} \\
+\file{tests/geometry_workspace.rs} & --- & \ref{sec:crate-app:tests} \\
+\bottomrule
+\end{longtable}

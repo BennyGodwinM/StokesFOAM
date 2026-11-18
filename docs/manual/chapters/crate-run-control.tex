@@ -1,0 +1,824 @@
+\chapter{Crate reference: run-control}\label{ch:crate-run-control}
+\index{run-control@\texttt{run-control}}
+
+\begin{notebox}[Scope]
+Source: \file{crates/run-control/} --- \file{src/lib.rs} (4 lines), \file{src/residual.rs}
+(152), \file{src/session.rs} (263), \file{src/history.rs} (138), \file{src/sweep.rs} (348), and
+\file{Cargo.toml}. Documented as of \file{develop} at commit
+\code{6b1e62e} (version 0.1.0). The crate itself was built by Epic
+YptOlU9 (Run Control \& Monitoring) and hardened by commit \code{5cfbcca}.
+\end{notebox}
+
+\section{Purpose and position in the pipeline}\label{sec:crate-run-control:purpose}
+
+\crate{run-control} runs the solver and decides what happened. It is pure Rust with no FFI.
+
+\begin{itemize}
+  \item \code{residual} parses \cli{simpleFoam}'s per-iteration residual lines into samples and
+    tests convergence against fixed criteria.
+  \item \code{session} drives one \cli{simpleFoam} process over the \code{Backend} trait
+    (\cref{ch:crate-wsl2-bridge}) with no thread of its own --- \code{RunSession::poll} is called
+    once per UI frame.
+  \item \code{history} is the one Run History shared by interactive and headless runs, saved as
+    JSON through \code{project_store::atomic_write} (\cref{ch:crate-project-store}).
+  \item \code{sweep} implements \cli{stokesfoam run-script --headless}: it parses a TOML sweep
+    script, copies the base case once per combination, and runs the copies on a fixed-size
+    worker pool, each worker using the same \code{RunSession} as the GUI.
+\end{itemize}
+
+The pipeline position is between Case Setup (\crate{case-writer} writes \file{fvSolution} with the
+\code{residualControl} criteria this crate mirrors) and Post-Processing (the GUI switches to
+the Post-Processing tab when a run is Converged; \cref{ch:crate-post-processing}).
+
+\section{Dependencies and reverse dependencies}\label{sec:crate-run-control:deps}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Dependency & Kind & Used for \\
+\midrule
+\crate{wsl2-bridge} & normal & \code{Backend}, \code{BackendError} \\
+\crate{project-store} & normal & \code{atomic_write::save_json} / \code{load_json} in \code{RunHistory} \\
+\code{serde} 1 (derive) & normal & \code{Serialize}/\code{Deserialize} on history types and the raw sweep file \\
+\code{serde_json} 1 & normal & \file{sweep_params.json} \\
+\code{toml} 0.8 & normal & Sweep-script parsing; \code{toml::Table} rows \\
+\crate{stub-backend} & dev & Session and sweep tests \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{Reverse dependencies.} Only \crate{app}:
+\begin{itemize}
+  \item \file{crates/app/src/screens/run_monitoring.rs} --- \code{RunSession}, \code{RunEvent},
+    \code{RunHistory}, \code{RunRecord}, \code{RunSource}, \code{RunStatusRecord},
+    \code{ResidualSample} (the Run \& Monitoring screen, S-04).
+  \item \file{crates/app/src/cli.rs} --- \code{parse_sweep_file}, \code{generate_case_variants},
+    \code{run_sweep}, \code{CaseOutcome} and the history types (\code{run_script},
+    \code{record_headless_history}).
+\end{itemize}
+
+\section{Module residual}\label{sec:crate-run-control:residual}
+\index{residual parsing}
+
+\subsection{Constants}
+
+\begin{rustcode}
+pub const PRESSURE_CRITERION: f64 = 1e-3;  // fvSolution residualControl { p 1e-3; }
+pub const VELOCITY_CRITERION: f64 = 1e-4;  // fvSolution residualControl { U 1e-4; }
+\end{rustcode}
+\src{crates/run-control/src/residual.rs:11-14}
+
+These match the values \crate{case-writer} writes into \file{system/fvSolution}
+\src{crates/case-writer/src/dict_writer.rs:73}. They are compile-time constants; the crate
+does not read \file{fvSolution}.
+
+\subsection{ResidualSample}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResidualSample {
+    pub iteration: u32,
+    /// Field name (Ux, Uy, Uz, p, k, epsilon, ...) to its Final residual this iteration.
+    pub fields: BTreeMap<String, f64>,
+}
+\end{rustcode}
+\src{crates/run-control/src/residual.rs:16-22}
+
+One sample per solver iteration. Field names are whatever follows \texttt{Solving for} in the
+log; the map is ordered by name.
+
+\subsection{ResidualAccumulator}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default)]
+pub struct ResidualAccumulator { /* current_iteration: Option<u32>,
+                                    current_fields: BTreeMap<String, f64> */ }
+
+impl ResidualAccumulator {
+    pub fn feed(&mut self, lines: &[String]) -> Vec<ResidualSample>;
+    pub fn finish(&mut self) -> Option<ResidualSample>;
+}
+\end{rustcode}
+\src{crates/run-control/src/residual.rs:26-63}
+
+Output arrives a few lines at a time, so the accumulator keeps the open iteration between calls.
+
+\begin{itemize}
+  \item \code{feed(lines)} processes each line in order. A \texttt{Time = N} line finalizes the
+    open iteration (if any) into a sample and opens iteration \(N\). A residual line inserts
+    \((\text{field}, \text{value})\) into the open iteration's map. Every other line is
+    ignored. Returns every sample finalized during this call, in order.
+  \item \code{finish()} finalizes the open iteration and returns it, or \code{None} if no
+    \texttt{Time =} line has been seen. Called once the process has exited.
+\end{itemize}
+
+\subsection{Recognized line format}\label{sec:crate-run-control:format}
+
+The module doc comment states that the format is \OF's documented output shape and has
+\emph{not} been validated against a real solver run. Illustrative input of the shape it
+recognizes:
+
+\begin{textcode}
+Time = 1
+
+smoothSolver:  Solving for Ux, Initial residual = 1, Final residual = 0.0478, No Iterations 2
+smoothSolver:  Solving for Uy, Initial residual = 1, Final residual = 0.0391, No Iterations 2
+GAMG:  Solving for p, Initial residual = 1, Final residual = 0.00873, No Iterations 15
+time step continuity errors : sum local = 1.2e-05, global = 3e-06, cumulative = 3e-06
+ExecutionTime = 0.05 s  ClockTime = 0 s
+\end{textcode}
+
+\begin{algo}[Line classification]\label{alg:crate-run-control:parse}
+For each line \(\ell\):
+\begin{enumerate}
+  \item \textbf{Time line} (\code{parse_time_line}, line 65): trim \(\ell\); it must start with the
+    exact prefix \texttt{"Time = "}; the rest, trimmed, must parse as \code{u32}. So
+    \texttt{Time = 0.005} or any suffix after the number is \emph{not} a time line.
+  \item \textbf{Residual line} (\code{parse_residual_line}, line 71): take the text after the
+    first \texttt{"Solving for "}; the field name is the text up to the next comma, trimmed;
+    in the remainder, take the text after \texttt{"Final residual = "} up to the next comma,
+    trimmed, and parse it as \code{f64}. Any step failing means ``not a residual line''.
+  \item Otherwise ignore \(\ell\).
+\end{enumerate}
+\end{algo}
+
+Consequences:
+\begin{itemize}
+  \item Only the \emph{Final} residual is kept; the Initial residual is discarded.
+  \item If a field is solved several times in one iteration (for example \texttt{p}, solved three times per iteration because
+    \crate{case-writer} sets \code{nNonOrthogonalCorrectors} to 2), the \emph{last} solve wins (\code{BTreeMap::insert} overwrites).
+  \item Residual lines before the first \texttt{Time =} line are not discarded: \code{finalize}
+    returns early (\code{current_iteration?}) without clearing the map, so they carry into the
+    first iteration.
+\end{itemize}
+
+\subsection{Convergence test}\label{sec:crate-run-control:convergence}
+\index{convergence criteria}
+
+\begin{rustcode}
+pub fn is_converged(sample: &ResidualSample) -> bool;
+\end{rustcode}
+\src{crates/run-control/src/residual.rs:84-97}
+
+Let \(s\) be a sample, \(D(s)\) the set of field names present in \code{s.fields}, and
+\(r_s(\phi)\) the stored Final residual of field \(\phi \in D(s)\). With
+\(\varepsilon_U = 10^{-4}\) (\code{VELOCITY_CRITERION}) and \(\varepsilon_p = 10^{-3}\)
+(\code{PRESSURE_CRITERION}):
+\begin{equation}\label{eq:crate-run-control:converged}
+  C(s) \;=\; \Bigl(\,\bigwedge_{\phi \in \{U_x,\,U_y,\,U_z\}} \bigl[\phi \in D(s) \,\wedge\,
+  r_s(\phi) < \varepsilon_U\bigr]\Bigr) \;\wedge\; \bigl[p \in D(s) \,\wedge\, r_s(p) <
+  \varepsilon_p\bigr].
+\end{equation}
+All four fields must be present: a sample with only \texttt{p} is never converged. The
+comparison is strict (\(<\)). Other fields (\texttt{k}, \texttt{epsilon}) are ignored.
+
+\code{RunSession} applies \cref{eq:crate-run-control:converged} only once, when the process
+exits: with exit code \(e\) and last sample \(s_{\text{last}}\),
+\begin{equation}\label{eq:crate-run-control:verdict}
+  \text{status} =
+  \begin{cases}
+    \text{Converged} & e = 0 \,\wedge\, s_{\text{last}} \text{ exists} \,\wedge\, C(s_{\text{last}}),\\
+    \text{Finished}  & e = 0 \text{ otherwise},\\
+    \text{Failed}    & e \neq 0 .
+  \end{cases}
+\end{equation}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\textwidth,height=7cm,ymode=log,xmin=0,xmax=320,ymin=1e-6,ymax=2,
+    xlabel={Iteration},ylabel={Final residual},legend pos=north east,
+    legend style={font=\scriptsize},grid=both,grid style={black!8}]
+  \addplot[sfAccent,thick,domain=1:320,samples=120] {0.5*exp(-x/30)};
+  \addlegendentry{\(U_x\)}
+  \addplot[sfOk,thick,domain=1:320,samples=120] {0.2*exp(-x/28)};
+  \addlegendentry{\(U_y\)}
+  \addplot[violet,thick,domain=1:320,samples=120] {0.05*exp(-x/26)};
+  \addlegendentry{\(U_z\)}
+  \addplot[sfWarn,thick,domain=1:320,samples=120] {0.8*exp(-x/38)};
+  \addlegendentry{\(p\)}
+  \addplot[black!60,dashed,domain=0:320] {1e-4};
+  \addlegendentry{\(\varepsilon_U = 10^{-4}\)}
+  \addplot[sfWarn!70!black,dashed,domain=0:320] {1e-3};
+  \addlegendentry{\(\varepsilon_p = 10^{-3}\)}
+  \draw[black!70,densely dotted,thick] (axis cs:256,1e-6) -- (axis cs:256,2);
+  \node[sfnote,anchor=south west,rotate=90] at (axis cs:262,2e-6) {first \(s\) with \(C(s)\) true};
+\end{axis}
+\end{tikzpicture}
+\caption{Illustration only (synthetic curves, not real solver data): Final residuals per
+iteration on a log axis with the two criteria of the convergence test. All three velocity
+components and p must lie below their lines at the same time.}
+\label{fig:crate-run-control:residual-plot}
+\end{figure}
+
+\begin{notebox}[How this differs from \OF's own residualControl]
+\OF's \code{residualControl} stops the solver early by testing \emph{initial} residuals inside
+the solver. This crate tests the \emph{Final} residual of the last solve of each field, and only
+in the last sample at process exit. The two tests are not equivalent: a run that \OF{} stops as
+converged is reported Converged here only if \cref{eq:crate-run-control:converged} also holds
+for the last parsed sample.
+\end{notebox}
+
+\section{Module session}\label{sec:crate-run-control:session}
+\index{RunSession@\texttt{RunSession}}
+
+\subsection{RunStatus and RunEvent}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    Running,
+    Converged, // exited 0 and the last sample met the convergence criteria
+    Finished,  // exited 0 but never met them (e.g. reached endTime first)
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunEvent {
+    Progress,              // new residual samples (or output) arrived; nothing else changed
+    Converged,
+    FinishedNotConverged,
+    Failed(String),
+    NoChange,
+}
+\end{rustcode}
+\src{crates/run-control/src/session.rs:17-36}
+
+\code{RunStatus} is the session's current state; \code{RunEvent} is what one \code{poll} call
+observed.
+
+\subsection{RunSession}
+
+\begin{rustcode}
+pub struct RunSession {
+    backend: Box<dyn Backend + Send>,
+    accumulator: ResidualAccumulator,
+    samples: Vec<ResidualSample>,
+    log_text: String,
+    pub status: RunStatus,
+}
+
+impl RunSession {
+    pub fn start(distribution: &str, case_dir: &std::path::Path,
+                 backend: Box<dyn Backend + Send>) -> Result<Self, BackendError>;
+    pub fn poll(&mut self) -> RunEvent;
+    pub fn cancel(&mut self);
+    pub fn samples(&self) -> &[ResidualSample];
+    pub fn log_text(&self) -> &str;
+}
+\end{rustcode}
+\src{crates/run-control/src/session.rs:38-134}
+
+\paragraph{\texttt{start}.} Converts \code{case_dir} to a string with \code{to_string_lossy}. If
+it contains a shell metacharacter (\cref{sec:crate-run-control:security}), returns
+\code{Err(BackendError::ProcessError(..))} without touching the backend. Otherwise calls
+\code{backend.start(distribution, "simpleFoam", &["-case", case_dir])}; a backend error (for
+example \code{Unreachable}) is returned unchanged and no session exists
+(\tor{TOR-04-g5MAzhl}). On success the status is \code{Running} with no samples and an empty log.
+
+\paragraph{\texttt{poll}.} Non-blocking; see \cref{alg:crate-run-control:poll}.
+
+\paragraph{\texttt{cancel}.} Calls \code{backend.cancel()}, ignoring its result, and sets
+\code{status = Stopped} unconditionally --- also from a terminal state. It does not touch the
+case directory, so time directories already written stay on disk and a later run resumes from
+them through \code{startFrom latestTime} (\tor{TOR-04-J9U9MFT}).
+
+\paragraph{\texttt{samples}, \texttt{log\_text}.} Every finalized sample, and every output line
+received so far, each followed by a newline.
+
+\begin{algo}[RunSession::poll]\label{alg:crate-run-control:poll}
+\begin{enumerate}
+  \item If \code{status != Running}, return \code{NoChange}.
+  \item \code{lines = backend.poll_output()}; append each to \code{log_text} with a newline;
+    \(\textit{progressed} \gets\) \code{lines} is non-empty.
+  \item Feed \code{lines} to the accumulator; append finalized samples;
+    \(\textit{progressed} \mathrel{|}= \) any were finalized.
+  \item Match \code{backend.try_wait()}:
+  \begin{enumerate}
+    \item \code{Some(Ok(code))}: push \code{accumulator.finish()} if any; then apply
+      \cref{eq:crate-run-control:verdict} and return \code{Converged},
+      \code{FinishedNotConverged}, or \code{Failed("solver exited with code {code}")}.
+    \item \code{Some(Err(e))}: status \code{Failed}; return \code{Failed(format!("{e:?}"))}.
+    \item \code{None}: return \code{Progress} if \textit{progressed}, else \code{NoChange}.
+  \end{enumerate}
+\end{enumerate}
+\end{algo}
+
+Output is drained \emph{before} \code{try_wait}, and once the status leaves \code{Running} no
+further output is read. Lines the backend buffers after the exit-detecting poll are therefore
+lost (\cref{sec:crate-wsl2-bridge:limits}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[shorten >=1pt,node distance=24mm and 30mm,on grid,auto,
+    every state/.style={draw=sfAccent,fill=sfPaper,minimum size=17mm,font=\small},
+    every edge/.style={draw,-{Stealth[length=2.2mm]},thick,black!70},
+    lbl/.style={font=\scriptsize,align=center}]
+  \node[state,initial,initial text={\scriptsize\code{start} Ok}] (R) {Running};
+  \node[state,accepting] (C) [above right=of R, xshift=18mm] {Converged};
+  \node[state,accepting] (F) [right=of R, xshift=18mm] {Finished};
+  \node[state,accepting] (X) [below right=of R, xshift=18mm] {Failed};
+  \node[state,accepting] (S) [below=of R, yshift=-14mm] {Stopped};
+  \path (R) edge[loop above] node[lbl]{Progress / NoChange\\(try\_wait = None)} (R)
+        (R) edge node[lbl,sloped]{exit 0 \(\wedge\) \(C(s_{\text{last}})\)} (C)
+        (R) edge node[lbl]{exit 0 \(\wedge \neg C\)} (F)
+        (R) edge node[lbl,sloped,below]{exit \(\neq 0\) or wait error} (X)
+        (R) edge node[lbl]{\code{cancel()}} (S);
+  \draw[sfdash] (C.east) to[out=-30,in=0,looseness=1.6] node[lbl,right,pos=0.6]{\code{cancel()}} (S.east);
+  \node[sfnote,text width=50mm,anchor=north west] at ($(X.south)+(-20mm,-6mm)$) {In every state except Running, \code{poll} returns \code{NoChange}. \code{cancel()} moves any state, terminal ones included, to Stopped.};
+\end{tikzpicture}
+\caption{RunSession state machine (RunStatus) with the RunEvent returned by poll.}
+\label{fig:crate-run-control:states}
+\end{figure}
+
+\section{Module history}\label{sec:crate-run-control:history}
+\index{Run History}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunStatusRecord { Running, Converged, Finished, Failed, Stopped }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunSource {
+    Interactive,
+    Headless(String), // names the sweep script that started it, e.g. "sweep.toml"
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub id: String,
+    pub started_at: String,          // RFC3339 (not validated)
+    pub status: RunStatusRecord,
+    pub source: RunSource,
+    pub log_path: Option<PathBuf>,   // None until the run finishes
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunHistory { pub records: Vec<RunRecord> }
+
+impl RunHistory {
+    pub fn push(&mut self, record: RunRecord);
+    pub fn update_status(&mut self, id: &str, status: RunStatusRecord, log_path: Option<PathBuf>);
+    pub fn save(&self, path: &Path) -> io::Result<()>;
+    pub fn load(path: &Path) -> io::Result<Self>;
+}
+\end{rustcode}
+\src{crates/run-control/src/history.rs:9-62}
+
+\begin{itemize}
+  \item \code{RunStatusRecord} mirrors \code{RunStatus} but is serializable; the crate has no
+    conversion between them (\crate{app} maps \code{RunEvent}s to records by hand).
+  \item \code{push} appends; there is no de-duplication by \code{id}.
+  \item \code{update_status} finds the \emph{first} record with that \code{id} and sets its status;
+    it replaces \code{log_path} only when the argument is \code{Some}. An unknown \code{id} is a
+    silent no-op.
+  \item \code{save} is \code{project_store::atomic_write::save_json} (pretty JSON, temp file then
+    rename; \cref{sec:crate-project-store:atomic}). \code{load} is \code{load_json}; a missing
+    file or invalid JSON is an \code{io::Error} (\code{InvalidData} for bad JSON).
+\end{itemize}
+
+\paragraph{Persistence format.} One JSON object holding the whole array --- not an append-only
+log, because a record's status is updated in place. Enums use serde's default external
+tagging. Example (as \code{serde_json::to_vec_pretty} writes it):
+
+\begin{jsoncode}
+{
+  "records": [
+    {
+      "id": "run-0-12345",
+      "started_at": "2026-11-17T09:14:00Z",
+      "status": "Converged",
+      "source": "Interactive",
+      "log_path": "C:\\Users\\me\\StokesFOAM\\demo\\case\\run-0-12345.log"
+    },
+    {
+      "id": "case-0001",
+      "started_at": "2026-11-16T23:01:00Z",
+      "status": "Failed",
+      "source": {
+        "Headless": "sweep.toml"
+      },
+      "log_path": null
+    }
+  ]
+}
+\end{jsoncode}
+
+Where \crate{app} puts it (for reference): interactive runs use \file{<project>.runs.json} with
+ids \code{run-<n>-<pid>} and logs at \file{<case_dir>/<id>.log}; headless sweeps use
+\file{<base_case_name>.runs.json} beside the base case, with ids equal to the variant directory
+names and logs at \file{<variant>/run.log} (\cref{ch:crate-app,ch:file-formats}).
+
+\section{Module sweep}\label{sec:crate-run-control:sweep}
+\index{sweep script}\index{headless mode}
+
+\subsection{Types}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SweepError(pub String);          // impl Display: writes the inner string
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepFile {
+    pub base_case: PathBuf,
+    pub concurrency: usize,
+    pub combinations: Vec<toml::Table>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseOutcome {
+    pub index: usize,              // 0-based position in variant_dirs
+    pub dir: PathBuf,
+    pub failed: bool,
+    pub converged: bool,
+    pub log_path: Option<PathBuf>, // <dir>/run.log
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    pub total: usize,
+    pub completed: usize,          // Converged + Finished
+    pub failed: usize,
+    pub converged: usize,
+    pub cases: Vec<CaseOutcome>,   // one per case, in no particular order
+}
+\end{rustcode}
+\src{crates/run-control/src/sweep.rs:12-104}
+
+\code{SweepError} does not implement \code{std::error::Error}. A private \code{RawSweepFile}
+(the same three fields, \code{serde::Deserialize}) is the parse target.
+
+\subsection{Sweep script format}\label{sec:crate-run-control:script}
+
+A sweep script is a TOML file with exactly these top-level keys; unknown keys are ignored
+(no \code{deny_unknown_fields}). Combinations are listed explicitly, one
+\code{[[combinations]]} table per case --- not a Cartesian grid (\tor{TOR-04-QSCqMYm}).
+
+\begin{tomlcode}
+# Required. Directory copied once per combination. A relative path is resolved
+# against the process's current working directory, not the script's directory.
+# Use a TOML literal string ('...') or doubled backslashes for Windows paths.
+base_case = 'C:\cases\airfoil-base'
+
+# Required. Integer >= 1: the maximum number of solver runs at the same time.
+concurrency = 2
+
+# Required (an array of tables; at least the key must be present).
+# Each table is one case. Keys and values are free-form TOML; they are written
+# verbatim to the variant's sweep_params.json and are NOT applied to any
+# OpenFOAM dictionary.
+[[combinations]]
+inlet_velocity = 10.0
+turbulence_intensity = 0.05
+
+[[combinations]]
+inlet_velocity = 20.0
+turbulence_intensity = 0.05
+
+[[combinations]]
+inlet_velocity = 30.0
+label = "high speed"
+\end{tomlcode}
+
+\begin{rustcode}
+pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError>;
+\end{rustcode}
+\src{crates/run-control/src/sweep.rs:37-51}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}p{0.4\textwidth} L@{}}
+\toprule
+Condition & \code{SweepError} text (verbatim) \\
+\midrule
+File cannot be read (any I/O error) & \uistr{sweep file not found. Check the path and try again.} \\
+TOML syntax error, missing key, wrong type (including a negative \code{concurrency}) &
+\uistr{sweep file is invalid: } followed by the \code{toml} crate's error message \\
+\code{concurrency = 0} & \uistr{concurrency must be at least 1} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\crate{app}'s \code{run_script} prints these to stderr as \texttt{Error: <message>} and exits
+with code 2 (\cref{ch:cli-reference}). \code{base_case} is not checked for existence here.
+
+\subsection{Case-variant generation}
+
+\begin{rustcode}
+pub fn generate_case_variants(sweep: &SweepFile, output_dir: &Path) -> io::Result<Vec<PathBuf>>;
+\end{rustcode}
+\src{crates/run-control/src/sweep.rs:56-82}
+
+\begin{enumerate}
+  \item \code{create_dir_all(output_dir)}.
+  \item For each combination \(i = 0,1,\dots\): the variant directory is
+    \file{output_dir/case-NNNN} with \(\text{NNNN} = i+1\), zero-padded to 4 digits
+    (\file{case-0001}, \file{case-0002}, \dots).
+  \item Copy \code{base_case} into it recursively (private \code{copy_dir_recursive}: creates
+    directories, recurses into entries whose \code{file_type()} is a directory, and
+    \code{std::fs::copy}s everything else).
+  \item Write the row as pretty JSON to \file{sweep_params.json} inside it, for example
+    \texttt{\{ "inlet\_velocity": 10.0, "turbulence\_intensity": 0.05 \}}.
+  \item Return the variant paths in combination order.
+\end{enumerate}
+
+The first I/O error aborts the whole call; variants already copied are left on disk. An
+existing variant directory is written into, not cleared, so stale files from an earlier sweep
+remain. In \crate{app}, \code{output_dir} is \file{<script dir>/<script stem>-variants}.
+
+\subsection{Worker pool}\label{sec:crate-run-control:pool}
+
+\begin{rustcode}
+pub fn run_sweep(
+    variant_dirs: &[PathBuf],
+    concurrency: usize,
+    distribution: &str,
+    make_backend: impl Fn(usize) -> Box<dyn Backend + Send> + Send + Sync + 'static,
+) -> SweepReport;
+\end{rustcode}
+\src{crates/run-control/src/sweep.rs:109-193}
+
+With \(N\) = \code{variant_dirs.len()} and \(C\) = \code{concurrency}, the number of worker
+threads is
+\begin{equation}\label{eq:crate-run-control:workers}
+  W = \min\bigl(C,\; \max(N, 1)\bigr),
+\end{equation}
+and since each worker runs exactly one case at a time, the number of solver runs in flight at
+any instant \(t\) is bounded by
+\begin{equation}\label{eq:crate-run-control:bound}
+  n_{\text{running}}(t) \;\le\; W \;\le\; C \qquad (\tor{TOR-04-UKZ58Gn}).
+\end{equation}
+\code{run_sweep} itself does not reject \(C = 0\) (then \(W = 0\) and nothing runs, so
+\code{cases} is empty); \code{parse_sweep_file} prevents that case for scripts.
+
+\begin{algo}[run\_sweep]\label{alg:crate-run-control:sweep}
+\begin{enumerate}
+  \item Put the pair \((i, \text{dir}_i)\) for every variant into one shared queue, an
+    \code{Arc} around a \code{Mutex} around a \code{VecDeque}. Create the shared atomic
+    counters \code{completed}, \code{failed} and \code{converged}, and a shared
+    \code{Mutex} around a \code{Vec} of \code{CaseOutcome}.
+  \item Spawn \(W\) OS threads (\code{std::thread::spawn}). Each loops:
+  \begin{enumerate}
+    \item Pop the front of the queue (holding the lock only for the pop); if empty, exit.
+    \item \code{backend = make_backend(i)}.
+    \item \code{RunSession::start(distribution, dir, backend)}. On \code{Err}: \code{failed += 1},
+      outcome \code{failed = true}, \code{log_path = None}.
+    \item On \code{Ok}: call \code{session.poll()} repeatedly, with no sleep, until the status
+      leaves \code{Running}. Write \code{session.log_text()} to \file{<dir>/run.log}
+      (\code{log_path} is \code{Some} only if that write succeeds). Then
+      Converged: \code{converged += 1}, \code{completed += 1};
+      Finished: \code{completed += 1}; anything else: \code{failed += 1}.
+    \item Push the \code{CaseOutcome}.
+  \end{enumerate}
+  \item Join every thread (join errors are ignored) and return the \code{SweepReport}.
+\end{enumerate}
+\end{algo}
+
+One case failing never stops the others: a failure only increments a counter.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=6mm and 12mm, font=\small]
+  \node[sfbox,minimum width=26mm,minimum height=46mm] (q) {};
+  \node[anchor=north,font=\scriptsize\bfseries] at (q.north) {shared queue};
+  \foreach \i/\y in {0/1.3,1/0.6,2/-0.1,3/-0.8}{
+    \node[draw=black!40,fill=white,minimum width=22mm,font=\scriptsize] at ($(q.center)+(0,\y)$) {(\i, case-000\the\numexpr\i+1\relax)};
+  }
+  \node[font=\scriptsize] at ($(q.center)+(0,-1.6)$) {\(\vdots\)};
+  \node[sfbox,right=22mm of q,yshift=14mm] (w1) {worker 1\\\scriptsize \code{RunSession}};
+  \node[sfbox,right=22mm of q,yshift=0mm] (w2) {worker 2\\\scriptsize \code{RunSession}};
+  \node[sfnote,right=22mm of q,yshift=-12mm] (wd) {\(\vdots\)\\ worker \(W\)};
+  \node[sfbox,right=14mm of w1] (b1) {\code{make_backend(i)}\\\scriptsize Backend};
+  \node[sfbox,right=14mm of w2] (b2) {\code{make_backend(j)}\\\scriptsize Backend};
+  \node[sfbox,below=16mm of b2] (out) {counters (Atomic)\\ \code{Mutex<Vec<CaseOutcome>>}};
+  \node[sfbox,below=8mm of out] (rep) {join all \(\Rightarrow\) \code{SweepReport}};
+  \draw[sfarrow] (q.east) ++(0,1.0) -- node[sfnote,above]{pop} (w1.west);
+  \draw[sfarrow] (q.east) -- node[sfnote,above]{pop} (w2.west);
+  \draw[sfarrow] (w1) -- (b1);
+  \draw[sfarrow] (w2) -- (b2);
+  \draw[sfdash] (w1.south east) to[out=-40,in=150] (out.north west);
+  \draw[sfdash] (w2.south) |- (out.west);
+  \draw[sfarrow] (out) -- (rep);
+  \node[sfnote,text width=36mm,anchor=north] at ($(q.south)+(0,-3mm)$) {each worker runs one case to completion, then pops the next};
+\end{tikzpicture}
+\caption{The sweep worker pool: W threads share one queue, so at most W, and at most
+concurrency, cases run at once.}
+\label{fig:crate-run-control:pool}
+\end{figure}
+
+\section{Errors and user-facing strings}\label{sec:crate-run-control:strings}
+
+All strings below are verbatim from the code.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Source & Text \\
+\midrule
+\code{RunSession::start}, unsafe path & see the listing below \\
+\code{RunSession::poll}, non-zero exit & \uistr{solver exited with code \{code\}} \\
+\code{RunSession::poll}, wait error & the \code{Debug} form of the \code{BackendError}, e.g.
+\texttt{ProcessError("...")} \\
+\code{parse_sweep_file} & the three messages in \cref{sec:crate-run-control:script} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{textcode}
+case path '<case_dir>' contains characters that are not safe to pass to the WSL2 distribution; rename the project folder and try again.
+\end{textcode}
+\src{crates/run-control/src/session.rs:57-60}
+
+The GUI does not show these strings directly: it maps any start failure or \code{Failed} event
+to \code{ErrorBanner::solver_stopped_unexpectedly()} (\cref{ch:crate-app}).
+
+\section{Usage examples}\label{sec:crate-run-control:examples}
+
+Interactive use, one \code{poll} per frame:
+
+\begin{rustcode}
+use run_control::session::{RunEvent, RunSession, RunStatus};
+
+let backend: Box<dyn wsl2_bridge::Backend + Send> = Box::new(wsl2_bridge::Wsl2Bridge::new());
+let mut session = RunSession::start("Ubuntu", case_dir, backend)?;   // Err => show banner
+// every UI frame:
+match session.poll() {
+    RunEvent::Progress => { /* redraw plot from session.samples() */ }
+    RunEvent::Converged => { /* switch to Post-Processing */ }
+    RunEvent::FinishedNotConverged | RunEvent::Failed(_) => { /* record outcome */ }
+    RunEvent::NoChange => {}
+}
+// Stop button:
+session.cancel();
+assert_eq!(session.status, RunStatus::Stopped);
+\end{rustcode}
+
+A headless sweep, as \code{cli.rs::run_script} does it:
+
+\begin{rustcode}
+use run_control::sweep::{generate_case_variants, parse_sweep_file, run_sweep};
+
+let sweep = parse_sweep_file(std::path::Path::new("sweep.toml"))?;
+let variants = generate_case_variants(&sweep, std::path::Path::new("sweep-variants"))?;
+let report = run_sweep(&variants, sweep.concurrency, "Ubuntu", |_index| {
+    Box::new(wsl2_bridge::Wsl2Bridge::new())
+});
+eprintln!("{} completed, {} failed", report.completed, report.failed);
+\end{rustcode}
+
+Recording a run:
+
+\begin{rustcode}
+use run_control::history::*;
+let mut history = RunHistory::load(path).unwrap_or_default();
+history.push(RunRecord { id: "run-1".into(), started_at: "2026-11-17T09:14:00Z".into(),
+    status: RunStatusRecord::Running, source: RunSource::Interactive, log_path: None });
+history.update_status("run-1", RunStatusRecord::Converged, Some("case/run-1.log".into()));
+history.save(path)?;
+\end{rustcode}
+
+\section{Tests}\label{sec:crate-run-control:tests}
+
+\begin{longtable}{@{}p{0.43\textwidth}p{0.52\textwidth}@{}}
+\toprule
+Test & What it proves \\
+\midrule
+\endhead
+\multicolumn{2}{@{}l}{\file{residual.rs}} \\
+\code{test_parse_output_lines_groups_by_iteration_and_extracts_final_residuals} & A
+\texttt{Time = 2} line finalizes iteration 1 with \texttt{Ux}=0.01, \texttt{Uy}=0.02;
+\code{finish} returns the still-open iteration 2. \\
+\code{test_is_converged_requires_velocity_and_pressure_under_criteria} (\tor{TOR-04-TOXhzlQ}) &
+\texttt{p} alone is not converged; all four under criteria is; one \texttt{Ux} above
+\(10^{-4}\) is not. \\
+\multicolumn{2}{@{}l}{\file{session.rs}} \\
+\code{test_poll_adds_a_new_sample_as_each_iterations_lines_arrive} (\tor{TOR-04-alxx3vv}) &
+Three streamed batches give \code{Progress} each time and 0, 1, 2 finalized samples. \\
+\code{test_cancel_stops_backend_without_touching_case_directory_contents} (\tor{TOR-04-J9U9MFT}) &
+\code{cancel} sets \code{Stopped} and leaves an existing \file{100/U} on disk. \\
+\code{test_poll_marks_converged_once_residuals_cross_criteria} (\tor{TOR-04-TOXhzlQ}) & One batch
+with converged residuals plus exit 0 gives \code{RunEvent::Converged}. \\
+\code{test_unreachable_backend_fails_to_start} (\tor{TOR-04-g5MAzhl}) & \code{start} returns the
+backend's \code{Unreachable} error. \\
+\code{test_start_rejects_case_path_with_shell_metacharacters} & A path containing
+\texttt{; rm -rf} is rejected before reaching the backend. \\
+\multicolumn{2}{@{}l}{\file{history.rs}} \\
+\code{test_history_lists_interactive_and_headless_runs_with_source_and_log_path} (\tor{TOR-04-5XAwmFI}) &
+Interactive and headless records co-exist with their sources and log paths. \\
+\code{test_save_then_load_round_trips_records} & \code{save}/\code{load} round-trips exactly,
+including an in-place status update. \\
+\multicolumn{2}{@{}l}{\file{sweep.rs}} \\
+\code{test_generate_case_variants_creates_one_directory_per_combination} (\tor{TOR-04-QSCqMYm}) &
+20 rows give 20 variant directories, each with the copied file and \file{sweep_params.json}. \\
+\code{test_concurrency_limit_is_respected_and_one_failure_does_not_stop_the_rest} (\tor{TOR-04-UKZ58Gn}) &
+With \(C=2\) and 20 cases (one unreachable), the measured peak in-flight count is at most 2,
+19 complete and 1 fails. Uses a test-only \code{TrackedBackend} wrapper that decrements the
+in-flight counter when \code{try_wait} first returns \code{Some}. \\
+\bottomrule
+\end{longtable}
+
+\section{Limitations and simplifications}\label{sec:crate-run-control:limits}
+
+\begin{warningbox}[Known limitations]
+\begin{itemize}
+  \item \textbf{Raw Windows path, no \OF{} environment.} \code{RunSession::start} passes
+    \code{case_dir.to_string_lossy()} as the \cli{-case} argument --- the raw Windows path, with
+    no \file{/mnt/c/...} translation --- and nothing sources an \OF{} environment before
+    \cli{simpleFoam} runs (\cref{sec:crate-wsl2-bridge:limits}).
+  \item \textbf{Not validated against real WSL2.} The residual-line format and the whole run path
+    have only been exercised with \code{StubBackend}; real-WSL2 validation has not happened yet.
+\end{itemize}
+\end{warningbox}
+
+\begin{itemize}
+  \item Convergence uses fixed constants and Final residuals, not \file{fvSolution} and Initial
+    residuals (\cref{sec:crate-run-control:convergence}). A 2D case where \texttt{Uz} is never
+    solved can never be Converged.
+  \item Only integer \texttt{Time = N} lines are recognized, so transient (decimal-time) logs do
+    not produce samples.
+  \item The verdict uses only the last sample; trailing output after the exit-detecting poll is
+    not read.
+  \item Sweep workers busy-poll (\code{poll} in a loop with no sleep), so each worker keeps a CPU
+    core busy for the length of its case.
+  \item Combination values are not applied to any dictionary; every variant runs the same base
+    case.
+  \item \code{copy_dir_recursive} does not guard against \code{output_dir} lying inside
+    \code{base_case} (in \crate{app}, a script stored inside its own base case), and symbolic
+    links are copied by \code{std::fs::copy} rather than recreated.
+  \item \code{SweepReport::cases} is unordered (\crate{app} sorts it by \code{index}).
+  \item A worker that panics poisons the shared mutexes, which can make the others panic at
+    their next lock.
+\end{itemize}
+
+\section{Security notes}\label{sec:crate-run-control:security}
+\index{security!shell metacharacters}
+
+Commit \code{5cfbcca} (``harden solver-run path handling against injection'') added a private
+check in \code{RunSession::start}:
+
+\begin{rustcode}
+fn contains_shell_metacharacters(s: &str) -> bool {
+    // Backslash is excluded: it's the normal Windows path separator.
+    s.contains([';', '&', '|', '$', '`', '"', '\'', '<', '>', '\n'])
+}
+\end{rustcode}
+\src{crates/run-control/src/session.rs:12-15}
+
+Why it exists: \code{Backend::start} passes every argument separately, so no Windows shell
+string is ever built, but \code{Wsl2Bridge} invokes \cli{wsl.exe} without \cli{-e}/\cli{--exec},
+so WSL hands the command line to the distribution's default shell, which parses the arguments
+again (\cref{sec:crate-wsl2-bridge:security}). A case path such as \file{/tmp/case; rm -rf ~}
+would otherwise reach that shell. The check rejects the ten characters
+\code{; & | $ ` " '}, \code{<}, \code{>} and newline; other characters with shell meaning
+(spaces, parentheses, \code{*}, \code{?}, \code{~}, \code{!}, carriage return) are not rejected.
+Because \code{run_sweep} uses \code{RunSession::start}, sweep variant paths get the same check;
+\code{meshing::runner} does not.
+
+The same commit added \code{log_path_within_case_dir} in \crate{app}'s \file{gui.rs}, which
+canonicalizes a Run History \code{log_path} and refuses to open it unless it lies inside the
+run's case directory --- protection against a hand-edited \file{.runs.json}. \code{RunHistory}
+itself does not validate paths.
+
+\section{Notes on discrepancies}\label{sec:crate-run-control:notes}
+
+\begin{itemize}
+  \item \file{docs/architecture.md} section 5 says \code{RunSession} marks a run Converged ``once
+    its residuals cross the written \file{fvSolution} criteria''. The criteria are hard-coded
+    constants that only match the written file, and they are checked only at exit.
+  \item The CLI table in \file{docs/architecture.md} section 4 still says \cli{run-script} is
+    ``wired only'' and exits 1; the sweep is now fully implemented (exit 0 when the sweep ran,
+    2 for an invalid script, 1 if variants cannot be generated).
+  \item The doc comment on \code{CaseOutcome::log_path} says it is \code{None} ``only if the
+    backend never started''; it is also \code{None} when writing \file{run.log} fails.
+  \item \file{crates/project-store/src/run_lock.rs} says Epic YptOlU9 would attach solver-run
+    content to its \code{Run} type; \crate{run-control} does not use \code{Run} at all.
+\end{itemize}
+
+\section{Coverage}\label{sec:crate-run-control:coverage}
+
+\begin{longtable}{@{}p{0.2\textwidth}p{0.5\textwidth}p{0.25\textwidth}@{}}
+\toprule
+Source file & Item & Documented in \\
+\midrule
+\endhead
+\file{Cargo.toml} & dependencies & \cref{sec:crate-run-control:deps} \\
+\file{src/lib.rs} & \code{pub mod history, residual, session, sweep} & \cref{sec:crate-run-control:purpose} \\
+\file{src/residual.rs} & \code{pub const PRESSURE_CRITERION}, \code{VELOCITY_CRITERION} & \cref{sec:crate-run-control:residual} \\
+ & \code{pub struct ResidualSample} & \cref{sec:crate-run-control:residual} \\
+ & \code{pub struct ResidualAccumulator}, \code{feed}, \code{finish} & \cref{sec:crate-run-control:residual,sec:crate-run-control:format} \\
+ & \code{pub fn is_converged} & \cref{sec:crate-run-control:convergence} \\
+\file{src/session.rs} & \code{pub enum RunStatus}, \code{pub enum RunEvent} & \cref{sec:crate-run-control:session} \\
+ & \code{pub struct RunSession}, \code{pub status} & \cref{sec:crate-run-control:session} \\
+ & \code{start}, \code{poll}, \code{cancel}, \code{samples}, \code{log_text} & \cref{sec:crate-run-control:session} \\
+ & private \code{contains_shell_metacharacters} & \cref{sec:crate-run-control:security} \\
+\file{src/history.rs} & \code{pub enum RunStatusRecord}, \code{pub enum RunSource} & \cref{sec:crate-run-control:history} \\
+ & \code{pub struct RunRecord}, \code{pub struct RunHistory} & \cref{sec:crate-run-control:history} \\
+ & \code{push}, \code{update_status}, \code{save}, \code{load} & \cref{sec:crate-run-control:history} \\
+\file{src/sweep.rs} & \code{pub struct SweepError} (+ \code{Display}) & \cref{sec:crate-run-control:sweep} \\
+ & \code{pub struct SweepFile}, \code{pub fn parse_sweep_file} & \cref{sec:crate-run-control:script} \\
+ & \code{pub fn generate_case_variants} & \cref{sec:crate-run-control:sweep} \\
+ & \code{pub struct CaseOutcome}, \code{pub struct SweepReport} & \cref{sec:crate-run-control:sweep} \\
+ & \code{pub fn run_sweep} & \cref{sec:crate-run-control:pool} \\
+all & \code{mod tests} (11 tests) & \cref{sec:crate-run-control:tests} \\
+\bottomrule
+\end{longtable}

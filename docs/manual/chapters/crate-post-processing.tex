@@ -1,0 +1,599 @@
+\chapter{Crate reference: post-processing}\label{ch:crate-post-processing}
+\index{post-processing@\texttt{post-processing}}
+
+\begin{notebox}[Scope and status]
+Source: \file{crates/post-processing/} --- \file{src/lib.rs} (12 lines),
+\file{src/poly_mesh.rs} (273), \file{src/field_reader.rs} (248), \file{src/cut_plane.rs} (107),
+\file{src/report.rs} (72), and \file{Cargo.toml}.
+
+This crate belongs to Epic jNF7Dy7 (Post-Processing). It was merged into \file{develop} with PR \#17
+(feature commit \code{54efe6e}) and is the newest crate in the workspace.
+\end{notebox}
+
+\section{Purpose and position in the pipeline}\label{sec:crate-post-processing:purpose}
+
+\crate{post-processing} reads a solved case straight from the files \OF{} wrote and answers
+``what is the value at this point''. It is pure Rust with no FFI and no dependency on any
+in-app run metadata: it never looks at \code{RunSession} or \code{RunHistory}, so a case solved
+from a plain WSL terminal reads the same as one solved through the GUI
+(\tor{TOR-05-jOrfkkV}).
+
+\begin{itemize}
+  \item \code{poly_mesh} parses \file{constant/polyMesh/} (\file{points}, \file{faces}, \file{owner}, \file{neighbour}) and
+    approximates cell centres.
+  \item \code{field_reader} picks the latest time directory and parses the \code{internalField} of
+    \file{U}, \file{p}, \file{k} and \file{epsilon}.
+  \item \code{cut_plane} defines an axis-aligned plane, intersects a pick ray with it, and
+    finds the nearest cell centre.
+  \item \code{report} formats and writes the plain-text report.
+\end{itemize}
+
+It sits at the end of the pipeline, after Run \& Monitoring (\cref{ch:crate-run-control}): when
+a run converges, \crate{app} switches to the Post-Processing tab and calls
+\code{PostProcessing::open}, which uses this crate.
+
+\section{Dependencies and reverse dependencies}\label{sec:crate-post-processing:deps}
+
+\paragraph{Dependencies.} None (\file{Cargo.toml} has no \code{[dependencies]} table); only
+\code{std}.
+
+\paragraph{Reverse dependencies.} Only \crate{app}:
+\begin{itemize}
+  \item \file{crates/app/src/screens/post_processing.rs} --- \code{find_latest_time_dir},
+    \code{read_result_fields}, \code{load_poly_mesh}, \code{default_cut_plane},
+    \code{ray_plane_intersection}, \code{nearest_cell}, \code{FieldValue},
+    \code{ResultFields}, \code{PolyMesh}, \code{CutPlane}, \code{generate_report_text}.
+  \item \file{crates/app/src/gui.rs} --- \code{generate_report_text} and \code{write_report}
+    (\code{export_post_processing_report}).
+\end{itemize}
+
+\section{The error type}\label{sec:crate-post-processing:error}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub enum PostProcessingError {
+    /// The latest time directory exists but is missing a field file, or a field file inside
+    /// it failed to parse (OpenFOAM still mid-write) -- never a crash.
+    Incomplete,
+    Io(String),
+}
+\end{rustcode}
+\src{crates/post-processing/src/lib.rs:6-12}
+
+\code{Incomplete} is returned for every parse failure and for unreadable field files.
+\code{Io(e.to_string())} is returned only by \code{load_poly_mesh} when a polyMesh file cannot
+be read. The type has no \code{Display} implementation and carries no user-facing text; the
+screen shows its own banner (\cref{sec:crate-post-processing:strings}).
+
+\section{Module poly\_mesh}\label{sec:crate-post-processing:polymesh}
+\index{polyMesh}
+
+\subsection{Recognized file shape}
+
+The module comment documents a fixed, recognized ASCII shape --- a \code{FoamFile} header,
+then a count, then a parenthesized list --- \emph{not} validated against a real mesh; real-mesh
+confirmation is the nightly/weekly validation gate's job. Examples matching the unit-test
+fixtures:
+
+\begin{foamcode}
+FoamFile { version 2.0; format ascii; class vectorField; object points; }
+4
+(
+(0 0 0)
+(1 0 0)
+(1 1 0)
+(0 1 0)
+)
+\end{foamcode}
+
+\begin{foamcode}
+FoamFile { format ascii; class faceList; object faces; }
+2
+(
+4(0 1 2 3)
+3(0 1 2)
+)
+\end{foamcode}
+
+\file{owner} and \file{neighbour} have the same shape with one cell index per line.
+
+\subsection{Shared helpers (crate-private)}
+
+\begin{rustcode}
+pub(crate) fn strip_comments(text: &str) -> String;
+pub(crate) fn find_count_and_list_body(text: &str) -> Option<(usize, String)>;
+\end{rustcode}
+\src{crates/post-processing/src/poly_mesh.rs:10-45}
+
+\begin{algo}[Locating the list]\label{alg:crate-post-processing:list}
+\begin{enumerate}
+  \item \code{strip_comments}: on every line, drop everything from the first \code{//}. Block
+    comments (\code{/* ... */}) are not stripped.
+  \item Trim every line. Scan for the first line that parses as \code{usize} (digits only) and
+    whose next line is exactly \code{(}. The \code{FoamFile} header uses braces, never a bare
+    \code{(} line, so this skips it. That number is the declared count \(n\).
+  \item Collect the non-empty lines after the \code{(} up to the first line that is exactly
+    \code{)}; join them with newlines as the body.
+  \item If no \code{)} line is found, return \code{None} --- a truncated write.
+\end{enumerate}
+\end{algo}
+
+The compact single-line form \(n\)\code{(...)} and binary format are therefore not recognized.
+
+\subsection{Parsers}
+
+\begin{rustcode}
+pub fn parse_points(text: &str) -> Result<Vec<[f64; 3]>, PostProcessingError>;
+pub fn parse_faces(text: &str) -> Result<Vec<Vec<usize>>, PostProcessingError>;
+pub fn parse_owner_or_neighbour(text: &str) -> Result<Vec<usize>, PostProcessingError>;
+\end{rustcode}
+\src{crates/post-processing/src/poly_mesh.rs:47-109}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Parser & Per body line \\
+\midrule
+\code{parse_points} & Strip leading \code{(} and trailing \code{)}; split on whitespace; keep
+tokens that parse as \code{f64} (others silently dropped); exactly 3 must remain. \\
+\code{parse_faces} & Find the first \code{(}; take the text between it and the last character
+(assumed to be \code{)}); keep tokens that parse as \code{usize}; at least one must remain. The
+leading vertex count \(N\) is not checked against the indices. \\
+\code{parse_owner_or_neighbour} & The trimmed line must parse as \code{usize}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+All three return \code{Incomplete} if the list is not found, a line fails its rule, or the
+number of entries differs from the declared count \(n\). Each body line is one entry, so a face
+written across several lines is not supported.
+
+\subsection{Cell centres}\label{sec:crate-post-processing:centres}
+\index{cell centre approximation}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolyMesh { pub cell_centers: Vec<[f64; 3]> }
+
+pub fn compute_cell_centers(points: &[[f64; 3]], faces: &[Vec<usize>],
+                            owner: &[usize], neighbour: &[usize]) -> Vec<[f64; 3]>;
+pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError>;
+\end{rustcode}
+\src{crates/post-processing/src/poly_mesh.rs:111-183}
+
+In \OF's convention, \code{owner[f]} is the cell that owns face \(f\), and \code{neighbour}
+lists the second cell only for internal faces, which come first. The code treats face \(f\)
+as internal exactly when \(f < \abs{\code{neighbour}}\).
+
+Let \(\vect{x}_v \in \mathbb{R}^3\) be the position of point \(v\), and let face \(f\) have the
+vertex list \(V_f\) with \(\abs{V_f}\) entries. The face centre is the plain vertex mean
+\begin{equation}\label{eq:crate-post-processing:facecentre}
+  \vect{x}_f = \frac{1}{\abs{V_f}} \sum_{v \in V_f} \vect{x}_v .
+\end{equation}
+The number of cells is \(N_c = 1 + \max(\code{owner} \cup \code{neighbour})\) (zero when both
+are empty). For each cell \(c\), let
+\(F_c = \{f : \code{owner}[f] = c\} \cup \{f < \abs{\code{neighbour}} : \code{neighbour}[f] = c\}\)
+be the set of faces touching it. The approximate centre is
+\begin{equation}\label{eq:crate-post-processing:cellcentre}
+  \vect{x}_c = \frac{1}{\max\bigl(\abs{F_c},\,1\bigr)} \sum_{f \in F_c} \vect{x}_f ,
+\end{equation}
+so a cell index that no face touches gets \((0,0,0)\).
+
+\begin{notebox}[Why this is not the true centroid]
+The true cell centroid is volume-weighted:
+\(\vect{x}_c^{\text{true}} = \frac{1}{\abs{\Omega_c}} \int_{\Omega_c} \vect{x} \dd V\), where
+\(\Omega_c\) is the cell's region. \OF{} approximates it by splitting the cell into pyramids,
+one per face, and weighting each pyramid's centroid by its volume, with face centres that are
+area-weighted. \Cref{eq:crate-post-processing:cellcentre} weights every face equally and uses
+vertex-mean face centres. The two agree for a parallelepiped (each opposite face pair averages
+to the centre) but differ when faces differ in size or count on each side --- for example a
+cell at a \cli{snappyHexMesh} refinement interface with four small faces on one side and one
+large face on the other is pulled toward the split side. The module comment calls this ``a
+documented simplification of the true volume-weighted centroid''.
+\end{notebox}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=2.2,font=\scriptsize]
+  \fill[sfPaper] (0,0) rectangle (1,2);
+  \draw[black!30] (0,0) rectangle (1,2);
+  \draw[sfAccent,very thick] (0,1) -- (1,1) node[right,text=black]{\(f_0\): internal, owner 0, neighbour 1};
+  \draw[black!70,very thick] (0,0) -- (1,0) node[right,text=black]{\(f_1\): boundary, owner 0};
+  \draw[black!70,very thick] (0,2) -- (1,2) node[right,text=black]{\(f_2\): boundary, owner 1};
+  \foreach \z in {0,1,2}{\fill (0.5,\z) circle (0.8pt);}
+  \node[left] at (0,0.5) {cell 0};
+  \node[left] at (0,1.5) {cell 1};
+  \draw[thick] (0.47,0.47) -- (0.53,0.53) (0.47,0.53) -- (0.53,0.47);
+  \draw[thick] (0.47,1.47) -- (0.53,1.53) (0.47,1.53) -- (0.53,1.47);
+  \node[below right] at (0.5,0.5) {\(\vect{x}_0=(0.5,0.5,0.5)\)};
+  \node[below right] at (0.5,1.5) {\(\vect{x}_1=(0.5,0.5,1.5)\)};
+  \draw[sfarrow] (0.5,1) to[out=200,in=160] node[left,sfnote]{owner} (0.45,0.62);
+  \draw[sfdash] (0.5,1) to[out=160,in=200] node[left,sfnote]{neighbour} (0.45,1.38);
+  \draw[sfarrow] (0.5,0) to[out=20,in=-20] (0.56,0.42);
+  \draw[sfarrow] (0.5,2) to[out=-20,in=20] (0.56,1.58);
+  \draw[-{Stealth},black!50] (-0.6,0) -- (-0.6,0.4) node[above]{\(z\)};
+  \node[anchor=north west,text width=60mm] at (2.5,1.9) {
+    \code{faces = [[4,5,6,7], [0,1,2,3], [8,9,10,11]]}\\
+    \code{owner = [0, 0, 1]}\\
+    \code{neighbour = [1]}\\[3pt]
+    \(F_0 = \{f_0, f_1\}\): \(\vect{x}_0 = \tfrac12\bigl((.5,.5,1)+(.5,.5,0)\bigr)\)\\
+    \(F_1 = \{f_0, f_2\}\): \(\vect{x}_1 = \tfrac12\bigl((.5,.5,1)+(.5,.5,2)\bigr)\)};
+\end{tikzpicture}
+\caption{Owner/neighbour topology of the two-cell unit-test fixture (side view, unit squares
+stacked in z). Dots are face centres, crosses the resulting cell centres.}
+\label{fig:crate-post-processing:topology}
+\end{figure}
+
+The fixture in \cref{fig:crate-post-processing:topology} is the test
+\code{test_cell_centers_average_every_touching_face_for_a_two_cell_fixture}; it lists only the
+three z-normal faces. With the four side faces of each unit cube added the result would be the
+same by symmetry.
+
+\paragraph{\texttt{load\_poly\_mesh}.} Reads \file{<case_dir>/constant/polyMesh/points},
+\file{faces}, \file{owner} and \file{neighbour} in that order (a read failure is
+\code{Io(..)}, a parse failure \code{Incomplete}), then returns \code{PolyMesh} with the
+centres from \cref{eq:crate-post-processing:cellcentre}. Only point positions are discarded
+after use; the struct holds only \code{cell_centers}.
+
+\begin{warningbox}[Possible panic on inconsistent files]
+\code{compute_cell_centers} indexes \code{owner[f]} for every face and \code{points[v]} for every
+vertex without bounds checks. If \file{owner} has fewer entries than \file{faces}, or a face
+refers to a point index beyond \file{points} (for example files from two different mesh writes),
+the call panics instead of returning \code{Incomplete}. A face with no vertices cannot come from
+\code{parse_faces}, but passed directly it would give NaN coordinates.
+\end{warningbox}
+
+\section{Module field\_reader}\label{sec:crate-post-processing:fields}
+
+\subsection{Types}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FieldValue { Scalar(f64), Vector([f64; 3]) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldData { Uniform(FieldValue), NonUniform(Vec<FieldValue>) }
+
+impl FieldData {
+    pub fn value_at(&self, cell_index: usize) -> Option<FieldValue>;
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResultFields { pub fields: BTreeMap<String, FieldData> }
+\end{rustcode}
+\src{crates/post-processing/src/field_reader.rs:10-102}
+
+\code{value_at} returns the uniform value for any index, or the per-cell value (\code{None}
+past the end of a non-uniform list).
+
+\subsection{Parsing a field file}
+
+\begin{rustcode}
+pub fn parse_field_file(text: &str) -> Result<FieldData, PostProcessingError>;
+\end{rustcode}
+\src{crates/post-processing/src/field_reader.rs:49-77}
+
+Recognized \code{internalField} forms:
+
+\begin{foamcode}
+internalField   uniform 0;
+internalField   uniform (10 0 0);
+internalField   nonuniform List<scalar>
+3
+(
+-142.3
+10.0
+5.5
+)
+;
+internalField   nonuniform List<vector>
+2
+(
+(18.1 0.2 -0.4)
+(0 0 0)
+)
+;
+\end{foamcode}
+
+\begin{algo}[parse\_field\_file]\label{alg:crate-post-processing:field}
+\begin{enumerate}
+  \item Strip \code{//} comments; find the first occurrence of \code{internalField} (else
+    \code{Incomplete}); take the rest after it, left-trimmed.
+  \item If it starts with \code{uniform}: take the text up to the first \code{;} and parse one
+    value.
+  \item If it starts with \code{nonuniform}: apply \cref{alg:crate-post-processing:list} to the
+    rest (the \code{List<...>} line is skipped because it is not a number), parse each body line
+    as one value, and require exactly \(n\) values.
+  \item Otherwise \code{Incomplete}.
+\end{enumerate}
+A value in parentheses must contain exactly three numbers (a \code{Vector}); anything else must
+parse as one \code{f64} (a \code{Scalar}). Any failure is \code{Incomplete}. \code{boundaryField}
+is never read.
+\end{algo}
+
+\subsection{Latest time directory}
+
+\begin{rustcode}
+pub fn find_latest_time_dir(case_dir: &Path) -> Option<PathBuf>;
+\end{rustcode}
+\src{crates/post-processing/src/field_reader.rs:82-97}
+
+Among the subdirectories of \code{case_dir} whose name parses as \code{f64}, it returns the one
+with the largest value:
+\begin{equation}\label{eq:crate-post-processing:latest}
+  d^\ast = \operatorname*{arg\,max}_{d \,\in\, \mathcal{D}} \tau(d), \qquad
+  \mathcal{D} = \{\, d \text{ a subdirectory} : \tau(d) = \code{name.parse::<f64>()} \text{ succeeds} \,\}.
+\end{equation}
+Parsing as \code{f64} makes integer (\file{1000}) and decimal (\file{0.015}) names sort
+numerically; \file{constant}, \file{system} and other non-numeric names are skipped.
+\file{0} is a candidate. Only a strictly greater value replaces the current best, so for equal
+values the first one in directory order wins. It returns \code{None} if the directory cannot be
+read or has no numeric subdirectory. Rust's \code{f64} parser also accepts names such as
+\file{inf} or \file{1e3}, so such directories would be candidates too.
+
+\subsection{Reading the result fields}
+
+\begin{rustcode}
+pub fn read_result_fields(time_dir: &Path) -> Result<ResultFields, PostProcessingError>;
+\end{rustcode}
+\src{crates/post-processing/src/field_reader.rs:104-123}
+
+For each name in the fixed list \file{U}, \file{p}, \file{k}, \file{epsilon}: skip it if the
+file does not exist; read it (a read error is \code{Incomplete}); parse it with
+\code{parse_field_file}, returning the first error. If no field was found at all, return
+\code{Incomplete} (\tor{TOR-05-NdYX1ws}). A truncated, mid-write file therefore yields
+\code{Incomplete}, never a panic. Missing \emph{individual} fields are not an error. Other
+fields in the time directory (for example \file{nut}, \file{phi}) are ignored.
+
+\section{Module cut\_plane}\label{sec:crate-post-processing:cutplane}
+\index{cut plane}\index{ray--plane intersection}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis { X, Y, Z }          // private index(): X=0, Y=1, Z=2
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CutPlane { pub axis: Axis, pub offset: f64 }
+
+pub fn default_cut_plane(center: [f64; 3]) -> CutPlane;
+pub fn ray_plane_intersection(origin: [f64; 3], direction: [f64; 3],
+                              plane: CutPlane) -> Option<[f64; 3]>;
+pub fn nearest_cell(point: [f64; 3], cell_centers: &[[f64; 3]]) -> Option<usize>;
+\end{rustcode}
+\src{crates/post-processing/src/cut_plane.rs:5-78}
+
+A \code{CutPlane} is the set \(\{\vect{x} : x_k = d\}\), where \(k\) is the axis index and
+\(d\) is \code{offset}; its unit normal is \(\unitvec{n} = \unitvec{e}_k\). The module comment
+notes that no requirement names an orientation, so this is the simplest plane that makes the
+point pick well defined. \code{default_cut_plane(center)} always returns the Z plane through
+\code{center[2]}; the X and Y variants exist but nothing in the workspace creates them.
+\crate{app} passes the bounding-box centre of the cell centres.
+
+\paragraph{Ray--plane intersection.} For a ray \(\vect{p}(t) = \vect{o} + t\,\vect{r}\) with
+origin \(\vect{o}\) (\code{origin}), direction \(\vect{r}\) (\code{direction}, need not be unit
+length) and parameter \(t \ge 0\), the general intersection with a plane
+\(\unitvec{n}\cdot\vect{x} = d\) is
+\begin{equation}\label{eq:crate-post-processing:ray}
+  t = \frac{d - \unitvec{n}\cdot\vect{o}}{\unitvec{n}\cdot\vect{r}}
+    \;=\; \frac{d - o_k}{r_k} \quad\text{for } \unitvec{n} = \unitvec{e}_k,
+  \qquad \vect{p} = \vect{o} + t\,\vect{r}.
+\end{equation}
+The code returns \code{None} when
+\begin{equation}\label{eq:crate-post-processing:guard}
+  \abs{r_k} < 10^{-9} \quad\text{(ray parallel to the plane)} \qquad\text{or}\qquad t < 0
+  \quad\text{(plane behind the origin)},
+\end{equation}
+and \code{Some(}\(\vect{p}\)\code{)} otherwise (\(t = 0\), an origin on the plane, is accepted).
+The hit is not clipped to the mesh: a point far outside it still snaps to the nearest cell.
+
+\paragraph{Nearest cell.} With cell centres \(\vect{x}_0,\dots,\vect{x}_{N_c-1}\)
+(\cref{eq:crate-post-processing:cellcentre}),
+\begin{equation}\label{eq:crate-post-processing:nearest}
+  c^\ast = \argmin_{c \in \{0,\dots,N_c-1\}} \norm{\vect{p} - \vect{x}_c}^2 ,
+\end{equation}
+found by a linear \(O(N_c)\) scan (the module comment accepts this for the epic's scale). Ties go
+to the lowest index (\code{Iterator::min_by} returns the first minimum). An empty slice gives
+\code{None}. If any squared distance is NaN, \code{partial_cmp(..).unwrap()} panics.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x={(1cm,0cm)},y={(0.5cm,0.38cm)},z={(0cm,1cm)},font=\scriptsize,scale=1.15]
+  % mesh bounding box
+  \draw[black!35] (0,0,0) -- (4,0,0) -- (4,3,0) -- (0,3,0) -- cycle;
+  \draw[black!35] (0,0,2) -- (4,0,2) -- (4,3,2) -- (0,3,2) -- cycle;
+  \foreach \x/\y in {0/0,4/0,4/3,0/3}{\draw[black!35] (\x,\y,0) -- (\x,\y,2);}
+  % cut plane z = 1
+  \fill[sfAccent,opacity=0.15] (0,0,1) -- (4,0,1) -- (4,3,1) -- (0,3,1) -- cycle;
+  \draw[sfAccent,thick] (0,0,1) -- (4,0,1) -- (4,3,1) -- (0,3,1) -- cycle;
+  \node[text=sfAccent,anchor=west] at (4,3,1) {plane \(z = d\)};
+  \draw[-{Stealth},sfAccent,thick] (0.6,2.4,1) -- (0.6,2.4,1.7) node[above]{\(\unitvec{n}=\unitvec{e}_z\)};
+  % cell centres
+  \foreach \x/\y/\z in {1/1/0.5,3/1/0.5,1/2/0.5,3/2/0.5,1/1/1.5,3/1/1.5,1/2/1.5,3/2/1.5}{
+    \fill[black!55] (\x,\y,\z) circle (0.9pt);}
+  % ray
+  \coordinate (o) at (6.2,-1.6,3.6);
+  \coordinate (p) at (2.6,1.3,1);
+  \fill (o) circle (1.2pt) node[above right]{\(\vect{o}\) (camera)};
+  \draw[thick,-{Stealth}] (o) -- ($(o)!0.35!(p)$) node[above right]{\(\vect{r}\)};
+  \draw[thick] ($(o)!0.35!(p)$) -- (p);
+  \draw[thick,dashed,black!40] (p) -- ($(o)!1.25!(p)$);
+  \fill[sfWarn] (p) circle (1.5pt) node[below right,text=sfWarn]{\(\vect{p}=\vect{o}+t\vect{r}\)};
+  \draw[sfdash,sfOk] (p) -- (3,1,1.5);
+  \fill[sfOk] (3,1,1.5) circle (1.5pt) node[above,text=sfOk]{\(\vect{x}_{c^\ast}\)};
+  \draw[-{Stealth}] (-0.8,0,0) -- (0.2,0,0) node[right]{\(x\)};
+  \draw[-{Stealth}] (-0.8,0,0) -- (-0.8,0.9,0) node[above]{\(y\)};
+  \draw[-{Stealth}] (-0.8,0,0) -- (-0.8,0,0.9) node[above]{\(z\)};
+\end{tikzpicture}
+\caption{Pick geometry: the camera ray meets the axis-aligned cut plane at p, and the probe
+reads the cell whose approximate centre is nearest to p.}
+\label{fig:crate-post-processing:pick}
+\end{figure}
+
+In \crate{app} the ray comes from \code{OrbitCamera::screen_to_ray} as \code{f32} and is widened
+to \code{f64} before the call. The pipeline is screen point, then ray, then
+\cref{eq:crate-post-processing:ray}, then \cref{eq:crate-post-processing:nearest}, then
+\code{FieldData::value_at}\((c^\ast)\) for every loaded field. No triangle or mesh ray casting is
+involved.
+
+\section{Module report}\label{sec:crate-post-processing:report}
+\index{report export}
+
+\begin{rustcode}
+pub fn generate_report_text(case_name: &str, solver: &str, cell_count: usize,
+                            point: [f64; 3], field_values: &[(String, String)]) -> String;
+pub fn write_report(path: &Path, text: &str) -> io::Result<()>;
+\end{rustcode}
+\src{crates/post-processing/src/report.rs:8-43}
+
+The format matches the S-05 wireframe's Report Preview (\tor{TOR-05-7Bqk6Wh}). Every line ends
+with a newline:
+
+\begin{textcode}
+Case: <case_name>, <solver>, <cell_count with comma thousands separators> cells.
+Point (<x:.2>, <y:.2>, <z:.2>)
+<name> = <value>          (one line per field_values entry, in the given order)
+\end{textcode}
+
+The thousands separator comes from a private \code{format_thousands} (842114 becomes
+\texttt{842,114}; 1000 becomes \texttt{1,000}; 5 stays \texttt{5}). Coordinates use two
+decimals. Names and values are inserted verbatim with no escaping or units added.
+\code{write_report} is a plain \code{std::fs::write} (not atomic).
+
+Exact output of the unit test's call
+\code{generate_report_text("plane.stl", "simpleFoam", 842_114, [1.20, 0.00, 0.35], &[("p", "-142.3 Pa"), ("U", "(18.1, 0.2, -0.4) m/s")])}:
+
+\begin{textcode}
+Case: plane.stl, simpleFoam, 842,114 cells.
+Point (1.20, 0.00, 0.35)
+p = -142.3 Pa
+U = (18.1, 0.2, -0.4) m/s
+\end{textcode}
+
+What \crate{app} passes: \code{solver} is always \texttt{"simpleFoam"}; \code{cell_count} is
+\code{cell_centers.len()}; the point is the picked point or \((0,0,0)\) if none; the values come
+from \code{picked_field_values}, formatted with one decimal (\code{{:.1}}) and no units, in
+\code{BTreeMap} name order (\file{U}, \file{epsilon}, \file{k}, \file{p}).
+
+\section{Errors and user-facing strings}\label{sec:crate-post-processing:strings}
+
+The crate itself has no user-facing strings apart from the report text above. The banner the
+Post-Processing screen shows for any \code{find_latest_time_dir}, \code{read_result_fields} or
+\code{load_poly_mesh} failure is defined in \crate{app}
+\src{crates/app/src/screens/post_processing.rs:49-55}: problem \uistr{Could not read the result
+fields: the time directory is incomplete.}, action \uistr{Wait for the run to finish writing,
+then retry.}, button \ui{Retry} (\cref{ch:crate-app}).
+
+\section{Usage example}\label{sec:crate-post-processing:examples}
+
+\begin{rustcode}
+use post_processing::{cut_plane, field_reader, poly_mesh, report, PostProcessingError};
+
+fn probe(case_dir: &std::path::Path, origin: [f64; 3], dir: [f64; 3])
+    -> Result<String, PostProcessingError>
+{
+    let time_dir = field_reader::find_latest_time_dir(case_dir)
+        .ok_or(PostProcessingError::Incomplete)?;
+    let fields = field_reader::read_result_fields(&time_dir)?;
+    let mesh = poly_mesh::load_poly_mesh(case_dir)?;
+
+    let plane = cut_plane::CutPlane { axis: cut_plane::Axis::Z, offset: 0.5 };
+    let point = cut_plane::ray_plane_intersection(origin, dir, plane)
+        .ok_or(PostProcessingError::Incomplete)?;
+    let cell = cut_plane::nearest_cell(point, &mesh.cell_centers)
+        .ok_or(PostProcessingError::Incomplete)?;
+
+    let values: Vec<(String, String)> = fields.fields.iter()
+        .filter_map(|(name, data)| data.value_at(cell).map(|v| (name.clone(), format!("{v:?}"))))
+        .collect();
+    Ok(report::generate_report_text("my-case", "simpleFoam",
+                                    mesh.cell_centers.len(), point, &values))
+}
+\end{rustcode}
+
+\section{Tests}\label{sec:crate-post-processing:tests}
+
+\begin{longtable}{@{}p{0.45\textwidth}p{0.5\textwidth}@{}}
+\toprule
+Test & What it proves \\
+\midrule
+\endhead
+\multicolumn{2}{@{}l}{\file{poly_mesh.rs}} \\
+\code{test_parse_points_reads_a_small_fixture} & Four points with a header are read. \\
+\code{test_parse_faces_reads_mixed_face_sizes} & A quad and a triangle are read. \\
+\code{test_cell_centers_average_every_touching_face_for_a_two_cell_fixture} & The two-cell
+fixture of \cref{fig:crate-post-processing:topology} gives \((0.5,0.5,0.5)\) and
+\((0.5,0.5,1.5)\). \\
+\code{test_find_count_and_list_body_returns_none_on_truncated_file} & A list without \code{)} is
+\code{None}. \\
+\multicolumn{2}{@{}l}{\file{field_reader.rs}} \\
+\code{test_parse_field_file_uniform_scalar} & \code{uniform 0} answers 0.0 at any index. \\
+\code{test_parse_field_file_nonuniform_scalar} & Per-cell values; \code{None} past the end. \\
+\code{test_parse_field_file_nonuniform_vector} & Vector list parsing. \\
+\code{test_read_result_fields_from_a_hand_written_fixture_case} (\tor{TOR-05-jOrfkkV}) &
+\file{1000} beats \file{0}; \file{p} and \file{U} are read from a hand-written case. \\
+\code{test_incomplete_time_directory_is_reported_not_crashed} (\tor{TOR-05-NdYX1ws}) & A
+truncated \file{p} gives \code{Err(Incomplete)}. \\
+\multicolumn{2}{@{}l}{\file{cut_plane.rs}} \\
+\code{test_ray_plane_intersection_on_axis_aligned_plane} (\tor{TOR-05-z7SkUGs}) & A Z ray hits
+\((1,3,2)\); a parallel ray and a plane behind the origin give \code{None}. \\
+\code{test_nearest_cell_picks_the_closest_center} & Picks the closest of three centres. \\
+\multicolumn{2}{@{}l}{\file{report.rs}} \\
+\code{test_generate_report_text_contains_case_name_cell_count_and_field_values} (\tor{TOR-05-7Bqk6Wh}) &
+The header line and both field lines appear verbatim. \\
+\code{test_format_thousands} & 842114, 5 and 1000. \\
+\bottomrule
+\end{longtable}
+
+\section{Limitations and simplifications}\label{sec:crate-post-processing:limits}
+
+\begin{itemize}
+  \item ASCII only, in the multi-line list shape of \cref{alg:crate-post-processing:list}; no
+    binary, compact single-line lists, multi-line faces or block-comment stripping. The shape has
+    not been checked against a real \OF{} mesh.
+  \item Only \file{constant/polyMesh} is read, never a \file{<time>/polyMesh}. The meshing runner
+    calls \cli{snappyHexMesh} with only \cli{-case}; whether the final mesh ends up in
+    \file{constant/polyMesh} is for real-backend validation to confirm.
+  \item Cell centres are approximate (\cref{sec:crate-post-processing:centres}); cross-file
+    inconsistencies can panic.
+  \item Only four fields (\file{U}, \file{p}, \file{k}, \file{epsilon}) and only
+    \code{internalField}; no interpolation --- the probe returns the nearest cell's value.
+  \item The cut plane is always axis-aligned and, by default, the Z plane; picks are not clipped
+    to the mesh; nearest-cell lookup is linear.
+\end{itemize}
+
+\section{Notes on discrepancies}\label{sec:crate-post-processing:notes}
+
+\begin{itemize}
+  \item \file{docs/architecture.md} section 5's crate table lists \code{poly_mesh}'s functions but
+    omits \code{load_poly_mesh} and \code{PolyMesh}; section 6 uses \code{load_poly_mesh}.
+  \item \file{docs/architecture.md} says ``Add Cut Plane'' picks a plane through ``the mesh's own
+    bounding-box center''; \crate{app} computes the bounding box of the approximate cell
+    centres, not of the mesh points.
+  \item The \code{PostProcessingError::Incomplete} doc comment and \tor{TOR-05-NdYX1ws} promise
+    ``never a crash''; that holds for field files but not for every inconsistent polyMesh
+    (warning box in \cref{sec:crate-post-processing:centres}).
+\end{itemize}
+
+\section{Coverage}\label{sec:crate-post-processing:coverage}
+
+\begin{longtable}{@{}p{0.22\textwidth}p{0.48\textwidth}p{0.25\textwidth}@{}}
+\toprule
+Source file & Item & Documented in \\
+\midrule
+\endhead
+\file{Cargo.toml} & (no dependencies) & \cref{sec:crate-post-processing:deps} \\
+\file{src/lib.rs} & \code{pub mod cut_plane, field_reader, poly_mesh, report} & \cref{sec:crate-post-processing:purpose} \\
+ & \code{pub enum PostProcessingError} & \cref{sec:crate-post-processing:error} \\
+\file{src/poly_mesh.rs} & \code{pub(crate) strip_comments}, \code{find_count_and_list_body} & \cref{sec:crate-post-processing:polymesh} \\
+ & \code{pub fn parse_points}, \code{parse_faces}, \code{parse_owner_or_neighbour} & \cref{sec:crate-post-processing:polymesh} \\
+ & \code{pub struct PolyMesh}, \code{pub fn compute_cell_centers}, \code{pub fn load_poly_mesh} & \cref{sec:crate-post-processing:centres} \\
+\file{src/field_reader.rs} & \code{pub enum FieldValue}, \code{pub enum FieldData}, \code{value_at} & \cref{sec:crate-post-processing:fields} \\
+ & \code{pub fn parse_field_file} & \cref{sec:crate-post-processing:fields} \\
+ & \code{pub fn find_latest_time_dir} & \cref{sec:crate-post-processing:fields} \\
+ & \code{pub struct ResultFields}, \code{pub fn read_result_fields} & \cref{sec:crate-post-processing:fields} \\
+\file{src/cut_plane.rs} & \code{pub enum Axis}, \code{pub struct CutPlane}, \code{pub fn default_cut_plane} & \cref{sec:crate-post-processing:cutplane} \\
+ & \code{pub fn ray_plane_intersection}, \code{pub fn nearest_cell} & \cref{sec:crate-post-processing:cutplane} \\
+\file{src/report.rs} & \code{pub fn generate_report_text}, \code{pub fn write_report} & \cref{sec:crate-post-processing:report} \\
+all & \code{mod tests} (13 tests) & \cref{sec:crate-post-processing:tests} \\
+\bottomrule
+\end{longtable}

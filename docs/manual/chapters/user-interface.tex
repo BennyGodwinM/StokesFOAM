@@ -1,0 +1,484 @@
+\chapter{The User Interface}\label{ch:user-interface}
+
+This chapter describes the \SF{} main window as it is built in version 0.1.0: the native menu
+bar, the workflow bar and the rules that unlock its tabs, the docking panels, projects and
+units, the theme, and keyboard use. The individual workflow screens are covered in
+\cref{ch:user-geometry,ch:user-mesh,ch:user-case-setup,ch:user-run,ch:user-post}.
+
+The audience is a CFD engineer who already knows \OF{} and its dictionaries but has never used
+\SF{}. Where \SF{} writes or runs something \OF-specific, the \OF{} name is given so you can
+check the result by hand.
+
+\begin{notebox}[Scope]
+Everything here describes behaviour that exists in the code. That includes the Post-Processing
+screen (\cref{ch:user-post}), the newest addition. Features
+that are planned but not built are collected in \cref{sec:user-interface:not-yet}.
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Main window anatomy}\label{sec:user-interface:anatomy}
+\index{main window}
+
+The window has four parts, from top to bottom:
+
+\begin{enumerate}
+  \item The \textbf{native Windows menu bar}, with \ui{File}, \ui{Edit}, \ui{View}, \ui{Window}
+        and \ui{Help}. See \cref{sec:user-interface:menus}.
+  \item The \textbf{workflow bar}. It holds the \uistr{StokesFOAM} brand mark, six destination
+        tabs, and a version button labelled \uistr{StokesFOAM v0.1.0} that opens the About
+        dialog. See \cref{sec:user-interface:workflow-bar}.
+  \item A single \textbf{page heading} naming the current screen. It matches the window title,
+        which reads \uistr{StokesFOAM --- \textit{heading}}.
+  \item The \textbf{central area} that shows the active screen.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
+  % window frame
+  \draw[thick,fill=white] (0,0) rectangle (150,100);
+  \fill[black!8] (0,94) rectangle (150,100);
+  \node[anchor=west] at (2,97) {StokesFOAM --- Geometry Workspace};
+  \node[anchor=east] at (148,97) {\_\ \ $\square$\ \ $\times$};
+  % menu bar
+  \draw (0,88) rectangle (150,94);
+  \node[anchor=west] at (2,91) {File\quad Edit\quad View\quad Window\quad Help};
+  % workflow bar
+  \draw[fill=sfPaper] (0,80) rectangle (150,88);
+  \node[anchor=west,font=\small\sffamily\bfseries] at (2,84) {StokesFOAM};
+  \draw (22,81.5) -- (22,86.5);
+  \node[anchor=west,draw=sfAccent,fill=sfAccent!15,inner sep=1pt] at (24,84) {Geometry};
+  \node[anchor=west] at (39,84) {Mesh};
+  \node[anchor=west,text=black!40] at (49,84) {Case Setup};
+  \node[anchor=west,text=black!40] at (67,84) {Run \& Monitor};
+  \node[anchor=west] at (88,84) {Post-Processing};
+  \node[anchor=west] at (113,84) {History \& Trust};
+  \node[anchor=east,draw,rounded corners=1pt,inner sep=1pt] at (149,84) {StokesFOAM v0.1.0};
+  % heading
+  \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,76) {Geometry Workspace};
+  % dock area
+  \draw (1,1) rectangle (149,72);
+  % properties right 25%
+  \draw[fill=sfPaper] (112,1) rectangle (149,72);
+  \node[anchor=north west] at (113,71) {\textbf{Properties}};
+  \node[anchor=north west,text=black!60] at (113,66) {No selection.};
+  % model tree left
+  \draw[fill=sfPaper] (1,1) rectangle (25,72);
+  \node[anchor=north west] at (2,71) {\textbf{Model Tree}};
+  \node[anchor=north west,text=black!60,align=left] at (2,66) {Geometry tree\\No geometry\\imported yet.};
+  % viewport
+  \draw (25,19) rectangle (112,72);
+  \node[anchor=north west] at (26,71) {\textbf{3D Viewport}};
+  \node[text=black!60,align=center] at (68.5,45) {active screen content\\(Geometry Workspace, \cref{ch:user-geometry})};
+  % log
+  \draw[fill=sfPaper] (25,1) rectangle (112,19);
+  \node[anchor=north west] at (26,18) {\textbf{Log}};
+  \node[anchor=north west,text=black!60] at (26,13) {StokesFOAM log output appears here.};
+\end{tikzpicture}
+\caption{Schematic of the main window on the Geometry tab. The locked tabs are greyed. The
+proportions follow the default dock layout: Properties takes the right 25\%, the Model Tree
+takes 22\% of the remaining width, and the Log takes the bottom 25\% of the viewport column.}
+\label{fig:user-interface:anatomy}
+\end{figure}
+
+\subsection{Dock panels}\label{sec:user-interface:dock}
+\index{dock panels}
+
+Only the \ui{Geometry} tab uses the docking layout. The other tabs draw their screen directly
+under the heading. The four dock tabs are listed below:
+
+\begin{description}
+  \item[\ui{3D Viewport}] Holds the whole Geometry Workspace screen (\cref{ch:user-geometry}).
+    Despite its name, it shows a top-down 2D preview of the STL. The real 3D viewport appears on
+    the Mesh and Post-Processing screens.
+  \item[\ui{Model Tree}] Starts with the label \uistr{Geometry tree}, then lists the geometry.
+    Before an import it shows \uistr{No geometry imported yet.} After an import it shows these
+    lines:
+    \begin{itemize}
+      \item \uistr{\textit{file}.stl $\cdot$ \textit{N} triangles} (with thousands separators,
+        e.g.\ \uistr{1,000,000});
+      \item \uistr{Watertight check: \textit{N} open-edge loops};
+      \item one \uistr{Patch \textit{name} --- \textit{N} faces} line per named patch;
+      \item one \uistr{Refinement box \textit{i}} line per refinement box.
+    \end{itemize}
+  \item[\ui{Properties}] Always shows \uistr{No selection.} It is a placeholder in this build.
+  \item[\ui{Log}] Always shows \uistr{StokesFOAM log output appears here.} It is a placeholder.
+    The real log goes to the console (\cref{sec:troubleshooting:logs}).
+\end{description}
+
+You can drag the dock tabs to rearrange or resize them, as in any \code{egui_dock} layout. Each
+launch starts from the default layout (\cref{sec:user-reliability:layout}).
+
+\src{crates/app/src/gui.rs:128}
+
+% ---------------------------------------------------------------------
+\section{Menus}\label{sec:user-interface:menus}
+\index{menu bar}
+
+The menu bar is a real Windows menu, built with \code{muda}. Its items are listed in
+\cref{tab:user-interface:menus}.
+
+\begin{table}[htbp]
+\centering
+\caption{Native menu bar items in version 0.1.0.}
+\label{tab:user-interface:menus}
+\begin{tabularx}{\textwidth}{@{}llL@{}}
+\toprule
+Menu & Item (shortcut shown) & Effect in this build \\
+\midrule
+\ui{File}   & \ui{Close} (\kbd{Alt+F4}) & Closes the window. This is a clean shutdown. \\
+            & \ui{Quit}                 & Ends the application's message loop. \\
+\ui{Edit}   & \ui{Undo} (\kbd{Ctrl+Z}), \ui{Redo} (\kbd{Ctrl+Y}) &
+  Standard Windows edit roles. The menu items do \emph{not} drive the project undo history.
+  Use the keyboard shortcuts in \cref{tab:user-interface:shortcuts} instead. \\
+            & \ui{Cut}, \ui{Copy}, \ui{Paste}, \ui{Select All} (\kbd{Ctrl+X}/\kbd{C}/\kbd{V}/\kbd{A}) &
+  Standard edit roles. They are useful inside text fields. \\
+\ui{View}   & (empty) & No items yet. \\
+\ui{Window} & \ui{Minimize} (\kbd{Ctrl+M}) & Minimises the window. \\
+\ui{Help}   & \ui{About StokesFOAM} & Opens the About dialog. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+There is no \menu{File > New}, \menu{File > Open} or \menu{File > Save}. Projects are created
+and opened with buttons on the Geometry tab, and they save automatically
+(\cref{sec:user-interface:projects}).
+
+\paragraph{About dialog.} The \ui{About StokesFOAM} window shows two lines and a button:
+\uistr{StokesFOAM v0.1.0}, \uistr{Theme: Dark (follows system)} (or \uistr{Light}), and
+\ui{Close}. The workflow bar's version button opens the same dialog.
+
+\src{crates/app/src/gui.rs:29}
+
+% ---------------------------------------------------------------------
+\section{The workflow bar}\label{sec:user-interface:workflow-bar}
+\index{workflow bar}
+
+The workflow bar has six tabs, always in this order: \ui{Geometry}, \ui{Mesh}, \ui{Case Setup},
+\ui{Run \& Monitor}, \ui{Post-Processing}, \ui{History \& Trust}. The current tab is drawn
+selected. A locked tab is greyed and cannot be activated, but it stays in the keyboard focus
+order. At the minimum window width of \SI{1024}{px}, the bar wraps to a second line rather than
+clipping.
+
+\Cref{tab:user-interface:headings} lists the page heading and window title for each tab.
+
+\begin{table}[htbp]
+\centering
+\caption{Tabs, headings and unlock conditions.}
+\label{tab:user-interface:headings}
+\begin{tabularx}{\textwidth}{@{}llL@{}}
+\toprule
+Tab & Page heading & Enabled when \\
+\midrule
+\ui{Geometry} & Geometry Workspace & Always. \\
+\ui{Mesh} & Mesh & Always. Meshing still needs an imported geometry. \\
+\ui{Case Setup} & Case Setup & The latest mesh run passed every mesh check, \emph{or} a
+  justified override has been recorded for it (\cref{sec:user-mesh:override}). \\
+\ui{Run \& Monitor} & Run \& Monitor & The Case Setup Wizard has written the case (you clicked
+  \ui{Solve} and the write succeeded). \\
+\ui{Post-Processing} & Post-Processing & Always. The screen shows an empty state until results
+  exist on disk. \\
+\ui{History \& Trust} & History \& Trust & Always. It is a placeholder in this build. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=9mm and 14mm,font=\small]
+  \node[sfstate] (geo) {Geometry\\\footnotesize always enabled};
+  \node[sfstate,right=of geo] (mesh) {Mesh\\\footnotesize always enabled};
+  \node[sfstate,right=of mesh,draw=black!40,text=black!60] (cs) {Case Setup\\\footnotesize locked};
+  \node[sfstate,below=14mm of cs] (csu) {Case Setup\\\footnotesize enabled};
+  \node[sfstate,left=of csu,draw=black!40,text=black!60] (run) {Run \& Monitor\\\footnotesize locked};
+  \node[sfstate,below=14mm of run] (runu) {Run \& Monitor\\\footnotesize enabled};
+  \node[sfstate,left=of runu] (post) {Post-Processing\\\footnotesize always enabled};
+  \draw[sfarrow] (geo) -- node[above,sfnote]{import STL} (mesh);
+  \draw[sfarrow] (mesh) -- node[above,sfnote]{\ui{Mesh}} (cs);
+  \draw[sfarrow] (cs) -- node[right,sfnote,align=left]{all checks Pass\\or override recorded} (csu);
+  \draw[sfarrow] (csu) -- node[above,sfnote]{\ui{Solve}} (run);
+  \draw[sfarrow] (run) -- node[left,sfnote,align=right]{case written\\successfully} (runu);
+  \draw[sfarrow] (runu) -- node[above,sfnote,align=center]{run Converged\\(automatic switch)} (post);
+  \draw[sfdash] (csu.east) -- ++(8mm,0) |- node[pos=0.25,right,sfnote,align=left]{new \ui{Mesh} run\\clears override} (cs.east);
+\end{tikzpicture}
+\caption{When each workflow-bar tab unlocks. \ui{Geometry}, \ui{Mesh}, \ui{Post-Processing} and
+\ui{History \& Trust} are always enabled. Starting a new mesh run clears an earlier override,
+and Undo can also re-lock \ui{Case Setup} by restoring an earlier mesh result.}
+\label{fig:user-interface:unlock}
+\end{figure}
+
+Two tab changes happen automatically:
+\begin{itemize}
+  \item When a run on \ui{Run \& Monitor} reaches \textbf{Converged}, \SF{} loads the results and
+        switches to \ui{Post-Processing} (\cref{sec:user-run:converged}).
+  \item On \ui{Post-Processing}, the empty state's link \ui{Go to Run \& Monitor} switches to
+        tab~4. That tab may still be locked, but the link ignores the lock.
+\end{itemize}
+
+\src{crates/app/src/gui.rs:369}
+
+% ---------------------------------------------------------------------
+\section{Projects}\label{sec:user-interface:projects}
+\index{project!creating}\index{project!opening}
+
+A project is one JSON file named \file{<name>.stokesfoam.json}, plus a few sibling files. You
+can import and mesh geometry with no project open, but lengths have no unit until a project
+exists, and nothing is saved.
+
+\subsection{Creating a project}\label{sec:user-interface:new-project}
+
+The \ui{New Project} and \ui{Open Project\ldots} buttons appear on the Geometry tab, under the
+screen's current state. To create a project:
+
+\begin{enumerate}
+  \item Click \ui{New Project}. A dialog titled \uistr{New Project} opens.
+  \item Type a name into \uistr{Project name}.
+  \item Pick a unit from \uistr{Units}: \uistr{mm} (the default), \uistr{m} or \uistr{in}.
+  \item Click \ui{Create}. Focus returns to the \ui{New Project} button. \ui{Cancel} or
+        \kbd{Esc} closes the dialog without creating anything.
+\end{enumerate}
+
+The file is written to your Windows \file{Documents} folder. If that folder cannot be found,
+\SF{} uses the system temporary folder instead. The dialog has no folder picker.
+
+\paragraph{Name validation.} The name is trimmed before it is checked. If it is invalid, the
+error appears in red under the name field, and keyboard focus moves to the field. The two
+validation messages are:
+
+\begin{textcode}
+Enter a project name.
+Project names cannot contain \ / : * ? " < > | or end with a period. Remove those characters.
+\end{textcode}
+
+The second message also applies to control characters. If the file cannot be written, the
+dialog stays open and shows:
+
+\begin{textcode}
+Could not create the project file (<operating-system error>). Choose a different name.
+\end{textcode}
+
+\begin{warningbox}
+Creating a project whose name matches an existing file in \file{Documents} overwrites that
+file without asking. Also, create only one new project per session: if a project is already
+open, a second \ui{New Project} writes the new file, but later saves keep going to the first
+project's file. Restart \SF{} before creating another project.
+\end{warningbox}
+
+\subsection{Units}\label{sec:user-interface:units}
+\index{units}
+
+The project unit is how \SF{} interprets the raw STL coordinates. STL files carry no unit of
+their own. A length $\ell$ in project units converts to metres as
+\begin{equation}
+  \ell_{\si{\metre}} = k_u\,\ell,\qquad
+  k_u = \begin{cases}
+    10^{-3} & \text{for \uistr{mm}},\\
+    1 & \text{for \uistr{m}},\\
+    0.0254 & \text{for \uistr{in}}.
+  \end{cases}
+  \label{eq:user-interface:units}
+\end{equation}
+In this build, the unit affects only the labels in the Domain readout
+(\cref{sec:user-geometry:domain}). The \OF{} dictionaries are written from the raw coordinates
+with \code{scale 1;}, so the mesh is in the STL's own numbers. The Case Setup Wizard always
+uses \si{\metre\per\second} for velocity, whatever the project unit.
+
+\subsection{Opening a project}
+
+\ui{Open Project\ldots} opens a native file dialog filtered to \uistr{StokesFOAM project}
+(\file{*.json}). The file name must end in \file{.stokesfoam.json}. Any other \file{.json}
+file, or a file that is not valid JSON, is silently ignored. A file that parses but fails the
+safety checks shows an error banner instead
+(\cref{tab:troubleshooting:catalogue}, ``Could not open this project'').
+
+\begin{notebox}
+After an open, the \ui{Model Tree} lists the restored geometry. The \ui{3D Viewport} panel may
+still show its empty state, though, because opening restores the data but not the screen
+state. The Case Setup tab unlocks if the restored mesh passed or was overridden.
+\end{notebox}
+
+\subsection{Saving}\label{sec:user-interface:saving}
+\index{project!saving}
+
+There is no Save command. Once a project exists, every change to its state is written
+atomically to \file{<name>.stokesfoam.json} as you make it. A separate 30-second autosave also
+writes recovery copies (\cref{ch:user-reliability}). \Cref{tab:user-interface:saved} shows
+what the project file contains.
+
+\begin{table}[htbp]
+\centering
+\caption{What the project file stores.}
+\label{tab:user-interface:saved}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+Saved & Not saved \\
+\midrule
+\begin{minipage}[t]{0.45\textwidth}\raggedright
+Project name and unit; imported triangles and file name; watertight count and repair report;
+patches; domain chord multiples; refinement boxes; the last mesh run (checks and log); the
+mesh-quality override flag.
+\end{minipage} &
+Case Setup Wizard entries; run state and residual plot; Post-Processing cut plane and picked
+point; window size and layout. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Files on disk}\label{sec:user-interface:files}
+
+\Cref{fig:user-interface:files} shows where a project named \file{Wing} keeps its files.
+
+\begin{figure}[htbp]
+\dirtree{%
+.1 Documents\textbackslash{}.
+.2 Wing.stokesfoam.json\DTcomment{project state}.
+.2 Wing.stokesfoam.json.lock\DTcomment{present while open}.
+.2 Wing.recovery-a.json\DTcomment{autosave, alternating}.
+.2 Wing.recovery-b.json.
+.2 Wing.history.jsonl\DTcomment{mesh-override records}.
+.2 Wing.runs.json\DTcomment{Run History}.
+.1 \%TEMP\%\textbackslash{}stokesfoam-case\textbackslash{}\DTcomment{the OpenFOAM case (shared)}.
+.2 system\textbackslash{}\DTcomment{controlDict, blockMeshDict, snappyHexMeshDict, fvSchemes, fvSolution}.
+.2 constant\textbackslash{}\DTcomment{triSurface/geometry.stl, turbulenceProperties, polyMesh}.
+.2 0\textbackslash{}\DTcomment{U, p, k, epsilon}.
+.2 mesh-run.log\DTcomment{written when you click View log}.
+.2 run-\textit{N}-\textit{PID}.log\DTcomment{one per finished run}.
+}
+\caption{Files for a project named \file{Wing}. The \OF{} case folder lives in the Windows
+temporary folder and is shared by every project.}
+\label{fig:user-interface:files}
+\end{figure}
+
+\begin{warningbox}[The case folder is shared]
+The \OF{} case is always \texttt{\%TEMP\%\textbackslash{}stokesfoam-case} (usually
+\texttt{C:\textbackslash{}Users\textbackslash{}<you>\textbackslash{}AppData\textbackslash{}Local\textbackslash{}Temp\textbackslash{}stokesfoam-case}). It is not kept beside the project,
+and meshing a second project overwrites the first project's case files. Copy the folder
+somewhere safe if you need to keep a case.
+\end{warningbox}
+
+\src{crates/app/src/project.rs:36}\quad
+\src{crates/app/src/screens/geometry_workspace.rs:595}\quad
+\src{crates/app/src/project_state.rs}
+
+% ---------------------------------------------------------------------
+\section{Theme and motion}\label{sec:user-interface:theme}
+\index{theme}\index{reduced motion}
+
+At launch, \SF{} reads the Windows app theme and picks a dark or light palette to match. The
+About dialog shows which one is in use. There is no in-app theme switch, and the palette does
+not change while the app is running. To switch, change \menu{Settings > Personalization >
+Colors} in Windows and restart \SF{}.
+
+If Windows \menu{Settings > Accessibility > Visual effects > Animation effects} is off,
+\SF{} turns its own animations off, so transitions finish within one frame.
+
+% ---------------------------------------------------------------------
+\section{Keyboard and mouse}\label{sec:user-interface:keyboard}
+\index{keyboard navigation}\index{shortcuts}
+
+Every control can be reached with \kbd{Tab} and \kbd{Shift+Tab}, and the focused control shows
+a focus ring. A focused button responds to \kbd{Enter} or \kbd{Space}. A dialog puts the
+initial focus on its safe option, as listed below:
+
+\begin{itemize}
+  \item \uistr{Repair this mesh?} focuses \ui{Cancel}.
+  \item \uistr{Override mesh-quality gate?} focuses \ui{Cancel}.
+  \item \uistr{Recover Project?} focuses \ui{Recover}.
+\end{itemize}
+
+\Cref{tab:user-interface:shortcuts} lists every shortcut and mouse gesture.
+
+\begin{longtable}{@{}p{0.27\textwidth}p{0.22\textwidth}p{0.45\textwidth}@{}}
+\caption{Keyboard shortcuts and mouse gestures.}\label{tab:user-interface:shortcuts}\\
+\toprule
+Shortcut / gesture & Where & Action \\
+\midrule
+\endfirsthead
+\toprule
+Shortcut / gesture & Where & Action \\
+\midrule
+\endhead
+\kbd{Ctrl+Z} & anywhere & Undo the last project change (\cref{sec:user-reliability:undo}). \\
+\kbd{Ctrl+Shift+Z} & anywhere & Redo. \kbd{Ctrl+Y} is shown on \menu{Edit > Redo} but does not
+  redo project changes. \\
+\kbd{Tab} / \kbd{Shift+Tab} & anywhere & Move keyboard focus. \\
+\kbd{Enter} / \kbd{Space} & focused button & Activate the button. \\
+\kbd{Esc} & New Project dialog & Close the dialog without creating anything. Focus returns to
+  \ui{New Project}. \\
+\kbd{Esc} & Name as patch dialog & Close the dialog without naming. \\
+\kbd{Esc} & Repair this mesh? & Cancel (the mesh is unchanged). \\
+\kbd{Esc} & Override dialog & Cancel (nothing is recorded). \\
+\kbd{Esc} & Recover Project? & Same as \ui{Recover}. Escape never discards. \\
+\kbd{Alt+F4} & window & Close (clean shutdown). \\
+\kbd{Ctrl+M} & window & Minimise (shown on \menu{Window > Minimize}). \\
+\kbd{Ctrl+X}/\kbd{C}/\kbd{V}/\kbd{A} & text fields & Cut, copy, paste, select all. \\
+Click & Geometry face list & Select one face. \\
+\kbd{Ctrl}+click & Geometry face list & Add a face to the selection. \\
+Right-click & face row or 2D preview & Context menu with \ui{Name as patch\ldots}. \\
+Left-drag & Geometry 2D preview & Box-select faces by their centroids in the top (XY) view. \\
+Left-drag & 3D viewport (Mesh, Post) & Orbit the camera. \\
+Scroll wheel & 3D viewport (hovered) & Zoom. \\
+Click & Post-Processing viewport & Pick a point on the cut plane. \\
+Click & Mesh Check row & Highlight that check's failed cells. Click again to clear. \\
+Click & Run History row & Open that run's log in Notepad. \\
+\bottomrule
+\end{longtable}
+
+\src{crates/app/src/gui.rs:538}\quad \src{crates/app/src/viewport.rs:307}
+
+% ---------------------------------------------------------------------
+\section{Minimum window size}\label{sec:user-interface:size}
+
+The window cannot be made smaller than $1024\times768$ pixels.
+
+% ---------------------------------------------------------------------
+\section{Not yet available}\label{sec:user-interface:not-yet}
+\index{planned features}
+
+\begin{plannedbox}
+These features appear in the requirements, the wireframes, or an on-screen message, but they
+are \textbf{not built} in version 0.1.0:
+\begin{itemize}
+  \item \textbf{STEP/STP import.} The file dialog offers \file{.step} and \file{.stp}, but
+        choosing one shows \uistr{Could not import this file: unsupported format.} Only STL is
+        read. STEP is planned for Phase~8a (OpenCASCADE). \planned
+  \item \textbf{\menu{Settings > OpenFOAM}.} Several error messages point to this dialog, but it
+        does not exist. The WSL2 distribution is fixed at \uistr{Ubuntu}, and there is no
+        choice between \OF{} v2406 and \OF{}~11. \planned
+  \item \textbf{History \& Trust.} The change-history browser and rollback, convergence
+        studies, Richardson extrapolation and GCI, and credibility records are not built. The
+        tab shows \uistr{This workflow area is built by a later epic.} \planned
+  \item \textbf{More solver families.} Only \uistr{Steady incompressible RANS (simpleFoam)} is
+        offered. There are no transient, LES, compressible or multiphase families. \planned
+  \item \textbf{Post-Processing visualisation.} The result mesh, field contours and plane
+        orientation controls are not built. The cut plane is always Z-normal. \planned
+  \item \textbf{File menu project commands, a theme switch, and the Properties and Log panels.}
+        \planned
+  \item \textbf{Window and layout restore, and the automatic crash-recovery prompt at launch.}
+        The code exists, but this build does not persist state between launches
+        (\cref{ch:user-reliability}). \planned
+  \item \textbf{GPL notice in About.} The About dialog does not yet show \OF's licence notice.
+        \planned
+  \item \textbf{Installer, code signing and update checks.} \planned
+  \item \textbf{Sweep parameters applied to dictionaries.} Headless sweeps copy the base case
+        once per row but do not change any values in it (\cref{sec:user-run:headless}).
+        \planned
+\end{itemize}
+\end{plannedbox}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:user-interface:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/gui.rs} & \cref{sec:user-interface:anatomy,sec:user-interface:dock,sec:user-interface:menus,sec:user-interface:workflow-bar,sec:user-interface:keyboard} \\
+\file{crates/app/src/project.rs} & \cref{sec:user-interface:new-project,sec:user-interface:units} \\
+\file{crates/app/src/project_state.rs} & \cref{sec:user-interface:saving} \\
+\file{crates/app/src/theme.rs} & \cref{sec:user-interface:theme} \\
+\file{crates/app/src/viewport.rs} & \cref{sec:user-interface:keyboard} \\
+\file{crates/app/src/screens/geometry_workspace.rs} (dialogs, tree) & \cref{sec:user-interface:dock,sec:user-interface:new-project} \\
+\file{crates/meshing/src/case_writer.rs} (\code{scale 1}) & \cref{sec:user-interface:units} \\
+\bottomrule
+\end{tabularx}

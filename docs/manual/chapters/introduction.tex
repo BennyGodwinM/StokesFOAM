@@ -1,0 +1,192 @@
+\chapter{Introduction}\label{ch:introduction}
+
+\SF{} is a Windows-native desktop application that drives \OF{} through a guided,
+change-tracked pipeline. It covers geometry import and repair, meshing, case setup, solving
+with live residual monitoring, and post-processing. It is built for CFD engineers who
+currently hand-edit \OF{} dictionaries. \SF{} writes those dictionaries from validated
+inputs, runs the \OF{} utilities and solvers as external processes inside WSL2, and reads the
+results back from the files \OF{} writes.
+
+\begin{notebox}[Scope of this manual]
+This manual describes \SF{} \textbf{as built} at version \code{0.1.0}. That is the code on
+\code{develop} at commit \code{6b1e62e}, including the Post-Processing screen (Epic jNF7Dy7). Capabilities from the requirements baseline that do not exist yet are marked
+\planned{} or placed in a \textsf{Planned} box. They include STEP import, the change-history
+browser, numerical-trust tooling (GCI, uncertainty, credibility records), additional solver
+families, packaging and the installer.
+\end{notebox}
+
+\section{What StokesFOAM does}\label{sec:introduction:what}
+
+\Cref{fig:introduction:pipeline} shows the five workflow screens, which follow the order of
+a CFD analysis. Each screen produces an artefact that the next screen depends on. The
+workflow bar locks a later screen until the artefact it needs exists and is valid.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=4mm and 6mm, every node/.style={font=\small}]
+  \node[sfbox,text width=24mm] (geo) {\textbf{S-01 Geometry}\\import STL, check,\\repair, patches,\\domain box};
+  \node[sfbox,text width=24mm,right=of geo] (mesh) {\textbf{S-02 Mesh}\\\code{blockMesh}\\\code{snappyHexMesh}\\\code{checkMesh}};
+  \node[sfbox,text width=24mm,right=of mesh] (case) {\textbf{S-03 Case Setup}\\patch roles, BCs,\\numerics, write\\dictionaries};
+  \node[sfbox,text width=24mm,right=of case] (run) {\textbf{S-04 Run}\\\code{simpleFoam},\\live residuals,\\run history};
+  \node[sfbox,text width=24mm,below=12mm of run] (post) {\textbf{S-05 Post}\\read fields,\\cut plane, probe,\\report};
+  \draw[sfarrow] (geo) -- node[above,sfnote]{STL +\\patches} (mesh);
+  \draw[sfarrow] (mesh) -- node[above,sfnote]{quality\\gate} (case);
+  \draw[sfarrow] (case) -- node[above,sfnote]{valid\\case} (run);
+  \draw[sfarrow] (run) -- node[right,sfnote]{converged\\(auto-switch)} (post);
+  \node[sfbox,text width=60mm,below=12mm of mesh,xshift=12mm,fill=white,draw=black!40]
+     (wsl) {\textbf{WSL2 (Ubuntu)}: \OF{} v2406 / \OF{} 11\\invoked through \code{wsl.exe} argument lists};
+  \draw[sfdash] (mesh.south) -- (mesh.south |- wsl.north);
+  \draw[sfdash] (run.south west) -- (wsl.north east);
+\end{tikzpicture}
+\caption{The \SF{} workflow. Solid arrows are the artefacts that unlock the next screen.
+Dashed arrows are process launches into WSL2.}
+\label{fig:introduction:pipeline}
+\end{figure}
+
+\begin{description}[style=nextline,leftmargin=1.5em]
+  \item[Geometry (S-01)] Imports ASCII or binary STL and welds duplicate vertices. It checks
+    watertightness by finding open-edge loops, can close holes by fan triangulation (after you
+    confirm), names boundary patches from picked or box-selected faces, sizes the
+    computational domain in multiples of the body's chord, and adds refinement boxes.
+    See \cref{ch:user-geometry}.
+  \item[Mesh (S-02)] Writes \file{blockMeshDict}, \file{snappyHexMeshDict} and
+    \file{controlDict}, then runs \code{blockMesh}, \code{snappyHexMesh} and \code{checkMesh}
+    in sequence with progress feedback and cancellation. It parses the mesh-quality report,
+    highlights failing cells in a GPU-rendered 3D view, and offers a suggested fix. It keeps
+    Case Setup locked until every check passes or you record a justified override.
+    See \cref{ch:user-mesh}.
+  \item[Case Setup (S-03)] A four-step wizard: Patch Roles, Boundary Conditions, Numerics,
+    Review. It assigns each patch a boundary-condition role, validates inlet values inline,
+    applies documented scheme defaults, and writes a complete steady incompressible RANS
+    case. A partial case is never written. See \cref{ch:user-case-setup}.
+  \item[Run \& Monitor (S-04)] Starts and stops \code{simpleFoam}, plots per-field residuals
+    live, detects convergence against the written \code{residualControl} criteria, names the
+    cause when the solver stops unexpectedly, and keeps a run history that is shared with
+    headless runs. See \cref{ch:user-run}.
+  \item[Post-Processing (S-05)] Reads the latest time directory directly from
+    \file{constant/polyMesh} and the field files, so a case solved from a plain WSL terminal
+    loads identically to one solved in the app. It places an axis-aligned cut plane, probes
+    field values at a picked point, and exports a text report. See \cref{ch:user-post}.
+\end{description}
+
+Across all screens, \SF{} saves projects with crash-atomic writes. It autosaves every 30
+seconds into rotating recovery segments, detects unclean shutdowns, offers recovery, and
+provides snapshot-based undo and redo (\cref{ch:user-reliability}). For automation, the
+\cli{stokesfoam run-script --headless} command runs parameter sweeps under a concurrency
+limit (\cref{ch:cli-reference}).
+
+\section{Design principles}\label{sec:introduction:principles}
+
+The requirements baseline (\file{docs/requirements-specification.md}) and the project
+conventions (\file{CLAUDE.md}) set several principles. The code follows them consistently, and
+knowing them explains much of the application's behaviour.
+
+\begin{enumerate}[label=\textbf{P\arabic*}]
+  \item \textbf{Native, no web layer.} The shipped build is pure Rust (\code{egui}/\code{eframe},
+    \code{wgpu}) with no Electron, Python, .NET or Java component (ARC-01).
+  \item \textbf{\OF{} is driven, not linked.} \OF{} is GPL-licensed and runs as an external
+    process inside WSL2. Every launch passes an argument list to \code{wsl.exe} and never a
+    shell string, so user text cannot be interpreted by a shell (\cref{ch:crate-wsl2-bridge}).
+  \item \textbf{Files on disk are the truth.} Cases are plain \OF{} dictionaries. Results are
+    read from \OF{}'s own output files, never from in-app metadata. Project state, the
+    change log and the run history are plain JSON or JSON-lines files, with no database
+    (\cref{ch:file-formats}).
+  \item \textbf{Validate once, in one place.} Each gate is computed by a single function that
+    both the UI and the writer call: the Case Setup \ui{Solve} button and the dictionary writer
+    both call \code{WizardState::all_errors}, so they cannot disagree.
+  \item \textbf{No silent fallbacks.} Every failure names the problem \emph{and} the next user
+    action (BAS-06, BAS-10). For example: \uistr{Could not import this file: unsupported format.
+    Choose an STL file.}
+  \item \textbf{Testable without a solver.} A stub backend implements the same \code{Backend}
+    trait as the WSL2 bridge, so the full pipeline, including headless sweeps, runs in
+    \cli{cargo test} without WSL2 (\cref{ch:crate-stub-backend}).
+  \item \textbf{Every screen has explicit states.} Each data-bearing screen renders distinct
+    Loading, Empty, Error and Populated states, keeps keyboard focus visible, and offers Cancel
+    for operations longer than 10 seconds.
+\end{enumerate}
+
+\section{System context}\label{sec:introduction:context}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm and 10mm]
+  \node[sfbox,text width=34mm] (user) {CFD engineer\\(GUI)};
+  \node[sfbox,text width=34mm,below=of user] (ci) {Script / CI\\(\cli{run-script --headless})};
+  \node[sfbox,text width=40mm,right=18mm of $(user)!0.5!(ci)$,minimum height=30mm] (app)
+       {\textbf{\cli{stokesfoam.exe}}\\[2pt]GUI shell + screens\\domain crates\\project store};
+  \node[sfbox,text width=38mm,right=18mm of app,minimum height=30mm] (wsl)
+       {\textbf{WSL2 Ubuntu}\\[2pt]\code{blockMesh}\\\code{snappyHexMesh}\\\code{checkMesh}\\\code{simpleFoam}};
+  \node[sfbox,text width=40mm,below=12mm of app,fill=white] (disk)
+       {Project folder\\\file{<name>.stokesfoam.json}\\\file{case/} (\OF{} dictionaries)};
+  \draw[sfarrow] (user) -- (app);
+  \draw[sfarrow] (ci) -- (app);
+  \draw[sfarrow] (app) -- node[above,sfnote]{\code{wsl.exe -d <distro>}\\\code{<program> <args...>}} (wsl);
+  \draw[sfdash] (wsl) -- node[below,sfnote]{stdout/stderr\\lines} (app);
+  \draw[sfarrow,<->] (app) -- (disk);
+  \draw[sfarrow,<->] (wsl.south) |- node[pos=0.75,below,sfnote]{\code{-case <path>}} (disk.east);
+\end{tikzpicture}
+\caption{System context. \SF{} is the only process the user interacts with. \OF{} runs inside
+WSL2 and exchanges data with \SF{} through the case directory and its standard output.}
+\label{fig:introduction:context}
+\end{figure}
+
+\begin{warningbox}[Known limitation: real WSL2 backend not yet validated]
+Every automated test drives the pipeline through the stub backend. On the real backend, the
+bridge runs \cli{wsl.exe -d <distribution> <program> <args...>}
+\src{crates/wsl2-bridge/src/lib.rs:73}. The case directory reaches \OF{} as the Windows path
+string (for example \texttt{C:\textbackslash{}Users\textbackslash{}\ldots\textbackslash{}case}), not as a translated \file{/mnt/c/...} path
+\src{crates/meshing/src/runner.rs:73}, \src{crates/run-control/src/session.rs:55}. The bridge
+also does not source an \OF{} environment script. Until path translation exists and the
+reference cases have been run against real WSL2 (\file{docs/implementation-plan.md} \S7.1),
+expect real meshing and solving runs to fail. \Cref{ch:getting-started,ch:troubleshooting} give
+the details.
+\end{warningbox}
+
+\section{How to read this manual}\label{sec:introduction:howto}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\linewidth}{lL}
+\toprule
+\textbf{If you want to\ldots} & \textbf{Read} \\
+\midrule
+Install and launch \SF{} & \Cref{ch:getting-started} \\
+Learn the interface and each screen & \Cref{ch:user-interface} to \cref{ch:user-reliability} \\
+Run a first case end to end & \Cref{ch:tutorial} \\
+Resolve an error message & \Cref{ch:troubleshooting} \\
+Script runs or sweeps & \Cref{ch:cli-reference} \\
+Inspect project or case files & \Cref{ch:file-formats} \\
+Understand the physics and algorithms & \Cref{ch:theory} \\
+Contribute code & \Cref{ch:developer-guide} and the crate chapters \\
+Look up a term & \Cref{ch:glossary} \\
+Check what the manual covers & \Cref{ch:coverage} \\
+\bottomrule
+\end{tabularx}
+\caption{Reading paths through the manual.}
+\label{tab:introduction:paths}
+\end{table}
+
+\subsection*{Typographic conventions}
+\begin{tabularx}{\linewidth}{lL}
+\toprule
+\textbf{Style} & \textbf{Meaning} \\
+\midrule
+\ui{Generate Mesh} & A button, tab, or other on-screen control \\
+\menu{File > Save} & A menu path \\
+\kbd{Ctrl+Z} & A keyboard shortcut \\
+\uistr{text} & Text shown on screen exactly as written \\
+\code{RunSession} & A Rust identifier \\
+\file{system/fvSolution} & A file or directory path \\
+\cli{cargo test} & A command \\
+\src{crates/geometry/src/stl.rs:42} & A source citation (repository-relative path and line) \\
+\tor{TOR-05-jOrfkkV} & A requirement identifier from \file{docs/requirements/} \\
+\planned & A capability that is specified but not yet built \\
+\bottomrule
+\end{tabularx}
+
+\section{Version and licensing}\label{sec:introduction:version}
+\SF{} reports its version as \cli{stokesfoam v0.1.0}. The version comes from
+\file{Cargo.toml} \code{[workspace.package] version}, the single source of truth. It appears in
+\menu{Help > About}, in the output of \cli{stokesfoam --version}, and in the first log line on
+startup. \OF{} is distributed under the GNU GPL. \SF{} runs it as a separate process and does
+not link it.

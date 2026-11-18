@@ -1,0 +1,69 @@
+% =====================================================================
+%  StokesFOAM Manual: master document
+%  Build:  latexmk -pdf stokesfoam-manual.tex      (or: tectonic stokesfoam-manual.tex)
+%  latexmk and tectonic run enough passes for cross-references and the TOC to settle.
+% =====================================================================
+\documentclass[11pt,oneside,openany]{report}
+\input{preamble}
+
+\title{%
+  {\Huge\bfseries StokesFOAM}\\[0.6em]
+  {\Large A Windows-native GUI for \OF}\\[2em]
+  {\Large User, Reference and Developer Manual}\\[0.5em]
+  {\large Version 0.1.0 (as built)}}
+\author{StokesFOAM project}
+\date{\today}
+
+\begin{document}
+\pagenumbering{roman}
+\maketitle
+\tableofcontents
+\listoffigures
+\listoftables
+\clearpage
+\pagenumbering{arabic}
+
+% ---------------------------------------------------------------------
+\part{Using StokesFOAM}
+\input{chapters/introduction}
+\input{chapters/getting-started}
+\input{chapters/user-interface}
+\input{chapters/user-geometry}
+\input{chapters/user-mesh}
+\input{chapters/user-case-setup}
+\input{chapters/user-run}
+\input{chapters/user-post}
+\input{chapters/user-reliability}
+\input{chapters/tutorial}
+\input{chapters/troubleshooting}
+
+% ---------------------------------------------------------------------
+\part{Reference}
+\input{chapters/cli-reference}
+\input{chapters/file-formats}
+
+% ---------------------------------------------------------------------
+\part{Theory and Numerical Methods}
+\input{chapters/theory}
+
+% ---------------------------------------------------------------------
+\part{Developer Manual}
+\input{chapters/developer-guide}
+\input{chapters/crate-app}
+\input{chapters/crate-geometry}
+\input{chapters/crate-meshing}
+\input{chapters/crate-case-writer}
+\input{chapters/crate-run-control}
+\input{chapters/crate-post-processing}
+\input{chapters/crate-project-store}
+\input{chapters/crate-wsl2-bridge}
+\input{chapters/crate-stub-backend}
+
+% ---------------------------------------------------------------------
+\appendix
+\input{chapters/glossary}
+\input{chapters/coverage}
+
+% No printed index: Tectonic cannot run makeindex. \index{} entries in the chapters are
+% harmless no-ops kept for a future makeindex build.
+\end{document}

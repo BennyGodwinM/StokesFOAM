@@ -1,0 +1,524 @@
+\chapter{Command-line reference}\label{ch:cli-reference}
+\index{command line}\index{stokesfoam@\texttt{stokesfoam} command}
+
+\begin{notebox}[Scope]
+The \cli{stokesfoam} binary (crate \crate{app}, \file{crates/app/src/main.rs} and
+\file{crates/app/src/cli.rs}) and the headless sweep it runs
+(\file{crates/run-control/src/sweep.rs}). Documented as of \file{develop} at commit \code{6b1e62e}, version 0.1.0. Every output sample
+in this chapter was captured from a debug build of commit \code{54efe6e}, whose code is identical. The code view of the same functions is in
+\cref{sec:crate-app:cli}.
+\end{notebox}
+
+% =====================================================================
+\section{Synopsis}\label{sec:cli-reference:synopsis}
+
+\begin{textcode}
+stokesfoam                                   launch the GUI
+stokesfoam --version | -V                    print the version, exit 0
+stokesfoam --help    | -h                    print help, exit 0
+stokesfoam run-script <FILE> [--headless]    run a sweep script with no GUI
+stokesfoam run-script <FILE> --stub-backend  (hidden, test-only) same, against a stub backend
+stokesfoam self-check-logging                (hidden, test-only) emit one log line per level
+\end{textcode}
+
+The parser is \code{clap} 4 with \code{disable_help_subcommand = true}, so there is no
+\cli{help} subcommand: \cli{stokesfoam help} is an invalid invocation (exit 2).
+
+\begin{longtable}{@{}p{0.3\textwidth} p{0.14\textwidth} p{0.5\textwidth}@{}}
+\caption{Every subcommand, argument and flag.}\label{tab:cli-reference:all}\\
+\toprule
+Name & Visibility & Meaning \\
+\midrule
+\endfirsthead
+\toprule
+Name & Visibility & Meaning \\
+\midrule
+\endhead
+\cli{-h}, \cli{--help} & public & clap help (short form with \cli{-h}, long form with \cli{--help}) \\
+\cli{-V}, \cli{--version} & public & prints \uistr{stokesfoam v0.1.0} \\
+(no subcommand) & public & launches the GUI \\
+\cli{run-script} & public & runs a sweep script headlessly (\cref{sec:cli-reference:run-script}) \\
+\quad \cli{<FILE>} & public & required positional: path to the sweep script \\
+\quad \cli{--headless} & public & accepted and parsed, but never read --- \cli{run-script} is always headless \\
+\quad \cli{--stub-backend} & \textbf{hidden, test-only} & drives a fixed stub backend instead of WSL2 \\
+\quad \cli{-h}, \cli{--help} & public & help for \cli{run-script} \\
+\cli{self-check-logging} & \textbf{hidden, test-only} & initialises logging, emits four lines, exits 0 \\
+\bottomrule
+\end{longtable}
+
+% =====================================================================
+\section{Global options}\label{sec:cli-reference:global}
+
+\subsection{--version}
+
+\begin{pscode}
+PS> stokesfoam --version
+stokesfoam v0.1.0
+PS> $LASTEXITCODE
+0
+\end{pscode}
+
+clap prints the command name (\code{name = "stokesfoam"}) and the version string
+\code{"v" + CARGO_PKG_VERSION} to stdout; \code{cli::parse} mirrors clap's exit code 0
+\src{crates/app/src/cli.rs:172}. \cli{-V} is identical. Logging is not initialised on this path,
+so nothing is written to stderr.
+
+\subsection{--help}
+
+\cli{stokesfoam --help} (stdout, exit 0). The usage line shows the executable name as invoked. In the real output the first line's
+dash is an em dash (U+2014); these listings show it as \texttt{-{}-} because the listing font
+lacks the glyph:
+
+\begin{textcode}
+StokesFOAM -- a Windows-native OpenFOAM GUI with a headless automation mode.
+
+Running with no subcommand launches the GUI.
+
+Usage: stokesfoam.exe [COMMAND]
+
+Commands:
+  run-script  Run one or more cases with no GUI (automation mode). TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+\end{textcode}
+
+\cli{stokesfoam -h} prints the short form:
+
+\begin{textcode}
+StokesFOAM -- a Windows-native OpenFOAM GUI with a headless automation mode
+
+Usage: stokesfoam.exe [COMMAND]
+
+Commands:
+  run-script  Run one or more cases with no GUI (automation mode). TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn
+
+Options:
+  -h, --help     Print help (see more with '--help')
+  -V, --version  Print version
+\end{textcode}
+
+\cli{stokesfoam run-script --help}:
+
+\begin{textcode}
+Run one or more cases with no GUI (automation mode). TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn
+
+Usage: stokesfoam.exe run-script [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Path to a sweep/script file describing the cases to run
+
+Options:
+      --headless  Run with no GUI, writing results to stdout and diagnostics to stderr
+  -h, --help      Print help
+\end{textcode}
+
+The help text is generated from the Rust doc comments, which is why requirement IDs appear in
+it. Hidden items (\cli{--stub-backend}, \cli{self-check-logging}) are not listed, although
+\cli{stokesfoam self-check-logging --help} still prints that subcommand's own help.
+
+% =====================================================================
+\section{No subcommand: the GUI}\label{sec:cli-reference:gui}
+
+\cli{stokesfoam} with no arguments initialises logging (stderr line
+\uistr{INFO StokesFOAM v0.1.0 starting}) and calls \code{gui::run()}. If another instance
+already holds the single-instance lock, this process signals it to un-minimise and focus, then
+returns without opening a window (exit 0); see \cref{sec:crate-app:single-instance}. Otherwise
+it runs the GUI until the window closes; \code{main} then returns and the exit code is 0.
+
+% =====================================================================
+\section{run-script}\label{sec:cli-reference:run-script}
+\index{run-script@\texttt{run-script}}\index{headless sweep}
+
+\begin{textcode}
+stokesfoam run-script <FILE> [--headless] [--stub-backend]
+\end{textcode}
+
+Runs every case listed in the sweep script \code{FILE} with no GUI, following
+\cref{alg:crate-app:run-script}. Behaviour is the same with or without \cli{--headless}.
+
+\begin{enumerate}
+  \item Parse and validate the script (\cref{sec:cli-reference:sweep}). Failure: exit 2.
+  \item stderr: \uistr{Starting sweep: \textless n\textgreater{} case(s), concurrency \textless c\textgreater.}
+  \item Copy the base case once per combination into
+    \file{<script dir>/<script stem>-variants/case-NNNN/}, writing the combination as
+    \file{sweep_params.json}. Failure: exit 1.
+  \item Run the cases on at most \code{concurrency} worker threads against WSL2 distribution
+    \code{Ubuntu} (hard-coded), each running \cli{simpleFoam -case <variant dir>} to completion.
+  \item After \emph{all} cases have finished, print one stdout line per case in case order.
+  \item stderr: the summary line.
+  \item Append one record per case to the run history beside the base case.
+  \item Exit 0.
+\end{enumerate}
+
+\subsection{What a case's outcome means}\label{sec:cli-reference:outcome}
+
+Each case is run by \code{run_control::session::RunSession} \src{crates/run-control/src/sweep.rs:109}:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}L l l@{}}
+\toprule
+Condition & Counted as & stdout word \\
+\midrule
+Backend could not start (e.g. \code{BackendError::Unreachable}, \cli{wsl.exe} missing, or a case path with shell metacharacters) & failed & \code{failed} \\
+Solver exited 0 and the last residual sample met the criteria (\code{p} $< 10^{-3}$, \code{Ux}, \code{Uy}, \code{Uz} $< 10^{-4}$) & completed + converged & \code{completed} \\
+Solver exited 0 without meeting the criteria & completed & \code{completed} \\
+Solver exited non-zero, or waiting on it failed & failed & \code{failed} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The convergence criteria are those of \code{run_control::residual::is_converged}. A case that
+started writes its full solver output to \file{<variant dir>/run.log}.
+
+\subsection{The hidden --stub-backend flag}\label{sec:cli-reference:stub}
+
+\begin{warningbox}[Internal, test-only]
+\cli{--stub-backend} is declared with \code{hide = true}
+\src{crates/app/src/cli.rs:18} and exists so the integration tests can exercise the whole headless
+path without WSL2 or \OF. It is \emph{not} debug-gated: it works in release builds too. It is
+deterministic: case index 0 (\file{case-0001}) gets
+\code{StubBackend::forced_unreachable("Ubuntu")} and always fails; every other case gets
+\code{StubBackend::new().with_exit_code(0)}, which produces no output and exits 0, so it is counted
+as completed but not converged. Nothing \OF-related actually runs.
+\end{warningbox}
+
+% =====================================================================
+\section{self-check-logging (hidden)}\label{sec:cli-reference:self-check}
+
+\begin{warningbox}[Internal, test-only]
+Hidden with \texttt{\#[command(hide = true)]}; used by the integration tests to observe the startup
+line and the level format without launching the GUI.
+\end{warningbox}
+
+It initialises logging, emits one event per level, and exits 0. Nothing is written to stdout.
+With \code{RUST_LOG=debug}, stderr is:
+
+\begin{textcode}
+INFO StokesFOAM v0.1.0 starting
+DEBUG self-check: debug level
+INFO self-check: info level
+WARN self-check: warn level
+ERROR self-check: error level
+\end{textcode}
+
+Without \code{RUST_LOG} the default filter is \code{info}, so the \code{DEBUG} line is absent.
+With \code{RUST_LOG=warn} only the \code{WARN} and \code{ERROR} lines appear --- the startup line
+is an \code{INFO} event and is filtered out too.
+
+% =====================================================================
+\section{Output streams}\label{sec:cli-reference:streams}
+\index{stdout}\index{stderr}
+
+\begin{longtable}{@{}p{0.34\textwidth} p{0.08\textwidth} p{0.52\textwidth}@{}}
+\caption{Exact strings written by the binary and the stream each goes to.}\label{tab:cli-reference:streams}\\
+\toprule
+Text & Stream & When \\
+\midrule
+\endfirsthead
+\toprule
+Text & Stream & When \\
+\midrule
+\endhead
+\code{stokesfoam v0.1.0} & stdout & \cli{--version}, \cli{-V} \\
+clap help text & stdout & \cli{--help}, \cli{-h}, \cli{<sub> --help} \\
+\code{Try 'stokesfoam --help' for usage.} & stderr & any argument parse error \\
+\code{INFO StokesFOAM v0.1.0 starting} & stderr & first line after a successful parse (unless filtered by \code{RUST_LOG}) \\
+\code{<LEVEL> <message>} & stderr & every log record (\cref{sec:crate-app:logging}) \\
+\code{Error: <SweepError>} & stderr & sweep script missing or invalid \\
+\code{Starting sweep: <n> case(s), concurrency <c>.} & stderr & valid script \\
+\code{Error: could not generate case variants: <io error>. Check the base case path and try again.} & stderr & copying the base case failed \\
+\code{case-NNNN: completed} / \code{case-NNNN: failed} & \textbf{stdout} & one per case, after all cases finish \\
+\code{Sweep finished: <a> completed, <b> converged, <c> failed, of <n> total.} & stderr & end of a sweep \\
+\bottomrule
+\end{longtable}
+
+stdout carries only the parseable per-case result lines (and the help/version text); everything
+else --- diagnostics, progress, logs, errors --- goes to stderr, as \file{CLAUDE.md}'s
+stdout/stderr discipline requires.
+
+% =====================================================================
+\section{Exit codes}\label{sec:cli-reference:exit}
+\index{exit codes}
+
+Constants in \file{crates/app/src/cli.rs}: \code{EXIT_SUCCESS = 0},
+\code{EXIT_OPERATIONAL_FAILURE = 1}, \code{EXIT_INVALID_INVOCATION = 2}.
+
+\begin{longtable}{@{}c p{0.86\textwidth}@{}}
+\caption{Every condition that produces each exit code.}\label{tab:cli-reference:exit}\\
+\toprule
+Code & Conditions \\
+\midrule
+\endfirsthead
+\toprule
+Code & Conditions \\
+\midrule
+\endhead
+0 & \cli{--help}/\cli{-h}/\cli{--version}/\cli{-V} (also on a subcommand);
+\cli{self-check-logging};
+GUI closed normally, or second launch handed off to the first instance;
+\cli{run-script} whose sweep ran --- \emph{regardless of how many cases failed}, including
+every case failing because WSL2 is unreachable, and including a script with zero
+combinations. \\
+1 & \cli{run-script}: the case variants could not be generated (base case missing or unreadable,
+variants directory or files not writable, \file{sweep_params.json} not serialisable). \\
+2 & Any clap parse error: unknown flag, missing \code{<FILE>}, extra positional argument,
+unknown subcommand (including \cli{help}). \cli{run-script}: the script cannot be read (missing,
+a directory, unreadable), is not valid TOML / does not match the schema, or has
+\code{concurrency = 0}. \\
+\bottomrule
+\end{longtable}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=5mm and 9mm, every node/.style={font=\scriptsize}]
+  \node[sfstate] (s) {argv};
+  \node[sfdec, below=of s] (p) {clap parse\\ok?};
+  \node[sfdec, right=14mm of p] (hv) {help or\\version?};
+  \node[sfbox, right=8mm of hv, fill=green!5] (e0a) {exit 0\\text on stdout};
+  \node[sfbox, below=of hv, fill=red!5] (e2a) {exit 2\\usage hint on stderr};
+  \node[sfdec, below=of p] (sub) {subcommand?};
+  \node[sfbox, left=10mm of sub, fill=green!5] (gui) {GUI / hand-off\\exit 0};
+  \node[sfbox, right=10mm of sub, fill=green!5] (scl) {self-check\\exit 0};
+  \node[sfdec, below=of sub] (read) {script\\readable?};
+  \node[sfdec, below=of read] (toml) {valid TOML\\and schema?};
+  \node[sfdec, below=of toml] (conc) {concurrency\\$\ge 1$?};
+  \node[sfbox, right=12mm of toml, fill=red!5] (e2b) {exit 2\\\code{Error: ...} on stderr};
+  \node[sfdec, below=of conc] (var) {variants\\generated?};
+  \node[sfbox, right=12mm of var, fill=orange!8] (e1) {exit 1\\\code{Error: could not generate ...}};
+  \node[sfbox, below=of var] (run) {run all cases\\(any may fail)};
+  \node[sfbox, below=of run, fill=green!5] (e0b) {exit 0\\per-case lines on stdout};
+  \draw[sfarrow] (s)--(p);
+  \draw[sfarrow] (p)--node[sfnote,above]{no}(hv);
+  \draw[sfarrow] (hv)--node[sfnote,above]{yes}(e0a);
+  \draw[sfarrow] (hv)--node[sfnote,right]{no}(e2a);
+  \draw[sfarrow] (p)--node[sfnote,right]{yes}(sub);
+  \draw[sfarrow] (sub)--node[sfnote,above]{none}(gui);
+  \draw[sfarrow] (sub)--node[sfnote,above]{self-check}(scl);
+  \draw[sfarrow] (sub)--node[sfnote,right]{run-script}(read);
+  \draw[sfarrow] (read)--node[sfnote,right]{yes}(toml);
+  \draw[sfarrow] (toml)--node[sfnote,right]{yes}(conc);
+  \draw[sfarrow] (conc)--node[sfnote,right]{yes}(var);
+  \draw[sfarrow] (read.east)-|node[sfnote,above,pos=0.25]{no}(e2b.north);
+  \draw[sfarrow] (toml)--node[sfnote,above]{no}(e2b);
+  \draw[sfarrow] (conc.east)-|node[sfnote,below,pos=0.25]{no}(e2b.south);
+  \draw[sfarrow] (var)--node[sfnote,above]{no}(e1);
+  \draw[sfarrow] (var)--node[sfnote,right]{yes}(run);
+  \draw[sfarrow] (run)--(e0b);
+\end{tikzpicture}
+\caption{How the exit code is decided.}
+\label{fig:cli-reference:exit}
+\end{figure}
+
+% =====================================================================
+\section{Sweep script format}\label{sec:cli-reference:sweep}
+\index{sweep script}
+
+A sweep script is a TOML file parsed by \code{run_control::sweep::parse_sweep_file}
+\src{crates/run-control/src/sweep.rs:37} into this private serde type:
+
+\begin{rustcode}
+#[derive(serde::Deserialize)]
+struct RawSweepFile {
+    base_case: PathBuf,
+    concurrency: usize,
+    combinations: Vec<toml::Table>,
+}
+\end{rustcode}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l c L@{}}
+\toprule
+Key & TOML type & Required & Meaning \\
+\midrule
+\code{base_case} & string (path) & yes & directory copied once per combination. A relative path is resolved against the \emph{current working directory}, not the script's folder \\
+\code{concurrency} & non-negative integer & yes & maximum cases run at once; 0 is rejected; the worker count is $\min(\text{concurrency}, \max(n, 1))$ \\
+\code{combinations} & array of tables & yes & one case per table, in order. Usually written as \code{[[combinations]]} blocks; \code{combinations = []} is valid (zero cases) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Keys inside a combination are free-form: each table is written verbatim (as pretty JSON) to the
+variant's \file{sweep_params.json}. No \OF{} dictionary is modified per combination --- the
+values are recorded, not applied. Unknown top-level keys are ignored (no
+\code{deny_unknown_fields}). It is an explicit list, not a Cartesian product.
+
+\begin{tomlcode}
+# sweep.toml  - run with:  stokesfoam run-script sweep.toml --headless
+
+# Directory copied once per combination. Relative paths are resolved
+# against the current working directory (not this file's folder).
+base_case = "C:/cases/wing-base"
+
+# At most this many cases run at the same time (must be >= 1).
+concurrency = 2
+
+# One [[combinations]] table per case, in order: case-0001, case-0002, ...
+# Keys and values are free-form; each table is copied verbatim into
+# <variant>/sweep_params.json. They are NOT applied to any OpenFOAM dictionary.
+[[combinations]]
+inlet_velocity = 10.0
+turbulence_intensity = 5.0
+
+[[combinations]]
+inlet_velocity = 20.0
+
+[[combinations]]
+inlet_velocity = 30.0
+\end{tomlcode}
+
+For a script at \file{C:/sweeps/sweep.toml} this produces
+\file{C:/sweeps/sweep-variants/case-0001/} \ldots{} \file{case-0003/}, each a full copy of the
+base case plus \file{sweep_params.json} (and \file{run.log} once run), and records history in
+\file{C:/cases/wing-base.runs.json}. Re-running copies over existing variant directories
+without deleting stale files. Formats: \cref{sec:file-formats:sweep}.
+
+\subsection{Validation errors}\label{sec:cli-reference:errors}
+
+All are printed as \code{Error: <message>} on stderr with exit code 2 (except the last, exit 1).
+Real captured stderr follows the startup log line:
+
+\begin{longtable}{@{}p{0.25\textwidth} p{0.69\textwidth}@{}}
+\toprule
+Cause & Message \\
+\midrule
+\endhead
+file cannot be read (missing, a directory, unreadable) & \code{sweep file not found. Check the path and try again.} \\
+not TOML, missing key, wrong type & \code{sweep file is invalid: <toml error>} \\
+\code{concurrency = 0} & \code{concurrency must be at least 1} \\
+base case cannot be copied (exit 1) & \code{could not generate case variants: <io error>. Check the base case path and try again.} \\
+\bottomrule
+\end{longtable}
+
+Captured examples of the \code{<toml error>} part:
+
+\begin{textcode}
+Error: sweep file is invalid: TOML parse error at line 1, column 1
+  |
+1 | base_case = "base"
+  | ^^^^^^^^^^^^^^^^^^
+missing field `combinations`
+
+Error: sweep file is invalid: TOML parse error at line 2, column 15
+  |
+2 | concurrency = -1
+  |               ^^
+invalid value: integer `-1`, expected usize
+
+Error: could not generate case variants: The system cannot find the path specified. (os error 3). Check the base case path and try again.
+\end{textcode}
+
+% =====================================================================
+\section{Examples}\label{sec:cli-reference:examples}
+
+\begin{pscode}
+# Version and help
+stokesfoam --version
+stokesfoam run-script --help
+
+# Run a sweep; keep results (stdout) and diagnostics (stderr) apart
+stokesfoam run-script .\sweep.toml --headless 1> results.txt 2> diag.log
+$LASTEXITCODE                      # 0 = sweep ran, 1 = variants failed, 2 = bad script
+
+# Count failed cases from the parseable stdout
+(Get-Content results.txt | Select-String ': failed$').Count
+
+# More verbose logging
+$env:RUST_LOG = 'debug'; stokesfoam run-script .\sweep.toml
+
+# Test-only: exercise the full path with no WSL2 (case-0001 always fails)
+stokesfoam run-script .\sweep.toml --headless --stub-backend
+\end{pscode}
+
+Captured run of a three-combination script with \cli{--stub-backend}:
+
+\begin{textcode}
+stdout:
+case-0001: failed
+case-0002: completed
+case-0003: completed
+stderr:
+INFO StokesFOAM v0.1.0 starting
+Starting sweep: 3 case(s), concurrency 2.
+Sweep finished: 2 completed, 0 converged, 1 failed, of 3 total.
+exit code: 0
+\end{textcode}
+
+% =====================================================================
+\section{Environment variables}\label{sec:cli-reference:env}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}p{0.42\textwidth} L@{}}
+\toprule
+Variable & Effect \\
+\midrule
+\code{RUST_LOG} & \code{tracing_subscriber::EnvFilter} directive; default \code{info} when unset or invalid \\
+\code{STOKESFOAM_TEST_FAULT}, \code{STOKESFOAM_TEST_LATENCY_MS}, \code{STOKESFOAM_TEST_PROJECT_DIR} & read by \code{test_support} in debug builds only, but no code uses the values (\cref{sec:crate-app:test-support}) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+% =====================================================================
+\section{How the CLI is tested}\label{sec:cli-reference:tests}
+
+\file{crates/app/tests/cli.rs} runs the built binary with \code{assert_cmd}:
+
+\begin{longtable}{@{}p{0.36\textwidth} p{0.58\textwidth}@{}}
+\toprule
+Test & Asserts \\
+\midrule
+\endhead
+\code{test_version_flag} (\tor{TOR-01-SXtfmvw}) & \cli{--version} succeeds; stdout matches \verb|^stokesfoam v\d+\.\d+\.\d+\s*$| \\
+\code{test_invalid_flag_exit_code} (\tor{TOR-01-WdZJz4m}) & \cli{--bogus-flag} exits 2; stderr contains \uistr{Try 'stokesfoam --help' for usage.} \\
+\code{test_startup_log_line} (\tor{TOR-01-L7NStxy}) & \cli{self-check-logging} with \code{RUST_LOG=info} succeeds; stderr matches \verb|StokesFOAM v\d+\.\d+\.\d+ starting| \\
+\code{test_log_levels} (\tor{TOR-01-p7EFKC0}) & with \code{RUST_LOG=debug}, some stderr line starts with each of \code{DEBUG}, \code{INFO}, \code{WARN}, \code{ERROR} \\
+\code{test_run_script_missing_file_exit_code_and_message} (\tor{TOR-04-S1KOUGW}, \tor{TOR-01-3Vko3rn}) & \cli{run-script missing.toml --headless} exits non-zero; stderr contains \uistr{sweep file not found} and \uistr{Check the path and try again.} \\
+\code{test_run_script_stub_backend_exits_zero_with_one_result_line_per_case_on_stdout_only} (\tor{TOR-04-S1KOUGW}, \tor{TOR-04-QSCqMYm}, \tor{TOR-04-UKZ58Gn}, \tor{TOR-01-wCJb3Tc}, \tor{TOR-04-5XAwmFI}) & a five-combination script, concurrency 2, \cli{--headless --stub-backend}: exit 0; exactly five non-blank stdout lines, one containing \code{failed}; stderr non-empty; \file{<base>.runs.json} exists beside the base case and contains \code{Headless} and \code{sweep} \\
+\bottomrule
+\end{longtable}
+
+Not covered by these tests: exit code 1, \code{concurrency = 0}, invalid TOML, the real WSL2
+path, and the exact stdout wording \code{completed}.
+
+% =====================================================================
+\section{Notes and discrepancies}\label{sec:cli-reference:notes}
+
+\begin{enumerate}
+  \item \file{docs/architecture.md} \S4 still lists \cli{run-script} as ``wired only; prints a
+    `not yet implemented' diagnostic'' with exit 1. It is fully implemented, as described here.
+  \item \file{CLAUDE.md}'s exit-code convention lists ``WSL2 unreachable'' as an operational
+    failure (exit 1). A sweep whose cases all fail because WSL2 is unreachable still exits 0,
+    by design of \code{run_script} (exit code reflects whether the sweep ran).
+  \item \file{CLAUDE.md}'s error-message standard example names the offending path; the
+    missing-script message (\uistr{sweep file not found. Check the path and try again.}) does
+    not.
+  \item \cli{--headless} has no effect; the help text implies it controls the output split, which
+    happens either way.
+  \item On a parse error, clap's own explanation is discarded; only the usage hint is printed.
+  \item The help text includes internal requirement IDs taken from the doc comments.
+  \item The history record's \code{Headless(...)} source is the script argument as typed (it may
+    be a full path), and every case of one sweep shares one \code{started_at} timestamp.
+  \item \cli{simpleFoam} receives the Windows path of each variant directory as \cli{-case};
+    no WSL path translation is done.
+\end{enumerate}
+
+% =====================================================================
+\section{Coverage}\label{sec:cli-reference:coverage}
+
+\begin{longtable}{@{}p{0.34\textwidth} p{0.42\textwidth} p{0.16\textwidth}@{}}
+\toprule
+File & Items & Section \\
+\midrule
+\endhead
+\file{crates/app/src/main.rs} & \code{main} (dispatch) & \ref{sec:cli-reference:gui}, \ref{sec:cli-reference:self-check} \\
+\file{crates/app/src/cli.rs} & \code{Cli}, \code{Command} (\code{RunScript}, \code{SelfCheckLogging}), \code{EXIT_SUCCESS}, \code{EXIT_OPERATIONAL_FAILURE}, \code{EXIT_INVALID_INVOCATION}, \code{run_script}, \code{parse}, private \code{record_headless_history} & \ref{sec:cli-reference:synopsis}--\ref{sec:cli-reference:exit} \\
+\file{crates/app/src/logging.rs} & \code{init} & \ref{sec:cli-reference:self-check} \\
+\file{crates/run-control/src/sweep.rs} & \code{SweepError}, \code{SweepFile}, \code{parse_sweep_file}, \code{generate_case_variants}, \code{CaseOutcome}, \code{SweepReport}, \code{run_sweep} & \ref{sec:cli-reference:run-script}, \ref{sec:cli-reference:sweep} \\
+\file{crates/run-control/src/history.rs} & \code{RunRecord}, \code{RunSource::Headless}, \code{RunHistory} & \ref{sec:cli-reference:run-script} \\
+\file{crates/app/tests/cli.rs} & six tests & \ref{sec:cli-reference:tests} \\
+\bottomrule
+\end{longtable}

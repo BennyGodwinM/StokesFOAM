@@ -1,0 +1,300 @@
+\chapter{Geometry Workspace (S-01)}\label{ch:user-geometry}
+\index{Geometry Workspace}
+
+The Geometry Workspace is the first tab. Here you import an STL surface, check that it is
+watertight and repair it if needed, name groups of faces as patches, size the background domain
+in chord multiples, and add refinement boxes. Its content sits in the \ui{3D Viewport} dock
+panel (\cref{fig:user-interface:anatomy}). The page heading is \uistr{Geometry Workspace}.
+
+% ---------------------------------------------------------------------
+\section{Screen states}\label{sec:user-geometry:states}
+
+The screen is always in one of four states. Each one is identified by visible text. Under
+whichever state is showing, two buttons are always drawn: \ui{New Project} and
+\ui{Open Project\ldots} (\cref{sec:user-interface:projects}). Debug builds add a third button,
+\ui{Simulate WSL2 error (debug)}, above them.
+
+\begin{table}[htbp]
+\centering
+\caption{Geometry Workspace states and their visible text.}
+\label{tab:user-geometry:states}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+State & What you see \\
+\midrule
+Empty & \uistr{No geometry imported yet.} and the button \ui{Import Geometry\ldots} \\
+Loading & \uistr{Importing geometry\ldots}. A spinner appears once the import has run for
+  \SI{1}{s}, and a \ui{Cancel} button appears after \SI{10}{s}. \ui{Cancel} stops the parse
+  and returns to Empty. \\
+Error & A red problem line, a next-action line, and one action button (usually \ui{Retry}).
+  See \cref{tab:troubleshooting:catalogue}. \\
+Populated & The geometry summary, repair controls, face preview, patches, and Domain \&
+  Refinement form (\cref{fig:user-geometry:populated}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=10mm and 22mm,font=\small]
+  \node[sfstate] (empty) {Empty};
+  \node[sfstate,right=of empty] (loading) {Loading};
+  \node[sfstate,right=of loading] (pop) {Populated};
+  \node[sfstate,below=14mm of loading] (err) {Error};
+  \draw[sfarrow] (empty) -- node[above,sfnote]{pick .stl} (loading);
+  \draw[sfarrow] (loading) -- node[above,sfnote]{parsed} (pop);
+  \draw[sfarrow] (loading.north) to[bend right=35] node[above,sfnote]{\ui{Cancel}} (empty.north);
+  \draw[sfarrow] (loading) -- node[right,sfnote]{unreadable STL} (err);
+  \draw[sfarrow] (empty.south) |- node[pos=0.25,left,sfnote]{.step/.stp} (err.west);
+  \draw[sfarrow] (pop.south) |- node[pos=0.75,below,sfnote]{repair or open failed} (err.east);
+  \draw[sfdash] (err.south) -- ++(0,-6mm) -| node[pos=0.25,below,sfnote]{\ui{Retry}: back to Empty and re-open the file dialog} (empty.south west);
+\end{tikzpicture}
+\caption{Geometry Workspace state transitions. A failed background repair, or an invalid file
+chosen with \ui{Open Project\ldots}, moves a Populated screen to Error.}
+\label{fig:user-geometry:states}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Importing an STL}\label{sec:user-geometry:import}
+\index{STL import}
+
+Click \ui{Import Geometry\ldots}. A native file dialog opens with a filter named
+\uistr{Geometry} (\file{*.stl}, \file{*.step}, \file{*.stp}). Only \file{.stl} is read. The
+extension check ignores case.
+
+\begin{itemize}
+  \item ASCII and binary STL are both accepted. A file is treated as binary when its length is
+        exactly $84 + 50N$ bytes, where $N$ is the triangle count in the header.
+        Duplicate vertices are welded.
+  \item The import runs in the background, so the window stays responsive. When it finishes,
+        the watertight check runs straight away.
+  \item A new import clears any earlier patches, selection, refinement boxes and repair report.
+        The domain chord multiples are kept.
+  \item Choosing a \file{.step} or \file{.stp} file fails at once with
+        \uistr{Could not import this file: unsupported format.} and \uistr{Choose an STL file.}
+        STEP support is \planned.
+\end{itemize}
+
+After a successful import, the Populated state begins with the line
+\uistr{\textit{file}.stl $\cdot$ \textit{N} triangles}.
+
+% ---------------------------------------------------------------------
+\section{Watertight check and repair}\label{sec:user-geometry:repair}
+\index{watertight check}\index{repair}
+
+The watertight check counts \emph{open-edge loops}. These are closed chains of edges that each
+belong to only one triangle, in other words the rims of holes. The result appears in two places:
+\uistr{\textit{N} open-edge loops} on the screen, and
+\uistr{Watertight check: \textit{N} open-edge loops} in the \ui{Model Tree}.
+
+If the count is above zero, a \ui{Repair} button appears. Clicking it opens a confirmation
+window titled \uistr{Repair this mesh?} with this text:
+
+\begin{quote}
+\uistr{Repair closes every open-edge loop by filling it with new triangles. This changes the
+mesh in place and can't be undone --- re-import the file to get the original geometry back.}
+\end{quote}
+
+The buttons are \ui{Cancel}, which has focus and is the safe default, and \ui{Repair}.
+\kbd{Esc} cancels. If you confirm, \uistr{Repairing geometry\ldots} is shown, with a spinner
+after \SI{1}{s}. The repair cannot be cancelled. When it finishes, the screen shows:
+
+\begin{center}
+\uistr{Repaired: \textit{n} loop(s) closed $\cdot$ volume change \textit{x.xx}\%}
+\end{center}
+
+Each hole is closed by fan triangulation. The volume change is
+\begin{equation}
+  \Delta V_{\%} = 100\,\frac{\abs{V_\text{after} - V_\text{before}}}{\abs{V_\text{before}}},
+  \label{eq:user-geometry:dv}
+\end{equation}
+where $V$ is the enclosed volume computed from the signed volumes of the triangles. Some loops
+cannot be closed safely, for example two holes that share a vertex. Those are left open and
+still counted, so a repair can leave a non-zero count.
+
+\begin{notebox}
+The dialog says a repair cannot be undone. In practice, \SF{} records the repair like any other
+edit, so \kbd{Ctrl+Z} straight afterwards restores the pre-repair mesh
+(\cref{sec:user-reliability:undo}). Re-importing the file is still the most reliable way back.
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Naming patches}\label{sec:user-geometry:patches}
+\index{patch!naming}
+
+A patch is a named group of STL triangles (faces). The Case Setup Wizard later gives each patch
+a boundary-condition role. You build a selection, then name it.
+
+\subsection{Selecting faces}
+\begin{description}
+  \item[By click (face list).] Under the label \uistr{Patches} is a scrolling list of every
+    triangle, shown as \uistr{face 0}, \uistr{face 1}, and so on (up to \SI{140}{px} tall).
+    A click selects one face. \kbd{Ctrl}+click adds a face to the selection.
+  \item[By box-drag (preview).] Above the list is a top-down (XY) preview of the geometry, at
+    most $480\times220$ pixels. Drag a rectangle on it. Every face whose centroid, projected onto
+    the XY plane, lies inside the rectangle is selected, and the earlier selection is replaced.
+    The prompt above the preview reads \uistr{Drag a rectangle to box-select faces (top view);
+    right-click to name them.} A single click on the preview does not select anything.
+\end{description}
+
+Selected faces are outlined with a thicker line in the selection colour. Below the preview,
+\uistr{\textit{N} face(s) selected} shows the size of the selection. For geometry with more
+than 20,000 triangles, the preview draws sampled centroid dots instead of edges, to keep the
+frame rate up.
+
+\subsection{Naming the selection}
+Open the naming dialog in any of three ways:
+\begin{itemize}
+  \item right-click a face row and choose \ui{Name as patch\ldots} (if the face was not
+        selected, it becomes the selection);
+  \item right-click the preview and choose \ui{Name as patch\ldots};
+  \item click the button \ui{Name selection as patch\ldots}, which is disabled while nothing is
+        selected.
+\end{itemize}
+The window \uistr{Name as patch} shows \uistr{\textit{N} face(s) selected}, a
+\uistr{Patch name} field, \ui{Create} and \ui{Cancel}. \kbd{Esc} closes it. \ui{Create} does
+nothing while the name is blank. After naming, the selection is cleared, and the patch is listed
+as \uistr{\textit{name} --- \textit{N} face(s)} on screen and as
+\uistr{Patch \textit{name} --- \textit{N} faces} in the Model Tree.
+
+\begin{warningbox}[Use OpenFOAM word names]
+The dialog does not check the name, but meshing does. A patch name must start with a letter or
+underscore and contain only letters, digits and underscores. It cannot contain spaces,
+including trailing ones. Any other name makes \ui{Mesh} fail with
+\uistr{Could not start meshing: the case files could not be written.}
+(\cref{tab:troubleshooting:catalogue}). Use names such as \code{inlet}, \code{outlet},
+\code{walls} or \code{farfield}.
+\end{warningbox}
+
+Patches cannot be renamed or deleted in the UI except with Undo. Duplicate names and
+overlapping face sets are accepted without a warning.
+
+% ---------------------------------------------------------------------
+\section{Domain box}\label{sec:user-geometry:domain}
+\index{domain box}\index{chord}
+
+Under \uistr{Domain \& Refinement} there are two drag-value fields, \uistr{Upstream (chords)}
+(default 10) and \uistr{Downstream (chords)} (default 20). Drag horizontally to change them,
+or click a field and type a value. No range is enforced, so check that both are positive.
+
+The \emph{chord} $c$ is the X-extent of the geometry's bounding box. The geometry bounds are
+$[x_{\min},x_{\max}]\times[y_{\min},y_{\max}]\times[z_{\min},z_{\max}]$ in project units.
+With $n_u$ upstream and $n_d$ downstream chord multiples:
+\begin{align}
+  c &= x_{\max} - x_{\min}, \label{eq:user-geometry:chord}\\
+  L_u &= n_u\,c, \qquad L_d = n_d\,c. \label{eq:user-geometry:lengths}
+\end{align}
+The background box written to \file{system/blockMeshDict} spans
+\begin{equation}
+  [x_{\min}-L_u,\; x_{\max}+L_d] \times [y_{\min}-L_u,\; y_{\max}+L_u] \times [z_{\min}-L_u,\; z_{\max}+L_u],
+  \label{eq:user-geometry:box}
+\end{equation}
+so the Y and Z margins are both equal to the upstream length $L_u$. The box is a single
+block of $20\times20\times20$ cells with uniform grading.
+
+Once a project exists, the readout line shows
+\uistr{Domain: \textit{L\_u} \textit{unit} upstream $\cdot$ \textit{L\_d} \textit{unit}
+downstream}, with two decimals, for example \uistr{Domain: 10.00 mm upstream $\cdot$ 20.00 mm
+downstream}. Hover over it for a tooltip, which explains that STL coordinates are taken to be
+in the project unit already. Before a project exists, it reads \uistr{Create a project to set
+the length unit for the domain.} The values in metres follow from \cref{eq:user-interface:units}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=6mm,y=6mm,font=\small]
+  % domain box
+  \draw[thick,sfAccent,fill=sfPaper] (-5,-3.5) rectangle (12,4.5);
+  \node[anchor=north west,sfnote] at (-5,4.5) {background block ($20\times20\times20$ cells)};
+  % geometry (airfoil-ish)
+  \draw[thick,fill=black!15] (0,0.5) .. controls (0.2,1.4) and (2.2,1.2) .. (3,0.5)
+       .. controls (2.2,0.2) and (0.3,0.0) .. (0,0.5);
+  % bounding box
+  \draw[dashed,black!50] (0,0) rectangle (3,1);
+  % chord
+  \draw[<->,thick] (0,-0.6) -- node[below]{$c$} (3,-0.6);
+  % upstream
+  \draw[<->] (-5,2.6) -- node[above]{$L_u = n_u c$} (0,2.6);
+  % downstream
+  \draw[<->] (3,2.6) -- node[above]{$L_d = n_d c$} (12,2.6);
+  % y margin
+  \draw[<->] (1.5,1) -- node[right]{$L_u$} (1.5,4.5);
+  \draw[<->] (1.5,0) -- node[right]{$L_u$} (1.5,-3.5);
+  % flow
+  \draw[sfarrow] (-4.6,-2.6) -- node[above,sfnote]{$+x$ (chord axis)} (-2.2,-2.6);
+  \node[sfnote] at (1.5,-1.3) {bounding box};
+\end{tikzpicture}
+\caption{The domain box relative to the geometry. Lengths are not to scale (the defaults
+$n_u=10$, $n_d=20$ give a much larger box). The Z margins equal $L_u$, like the Y margins.}
+\label{fig:user-geometry:domain}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Refinement boxes}\label{sec:user-geometry:refinement}
+\index{refinement box}
+
+Each click on \ui{Add Refinement Box} adds one box equal to the geometry's bounding box (same
+centre, same half-extents). Boxes are listed as \uistr{Refinement box 1},
+\uistr{Refinement box 2}, and so on, on screen and in the Model Tree. They cannot be resized
+or removed except with Undo. Each box is written to \file{system/snappyHexMeshDict} as a
+\code{searchableBox} named \code{refinementBox}\textit{i} under \code{geometry}. The
+\code{refinementRegions} block is left empty, so in this build the boxes do not yet set a
+refinement level.
+
+% ---------------------------------------------------------------------
+\section{Populated layout}\label{sec:user-geometry:layout}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
+  \draw[thick] (0,0) rectangle (110,150);
+  \node[anchor=north west,align=left] at (2,148) {wing.stl $\cdot$ 12,480 triangles\\
+    Repaired: 2 loop(s) closed $\cdot$ volume change 0.04\%\\0 open-edge loops};
+  \node[anchor=west,draw,rounded corners=1pt,text=black!40] at (2,131) {Repair};
+  \node[anchor=west,sfnote] at (16,131) {(shown only while loops $>0$)};
+  \draw (0,127) -- (110,127);
+  \node[anchor=north west] at (2,126) {Drag a rectangle to box-select faces (top view); right-click to name them.};
+  \draw[fill=sfPaper] (2,92) rectangle (82,121);
+  \draw[thick,fill=black!10] (20,104) .. controls (28,114) and (52,112) .. (64,104) .. controls (52,100) and (28,99) .. (20,104);
+  \draw[sfAccent,dashed] (18,100) rectangle (40,112);
+  \node[sfnote] at (42,95) {top-down XY preview ($\le$ 480$\times$220 px)};
+  \node[anchor=west] at (2,88) {57 face(s) selected};
+  \draw (0,84) -- (110,84);
+  \node[anchor=west] at (2,81) {Patches};
+  \draw (2,62) rectangle (60,78);
+  \node[anchor=north west,align=left] at (3,77) {face 0\\face 1\\face 2\\\ldots};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,58) {Name selection as patch\ldots};
+  \node[anchor=north west,align=left] at (2,54) {inlet --- 57 face(s)\\walls --- 12,301 face(s)};
+  \draw (0,45) -- (110,45);
+  \node[anchor=west] at (2,42) {Domain \& Refinement};
+  \node[anchor=west] at (2,36) {Upstream (chords)}; \node[anchor=west,draw] at (30,36) {10};
+  \node[anchor=west] at (2,30) {Downstream (chords)}; \node[anchor=west,draw] at (30,30) {20};
+  \node[anchor=west] at (2,24) {Domain: 1000.00 mm upstream $\cdot$ 2000.00 mm downstream};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,17) {Add Refinement Box};
+  \node[anchor=west] at (2,11) {Refinement box 1};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,4) {New Project};
+  \node[anchor=west,draw,rounded corners=1pt] at (22,4) {Open Project\ldots};
+\end{tikzpicture}
+\caption{Schematic of the Geometry Workspace in its Populated state, inside the \ui{3D
+Viewport} dock panel (top to bottom, as drawn by the code). The values are examples.}
+\label{fig:user-geometry:populated}
+\end{figure}
+
+\src{crates/app/src/screens/geometry_workspace.rs:678}\quad
+\src{crates/geometry/src/domain.rs}\quad \src{crates/meshing/src/case_writer.rs:97}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:user-geometry:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/screens/geometry_workspace.rs} & \cref{sec:user-geometry:states,sec:user-geometry:import,sec:user-geometry:repair,sec:user-geometry:patches,sec:user-geometry:domain,sec:user-geometry:refinement,sec:user-geometry:layout} \\
+\file{crates/app/src/gui.rs} (state dispatch, import dialog filter) & \cref{sec:user-geometry:states,sec:user-geometry:import} \\
+\file{crates/geometry/src/stl.rs} & \cref{sec:user-geometry:import} \\
+\file{crates/geometry/src/watertight.rs}, \file{repair.rs} & \cref{sec:user-geometry:repair} \\
+\file{crates/geometry/src/patch.rs} & \cref{sec:user-geometry:patches} \\
+\file{crates/geometry/src/domain.rs} & \cref{sec:user-geometry:domain,sec:user-geometry:refinement} \\
+\file{crates/meshing/src/case_writer.rs} (domain/box output, word rule) & \cref{sec:user-geometry:domain,sec:user-geometry:patches} \\
+\bottomrule
+\end{tabularx}

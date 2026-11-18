@@ -1,0 +1,474 @@
+% =====================================================================
+%  Chapter (appendix): Glossary
+%  OpenFOAM/CFD terms and StokesFOAM project terms, alphabetised.
+% =====================================================================
+\chapter{Glossary}\label{ch:glossary}
+
+This glossary defines the \OF{}/CFD terms and the project terms used in this manual, in
+alphabetical order. Each entry says where the term appears in \SF{}. Terms for features that are
+not built yet are marked \planned{}.
+
+\begin{description}[style=nextline, leftmargin=1.5em, font=\normalfont\bfseries]
+
+\item[0 directory]\index{0 directory}\index{time directory!0}
+  The time directory \file{0/} of an \OF{} case, which holds the initial and boundary conditions
+  of each field. \SF{}'s Case Setup Wizard writes \file{0/U}, \file{0/p}, \file{0/k}, and
+  \file{0/epsilon} \src{crates/case-writer/src/dict_writer.rs}. See \emph{time directory}.
+
+\item[ARC, BAS, PHY, \ldots{} (requirement ID prefixes)]\index{requirement ID prefix}
+  The three-letter prefixes of the source requirement IDs in
+  \file{docs/requirements-specification.md}, for example \code{ARC-01} or \code{VER-16}.
+  They are kept as mappings when requirements are turned into TORs:
+  \begin{center}\small
+  \begin{tabularx}{\linewidth}{@{}lL lL@{}}
+  \toprule
+  ADV & Advanced physics and applications & NUM & Numerical quality, uncertainty, validation \\
+  ARC & Architecture and technology & PHY & Physics, solver selection, case setup, change history \\
+  BAS & Baseline application behaviour & PRJ & Project and case management \\
+  GEO & Geometry import and preparation & PST & Post-processing \\
+  INT & Data, integration, open-source toolchain & REL & Reliability, autosave, recovery \\
+  MON & Live monitoring & RUN & Run control \\
+  MSH & Meshing & UIX & User interface, navigation, help \\
+      &  & VER & Performance, verification, release \\
+  \bottomrule
+  \end{tabularx}
+  \end{center}
+
+\item[Aspect ratio]\index{aspect ratio}\index{mesh quality!aspect ratio}
+  A cell's ratio of longest to shortest extent. It is one of the four named checks
+  (\code{"Aspect ratio"}) that \code{parse_checkmesh_output} recognises in the Mesh Workspace's
+  quality table \src{crates/meshing/src/quality_parser.rs}.
+
+\item[Atomic write]\index{atomic write}
+  Writing a file as write-temporary-then-rename, so that a crash leaves either the old file or
+  the new one, never a partial file. \code{project_store::atomic_write} saves project files and
+  Run History this way.
+
+\item[Autosave]\index{autosave}
+  Every \SI{30}{\second} (\code{AUTOSAVE_INTERVAL}), \SF{} writes the full \code{ProjectState} to
+  one of two \emph{recovery segments} \src{crates/project-store/src/autosave.rs}. It runs as a
+  per-frame timer check in \code{maybe_autosave}, not on a thread. Each edit also saves the
+  project file atomically.
+
+\item[Backend]\index{Backend}
+  The trait \code{wsl2_bridge::Backend} (\code{start}, \code{poll_output}, \code{try_wait},
+  \code{cancel}), through which \SF{} runs every \OF{} program. \code{Wsl2Bridge} is the real
+  implementation and \code{StubBackend} the test one. Its errors are
+  \code{BackendError::Unreachable \{distribution\}} and \code{ProcessError}
+  (\cref{sec:developer-guide:new-program}).
+
+\item[blockMesh]\index{blockMesh}
+  \OF{}'s structured hexahedral mesh generator. It reads \file{system/blockMeshDict} and writes
+  \file{constant/polyMesh}. In \SF{} it is the first stage of the Mesh Workspace's sequence
+  (\code{MeshStage::BlockMesh}), where it builds the background block that fills the domain box.
+
+\item[blockMeshDict]\index{blockMeshDict}
+  The dictionary that defines \code{blockMesh}'s vertices, blocks, and boundary. \SF{} generates
+  it from the domain box in \code{meshing::case_writer::write_case}.
+
+\item[Boundary condition / patch role]\index{boundary condition}\index{patch role}
+  How a field behaves on a patch. In \SF{} each patch is given one role, \code{Inlet},
+  \code{Outlet}, or \code{Wall} (\code{case_writer::wizard_state::PatchRole}). The role decides
+  the boundary entries written to \file{0/*}. Only Inlet patches use the wizard's inlet velocity
+  and turbulence intensity.
+
+\item[Case (OpenFOAM case directory)]\index{case directory}
+  A directory with \file{system/}, \file{constant/}, and time directories that \OF{} programs
+  operate on via \cli{-case <dir>}. \SF{} 0.1.0 uses one fixed case directory,
+  \texttt{\%TEMP\%\textbackslash stokesfoam-case} (\cref{sec:getting-started:limits}).
+
+\item[Case variant]\index{case variant}\index{sweep!case variant}
+  One copy of a sweep's base case, with that row's values in \file{sweep_params.json}, written to
+  \file{<sweep stem>-variants/case-NNNN/} by \code{run_control::sweep::generate_case_variants}.
+
+\item[Change log / change history]\index{change log}\index{change history}
+  The ordered record of edits to a project. Built so far: a minimal append-only JSON-lines file,
+  \file{<name>.history.jsonl}, which receives mesh quality-gate overrides
+  \src{crates/app/src/change_log.rs}. The browsable history with selective rollback and replay
+  is \planned{} (Epic notBBDU, screen S-06).
+
+\item[Change Record]\index{Change Record}
+  A TOML file in \file{docs/requirements/changes/} that records why a merged TOR was reworded,
+  superseded, or retired, for example \code{CR-9oIJVxO}. Change Records are written once and
+  never edited.
+
+\item[checkMesh]\index{checkMesh}
+  \OF{}'s mesh-quality diagnostic utility. It is the third mesh stage in \SF{}. Its output feeds
+  the Mesh Check table through \code{parse_checkmesh_output}. That parser has been tested only
+  against fixture text (\cref{sec:getting-started:limits}).
+
+\item[Chord]\index{chord}
+  In aerodynamics, the leading-to-trailing-edge length of an airfoil, used as the reference
+  length. A raw STL has no chord line, so \SF{} uses the imported mesh's bounding-box
+  $x$-extent as the chord. The domain box is sized in chord multiples upstream and downstream
+  (\code{DomainBox::dimensions}) \src{crates/geometry/src/domain.rs}.
+
+\item[ConOps (Concept of Operations)]\index{ConOps}
+  \file{docs/product-vision-planning/concept-of-operations.md}. It describes users, constraints,
+  and six operational scenarios: S1 First Solve, S2 Recovering From a Crash, S3 Mesh Quality
+  Gate, S4 Trusting the Result, S5 Undoing a Mistake, and S6 Headless Overnight Run. A step is
+  cited as \emph{S}scenario.step, e.g.\ S1.6 (``clicks the Mesh button'').
+
+\item[controlDict]\index{controlDict}
+  \file{system/controlDict}, the dictionary for run time, time step, and output. \SF{} writes
+  \code{startFrom latestTime}, \code{endTime 1000}, \code{deltaT 1}, and
+  \code{writeInterval 1} \src{crates/meshing/src/case_writer.rs}.
+
+\item[Convergence criterion]\index{convergence}
+  A run is \emph{Converged} when, in the last iteration sample, every velocity component's
+  initial residual is below $10^{-4}$ and the pressure residual is below $10^{-3}$:
+  \begin{equation}
+    r_{U_x},\,r_{U_y},\,r_{U_z} < 10^{-4}\quad\text{and}\quad r_p < 10^{-3}
+    \label{eq:glossary:convergence}
+  \end{equation}
+  (\code{VELOCITY_CRITERION}, \code{PRESSURE_CRITERION}, \code{is_converged},
+  \src{crates/run-control/src/residual.rs}). The same limits are written to \file{fvSolution}'s
+  \code{residualControl}, so \code{simpleFoam} also stops on its own. A run that exits 0 without
+  meeting \cref{eq:glossary:convergence} is \emph{Finished}.
+
+\item[Credibility record]\index{credibility record}
+  \planned{} (Epic KbcEj8T) An explicit record of which numerical-trust checks were and were not
+  done for a result, shown on S-06.
+
+\item[Cut plane]\index{cut plane}
+  An axis-aligned plane $x_i = s$ through the mesh's bounding-box centre, added by
+  \ui{Add Cut Plane} on Post-Processing. A viewport click is intersected with it in closed form
+  (\cref{eq:developer-guide:rayplane}), and the field values of the nearest cell centre are shown
+  \src{crates/post-processing/src/cut_plane.rs}.
+
+\item[Deferral gate]\index{Deferral gate}
+  A peak-workflow planning checkpoint. It decides whether work a TOR needs but no epic owns is
+  done now or deferred to a named successor epic. For example, it decided to build the 3D
+  viewport during REIorbV.
+
+\item[Discretisation schemes (Gauss linear, Gauss upwind, \ldots)]\index{fvSchemes!schemes}
+  Finite-volume interpolation rules in \file{fvSchemes}. \code{Gauss linear} is second-order
+  central differencing on face values; \code{Gauss upwind} is first-order upwind for convection;
+  \code{Gauss linear corrected} is the Laplacian with non-orthogonal correction. \SF{}'s
+  documented defaults (\code{SchemeDefaults::default}) are these, with the \code{kEpsilon} model.
+
+\item[Distribution (WSL)]\index{distribution}\index{WSL2!distribution}
+  A Linux installation registered with WSL, listed by \cli{wsl -l -v}. \SF{} always uses the one
+  named \code{Ubuntu} (\code{DEFAULT_DISTRIBUTION}). The Settings $>$ OpenFOAM picker is \planned{}.
+
+\item[Domain box]\index{domain box}
+  The computational domain around the geometry, given in chord multiples
+  (\code{geometry::domain::DomainBox}). It becomes \code{blockMesh}'s block.
+
+\item[Epic / epic ID]\index{epic}
+  A unit of planned work: one spec file, a 7-character alphanumeric ID (e.g.\ \code{jNF7Dy7}),
+  dependencies, and the TORs it must satisfy (its \emph{Requirements Anchors}). Status moves
+  Not Started $\rightarrow$ In Progress $\rightarrow$ Implemented $\rightarrow$ Complete
+  (\cref{fig:developer-guide:epic-lifecycle}).
+
+\item[ErrorBanner]\index{ErrorBanner}
+  The shared widget that shows a problem, the next action, and one action button
+  \src{crates/app/src/widgets/error_banner.rs}. Every screen's Error state uses it.
+
+\item[Feature file]\index{feature file}
+  \file{docs/requirements/NN-<area>.feature.md}: Gherkin \code{Scenario:} blocks, one per TOR,
+  each with Given/When/Then. There are eight: 01 geometry through 08 reliability.
+
+\item[fvSchemes]\index{fvSchemes}
+  \file{system/fvSchemes}, which selects time, gradient, divergence, Laplacian, interpolation,
+  and surface-normal-gradient schemes. The Case Setup Wizard writes it.
+
+\item[fvSolution]\index{fvSolution}
+  \file{system/fvSolution}, which holds the linear-solver settings and relaxation factors. It
+  also holds the \code{SIMPLE} block, which sets the number of non-orthogonal correctors to 2
+  and contains \code{residualControl}. The Case Setup Wizard writes it.
+
+\item[GCI (Grid Convergence Index)]\index{GCI}
+  \planned{} (Epic KbcEj8T) Roache's estimate of discretisation error from solutions on
+  systematically refined grids. For a fine grid~1 and a coarser grid~2 with refinement ratio
+  $r_{21} = h_2/h_1$, observed order $p$, and a quantity of interest $f$,
+  \begin{equation}
+    \mathrm{GCI}_{21} = \frac{F_s\,\abs{\varepsilon_{21}}}{r_{21}^{\,p} - 1},\qquad
+    \varepsilon_{21} = \frac{f_2 - f_1}{f_1},
+    \label{eq:glossary:gci}
+  \end{equation}
+  with safety factor $F_s = 1.25$ when three grids are used.
+
+\item[Handoff (session handoff)]\index{handoff}
+  \file{docs/implementation-plan/session-handoffs/epic-<id>-implemented.md} (or
+  \code{-complete.md}). It records what an epic built, per-TOR evidence, Key Decisions, and known
+  issues. \Cref{sec:developer-guide:decisions} combines the Key Decisions.
+
+\item[Headless mode]\index{headless mode}
+  \cli{stokesfoam run-script <sweep.toml> --headless}: running cases with no GUI, with result
+  lines on stdout and diagnostics on stderr \src{crates/app/src/cli.rs}.
+
+\item[internalField]\index{internalField}
+  The cell values in an \OF{} field file, either \code{uniform <value>} or
+  \code{nonuniform List<...>}. \code{post_processing::field_reader::parse_field_file} reads both.
+
+\item[k--epsilon model]\index{k-epsilon@$k$--$\varepsilon$ model}
+  A two-equation RANS turbulence model. It transports the turbulent kinetic energy $k$
+  (\si{\metre\squared\per\second\squared}) and its dissipation rate $\varepsilon$
+  (\si{\metre\squared\per\second\cubed}), which give the eddy viscosity
+  \begin{equation}
+    \nu_t = C_\mu \frac{k^2}{\varepsilon},\qquad C_\mu = 0.09.
+    \label{eq:glossary:nut}
+  \end{equation}
+  \SF{} writes \code{RASModel kEpsilon} to \file{constant/turbulenceProperties}, and
+  \file{0/k} and \file{0/epsilon} from the inlet turbulence intensity.
+
+\item[latestTime]\index{latestTime}
+  The \code{controlDict} value \code{startFrom latestTime}: a restarted solver continues from the
+  newest time directory. Because of this, a run stopped with \ui{Stop} can be resumed
+  (\tor{TOR-04-J9U9MFT}).
+
+\item[Lock file]\index{lock file}
+  \file{<name>.lock}, created when a project opens and removed only on a clean exit
+  (\code{on_exit}). If it is present at the next launch, the previous run did not shut down
+  cleanly, and the \uistr{Recover Project?} dialog opens \src{crates/project-store/src/lock.rs}.
+
+\item[Mesh quality gate]\index{mesh quality gate}
+  The rule that the Case Setup tab stays disabled until every Mesh Check passes or a justified
+  override is recorded (\code{MeshWorkspace::case_setup_unlocked}).
+
+\item[momentumTransport]\index{momentumTransport}
+  The name \OF{} 11 uses for the turbulence dictionary that \OF{} v2406 calls
+  \file{turbulenceProperties}. \SF{} does not write it yet.
+
+\item[Non-orthogonality]\index{non-orthogonality}\index{mesh quality!non-orthogonality}
+  The angle between the vector $\vect{d}$ joining two neighbouring cell centres and the face
+  area vector $\vect{S}_f$:
+  \begin{equation}
+    \theta_f = \arccos\frac{\vect{d}\cdot\vect{S}_f}{\norm{\vect{d}}\,\norm{\vect{S}_f}}.
+    \label{eq:glossary:nonortho}
+  \end{equation}
+  High values reduce Laplacian accuracy. It is one of \SF{}'s four named checks, and the only
+  pattern the suggested-fix table recognises.
+
+\item[OpenFOAM v2406 / OpenFOAM 11]\index{OpenFOAM!versions}
+  The two \OF{} lines \SF{} targets: the openfoam.com (ESI) release v2406, installed in
+  \file{/usr/lib/openfoam/openfoam2406}, and the openfoam.org (Foundation) release 11, installed in
+  \file{/opt/openfoam11}. Both run under WSL2 as external GPL processes, never linked.
+
+\item[Override]\index{override}
+  A justified bypass of a failed mesh quality gate, recorded in the change log through the
+  \ui{Override\ldots} dialog. Submitting it with an empty justification is refused
+  (\code{MeshWorkspace::submit_override}).
+
+\item[owner / neighbour]\index{owner}\index{neighbour}
+  Files in \file{constant/polyMesh}. \file{owner} lists, for every face, the cell that owns it.
+  \file{neighbour} lists the second cell for internal faces only, so it is shorter.
+  Post-Processing uses both to compute cell centres (\cref{eq:developer-guide:cellcentre}).
+
+\item[Patch]\index{patch}
+  A named group of boundary faces (inlet, outlet, wall, \ldots). In \SF{}, faces are named as
+  patches on the Geometry Workspace (context menu or box-select) as a \code{geometry::patch::PatchSet},
+  and each patch gets a role in the Case Setup Wizard.
+
+\item[polyMesh]\index{polyMesh}
+  \file{constant/polyMesh/}, \OF{}'s mesh: \file{points}, \file{faces}, \file{owner},
+  \file{neighbour}, and \file{boundary}. \code{post_processing::poly_mesh::load_poly_mesh} reads
+  the first four.
+
+\item[ProjectState]\index{ProjectState}
+  The complete saved, undoable, and recoverable snapshot of the Geometry and Mesh screens
+  \src{crates/app/src/project_state.rs}. It is checked with \code{validate} before it is applied.
+
+\item[Project file]\index{project file}
+  \file{<name>.stokesfoam.json} in the Documents folder: a serialised \code{ProjectState}.
+
+\item[RANS]\index{RANS}
+  Reynolds-Averaged Navier--Stokes. For steady incompressible flow with kinematic pressure $p$,
+  velocity $\vect{u}$, molecular viscosity $\nu$, and eddy viscosity $\nu_t$:
+  \begin{equation}
+    \nabla\cdot\vect{u} = 0,\qquad
+    (\vect{u}\cdot\nabla)\vect{u} = -\nabla p + \nabla\cdot\left[(\nu+\nu_t)\left(\nabla\vect{u}
+      + (\nabla\vect{u})^{\mathsf{T}}\right)\right].
+    \label{eq:glossary:rans}
+  \end{equation}
+  \SF{}'s single solver family, \code{SolverFamily::SteadyIncompressibleRans}, solves these with
+  \code{simpleFoam}.
+
+\item[Recovery segment]\index{recovery segment}
+  \file{<name>.recovery-a.json} and \file{<name>.recovery-b.json}, written alternately by
+  autosave. If the newest one is unreadable, the other still holds the previous tick
+  (\tor{TOR-08-LkkHBWw}).
+
+\item[Refinement box]\index{refinement box}
+  A box in which \code{snappyHexMesh} refines cells further (\code{geometry::domain::RefinementBox}),
+  added with \ui{Add Refinement Box}.
+
+\item[Repair]\index{repair}
+  Closing open-edge loops in an STL by fan triangulation (\code{geometry::repair::repair}). It
+  reports the number of loops closed and the volume change.
+
+\item[Residual]\index{residual}
+  A per-iteration measure of how far a field is from satisfying its discretised equation
+  $A\vect{x}=\vect{b}$. \OF{} reports the normalised initial residual
+  \begin{equation}
+    r = \frac{\sum\abs{\vect{b} - A\vect{x}}}{\sum\left(\abs{A\vect{x} - A\bar{\vect{x}}}
+        + \abs{\vect{b} - A\bar{\vect{x}}}\right) + 10^{-20}},
+    \label{eq:glossary:residual}
+  \end{equation}
+  where $\bar{\vect{x}}$ is the field average. Run \& Monitoring plots one line per field from
+  the solver's log (\code{ResidualAccumulator}).
+
+\item[residualControl]\index{residualControl}
+  An \file{fvSolution} \code{SIMPLE} sub-dictionary that stops the solver once every listed
+  residual is below its limit. \SF{} writes \code{p 1e-3; U 1e-4;}.
+
+\item[Run History]\index{Run History}
+  A JSON array of \code{RunRecord}s (id, start time, status, source, log path) in
+  \file{<name>.runs.json}, shared by interactive and headless runs through the same type
+  \src{crates/run-control/src/history.rs}. A record's \emph{source} is \code{Interactive} or
+  \code{Headless(<script>)}.
+
+\item[Run lock]\index{run lock}
+  \code{project_store::run_lock::Run \{id, locked\}}: a locked run refuses re-run and delete and
+  names the reason (\tor{TOR-08-HqCeiax}). It is a data primitive only.
+
+\item[S-01 \ldots{} S-06, S-APP, S-WIN (screen IDs)]\index{screen ID}
+  The screen inventory in \file{docs/product-vision-planning/ux/screens.md}: S-01 Geometry
+  Workspace, S-02 Mesh Workspace, S-03 Case Setup Wizard, S-04 Run \& Monitoring, S-05
+  Post-Processing, S-06 History \& Trust (\planned{}), S-APP the application menu, and S-WIN the
+  main window. Each data-bearing screen maps to one module in \file{crates/app/src/screens/},
+  except S-06.
+
+\item[Screen state]\index{screen state}
+  One of \code{Loading}, \code{Empty}, \code{Error}, or \code{Populated}. Each screen module has
+  its own \code{ScreenState} enum, and each state shows distinct visible text
+  (\cref{sec:developer-guide:screen-pattern}).
+
+\item[SIMPLE]\index{SIMPLE}
+  Semi-Implicit Method for Pressure-Linked Equations: the steady pressure--velocity coupling
+  algorithm used by \code{simpleFoam}. It is configured in \file{fvSolution}'s \code{SIMPLE}
+  block.
+
+\item[simpleFoam]\index{simpleFoam}
+  \OF{}'s steady incompressible solver using the SIMPLE algorithm. \SF{} runs it with
+  \cli{-case <dir>} from Run \& Monitoring and from headless sweeps. In \OF{} 11 it was replaced
+  by \cli{foamRun -solver incompressibleFluid}.
+
+\item[Skewness]\index{skewness}\index{mesh quality!skewness}
+  How far a face's centre lies from the point where the line joining the two cell centres
+  crosses that face, relative to the cell size. It is one of the four named Mesh Checks.
+
+\item[snappyHexMesh]\index{snappyHexMesh}
+  \OF{}'s surface-conforming mesher. It castellates the \code{blockMesh} background mesh around
+  \file{constant/triSurface} geometry, snaps it to the surface, and optionally adds layers. It is
+  the second mesh stage in \SF{}, run without \cli{-overwrite}.
+
+\item[snappyHexMeshDict]\index{snappyHexMeshDict}
+  The dictionary that controls \code{snappyHexMesh}: geometry, refinement regions, and the
+  \code{locationInMesh}. \SF{} generates it from the patches and refinement boxes.
+
+\item[Status sidecar]\index{status sidecar}
+  \file{docs/implementation-plan/status/epic-<id>.md}: an epic's status, owner, dates, handoff
+  link, and \code{requirements:} list of TOR IDs.
+
+\item[STEP]\index{STEP}
+  The ISO 10303 CAD exchange format. The import dialog offers \file{.step}/\file{.stp}, but they
+  are rejected with \uistr{Could not import this file: unsupported format. Choose an STL file.}
+  STEP import is \planned{} (Phase~8a, OpenCASCADE).
+
+\item[STL]\index{STL}
+  A triangle-soup surface format, ASCII or binary, and the only geometry format \SF{} imports
+  \src{crates/geometry/src/stl.rs}.
+
+\item[Stub backend]\index{stub backend}
+  \code{stub_backend::StubBackend}: a fake \OF{} that implements \code{Backend} with canned
+  output, exit codes, delays, and a forced-unreachable mode, so tests run without WSL2
+  (\cref{sec:developer-guide:stub}).
+
+\item[Suggested fix]\index{suggested fix}
+  A documented remedy that the Mesh Workspace offers when the failed checks match a known
+  pattern (\code{meshing::suggested_fix::suggest_fix}). The only pattern so far is
+  non-orthogonality failing on its own.
+
+\item[Sweep script]\index{sweep script}
+  A TOML file with \code{base_case}, \code{concurrency} ($\ge 1$), and one
+  \code{[[combinations]]} table per case, run by headless mode
+  \src{crates/run-control/src/sweep.rs}.
+
+\item[Theme token]\index{theme token}
+  One of the six named colours in \code{theme::Tokens} (\code{paper}, \code{fill}, \code{line},
+  \code{mid}, \code{ink}, \code{accent}), defined in dark and light sets
+  \src{crates/app/src/theme.rs}.
+
+\item[Time directory]\index{time directory}
+  A case sub-directory named by a simulation time or iteration number (\file{0}, \file{1},
+  \file{100}, \ldots) that holds the field files written at that time. Post-Processing reads the
+  numerically largest one (\code{find_latest_time_dir}), and treats ``some time directory beyond
+  \file{0} exists'' as the sign that a run has happened.
+
+\item[TOR / TOR ID]\index{TOR}
+  A formal, testable requirement written as a Gherkin scenario, with ID
+  \texttt{TOR-NN-XXXXXXX}: \texttt{NN} is the feature number and the suffix is a random
+  7-character string. Example: \tor{TOR-05-jOrfkkV}. IDs are immutable and never reused. Tests
+  and code comments cite them.
+
+\item[Tracing sidecar]\index{tracing sidecar}
+  \file{NN-*.feature.tracing.json}: for each TOR, the vision sections, ConOps scenario steps,
+  and \file{CLAUDE.md} lines it traces to.
+
+\item[triSurface]\index{triSurface}
+  \file{constant/triSurface/}, where \code{snappyHexMesh} looks for surface geometry. \SF{} writes
+  the imported mesh there as \file{geometry.stl}.
+
+\item[turbulenceProperties]\index{turbulenceProperties}
+  \file{constant/turbulenceProperties} (\OF{} v2406): \code{simulationType RAS;} and the
+  \code{RAS} sub-dictionary (\code{RASModel}, \code{turbulence on}). The Case Setup Wizard writes
+  it.
+
+\item[Undo stack]\index{undo stack}
+  \code{project_store::undo::UndoStack<ProjectState>}: whole-state snapshots pushed whenever a
+  frame changes \code{ProjectState}, used by \kbd{Ctrl+Z} and \kbd{Ctrl+Shift+Z}.
+
+\item[Volume ratio]\index{volume ratio}\index{mesh quality!volume ratio}
+  The ratio of neighbouring cell volumes. It is one of the four named checks in \SF{}'s
+  fixture-based quality parser.
+
+\item[Watertight / open-edge loop]\index{watertight}\index{open-edge loop}
+  A surface is watertight when every edge is shared by exactly two triangles. Edges used once
+  form \emph{open-edge loops} (holes). \code{geometry::watertight::open_edge_loops} counts them,
+  and the Geometry Workspace reports the result.
+
+\item[Workflow bar]\index{workflow bar}
+  The tab row at the top of the window (UIX-02): \ui{Geometry}, \ui{Mesh}, \ui{Case Setup},
+  \ui{Run \& Monitor}, \ui{Post-Processing}, \ui{History \& Trust} (\code{WORKFLOW_TABS},
+  \file{gui.rs}). The current tab is marked, and later tabs are gated by \code{tab_enabled}.
+
+\item[WSL2]\index{WSL2}
+  Windows Subsystem for Linux, version 2: a lightweight Linux VM in which \SF{} runs \OF{}
+  through \code{wsl.exe} (\cref{fig:getting-started:boundary}).
+
+\item[$y^+$]\index{y+@$y^+$}
+  The dimensionless wall distance $y^+ = u_\tau y/\nu$, where $y$ is the distance from the wall,
+  $\nu$ the kinematic viscosity, and $u_\tau = \sqrt{\tau_w/\rho}$ the friction velocity from
+  the wall shear stress $\tau_w$ and density $\rho$. It is used to judge near-wall mesh
+  resolution. It appears in the ConOps; \SF{} 0.1.0 does not compute it.
+
+\end{description}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:glossary:coverage}
+
+\begin{longtable}{@{}p{0.55\textwidth}p{0.39\textwidth}@{}}
+\caption{Sources the glossary draws on}\label{tab:glossary:coverage}\\
+\toprule
+Source & Entries \\
+\midrule
+\endfirsthead
+\toprule
+Source & Entries \\
+\midrule
+\endhead
+\file{docs/product-vision-planning/concept-of-operations.md} \S9, \file{ux/screens.md} & ConOps, screen IDs, $y^+$, GCI, credibility record \\
+\file{docs/requirements-specification.md} & requirement ID prefixes \\
+\file{docs/requirements/**}, \file{docs/implementation-plan/**} & TOR, feature file, tracing sidecar, Change Record, epic, status sidecar, handoff, Deferral gate \\
+\file{crates/meshing/src/*.rs} & blockMesh, snappyHexMesh, checkMesh, quality checks, suggested fix, controlDict \\
+\file{crates/case-writer/src/*.rs} & fvSchemes, fvSolution, turbulenceProperties, schemes, patch role, $k$--$\varepsilon$ \\
+\file{crates/run-control/src/*.rs} & simpleFoam, residual, convergence, Run History, sweep script, case variant \\
+\file{crates/post-processing/src/*.rs} & polyMesh, owner/neighbour, internalField, time directory, cut plane \\
+\file{crates/project-store/src/*.rs} & atomic write, autosave, recovery segment, lock file, undo stack, run lock \\
+\file{crates/geometry/src/*.rs} & STL, STEP, watertight, repair, patch, chord, domain/refinement box \\
+\file{crates/wsl2-bridge}, \file{crates/stub-backend} & Backend, stub backend, distribution, WSL2 \\
+\file{crates/app/src/**} & workflow bar, screen state, ErrorBanner, theme token, ProjectState, change log \\
+\bottomrule
+\end{longtable}

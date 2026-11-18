@@ -1,0 +1,160 @@
+\chapter{Undo, Autosave and Recovery}\label{ch:user-reliability}
+\index{reliability}
+
+This chapter covers the features that protect your work: undo and redo, save-on-edit, the
+30-second autosave, crash recovery, single-instance behaviour, and window-layout restore. It
+says plainly which parts are active in the version 0.1.0 build.
+
+% ---------------------------------------------------------------------
+\section{Undo and redo}\label{sec:user-reliability:undo}
+\index{undo}\index{redo}
+
+\begin{itemize}
+  \item \kbd{Ctrl+Z} undoes the last change.
+  \item \kbd{Ctrl+Shift+Z} redoes it.
+\end{itemize}
+The \menu{Edit > Undo} and \menu{Edit > Redo} menu items, and the \kbd{Ctrl+Y} shown next to
+Redo, are standard Windows edit roles. They do not move through the project history.
+
+After every frame in which the project state changed, \SF{} stores a snapshot of the
+\emph{project state} from before the change. Undo and redo therefore cover everything listed
+under ``Saved'' in \cref{tab:user-interface:saved}:
+\begin{itemize}
+  \item importing an STL, and a completed repair;
+  \item naming patches;
+  \item changing the domain chord multiples, which records one step per frame of dragging;
+  \item adding refinement boxes;
+  \item a completed mesh run, and a recorded override;
+  \item creating or opening a project.
+\end{itemize}
+Undo does \emph{not} cover Case Setup Wizard entries, solver runs, Post-Processing picks, or
+files already written to the case folder. A new edit after an undo clears the redo stack. The
+history lasts only for the current session.
+
+\begin{notebox}
+Undo restores data, not the screen state. For example, undoing an import removes the geometry
+but can leave the Geometry screen in its Populated layout with nothing to show. Import again,
+or redo, to continue.
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Save on every edit}\label{sec:user-reliability:save}
+\index{project!saving}
+
+Once a project is open, each change to the project state is written to
+\file{<name>.stokesfoam.json} at once. The write is atomic: the file is written to a temporary
+file and then renamed into place, so a crash during the save cannot leave a half-written
+project. There is no Save command and no ``unsaved changes'' prompt.
+
+% ---------------------------------------------------------------------
+\section{30-second autosave}\label{sec:user-reliability:autosave}
+\index{autosave}
+
+Every \SI{30}{s}, \SF{} also writes the full project state to one of two recovery files beside
+the project. It alternates between them:
+\begin{center}
+\file{<name>.recovery-a.json} \quad and \quad \file{<name>.recovery-b.json}
+\end{center}
+Because the writes alternate, the other file always holds the state from the previous tick. If
+the newer file is damaged (for example by a crash in the middle of a write), recovery falls back
+to the older one. Nothing is written while no project is open, and autosave never interrupts
+you.
+
+% ---------------------------------------------------------------------
+\section{Crash recovery}\label{sec:user-reliability:recovery}
+\index{crash recovery}\index{lock file}
+
+Opening or creating a project writes an empty lock file, \file{<name>.stokesfoam.json.lock}. A
+clean shutdown removes it. A clean shutdown means closing the window with its \ui{X} button,
+\kbd{Alt+F4}, or \menu{File > Close}. A force-kill, a crash, or a power cut leaves the lock in
+place.
+
+\subsection{The Recover Project? dialog}
+The application has a dialog titled \uistr{Recover Project?}. It contains the text
+\uistr{An unclean shutdown was detected.} and the buttons \ui{Recover}, which has focus and is
+the safe default, and \ui{Discard}. \kbd{Esc} does the same as \ui{Recover}, so recoverable work
+is never thrown away by accident.
+\begin{itemize}
+  \item \ui{Recover} loads the newer valid recovery file, checks it, applies it, and reopens the
+        project. If something could not be recovered, a banner reads
+        \uistr{Recovery was incomplete.} followed by the reason (listed in
+        \cref{tab:troubleshooting:catalogue}), with a \ui{Dismiss} button.
+  \item \ui{Discard} removes the lock and leaves the project file as it was last saved.
+\end{itemize}
+
+\begin{warningbox}[Not triggered automatically in this build]
+The dialog is meant to open at launch when the last project's lock file is still present. To
+know which project was open last, \SF{} relies on its persisted window state. This build is
+compiled without the storage feature that persistence needs, so it never remembers the last
+project, and \textbf{the dialog does not appear on its own}. Your data is still protected:
+\begin{itemize}
+  \item the project file holds every change up to the moment of the crash
+        (\cref{sec:user-reliability:save}), so \ui{Open Project\ldots} is normally enough;
+  \item if the project file itself is damaged, use the recovery files with the manual procedure
+        in \cref{sec:troubleshooting:recovery}.
+\end{itemize}
+\end{warningbox}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=9mm and 16mm,font=\small]
+  \node[sfbox] (open) {open / create project\\\footnotesize writes \file{.lock}};
+  \node[sfbox,right=of open] (edit) {edit\\\footnotesize save-on-edit};
+  \node[sfbox,below=of edit] (auto) {every 30 s\\\footnotesize recovery-a $\leftrightarrow$ b};
+  \node[sfdec,right=of edit] (exit) {how did it\\end?};
+  \node[sfbox,right=of exit,yshift=8mm] (clean) {clean exit\\\footnotesize lock removed};
+  \node[sfbox,right=of exit,yshift=-8mm] (crash) {crash\\\footnotesize lock left};
+  \node[sfbox,below=of crash] (manual) {\ui{Open Project\ldots}\\\footnotesize or manual recovery};
+  \draw[sfarrow] (open) -- (edit);
+  \draw[sfarrow] (edit) -- (exit);
+  \draw[sfdash] (edit) -- (auto);
+  \draw[sfarrow] (exit) |- (clean);
+  \draw[sfarrow] (exit) |- (crash);
+  \draw[sfarrow] (crash) -- node[right,sfnote]{next launch} (manual);
+\end{tikzpicture}
+\caption{The protection lifecycle as it behaves in version 0.1.0.}
+\label{fig:user-reliability:lifecycle}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Single instance}\label{sec:user-reliability:single}
+\index{single instance}
+
+Only one \SF{} window can run at a time. A second launch does not open a second window. It
+signals the running instance over a local loopback connection on 127.0.0.1 (a fixed port in the
+range 49200--64199), and then exits. The running window un-minimises and comes to the front. If
+a firewall or another program holds that port, the second launch still exits, but the first
+window may not come forward. Switch to it with the taskbar.
+
+% ---------------------------------------------------------------------
+\section{Window and layout restore}\label{sec:user-reliability:layout}
+\index{window state}
+
+\SF{} has code to remember the window size, position, maximised state, active tab and last
+project, and to move a remembered position back onto a visible display. In this build that
+state is not saved between launches, for the same reason given in
+\cref{sec:user-reliability:recovery}. Every launch therefore opens with the default size, the
+default dock layout and the \ui{Geometry} tab (\planned). Dock panels you rearrange stay
+rearranged until you close \SF.
+
+\src{crates/app/src/gui.rs:286}\quad \src{crates/project-store/src/autosave.rs}\quad
+\src{crates/project-store/src/lock.rs}\quad \src{crates/app/src/single_instance.rs}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:user-reliability:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/gui.rs} (\code{with_undo_snapshot}, \code{maybe_autosave}, \code{handle_recover_result}, \code{PersistedState}) & \cref{sec:user-reliability:undo,sec:user-reliability:save,sec:user-reliability:autosave,sec:user-reliability:recovery,sec:user-reliability:layout} \\
+\file{crates/app/src/project_state.rs} & \cref{sec:user-reliability:undo} \\
+\file{crates/app/src/screens/geometry_workspace.rs} (\code{render_recover_dialog}) & \cref{sec:user-reliability:recovery} \\
+\file{crates/app/src/single_instance.rs} & \cref{sec:user-reliability:single} \\
+\file{crates/project-store/src/undo.rs} & \cref{sec:user-reliability:undo} \\
+\file{crates/project-store/src/atomic_write.rs} & \cref{sec:user-reliability:save} \\
+\file{crates/project-store/src/autosave.rs} & \cref{sec:user-reliability:autosave} \\
+\file{crates/project-store/src/lock.rs} & \cref{sec:user-reliability:recovery} \\
+\file{crates/app/Cargo.toml} (\code{eframe} features) & \cref{sec:user-reliability:recovery,sec:user-reliability:layout} \\
+\bottomrule
+\end{tabularx}

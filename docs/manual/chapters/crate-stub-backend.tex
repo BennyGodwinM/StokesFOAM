@@ -1,0 +1,315 @@
+\chapter{Crate reference: stub-backend}\label{ch:crate-stub-backend}
+\index{stub-backend@\texttt{stub-backend}}\index{StubBackend@\texttt{StubBackend}}
+
+\begin{notebox}[Scope]
+Source: \file{crates/stub-backend/} --- one source file, \file{src/lib.rs} (184 lines), plus
+\file{Cargo.toml}. Documented as of \file{develop} at commit
+\code{6b1e62e} (version 0.1.0).
+\end{notebox}
+
+\section{Purpose and position in the pipeline}\label{sec:crate-stub-backend:purpose}
+
+\crate{stub-backend} is the deterministic fake \OF{} backend. \code{StubBackend} implements the
+\code{wsl2_bridge::Backend} trait (\cref{sec:crate-wsl2-bridge:trait}) with no process, no
+thread, no sleep and no I/O. Any code written against the trait (the mesh runner,
+\code{RunSession}, sweeps, screens) can therefore be tested without WSL2 or \OF{} installed.
+\file{CLAUDE.md} calls it ``a stub backend with the same interface'' for fast tests.
+
+It can simulate:
+\begin{itemize}
+  \item a run that ends at once, or after \(N\) ``still running'' polls (progress indicators);
+  \item output that arrives all at once, or batch by batch over several polls (live residual plots);
+  \item any exit code (failure paths);
+  \item a cancel while running;
+  \item a WSL2 distribution that cannot be reached (\code{BackendError::Unreachable}).
+\end{itemize}
+
+\section{Dependencies and reverse dependencies}\label{sec:crate-stub-backend:deps}
+
+\paragraph{Dependencies.} \crate{wsl2-bridge} (path dependency) only.
+
+\paragraph{Reverse dependencies.}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Crate & Kind & Use \\
+\midrule
+\crate{meshing} & dev & \file{runner.rs} tests: success, unreachable and cancel-flag paths. \\
+\crate{run-control} & dev & \file{session.rs} and \file{sweep.rs} tests. \\
+\crate{app} & \textbf{normal} & \code{cli.rs::run_script} (hidden \cli{--stub-backend} flag),
+\code{gui.rs::simulate_wsl2_error_debug}, and tests in \file{screens/mesh_workspace.rs} and
+\file{screens/run_monitoring.rs}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Because \crate{app} lists it under \code{[dependencies]}, not \code{[dev-dependencies]},
+\code{StubBackend} is compiled into the shipped \cli{stokesfoam} binary.
+
+\section{Public API}\label{sec:crate-stub-backend:api}
+
+\subsection{Fields}\label{sec:crate-stub-backend:fields}
+
+\begin{rustcode}
+pub struct StubBackend {
+    pub force_unreachable: Option<String>,
+    output: Vec<String>,
+    output_per_poll: Option<VecDeque<Vec<String>>>,
+    exit_code: i32,
+    delay_polls: usize,
+    polls_so_far: usize,
+    cancelled: bool,
+}
+\end{rustcode}
+\src{crates/stub-backend/src/lib.rs:9-21}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l l L@{}}
+\toprule
+Field & Visibility & Default & Meaning \\
+\midrule
+\code{force_unreachable} & \textbf{pub} & \code{None} & When \code{Some(name)}, \code{start} fails with \code{Unreachable { distribution: name }}. \\
+\code{output} & private & empty & Lines returned all at once by \code{poll_output} in delay mode. \\
+\code{output_per_poll} & private & \code{None} & When \code{Some}, switches to per-poll streaming mode. \\
+\code{exit_code} & private & 0 & Code that \code{try_wait} reports at the end. \\
+\code{delay_polls} & private & 0 & Number of \code{try_wait} calls that answer \code{None} in delay mode. \\
+\code{polls_so_far} & private & 0 & Count of ``still running'' answers given so far. \\
+\code{cancelled} & private & \code{false} & Set by \code{cancel}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Constructors and builders}\label{sec:crate-stub-backend:builders}
+
+\begin{rustcode}
+impl StubBackend {
+    pub fn new() -> Self;
+    pub fn forced_unreachable(distribution: impl Into<String>) -> Self;
+    pub fn with_output(self, lines: Vec<String>) -> Self;
+    pub fn with_exit_code(self, code: i32) -> Self;
+    pub fn with_delay_polls(self, n: usize) -> Self;
+    pub fn with_output_per_poll(self, batches: Vec<Vec<String>>) -> Self;
+}
+impl Default for StubBackend { fn default() -> Self { Self::new() } }
+\end{rustcode}
+\src{crates/stub-backend/src/lib.rs:23-76}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Function & Effect \\
+\midrule
+\code{new()} & All defaults: succeeds, no output, exit code 0, no delay. \\
+\code{forced_unreachable(d)} & \code{new()} with \code{force_unreachable = Some(d.into())}. \\
+\code{with_output(lines)} & Replaces \code{output} (``all at once once the run finishes''). \\
+\code{with_exit_code(code)} & Sets the final exit code. \\
+\code{with_delay_polls(n)} & \code{try_wait} answers \code{None} for \(n\) calls before reporting the exit. \\
+\code{with_output_per_poll(batches)} & Streaming mode: each \code{poll_output} pops one batch
+(an empty \code{Vec} is a valid ``nothing new'' batch); \code{try_wait} answers \code{None} until
+every batch has been popped. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+All builders take \code{self} by value and return it, so they chain. None can fail.
+
+\subsection{Backend implementation}\label{sec:crate-stub-backend:impl}
+
+\src{crates/stub-backend/src/lib.rs:78-128}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Method & Exact behaviour \\
+\midrule
+\code{start} & If \code{force_unreachable} is \code{Some(f)}: returns
+\code{Err(Unreachable { distribution: f.clone() })} --- the \emph{configured} name, not the
+\code{distribution} argument. Otherwise resets \code{polls_so_far = 0} and
+\code{cancelled = false} and returns \code{Ok(())}. \code{program} and \code{args} are ignored. \\
+\code{poll_output} & Streaming mode: \code{batches.pop_front().unwrap_or_default()}. Delay mode:
+if \code{polls_so_far >= delay_polls}, \code{std::mem::take(&mut self.output)} (the lines once,
+then empty for ever); otherwise an empty \code{Vec}. \\
+\code{try_wait} & In order: (1) \code{cancelled} gives \code{Some(Ok(-1))}; (2) streaming mode
+gives \code{None} while any batch remains, else \code{Some(Ok(exit_code))}; (3) delay mode: if
+\code{polls_so_far < delay_polls}, increment and return \code{None}, else
+\code{Some(Ok(exit_code))}. Never returns \code{Some(Err(_))}. \\
+\code{cancel} & Sets \code{cancelled = true}; always \code{Ok(())}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Builder semantics in detail}\label{sec:crate-stub-backend:semantics}
+
+\subsection{Delay mode (default)}
+
+In delay mode \code{try_wait} is the clock: each \code{None} answer advances
+\code{polls_so_far}. \code{poll_output} does not advance it, it only reads it. Output set with
+\code{with_output} becomes visible only after \(n\) \code{try_wait} calls have answered
+\code{None}. Formally, if \(k\) is the number of \code{try_wait} calls made since \code{start}
+and \(n\) is \code{delay_polls}, then
+\begin{equation}\label{eq:crate-stub-backend:delay}
+  \code{try_wait}_k =
+  \begin{cases}
+    \code{None} & k \le n,\\
+    \code{Some(Ok(exit_code))} & k > n,
+  \end{cases}
+\end{equation}
+where \(k\) counts calls starting at 1. With \(n = 0\), the very first \code{try_wait} reports
+the exit and the very first \code{poll_output} returns the output.
+
+The trace below is exactly the test \code{test_delayed_output_then_exit_code}, for
+\code{StubBackend::new().with_delay_polls(2).with_output(vec!["done"]).with_exit_code(0)}:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Call & \code{polls_so_far} & Result \\
+\midrule
+\code{start} & \(\to 0\) & \code{Ok(())} \\
+\code{try_wait} & \(0 \to 1\) & \code{None} \\
+\code{poll_output} & 1 & \code{[]} (since \(1 < 2\)) \\
+\code{try_wait} & \(1 \to 2\) & \code{None} \\
+\code{try_wait} & 2 & \code{Some(Ok(0))} \\
+\code{poll_output} & 2 & \code{["done"]} \\
+\code{poll_output} & 2 & \code{[]} (already taken) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Per-poll streaming mode}
+
+With \code{with_output_per_poll(batches)}, \code{poll_output} is the clock: each call pops one
+batch, and \code{try_wait} is \code{None} while batches remain. \code{delay_polls} and
+\code{output} are ignored in this mode.
+
+Callers such as \code{RunSession::poll} call \code{poll_output} before \code{try_wait} in the
+same step, so the step that pops the last batch also sees the exit. Tests that need the last
+data batch to be seen as ``still running'' add a trailing empty batch (see
+\code{test_poll_adds_a_new_sample_as_each_iterations_lines_arrive} in
+\file{crates/run-control/src/session.rs}).
+
+\subsection{Cancellation}
+
+\code{cancel} sets a flag that \code{try_wait} checks first, so after \code{cancel} every
+\code{try_wait} returns \code{Some(Ok(-1))} in either mode. \code{cancel} does not clear
+\code{output} or the batches:
+\begin{itemize}
+  \item In delay mode, \code{poll_output} still returns the configured output if
+    \code{polls_so_far >= delay_polls}. The test \code{test_cancel_stops_further_output} sees an
+    empty result only because its delay of 100 was never reached.
+  \item In streaming mode, \code{poll_output} keeps popping batches after a cancel.
+\end{itemize}
+A later \code{start} resets \code{cancelled} and \code{polls_so_far}, but not the already
+consumed output or batches.
+
+\subsection{Forced unreachable}
+
+\code{forced_unreachable("Ubuntu")} makes every \code{start} fail with
+\code{BackendError::Unreachable { distribution: "Ubuntu" }}. Because \code{force_unreachable} is a
+public field, it can also be set or cleared on an existing value.
+
+\section{Usage examples}\label{sec:crate-stub-backend:examples}
+
+\begin{rustcode}
+use stub_backend::StubBackend;
+use wsl2_bridge::{Backend, BackendError};
+
+// A long-running process, then a cancel.
+let mut backend = StubBackend::new().with_delay_polls(1_000_000);
+backend.start("Ubuntu", "simpleFoam", &[]).unwrap();
+assert_eq!(backend.try_wait(), None);
+backend.cancel().unwrap();
+assert_eq!(backend.try_wait(), Some(Ok(-1)));
+
+// The unreachable-distribution path.
+let mut backend = StubBackend::forced_unreachable("Ubuntu");
+assert_eq!(
+    backend.start("Ubuntu", "blockMesh", &[]),
+    Err(BackendError::Unreachable { distribution: "Ubuntu".into() })
+);
+\end{rustcode}
+
+Streaming residual lines into a \code{RunSession} (as the \crate{run-control} tests do):
+
+\begin{rustcode}
+use run_control::session::{RunEvent, RunSession};
+
+let backend = stub_backend::StubBackend::new()
+    .with_output_per_poll(vec![
+        vec!["Time = 1".into(),
+             "smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.1, No Iterations 3".into()],
+        vec!["Time = 2".into()],
+        Vec::new(), // keeps the run "alive" for one more poll
+    ])
+    .with_exit_code(0);
+let mut session =
+    RunSession::start("Ubuntu", std::path::Path::new("/tmp/case"), Box::new(backend)).unwrap();
+assert_eq!(session.poll(), RunEvent::Progress);
+\end{rustcode}
+
+In production code, \code{cli.rs::run_script} with the hidden \cli{--stub-backend} flag gives
+case index 0 \code{StubBackend::forced_unreachable("Ubuntu")} and every other case
+\code{StubBackend::new().with_exit_code(0)}, so a stub sweep always reports exactly one failed
+case (\cref{ch:cli-reference}).
+
+\section{Tests}\label{sec:crate-stub-backend:tests}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Test (\file{src/lib.rs:130-184}) & What it proves \\
+\midrule
+\code{test_forced_unreachable_returns_named_error} & \code{start} returns \code{Unreachable { distribution: "Ubuntu" }}. \\
+\code{test_default_succeeds} & A default stub's \code{start} is \code{Ok}. \\
+\code{test_delayed_output_then_exit_code} (\tor{TOR-02-yyvFKQN}) & \code{try_wait} is \code{None}
+for exactly \code{delay_polls} calls, output is held back until then, then exit code and output
+appear. \\
+\code{test_cancel_stops_further_output} (\tor{TOR-02-eWkXWt8}) & After \code{cancel},
+\code{try_wait} is \code{Some(Ok(-1))} and, with an unreached delay, no output appears. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Streaming mode has no test inside this crate; the \crate{run-control} session tests exercise it.
+
+\section{Limitations and simplifications}\label{sec:crate-stub-backend:limits}
+
+\begin{itemize}
+  \item \code{program} and \code{args} are ignored, so the stub cannot check that a caller passed
+    the right command line.
+  \item \code{try_wait} never yields \code{Some(Err(_))}; that caller branch is untestable with
+    the stub.
+  \item Output set with \code{with_output} is consumed once; restarting the stub does not
+    replay it.
+  \item The exit code after \code{cancel} is always \(-1\).
+\end{itemize}
+
+\section{Notes on discrepancies}\label{sec:crate-stub-backend:notes}
+
+\begin{itemize}
+  \item \file{docs/architecture.md} section 4 lists only \code{with_output},
+    \code{with_exit_code} and \code{with_delay_polls}; \code{with_output_per_poll} also exists
+    (section 5 lists it).
+  \item \file{CLAUDE.md} describes the stub as standing in ``for fast tests'', but \crate{app}
+    depends on it as a normal dependency, so it is part of the release build (hidden
+    \cli{--stub-backend} flag, debug WSL2-error simulation).
+\end{itemize}
+
+\section{Coverage}\label{sec:crate-stub-backend:coverage}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}p{0.17\textwidth} p{0.5\textwidth} L@{}}
+\toprule
+Source file & Item & Documented in \\
+\midrule
+\file{Cargo.toml} & dependency on \crate{wsl2-bridge} & \cref{sec:crate-stub-backend:deps} \\
+\file{src/lib.rs} & \code{pub struct StubBackend}, \code{pub force_unreachable} & \cref{sec:crate-stub-backend:fields} \\
+ & \code{pub fn new}, \code{pub fn forced_unreachable} & \cref{sec:crate-stub-backend:builders} \\
+ & \code{pub fn with_output}, \code{with_exit_code}, \code{with_delay_polls}, \code{with_output_per_poll} & \cref{sec:crate-stub-backend:builders,sec:crate-stub-backend:semantics} \\
+ & \code{impl Default for StubBackend} & \cref{sec:crate-stub-backend:builders} \\
+ & \code{impl Backend for StubBackend} & \cref{sec:crate-stub-backend:impl,sec:crate-stub-backend:semantics} \\
+ & \code{mod tests} (4 tests) & \cref{sec:crate-stub-backend:tests} \\
+\bottomrule
+\end{tabularx}
+\end{center}

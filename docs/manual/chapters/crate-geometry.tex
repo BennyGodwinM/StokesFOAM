@@ -1,0 +1,960 @@
+\chapter{Crate reference: geometry}\label{ch:crate-geometry}
+\index{geometry crate}
+
+The \crate{geometry} crate is the pure-Rust surface-geometry core of \SF{}. It provides STL
+import and export, the shared triangle-mesh type, the watertight (open-edge-loop) check, hole
+repair, named patches with box-select, and domain and refinement box sizing. Its source is
+\file{crates/geometry/} (workspace version 0.1.0, Rust edition 2021).
+
+The mathematics behind the algorithms in this chapter (signed volume, centroid, open-edge
+condition, fan triangulation, welding tolerance) is collected in \cref{ch:theory}.
+
+% ---------------------------------------------------------------------
+\section{Purpose and position in the pipeline}\label{sec:crate-geometry:purpose}
+
+\crate{geometry} is the first stage of the pipeline and backs the Geometry Workspace (screen
+S-01). All operations work on one in-memory representation, \code{TriangleMesh}: an indexed
+triangle list with single-precision vertex positions. The crate has no FFI, no OpenCASCADE and
+no STEP parser \src{crates/geometry/src/stl.rs:221}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=9mm and 12mm]
+  \node[sfbox] (file) {STL file\\(ASCII or binary)};
+  \node[sfbox,right=of file,line width=1.2pt,fill=sfAccent!10] (geo) {\crate{geometry}\\parse, check, repair,\\patches, boxes};
+  \node[sfbox,right=of geo] (mesh) {\crate{meshing}\\blockMesh, snappyHexMesh,\\checkMesh};
+  \node[sfbox,below=of mesh] (cw) {\crate{case-writer}\\fvSchemes, fvSolution,\\0/ fields};
+  \node[sfbox,left=of cw] (run) {\crate{run-control}\\simpleFoam};
+  \node[sfbox,left=of run] (post) {\crate{post-processing}};
+  \node[sfbox,above=of geo] (app) {\crate{app}\\Geometry Workspace (S-01)};
+  \draw[sfarrow] (file) -- (geo);
+  \draw[sfarrow] (geo) -- node[sfnote,above]{mesh, patches,\\boxes} (mesh);
+  \draw[sfarrow] (mesh) -- (cw);
+  \draw[sfdash] (geo.south east) -- node[sfnote,left,pos=0.4]{PatchSet} (cw.north west);
+  \draw[sfarrow] (cw) -- (run);
+  \draw[sfarrow] (run) -- (post);
+  \draw[sfdash] (app) -- (geo);
+\end{tikzpicture}
+\caption{Position of the geometry crate (highlighted) in the \SF{} pipeline.}
+\label{fig:crate-geometry:pipeline}
+\end{figure}
+
+The crate root \src{crates/geometry/src/lib.rs:1} declares six public modules: \code{domain},
+\code{mesh}, \code{patch}, \code{repair}, \code{stl} and \code{watertight}. Nothing is
+re-exported at the crate root, so every item is addressed by module path, for example
+\code{geometry::stl::parse}.
+
+\begin{notebox}[Units]
+No type in this crate carries a physical unit. Coordinates are whatever the STL file contains
+(``model units''). The application layer interprets them in the project's length unit
+(\code{GeometryWorkspace::length_units} and \code{domain_dimensions_meters} in \crate{app}).
+Lengths derived here (chord, domain dimensions, box extents) are in the same model units.
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Dependencies and dependents}\label{sec:crate-geometry:deps}
+
+From \file{crates/geometry/Cargo.toml}:
+
+\begin{tomlcode}
+[package]
+name = "geometry"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+byteorder = "1"
+serde = { version = "1", features = ["derive"] }
+\end{tomlcode}
+
+\begin{table}[htbp]
+\centering
+\caption{External dependencies of the geometry crate.}
+\label{tab:crate-geometry:deps}
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Dependency & Version & Used for \\
+\midrule
+\crate{byteorder} & 1 & Little-endian reads of the binary STL count and triangle records (\code{ReadBytesExt}, \code{LittleEndian}). \\
+\crate{serde} & 1, feature \code{derive} & \code{Serialize}/\code{Deserialize} derives on the persisted state types saved in the application's \code{ProjectState}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+There are no dev-dependencies. Workspace crates that depend on \crate{geometry}:
+
+\begin{table}[htbp]
+\centering
+\caption{Workspace crates that depend on geometry.}
+\label{tab:crate-geometry:dependents}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Dependent & Items used \\
+\midrule
+\crate{meshing} & \code{domain::DomainBox}, \code{domain::RefinementBox}, \code{mesh::TriangleMesh}, \code{mesh::BoundingBox}, \code{patch::PatchSet}, \code{stl::write} \\
+\crate{case-writer} & \code{patch::PatchSet} (to seed one boundary-condition role per patch) \\
+\crate{app} & \code{stl::parse_cancelable}, \code{stl::is_supported_extension}, \code{stl::StlError}, \code{watertight::open_edge_loops}, \code{repair::repair}, \code{repair::RepairReport}, \code{patch::faces_in_box}, \code{patch::PatchSet}, \code{domain::*}, \code{mesh::TriangleMesh} (Geometry and Mesh Workspaces, viewport, project state) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Module mesh}\label{sec:crate-geometry:mesh}
+
+Source: \file{crates/geometry/src/mesh.rs}. The module comment calls it ``the shared
+triangle-mesh representation every geometry operation (import, watertight check, repair,
+patches, domain sizing) reads and writes''.
+
+\subsection{TriangleMesh}\index{TriangleMesh}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TriangleMesh {
+    pub vertices: Vec<[f32; 3]>,
+    /// Each triangle is three indices into `vertices`.
+    pub triangles: Vec<[u32; 3]>,
+}
+\end{rustcode}
+\src{crates/geometry/src/mesh.rs:4}
+
+\begin{description}[style=nextline]
+  \item[\code{vertices}] Vertex positions $[x,y,z]$ in single precision, model units. After STL
+    import these are \emph{welded}: bit-identical positions share one index
+    (\cref{sec:crate-geometry:weld}).
+  \item[\code{triangles}] Each entry is three indices into \code{vertices}. Winding order is
+    whatever the source file used; nothing in the crate normalises it.
+\end{description}
+
+\textbf{Invariant (not enforced).} Every index in \code{triangles} must be less than
+\code{vertices.len()}. The struct has public fields and no constructor, so the invariant is the
+caller's responsibility; the methods below index \code{vertices} directly and \textbf{panic} on
+an out-of-range index. \code{Default} gives an empty mesh.
+
+\paragraph{triangle\_centroid}
+\begin{rustcode}
+pub fn triangle_centroid(&self, tri: &[u32; 3]) -> [f32; 3]
+\end{rustcode}
+\src{crates/geometry/src/mesh.rs:40}
+The arithmetic mean of the three vertex positions (\cref{eq:theory:centroid}), computed in
+\code{f32}. \code{tri} need not be one of \code{self.triangles}. Panics on an out-of-range index.
+Cost $O(1)$.
+
+\paragraph{bounding\_box}
+\begin{rustcode}
+pub fn bounding_box(&self) -> BoundingBox
+\end{rustcode}
+\src{crates/geometry/src/mesh.rs:49}
+Axis-aligned bounding box over \emph{all} vertices, including any vertex not referenced by a
+triangle. It starts from $\min = +\infty$ and $\max = -\infty$ on each axis and folds
+\code{f32::min}/\code{f32::max}. Cost $O(V)$ for $V$ vertices.
+\begin{itemize}
+  \item For an empty mesh the result is $\min=[+\infty]^3$, $\max=[-\infty]^3$, so every extent
+    is $-\infty$. No error is raised. The STL parsers never return an empty mesh
+    (\cref{sec:crate-geometry:stl}).
+  \item \code{f32::min} and \code{f32::max} ignore a NaN operand, so NaN coordinates are skipped
+    rather than propagated.
+\end{itemize}
+
+\paragraph{volume\_magnitude}\index{signed volume}
+\begin{rustcode}
+pub fn volume_magnitude(&self) -> f64
+\end{rustcode}
+\src{crates/geometry/src/mesh.rs:68}
+Enclosed-volume magnitude by the divergence theorem. For each triangle $(\vect a,\vect b,\vect c)$
+the signed tetrahedron volume with the origin, $\vect a\cdot(\vect b\times\vect c)/6$, is summed in
+\code{f64} (each \code{f32} component is widened first) and the absolute value of the sum is
+returned (\cref{eq:theory:signed-volume}). Cost $O(T)$ for $T$ triangles.
+\begin{itemize}
+  \item Correct for a closed, consistently wound mesh wherever the origin is.
+  \item For an open mesh the value is, in the source's words, ``just a consistent scalar to diff,
+    not a physical claim''. It exists to measure the \emph{change} in volume across a repair.
+  \item The sign, which would encode the winding orientation, is discarded.
+  \item Panics on an out-of-range triangle index.
+\end{itemize}
+
+\subsection{BoundingBox}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoundingBox {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+\end{rustcode}
+\src{crates/geometry/src/mesh.rs:11}
+\code{BoundingBox} is not serde-serialisable. Axis indices throughout the crate are
+$0=x$, $1=y$, $2=z$.
+
+\begin{table}[htbp]
+\centering
+\caption{BoundingBox methods.}
+\label{tab:crate-geometry:bbox}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Signature & Returns \\
+\midrule
+\code{pub fn extent(&self, axis: usize) -> f32} & \code{max[axis] - min[axis]}. Panics if \code{axis > 2}. \src{crates/geometry/src/mesh.rs:18} \\
+\code{pub fn center(&self) -> [f32; 3]} & Per-axis midpoint $(\min+\max)/2$. \src{crates/geometry/src/mesh.rs:22} \\
+\code{pub fn half_extents(&self) -> [f32; 3]} & \code{extent(axis) / 2} on each axis. \src{crates/geometry/src/mesh.rs:30} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Module stl}\label{sec:crate-geometry:stl}\index{STL import}
+
+Source: \file{crates/geometry/src/stl.rs}. It implements STL import (ASCII and binary) and ASCII
+export. Requirements: \tor{TOR-01-YJ2wc3w} (import with the exact triangle count),
+\tor{TOR-01-fYqRRO5} (supported-extension check) and \tor{TOR-01-1Dpr8YH} (an import that can be
+cancelled).
+
+\subsection{StlError}
+
+\begin{rustcode}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StlError {
+    Io(String),
+    Malformed(String),
+    /// The caller's cancellation flag was set while this parse was still running (TOR-01-1Dpr8YH
+    /// -- a cancelled import must actually stop doing work, not just have the UI stop watching).
+    Cancelled,
+}
+\end{rustcode}
+\src{crates/geometry/src/stl.rs:10}
+
+\begin{table}[htbp]
+\centering
+\caption{StlError variants and their Display text.}
+\label{tab:crate-geometry:stlerror}
+\begin{tabularx}{\linewidth}{@{}l L l@{}}
+\toprule
+Variant & Produced when & Display \\
+\midrule
+\code{Io(String)} & The file cannot be read, created or written, or (ASCII path) a line is not valid UTF-8. The payload is the \code{std::io::Error} text. & \uistr{I/O error: \{e\}} \\
+\code{Malformed(String)} & Structural problem in the content (\cref{tab:crate-geometry:errors}). & \uistr{malformed STL: \{e\}} \\
+\code{Cancelled} & The cancellation flag was observed set. & \uistr{import was cancelled} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\code{StlError} implements \code{Display} and \code{Debug} but \emph{not}
+\code{std::error::Error}, so \code{?} cannot convert it into \code{Box<dyn std::error::Error>}
+without wrapping.
+
+\subsection{Functions}
+
+\begin{rustcode}
+pub fn parse(path: &Path) -> Result<TriangleMesh, StlError>
+pub fn parse_cancelable(path: &Path, cancelled: &AtomicBool) -> Result<TriangleMesh, StlError>
+pub fn parse_bytes(bytes: &[u8]) -> Result<TriangleMesh, StlError>
+pub fn parse_bytes_cancelable(bytes: &[u8], cancelled: &AtomicBool)
+    -> Result<TriangleMesh, StlError>
+pub fn is_supported_extension(path: &Path) -> bool
+pub fn write(mesh: &TriangleMesh, path: &Path) -> Result<(), StlError>
+\end{rustcode}
+
+\begin{table}[htbp]
+\centering
+\caption{Public functions of the stl module.}
+\label{tab:crate-geometry:stlfns}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Function & Behaviour \\
+\midrule
+\code{parse} & Calls \code{parse_cancelable} with a fresh, never-set flag. \src{crates/geometry/src/stl.rs:31} \\
+\code{parse_cancelable} & Reads the \emph{whole file into memory} with \code{std::fs::read} (failure gives \code{Io}), then calls \code{parse_bytes_cancelable}. \src{crates/geometry/src/stl.rs:39} \\
+\code{parse_bytes} & In-memory parse with a never-set flag. \src{crates/geometry/src/stl.rs:44} \\
+\code{parse_bytes_cancelable} & Classifies the bytes with the private \code{is_binary_stl} (\cref{alg:crate-geometry:detect}) and dispatches to the private \code{parse_binary} or \code{parse_ascii}. \src{crates/geometry/src/stl.rs:48} \\
+\code{is_supported_extension} & \code{true} if and only if the extension is \code{stl} in any letter case. No extension, or a non-UTF-8 extension, gives \code{false}. Does not touch the file system. STEP is deliberately unsupported. \src{crates/geometry/src/stl.rs:223} \\
+\code{write} & Writes an ASCII STL (\cref{sec:crate-geometry:stl-export}). \src{crates/geometry/src/stl.rs:233} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Return value of the parsers.} A \code{TriangleMesh} whose \code{triangles.len()} equals
+the number of facets in the file and whose vertices are welded. A successful parse never returns
+zero triangles.
+
+\textbf{Cancellation.}\index{cancellation!STL import} The flag is read with
+\code{Ordering::Relaxed} at triangle 0 and then every 4096 triangles (binary), or at line 0 and
+then every 4096 lines (ASCII). A flag already set when parsing starts therefore returns
+\code{Cancelled} at once. \code{parse_cancelable} has already read the file into memory before
+the first check, so cancellation cannot interrupt the read itself.
+
+\textbf{Panics.} None in the parsers (every read is checked). \code{write} panics on an
+out-of-range triangle index.
+
+\subsection{ASCII and binary detection}\label{sec:crate-geometry:detect}
+
+A binary STL is an 80-byte header, a little-endian \code{u32} triangle count $N$, and exactly
+50 bytes per triangle (12-byte normal, three 12-byte vertices, 2-byte attribute count), so its
+length is $L = 84 + 50N$.
+
+\begin{algo}[STL format detection, \code{is_binary_stl}]\label{alg:crate-geometry:detect}
+\src{crates/geometry/src/stl.rs:63}
+\begin{enumerate}
+  \item If the file is shorter than 84 bytes, it is ASCII.
+  \item Read $N$ from bytes 80--83 and compute $84 + 50N$ with checked arithmetic. If this
+    equals the file length exactly, it is binary. This is the deciding signal, because a binary
+    header is free-form text and may legitimately begin with \code{solid}.
+  \item Otherwise (truncated, padded, or really ASCII), it is ASCII only if the first five bytes
+    are \code{solid} (ASCII case-insensitive) \emph{and} the whole file is valid UTF-8. Anything
+    else is binary.
+\end{enumerate}
+\end{algo}
+
+Step 3 keeps a truncated binary file whose header happens to start with \code{solid} away from
+the UTF-8 line reader (which would report a confusing invalid-UTF-8 error); it stays on the
+binary path and fails with a binary-specific \code{Malformed} error.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=8mm and 12mm]
+  \node[sfstate] (start) {bytes};
+  \node[sfdec,below=of start] (short) {length\\$<84$?};
+  \node[sfdec,below=of short] (exact) {$84+50N$\\$=$ length?};
+  \node[sfdec,below=of exact] (solid) {starts ``solid''\\and valid UTF-8?};
+  \node[sfbox,right=18mm of short,fill=green!5] (ascii1) {ASCII parser};
+  \node[sfbox,left=18mm of exact,fill=sfAccent!10] (bin1) {binary parser};
+  \node[sfbox,right=18mm of solid,fill=green!5] (ascii2) {ASCII parser};
+  \node[sfbox,below=of solid,fill=sfAccent!10] (bin2) {binary parser};
+  \draw[sfarrow] (start) -- (short);
+  \draw[sfarrow] (short) -- node[sfnote,above]{yes} (ascii1);
+  \draw[sfarrow] (short) -- node[sfnote,right]{no} (exact);
+  \draw[sfarrow] (exact) -- node[sfnote,above]{yes} (bin1);
+  \draw[sfarrow] (exact) -- node[sfnote,right]{no} (solid);
+  \draw[sfarrow] (solid) -- node[sfnote,above]{yes} (ascii2);
+  \draw[sfarrow] (solid) -- node[sfnote,right]{no} (bin2);
+\end{tikzpicture}
+\caption{STL binary/ASCII detection (\cref{alg:crate-geometry:detect}).}
+\label{fig:crate-geometry:detect}
+\end{figure}
+
+Consequences:
+\begin{itemize}
+  \item A binary file with trailing padding beyond $84+50N$ that does not start with
+    \code{solid} is classified binary and parses; the trailing bytes are ignored.
+  \item Any input not sent to ASCII by step 1 or 3 is parsed as binary. A text file of at least
+    84 bytes that does not start with \code{solid} fails as a malformed binary file.
+\end{itemize}
+
+\subsection{Binary parsing and the allocation cap}\label{sec:crate-geometry:binary}
+
+\begin{algo}[Binary STL parse, \code{parse_binary}]\label{alg:crate-geometry:binary}
+\src{crates/geometry/src/stl.rs:84}
+\begin{enumerate}
+  \item Read $N$ from offset 80.
+  \item \textbf{Allocation cap.}\index{allocation cap} $N$ is attacker-controlled and is read
+    before the data it describes, so it is checked against the bytes actually present before any
+    allocation is sized from it. If $50N$ overflows \code{usize}, return
+    \uistr{triangle count too large for this file's size}. If $50N > L-84$, return
+    \uistr{triangle count does not fit in the file's remaining bytes}. Only then is the triangle
+    vector pre-allocated with capacity $N$, so the pre-allocation is bounded by
+    $\lfloor (L-84)/50 \rfloor$ entries.
+  \item If $N = 0$, return \uistr{no triangles found in binary STL} (rather than an empty mesh
+    whose bounding box would be infinite).
+  \item For each triangle: check cancellation every 4096 triangles; skip the three-\code{f32}
+    normal (file normals are never used); read three vertices of three little-endian \code{f32}
+    each and weld each one; skip the two-byte attribute count; push the triangle. A short read
+    becomes \code{Malformed} carrying the \code{std::io::Error} text (for example
+    \uistr{failed to fill whole buffer}).
+\end{enumerate}
+\end{algo}
+
+Cost: $O(T)$ time with expected $O(1)$ hash lookups; memory $O(L)$ for the read buffer plus
+$O(V+T)$ for the mesh and the weld map.
+
+\subsection{ASCII parsing}\label{sec:crate-geometry:ascii}
+
+\begin{algo}[ASCII STL parse, \code{parse_ascii}]\label{alg:crate-geometry:ascii}
+\src{crates/geometry/src/stl.rs:147}
+For each line, after \code{trim()}:
+\begin{enumerate}
+  \item Every 4096 lines, check cancellation.
+  \item A line that is not valid UTF-8 gives \code{Io} with the I/O error text.
+  \item A line beginning with \code{vertex}: split the rest on whitespace and parse each token as
+    \code{f32}; a failure gives \uistr{bad vertex coordinate: \{s\}}. Exactly three numbers are
+    required, otherwise \uistr{vertex line did not have 3 coordinates: \{trimmed\}}. The position
+    is welded and its index appended to the current facet.
+  \item A line beginning with \code{endfacet}: the current facet must hold exactly three
+    vertices, otherwise \uistr{facet had \{n\} vertices, expected 3}. The triangle is pushed and
+    the facet reset.
+  \item Every other line (\code{solid}, \code{facet normal}, \code{outer loop}, \code{endloop},
+    \code{endsolid}, blank lines) is ignored. Facet normals are not read.
+\end{enumerate}
+After the last line, zero triangles gives \uistr{no triangles found in ASCII STL}.
+\end{algo}
+
+Because the reader is keyword-driven: several \code{solid}\,\ldots\,\code{endsolid} blocks in
+one file are concatenated into one mesh; vertices after the last \code{endfacet} (an
+unterminated facet) are silently dropped; and \code{f32} parsing accepts \code{inf}, \code{NaN}
+and exponent forms with no finiteness check.
+
+\subsection{Vertex welding}\label{sec:crate-geometry:weld}\index{vertex welding}
+
+\code{weld_vertex} \src{crates/geometry/src/stl.rs:206} maps each position to an index through a
+\code{HashMap<[u32; 3], u32>} keyed on the \emph{bit patterns} (\code{f32::to_bits}) of the three
+coordinates. A position seen before returns its existing index; a new one is appended to
+\code{vertices}. This makes triangles that share an edge in the file actually share vertex
+indices, which the watertight check's edge counting needs.
+
+Welding is exact: the tolerance is zero (\cref{eq:theory:weld}). Positions that differ in the
+last bit are not merged, and $+0.0$ and $-0.0$ have different bit patterns and so stay distinct.
+
+\subsection{STL export}\label{sec:crate-geometry:stl-export}\index{STL export}
+
+\code{write(mesh, path)} \src{crates/geometry/src/stl.rs:233} is the inverse of \code{parse}. It
+exists so the in-memory mesh can be handed to \code{snappyHexMesh} as
+\file{constant/triSurface/geometry.stl} (called by \code{meshing::case_writer::write_case},
+\cref{ch:crate-meshing}). It creates or truncates \code{path} (the parent directory must exist).
+For a mesh with the single triangle $(0,0,0),(1,0,0),(0,1,0)$ it writes:
+
+\begin{textcode}
+solid geometry
+facet normal 0 0 0
+  outer loop
+    vertex 0 0 0
+    vertex 1 0 0
+    vertex 0 1 0
+  endloop
+endfacet
+endsolid geometry
+\end{textcode}
+
+\begin{itemize}
+  \item The solid name is always \code{geometry}, and there is one solid. Named patches are not
+    written as separate solids or regions.
+  \item Every facet normal is written as \code{0 0 0}.
+  \item Coordinates use Rust's \code{Display} for \code{f32} (the shortest form that round-trips),
+    so re-parsing gives bit-identical coordinates.
+  \item Output is unbuffered: \code{writeln!} goes straight to the \code{File}.
+  \item Any create or write failure gives \code{StlError::Io}. A failure part-way leaves a
+    truncated file.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\section{Module watertight}\label{sec:crate-geometry:watertight}\index{watertight check}
+
+Source: \file{crates/geometry/src/watertight.rs}. Finds open-edge loops (\tor{TOR-01-aTvQGp0}).
+
+\subsection{OpenEdgeLoop}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenEdgeLoop {
+    pub vertices: Vec<u32>,
+    pub closed: bool,
+}
+\end{rustcode}
+\src{crates/geometry/src/watertight.rs:12}
+Not serde-serialisable.
+\begin{description}[style=nextline]
+  \item[\code{vertices}] Ordered vertex indices walking the boundary. The closing edge (last to
+    first) is implicit and not repeated. Always at least two entries.
+  \item[\code{closed}] \code{true} when the walk traced a full ring back to its start;
+    \code{false} when it stopped at a non-manifold junction (a vertex touched by other than
+    exactly two boundary edges). A \code{false} loop is a partial chain that repair must not
+    fan-triangulate.
+\end{description}
+
+\subsection{open\_edge\_loops}
+
+\begin{rustcode}
+pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop>
+\end{rustcode}
+\src{crates/geometry/src/watertight.rs:29}
+Returns every open-edge loop. An empty result means no edge is used by exactly one triangle,
+which is \SF{}'s definition of watertight (\cref{eq:theory:watertight}). It never fails, and
+indices are used only as hash keys, so even out-of-range indices do not panic here.
+
+\begin{algo}[Open-edge-loop walk]\label{alg:crate-geometry:walk}
+\src{crates/geometry/src/watertight.rs:29}
+\begin{enumerate}
+  \item \textbf{Edge counting.} For each triangle, key each of its three edges as the unordered
+    pair $(\min,\max)$ and count it in a \code{HashMap}. Winding is ignored.
+  \item \textbf{Boundary edges.} Keep edges with count exactly 1. Edges used twice are interior.
+    Edges used three or more times (non-manifold fins) are \emph{not} reported.
+  \item \textbf{Adjacency.} Build vertex $\to$ list of incident boundary edges once. A vertex's
+    degree is the length of its list (\cref{eq:theory:degree}). Each vertex has a forward-only
+    cursor into its list.
+  \item \textbf{Walk.} For each boundary edge $(a,b)$ not yet consumed (the seed):
+  \begin{enumerate}
+    \item Mark it consumed; set $\mathit{ordered}=[a,b]$, $\mathit{current}=b$,
+      $\mathit{closed}=\text{false}$.
+    \item If either seed endpoint has degree $\neq 2$, stop: the seed is recorded as a
+      two-vertex unclosed loop.
+    \item Otherwise repeat: take $\mathit{current}$'s next unconsumed incident edge (advancing
+      the cursor past consumed ones). If there is none, stop. Else mark it consumed and step to
+      its other endpoint $n$. If $n = a$, set $\mathit{closed}=\text{true}$ and stop. If $n$ has
+      degree $\neq 2$, stop \emph{without} adding $n$. Otherwise push $n$, set
+      $\mathit{current}=n$, and continue.
+    \item Push an \code{OpenEdgeLoop} holding $\mathit{ordered}$ and $\mathit{closed}$.
+  \end{enumerate}
+\end{enumerate}
+\end{algo}
+
+\textbf{Why the junction rule.} Two holes that share one corner vertex give that vertex four
+boundary edges. Choosing an arbitrary continuation there would splice the two holes into one
+bogus ring, which repair would then fill with corrupted geometry. Stopping instead yields
+several short unclosed chains, which are reported (they still count as open loops) but never
+repaired.
+
+\textbf{Complexity.} $O(T)$ for counting plus $O(E_b)$ for the walk, where $E_b$ is the number of
+boundary edges. Each boundary edge is skipped at most twice in total (once per endpoint's
+cursor), so a vertex where many boundary edges meet cannot force super-linear work
+\src{crates/geometry/src/watertight.rs:45}.
+
+\textbf{Determinism.} The boundary-edge list comes from draining a \code{HashMap}, whose
+iteration order is unspecified and randomised per process. The order of the loops, the start
+vertex and direction of each ring, and (for junctions) the way chains are split can differ
+between runs. For simple holes (every boundary vertex of degree 2) the number of loops and the
+vertex set of each closed ring are stable.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.31\linewidth}\centering
+\begin{tikzpicture}[scale=1.0]
+  \coordinate (v0) at (0,0); \coordinate (v1) at (1.6,-0.2); \coordinate (v2) at (2.2,1.0);
+  \coordinate (v3) at (1.2,1.9); \coordinate (v4) at (-0.2,1.3);
+  \coordinate (o0) at (-0.9,-0.8); \coordinate (o1) at (2.6,-0.9); \coordinate (o2) at (3.0,2.2);
+  \coordinate (o3) at (-1.0,2.4);
+  \foreach \pa/\pb/\pc in {o0/v0/v1, o0/v1/o1, o1/v1/v2, o1/v2/o2, o2/v2/v3, o2/v3/o3, o3/v3/v4, o3/v4/v0, o3/v0/o0}
+    \fill[black!8,draw=black!35] (\pa) -- (\pb) -- (\pc) -- cycle;
+  \draw[sfAccent,very thick,-{Stealth[length=2mm]}] (v0) -- (v1);
+  \draw[sfAccent,very thick,-{Stealth[length=2mm]}] (v1) -- (v2);
+  \draw[sfAccent,very thick,-{Stealth[length=2mm]}] (v2) -- (v3);
+  \draw[sfAccent,very thick,-{Stealth[length=2mm]}] (v3) -- (v4);
+  \draw[sfAccent,very thick,-{Stealth[length=2mm]}] (v4) -- (v0);
+  \foreach \vv/\vi/\pos in {v0/0/below left, v1/1/below, v2/2/right, v3/3/above, v4/4/left}
+    \node[font=\scriptsize,\pos] at (\vv) {$v_{\vi}$};
+\end{tikzpicture}
+\caption{Walk around a hole: every boundary vertex has degree 2; ring closes.}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.31\linewidth}\centering
+\begin{tikzpicture}[scale=1.0]
+  \coordinate (v0) at (0,0); \coordinate (v1) at (1.6,-0.2); \coordinate (v2) at (2.2,1.0);
+  \coordinate (v3) at (1.2,1.9); \coordinate (v4) at (-0.2,1.3);
+  \fill[sfAccent!12] (v0) -- (v1) -- (v2) -- (v3) -- (v4) -- cycle;
+  \draw[black!60,thick] (v0) -- (v1) -- (v2) -- (v3) -- (v4) -- cycle;
+  \draw[sfWarn,thick,dashed] (v0) -- (v2);
+  \draw[sfWarn,thick,dashed] (v0) -- (v3);
+  \node[font=\scriptsize] at (1.3,0.3) {$T_1$};
+  \node[font=\scriptsize] at (1.15,1.0) {$T_2$};
+  \node[font=\scriptsize] at (0.35,1.05) {$T_3$};
+  \foreach \vv/\vi/\pos in {v0/0/below left, v1/1/below, v2/2/right, v3/3/above, v4/4/left}
+    \node[font=\scriptsize,\pos] at (\vv) {$v_{\vi}$};
+\end{tikzpicture}
+\caption{Fan from $v_0$: $n-2=3$ triangles $(v_0,v_i,v_{i+1})$.}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.31\linewidth}\centering
+\begin{tikzpicture}[scale=1.0]
+  \coordinate (a0) at (0,0); \coordinate (a1) at (1.2,0); \coordinate (j) at (1.2,1.2);
+  \coordinate (b1) at (2.4,1.2); \coordinate (b2) at (2.4,2.4);
+  \fill[black!8,draw=black!35] (a0) -- (a1) -- (j) -- cycle;
+  \fill[black!8,draw=black!35] (j) -- (b1) -- (b2) -- cycle;
+  \draw[sfWarn,very thick] (a0) -- (a1) -- (j) -- cycle;
+  \draw[sfWarn,very thick] (j) -- (b1) -- (b2) -- cycle;
+  \fill[sfWarn] (j) circle (2pt);
+  \node[font=\scriptsize,left] at (j) {junction, degree 4};
+\end{tikzpicture}
+\caption{Junction: the walk stops; the chains stay unclosed.}
+\end{subfigure}
+\caption{Open-edge-loop walk and fan-triangulation repair on a small mesh.}
+\label{fig:crate-geometry:walk-fan}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Module repair}\label{sec:crate-geometry:repair}\index{repair}
+
+Source: \file{crates/geometry/src/repair.rs}. Closes open-edge loops by fan triangulation and
+reports what changed (\tor{TOR-01-Qok6h54}).
+
+\subsection{RepairReport}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RepairReport {
+    pub loops_fixed: usize,
+    pub volume_before: f64,
+    pub volume_after: f64,
+    pub remaining_open_loops: usize,
+}
+\end{rustcode}
+\src{crates/geometry/src/repair.rs:8}
+
+\begin{description}[style=nextline]
+  \item[\code{loops_fixed}] Number of loops with \code{closed == true} found before repair; each
+    is filled by \code{close_loop}.
+  \item[\code{volume_before}] \code{mesh.volume_magnitude()} before any triangle is added
+    (model units cubed).
+  \item[\code{volume_after}] \code{mesh.volume_magnitude()} after all fills.
+  \item[\code{remaining_open_loops}] \code{open_edge_loops(mesh).len()} re-run after repair:
+    measured, not assumed.
+\end{description}
+
+\paragraph{volume\_change\_percent}
+\begin{rustcode}
+pub fn volume_change_percent(&self) -> f64
+\end{rustcode}
+\src{crates/geometry/src/repair.rs:22}
+Returns the absolute relative change in percent, \cref{eq:theory:volume-change}. When
+\code{volume_before} is zero (plausible for an open mesh, whose opposing sheets can cancel) a
+relative change is undefined; the function returns $0$ if \code{volume_after} is also zero and
+$+\infty$ otherwise, never masking a change as ``0\,\%''.
+
+\subsection{close\_loop}
+
+\begin{rustcode}
+pub fn close_loop(mesh: &mut TriangleMesh, loop_: &OpenEdgeLoop)
+\end{rustcode}
+\src{crates/geometry/src/repair.rs:43}
+
+\begin{algo}[Fan triangulation]\label{alg:crate-geometry:fan}
+\begin{enumerate}
+  \item If \code{!loop_.closed}, return unchanged (a partial chain is not one hole).
+  \item If the loop has fewer than three vertices, return unchanged.
+  \item With anchor $v_0$, append triangles $(v_0, v_i, v_{i+1})$ for $i = 1,\ldots,n-2$, giving
+    $n-2$ new triangles (\cref{eq:theory:fan}). No vertices are added.
+\end{enumerate}
+\end{algo}
+
+The method is valid for a roughly planar or convex hole, ``the common case for a small injected
+hole''. A strongly non-convex hole can produce overlapping or folded fill triangles. The new
+triangles' winding follows the walk direction, which is not tied to the surrounding faces'
+winding.
+
+\subsection{repair}
+
+\begin{rustcode}
+pub fn repair(mesh: &mut TriangleMesh) -> RepairReport
+\end{rustcode}
+\src{crates/geometry/src/repair.rs:60}
+\begin{enumerate}
+  \item $V_\text{before}$ = \code{mesh.volume_magnitude()}.
+  \item Find loops with \code{open_edge_loops}; \code{loops_fixed} is the number with
+    \code{closed == true}.
+  \item Call \code{close_loop} on every loop (unclosed ones are skipped).
+  \item $V_\text{after}$ = \code{mesh.volume_magnitude()}.
+  \item \code{remaining_open_loops} = \code{open_edge_loops(mesh).len()}.
+\end{enumerate}
+On an already watertight mesh it is a no-op. Cost: two watertight passes and two volume passes,
+each $O(T)$. It panics only if the mesh holds an out-of-range index (through
+\code{volume_magnitude}).
+
+% ---------------------------------------------------------------------
+\section{Module patch}\label{sec:crate-geometry:patch}\index{patch}
+
+Source: \file{crates/geometry/src/patch.rs}. A patch is a user-named group of face (triangle)
+indices (\tor{TOR-01-38BVSPM}, \tor{TOR-01-HVR247g}).
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Patch {
+    pub name: String,
+    pub face_indices: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PatchSet {
+    pub patches: Vec<Patch>,
+}
+\end{rustcode}
+\src{crates/geometry/src/patch.rs:7} \src{crates/geometry/src/patch.rs:13}
+
+\code{face_indices} index into \code{TriangleMesh::triangles}. Patches are kept in creation
+order.
+
+\paragraph{PatchSet::name\_patch}
+\begin{rustcode}
+pub fn name_patch(&mut self, selected: &[u32], name: &str) -> &Patch
+\end{rustcode}
+\src{crates/geometry/src/patch.rs:19}
+Appends a new \code{Patch} holding a copy of \code{selected} and \code{name}, and returns a
+reference to it. It performs \textbf{no validation}: empty selections, duplicate names,
+out-of-range face indices, faces already in another patch, and names that are not valid
+\OF{} words are all accepted. \OF{}-word validation happens downstream in
+\code{meshing::case_writer::is_valid_openfoam_word} (\cref{ch:crate-meshing}), which
+\code{write_case} and the application's project-state loader both call. The internal
+\code{unwrap()} cannot panic because the push comes first.
+
+\paragraph{faces\_in\_box (box-select)}\index{box-select}
+\begin{rustcode}
+pub fn faces_in_box(
+    mesh: &TriangleMesh,
+    u_axis: usize,
+    v_axis: usize,
+    min: [f32; 2],
+    max: [f32; 2],
+) -> Vec<u32>
+\end{rustcode}
+\src{crates/geometry/src/patch.rs:30}
+Returns, in ascending index order, every triangle whose \emph{centroid}, projected orthographically
+onto the (\code{u_axis}, \code{v_axis}) plane, lies inside the closed rectangle $[\min,\max]$
+(model coordinates, bounds inclusive; \cref{eq:theory:box-select}). For each triangle it computes
+the centroid and keeps the index if $\min_0 \le u \le \max_0$ and $\min_1 \le v \le \max_1$.
+Cost $O(T)$; there is no spatial index.
+\begin{itemize}
+  \item Selection is by position, not by index order or connectivity, and ignores depth along the
+    third axis (faces on the far side are selected too).
+  \item \code{min} must be component-wise at most \code{max}; a reversed rectangle selects
+    nothing.
+  \item Panics if \code{u_axis} or \code{v_axis} exceeds 2, or on an out-of-range triangle index.
+  \item The Geometry Workspace calls it with \code{u_axis = 0}, \code{v_axis = 1} (top-down
+    $xy$ preview).
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\section{Module domain}\label{sec:crate-geometry:domain}\index{domain box}
+
+Source: \file{crates/geometry/src/domain.rs}. The domain box sized in chord multiples
+(\tor{TOR-01-Mni3Uff}) and a refinement box sized from the mesh (\tor{TOR-01-uyJdbzz}).
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DomainBox {
+    pub upstream_chords: f64,
+    pub downstream_chords: f64,
+}
+
+impl DomainBox {
+    pub fn dimensions(&self, chord: f64) -> (f64, f64)
+}
+\end{rustcode}
+\src{crates/geometry/src/domain.rs:7} \src{crates/geometry/src/domain.rs:16}
+
+\code{upstream_chords} and \code{downstream_chords} are the clearances ahead of and behind the
+body as multiples of the chord; \code{Default} is $0$ and $0$. \code{dimensions} returns
+$(U c, D c)$ (\cref{eq:theory:domain-lengths}).
+
+\textbf{Domain sizing in chord multiples.}\index{chord} The chord $c$ is the mesh's
+bounding-box $x$-extent, because a raw STL carries no other chord definition. \code{dimensions}
+does not compute $c$; the caller passes it (\crate{meshing} uses \code{bbox.extent(0) as f64}).
+There is no validation: negative, zero, NaN or infinite values pass straight through. The box
+that \crate{meshing} builds from these lengths is shown in \cref{fig:crate-meshing:domain}.
+Example: $U=10$, $D=20$, $c=2.5$ gives $(25, 50)$.
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RefinementBox {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+impl RefinementBox {
+    pub fn around_mesh(mesh: &TriangleMesh) -> Self
+}
+\end{rustcode}
+\src{crates/geometry/src/domain.rs:22} \src{crates/geometry/src/domain.rs:29}
+
+A refinement box is an axis-aligned box given as centre plus half-extents in model units.
+\code{around_mesh} returns a box exactly matching the mesh's bounding box
+(\code{center = bbox.center()}, \code{half_extents = bbox.half_extents()}), with no padding. For an
+empty mesh the values are non-finite.
+
+% ---------------------------------------------------------------------
+\section{Error messages}\label{sec:crate-geometry:errors}
+
+All text this crate produces is carried by \code{StlError}. The displayed form prefixes
+\uistr{I/O error: } or \uistr{malformed STL: } to the payload.
+
+\begin{longtable}{@{}p{0.36\linewidth} l p{0.44\linewidth}@{}}
+\caption{StlError payloads, verbatim.}\label{tab:crate-geometry:errors}\\
+\toprule
+Condition & Variant & Payload text \\
+\midrule
+\endfirsthead
+\toprule
+Condition & Variant & Payload text \\
+\midrule
+\endhead
+File unreadable, uncreatable, or write failed & \code{Io} & OS error text from \code{std::io::Error} \\
+ASCII line not valid UTF-8 & \code{Io} & \uistr{stream did not contain valid UTF-8} (standard-library text) \\
+Binary: $50N$ overflows & \code{Malformed} & \uistr{triangle count too large for this file's size} \\
+Binary: declared triangles exceed file bytes & \code{Malformed} & \uistr{triangle count does not fit in the file's remaining bytes} \\
+Binary: zero triangles & \code{Malformed} & \uistr{no triangles found in binary STL} \\
+Binary: short read inside a record & \code{Malformed} & \code{std::io::Error} text, e.g.\ \uistr{failed to fill whole buffer} \\
+ASCII: unparseable coordinate & \code{Malformed} & \uistr{bad vertex coordinate: \{s\}} \\
+ASCII: not three numbers on a vertex line & \code{Malformed} & \uistr{vertex line did not have 3 coordinates: \{trimmed\}} \\
+ASCII: facet without three vertices & \code{Malformed} & \uistr{facet had \{n\} vertices, expected 3} \\
+ASCII: no facets & \code{Malformed} & \uistr{no triangles found in ASCII STL} \\
+Cancel flag set & \code{Cancelled} & displays as \uistr{import was cancelled} \\
+\bottomrule
+\end{longtable}
+
+The application's banner text for import failures (for example \uistr{Could not import this
+file: unsupported format. Choose an STL file.}) lives in
+\file{crates/app/src/screens/geometry_workspace.rs}, not in this crate.
+
+% ---------------------------------------------------------------------
+\section{Usage examples}\label{sec:crate-geometry:examples}
+
+Import, check, repair, select, and size a domain:
+
+\begin{rustcode}
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use geometry::domain::{DomainBox, RefinementBox};
+use geometry::patch::{faces_in_box, PatchSet};
+use geometry::repair::repair;
+use geometry::stl::{self, StlError};
+use geometry::watertight::open_edge_loops;
+
+fn prepare(path: &Path) -> Result<(), StlError> {
+    if !stl::is_supported_extension(path) {
+        eprintln!("not an .stl file");
+        return Ok(());
+    }
+    // Share an Arc<AtomicBool> instead to cancel from another thread.
+    let cancel = AtomicBool::new(false);
+    let mut mesh = stl::parse_cancelable(path, &cancel)?;
+    println!("{} triangles, {} welded vertices", mesh.triangles.len(), mesh.vertices.len());
+
+    if !open_edge_loops(&mesh).is_empty() {
+        let report = repair(&mut mesh);
+        println!(
+            "closed {} loop(s), volume change {:.4} %, {} still open",
+            report.loops_fixed,
+            report.volume_change_percent(),
+            report.remaining_open_loops
+        );
+    }
+
+    let mut patches = PatchSet::default();
+    let selected = faces_in_box(&mesh, 0, 1, [-1.0, -1.0], [5.0, 20.0]);
+    patches.name_patch(&selected, "wing");
+
+    let domain = DomainBox { upstream_chords: 10.0, downstream_chords: 20.0 };
+    let chord = mesh.bounding_box().extent(0) as f64;
+    let (upstream, downstream) = domain.dimensions(chord);
+    println!("upstream {upstream}, downstream {downstream}");
+
+    let refinement = RefinementBox::around_mesh(&mesh);
+    println!("refinement half extents {:?}", refinement.half_extents);
+
+    stl::write(&mesh, Path::new("repaired.stl"))?;
+    Ok(())
+}
+\end{rustcode}
+
+Parsing from memory:
+
+\begin{rustcode}
+let ascii = b"solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
+let mesh = geometry::stl::parse_bytes(ascii).expect("valid STL");
+assert_eq!(mesh.triangles.len(), 1);
+\end{rustcode}
+
+% ---------------------------------------------------------------------
+\section{Tests}\label{sec:crate-geometry:tests}
+
+All tests are in-module unit tests (inside \code{cfg(test)} modules), run with \cli{cargo test -p geometry}.
+
+\begin{longtable}{@{}l p{0.42\linewidth} p{0.3\linewidth}@{}}
+\caption{Unit tests of the geometry crate.}\label{tab:crate-geometry:tests}\\
+\toprule
+Module & Test & Covers \\
+\midrule
+\endfirsthead
+\toprule
+Module & Test & Covers \\
+\midrule
+\endhead
+mesh & \code{test_bounding_box_of_unit_cube} & Bounding box and extent of a unit cube \\
+mesh & \code{test_volume_magnitude_of_unit_cube_is_one} & Volume $\approx 1$ (tolerance $10^{-4}$) \\
+stl & \code{test_parse_ascii_stl_triangle_count} & \tor{TOR-01-YJ2wc3w}: tetrahedron gives 4 triangles, 4 welded vertices \\
+stl & \code{test_parse_binary_stl_triangle_count} & Hand-built one-triangle binary file \\
+stl & \code{test_binary_stl_with_inflated_triangle_count_is_rejected} & $N=$\code{u32::MAX} with no data gives \code{Malformed} \\
+stl & \code{test_binary_stl_with_zero_triangles_is_rejected} & $N=0$ gives \code{Malformed} \\
+stl & \code{test_ascii_facet_with_wrong_vertex_count_is_rejected} & Two-vertex facet gives \code{Malformed} \\
+stl & \code{test_truncated_binary_stl_with_solid_header_stays_binary} & \code{solid} plus 0xFF header, length mismatch, stays binary \\
+stl & \code{test_parse_binary_stops_when_cancelled} & Pre-set flag on 50{,}000 triangles \\
+stl & \code{test_parse_ascii_stops_when_cancelled} & Pre-set flag on 20{,}000 facets \\
+stl & \code{test_unsupported_extension_rejected} & \tor{TOR-01-fYqRRO5}: only \code{.stl} accepted \\
+stl & \code{test_write_then_parse_round_trips_triangle_count} & \code{write} then \code{parse} round trip \\
+watertight & \code{test_closed_mesh_reports_zero_loops} & Closed tetrahedron gives 0 loops \\
+watertight & \code{test_five_injected_holes_report_five_loops} & \tor{TOR-01-aTvQGp0}: exactly 5 loops \\
+watertight & \code{test_two_holes_sharing_a_vertex_are_not_spliced_into_one_loop} & Junction: far vertices in different loops; none closed \\
+repair & \code{test_repair_closes_hole_with_small_volume_change} & \tor{TOR-01-Qok6h54}: 1 fixed, 0 remaining, $<0.1\,\%$ change \\
+repair & \code{test_repair_does_not_splice_holes_sharing_a_junction_vertex} & 0 fixed, still open, no triangles added \\
+repair & \code{test_volume_change_percent_does_not_mask_change_from_zero_before} & $0\to2.5$ gives $\infty$ \\
+repair & \code{test_volume_change_percent_is_zero_when_both_volumes_are_zero} & $0\to0$ gives 0 \\
+repair & \code{test_repair_on_already_closed_mesh_is_a_no_op} & No-op on a closed mesh \\
+patch & \code{test_box_select_picks_faces_by_position} & \tor{TOR-01-HVR247g}: selects faces 0, 2, 4, 6, 8 \\
+patch & \code{test_name_single_selection_as_patch} & \tor{TOR-01-38BVSPM} \\
+patch & \code{test_name_range_selection_as_one_patch} & 50 faces become one patch \\
+domain & \code{test_domain_dimensions_match_chord_multiples} & \tor{TOR-01-Mni3Uff}: within 0.01\,\% \\
+domain & \code{test_refinement_box_matches_mesh_bounding_box} & \tor{TOR-01-uyJdbzz}: within 1\,\% \\
+\bottomrule
+\end{longtable}
+
+Not covered: empty-mesh bounding boxes, NaN or infinite coordinates, welding of $-0.0$, padded
+binary files, multi-solid ASCII files, and \code{faces_in_box} with reversed bounds.
+
+% ---------------------------------------------------------------------
+\section{Known limitations}\label{sec:crate-geometry:limits}
+
+\begin{itemize}
+  \item \textbf{STL only.} No STEP or IGES parser. \planned{} STEP import through OpenCASCADE
+    (Phase 8a, per \file{docs/architecture.md}).
+  \item \textbf{Whole-file read.} The file is loaded into memory before parsing; cancellation
+    cannot interrupt the read.
+  \item \textbf{Exact welding.} No tolerance-based merge; nearly coincident vertices (and
+    $\pm 0$) stay separate, which can make a visually closed mesh report open loops.
+  \item \textbf{Facet normals ignored} on read and written as \code{0 0 0} on export.
+  \item \textbf{Edge-count watertightness.} Edges shared by three or more triangles are not
+    flagged; self-intersections, inconsistent winding and degenerate triangles are not detected.
+  \item \textbf{Nondeterministic loop order and direction} (hash-map iteration).
+  \item \textbf{Fan triangulation} is correct only for roughly planar or convex holes, and fill
+    winding is not reconciled with the surrounding surface, which can also make
+    \code{volume_magnitude} misstate the post-repair volume.
+  \item \textbf{Unclosed chains are never repaired.}
+  \item \textbf{No validation in \texorpdfstring{\code{name_patch}}{name_patch}} and no
+    de-duplication of names or faces.
+  \item \textbf{Chord is the bounding-box $x$-extent}, a documented simplification.
+  \item \textbf{No units on any type}: raw \code{f32}/\code{f64} in model units, not the
+    \crate{uom} types the global coding standard asks for. Unit interpretation is done in
+    \crate{app}.
+  \item \textbf{No validation of non-finite or negative values} in \code{DomainBox} and
+    \code{RefinementBox}.
+\end{itemize}
+
+\begin{notebox}[Discrepancies with docs/architecture.md]
+\begin{itemize}
+  \item The architecture document lists \file{mesh.rs} as providing a ``signed volume''. The code
+    provides \code{volume_magnitude()}, which explicitly discards the sign
+    \src{crates/geometry/src/mesh.rs:61}.
+  \item The architecture document says the geometry state types are ``now serde-serializable''.
+    That holds for \code{TriangleMesh}, \code{Patch}, \code{PatchSet}, \code{RepairReport},
+    \code{DomainBox} and \code{RefinementBox}, but not for \code{BoundingBox},
+    \code{OpenEdgeLoop} or \code{StlError}.
+  \item The architecture document lists \file{stl.rs}'s functions as \code{parse},
+    \code{parse_bytes}, \code{write} and \code{is_supported_extension}; the code also exposes
+    \code{parse_cancelable} and \code{parse_bytes_cancelable}, and the application uses
+    \code{parse_cancelable}.
+\end{itemize}
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:crate-geometry:coverage}
+
+\begin{longtable}{@{}p{0.3\linewidth} p{0.42\linewidth} p{0.2\linewidth}@{}}
+\caption{Coverage of the geometry crate: every source file and pub item.}\label{tab:crate-geometry:coverage}\\
+\toprule
+Source file & Pub items & Section \\
+\midrule
+\endfirsthead
+\toprule
+Source file & Pub items & Section \\
+\midrule
+\endhead
+\file{Cargo.toml} & dependencies & \cref{sec:crate-geometry:deps} \\
+\file{src/lib.rs} & \code{mod domain}, \code{mod mesh}, \code{mod patch}, \code{mod repair}, \code{mod stl}, \code{mod watertight} & \cref{sec:crate-geometry:purpose} \\
+\file{src/mesh.rs} & \code{TriangleMesh} (\code{vertices}, \code{triangles}), \code{TriangleMesh::triangle_centroid}, \code{TriangleMesh::bounding_box}, \code{TriangleMesh::volume_magnitude}, \code{BoundingBox} (\code{min}, \code{max}), \code{BoundingBox::extent}, \code{BoundingBox::center}, \code{BoundingBox::half_extents} & \cref{sec:crate-geometry:mesh} \\
+\file{src/stl.rs} & \code{StlError} (\code{Io}, \code{Malformed}, \code{Cancelled}), \code{parse}, \code{parse_cancelable}, \code{parse_bytes}, \code{parse_bytes_cancelable}, \code{is_supported_extension}, \code{write} & \cref{sec:crate-geometry:stl} \\
+\file{src/watertight.rs} & \code{OpenEdgeLoop} (\code{vertices}, \code{closed}), \code{open_edge_loops} & \cref{sec:crate-geometry:watertight} \\
+\file{src/repair.rs} & \code{RepairReport} (\code{loops_fixed}, \code{volume_before}, \code{volume_after}, \code{remaining_open_loops}), \code{RepairReport::volume_change_percent}, \code{close_loop}, \code{repair} & \cref{sec:crate-geometry:repair} \\
+\file{src/patch.rs} & \code{Patch} (\code{name}, \code{face_indices}), \code{PatchSet} (\code{patches}), \code{PatchSet::name_patch}, \code{faces_in_box} & \cref{sec:crate-geometry:patch} \\
+\file{src/domain.rs} & \code{DomainBox} (\code{upstream_chords}, \code{downstream_chords}), \code{DomainBox::dimensions}, \code{RefinementBox} (\code{center}, \code{half_extents}), \code{RefinementBox::around_mesh} & \cref{sec:crate-geometry:domain} \\
+\bottomrule
+\end{longtable}

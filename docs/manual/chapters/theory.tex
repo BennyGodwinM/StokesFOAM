@@ -1,0 +1,605 @@
+\chapter{Theory and Numerical Methods}\label{ch:theory}
+\index{theory}
+
+This chapter collects the mathematics behind what \SF{} sets up and checks. It covers the
+equations \cli{simpleFoam} solves, the SIMPLE algorithm and its convergence measures, the inlet
+turbulence quantities, the mesh-quality metrics, the meshing geometry, and the geometric
+algorithms of the \crate{geometry} crate.
+
+\begin{notebox}[Two kinds of statement]
+Each section separates two things.
+\begin{description}[style=nextline]
+  \item[What \OF{} computes] Background on the solver and utilities that \SF{} drives as external
+    processes. \SF{} does not implement these equations; it writes the dictionaries that select
+    them. These parts are standard theory and are labelled \emph{\OF{} (background)}.
+  \item[What \SF{} computes] Formulas evaluated by \SF{}'s own Rust code, each with a source
+    citation. These parts are labelled \emph{\SF{} (implemented)}.
+\end{description}
+Where a standard relation is shown but \SF{} neither computes nor requires it, it is marked
+\emph{background only}.
+\end{notebox}
+
+\begin{table}[htbp]
+\centering
+\caption{Where each topic is computed.}
+\label{tab:theory:who}
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Topic & Computed by & \SF{} source \\
+\midrule
+RANS, $k$--$\varepsilon$, SIMPLE & \OF{} (\cli{simpleFoam}) & dictionaries from \file{crates/case-writer/src/dict_writer.rs} \\
+Normalised residuals & \OF{} & parsed by \file{crates/run-control/src/residual.rs} \\
+Convergence decision shown in the GUI & \SF{} & \file{crates/run-control/src/residual.rs} \\
+Inlet $k$ & \SF{} & \file{crates/case-writer/src/dict_writer.rs} \\
+Mesh-quality metrics & \OF{} (\cli{checkMesh}) & pass/fail rule in \file{crates/meshing/src/quality_parser.rs} \\
+Domain box, background cell size & \SF{} & \file{crates/meshing/src/case_writer.rs}, \file{crates/geometry/src/domain.rs} \\
+Refinement-level cell size & \OF{} (\cli{snappyHexMesh}) & level written by \file{crates/meshing/src/case_writer.rs} \\
+Volume, centroid, open edges, fan fill, welding & \SF{} & \file{crates/geometry/src/} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Steady incompressible RANS equations}\label{sec:theory:rans}\index{RANS equations}
+
+\emph{\OF{} (background).} With the Reynolds-averaged velocity $\vect u$
+[\si{\metre\per\second}] and the kinematic pressure $p$ [\si{\metre\squared\per\second\squared}]
+(static pressure divided by the constant density $\rho$), \cli{simpleFoam} solves the steady
+incompressible Reynolds-averaged Navier--Stokes equations
+\begin{align}
+  \nabla\cdot\vect u &= 0, \label{eq:theory:rans-cont}\\
+  \nabla\cdot(\vect u\otimes\vect u) &= -\nabla p
+    + \nabla\cdot\!\left[\nu_\text{eff}\left(\nabla\vect u + (\nabla\vect u)^{\mathsf T}\right)\right],
+    \label{eq:theory:rans-mom}
+\end{align}
+where $\nu$ [\si{\metre\squared\per\second}] is the kinematic viscosity, $\nu_t$ the turbulent
+(eddy) viscosity from the turbulence model, and $\nu_\text{eff}=\nu+\nu_t$. The Boussinesq
+hypothesis models the Reynolds stresses as $\nu_t(\nabla\vect u+(\nabla\vect u)^{\mathsf T})$ minus
+an isotropic part absorbed into $p$. The time derivative is absent because \file{fvSchemes}
+selects \code{ddtSchemes default steadyState}.
+
+\emph{\SF{} (implemented).} \SF{} writes the dictionaries that select this model:
+\code{simulationType RAS} and \code{RASModel kEpsilon} in \file{constant/turbulenceProperties}, the
+schemes of \cref{tab:theory:schemes}, and the boundary conditions of
+\cref{tab:crate-case-writer:bcs} \src{crates/case-writer/src/dict_writer.rs:55}.
+
+\begin{table}[htbp]
+\centering
+\caption{Discretisation schemes written to fvSchemes (defaults).}
+\label{tab:theory:schemes}
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Term & Scheme written & Meaning \\
+\midrule
+time & \code{steadyState} & time derivative set to zero \\
+gradient & \code{Gauss linear} & Gauss theorem with linear face interpolation \\
+convection $\nabla\cdot(\phi\,\cdot)$ & \code{bounded Gauss upwind} & first-order upwind; \code{bounded} subtracts $(\nabla\cdot\phi)\,\cdot$ for steady boundedness \\
+Laplacian & \code{Gauss linear corrected} & with explicit non-orthogonal correction \\
+interpolation & \code{linear} & central \\
+surface-normal gradient & \code{corrected} & non-orthogonal correction \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Here $\phi$ is the face volume flux [\si{\metre\cubed\per\second}].
+
+% ---------------------------------------------------------------------
+\section{The standard k--epsilon model}\label{sec:theory:keps}\index{k-epsilon model}
+
+\emph{\OF{} (background).} The turbulent kinetic energy $k$ [\si{\metre\squared\per\second\squared}]
+and its dissipation rate $\varepsilon$ [\si{\metre\squared\per\second\cubed}] obey, in steady form,
+\begin{align}
+  \nabla\cdot(\vect u k) - \nabla\cdot\!\left[\left(\nu+\frac{\nu_t}{\sigma_k}\right)\nabla k\right]
+    &= G - \varepsilon, \label{eq:theory:k-eqn}\\
+  \nabla\cdot(\vect u \varepsilon) - \nabla\cdot\!\left[\left(\nu+\frac{\nu_t}{\sigma_\varepsilon}\right)\nabla \varepsilon\right]
+    &= C_1\frac{\varepsilon}{k}G - C_2\frac{\varepsilon^2}{k}, \label{eq:theory:eps-eqn}\\
+  \nu_t &= C_\mu\frac{k^2}{\varepsilon}, \label{eq:theory:nut}\\
+  G &= 2\nu_t\,\mathsf S:\mathsf S, \qquad \mathsf S = \tfrac12\left(\nabla\vect u+(\nabla\vect u)^{\mathsf T}\right),
+    \label{eq:theory:production}
+\end{align}
+where $G$ is the production of $k$, $\mathsf S$ the mean strain-rate tensor, and $:$ the double
+inner product. The model constants are listed in \cref{tab:theory:keps}; \SF{} writes
+\code{printCoeffs on}, so \OF{} prints the values it actually uses at start-up.
+
+\begin{table}[htbp]
+\centering
+\caption{Standard k--epsilon constants (\OF{} kEpsilon defaults; background).}
+\label{tab:theory:keps}
+\begin{tabular}{@{}l l l l l@{}}
+\toprule
+$C_\mu$ & $C_1$ & $C_2$ & $\sigma_k$ & $\sigma_\varepsilon$ \\
+\midrule
+0.09 & 1.44 & 1.92 & 1.0 & 1.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{\SF{} (implemented).} \SF{} selects the model by name only (\code{RASModel kEpsilon}) and
+writes initial and inlet values for $k$ (\cref{sec:theory:inlet}). It writes no coefficient
+overrides, no $\nu_t$ field, and no solver settings for the $k$ and $\varepsilon$ equations
+(\cref{sec:crate-case-writer:limits}).
+
+% ---------------------------------------------------------------------
+\section{The SIMPLE algorithm}\label{sec:theory:simple}\index{SIMPLE algorithm}
+
+\emph{\OF{} (background).} SIMPLE (Semi-Implicit Method for Pressure-Linked Equations) couples
+\cref{eq:theory:rans-cont,eq:theory:rans-mom} iteratively. Writing the discretised momentum
+equation for cell $P$ as $a_P\vect u_P = \vect H(\vect u) - \nabla p$, where $a_P$ is the diagonal
+coefficient and $\vect H$ collects neighbour contributions and sources, one iteration is:
+
+\begin{algo}[One SIMPLE iteration]\label{alg:theory:simple}
+\begin{enumerate}
+  \item \textbf{Momentum predictor.} Assemble the momentum equation with the current $p$, apply
+    equation relaxation (\cref{eq:theory:relax-eqn}), and solve for $\vect u^*$.
+  \item \textbf{Pressure equation.} Solve
+    \begin{equation}
+      \nabla\cdot\left(\frac{1}{a_P}\nabla p\right) = \nabla\cdot\left(\frac{\vect H(\vect u^*)}{a_P}\right)
+      \label{eq:theory:p-eqn}
+    \end{equation}
+    repeated $1+n_\text{no}$ times, where $n_\text{no}$ is \code{nNonOrthogonalCorrectors}.
+  \item \textbf{Field relaxation} of $p$ (\cref{eq:theory:relax-field}).
+  \item \textbf{Velocity and flux correction}
+    $\vect u = \vect H(\vect u^*)/a_P - (1/a_P)\nabla p$.
+  \item \textbf{Turbulence}: solve \cref{eq:theory:k-eqn,eq:theory:eps-eqn}; update $\nu_t$.
+  \item \textbf{Convergence check} (\cref{sec:theory:residuals}).
+\end{enumerate}
+\end{algo}
+
+Field relaxation blends the new pressure $p^*$ with the previous iterate $p^\text{old}$ using the
+factor $\alpha_p\in(0,1]$:
+\begin{equation}
+  p \leftarrow p^\text{old} + \alpha_p\left(p^* - p^\text{old}\right).
+  \label{eq:theory:relax-field}
+\end{equation}
+Equation relaxation with factor $\alpha_U$ strengthens the diagonal of the momentum matrix, where
+$a_N$ are neighbour coefficients and $b$ the source:
+\begin{equation}
+  \frac{a_P}{\alpha_U}\vect u_P = \sum_N a_N\vect u_N + \vect b + \frac{1-\alpha_U}{\alpha_U}a_P\vect u_P^\text{old}.
+  \label{eq:theory:relax-eqn}
+\end{equation}
+
+\emph{\SF{} (implemented).} The values written to \file{system/fvSolution}
+\src{crates/case-writer/src/dict_writer.rs:70} are:
+
+\begin{table}[htbp]
+\centering
+\caption{SIMPLE and linear-solver settings written by \SF{}.}
+\label{tab:theory:fvsolution}
+\begin{tabular}{@{}l l l@{}}
+\toprule
+Entry & Value & Symbol \\
+\midrule
+\code{relaxationFactors.fields.p} & 0.3 & $\alpha_p$ \\
+\code{relaxationFactors.equations.U} & 0.7 & $\alpha_U$ \\
+\code{SIMPLE.nNonOrthogonalCorrectors} & 2 & $n_\text{no}$ \\
+\code{SIMPLE.residualControl.p} & $10^{-3}$ & $\epsilon_p$ \\
+\code{SIMPLE.residualControl.U} & $10^{-4}$ & $\epsilon_U$ \\
+\code{solvers.p} & GAMG, tol $10^{-6}$, relTol 0.1 & \\
+\code{solvers.U} & smoothSolver, tol $10^{-8}$, relTol 0.1 & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=5mm and 8mm]
+  \node[sfbox] (mom) {momentum predictor\\$\alpha_U=0.7$};
+  \node[sfbox,right=of mom] (p) {pressure equation\\$\times(1+2)$ correctors};
+  \node[sfbox,right=of p] (relax) {relax $p$\\$\alpha_p=0.3$};
+  \node[sfbox,below=of relax] (corr) {correct $\vect u$, $\phi$};
+  \node[sfbox,left=of corr] (turb) {solve $k$, $\varepsilon$};
+  \node[sfdec,left=of turb] (conv) {initial\\residuals\\below?};
+  \node[sfstate,below=of conv] (stop) {stop};
+  \draw[sfarrow] (mom) -- (p);
+  \draw[sfarrow] (p) -- (relax);
+  \draw[sfarrow] (relax) -- (corr);
+  \draw[sfarrow] (corr) -- (turb);
+  \draw[sfarrow] (turb) -- (conv);
+  \draw[sfarrow] (conv) -- node[sfnote,left]{yes} (stop);
+  \draw[sfarrow] (conv.north) -- node[sfnote,left]{no} (mom.south -| conv.north);
+\end{tikzpicture}
+\caption{One SIMPLE iteration with the relaxation factors \SF{} writes.}
+\label{fig:theory:simple}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Residuals and convergence}\label{sec:theory:residuals}\index{residual}\index{convergence}
+
+\subsection{How OpenFOAM normalises a residual}
+
+\emph{\OF{} (background).} For a linear system $A\vect x=\vect b$ with $n$ cells, \OF{} defines the
+normalised residual
+\begin{equation}
+  r = \frac{1}{n_f}\sum_{i=1}^{n}\abs{b_i-(A\vect x)_i},\qquad
+  n_f = \sum_{i=1}^{n}\Big(\abs{(A\vect x)_i-(A\bar{\vect x})_i}+\abs{b_i-(A\bar{\vect x})_i}\Big)+\epsilon_s,
+  \label{eq:theory:residual}
+\end{equation}
+where $\bar{\vect x}$ is the field filled with the average of $\vect x$, $n_f$ is the
+normalisation factor, and $\epsilon_s$ is a tiny constant that avoids division by zero. The
+\emph{initial residual} $r_0$ is evaluated before the linear solver runs in an iteration; the
+\emph{final residual} $r_f$ after it. The linear solver stops when
+$r_f \le \text{tol}$ or $r_f \le \text{relTol}\cdot r_0$. For a vector field, one residual is
+reported per component ($U_x$, $U_y$, $U_z$).
+
+\subsection{OpenFOAM's residualControl}
+
+\emph{\OF{} (background).} With \code{residualControl}, \cli{simpleFoam} ends the run when, at
+the start of an iteration, the initial residual of every listed field is below its value:
+\begin{equation}
+  r_{0,p} < \epsilon_p = 10^{-3}\quad\text{and}\quad \max\big(r_{0,U_x},r_{0,U_y},r_{0,U_z}\big) < \epsilon_U = 10^{-4}.
+  \label{eq:theory:residual-control}
+\end{equation}
+Otherwise it runs to \code{endTime} $=1000$ iterations (\file{system/controlDict}, written by
+\crate{meshing}).
+
+\subsection{What StokesFOAM checks}
+
+\emph{\SF{} (implemented).} \crate{run-control} parses each \cli{simpleFoam} output line of the
+form \texttt{<solver>:  Solving for <field>, Initial residual = X, Final residual = Y, ...} and
+keeps, for every field, the \emph{Final residual} $Y$ of the latest occurrence in the iteration
+(an iteration starts at a \texttt{Time = N} line) \src{crates/run-control/src/residual.rs:71}.
+A sample is converged when
+\begin{equation}
+  r_{f,U_x}<10^{-4}\ \wedge\ r_{f,U_y}<10^{-4}\ \wedge\ r_{f,U_z}<10^{-4}\ \wedge\ r_{f,p}<10^{-3},
+  \label{eq:theory:sf-converged}
+\end{equation}
+with every one of the four fields present in the sample (a missing field means not converged)
+\src{crates/run-control/src/residual.rs:84}. The constants are \code{VELOCITY_CRITERION} $=10^{-4}$
+and \code{PRESSURE_CRITERION} $=10^{-3}$ \src{crates/run-control/src/residual.rs:12}. A run is
+marked converged when the process exits with code 0 and its last sample satisfies
+\cref{eq:theory:sf-converged} \src{crates/run-control/src/session.rs:99}.
+
+\begin{warningbox}[Initial versus final residual]
+\OF{}'s \code{residualControl} tests \emph{initial} residuals
+(\cref{eq:theory:residual-control}); \SF{}'s check tests \emph{final} residuals
+(\cref{eq:theory:sf-converged}). Since the linear solvers use $\text{relTol}=0.1$, a final residual
+is typically about a tenth of the initial one, so \SF{}'s test is less strict per sample. It also
+uses strict inequality and requires all three velocity components to appear in the log.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Inlet turbulence quantities}\label{sec:theory:inlet}\index{turbulence intensity}
+
+\emph{\SF{} (implemented).} From the inlet speed $U_\text{in}$ [\si{\metre\per\second}]
+(\code{inlet_velocity_mps}) and the turbulence intensity $I_\%$ in percent
+(\code{turbulence_intensity_percent}), \SF{} computes
+\begin{equation}
+  I = \frac{I_\%}{100},\qquad k = \frac32\left(U_\text{in}\,I\right)^2,
+  \label{eq:theory:k-inlet}
+\end{equation}
+\src{crates/case-writer/src/dict_writer.rs:129}. $I$ is the ratio of the r.m.s.\ velocity
+fluctuation $u'$ to $U_\text{in}$, and the factor $\tfrac32$ assumes isotropic fluctuations,
+$k=\tfrac12(u'^2+v'^2+w'^2)=\tfrac32u'^2$. If $I_\%$ is not set, \SF{} silently uses $I_\%=5$
+(reachable: nothing validates the intensity, and an unparseable entry is stored as unset); if
+$U_\text{in}$ is not set it uses $0$, which validation makes unreachable whenever a patch is an
+Inlet. The inlet velocity vector written is $(U_\text{in},0,0)$.
+
+Example: $U_\text{in}=\SI{20}{\metre\per\second}$, $I_\%=5$: $k=1.5\times(20\times0.05)^2=\SI{1.5}{\metre\squared\per\second\squared}$.
+
+\emph{Background only (standard relations; only the first is computed by \SF{}).} With $C_\mu$
+from \cref{tab:theory:keps}, a turbulent length scale $\ell$ [\si{\metre}] and a characteristic
+length $L$ (for example a chord or hydraulic diameter):
+\begin{align}
+  k &= \tfrac32\,(U_\text{in} I)^2, \tag{\ref{eq:theory:k-inlet}}\\
+  \varepsilon &= C_\mu^{3/4}\,\frac{k^{3/2}}{\ell},\qquad \ell \approx 0.07\,L, \label{eq:theory:eps-inlet}\\
+  \omega &= \frac{\sqrt{k}}{C_\mu^{1/4}\,\ell}, \label{eq:theory:omega-inlet}
+\end{align}
+where $\omega$ [\si{\per\second}] is the specific dissipation rate used by $k$--$\omega$ models
+such as \code{kOmegaSST}. \SF{} asks for no $\ell$ or $L$ and evaluates neither
+\cref{eq:theory:eps-inlet} nor \cref{eq:theory:omega-inlet}.
+
+\begin{warningbox}[Known defect]
+What the code writes today \src{crates/case-writer/src/dict_writer.rs:129}: the function
+\code{turbulence_field_text} produces the \emph{same} content for \file{0/k} and
+\file{0/epsilon}, apart from the \code{object} name. Both files have
+\code{dimensions [0 2 -2 0 0 0 0]}, \code{internalField uniform} $k$ and an inlet
+\code{fixedValue} $k$, with $k = \tfrac32(U_\text{in}I)^2$ from \cref{eq:theory:k-inlet}. So
+\file{0/epsilon} holds $k$'s value and $k$'s dimensions, whereas $\varepsilon$ has dimensions
+\code{[0 2 -3 0 0 0 0]} (\si{\metre\squared\per\second\cubed}) and would normally follow
+\cref{eq:theory:eps-inlet}. Walls receive \code{zeroGradient} for both $k$ and $\varepsilon$
+rather than wall functions, and no \file{0/nut} is written. If the user selects \code{kOmegaSST}
+(offered by the wizard), only the \code{RASModel} name changes: no \file{0/omega} is written and
+\file{fvSchemes} has no \code{div(phi,omega)} entry.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Mesh-quality metrics}\label{sec:theory:mesh-quality}\index{mesh quality}
+
+\emph{\OF{} (background).} Consider an internal face $f$ between owner cell $P$ and neighbour cell
+$N$, with cell centres $\vect x_P$, $\vect x_N$, face centre $\vect x_f$, face area vector
+$\vect S_f$ (normal to the face, magnitude equal to its area), and $\vect d = \vect x_N - \vect x_P$
+(\cref{fig:theory:cells}). Cell volumes are $V_P$, $V_N$.
+
+\begin{definition}[Non-orthogonality]
+The angle between $\vect d$ and $\vect S_f$, in degrees:
+\begin{equation}
+  \theta_f = \arccos\frac{\vect d\cdot\vect S_f}{\norm{\vect d}\,\norm{\vect S_f}}.
+  \label{eq:theory:nonortho}
+\end{equation}
+\end{definition}
+
+\begin{definition}[Skewness (simplified form)]
+With $\vect x_i = \vect x_P + \lambda\vect d$ the point where the line $PN$ crosses the face plane,
+$\lambda = \frac{(\vect x_f-\vect x_P)\cdot\vect S_f}{\vect d\cdot\vect S_f}$,
+\begin{equation}
+  \psi_f = \frac{\norm{\vect x_f - \vect x_i}}{\norm{\vect d}}.
+  \label{eq:theory:skew}
+\end{equation}
+\OF{}'s implementation normalises by a slightly different length; this form shows the idea.
+\end{definition}
+
+\begin{definition}[Aspect ratio (indicative form)]
+A ratio of a cell's largest to smallest characteristic extent. One form consistent with
+\OF{}'s cell-based measure compares the cell's closed face area with that of a cube of the same
+volume and takes the larger of that and the ratio of projected areas $A_j$ along the axes:
+\begin{equation}
+  \mathrm{AR} = \max\left(\frac{\tfrac16\sum_f\norm{\vect S_f}}{V^{2/3}},\ \frac{\max_j A_j}{\min_j A_j}\right),
+  \qquad A_j = \tfrac12\sum_f\abs{S_{f,j}}.
+  \label{eq:theory:ar}
+\end{equation}
+\end{definition}
+
+\begin{definition}[Volume ratio]
+\begin{equation}
+  \gamma_f = \frac{\min(V_P,V_N)}{\max(V_P,V_N)}\in(0,1].
+  \label{eq:theory:volratio}
+\end{equation}
+\end{definition}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=1.1]
+  \draw[thick,fill=black!5] (0,0) -- (2.4,0.3) -- (2.0,2.2) -- (-0.2,1.9) -- cycle;
+  \draw[thick,fill=black!5] (2.4,0.3) -- (4.6,-0.2) -- (4.9,2.0) -- (2.0,2.2) -- cycle;
+  \coordinate (P) at (1.05,1.1); \coordinate (N) at (3.5,0.9);
+  \coordinate (F) at (2.2,1.25);
+  \fill (P) circle (1.5pt) node[left] {$\vect x_P$};
+  \fill (N) circle (1.5pt) node[right] {$\vect x_N$};
+  \fill (F) circle (1.5pt) node[above right] {$\vect x_f$};
+  \draw[sfarrow,draw=sfAccent] (P) -- node[below,font=\scriptsize,text=sfAccent]{$\vect d$} (N);
+  \draw[sfarrow,draw=sfWarn] (F) -- ++(1.0,0.21) node[above,font=\scriptsize,text=sfWarn]{$\vect S_f$};
+  \draw[dashed] (F) -- (2.25,1.0);
+  \node[font=\scriptsize] at (0.7,0.4) {$P$};
+  \node[font=\scriptsize] at (4.0,0.3) {$N$};
+  \node[sfnote] at (2.2,-0.6) {$\theta_f$: angle between $\vect d$ and $\vect S_f$; skewness: offset of $\vect x_f$ from line $PN$};
+\end{tikzpicture}
+\caption{Owner and neighbour cells sharing face $f$.}
+\label{fig:theory:cells}
+\end{figure}
+
+\emph{\SF{} (implemented).} \SF{} does not compute these metrics. Its parser reads the value $v$ and
+limit text from lines of the form \texttt{<name>: <v> (limit <L>)} for the four names above and
+decides pass or fail \src{crates/meshing/src/quality_parser.rs:87}:
+\begin{equation}
+  \text{pass}(v,L) =
+  \begin{cases}
+    v \le L & \text{if $L$ is a single number},\\
+    a \le v \le b & \text{if $L$ is a range ``$a$-$b$''},\\
+    \text{true} & \text{if $L$ cannot be parsed}.
+  \end{cases}
+  \label{eq:theory:limit-rule}
+\end{equation}
+The thresholds therefore come from the parsed text, not from constants in the parser. The values
+that appear in \SF{} are listed below.
+
+\begin{table}[htbp]
+\centering
+\caption{Quality thresholds appearing in \SF{}.}
+\label{tab:theory:thresholds}
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Metric & Value & Where \\
+\midrule
+Non-orthogonality & 70 (degrees) & \code{maxNonOrtho 70} in \file{snappyHexMeshDict}; parser test fixture limit \\
+Skewness & 4 (internal), 20 (boundary) & \code{maxInternalSkewness 4}, \code{maxBoundarySkewness 20}; fixture limit 4 \\
+Aspect ratio & 50 & parser test fixture limit only \\
+Volume ratio & range 0.01--1 & parser test fixture limit only \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Domain sizing and cell size}\label{sec:theory:domain}\index{domain box}\index{chord}
+
+\emph{\SF{} (implemented).} Let the surface's bounding box be
+$[x^B_{\min},x^B_{\max}]\times[y^B_{\min},y^B_{\max}]\times[z^B_{\min},z^B_{\max}]$. The chord is
+its $x$-extent and the clearances are chord multiples $U$ (\code{upstream_chords}) and $D$
+(\code{downstream_chords}) \src{crates/geometry/src/domain.rs:16}:
+\begin{equation}
+  c = x^B_{\max}-x^B_{\min},\qquad u = U\,c,\qquad d = D\,c.
+  \label{eq:theory:domain-lengths}
+\end{equation}
+The \cli{blockMesh} domain \src{crates/meshing/src/case_writer.rs:96} is
+\begin{equation}
+  [x^B_{\min}-u,\ x^B_{\max}+d]\times[y^B_{\min}-u,\ y^B_{\max}+u]\times[z^B_{\min}-u,\ z^B_{\max}+u],
+  \label{eq:theory:domain-box}
+\end{equation}
+so the $y$ and $z$ margins equal the upstream clearance (\cref{fig:crate-meshing:domain}). With
+$N=20$ cells per axis (\code{BACKGROUND_CELLS_PER_AXIS}) and uniform grading, the background cell
+size on axis $j$ is
+\begin{equation}
+  \Delta_j = \frac{L_j}{N},\qquad L_x = c\,(1+U+D),\quad L_y = h_y + 2u,\quad L_z = h_z+2u,
+  \label{eq:theory:cellsize}
+\end{equation}
+with $h_y$, $h_z$ the bounding-box extents in $y$ and $z$; the background mesh has $N^3=8000$
+cells. Example: $c=1$, $U=10$, $D=20$, a flat body in $z$ with $h_y=1$: $L_x=31$, $L_y=21$,
+$L_z=20$, so $\Delta_x=1.55$, $\Delta_y=1.05$, $\Delta_z=1$ (model units).
+
+\emph{\OF{} (background).} \cli{snappyHexMesh} splits a cell into eight for each refinement level
+$\ell$, halving its edge length:
+\begin{equation}
+  \Delta_\ell = \frac{\Delta_0}{2^{\ell}}.
+  \label{eq:theory:refinement-level}
+\end{equation}
+\emph{\SF{} (implemented).} The surface level is written as \code{level (0 0)}, so $\ell=0$ and
+surface cells keep the background size $\Delta_0$. Refinement boxes are written as
+\code{searchableBox} geometry with $[\vect c_r-\vect h_r,\ \vect c_r+\vect h_r]$, where
+$\vect c_r$ is the box centre and $\vect h_r$ its half-extents; \code{RefinementBox::around_mesh}
+sets them equal to the bounding box. They are not listed in \code{refinementRegions}, so no level
+is applied inside them.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.6\linewidth,height=5cm,xlabel={refinement level $\ell$},
+  ylabel={$\Delta_\ell/\Delta_0$},ymode=log,log basis y=2,xtick={0,1,2,3,4,5,6},
+  grid=major,mark size=1.5pt]
+  \addplot[sfAccent,thick,mark=*] coordinates {(0,1) (1,0.5) (2,0.25) (3,0.125) (4,0.0625) (5,0.03125) (6,0.015625)};
+  \node[pin={[font=\scriptsize]10:\SF{} writes $\ell=0$}] at (axis cs:0,1) {};
+\end{axis}
+\end{tikzpicture}
+\caption{Cell size against refinement level (\cref{eq:theory:refinement-level}).}
+\label{fig:theory:levels}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Geometric algorithms}\label{sec:theory:geometry}
+
+All quantities in this section are computed in \SF{}'s own code unless marked otherwise. A
+triangle $T$ has vertices $\vect a,\vect b,\vect c\in\mathbb R^3$ (model units), and a mesh is a
+set $\mathcal T$ of triangles over a vertex list.
+
+\subsection{Normal and area}
+
+\begin{align}
+  \vect n_T &= (\vect b-\vect a)\times(\vect c-\vect a), \label{eq:theory:tri-normal}\\
+  A_T &= \tfrac12\norm{\vect n_T},\qquad \unitvec n_T = \vect n_T/\norm{\vect n_T}. \label{eq:theory:tri-area}
+\end{align}
+$\vect n_T$ follows the right-hand rule on the vertex order. \emph{Where computed:} the
+\crate{geometry} crate does not compute normals or areas (it ignores file normals and writes
+\code{0 0 0} on export). The application's viewport computes $\unitvec n_T$ for flat shading
+(\code{flat_normal}, which returns the zero vector for a degenerate triangle)
+\src{crates/app/src/viewport.rs:438}. $A_T$ is used below only in a derivation.
+
+\subsection{Centroid}
+
+\begin{equation}
+  \vect x_T = \tfrac13(\vect a+\vect b+\vect c)
+  \label{eq:theory:centroid}
+\end{equation}
+\src{crates/geometry/src/mesh.rs:40}, evaluated in single precision.
+
+\subsection{Signed volume via the divergence theorem}\index{signed volume}
+
+For a closed surface $\partial\Omega$ with outward unit normal $\unitvec n$ bounding the region
+$\Omega$, the divergence theorem with $\nabla\cdot\vect x = 3$ gives
+\begin{equation}
+  V = \int_\Omega \dd V = \frac13\oint_{\partial\Omega}\vect x\cdot\unitvec n\dd S.
+  \label{eq:theory:div-thm}
+\end{equation}
+On a flat triangle $\vect x\cdot\unitvec n_T$ is constant and equal to $\vect a\cdot\unitvec n_T$, and
+$A_T\unitvec n_T = \tfrac12\vect n_T$, so the triangle contributes
+$\tfrac13 A_T\,\vect a\cdot\unitvec n_T = \tfrac16\,\vect a\cdot\big((\vect b-\vect a)\times(\vect c-\vect a)\big) = \tfrac16\,\vect a\cdot(\vect b\times\vect c)$
+(the other terms vanish because $\vect a\cdot(\vect a\times\cdot)=0$). Hence
+\begin{equation}
+  V_s = \frac16\sum_{T\in\mathcal T}\vect a_T\cdot(\vect b_T\times\vect c_T),\qquad
+  V_\text{SF} = \abs{V_s}.
+  \label{eq:theory:signed-volume}
+\end{equation}
+$V_s$ is the signed volume: positive for a closed surface wound counter-clockwise when seen from
+outside, and independent of the origin for a closed surface. \SF{} accumulates it in double
+precision and returns $V_\text{SF}=\abs{V_s}$ (\code{volume_magnitude},
+\src{crates/geometry/src/mesh.rs:68}). For an open surface $V_s$ depends on the origin and is used
+only as a quantity to compare before and after repair:
+\begin{equation}
+  \Delta_\% =
+  \begin{cases}
+    \dfrac{\abs{V_\text{after}-V_\text{before}}}{V_\text{before}}\times100 & V_\text{before}\neq0,\\
+    0 & V_\text{before}=V_\text{after}=0,\\
+    +\infty & V_\text{before}=0\neq V_\text{after},
+  \end{cases}
+  \label{eq:theory:volume-change}
+\end{equation}
+\src{crates/geometry/src/repair.rs:22}.
+
+\subsection{Watertightness as the open-edge condition}\index{watertight check}
+
+For an undirected edge $e=\{v,w\}$ let the use count be
+\begin{equation}
+  m(e) = \big|\{T\in\mathcal T : e \text{ is an edge of } T\}\big|.
+  \label{eq:theory:edge-count}
+\end{equation}
+The boundary-edge set and \SF{}'s watertight criterion are
+\begin{equation}
+  E_b = \{e : m(e) = 1\},\qquad \text{watertight} \iff E_b=\varnothing,
+  \label{eq:theory:watertight}
+\end{equation}
+\src{crates/geometry/src/watertight.rs:29}. Edges with $m(e)\ge3$ are not flagged. The boundary
+degree of a vertex is
+\begin{equation}
+  \deg(v) = \big|\{e\in E_b : v\in e\}\big|.
+  \label{eq:theory:degree}
+\end{equation}
+Every vertex of a simple hole has $\deg(v)=2$; the loop walk (\cref{alg:crate-geometry:walk})
+follows boundary edges only through such vertices and stops at any vertex with $\deg(v)\neq2$.
+
+\subsection{Fan triangulation of a boundary loop}\index{fan triangulation}
+
+For a closed loop $(v_0,v_1,\ldots,v_{n-1})$ with $n\ge3$, the fill is
+\begin{equation}
+  \mathcal F = \{(v_0,v_i,v_{i+1}) : i=1,\ldots,n-2\},\qquad \abs{\mathcal F}=n-2,
+  \label{eq:theory:fan}
+\end{equation}
+\src{crates/geometry/src/repair.rs:43}. If the loop is planar and convex (more generally,
+star-shaped with respect to $v_0$), the fan triangles do not overlap and their areas
+(\cref{eq:theory:tri-area}) sum to the polygon's area; otherwise the fill can fold. After filling,
+every former boundary edge $\{v_i,v_{i+1}\}$ and the closing edge $\{v_{n-1},v_0\}$ gain one use,
+so $m(e)$ becomes 2 and the loop disappears from $E_b$; the new internal edges $\{v_0,v_i\}$ for
+$2\le i\le n-2$ are each used twice by the fan itself.
+
+\subsection{Vertex welding tolerance}\index{vertex welding}
+
+\SF{} merges two vertices exactly when the IEEE-754 bit patterns of all three coordinates agree
+\src{crates/geometry/src/stl.rs:206}:
+\begin{equation}
+  \vect v\equiv\vect w \iff \operatorname{bits}(v_k)=\operatorname{bits}(w_k)\ \ \forall k\in\{x,y,z\},
+  \qquad\text{tolerance } \tau = 0.
+  \label{eq:theory:weld}
+\end{equation}
+\emph{Background only:} tolerance-based welding, $\norm{\vect v-\vect w}\le\tau$ with $\tau>0$, is
+common in other tools but is not implemented. Under \cref{eq:theory:weld}, $+0$ and $-0$ are
+different, and $\vect v\neq\vect w$ for any difference in the last bit.
+
+\subsection{Box selection and OpenFOAM words}
+
+Box selection in the plane of axes $(u,v)$ with rectangle $[\vect m,\vect M]$ keeps
+\begin{equation}
+  \mathcal S = \{\,i : m_0\le x_{T_i,u}\le M_0\ \wedge\ m_1\le x_{T_i,v}\le M_1\,\},
+  \label{eq:theory:box-select}
+\end{equation}
+where $\vect x_{T_i}$ is the centroid (\cref{eq:theory:centroid}) \src{crates/geometry/src/patch.rs:30}.
+Patch names written to \OF{} dictionaries must match the word grammar
+\src{crates/meshing/src/case_writer.rs:28}
+\begin{equation}
+  \texttt{[A-Za-z\_][A-Za-z0-9\_]*}.
+  \label{eq:theory:word}
+\end{equation}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:theory:coverage}
+
+\begin{longtable}{@{}p{0.36\linewidth} p{0.36\linewidth} p{0.2\linewidth}@{}}
+\caption{Source files whose mathematics this chapter documents.}\label{tab:theory:coverage}\\
+\toprule
+Source file & Items & Section \\
+\midrule
+\endfirsthead
+\toprule
+Source file & Items & Section \\
+\midrule
+\endhead
+\file{crates/case-writer/src/dict_writer.rs} & \code{write_case} (fvSchemes, fvSolution, turbulenceProperties, inlet $k$) & \cref{sec:theory:rans,sec:theory:keps,sec:theory:simple,sec:theory:inlet} \\
+\file{crates/case-writer/src/wizard_state.rs} & \code{SchemeDefaults}, \code{WizardState} inputs & \cref{sec:theory:rans,sec:theory:inlet} \\
+\file{crates/run-control/src/residual.rs} & \code{PRESSURE_CRITERION}, \code{VELOCITY_CRITERION}, \code{is_converged}, residual-line parsing & \cref{sec:theory:residuals} \\
+\file{crates/run-control/src/session.rs} & exit-code and convergence decision & \cref{sec:theory:residuals} \\
+\file{crates/meshing/src/quality_parser.rs} & \code{parse_checkmesh_output}, limit rule & \cref{sec:theory:mesh-quality} \\
+\file{crates/meshing/src/case_writer.rs} & \code{write_case} (domain box, cell size, levels), \code{is_valid_openfoam_word} & \cref{sec:theory:domain,sec:theory:geometry} \\
+\file{crates/geometry/src/domain.rs} & \code{DomainBox::dimensions}, \code{RefinementBox::around_mesh} & \cref{sec:theory:domain} \\
+\file{crates/geometry/src/mesh.rs} & \code{triangle_centroid}, \code{volume_magnitude} & \cref{sec:theory:geometry} \\
+\file{crates/geometry/src/repair.rs} & \code{volume_change_percent}, \code{close_loop} & \cref{sec:theory:geometry} \\
+\file{crates/geometry/src/watertight.rs} & \code{open_edge_loops} & \cref{sec:theory:geometry} \\
+\file{crates/geometry/src/stl.rs} & vertex welding & \cref{sec:theory:geometry} \\
+\file{crates/geometry/src/patch.rs} & \code{faces_in_box} & \cref{sec:theory:geometry} \\
+\file{crates/app/src/viewport.rs} & \code{flat_normal} & \cref{sec:theory:geometry} \\
+\bottomrule
+\end{longtable}

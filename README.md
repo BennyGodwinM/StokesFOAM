@@ -29,6 +29,9 @@ See `docs/implementation-plan.md` §1 for build-order principles and
 
 ## Documentation
 
+- [StokesFOAM Manual](docs/manual/stokesfoam-manual.pdf) is the complete user, reference,
+  theory and developer manual. Its LaTeX source is in [`docs/manual/`](docs/manual/); see that
+  folder's [README](docs/manual/README.md) to rebuild it.
 - [Architecture](docs/architecture.md)
 - [Design Notes](docs/design-notes.md)
 - [Requirements](docs/requirements/) — TOR requirements baseline (built from the existing

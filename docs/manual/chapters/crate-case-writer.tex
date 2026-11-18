@@ -1,0 +1,767 @@
+\chapter{Crate reference: case-writer}\label{ch:crate-case-writer}
+\index{case-writer crate}
+
+The \crate{case-writer} crate models the Case Setup Wizard's state, validates it, and writes the
+solver dictionaries and initial-condition field files that \cli{simpleFoam} reads. Its source is
+\file{crates/case-writer/} (workspace version 0.1.0, Rust edition 2021).
+
+The equations behind the values it writes (the RANS and $k$--$\varepsilon$ model, SIMPLE
+relaxation, residual control, inlet turbulence) are in \cref{ch:theory}.
+
+% ---------------------------------------------------------------------
+\section{Purpose and position in the pipeline}\label{sec:crate-case-writer:purpose}
+
+\crate{case-writer} backs the Case Setup Wizard (screen S-03). It runs after meshing: it reuses
+the case directory that \code{meshing::case_writer::write_case} created (\cref{ch:crate-meshing}),
+including its \file{system/controlDict}, which this crate does not rewrite. It adds
+\file{system/fvSchemes}, \file{system/fvSolution}, \file{constant/turbulenceProperties} and the
+\file{0/U}, \file{0/p}, \file{0/k} and \file{0/epsilon} field files. \crate{run-control} then
+runs \cli{simpleFoam} on the case.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=7mm and 9mm]
+  \node[sfbox] (geo) {\crate{geometry}\\\code{PatchSet}};
+  \node[sfbox,right=of geo] (mesh) {\crate{meshing}\\controlDict, mesh};
+  \node[sfbox,right=of mesh,line width=1.2pt,fill=sfAccent!10] (cw) {\crate{case-writer}\\WizardState, write\_case};
+  \node[sfbox,right=of cw] (run) {\crate{run-control}\\\cli{simpleFoam}};
+  \node[sfbox,above=of cw] (app) {\crate{app}\\Case Setup Wizard (S-03)};
+  \draw[sfdash] (geo.south) to[bend right=20] node[sfnote,below]{patch names (seed\_patch\_roles)} (cw.south);
+  \draw[sfarrow] (geo) -- (mesh);
+  \draw[sfarrow] (mesh) -- node[sfnote,above]{case dir} (cw);
+  \draw[sfarrow] (cw) -- (run);
+  \draw[sfdash] (app) -- (cw);
+\end{tikzpicture}
+\caption{Position of the case-writer crate (highlighted) in the \SF{} pipeline.}
+\label{fig:crate-case-writer:pipeline}
+\end{figure}
+
+The crate root \src{crates/case-writer/src/lib.rs:1} declares two public modules:
+\code{dict_writer} and \code{wizard_state}. The dictionary content depends only on
+\code{WizardState}, never on \code{TriangleMesh}; the mesh enters only through the patch names
+carried in \code{WizardState::patch_roles}.
+
+% ---------------------------------------------------------------------
+\section{Dependencies and dependents}\label{sec:crate-case-writer:deps}
+
+\begin{tomlcode}
+[package]
+name = "case-writer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+geometry = { path = "../geometry" }
+\end{tomlcode}
+\src{crates/case-writer/Cargo.toml}
+
+The only dependency is \crate{geometry}, for \code{patch::PatchSet} (and \code{patch::Patch} in
+tests). There is no \crate{serde} dependency, so none of this crate's types is serialisable. The
+only dependent is \crate{app} (\file{crates/app/Cargo.toml}): the wizard screen
+\file{screens/case_setup_wizard.rs} uses the \code{wizard_state} types and \file{gui.rs} calls
+\code{dict_writer::write_case} when \ui{Solve} is clicked. \crate{run-control}'s
+\file{residual.rs} mirrors the \code{residualControl} values this crate writes as constants.
+
+% ---------------------------------------------------------------------
+\section{Module wizard\_state}\label{sec:crate-case-writer:state}\index{WizardState}
+
+Source: \file{crates/case-writer/src/wizard_state.rs} (\tor{TOR-03-gpGbgWg}, \tor{TOR-03-tJKl1WO},
+\tor{TOR-03-IKDRVS2}, \tor{TOR-03-sQ3UyPe}, \tor{TOR-03-uvQrkP0}).
+
+\subsection{SolverFamily}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolverFamily {
+    SteadyIncompressibleRans,
+}
+
+impl SolverFamily {
+    pub fn label(&self) -> &'static str
+}
+\end{rustcode}
+\src{crates/case-writer/src/wizard_state.rs:10} \src{crates/case-writer/src/wizard_state.rs:15}
+
+The MVP's single solver family, ``an enum of one''. \code{label()} returns
+\uistr{Steady incompressible RANS (simpleFoam)}. The wireframe also shows ``Transient
+incompressible'' as content only; it is not offered as a choice. \planned{} Further solver
+families (RANS/LES/compressible/multiphase per the project overview).
+
+\subsection{PatchRole}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchRole {
+    Inlet,
+    Outlet,
+    Wall,
+}
+
+impl PatchRole {
+    pub const ALL: [PatchRole; 3] = [PatchRole::Inlet, PatchRole::Outlet, PatchRole::Wall];
+    pub fn label(&self) -> &'static str
+}
+\end{rustcode}
+\src{crates/case-writer/src/wizard_state.rs:25} \src{crates/case-writer/src/wizard_state.rs:32}
+
+Every imported patch must receive one of these roles; the role is the ``required field'' of
+\tor{TOR-03-uvQrkP0}. \code{label()} returns \uistr{Inlet}, \uistr{Outlet} or \uistr{Wall}.
+\code{ALL} lists the roles in that order (used to build the role selector).
+
+\subsection{PatchAssignment}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchAssignment {
+    pub patch_name: String,
+    pub role: Option<PatchRole>,
+}
+\end{rustcode}
+\src{crates/case-writer/src/wizard_state.rs:44}
+One row of the Patch Roles step. \code{role} is \code{None} until the user picks one.
+
+\subsection{SchemeDefaults}\index{scheme defaults}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemeDefaults {
+    pub turbulence_model: String,
+    pub div_scheme: String,
+    pub grad_scheme: String,
+    pub laplacian_scheme: String,
+}
+\end{rustcode}
+\src{crates/case-writer/src/wizard_state.rs:53}
+
+``A small, documented, fixed set of simpleFoam-appropriate schemes --- not a
+scheme-recommendation engine.'' These are written when the user does not override them
+(\tor{TOR-03-IKDRVS2}).
+
+\begin{table}[htbp]
+\centering
+\caption{Values returned by SchemeDefaults::default().}
+\label{tab:crate-case-writer:defaults}
+\small
+\begin{tabularx}{\linewidth}{@{}l l L@{}}
+\toprule
+Field & Default & Written to \\
+\midrule
+\code{turbulence_model} & \code{kEpsilon} & \code{RASModel} in \file{constant/turbulenceProperties} \\
+\code{div_scheme} & \code{Gauss upwind} & \file{fvSchemes}, prefixed with \code{bounded} \\
+\code{grad_scheme} & \code{Gauss linear} & \code{gradSchemes} in \file{fvSchemes} \\
+\code{laplacian_scheme} & \code{Gauss linear corrected} & \code{laplacianSchemes} in \file{fvSchemes} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The strings are inserted into the dictionaries verbatim, without validation.
+
+\subsection{FieldError}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldError {
+    /// What the error is about -- a field name, or a patch name for a missing role.
+    pub location: String,
+    pub message: String,
+}
+\end{rustcode}
+\src{crates/case-writer/src/wizard_state.rs:72}
+\code{location} is a field key (\code{inlet_velocity}), a patch name, or \code{case directory} for
+I/O errors. \code{message} is the user-facing text.
+
+\subsection{WizardState}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WizardState {
+    pub solver_family: Option<SolverFamily>,
+    pub patch_roles: Vec<PatchAssignment>,
+    pub inlet_velocity_mps: Option<f64>,
+    pub turbulence_intensity_percent: Option<f64>,
+    pub schemes: SchemeDefaults,
+}
+\end{rustcode}
+\src{crates/case-writer/src/wizard_state.rs:79}
+
+\begin{description}[style=nextline]
+  \item[\code{solver_family}] Chosen family; \code{None} until chosen. Not validated.
+  \item[\code{patch_roles}] One assignment per patch, in \code{PatchSet} order.
+  \item[\code{inlet_velocity_mps}] Inlet speed $U_\text{in}$ in \si{\metre\per\second}, applied
+    along $+x$.
+  \item[\code{turbulence_intensity_percent}] Inlet turbulence intensity in percent.
+  \item[\code{schemes}] Numerics step values; \code{Default} gives \cref{tab:crate-case-writer:defaults}.
+\end{description}
+
+\begin{table}[htbp]
+\centering
+\caption{WizardState methods.}
+\label{tab:crate-case-writer:methods}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Signature & Behaviour \\
+\midrule
+\code{pub fn seed_patch_roles(&mut self, patches: &PatchSet)} & Replaces \code{patch_roles} with one assignment per patch, name copied, role \code{None}. Previous roles are discarded. \src{crates/case-writer/src/wizard_state.rs:89} \\
+\code{pub fn missing_patch_roles(&self) -> Vec<&PatchAssignment>} & Every assignment whose role is \code{None}, in order. \src{crates/case-writer/src/wizard_state.rs:101} \\
+\code{pub fn validate_boundary_conditions(&self) -> Vec<FieldError>} & One error if any patch has role \code{Inlet} and \code{inlet_velocity_mps} is \code{None}; otherwise empty. \src{crates/case-writer/src/wizard_state.rs:128} \\
+\code{pub fn all_errors(&self) -> Vec<FieldError>} & Missing-role errors (patch order) followed by boundary-condition errors, across every step regardless of which step is shown (\tor{TOR-03-sQ3UyPe}). \src{crates/case-writer/src/wizard_state.rs:141} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Private helpers: \code{missing_patch_role_errors} (one \code{FieldError} per missing role) and
+\code{has_inlet_patch}.
+
+\subsection{Validation rules}\label{sec:crate-case-writer:rules}\index{wizard validation}
+
+\code{all_errors} is the single validation function used both by the wizard's \ui{Solve} button
+(enabled only when it is empty) and by \code{write_case}, so the user-interface gate and the
+writer cannot disagree.
+
+\begin{table}[htbp]
+\centering
+\caption{Wizard validation rules (verbatim messages).}
+\label{tab:crate-case-writer:rules}
+\begin{tabularx}{\linewidth}{@{}l l L l@{}}
+\toprule
+Field & Rule & Error message & \code{location} \\
+\midrule
+\code{patch_roles[i].role} & must be \code{Some} & \uistr{Patch '\{name\}' has no boundary-condition role assigned.} & patch name \\
+\code{inlet_velocity_mps} & required when any role is \code{Inlet} & \uistr{Inlet velocity is required. Enter a value in m/s.} & \code{inlet_velocity} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Not validated: \code{solver_family} (may be \code{None}); the sign, magnitude or finiteness of
+the inlet velocity (zero, negative or NaN pass); \code{turbulence_intensity_percent} (may be
+\code{None}, negative or NaN); the scheme strings; patch-name syntax; duplicate patch names; and
+the presence of at least one inlet, outlet or wall. An empty \code{patch_roles} is valid.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=7mm and 10mm]
+  \node[sfstate] (solve) {\ui{Solve} / \code{write_case}};
+  \node[sfbox,below=of solve] (roles) {missing roles:\\one error per unassigned patch};
+  \node[sfbox,below=of roles] (bc) {inlet present and\\no velocity: one error};
+  \node[sfdec,below=of bc] (empty) {errors\\empty?};
+  \node[sfbox,right=16mm of empty,fill=orange!8] (err) {\code{Err(errors)}\\nothing written};
+  \node[sfbox,below=of empty] (dirs) {create \file{system}, \file{constant}, \file{0}};
+  \node[sfbox,below=of dirs] (files) {write 7 files in order};
+  \node[sfbox,right=16mm of files,fill=orange!8] (ioerr) {\code{Err([case directory: io text])}\\earlier files remain};
+  \node[sfbox,below=of files,fill=green!5] (ok) {\code{Ok(())}};
+  \draw[sfarrow] (solve) -- (roles);
+  \draw[sfarrow] (roles) -- (bc);
+  \draw[sfarrow] (bc) -- (empty);
+  \draw[sfarrow] (empty) -- node[sfnote,above]{no} (err);
+  \draw[sfarrow] (empty) -- node[sfnote,right]{yes} (dirs);
+  \draw[sfarrow] (dirs) -- (files);
+  \draw[sfdash] (dirs.east) -| (ioerr.north);
+  \draw[sfarrow] (files) -- node[sfnote,above]{I/O error} (ioerr);
+  \draw[sfarrow] (files) -- (ok);
+\end{tikzpicture}
+\caption{Wizard validation and case-writing flow.}
+\label{fig:crate-case-writer:flow}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Module dict\_writer}\label{sec:crate-case-writer:writer}\index{dictionary writer}
+
+Source: \file{crates/case-writer/src/dict_writer.rs} (\tor{TOR-03-2PuprqL}, \tor{TOR-03-IKDRVS2}).
+
+\subsection{write\_case}
+
+\begin{rustcode}
+pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldError>>
+\end{rustcode}
+\src{crates/case-writer/src/dict_writer.rs:12}
+
+\begin{algo}[Solver case writing]\label{alg:crate-case-writer:write}
+\begin{enumerate}
+  \item \code{errors = state.all_errors()}. If non-empty, return \code{Err(errors)} before
+    touching the file system.
+  \item Create \file{case_dir/system}, \file{case_dir/constant} and \file{case_dir/0}.
+  \item Write seven files with \code{std::fs::write} (create or overwrite), in order:
+    \begin{enumerate}
+      \item \file{system/fvSchemes},
+      \item \file{system/fvSolution},
+      \item \file{constant/turbulenceProperties},
+      \item \file{0/U}, \file{0/p}, \file{0/k} and \file{0/epsilon}.
+    \end{enumerate}
+  \item Return \code{Ok(())}.
+\end{enumerate}
+\end{algo}
+
+\textbf{Errors.} Validation failures return the \code{FieldError}s from \cref{tab:crate-case-writer:rules}
+and write nothing. Any I/O failure is mapped by the private \code{io_error} to a one-element
+vector with \code{location} \uistr{case directory} and \code{message} equal to the
+\code{std::io::Error} text. I/O failures are not rolled back: files written before the failure
+remain, so ``never a partial case'' holds for validation failures only.
+
+\textbf{Panics.} None. The boundary-entry helper skips an assignment with no role (unreachable
+after validation) instead of panicking.
+
+\dirtree{%
+.1 case\_dir/.
+.2 system/.
+.3 controlDict \textit{(from meshing, not rewritten)}.
+.3 fvSchemes.
+.3 fvSolution.
+.2 constant/.
+.3 turbulenceProperties.
+.2 0/.
+.3 U.
+.3 p.
+.3 k.
+.3 epsilon.
+}
+
+\subsection{Generated files}\label{sec:crate-case-writer:files}
+
+The examples use the unit-test state: patches \code{inlet} (Inlet), \code{outlet} (Outlet) and
+\code{walls} (Wall); $U_\text{in} = \SI{20}{\metre\per\second}$; intensity 5\,\%; default schemes.
+Each file starts with a \code{FoamFile} header whose \code{class} is \code{dictionary},
+\code{volVectorField} or \code{volScalarField} (private \code{foam_file_header},
+\src{crates/case-writer/src/dict_writer.rs:49}).
+
+\paragraph{system/fvSchemes} \src{crates/case-writer/src/dict_writer.rs:55}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      fvSchemes;
+}
+
+ddtSchemes
+{
+    default steadyState;
+}
+
+gradSchemes
+{
+    default Gauss linear;
+}
+
+divSchemes
+{
+    default none;
+    div(phi,U) bounded Gauss upwind;
+    div(phi,k) bounded Gauss upwind;
+    div(phi,epsilon) bounded Gauss upwind;
+}
+
+laplacianSchemes
+{
+    default Gauss linear corrected;
+}
+
+interpolationSchemes
+{
+    default linear;
+}
+
+snGradSchemes
+{
+    default corrected;
+}
+\end{foamcode}
+
+Annotations: \code{steadyState} drops the time derivative (\cref{eq:theory:rans-mom});
+\code{grad_scheme} and \code{laplacian_scheme} go into the \code{default} entries;
+\code{div_scheme} is used for the three convection terms with the \code{bounded} prefix (which
+subtracts $(\nabla\cdot\vect u)\phi$ to keep steady iterations bounded); \code{divSchemes} has
+\code{default none}, so any divergence term not listed has no scheme.
+
+\paragraph{system/fvSolution} \src{crates/case-writer/src/dict_writer.rs:70}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      fvSolution;
+}
+
+solvers
+{
+    p
+    {
+        solver GAMG;
+        tolerance 1e-06;
+        relTol 0.1;
+    }
+    U
+    {
+        solver smoothSolver;
+        tolerance 1e-08;
+        relTol 0.1;
+    }
+}
+
+SIMPLE
+{
+    nNonOrthogonalCorrectors 2;
+    residualControl
+    {
+        p 1e-3;
+        U 1e-4;
+    }
+}
+
+relaxationFactors
+{
+    fields
+    {
+        p 0.3;
+    }
+    equations
+    {
+        U 0.7;
+    }
+}
+\end{foamcode}
+
+Annotations: fixed text, independent of the state. Linear solvers: GAMG for $p$ (absolute
+tolerance $10^{-6}$, relative 0.1) and smoothSolver for $\vect U$ ($10^{-8}$, 0.1). SIMPLE with
+two non-orthogonal correctors; \code{residualControl} $p<10^{-3}$, $\vect U<10^{-4}$
+(\cref{eq:theory:residual-control}); field relaxation $\alpha_p=0.3$, equation relaxation
+$\alpha_U=0.7$ (\cref{eq:theory:relax-field,eq:theory:relax-eqn}). No entries are written for
+$k$ or $\varepsilon$.
+
+\paragraph{constant/turbulenceProperties} \src{crates/case-writer/src/dict_writer.rs:79}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      turbulenceProperties;
+}
+
+simulationType RAS;
+
+RAS
+{
+    RASModel kEpsilon;
+    turbulence on;
+    printCoeffs on;
+}
+\end{foamcode}
+
+\code{RASModel} is \code{schemes.turbulence_model}.
+
+\paragraph{0/U} \src{crates/case-writer/src/dict_writer.rs:102}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volVectorField;
+    object      U;
+}
+
+dimensions [0 1 -1 0 0 0 0];
+internalField uniform (0 0 0);
+
+boundaryField
+{
+    inlet
+    {
+        type fixedValue;
+        value uniform (20 0 0);
+    }
+    outlet
+    {
+        type zeroGradient;
+    }
+    walls
+    {
+        type noSlip;
+    }
+}
+\end{foamcode}
+
+\paragraph{0/p} \src{crates/case-writer/src/dict_writer.rs:117}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    object      p;
+}
+
+dimensions [0 2 -2 0 0 0 0];
+internalField uniform 0;
+
+boundaryField
+{
+    inlet
+    {
+        type zeroGradient;
+    }
+    outlet
+    {
+        type fixedValue;
+        value uniform 0;
+    }
+    walls
+    {
+        type zeroGradient;
+    }
+}
+\end{foamcode}
+
+$p$ is kinematic pressure (pressure divided by density), hence dimensions
+\si{\metre\squared\per\second\squared}.
+
+\paragraph{0/k and 0/epsilon} \src{crates/case-writer/src/dict_writer.rs:129}
+
+Both files are produced by the same function and differ only in \code{object}:
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    object      k;
+}
+
+dimensions [0 2 -2 0 0 0 0];
+internalField uniform 1.5;
+
+boundaryField
+{
+    inlet
+    {
+        type fixedValue;
+        value uniform 1.5;
+    }
+    outlet
+    {
+        type zeroGradient;
+    }
+    walls
+    {
+        type zeroGradient;
+    }
+}
+\end{foamcode}
+
+The value is $k = \tfrac32 (U_\text{in} I)^2$ (\cref{eq:theory:k-inlet}), with
+$I = $ \code{turbulence_intensity_percent}$/100$ and $U_\text{in}$ = \code{inlet_velocity_mps}.
+Here $k = 1.5\times(20\times0.05)^2 = \SI{1.5}{\metre\squared\per\second\squared}$. Numbers use
+\code{f64} \code{Display}.
+
+\textbf{Silent defaults} \src{crates/case-writer/src/dict_writer.rs:130}:
+\begin{itemize}
+  \item \code{turbulence_intensity_percent.unwrap_or(5.0)}: a missing intensity becomes 5\,\%.
+    This is \emph{reachable}: no validation rule covers the intensity, and the wizard screen
+    stores \code{None} whenever the text field does not parse as a number
+    (\file{crates/app/src/screens/case_setup_wizard.rs:168}), so an empty or mistyped intensity
+    is silently written as 5\,\%.
+  \item \code{inlet_velocity_mps.unwrap_or(0.0)}: unreachable for a case that has an Inlet patch,
+    because validation then requires the velocity (\cref{tab:crate-case-writer:rules}). It is
+    reachable only when no patch is an Inlet, where $k=0$ is written; the same default appears in
+    \file{0/U} \src{crates/case-writer/src/dict_writer.rs:103} but no inlet entry uses it.
+\end{itemize}
+
+\textbf{Walls.} Wall patches get \code{zeroGradient} for both $k$ and $\varepsilon$; no wall
+functions (\code{kqRWallFunction}, \code{epsilonWallFunction}) and no \file{0/nut} field with
+\code{nutkWallFunction} are written.
+
+\begin{warningbox}[Known defect: 0/epsilon is a copy of 0/k]
+\code{turbulence_field_text} \src{crates/case-writer/src/dict_writer.rs:129} is called with
+\code{"k"} and with \code{"epsilon"} and produces identical text apart from the \code{object}
+name. As a result \file{0/epsilon} contains:
+\begin{itemize}
+  \item \code{dimensions [0 2 -2 0 0 0 0]} (the dimensions of $k$, \si{\metre\squared\per\second\squared});
+  \item \code{internalField uniform} $k$ and inlet \code{fixedValue} $k$, with
+    $k=\tfrac32(U_\text{in}I)^2$ (1.5 in the example above).
+\end{itemize}
+The dissipation rate $\varepsilon$ has dimensions \si{\metre\squared\per\second\cubed}
+(\code{[0 2 -3 0 0 0 0]}) and would normally be set from
+$\varepsilon = C_\mu^{3/4}k^{3/2}/\ell$ (\cref{eq:theory:eps-inlet}). No code computes
+$\varepsilon$, and no length scale $\ell$ is collected. \OF{} is expected to reject the
+dimension mismatch when it evaluates the $\varepsilon$ equation; this has not been confirmed
+against a real run.
+\end{warningbox}
+
+\begin{warningbox}[Known defect: kOmegaSST has no omega file]
+The wizard's Numerics step offers \code{kEpsilon} and \code{kOmegaSST}
+(\file{crates/app/src/screens/case_setup_wizard.rs:174}). Choosing \code{kOmegaSST} changes only
+the \code{RASModel} line. \code{write_case} still writes \file{0/k} and \file{0/epsilon}, writes no
+\file{0/omega}, and \file{fvSchemes} still lists \code{div(phi,epsilon)} with no
+\code{div(phi,omega)} under \code{default none}. The background relation for $\omega$ is
+\cref{eq:theory:omega-inlet}.
+\end{warningbox}
+
+\begin{table}[htbp]
+\centering
+\caption{Boundary conditions written per role.}
+\label{tab:crate-case-writer:bcs}
+\begin{tabular}{@{}l l l l@{}}
+\toprule
+Role & \file{0/U} & \file{0/p} & \file{0/k}, \file{0/epsilon} \\
+\midrule
+Inlet & \code{fixedValue} $(U_\text{in},0,0)$ & \code{zeroGradient} & \code{fixedValue} $k$ \\
+Outlet & \code{zeroGradient} & \code{fixedValue} 0 & \code{zeroGradient} \\
+Wall & \code{noSlip} & \code{zeroGradient} & \code{zeroGradient} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Each boundary entry is written as the patch name, an opening brace, the role's lines and a
+closing brace, indented by four spaces, in \code{patch_roles} order. Internal fields: $\vect U=0$,
+$p=0$, $k$ (and $\varepsilon$) uniform at the inlet value.
+
+% ---------------------------------------------------------------------
+\section{Error messages}\label{sec:crate-case-writer:errors}
+
+\begin{table}[htbp]
+\centering
+\caption{Messages produced by the case-writer crate.}
+\label{tab:crate-case-writer:errors}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Source & Text (verbatim) \\
+\midrule
+Missing role & \uistr{Patch '\{name\}' has no boundary-condition role assigned.} \\
+Missing inlet velocity & \uistr{Inlet velocity is required. Enter a value in m/s.} \\
+I/O failure & location \uistr{case directory}, message = \code{std::io::Error} text \\
+Labels & \uistr{Steady incompressible RANS (simpleFoam)}, \uistr{Inlet}, \uistr{Outlet}, \uistr{Wall} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Usage example}\label{sec:crate-case-writer:examples}
+
+\begin{rustcode}
+use std::path::Path;
+
+use case_writer::dict_writer::write_case;
+use case_writer::wizard_state::{PatchRole, SolverFamily, WizardState};
+use geometry::patch::PatchSet;
+
+fn set_up(patches: &PatchSet, case_dir: &Path) {
+    let mut state = WizardState::default();
+    state.solver_family = Some(SolverFamily::SteadyIncompressibleRans);
+    state.seed_patch_roles(patches);
+    for a in &mut state.patch_roles {
+        a.role = Some(match a.patch_name.as_str() {
+            "inlet" => PatchRole::Inlet,
+            "outlet" => PatchRole::Outlet,
+            _ => PatchRole::Wall,
+        });
+    }
+    state.inlet_velocity_mps = Some(20.0);
+    state.turbulence_intensity_percent = Some(5.0);
+
+    match write_case(case_dir, &state) {
+        Ok(()) => println!("case ready"),
+        Err(errors) => {
+            for e in errors {
+                eprintln!("{}: {}", e.location, e.message);
+            }
+        }
+    }
+}
+\end{rustcode}
+
+% ---------------------------------------------------------------------
+\section{Tests}\label{sec:crate-case-writer:tests}
+
+Run with \cli{cargo test -p case-writer}. The \code{dict_writer} tests write into unique temporary
+directories (process id plus an atomic counter).
+
+\begin{longtable}{@{}l p{0.42\linewidth} p{0.3\linewidth}@{}}
+\caption{Unit tests of the case-writer crate.}\label{tab:crate-case-writer:tests}\\
+\toprule
+Module & Test & Covers \\
+\midrule
+\endfirsthead
+\toprule
+Module & Test & Covers \\
+\midrule
+\endhead
+wizard\_state & \code{test_missing_patch_role_is_named} & \tor{TOR-03-uvQrkP0}: the unassigned patch is named \\
+wizard\_state & \code{test_inlet_velocity_required_only_when_inlet_patch_exists} & \tor{TOR-03-tJKl1WO}: exact message, only with an inlet \\
+wizard\_state & \code{test_all_errors_includes_earlier_step_problem} & \tor{TOR-03-sQ3UyPe}: earlier-step error reported \\
+wizard\_state & \code{test_scheme_defaults_are_fixed} & \tor{TOR-03-IKDRVS2}: \code{kEpsilon}, \code{Gauss upwind} \\
+dict\_writer & \code{test_write_case_for_steady_incompressible_rans_produces_all_required_files} & \tor{TOR-03-2PuprqL}: 7 files exist, each field names every patch \\
+dict\_writer & \code{test_solve_without_changing_defaults_writes_declared_defaults} & \tor{TOR-03-IKDRVS2}: defaults appear in the files \\
+dict\_writer & \code{test_write_case_rejects_invalid_state_and_writes_nothing} & Invalid state writes nothing \\
+\bottomrule
+\end{longtable}
+
+Not covered: numeric values in the field files, the \file{0/epsilon} content, I/O failure paths,
+and acceptance by a real \cli{simpleFoam} run.
+
+% ---------------------------------------------------------------------
+\section{Known limitations}\label{sec:crate-case-writer:limits}
+
+\begin{itemize}
+  \item \textbf{One solver family and one turbulence-field set}: the turbulence model string is
+    free text (the wizard offers \code{kEpsilon} and \code{kOmegaSST}), but the field files
+    written are always \file{U}, \file{p}, \file{k}, \file{epsilon}; there is no \file{omega}.
+  \item \textbf{0/epsilon holds $k$} with $k$'s value and dimensions (known defect above).
+  \item \textbf{Walls use zeroGradient} for $k$ and $\varepsilon$; no wall functions or \file{nut}.
+  \item \textbf{Silent defaults}: a missing intensity becomes 5\,\% (reachable from the UI), and a
+    missing inlet velocity becomes 0 (reachable only when no patch is an inlet).
+  \item \textbf{Inlet flow is always along $+x$.}
+  \item \textbf{No validation of scheme strings or patch names} in this crate; names are
+    interpolated as barewords (they are validated upstream by \crate{meshing} and the
+    application's project loader).
+  \item \textbf{Non-atomic writes}; I/O failure leaves a partial set of files.
+  \item \textbf{Fixed fvSolution} (no user control of solvers, tolerances or relaxation).
+\end{itemize}
+
+\begin{warningbox}[Files and entries not written]
+Compared with \OF{}'s documented \cli{simpleFoam}/$k$--$\varepsilon$ setup, and unverified
+against a real run: no \file{0/nut} field (wall functions are not set; walls use
+\code{zeroGradient} for $k$ and $\varepsilon$); no viscosity dictionary
+(\file{constant/transportProperties} in v2406, \file{constant/physicalProperties} in
+OpenFOAM 11); no solver entries for $k$ and $\varepsilon$ and no \code{smoother} keyword for
+GAMG or smoothSolver; \code{divSchemes} with \code{default none} lists no viscous-stress
+divergence term; and OpenFOAM 11 reads \file{constant/momentumTransport} rather than
+\file{constant/turbulenceProperties}. Whether a run succeeds is for the validation gate to
+establish.
+\end{warningbox}
+
+\begin{notebox}[Discrepancies with docs/architecture.md]
+\begin{itemize}
+  \item The architecture document and the module comment say \code{write_case} writes ``a
+    complete, solver-ready case'' and ``every file a simpleFoam run needs with no manual edit''.
+    The code writes the seven files listed, with the gaps above and the \file{0/epsilon} issue.
+  \item ``Never a partial case (validates first)'' is true for validation failures; an I/O
+    failure mid-way can leave a partial case.
+\end{itemize}
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:crate-case-writer:coverage}
+
+\begin{longtable}{@{}p{0.3\linewidth} p{0.42\linewidth} p{0.2\linewidth}@{}}
+\caption{Coverage of the case-writer crate: every source file and pub item.}\label{tab:crate-case-writer:coverage}\\
+\toprule
+Source file & Pub items & Section \\
+\midrule
+\endfirsthead
+\toprule
+Source file & Pub items & Section \\
+\midrule
+\endhead
+\file{Cargo.toml} & dependencies & \cref{sec:crate-case-writer:deps} \\
+\file{src/lib.rs} & \code{mod dict_writer}, \code{mod wizard_state} & \cref{sec:crate-case-writer:purpose} \\
+\file{src/wizard_state.rs} & \code{SolverFamily} (\code{SteadyIncompressibleRans}), \code{SolverFamily::label}, \code{PatchRole} (\code{Inlet}, \code{Outlet}, \code{Wall}), \code{PatchRole::ALL}, \code{PatchRole::label}, \code{PatchAssignment} (\code{patch_name}, \code{role}), \code{SchemeDefaults} (\code{turbulence_model}, \code{div_scheme}, \code{grad_scheme}, \code{laplacian_scheme}), \code{SchemeDefaults::default}, \code{FieldError} (\code{location}, \code{message}), \code{WizardState} (\code{solver_family}, \code{patch_roles}, \code{inlet_velocity_mps}, \code{turbulence_intensity_percent}, \code{schemes}), \code{WizardState::seed_patch_roles}, \code{WizardState::missing_patch_roles}, \code{WizardState::validate_boundary_conditions}, \code{WizardState::all_errors} & \cref{sec:crate-case-writer:state} \\
+\file{src/dict_writer.rs} & \code{write_case} & \cref{sec:crate-case-writer:writer} \\
+\bottomrule
+\end{longtable}

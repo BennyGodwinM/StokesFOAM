@@ -1,0 +1,458 @@
+\chapter{Troubleshooting}\label{ch:troubleshooting}
+\index{troubleshooting}
+
+This chapter first lists every user-facing message in \SF{} 0.1.0, quoted exactly, with where
+it appears, what causes it, and what to do. It then covers WSL2 and \OF{} setup problems, where
+the logs are, how to recover a project by hand, and leftover lock files.
+
+An on-screen error banner has three parts: a red \emph{problem} line, a \emph{next action}
+line, and one button. In the table below, the two lines are separated by ``/'' and the button
+label is shown in brackets.
+
+% ---------------------------------------------------------------------
+\section{Error message catalogue}\label{sec:troubleshooting:catalogue}
+
+{\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.31\textwidth}>{\raggedright\arraybackslash}p{0.13\textwidth}>{\raggedright\arraybackslash}p{0.25\textwidth}>{\raggedright\arraybackslash}p{0.27\textwidth}@{}}
+\caption{User-facing messages, by screen.}\label{tab:troubleshooting:catalogue}\\
+\toprule
+Message (verbatim) & Where & Cause & What to do \\
+\midrule
+\endfirsthead
+\toprule
+Message (verbatim) & Where & Cause & What to do \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\multicolumn{4}{@{}l}{\textbf{Projects (Geometry tab)}}\\
+\uistr{Enter a project name.} & New Project dialog, under the name & The name is empty or only
+  spaces. & Type a name. \\
+\uistr{Project names cannot contain \textbackslash{} / : * ? " < > | or end with a period.
+  Remove those characters.} & New Project dialog & The name has a reserved Windows file-name
+  character, a control character, or a trailing period. & Remove those characters. \\
+\uistr{Could not create the project file (\textit{OS error}). Choose a different name.} &
+  New Project dialog & Writing \file{<name>.stokesfoam.json} in \file{Documents} failed, for
+  example because of permissions, Controlled Folder Access, or a full disk. & Check that
+  \file{Documents} is writable, or try another name. \\
+\uistr{Could not open this project: the file is invalid.} / \uistr{\textit{problem} Choose a
+  different file.} [\ui{Retry}] & Geometry, Error state & \ui{Open Project\ldots} read a file
+  that failed its safety checks. The possible \textit{problem} texts are listed in
+  \cref{tab:troubleshooting:problems}. & Choose another file, or restore one from the recovery
+  files (\cref{sec:troubleshooting:recovery}). \ui{Retry} opens the \emph{Import Geometry}
+  dialog, not Open Project. Press \kbd{Esc} there, then click \ui{Open Project\ldots}. \\
+(no message) & \ui{Open Project\ldots} & The file name does not end in
+  \file{.stokesfoam.json}, or the file is not valid JSON. & Use the real project file. Rename a
+  copied file so it ends in \file{.stokesfoam.json}. \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Geometry Workspace (S-01)}}\\
+\uistr{Could not import this file: unsupported format.} / \uistr{Choose an STL file.}
+  [\ui{Retry}] & Geometry, Error & The extension is not \file{.stl} (for example STEP/STP).
+  STEP import is \planned. & Export STL from your CAD tool. \ui{Retry} reopens the file
+  dialog. \\
+\uistr{Could not import this file: the STL data is unreadable (\textit{detail}).} /
+  \uistr{Choose a valid STL file.} [\ui{Retry}] & Geometry, Error & The parser rejected the
+  file. The possible \textit{detail} texts are listed in \cref{tab:troubleshooting:stl}. &
+  Re-export the STL, preferably as binary. Check that the file is complete. \\
+\uistr{Could not import this file: the import stopped unexpectedly.} / \uistr{Try the import
+  again.} [\ui{Retry}] & Geometry, Error & The background import thread ended without a
+  result, for example on an internal crash or out of memory. & Retry. If it repeats, check the
+  console log and the STL's size. \\
+\uistr{Could not repair this mesh: the repair stopped unexpectedly.} / \uistr{Re-import the
+  file and try repairing again.} [\ui{Retry}] & Geometry, Error & The background repair thread
+  ended without a result. & \ui{Retry} reopens the import dialog. Re-import and repair again. \\
+\uistr{WSL2 distribution 'Ubuntu' was not found.} / \uistr{Open Settings > OpenFOAM to choose
+  a distribution.} [\ui{Open Settings > OpenFOAM}] & Geometry, Error (debug builds only) &
+  Produced on purpose by \ui{Simulate WSL2 error (debug)}. & Demonstration only. The button
+  does nothing, because the Settings dialog does not exist yet. Switch tabs or import a file to
+  leave this state. \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Mesh Workspace (S-02)}}\\
+\uistr{Could not start meshing: the case files could not be written.} / \uistr{\textit{detail}
+  Check the project folder is writable and try again.} [\ui{Retry}] & Mesh, Error & Writing the
+  case into \texttt{\%TEMP\%\textbackslash{}stokesfoam-case} failed. The most common
+  \textit{detail} is \uistr{patch name '\textit{x}' is not a valid OpenFOAM word (letters,
+  digits, underscore; must not start with a digit)}. & For a bad patch name, undo it
+  (\kbd{Ctrl+Z}) or re-import, and rename with letters, digits and underscores only. The
+  ``project folder'' advice does not apply then. Otherwise check that \%TEMP\% is writable. \\
+\uistr{Mesh generation failed: \textit{blockMesh / snappyHexMesh / checkMesh} exited with an
+  error.} / \uistr{See the log for the failing stage.} [\ui{View log}] & Mesh, Error & That
+  stage could not be started, or it exited non-zero. A missing WSL distribution, \OF{} not on
+  PATH, or a case-path problem all appear as a \cli{blockMesh} failure. & Click \ui{View log}
+  and read the output from the stage marker onwards. See \cref{sec:troubleshooting:wsl}. An
+  empty log after the marker means \cli{wsl.exe} itself could not be started. \\
+\uistr{Mesh generation failed: the run stopped unexpectedly.} / \uistr{Try meshing again.}
+  [\ui{Retry}] & Mesh, Error & The meshing thread ended without a result. & Retry. Check the
+  console log. \\
+\uistr{Mesh generation failed.} / \uistr{Try again.} [\ui{Retry}] & Mesh, Error & A fallback
+  for an Error state with no stored message. It is not expected in practice. & Retry. \\
+\uistr{Enter a one-line justification before overriding.} & Override dialog, under the field &
+  \ui{Override and Solve} was clicked with an empty justification. & Type a reason. \\
+(dialog stays open, no message) & Override dialog & The change-history file could not be
+  written. & Check that \file{Documents} (or \%TEMP\% with no project open) is writable. \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Case Setup Wizard (S-03)}}\\
+\uistr{Inlet velocity is required. Enter a value in m/s.} & Boundary Conditions step, under
+  the velocity field & A patch is an Inlet and the velocity is empty or not a number. & Enter a
+  number. See the typing tip in \cref{sec:user-case-setup:bc}. \\
+\uistr{Patch '\textit{name}' has no boundary-condition role assigned.} & Patch Roles step
+  (\emph{not displayed} in this build) & A patch's role is still \uistr{---}. The only symptom
+  is that \ui{Next} does nothing and \ui{Solve} stays disabled. & Give every patch a role. \\
+\uistr{Could not write the case. Check the project folder is writable and try again.}
+  [\ui{Retry}] & Case Setup, Error & Writing \file{system/}, \file{constant/} or \file{0/}
+  failed. & Check that \%TEMP\% is writable, and that no editor has a case file locked.
+  \ui{Retry} returns to Review. Click \ui{Solve} again. \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Run \& Monitoring (S-04)}}\\
+\uistr{The solver process stopped unexpectedly: WSL2 distribution became unreachable.} /
+  \uistr{Open Settings > OpenFOAM to check the distribution.} [\ui{Retry}] & Run, Error &
+  \emph{Any} run failure: \cli{wsl.exe} could not start, the case path was rejected (next row),
+  waiting failed, or \cli{simpleFoam} exited non-zero. The cause may be a missing distribution,
+  \OF{} not on PATH, a dictionary error, divergence, or a case-path problem. The wording is
+  the same for every cause. & Open the run log (Run History, or
+  \file{run-<N>-<PID>.log} in the case folder) and see \cref{sec:troubleshooting:wsl}. If
+  there is no new Run History row, the process never started. \ui{Retry} returns to Empty. \\
+\uistr{case path '\textit{path}' contains characters that are not safe to pass to the WSL2
+  distribution; rename the project folder and try again.} & Not shown on screen. It produces
+  the banner above, with no history row. & The case path contains one of
+  \code{; & | $ ` " ' < >} or a newline. The case path is
+  \texttt{\%TEMP\%\textbackslash{}stokesfoam-case}, so a user name with an apostrophe is a
+  typical trigger. & Renaming the project does not help. Point \code{TMP} and \code{TEMP} at a
+  plain folder before launching (\cref{sec:troubleshooting:path}). \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Post-Processing (S-05)}}\\
+\uistr{Could not read the result fields: the time directory is incomplete.} / \uistr{Wait for
+  the run to finish writing, then retry.} [\ui{Retry}] & Post-Processing, Error & The newest
+  time directory has no \file{U}/\file{p}/\file{k}/\file{epsilon}, a field is truncated, binary
+  or compressed, or \file{constant/polyMesh} is missing or unreadable. & Wait for the write to
+  finish and click \ui{Retry}. Otherwise make sure the newest time directory is a solver
+  output written in ASCII (see \cref{sec:troubleshooting:snappy}). \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Recovery}}\\
+\uistr{Recovery was incomplete.} / \uistr{\textit{reason}} [\ui{Dismiss}] & Geometry, after
+  \ui{Recover} & Some or all of the autosave could not be used. The possible \textit{reason}
+  texts are listed in \cref{tab:troubleshooting:recovery}. & Check what was restored. Use the
+  manual procedure in \cref{sec:troubleshooting:recovery} if needed. \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Placeholders (not errors)}}\\
+\uistr{3D viewport (no GPU render state)} & Mesh / Post viewport & No \code{wgpu} renderer is
+  available, for example over Remote Desktop or with an old GPU driver. & Update the GPU
+  driver and run \SF{} locally. \\
+\uistr{This workflow area is built by a later epic.} & History \& Trust & This tab is not
+  built yet. & --- \\
+\midrule
+\multicolumn{4}{@{}l}{\textbf{Command line (stderr unless noted)}}\\
+\code{Error: sweep file not found. Check the path and try again.} & \cli{run-script}, exit 2 &
+  The sweep file is missing or unreadable. & Fix the path. \\
+\code{Error: sweep file is invalid: <toml error>} & \cli{run-script}, exit 2 & A TOML syntax
+  error, or a missing \code{base_case}, \code{concurrency} or \code{combinations}. & Fix the
+  file (\cref{sec:user-run:headless}). \\
+\code{Error: concurrency must be at least 1} & \cli{run-script}, exit 2 &
+  \code{concurrency = 0}. & Set it to 1 or more. \\
+\code{Error: could not generate case variants: <e>. Check the base case path and try again.}
+  & \cli{run-script}, exit 1 & The base case could not be copied. & Check \code{base_case}. \\
+\code{case-NNNN: failed} (stdout) & \cli{run-script}, exit 0 & That case did not start, or
+  ended neither Converged nor Finished. & Read \file{case-NNNN/run.log}. \\
+\code{Try 'stokesfoam --help' for usage.} & any invocation, exit 2 & An unknown flag or a
+  missing argument. & Run \cli{stokesfoam --help}. \\
+\end{longtable}
+}
+
+\begin{table}[htbp]
+\centering\small
+\caption{The \textit{problem} texts in ``Could not open this project'' and in recovery
+reasons.}
+\label{tab:troubleshooting:problems}
+\begin{tabularx}{\textwidth}{@{}L@{}}
+\toprule
+\textit{problem} (verbatim) \\
+\midrule
+either of the two project-name messages above \\
+\uistr{patch name '\textit{x}' is not a valid name (letters, digits, underscore; must not start with a digit)} \\
+\uistr{the imported mesh contains a non-finite vertex coordinate} \\
+\uistr{the imported mesh has a triangle referencing vertex \textit{i}, but only \textit{n} vertices exist} \\
+\uistr{patch '\textit{x}' references face \textit{i}, but the mesh has only \textit{n} triangles} \\
+\uistr{patches are recorded but no mesh was imported} \\
+\uistr{a refinement box contains a non-finite value} \\
+\uistr{the domain box contains a non-finite value} \\
+\uistr{mesh check '\textit{name}' has a non-finite measured value} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering\small
+\caption{The \textit{detail} texts in ``the STL data is unreadable''.}
+\label{tab:troubleshooting:stl}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+\textit{detail} (verbatim) & Meaning \\
+\midrule
+\uistr{I/O error: \textit{OS error}} & The file could not be read (permissions, or it is open
+  elsewhere). \\
+\uistr{malformed STL: no triangles found in binary STL} & The binary header declares 0
+  triangles. \\
+\uistr{malformed STL: triangle count too large for this file's size} & The header's triangle
+  count is not plausible. \\
+\uistr{malformed STL: triangle count does not fit in the file's remaining bytes} & The file is
+  truncated. \\
+\uistr{malformed STL: bad vertex coordinate: \textit{s}} & An ASCII vertex has a coordinate
+  that is not a number. \\
+\uistr{malformed STL: vertex line did not have 3 coordinates: \textit{line}} & An ASCII
+  \code{vertex} line is incomplete. \\
+\uistr{malformed STL: facet had \textit{n} vertices, expected 3} & A facet is not a
+  triangle. \\
+\uistr{malformed STL: no triangles found in ASCII STL} & The file is empty or not an STL. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering\small
+\caption{The \textit{reason} texts after ``Recovery was incomplete.''}
+\label{tab:troubleshooting:recovery}
+\begin{tabularx}{\textwidth}{@{}L@{}}
+\toprule
+\textit{reason} (verbatim) \\
+\midrule
+\uistr{no autosave segment was found to recover from} \\
+\uistr{the most recent autosave (the A segment) could not be read; recovered from the B segment instead} (or with A and B swapped) \\
+\uistr{neither autosave segment could be read; nothing was recovered} \\
+\uistr{the recovered state was rejected: \textit{problem}} \\
+\uistr{\textit{earlier reason}; the other segment was also rejected: \textit{problem}} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{notebox}[Messages that point to a missing dialog]
+Three messages mention \menu{Settings > OpenFOAM}. That dialog is \planned. Until it exists,
+the distribution is always \uistr{Ubuntu} (\cref{sec:troubleshooting:distro}).
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{WSL2 and OpenFOAM problems}\label{sec:troubleshooting:wsl}
+\index{WSL2}
+
+\subsection{How \SF{} calls OpenFOAM}\label{sec:troubleshooting:invocation}
+Every \OF{} tool is started like this:
+\begin{textcode}
+wsl.exe -d Ubuntu <program> -case <case folder as a Windows path>
+\end{textcode}
+\code{<program>} is \cli{blockMesh}, \cli{snappyHexMesh}, \cli{checkMesh} or
+\cli{simpleFoam}. Each argument is passed separately, never as one shell string. \SF{} does
+\emph{not} source an \OF{} \file{bashrc}, does \emph{not} translate the path to
+\file{/mnt/c/...}, and cannot choose another distribution. Standard output and standard error
+are captured line by line. To reproduce exactly what \SF{} sees, run the same command in
+PowerShell:
+\begin{pscode}
+wsl.exe -d Ubuntu blockMesh -help
+\end{pscode}
+
+\subsection{Distribution not found}\label{sec:troubleshooting:distro}
+\textbf{Symptoms:} Mesh shows \uistr{Mesh generation failed: blockMesh exited with an
+error.}, and \ui{View log} contains a WSL message saying there is no distribution with that
+name. Run shows the ``stopped unexpectedly'' banner.
+
+\textbf{Check:}
+\begin{pscode}
+wsl -l -v
+\end{pscode}
+A distribution named exactly \code{Ubuntu} must be listed, with \code{VERSION 2}.
+
+\textbf{Fix:} install it with \cli{wsl --install -d Ubuntu}. If your \OF{} lives in a
+distribution with another name, such as \code{Ubuntu-22.04}, you can copy it under the name
+\code{Ubuntu}. The copy is independent of the original, and the default user may become
+\code{root}:
+\begin{pscode}
+wsl --export Ubuntu-22.04 C:\wsl\ubuntu.tar
+wsl --import Ubuntu C:\wsl\Ubuntu C:\wsl\ubuntu.tar --version 2
+\end{pscode}
+
+\subsection{\texorpdfstring{``command not found'': OpenFOAM is not on the non-interactive PATH}{OpenFOAM is not on the non-interactive PATH}}\label{sec:troubleshooting:path-of}
+\index{PATH}
+\textbf{Symptoms:} \ui{View log} shows \code{blockMesh: command not found}, or a similar
+message from the distribution's shell. Run fails the same way for \cli{simpleFoam}.
+
+\textbf{Cause:} \cli{wsl.exe <program>} runs the program non-interactively. Lines that load
+\OF{} from \file{~/.bashrc} (for example \code{source /usr/lib/openfoam/openfoam2406/etc/bashrc})
+are normally not run in that mode, because Ubuntu's \file{.bashrc} returns early for
+non-interactive shells. The tools therefore work in your terminal but not from \SF.
+
+\textbf{Check:}
+\begin{pscode}
+wsl.exe -d Ubuntu which blockMesh simpleFoam
+\end{pscode}
+This must print two paths.
+
+\textbf{Fix:} install small wrapper commands in \file{/usr/local/bin}, which is on the default
+non-interactive PATH. Each wrapper loads the \OF{} environment and then runs the real tool.
+Inside Ubuntu:
+\begin{bashcode}
+sudo tee /usr/local/bin/of-wrap >/dev/null <<'EOF'
+#!/bin/bash
+# Pick the line for your installation:
+source /usr/lib/openfoam/openfoam2406/etc/bashrc      # OpenFOAM v2406 (openfoam.com)
+# source /opt/openfoam11/etc/bashrc                   # OpenFOAM 11 (openfoam.org)
+exec "$FOAM_APPBIN/$(basename "$0")" "$@"
+EOF
+sudo chmod +x /usr/local/bin/of-wrap
+for t in blockMesh snappyHexMesh checkMesh simpleFoam; do
+  sudo ln -sf /usr/local/bin/of-wrap /usr/local/bin/$t
+done
+\end{bashcode}
+Then run the PowerShell check again.
+
+\subsection{OpenFOAM cannot find the case (Windows path)}\label{sec:troubleshooting:winpath}
+\begin{warningbox}[Known limitation, pending real-WSL2 validation]
+\SF{} passes the case folder to \cli{-case} as a raw Windows path, such as
+\texttt{C:\textbackslash{}Users\textbackslash{}<you>\textbackslash{}AppData\textbackslash{}Local\textbackslash{}Temp\textbackslash{}stokesfoam-case}.
+Linux tools inside WSL do not understand drive letters. Depending on how WSL hands the
+arguments to the shell, the backslashes may also be dropped. The tool then stops with a
+message that it cannot find the case or its \file{system/controlDict}, and \SF{} reports a
+\cli{blockMesh} failure or the ``stopped unexpectedly'' banner.
+
+This is not something you can fix in settings. Path translation is part of the planned
+validation of the real WSL2 backend. Until then, use the terminal route in
+\cref{sec:tutorial:terminal}: run the tools yourself from
+\file{/mnt/c/Users/<you>/AppData/Local/Temp/stokesfoam-case}, then read the results on the
+\ui{Post-Processing} tab, which reads straight from disk.
+\end{warningbox}
+
+\subsection{Case path rejected}\label{sec:troubleshooting:path}
+If the Windows temporary-folder path contains \code{; & | $ ` " ' < >} or a newline, every run
+is refused before it starts (\cref{tab:troubleshooting:catalogue}). Start \SF{} with a plain
+temporary folder:
+\begin{pscode}
+New-Item -ItemType Directory -Force C:\sftemp | Out-Null
+$env:TMP = 'C:\sftemp'; $env:TEMP = 'C:\sftemp'
+.\stokesfoam.exe
+\end{pscode}
+The case folder then becomes \texttt{C:\textbackslash{}sftemp\textbackslash{}stokesfoam-case}.
+
+\subsection{Post-Processing errors right after meshing}\label{sec:troubleshooting:snappy}
+\cli{snappyHexMesh} is run without \cli{-overwrite}. Real \OF{} then writes the snapped mesh
+into new numbered time directories (for example \file{1/polyMesh}, \file{2/polyMesh}) instead of
+\file{constant/polyMesh}. Post-Processing treats any time directory above 0 as a finished run,
+so it may show ``the time directory is incomplete''. Later, \cli{simpleFoam} with
+\code{startFrom latestTime} would start from that mesh-only directory. In the terminal route,
+use \cli{snappyHexMesh -overwrite}.
+
+\subsection{Disk use}
+\file{controlDict} sets \code{writeInterval 1} with \code{writeControl timeStep}, so
+\cli{simpleFoam} writes a time directory on \emph{every} iteration, up to \code{endTime 1000}.
+Large meshes can fill the disk. Delete old time directories from
+\texttt{\%TEMP\%\textbackslash{}stokesfoam-case} between runs, or raise \code{writeInterval} by
+hand.
+
+\subsection{Mesh table empty, Case Setup unlocked anyway}
+The quality parser expects lines shaped like \code{Skewness: 1.2 (limit 4)}
+(\cref{sec:user-mesh:checks}). If \cli{checkMesh}'s real output does not match, the table has no
+rows, and the gate opens. Read \cli{checkMesh}'s own summary in the mesh log before going on.
+
+% ---------------------------------------------------------------------
+\section{Logs}\label{sec:troubleshooting:logs}
+\index{log}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Where \SF{} writes logs.}
+\label{tab:troubleshooting:logs}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+Log & Location and how to read it \\
+\midrule
+Application log & Standard error (the console window). It is not written to a file. The
+  in-app \ui{Log} panel is a placeholder. \\
+Mesh log & \file{mesh-run.log} in the case folder. It is written, and opened in Notepad, when
+  you click \ui{View log}. It starts at the failing stage's marker line. \\
+Solver logs & \file{run-<N>-<PID>.log} in the case folder, one per finished interactive run.
+  Click the run id in Run History to open it. \\
+Sweep logs & \file{case-NNNN/run.log} in each sweep variant. \\
+Change history & \file{<project>.history.jsonl} (one JSON line per mesh override). \\
+Run history & \file{<project>.runs.json} (a JSON array of run records). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Each application log line starts with its level (\code{DEBUG}, \code{INFO}, \code{WARN} or
+\code{ERROR}), followed by the message, with no timestamp or colour codes. The first line is
+always:
+\begin{textcode}
+INFO StokesFOAM v0.1.0 starting
+\end{textcode}
+To save the log to a file and turn on debug output:
+\begin{pscode}
+$env:RUST_LOG = 'debug'
+.\stokesfoam.exe 2> stokesfoam.log
+\end{pscode}
+In this build, the application writes little beyond the startup line. Most diagnostic detail
+is in the mesh and solver logs.
+
+% ---------------------------------------------------------------------
+\section{Recovering after a crash}\label{sec:troubleshooting:recovery}
+\index{crash recovery}
+
+In this build the \uistr{Recover Project?} dialog does not open by itself
+(\cref{sec:user-reliability:recovery}). After a crash:
+\begin{enumerate}
+  \item Start \SF{} and click \ui{Open Project\ldots}. Choose
+        \file{Documents\<name>.stokesfoam.json}. Every change was saved as you made it, so this
+        is normally everything.
+  \item If that file is damaged, or the open fails, recover from an autosave. Pick the newer
+        valid recovery file and give it a project-file name:
+\begin{pscode}
+cd $HOME\Documents
+Get-ChildItem Wing.recovery-*.json | Sort-Object LastWriteTime -Descending
+Copy-Item Wing.recovery-a.json Wing-recovered.stokesfoam.json
+\end{pscode}
+        Then open \file{Wing-recovered.stokesfoam.json} with \ui{Open Project\ldots}. Recovery
+        files hold the same data as the project file. They are at most \SI{30}{s} older than
+        the last change.
+  \item Case Setup entries and run state are not stored in either file. Re-enter them in the
+        wizard. The case dictionaries already written in
+        \texttt{\%TEMP\%\textbackslash{}stokesfoam-case} are still there.
+\end{enumerate}
+
+% ---------------------------------------------------------------------
+\section{Stale lock and temporary files}\label{sec:troubleshooting:locks}
+\index{lock file}
+
+\begin{description}
+  \item[\file{<name>.stokesfoam.json.lock}] An empty file, written when a project is opened or
+    created and removed on a clean exit. If it is still there after a crash, it is harmless in
+    this build. It does not block opening the project, and nothing reads it at launch. You can
+    delete it whenever \SF{} is not running.
+  \item[\file{*.tmp}] For example \file{<name>.stokesfoam.json.tmp}. These are left over from an
+    atomic save interrupted between write and rename. The real file is intact. Delete the
+    \file{.tmp} file.
+  \item[\SF{} will not start] A second launch exits silently if another instance holds the
+    single-instance lock. If no window appears, a hung \file{stokesfoam.exe} may still be
+    running. End it in Task Manager and launch again.
+\end{description}
+
+\src{crates/wsl2-bridge/src/lib.rs:67}\quad \src{crates/meshing/src/runner.rs:73}\quad
+\src{crates/run-control/src/session.rs:11}\quad \src{crates/app/src/logging.rs}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:troubleshooting:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/widgets/error_banner.rs} & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/app/src/gui.rs} (banners, open/recover paths) & \cref{sec:troubleshooting:catalogue,sec:troubleshooting:recovery} \\
+\file{crates/app/src/project.rs}, \file{project_state.rs} & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/app/src/screens/*.rs} (all five screens) & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/app/src/cli.rs}, \file{crates/run-control/src/sweep.rs} & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/app/src/logging.rs} & \cref{sec:troubleshooting:logs} \\
+\file{crates/geometry/src/stl.rs} & \cref{tab:troubleshooting:stl} \\
+\file{crates/meshing/src/case_writer.rs}, \file{runner.rs}, \file{quality_parser.rs} & \cref{sec:troubleshooting:catalogue,sec:troubleshooting:snappy} \\
+\file{crates/run-control/src/session.rs} & \cref{sec:troubleshooting:path,sec:troubleshooting:catalogue} \\
+\file{crates/wsl2-bridge/src/lib.rs} & \cref{sec:troubleshooting:invocation,sec:troubleshooting:distro,sec:troubleshooting:path-of,sec:troubleshooting:winpath} \\
+\file{crates/project-store/src/autosave.rs}, \file{lock.rs}, \file{atomic_write.rs} & \cref{sec:troubleshooting:recovery,sec:troubleshooting:locks} \\
+\file{crates/post-processing/src/field_reader.rs}, \file{poly_mesh.rs} & \cref{sec:troubleshooting:catalogue} \\
+\file{crates/project-store/src/run_lock.rs} & Not user-facing: \uistr{this run is locked} is not reachable from the UI in this build. \\
+\bottomrule
+\end{tabularx}

@@ -1,0 +1,246 @@
+\chapter{Case Setup Wizard (S-03)}\label{ch:user-case-setup}
+\index{Case Setup Wizard}
+
+The Case Setup Wizard turns your meshed geometry into a solver-ready \cli{simpleFoam} case
+without any hand-editing of dictionaries. It has four steps: \ui{Patch Roles},
+\ui{Boundary Conditions}, \ui{Numerics} and \ui{Review}. The page heading is
+\uistr{Case Setup}. The tab is enabled only once the mesh gate is open
+(\cref{sec:user-interface:workflow-bar}).
+
+% ---------------------------------------------------------------------
+\section{Screen states}\label{sec:user-case-setup:states}
+
+This screen has no Loading state, because writing the case is synchronous.
+
+\begin{table}[htbp]
+\centering
+\caption{Case Setup Wizard states and their visible text.}
+\label{tab:user-case-setup:states}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+State & What you see \\
+\midrule
+Empty & \uistr{Choose a solver family to begin.}, a drop-down showing
+  \uistr{Steady incompressible RANS (simpleFoam)}, and \ui{Start}. Choosing the family from the
+  drop-down, or clicking \ui{Start}, begins the wizard. \\
+Populated & A step line \uistr{Step \textit{i} of 4 $\cdot$ \textit{step name} $\cdot$ Steady
+  incompressible RANS (simpleFoam)}, the step's fields, and \ui{Back}/\ui{Next} (or \ui{Solve}
+  on Review). After a successful Solve it shows only
+  \uistr{Case written --- no manual dictionary edit required.} \\
+Error & In red: \uistr{Could not write the case. Check the project folder is writable and try
+  again.} The \ui{Retry} button returns to the wizard so you can click \ui{Solve} again. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=8mm and 9mm,font=\small]
+  \node[sfstate] (empty) {Empty};
+  \node[sfbox,right=of empty] (s1) {1 Patch Roles};
+  \node[sfbox,right=of s1] (s2) {2 Boundary\\Conditions};
+  \node[sfbox,right=of s2] (s3) {3 Numerics};
+  \node[sfbox,right=of s3] (s4) {4 Review};
+  \node[sfstate,below=14mm of s4] (done) {Case written};
+  \node[sfstate,below=14mm of s2] (err) {Error};
+  \draw[sfarrow] (empty) -- node[above,sfnote]{\ui{Start}} (s1);
+  \draw[sfarrow] (s1) -- node[above,sfnote]{\ui{Next}} (s2);
+  \draw[sfarrow] (s2) -- node[above,sfnote]{\ui{Next}} (s3);
+  \draw[sfarrow] (s3) -- node[above,sfnote]{\ui{Next}} (s4);
+  \draw[sfarrow] (s4) -- node[right,sfnote]{\ui{Solve} OK} (done);
+  \draw[sfarrow] (s4.south west) -- node[above,sfnote,sloped]{write failed} (err.east);
+  \draw[sfdash] (err.south east) to[bend right=30] node[below,sfnote]{\ui{Retry}} (s4.south);
+\end{tikzpicture}
+\caption{The wizard's steps and states. \ui{Back} moves one step left from any step after the
+first. \ui{Retry} returns to the step you were on when \ui{Solve} failed (Review).}
+\label{fig:user-case-setup:steps}
+\end{figure}
+
+\begin{notebox}
+Wizard entries are not part of the project file and not part of the undo history
+(\cref{tab:user-interface:saved}). They are lost when \SF{} closes. After a successful Solve,
+the wizard cannot be reopened in the same session. To change a value, restart \SF{} or edit the
+written dictionary by hand.
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Step 1: Patch Roles}\label{sec:user-case-setup:roles}
+\index{patch!role}
+
+The step shows a table with the columns \uistr{Patch} and \uistr{Role}, with one row for every
+patch you named on the Geometry tab. Each role starts as \uistr{---} (unset). Choose
+\uistr{Inlet}, \uistr{Outlet} or \uistr{Wall}.
+
+\ui{Next} is blocked while any patch has no role. The internal message is
+\uistr{Patch '\textit{name}' has no boundary-condition role assigned.}, but this build does not
+draw it on the Patch Roles step. The only visible sign is that \ui{Next} does nothing. Assign a
+role to every row and click \ui{Next} again. If you named no patches, the table is empty and
+\ui{Next} always proceeds.
+
+% ---------------------------------------------------------------------
+\section{Step 2: Boundary Conditions}\label{sec:user-case-setup:bc}
+
+\begin{table}[htbp]
+\centering
+\caption{Boundary Conditions fields.}
+\label{tab:user-case-setup:bc}
+\begin{tabularx}{\textwidth}{@{}llL@{}}
+\toprule
+Field label & Default & Rules \\
+\midrule
+\uistr{Inlet velocity (m/s)} & empty & Required when at least one patch is an \uistr{Inlet}.
+  The value is the $x$-component $U_\text{in}$ in \si{\metre\per\second}. It is written as
+  $(U_\text{in}\ 0\ 0)$. \\
+\uistr{Turbulence intensity (\%)} & empty (5 used) & Optional. If left empty or not a
+  number, 5\% is used when the case is written. \\
+\uistr{Turbulence model} & \uistr{kEpsilon} & \uistr{kEpsilon} or \uistr{kOmegaSST}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+If an Inlet exists and the velocity is empty, \ui{Next} shows this message in red under the
+velocity field and moves keyboard focus to it:
+
+\begin{center}
+\uistr{Inlet velocity is required. Enter a value in m/s.}
+\end{center}
+
+No range is checked. Zero and negative values are accepted.
+
+\begin{tipbox}[Typing decimals]
+The numeric fields are re-parsed on every frame, and anything that does not parse as a number
+is cleared at once. Typing \code{12.5} key by key loses the point, because \code{12.} is shown
+again as \code{12}. Type the digits first and then insert the point (\code{125}, then
+\code{12.5}), or start with the point (\code{.5} becomes \code{0.5}). Add a leading minus sign
+the same way.
+\end{tipbox}
+
+\subsection{Values written}\label{sec:user-case-setup:k}
+With intensity $I = (\text{entered \%})/100$ (default $0.05$), the turbulent kinetic energy at
+the inlet and in the internal field is
+\begin{equation}
+  k = \tfrac{3}{2}\,(U_\text{in}\,I)^2 \quad [\si{\metre\squared\per\second\squared}].
+  \label{eq:user-case-setup:k}
+\end{equation}
+
+\begin{warningbox}
+In this build \file{0/epsilon} is written with the same number as $k$ and with $k$'s dimensions
+\code{[0 2 -2 0 0 0 0]}. No \file{0/omega} file is written. Choosing \uistr{kOmegaSST}
+therefore gives a case that \cli{simpleFoam} cannot run, and the $\varepsilon$ field for
+\uistr{kEpsilon} is not a physical estimate. Check \file{0/epsilon} before you trust a result.
+\end{warningbox}
+
+\Cref{tab:user-case-setup:bcmap} shows how each role maps to \OF{} boundary conditions.
+
+\begin{table}[htbp]
+\centering
+\caption{Boundary conditions written for each role.}
+\label{tab:user-case-setup:bcmap}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Role & \file{0/U} & \file{0/p} & \file{0/k} & \file{0/epsilon} \\
+\midrule
+Inlet & \code{fixedValue} $(U_\text{in}\,0\,0)$ & \code{zeroGradient} & \code{fixedValue} $k$ & \code{fixedValue} $k$ \\
+Outlet & \code{zeroGradient} & \code{fixedValue} 0 & \code{zeroGradient} & \code{zeroGradient} \\
+Wall & \code{noSlip} & \code{zeroGradient} & \code{zeroGradient} & \code{zeroGradient} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Step 3: Numerics}\label{sec:user-case-setup:numerics}
+\index{schemes}
+
+This step has three free-text fields and a reset button:
+
+\begin{tabularx}{\textwidth}{@{}llL@{}}
+\toprule
+Field label & Default & Written to \file{system/fvSchemes} as \\
+\midrule
+\uistr{Divergence scheme} & \code{Gauss upwind} & \code{div(phi,U)}, \code{div(phi,k)} and
+  \code{div(phi,epsilon)}, each prefixed with \code{bounded} \\
+\uistr{Gradient scheme} & \code{Gauss linear} & \code{gradSchemes default} \\
+\uistr{Laplacian scheme} & \code{Gauss linear corrected} & \code{laplacianSchemes default} \\
+\bottomrule
+\end{tabularx}
+
+\ui{Reset to defaults} restores all three fields and also resets the turbulence model to
+\uistr{kEpsilon}. The text is written exactly as typed, without validation, so a typo only
+shows up when \cli{simpleFoam} reads the file.
+
+The rest of \file{fvSchemes} and \file{fvSolution} is fixed:
+\begin{foamcode}
+ddtSchemes { default steadyState; }
+interpolationSchemes { default linear; }
+snGradSchemes { default corrected; }
+
+solvers { p { solver GAMG; tolerance 1e-06; relTol 0.1; }
+          U { solver smoothSolver; tolerance 1e-08; relTol 0.1; } }
+SIMPLE  { nNonOrthogonalCorrectors 2;
+          residualControl { p 1e-3; U 1e-4; } }
+relaxationFactors { fields { p 0.3; } equations { U 0.7; } }
+\end{foamcode}
+
+% ---------------------------------------------------------------------
+\section{Step 4: Review and Solve}\label{sec:user-case-setup:review}
+\index{Solve}
+
+The Review step lists \uistr{\textit{patch} --- \textit{Role}} (or \uistr{not assigned}) for
+each patch, followed by \uistr{Inlet velocity: \textit{U} m/s} (or \uistr{---}). Below these
+are \ui{Solve} and \ui{Back}.
+
+\ui{Solve} is enabled only when \emph{every} step is valid. The check is not limited to the
+step on screen, so an unassigned role keeps \ui{Solve} greyed even though Review looks complete.
+Clicking \ui{Solve} validates again and then writes these files into the case folder:
+\begin{itemize}
+  \item \file{system/fvSchemes}
+  \item \file{system/fvSolution}
+  \item \file{constant/turbulenceProperties} (\code{simulationType RAS;} with the chosen
+        \code{RASModel})
+  \item \file{0/U}, \file{0/p}, \file{0/k} and \file{0/epsilon}
+\end{itemize}
+Nothing is written if validation fails. On success, the screen reads
+\uistr{Case written --- no manual dictionary edit required.}, and the \ui{Run \& Monitor} tab
+unlocks. \ui{Solve} does not start the solver. Go to \ui{Run \& Monitor} and click \ui{Run}
+(\cref{ch:user-run}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
+  \draw[thick] (0,0) rectangle (120,70);
+  \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,66) {Case Setup};
+  \node[anchor=west] at (2,59) {Step 2 of 4 $\cdot$ Boundary Conditions $\cdot$ Steady incompressible RANS (simpleFoam)};
+  \draw (0,55) -- (120,55);
+  \node[anchor=west] at (2,51) {Inlet velocity (m/s)};
+  \draw[draw=sfAccent,thick] (2,43) rectangle (50,48);
+  \node[anchor=west,text=red!70!black] at (2,39) {Inlet velocity is required. Enter a value in m/s.};
+  \node[anchor=west] at (2,33) {Turbulence intensity (\%)};
+  \draw (2,25) rectangle (50,30);
+  \node[anchor=west] at (2,21) {Turbulence model};
+  \node[anchor=west,draw] at (2,15) {kEpsilon $\blacktriangledown$};
+  \draw (0,10) -- (120,10);
+  \node[anchor=west,draw,rounded corners=1pt] at (2,5) {Back};
+  \node[anchor=west,draw,rounded corners=1pt] at (14,5) {Next};
+  \node[sfnote,anchor=west] at (55,45.5) {$\leftarrow$ focus moves here on a blocked \ui{Next}};
+\end{tikzpicture}
+\caption{Schematic of the Boundary Conditions step after \ui{Next} was blocked by a missing
+inlet velocity.}
+\label{fig:user-case-setup:bc}
+\end{figure}
+
+\src{crates/app/src/screens/case_setup_wizard.rs}\quad
+\src{crates/case-writer/src/wizard_state.rs}\quad \src{crates/case-writer/src/dict_writer.rs}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:user-case-setup:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/screens/case_setup_wizard.rs} & \cref{sec:user-case-setup:states,sec:user-case-setup:roles,sec:user-case-setup:bc,sec:user-case-setup:numerics,sec:user-case-setup:review} \\
+\file{crates/app/src/gui.rs} (\code{render_case_setup_wizard}) & \cref{sec:user-case-setup:states,sec:user-case-setup:review} \\
+\file{crates/case-writer/src/wizard_state.rs} & \cref{sec:user-case-setup:roles,sec:user-case-setup:bc,sec:user-case-setup:numerics} \\
+\file{crates/case-writer/src/dict_writer.rs} & \cref{sec:user-case-setup:k,sec:user-case-setup:numerics,sec:user-case-setup:review} \\
+\bottomrule
+\end{tabularx}

@@ -1,0 +1,171 @@
+\chapter{Tutorial: Your First Case End to End}\label{ch:tutorial}
+\index{tutorial}
+
+This walkthrough takes one STL from import to an exported report, using every screen in order.
+It follows Scenario~1 (``First Solve'') of the concept of operations, as far as version 0.1.0
+supports it. Each step names the exact controls and the text you should see. The surrounding
+chapters give the details.
+
+\begin{warningbox}[Read before you start]
+\begin{itemize}
+  \item A full run against real \OF{} under WSL2 has \textbf{not yet been validated} for this
+        build. The project's nightly validation gate is still planned. Steps~7 and~9 call
+        \cli{wsl.exe} and may fail for the reasons in \cref{sec:troubleshooting:wsl}. If they
+        do, follow the terminal fallback in \cref{sec:tutorial:terminal}.
+  \item The \file{0/} field files are written only for patches you named. The outer
+        background-block patch that \cli{blockMesh} creates, named \code{domain}, gets no entry,
+        so \cli{simpleFoam} is likely to stop and report the missing boundary condition. Add a
+        \code{domain} entry to each \file{0/} file by hand if you need a full solve now.
+\end{itemize}
+\end{warningbox}
+
+\section{Before you start}\label{sec:tutorial:prereq}
+
+Check that WSL2 can run \OF{} the same way \SF{} calls it. Run these in PowerShell:
+\begin{pscode}
+wsl -l -v                              # an "Ubuntu" distribution must be listed, VERSION 2
+wsl.exe -d Ubuntu blockMesh -help      # must print blockMesh usage, not "command not found"
+wsl.exe -d Ubuntu simpleFoam -help
+\end{pscode}
+If either command fails, fix it first using \cref{sec:troubleshooting:wsl}. You also need an STL
+file of your geometry. This tutorial calls it \file{wing.stl} and assumes it was modelled in
+millimetres, with the chord along $+x$.
+
+\section{Step 1: Launch and create a project}\label{sec:tutorial:project}
+\begin{enumerate}
+  \item Start \SF{} (\cli{stokesfoam.exe}, or \cli{cargo run --release} from a source tree).
+        The console's first line is \code{INFO StokesFOAM v0.1.0 starting}. The window opens on
+        \ui{Geometry} with the heading \uistr{Geometry Workspace}.
+  \item Click \ui{New Project}. Enter \code{WingStudy} as the \uistr{Project name}, keep
+        \uistr{Units} at \uistr{mm}, and click \ui{Create}. The file
+        \texttt{Documents\textbackslash{}WingStudy.stokesfoam.json} now exists, and from here on every change
+        saves itself.
+\end{enumerate}
+
+\section{Step 2: Import and check the geometry}\label{sec:tutorial:import}
+\begin{enumerate}
+  \item Click \ui{Import Geometry\ldots} and choose \file{wing.stl}. While it reads, the screen
+        shows \uistr{Importing geometry\ldots}.
+  \item The screen then shows \uistr{wing.stl $\cdot$ \textit{N} triangles} and
+        \uistr{\textit{L} open-edge loops}. The \ui{Model Tree} shows the same information.
+  \item If $L>0$, click \ui{Repair}, read the warning in \uistr{Repair this mesh?}, and click
+        \ui{Repair}. Check that the result line,
+        \uistr{Repaired: \ldots{} volume change \ldots\%}, shows a small volume change. A large
+        one means the STL had real gaps that should be fixed in CAD.
+\end{enumerate}
+
+\section{Step 3: Name the patches}\label{sec:tutorial:patches}
+\begin{enumerate}
+  \item On the top-down preview, drag a rectangle around the faces you want as the inlet. The
+        line under the preview shows \uistr{\textit{n} face(s) selected}.
+  \item Right-click the preview, choose \ui{Name as patch\ldots}, type \code{inlet}, and click
+        \ui{Create}.
+  \item Do the same for \code{outlet}. For individual faces, click rows in the face list, and
+        hold \kbd{Ctrl} to add rows.
+  \item Select the remaining faces and name them \code{walls}.
+\end{enumerate}
+Use only letters, digits and underscores in patch names (\cref{sec:user-geometry:patches}).
+Made a mistake? Press \kbd{Ctrl+Z}.
+
+\section{Step 4: Size the domain}\label{sec:tutorial:domain}
+\begin{enumerate}
+  \item Under \uistr{Domain \& Refinement}, keep \uistr{Upstream (chords)} at 10 and
+        \uistr{Downstream (chords)} at 20. For a \SI{100}{mm} chord, the readout shows
+        \uistr{Domain: 1000.00 mm upstream $\cdot$ 2000.00 mm downstream}
+        (\cref{eq:user-geometry:lengths}).
+  \item Click \ui{Add Refinement Box}. \uistr{Refinement box 1} appears.
+\end{enumerate}
+
+\section{Step 5: Mesh}\label{sec:tutorial:mesh}
+\begin{enumerate}
+  \item Click the \ui{Mesh} tab, then the \ui{Mesh} button. \uistr{Generating mesh\ldots} and a
+        spinner appear. After \SI{10}{s} you can \ui{Cancel}.
+  \item On success, the 3D viewport and the Mesh Check table appear. Drag to orbit and scroll
+        to zoom.
+  \item If every row says \uistr{Pass}, the screen shows \uistr{Case Setup is unlocked.}, and
+        the \ui{Case Setup} tab turns active.
+  \item If a row says \textbf{\uistr{Fail}}, click its name to highlight the failed cells.
+        Either improve the geometry and mesh again, or click \ui{Override\ldots}, type a
+        justification, and click \ui{Override and Solve}.
+  \item If a banner such as \uistr{Mesh generation failed: blockMesh exited with an error.}
+        appears instead, click \ui{View log} and go to \cref{sec:troubleshooting:wsl}.
+\end{enumerate}
+
+\section{Step 6: Set up the case}\label{sec:tutorial:case}
+\begin{enumerate}
+  \item Open \ui{Case Setup}. At \uistr{Choose a solver family to begin.}, click \ui{Start}.
+  \item \textbf{Patch Roles:} set \code{inlet} to \uistr{Inlet}, \code{outlet} to
+        \uistr{Outlet}, and \code{walls} to \uistr{Wall}. Click \ui{Next}. If nothing happens,
+        a row is still \uistr{---}.
+  \item \textbf{Boundary Conditions:} type \code{25} into \uistr{Inlet velocity (m/s)} and
+        \code{5} into \uistr{Turbulence intensity (\%)}, and keep \uistr{kEpsilon}. Click
+        \ui{Next}. These values give $k = 1.5\,(25\times0.05)^2 \approx
+        \SI{2.34}{\metre\squared\per\second\squared}$ (\cref{eq:user-case-setup:k}).
+  \item \textbf{Numerics:} keep the defaults (\code{Gauss upwind}, \code{Gauss linear},
+        \code{Gauss linear corrected}) and click \ui{Next}.
+  \item \textbf{Review:} check the roles and \uistr{Inlet velocity: 25 m/s}, then click
+        \ui{Solve}. The screen shows
+        \uistr{Case written --- no manual dictionary edit required.}
+\end{enumerate}
+
+\section{Step 7: Run and monitor}\label{sec:tutorial:run}
+\begin{enumerate}
+  \item Open \ui{Run \& Monitor} and click \ui{Run}. \uistr{Starting solver\ldots} is shown
+        until the first iteration is parsed.
+  \item The residual plot then fills in, one line per field, and the status line counts
+        iterations.
+  \item When \cref{eq:user-run:converged} holds as the solver exits, the run is recorded as
+        \uistr{Converged}, and \SF{} switches to \ui{Post-Processing} by itself.
+  \item To stop early, click \ui{Stop}. The run is recorded as \uistr{Stopped}.
+  \item If the red banner \uistr{The solver process stopped unexpectedly: \ldots} appears,
+        the run was recorded as \uistr{Failed}. Its log is in the case folder as
+        \file{run-<N>-<PID>.log}. You can also click \ui{Retry}, click \ui{Run} again, and then
+        click the failed run's id in Run History to open the log.
+\end{enumerate}
+
+\section{Step 8: Inspect and report}\label{sec:tutorial:post}
+\begin{enumerate}
+  \item On \ui{Post-Processing}, click \ui{Add Cut Plane}. A blue band appears over the
+        viewport.
+  \item Click in the viewport. A yellow dot marks the click, and a line such as
+        \uistr{Point (0.12, 0.03, 0.50) $\cdot$ U = (24.8, 0.3, 0.0) $\cdot$ \ldots} appears.
+        If nothing appears, orbit the view a little and click again.
+  \item Click \ui{Export Report\ldots} and save \file{WingStudy-report.txt}.
+\end{enumerate}
+
+\section{Terminal fallback}\label{sec:tutorial:terminal}
+\index{terminal-solved case}
+
+If Steps~5 or~7 fail inside \SF, you can run the tools yourself from a WSL shell and still use
+Post-Processing, because it reads only from disk (\cref{sec:user-post:disk}). Complete Steps~1
+to~6 first. If only Step~7 fails, Steps~5 and~6 have already written every dictionary and
+\file{0/} file. If Step~5 fails, \ui{Case Setup} stays locked. The meshing dictionaries are
+still written, but you then have to write the \file{fvSchemes}, \file{fvSolution} and
+\file{0/} files yourself.
+\begin{bashcode}
+source /usr/lib/openfoam/openfoam2406/etc/bashrc   # or: source /opt/openfoam11/etc/bashrc
+cd /mnt/c/Users/<you>/AppData/Local/Temp/stokesfoam-case
+blockMesh && snappyHexMesh -overwrite && checkMesh
+simpleFoam
+\end{bashcode}
+For Post-Processing, \file{0/} must hold field files for every patch in
+\file{constant/polyMesh/boundary}, and the fields must be written in ASCII. When
+\cli{simpleFoam} has written a time directory, open the \ui{Post-Processing} tab. If it already
+shows an error, click \ui{Retry}.
+
+\section{Coverage}\label{sec:tutorial:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/gui.rs} & \cref{sec:tutorial:project,sec:tutorial:run,sec:tutorial:post} \\
+\file{crates/app/src/screens/geometry_workspace.rs} & \cref{sec:tutorial:project,sec:tutorial:import,sec:tutorial:patches,sec:tutorial:domain} \\
+\file{crates/app/src/screens/mesh_workspace.rs} & \cref{sec:tutorial:mesh} \\
+\file{crates/app/src/screens/case_setup_wizard.rs} & \cref{sec:tutorial:case} \\
+\file{crates/case-writer/src/dict_writer.rs} & \cref{sec:tutorial:case,sec:tutorial:terminal} \\
+\file{crates/app/src/screens/run_monitoring.rs} & \cref{sec:tutorial:run} \\
+\file{crates/app/src/screens/post_processing.rs} & \cref{sec:tutorial:post,sec:tutorial:terminal} \\
+\file{crates/app/src/logging.rs} & \cref{sec:tutorial:project} \\
+\bottomrule
+\end{tabularx}

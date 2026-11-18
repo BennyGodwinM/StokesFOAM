@@ -1,0 +1,461 @@
+\chapter{Crate reference: project-store}\label{ch:crate-project-store}
+\index{project-store@\texttt{project-store}}
+
+\begin{notebox}[Scope]
+Source: \file{crates/project-store/} --- \file{src/lib.rs} (12 lines),
+\file{src/atomic_write.rs} (105), \file{src/autosave.rs} (209), \file{src/lock.rs} (55),
+\file{src/run_lock.rs} (67), \file{src/undo.rs} (99), and \file{Cargo.toml}. Documented as of
+\file{develop} at commit \code{6b1e62e} (version 0.1.0).
+Built by Epic l44GpCB (Reliability).
+\end{notebox}
+
+\section{Purpose and position in the pipeline}\label{sec:crate-project-store:purpose}
+
+\crate{project-store} holds the generic reliability primitives behind ``a project saves and
+reopens exactly'':
+
+\begin{itemize}
+  \item crash-atomic file writes and JSON save/load (\code{atomic_write});
+  \item a 30-second autosave into two rotating recovery segments, and recovery that falls back
+    to the older segment if the newer one is corrupt (\code{autosave});
+  \item unclean-shutdown detection through a lock file (\code{lock});
+  \item a snapshot-based undo/redo stack (\code{undo});
+  \item a minimal run-locking primitive (\code{run_lock}).
+\end{itemize}
+
+The crate owns no domain types: everything is generic over the caller's own
+type, bounded by \code{Serialize}, \code{DeserializeOwned} or \code{Clone} as each function
+needs. That is what lets \crate{app} (the only crate with a \code{ProjectState}) depend on it
+without a dependency cycle \src{crates/project-store/src/lib.rs:1-6}. It runs no threads and spawns no processes.
+
+\section{Dependencies and reverse dependencies}\label{sec:crate-project-store:deps}
+
+\paragraph{Dependencies.} \code{serde} 1 (with \code{derive}) and \code{serde_json} 1.
+
+\paragraph{Reverse dependencies.}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Crate & Use \\
+\midrule
+\crate{app} & \file{gui.rs}: \code{undo::UndoStack<ProjectState>}, \code{autosave::Generation},
+\code{should_autosave}, \code{write_recovery_segment}, \code{recover},
+\code{lock::was_unclean_shutdown}/\code{acquire_lock}/\code{release_lock},
+\code{atomic_write::save_json}/\code{load_json}. \file{project_state.rs} tests use
+\code{save_json}/\code{load_json}. \\
+\crate{run-control} & \code{RunHistory::save}/\code{load} call \code{save_json}/\code{load_json}
+(\cref{sec:crate-run-control:history}). \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{run_lock} has no users outside its own tests.
+
+\section{Module atomic\_write}\label{sec:crate-project-store:atomic}
+\index{atomic write}
+
+\begin{rustcode}
+pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()>;
+pub fn tmp_path_for(path: &Path) -> std::path::PathBuf;
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()>;
+pub fn load_json<T: DeserializeOwned>(path: &Path) -> io::Result<T>;
+\end{rustcode}
+\src{crates/project-store/src/atomic_write.rs:11-37}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Function & Behaviour \\
+\midrule
+\code{tmp_path_for(path)} & The full path with \file{.tmp} appended to the whole file name:
+\file{demo.stokesfoam.json} becomes \file{demo.stokesfoam.json.tmp}, in the same directory. Exposed so
+fault-injection tests can reuse the naming rule. \\
+\code{atomic_write(path, bytes)} & \code{std::fs::write(tmp, bytes)}, then
+\code{std::fs::rename(tmp, path)}. Returns the first I/O error. \\
+\code{save_json(path, value)} & \code{serde_json::to_vec_pretty} (2-space indent), then
+\code{atomic_write}. A serialization error becomes \code{io::Error} of kind \code{InvalidData}. \\
+\code{load_json(path)} & \code{std::fs::read}, then \code{serde_json::from_slice}. A missing
+file is the underlying \code{NotFound} error; bad JSON is \code{InvalidData}. Not atomic in any
+special sense --- it reads whatever \code{path} holds. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{algo}[Crash-atomic write]\label{alg:crate-project-store:atomic}
+\begin{enumerate}
+  \item Compute \(p_{\text{tmp}} = p \,\Vert\, \texttt{.tmp}\).
+  \item Write the complete payload to \(p_{\text{tmp}}\) (create or truncate).
+  \item Rename \(p_{\text{tmp}}\) over \(p\).
+\end{enumerate}
+Because the destination is only ever changed by the single rename, an observer of \(p\) sees
+either the previous complete content or the new complete content, never a partial file
+(\tor{TOR-08-4IgNFBl}).
+\end{algo}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=7mm and 10mm]
+  \node[sfbox] (s) {\code{atomic_write(p, bytes)}};
+  \node[sfbox,below=of s] (w) {write all bytes to \file{p.tmp}};
+  \node[sfbox,below=of w] (r) {rename \file{p.tmp} over \file{p}};
+  \node[sfbox,below=of r,draw=sfOk] (d) {\file{p} = new content};
+  \draw[sfarrow] (s) -- (w);
+  \draw[sfarrow] (w) -- (r);
+  \draw[sfarrow] (r) -- (d);
+  \node[sfbox,right=24mm of w,draw=sfWarn,text width=50mm] (c1) {crash here: \file{p} still holds
+    the old content; a stray \file{p.tmp} remains and is overwritten by the next write};
+  \node[sfbox,right=24mm of d,draw=sfWarn,text width=50mm] (c2) {crash after the rename:
+    \file{p} holds the new content in full};
+  \draw[sfdash] (w.east) -- node[sfnote,above]{power cut} (c1.west);
+  \draw[sfdash] (d.east) -- node[sfnote,above]{power cut} (c2.west);
+\end{tikzpicture}
+\caption{The atomic-write procedure and what a crash at each point leaves behind.}
+\label{fig:crate-project-store:atomic}
+\end{figure}
+
+\begin{notebox}[What ``atomic'' covers here]
+The guarantee is about which content \file{p} can hold, and rests on rename being atomic
+within one file system. The code does not call \code{sync_all} on the file or the directory, so
+whether the newest write survives a power cut depends on the OS and file system. The temp
+name is fixed, so two writers saving the same path at the same time would race on
+\file{p.tmp}. A stray \file{.tmp} is never deleted by this crate.
+\end{notebox}
+
+\section{Module autosave}\label{sec:crate-project-store:autosave}
+\index{autosave}\index{recovery segments}
+
+\subsection{Interval}
+
+\begin{rustcode}
+pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+pub fn should_autosave(last: Instant, now: Instant) -> bool;
+\end{rustcode}
+\src{crates/project-store/src/autosave.rs:12-19}
+
+\code{should_autosave} is a pure function, cheap enough to call every frame. With
+\(t_{\text{last}}\) the instant of the previous autosave, \(t_{\text{now}}\) the current instant,
+\(T = \SI{30}{\second}\) (\code{AUTOSAVE_INTERVAL}) and \(\operatorname{sat}(x) = \max(x, 0)\)
+(\code{saturating_duration_since}):
+\begin{equation}\label{eq:crate-project-store:autosave}
+  \code{should_autosave}(t_{\text{last}}, t_{\text{now}}) \iff
+  \operatorname{sat}\bigl(t_{\text{now}} - t_{\text{last}}\bigr) \;\ge\; T .
+\end{equation}
+It is true at exactly 30 s, false at 29 s (\tor{TOR-08-EV9wIAO}). If \(t_{\text{now}}\) is
+earlier than \(t_{\text{last}}\), the difference saturates to zero and the result is false.
+
+\subsection{Rotating segments}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generation { A, B }
+impl Generation { pub fn next(self) -> Generation; }  // A -> B, B -> A
+
+pub fn write_recovery_segment<T: Serialize>(
+    dir: &Path, name: &str, state: &T, generation: Generation) -> std::io::Result<()>;
+\end{rustcode}
+\src{crates/project-store/src/autosave.rs:21-57}
+
+Segment files are \file{<dir>/<name>.recovery-a.json} and \file{<dir>/<name>.recovery-b.json}
+(private \code{segment_path} and \code{Generation::suffix}). \code{write_recovery_segment}
+writes the whole state to the given generation's file with \code{save_json}, so each segment
+write is itself atomic. The caller alternates generations on every tick, so the other file always
+still holds the previous tick's state --- the fallback that \tor{TOR-08-LkkHBWw} needs.
+\crate{app} starts at \code{Generation::A}.
+
+\subsection{Recovery}
+
+\begin{rustcode}
+#[derive(Debug, PartialEq)]
+pub struct RecoveryOutcome<T> {
+    pub state: Option<T>,
+    pub unrecoverable: Option<String>,
+}
+pub fn recover<T: DeserializeOwned>(dir: &Path, name: &str) -> RecoveryOutcome<T>;
+\end{rustcode}
+\src{crates/project-store/src/autosave.rs:59-110}
+
+\begin{algo}[recover]\label{alg:crate-project-store:recover}
+\begin{enumerate}
+  \item Read the modification time of each segment (missing or unreadable metadata counts as
+    absent).
+  \item Pick the newer one: if both exist, A is newer when \(m_A \ge m_B\) (ties go to A),
+    otherwise B; if only one exists, it is the ``newer''. If neither exists, return
+    \code{state: None} with the message \uistr{no autosave segment was found to recover from}.
+  \item If the newer segment parses as \code{T}: return it, \code{unrecoverable: None}.
+  \item Else, if the older segment parses: return it, with \code{unrecoverable} set to the
+    message in the table below, naming both segments.
+  \item Else: \code{state: None} with \uistr{neither autosave segment could be read; nothing was
+    recovered}.
+\end{enumerate}
+\end{algo}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Situation & \code{state} & \code{unrecoverable} (verbatim) \\
+\midrule
+Newer segment parses & \code{Some} & \code{None} \\
+Newer bad, older parses & \code{Some}(older) & \uistr{the most recent autosave (\{newer\_label\}) could not be read; recovered from \{older\_label\} instead} \\
+Both bad, or only one exists and it is bad & \code{None} & \uistr{neither autosave segment could be read; nothing was recovered} \\
+No segment exists & \code{None} & \uistr{no autosave segment was found to recover from} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The labels are \uistr{the A segment} and \uistr{the B segment}, so a full example is
+\uistr{the most recent autosave (the B segment) could not be read; recovered from the A segment
+instead}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=0.85mm,y=1cm,font=\scriptsize]
+  \draw[sfarrow] (0,0) -- (165,0) node[right]{\(t\) [s]};
+  \foreach \ts in {0,30,60,90,120,150}{\draw (\ts,0.1) -- (\ts,-0.1) node[below]{\ts};}
+  \foreach \ts/\g in {30/A,60/B,90/A,120/B}{
+    \node[sfbox,minimum height=5mm,inner sep=2pt] (seg\ts) at (\ts,0.9) {\g};
+    \draw[sfdash] (\ts,0.1) -- (seg\ts.south);
+  }
+  \foreach \x in {4,9,15,22,27,36,44,51,58,67,73,80,88,96,103,110,117,126,131,137}{
+    \fill[black!45] (\x,0) circle (0.6pt);}
+  \node[font=\scriptsize,text=black!55] at (12,-0.75) {\(\bullet\) edits};
+  \draw[sfWarn,very thick] (140,-0.3) -- (140,1.6) node[above]{crash};
+  \draw[decorate,decoration={brace,amplitude=4pt,mirror}] (120,-0.55) -- (140,-0.55)
+    node[midway,below=4pt]{lost (\(< T\) + one frame)};
+  \draw[sfOk,thick,-{Stealth}] (140,1.25) to[out=160,in=30] node[above]{newest: B} (seg120.north);
+  \draw[sfWarn,thick,dashed,-{Stealth}] (140,1.45) to[out=150,in=40] node[above,pos=0.6]{if B is corrupt: A} (seg90.north);
+\end{tikzpicture}
+\caption{Autosave timeline: ticks every 30 s alternate between segments A and B; after a crash,
+recovery reads the newer segment and falls back to the other one.}
+\label{fig:crate-project-store:timeline}
+\end{figure}
+
+\paragraph{Loss bound.} If the caller checks \cref{eq:crate-project-store:autosave} once per
+frame of length at most \(\Delta\), the edits lost in a crash are those made after the last
+completed segment, a window shorter than \(T + \Delta\). If the newest segment is corrupt, the
+window grows by one more interval. The test \code{test_recover_after_100_edits_loses_at_most_one_autosave_interval}
+checks the first case with a simulated clock (\tor{TOR-08-jXiRL4l}).
+
+\section{Module lock}\label{sec:crate-project-store:lock}
+\index{lock file}\index{unclean shutdown}
+
+\begin{rustcode}
+pub fn was_unclean_shutdown(project_path: &Path) -> bool;
+pub fn acquire_lock(project_path: &Path) -> io::Result<()>;
+pub fn release_lock(project_path: &Path);
+\end{rustcode}
+\src{crates/project-store/src/lock.rs:7-26}
+
+The lock file is \file{<project_path>.lock}, with \file{.lock} appended to the full file name
+(\file{demo.stokesfoam.json.lock}).
+
+\begin{itemize}
+  \item \code{acquire_lock} writes an empty lock file (creating or truncating it).
+  \item \code{release_lock} deletes it, ignoring every error.
+  \item \code{was_unclean_shutdown} is \code{Path::exists} on the lock file.
+\end{itemize}
+
+\begin{algo}[Unclean-shutdown detection]\label{alg:crate-project-store:lock}
+\begin{enumerate}
+  \item At launch, before acquiring its own lock, the application calls
+    \code{was_unclean_shutdown}. True means the previous session never reached
+    \code{release_lock} --- a force-kill, crash or power cut (\tor{TOR-08-9pSr1Ek}).
+  \item When a project opens, \code{acquire_lock}.
+  \item On a clean exit only, \code{release_lock}.
+\end{enumerate}
+\end{algo}
+
+The lock is advisory: it does not stop a second process from opening the same project, and it
+records no PID or timestamp.
+
+\section{Module undo}\label{sec:crate-project-store:undo}
+\index{undo/redo}
+
+\begin{rustcode}
+#[derive(Debug, Default)]
+pub struct UndoStack<T> { past: Vec<T>, future: Vec<T> }
+
+impl<T: Clone> UndoStack<T> {
+    pub fn new() -> Self;
+    pub fn push(&mut self, current: T);
+    pub fn undo(&mut self, current: T) -> Option<T>;
+    pub fn redo(&mut self, current: T) -> Option<T>;
+    pub fn can_undo(&self) -> bool;
+    pub fn can_redo(&self) -> bool;
+}
+\end{rustcode}
+\src{crates/project-store/src/undo.rs:5-49}
+
+The stack stores whole snapshots, which the module comment justifies as ``simple and obviously
+correct for a project this size''. The present state is \emph{not} stored in the stack; the
+caller holds it and passes it in.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Method & Effect on (\code{past}, \code{future}) \\
+\midrule
+\code{push(s)} & Push \(s\) (the state \emph{before} an edit) onto \code{past}; clear
+\code{future}. A new edit after an undo discards the redo history. \\
+\code{undo(cur)} & If \code{past} is empty: \code{None}, nothing changes. Else pop
+\(s_{\text{prev}}\) from \code{past}, push \code{cur} onto \code{future}, return
+\code{Some(}\(s_{\text{prev}}\)\code{)}. \\
+\code{redo(cur)} & If \code{future} is empty: \code{None}. Else pop \(s_{\text{next}}\) from
+\code{future}, push \code{cur} onto \code{past}, return \code{Some(}\(s_{\text{next}}\)\code{)}. \\
+\code{can_undo} / \code{can_redo} & \code{past} / \code{future} is non-empty. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Both stacks are unbounded. The derived \code{Default} implementation adds a \code{T: Default} bound to
+\code{UndoStack::default()}; \code{new()} needs only \code{T: Clone} (the bound on the impl
+block; no method actually clones). In \crate{app}, \code{with_undo_snapshot} pushes the
+pre-edit \code{ProjectState} whenever a frame changed it (\cref{ch:crate-app}).
+
+\section{Module run\_lock}\label{sec:crate-project-store:runlock}
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run { pub id: String, pub locked: bool }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunLockedError;             // Display: "this run is locked"
+
+impl Run {
+    pub fn attempt_rerun(&self) -> Result<(), RunLockedError>;
+    pub fn attempt_delete(&self) -> Result<(), RunLockedError>;
+}
+\end{rustcode}
+\src{crates/project-store/src/run_lock.rs:6-37}
+
+Both methods return \code{Err(RunLockedError)} when \code{locked} is true and \code{Ok(())}
+otherwise; neither performs a rerun or a delete. The \code{Display} text is
+\uistr{this run is locked} (\tor{TOR-08-HqCeiax}). The module comment calls this deliberately
+just the lock semantics, to which Epic YptOlU9 would attach real run content later.
+
+\begin{plannedbox}
+Wiring \code{Run}/\code{RunLockedError} to real solver runs. \crate{run-control}'s
+\code{RunRecord} has no \code{locked} field and nothing in the workspace uses \code{Run}.
+\end{plannedbox}
+
+\section{Errors and user-facing strings}\label{sec:crate-project-store:strings}
+
+All verbatim:
+\begin{itemize}
+  \item \uistr{no autosave segment was found to recover from}
+  \item \uistr{the most recent autosave (\{newer\_label\}) could not be read; recovered from
+    \{older\_label\} instead}, with labels \uistr{the A segment} / \uistr{the B segment}
+  \item \uistr{neither autosave segment could be read; nothing was recovered}
+  \item \uistr{this run is locked}
+\end{itemize}
+All other failures are plain \code{std::io::Error}s from the file system or wrap a
+\code{serde_json} error as \code{InvalidData}.
+
+\section{Usage examples}\label{sec:crate-project-store:examples}
+
+\begin{rustcode}
+use project_store::{atomic_write, autosave, lock, undo::UndoStack};
+use std::time::Instant;
+
+// Startup
+let unclean = lock::was_unclean_shutdown(&project_path);
+if unclean {
+    let outcome = autosave::recover::<ProjectState>(&dir, &name);
+    if let Some(msg) = &outcome.unrecoverable { /* show msg on a banner */ }
+    if let Some(state) = outcome.state { /* offer to restore it */ }
+}
+lock::acquire_lock(&project_path)?;
+
+// Every frame
+let mut generation = autosave::Generation::A;
+if autosave::should_autosave(last_autosave, Instant::now()) {
+    autosave::write_recovery_segment(&dir, &name, &state, generation)?;
+    generation = generation.next();
+    last_autosave = Instant::now();
+}
+
+// Every edit
+let mut undo = UndoStack::new();
+undo.push(state.clone());               // pre-edit snapshot
+state.edit();
+atomic_write::save_json(&project_path, &state)?;
+if let Some(prev) = undo.undo(state.clone()) { state = prev; }   // Ctrl+Z
+
+// Clean exit
+lock::release_lock(&project_path);
+\end{rustcode}
+
+\section{Tests}\label{sec:crate-project-store:tests}
+
+\begin{longtable}{@{}p{0.45\textwidth}p{0.5\textwidth}@{}}
+\toprule
+Test & What it proves \\
+\midrule
+\endhead
+\code{test_1000_interleaved_crashed_and_completed_writes_never_leave_partial_destination} (\tor{TOR-08-4IgNFBl}) &
+1000 trials, every third a simulated power cut (temp written, never renamed): after each, the
+destination equals the last completed payload. \\
+\code{test_save_json_then_load_json_round_trips} & JSON round-trip of a small struct. \\
+\code{test_should_autosave_fires_at_30_seconds_not_before} (\tor{TOR-08-EV9wIAO}) & False at
+29 s, true at 30 s and 31 s. \\
+\code{test_recover_after_100_edits_loses_at_most_one_autosave_interval} (\tor{TOR-08-jXiRL4l}) &
+100 edits 0.3 s apart with rotating ticks; recovery returns the last segmented state with no
+message. \\
+\code{test_corrupted_latest_segment_falls_back_and_names_it} (\tor{TOR-08-LkkHBWw}) & A newer,
+corrupt B falls back to A, and the message contains \uistr{could not be read}. \\
+\code{test_recover_with_no_segments_reports_nothing_recovered} & No segments gives
+\code{state: None} and a message. \\
+\code{test_lock_present_at_launch_means_unclean_shutdown} (\tor{TOR-08-9pSr1Ek}) &
+acquire, detect, release, clear. \\
+\code{test_100_edits_undo_all_then_redo_all_matches_recorded_state_at_each_step} (\tor{TOR-08-DCa18VD}) &
+Undoing 100 edits restores each earlier state in order; redoing restores each later one. \\
+\code{test_new_edit_after_undo_clears_redo_history} & \code{push} after \code{undo} clears redo. \\
+\code{test_locked_run_refuses_rerun_and_delete_with_named_reason} (\tor{TOR-08-HqCeiax}) & Both
+refused; message \uistr{this run is locked}. \\
+\code{test_unlocked_run_allows_both} & Both allowed. \\
+\bottomrule
+\end{longtable}
+
+\section{Limitations and simplifications}\label{sec:crate-project-store:limits}
+
+\begin{itemize}
+  \item No \code{fsync}; fixed temp-file name; stray temp files are not cleaned up
+    (\cref{sec:crate-project-store:atomic}).
+  \item Recovery picks the newer segment by file modification time, so a clock change or a
+    file touched by another tool can change which segment counts as newer.
+  \item The lock file is advisory and holds no owner information.
+  \item The undo stack is unbounded and stores full snapshots, so memory grows with every edit.
+  \item \code{run_lock} is not connected to any real run.
+\end{itemize}
+
+\section{Notes on discrepancies}\label{sec:crate-project-store:notes}
+
+\begin{itemize}
+  \item The doc comment on \code{RecoveryOutcome::unrecoverable} says it is \code{None} ``when
+    recovery is clean or nothing at all could be read''. In the code, when nothing could be read
+    (no segment, or every segment corrupt), it is \code{Some} with a message; it is \code{None}
+    only on a clean recovery.
+  \item \file{docs/architecture.md} section 2 describes the run-locking primitive as something
+    Epic YptOlU9 attaches run content to; that has not happened.
+\end{itemize}
+
+\section{Coverage}\label{sec:crate-project-store:coverage}
+
+\begin{longtable}{@{}p{0.22\textwidth}p{0.48\textwidth}p{0.25\textwidth}@{}}
+\toprule
+Source file & Item & Documented in \\
+\midrule
+\endhead
+\file{Cargo.toml} & dependencies & \cref{sec:crate-project-store:deps} \\
+\file{src/lib.rs} & \code{pub mod atomic_write, autosave, lock, run_lock, undo} & \cref{sec:crate-project-store:purpose} \\
+\file{src/atomic_write.rs} & \code{pub fn atomic_write}, \code{tmp_path_for}, \code{save_json}, \code{load_json} & \cref{sec:crate-project-store:atomic} \\
+\file{src/autosave.rs} & \code{pub const AUTOSAVE_INTERVAL}, \code{pub fn should_autosave} & \cref{sec:crate-project-store:autosave} \\
+ & \code{pub enum Generation}, \code{Generation::next} & \cref{sec:crate-project-store:autosave} \\
+ & \code{pub fn write_recovery_segment} & \cref{sec:crate-project-store:autosave} \\
+ & \code{pub struct RecoveryOutcome}, \code{pub fn recover} & \cref{sec:crate-project-store:autosave} \\
+\file{src/lock.rs} & \code{pub fn was_unclean_shutdown}, \code{acquire_lock}, \code{release_lock} & \cref{sec:crate-project-store:lock} \\
+\file{src/run_lock.rs} & \code{pub struct Run}, \code{pub struct RunLockedError} (+ \code{Display}), \code{attempt_rerun}, \code{attempt_delete} & \cref{sec:crate-project-store:runlock} \\
+\file{src/undo.rs} & \code{pub struct UndoStack}, \code{new}, \code{push}, \code{undo}, \code{redo}, \code{can_undo}, \code{can_redo} & \cref{sec:crate-project-store:undo} \\
+all & \code{mod tests} (11 tests) & \cref{sec:crate-project-store:tests} \\
+\bottomrule
+\end{longtable}

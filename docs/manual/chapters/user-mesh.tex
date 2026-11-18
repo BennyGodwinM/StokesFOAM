@@ -1,0 +1,230 @@
+\chapter{Mesh Workspace (S-02)}\label{ch:user-mesh}
+\index{Mesh Workspace}
+
+The Mesh Workspace writes a minimal \OF{} case from your geometry and runs \cli{blockMesh},
+then \cli{snappyHexMesh}, then \cli{checkMesh} inside WSL2. It then shows a mesh-quality table.
+The \ui{Case Setup} tab stays locked until every check passes, or until you record a justified
+override. The page heading is \uistr{Mesh}.
+
+% ---------------------------------------------------------------------
+\section{Screen states}\label{sec:user-mesh:states}
+
+\begin{table}[htbp]
+\centering
+\caption{Mesh Workspace states and their visible text.}
+\label{tab:user-mesh:states}
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+State & What you see \\
+\midrule
+Empty & \uistr{No mesh generated yet.} and the button \ui{Mesh}. \\
+Loading & \uistr{Generating mesh\ldots} with a spinner from the start. After \SI{10}{s} a
+  \ui{Cancel} button appears. \\
+Error & A failure banner. Its button is either \ui{View log} (when a stage failed) or
+  \ui{Retry} (when the case could not be written or the run stopped unexpectedly). \\
+Populated & The 3D viewport, the hint \uistr{Click a failed check below to highlight its cells
+  above.}, the Mesh Check table, an optional Suggested Fix card, and the override control or
+  \uistr{Case Setup is unlocked.} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=10mm and 20mm,font=\small]
+  \node[sfstate] (empty) {Empty};
+  \node[sfstate,right=of empty] (loading) {Loading};
+  \node[sfstate,right=of loading] (pop) {Populated};
+  \node[sfstate,below=16mm of loading] (err) {Error};
+  \draw[sfarrow] (empty) -- node[above,sfnote]{\ui{Mesh}} (loading);
+  \draw[sfarrow] (loading) -- node[above,sfnote]{all stages exit 0} (pop);
+  \draw[sfarrow] (loading.north) to[bend right=35] node[above,sfnote]{\ui{Cancel} ($t>\SI{10}{s}$)} (empty.north);
+  \draw[sfarrow] (loading) -- node[right,sfnote]{a stage exits $\neq0$} (err);
+  \draw[sfarrow] (empty.south) |- node[pos=0.3,left,sfnote,align=right]{case files\\not written} (err.west);
+  \draw[sfarrow] (err.east) -| node[pos=0.3,below,sfnote]{\ui{Retry} returns to Empty} ++(18mm,0) |- (empty.south east);
+  \draw[sfarrow] (pop.north) to[bend right=25] node[above,sfnote]{\ui{Apply and Re-mesh}} (loading.north east);
+\end{tikzpicture}
+\caption{Mesh Workspace state transitions. \ui{View log} opens the log but leaves the screen in
+Error. Switch tabs and back, or start a new run, to leave Error.}
+\label{fig:user-mesh:states}
+\end{figure}
+
+\begin{warningbox}
+\ui{Mesh} does nothing at all if no geometry has been imported. It shows no message. Import an
+STL on the Geometry tab first.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Generating a mesh}\label{sec:user-mesh:generate}
+\index{blockMesh}\index{snappyHexMesh}\index{checkMesh}
+
+Clicking \ui{Mesh} does the following:
+\begin{enumerate}
+  \item Every patch name is checked against the \OF{} word rule
+        (\cref{sec:user-geometry:patches}).
+  \item These files are written into \texttt{\%TEMP\%\textbackslash{}stokesfoam-case}:
+        \file{system/controlDict}, \file{system/blockMeshDict},
+        \file{system/snappyHexMeshDict} and \file{constant/triSurface/geometry.stl}.
+  \item In the WSL2 distribution \uistr{Ubuntu}, these three commands run in sequence:
+        \cli{blockMesh -case <dir>}, \cli{snappyHexMesh -case <dir>} and
+        \cli{checkMesh -case <dir>}. If a stage exits non-zero, the later stages are skipped.
+  \item Starting a run clears any earlier override and any highlighted check.
+\end{enumerate}
+
+The \file{controlDict} written here is also the one \cli{simpleFoam} reads later:
+\begin{foamcode}
+startFrom       latestTime;
+stopAt          endTime;
+endTime         1000;
+deltaT          1;
+writeControl    timeStep;
+writeInterval   1;
+\end{foamcode}
+\file{snappyHexMeshDict} sets a surface refinement level of \code{(0 0)}, adds no layers,
+and uses these quality limits: \code{maxNonOrtho 70}, \code{maxBoundarySkewness 20},
+\code{maxInternalSkewness 4}.
+
+\paragraph{Progress and cancel.} The spinner shows from the start. \ui{Cancel} appears once
+the run has lasted \SI{10}{s}. Cancelling kills the running stage within milliseconds and
+returns to Empty. Any files already written stay on disk.
+
+% ---------------------------------------------------------------------
+\section{The Mesh Check table}\label{sec:user-mesh:checks}
+\index{mesh quality}
+
+The Populated state shows a table with the columns \uistr{Check}, \uistr{Value} (one decimal),
+\uistr{Limit} and \uistr{Status} (\uistr{Pass}, or \textbf{\uistr{Fail}} in bold). Four named
+checks are recognised: \uistr{Non-orthogonality}, \uistr{Skewness}, \uistr{Aspect ratio} and
+\uistr{Volume ratio}. A limit is either one number, which fails when $v > \text{limit}$, or a
+range \uistr{a-b}, which fails when $v<a$ or $v>b$. A limit the parser cannot read is treated
+as a pass.
+
+\begin{warningbox}[Parser limitation]
+The table is filled by reading \cli{checkMesh} output lines of the form
+\code{<Check name>: <value> (limit <limit>) [cells: i,j,k]}. This format has not been
+confirmed against a real \cli{checkMesh} run. If no line matches, the table has no rows, and
+because no check failed, \ui{Case Setup} unlocks. Always read \cli{checkMesh}'s own output in
+the log to judge mesh quality.
+\end{warningbox}
+
+\subsection{Highlighting failed cells}\label{sec:user-mesh:highlight}
+Click a check's name in the table to select it. The viewport recolours the elements whose
+indices appear in that check's failed-cell list. Click the same name again to clear the
+highlight. The viewport draws your \emph{imported surface triangles}, not the volume mesh, so
+the highlight marks surface elements with the same index numbers as the failed cells.
+
+\subsection{3D viewport controls}\label{sec:user-mesh:viewport}
+\index{viewport}
+The viewport is \SI{280}{px} tall and as wide as the panel. It draws flat-shaded triangles lit
+by one directional light.
+\begin{itemize}
+  \item \textbf{Orbit:} drag with the left mouse button.
+  \item \textbf{Zoom:} scroll while the pointer is over the viewport.
+\end{itemize}
+If no GPU renderer is available, the area reads \uistr{3D viewport (no GPU render state)}.
+
+% ---------------------------------------------------------------------
+\section{Suggested Fix}\label{sec:user-mesh:fix}
+\index{suggested fix}
+
+A \uistr{Suggested Fix} card appears only when the failed checks match a documented pattern.
+The only pattern in this build is \emph{Non-orthogonality failing on its own}. For it, the card
+reads:
+
+\begin{quote}
+\uistr{Add a refinement level near the wing trailing edge (level 5 $\rightarrow$ 6).}
+\end{quote}
+
+\ui{Apply and Re-mesh} starts a new mesh run. In this build it re-runs with the
+\emph{same} settings, because no refinement level is changed. The remedy text is also fixed and
+does not depend on your geometry. Treat it as advice to act on in the Geometry tab.
+
+% ---------------------------------------------------------------------
+\section{Overriding the quality gate}\label{sec:user-mesh:override}
+\index{override}
+
+If any check fails, an \ui{Override\ldots} button appears. Clicking it opens
+\uistr{Override mesh-quality gate?}:
+
+\begin{textcode}
+Solving on a mesh that failed checks may give an unreliable result. This override is
+recorded in the change history.
+\end{textcode}
+
+Type a reason into \uistr{Justification}. \ui{Cancel} has focus and is the safe default, and
+\kbd{Esc} also cancels. Clicking \ui{Override and Solve} with an empty justification shows
+\uistr{Enter a one-line justification before overriding.} under the field. With a reason
+entered, it closes the dialog, records the override, and unlocks \ui{Case Setup}. The control
+is then replaced by \uistr{Case Setup is unlocked.} Despite the button's name, nothing is
+solved at this point. You still go through the Case Setup Wizard.
+
+The override is appended as one JSON line to \file{<project>.history.jsonl} in
+\file{Documents}. With no project open, it goes to
+\texttt{\%TEMP\%\textbackslash{}untitled.history.jsonl}. The line looks like this:
+\begin{jsoncode}
+{"timestamp":"2026-11-17T14:03:22Z","kind":"mesh_quality_override",
+ "description":"Mesh quality gate overridden","justification":"<your text>"}
+\end{jsoncode}
+The next \ui{Mesh} run clears the override.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize\sffamily]
+  \draw[thick] (0,0) rectangle (120,112);
+  \node[anchor=west,font=\normalsize\sffamily\bfseries] at (2,108) {Mesh};
+  \draw[fill=black!75] (2,64) rectangle (118,103);
+  \draw[fill=black!35,draw=white] (40,78) -- (60,92) -- (85,80) -- (62,70) -- cycle;
+  \draw[fill=orange!70,draw=white] (60,92) -- (85,80) -- (72,86) -- cycle;
+  \node[text=white,sfnote] at (95,68) {drag = orbit, scroll = zoom};
+  \node[anchor=west] at (2,60) {Click a failed check below to highlight its cells above.};
+  \node[anchor=north west] at (2,56) {%
+    \begin{tabular}{@{}llll@{}}
+      \textbf{Check} & \textbf{Value} & \textbf{Limit} & \textbf{Status}\\
+      \colorbox{sfAccent!20}{Non-orthogonality} & 72.4 & 70 & \textbf{Fail}\\
+      Skewness & 1.2 & 4 & Pass\\
+      Aspect ratio & 8.1 & 1000 & Pass\\
+      Volume ratio & 0.4 & 0.01-1 & Pass
+    \end{tabular}};
+  \draw (0,30) -- (120,30);
+  \node[anchor=north west,align=left] at (2,29) {Suggested Fix\\Add a refinement level near the wing trailing edge (level 5 $\rightarrow$ 6).};
+  \node[anchor=west,draw,rounded corners=1pt] at (2,15) {Apply and Re-mesh};
+  \draw (0,10) -- (120,10);
+  \node[anchor=west,draw,rounded corners=1pt] at (2,5) {Override\ldots};
+\end{tikzpicture}
+\caption{Schematic of the Mesh Workspace in its Populated state with one failed check selected
+(the values are illustrative). The selected row's cells are recoloured in the viewport.}
+\label{fig:user-mesh:populated}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Mesh logs}\label{sec:user-mesh:log}
+\index{log!mesh}
+
+When a stage fails, the banner reads
+\uistr{Mesh generation failed: \textit{stage} exited with an error.} and
+\uistr{See the log for the failing stage.}, where \textit{stage} is \cli{blockMesh},
+\cli{snappyHexMesh} or \cli{checkMesh}. \ui{View log} writes \file{mesh-run.log} into the case
+folder and opens it in Notepad. The file starts at the failing stage's marker line, for example
+\code{=== snappyHexMesh ===}, and runs to the end of the captured output. Each stage's output is
+the interleaved stdout and stderr of the \cli{wsl.exe} process.
+
+\src{crates/app/src/screens/mesh_workspace.rs}\quad \src{crates/meshing/src/runner.rs:55}\quad
+\src{crates/meshing/src/quality_parser.rs}\quad \src{crates/meshing/src/suggested_fix.rs}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:user-mesh:coverage}
+
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}L@{}}
+\toprule
+Source file & Documented in \\
+\midrule
+\file{crates/app/src/screens/mesh_workspace.rs} & \cref{sec:user-mesh:states,sec:user-mesh:checks,sec:user-mesh:fix,sec:user-mesh:override} \\
+\file{crates/app/src/gui.rs} (\code{render_mesh_workspace}, \code{open_mesh_log}) & \cref{sec:user-mesh:states,sec:user-mesh:log} \\
+\file{crates/app/src/viewport.rs} & \cref{sec:user-mesh:viewport,sec:user-mesh:highlight} \\
+\file{crates/app/src/change_log.rs} & \cref{sec:user-mesh:override} \\
+\file{crates/meshing/src/case_writer.rs} & \cref{sec:user-mesh:generate} \\
+\file{crates/meshing/src/runner.rs} & \cref{sec:user-mesh:generate,sec:user-mesh:log} \\
+\file{crates/meshing/src/quality_parser.rs} & \cref{sec:user-mesh:checks} \\
+\file{crates/meshing/src/suggested_fix.rs} & \cref{sec:user-mesh:fix} \\
+\bottomrule
+\end{tabularx}

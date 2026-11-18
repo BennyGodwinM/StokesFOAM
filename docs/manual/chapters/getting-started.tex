@@ -1,0 +1,622 @@
+% =====================================================================
+%  Chapter: Getting Started
+%  Scope: system requirements, WSL2 + OpenFOAM install, how StokesFOAM
+%  invokes OpenFOAM, Rust toolchain, building, first launch, verification.
+% =====================================================================
+\chapter{Getting Started}\label{ch:getting-started}
+
+This chapter covers installing the prerequisites, building \SF{} from source, launching it for
+the first time, and checking that the build works. It describes what the code does at version
+\code{0.1.0} (the \code{version} key under \code{[workspace.package]} in \file{Cargo.toml}).
+Anything not built yet is marked \planned{}.
+
+\begin{warningbox}[Known limitation: real-backend validation pending]
+\SF{} is pre-release software. You build it from source, and there is no installer
+yet~\planned{}. \code{Wsl2Bridge} runs \cli{wsl.exe -d <distribution> <program> <args...>}
+\src{crates/wsl2-bridge/src/lib.rs:73-76}. The distribution is hard-coded to \code{Ubuntu}; no
+setting changes it. The mesh runner and \code{RunSession} pass
+\code{-case <case_dir.to_string_lossy()>}, which is the raw Windows path
+\src{crates/meshing/src/runner.rs:73-78}, \src{crates/run-control/src/session.rs:55-65}. Two
+things follow:
+\begin{enumerate}
+  \item The bridge sources no \OF{} \file{bashrc}. Without \cli{-e}, \code{wsl.exe} runs the
+    command non-interactively through the distribution's default shell, and Ubuntu's
+    \file{~/.bashrc} returns early for non-interactive shells. \OF{}'s programs must therefore be
+    on the \code{PATH} of a non-interactive shell (\cref{sec:getting-started:configure} shows how
+    for v2406 and \OF{}~11).
+  \item No code translates a Windows path to its \file{/mnt/c/...} form, so real-WSL2 runs are
+    expected to fail until this is implemented. The tested path is the stub backend.
+\end{enumerate}
+See \cref{sec:getting-started:limits} for the full list.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{System requirements}\label{sec:getting-started:requirements}
+
+\begin{table}[H]
+\centering
+\caption{System requirements}\label{tab:getting-started:requirements}
+\begin{tabularx}{\textwidth}{@{}l L L@{}}
+\toprule
+Item & Requirement & Source \\
+\midrule
+Operating system & Windows 11, 64-bit. The ConOps also names Windows 10. The reference machine
+  is Windows 11. & \src{docs/product-vision-planning/concept-of-operations.md} \S8,
+  \src{docs/implementation-plan.md} \S1.4 \\
+WSL & WSL2 with a distribution registered under the exact name \code{Ubuntu} &
+  \src{crates/app/src/screens/mesh_workspace.rs:22} \\
+\OF{} & \OF{} v2406 (openfoam.com) and/or \OF{} 11 (openfoam.org), installed \emph{inside} the
+  \code{Ubuntu} distribution & \src{CLAUDE.md} \\
+GPU & A DirectX~12 or Vulkan driver. The window and the 3D viewport draw through \code{wgpu}. A
+  mid-range GPU is assumed. & \src{crates/app/Cargo.toml} (\code{eframe} feature \code{wgpu}) \\
+Display & At least $1024\times768$. The window will not shrink below
+  \code{MIN_WINDOW_SIZE}. & \src{crates/app/src/screens/geometry_workspace.rs:81} \\
+Reference machine & 8-core CPU, NVMe SSD, \SI{16}{\giga\byte} RAM, mid-range GPU. Applies to
+  performance targets only. & \src{docs/implementation-plan.md} \S1.4 \\
+Network & Not needed at run time (INT-22, VER-22). The install and build steps need it. &
+  \src{CLAUDE.md} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+To build from source you also need the Rust toolchain and the MSVC build tools with the
+Windows~11 SDK (\cref{sec:getting-started:toolchain}).
+
+\begin{tipbox}[What works without WSL2 or OpenFOAM]
+You can build \SF{}, launch the GUI, import STL files, work through the Case Setup Wizard, read
+an already-solved case in Post-Processing, and run the whole test suite without WSL2 or \OF{}.
+The fast tests drive the \emph{stub backend}\index{stub backend} in place of \OF{}. You need WSL2
+and \OF{} only to mesh and solve for real.
+\end{tipbox}
+
+% ---------------------------------------------------------------------
+\section{Architecture of the Windows/WSL2 boundary}\label{sec:getting-started:boundary}
+
+\Cref{fig:getting-started:boundary} shows the processes involved when \SF{} runs an \OF{}
+program, and which files each side can see. \SF{} runs natively on Windows. It never links
+\OF{}: it starts \code{wsl.exe} as a child process, and \code{wsl.exe} runs the \OF{} program
+inside the \code{Ubuntu} WSL2 virtual machine. The two sides share files through WSL's
+\file{/mnt/c} mount of the Windows \file{C:} drive.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=6mm and 8mm, every node/.style={font=\scriptsize}]
+  % ---- Windows host ------------------------------------------------
+  \node[sfbox, text width=54mm] (gui) {\textbf{stokesfoam.exe}\\(\code{eframe}/\code{egui} GUI,\\
+    \code{Wsl2Bridge})};
+  \node[sfbox, text width=54mm, below=of gui] (readers) {stdout/stderr reader threads\\
+    $\rightarrow$ shared line buffer\\(\code{poll_output})};
+  \node[sfbox, text width=54mm, below=10mm of readers] (wsl) {\textbf{wsl.exe}\\
+    \texttt{-d Ubuntu <program> -case <dir>}};
+  \node[sfbox, text width=54mm, below=10mm of wsl, fill=white] (wincase)
+    {\texttt{\%TEMP\%\textbackslash stokesfoam-case\textbackslash}\\
+     \texttt{system\textbackslash{} constant\textbackslash{} 0\textbackslash{} <time>\textbackslash}};
+  \node[sfbox, text width=54mm, below=of wincase, fill=white] (docs)
+    {\texttt{Documents\textbackslash}\\\texttt{<name>.stokesfoam.json}\\
+     \texttt{.lock .recovery-a/b.json}\\\texttt{.history.jsonl .runs.json}};
+  \begin{scope}[on background layer]
+    \node[draw=sfAccent, thick, rounded corners, fill=sfAccent!4, inner sep=4mm,
+      fit=(gui)(readers)(wsl)(wincase)(docs), label={[font=\small\bfseries]above:Windows 11 host}]
+      (host) {};
+  \end{scope}
+
+  % ---- WSL2 VM -----------------------------------------------------
+  \node[sfbox, text width=52mm, right=34mm of wsl] (bash) {\textbf{default shell} (\code{bash})\\
+    non-interactive, non-login:\\ no \file{~/.bashrc}, no \file{/etc/profile}};
+  \node[sfbox, text width=52mm, above=of bash] (path) {default \code{PATH}\\
+    \texttt{/usr/local/bin:/usr/bin:\ldots}\\ + Windows \code{PATH} appended};
+  \node[sfbox, text width=52mm, above=of path] (of) {\textbf{\OF{} programs}\\
+    \code{blockMesh}, \code{snappyHexMesh},\\ \code{checkMesh}, \code{simpleFoam}\\
+    (must be reachable by bare name)};
+  \node[sfbox, text width=52mm, below=10mm of bash, fill=white] (mntcase)
+    {\texttt{/mnt/c/Users/<you>/AppData/}\\\texttt{Local/Temp/stokesfoam-case/}};
+  \begin{scope}[on background layer]
+    \node[draw=sfOk, thick, rounded corners, fill=sfOk!4, inner sep=4mm,
+      fit=(of)(path)(bash)(mntcase),
+      label={[font=\small\bfseries]above:{WSL2 VM: distribution \texttt{Ubuntu}}}] (vm) {};
+  \end{scope}
+
+  % ---- arrows -------------------------------------------------------
+  \draw[sfarrow] (gui) -- node[right, sfnote]{reads} (readers);
+  \draw[sfarrow] (gui.west) -- ++(-4mm,0) |- node[pos=0.25, left, sfnote, align=right]
+    {spawn, one\\\code{.arg()} per\\argument} (wsl.west);
+  \draw[sfarrow] (wsl) -- node[right, sfnote]{piped} (readers);
+  \draw[sfarrow] (wsl) -- node[above, sfnote]{command line} node[below, sfnote]
+    {(process boundary)} (bash);
+  \draw[sfarrow] (bash) -- node[right, sfnote]{lookup} (path);
+  \draw[sfarrow] (path) -- node[right, sfnote]{resolves} (of);
+  \draw[sfarrow] (of.east) -- ++(5mm,0) |- node[pos=0.25, right, sfnote]{reads/writes} (mntcase.east);
+  \draw[sfdash, <->] (wincase) -- node[above, sfnote]{same files via}
+    node[below, sfnote]{\file{/mnt/c} (drvfs)} (mntcase);
+  \draw[sfarrow] (gui.east) -- ++(6mm,0) |- node[pos=0.8, above, sfnote]
+    {writes dicts, reads results} (wincase.north east);
+\end{tikzpicture}}
+\caption{Processes and shared files at the Windows/WSL2 boundary. The case directory is one set
+of files that each side reaches by a different path. At this version \SF{} passes the Windows
+form of the path, not the \texttt{/mnt/c} form (\cref{sec:getting-started:limits}).}
+\label{fig:getting-started:boundary}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Install WSL2 and the Ubuntu distribution}\label{sec:getting-started:wsl}
+\index{WSL2!installing}
+
+In an \emph{elevated} (Administrator) PowerShell:
+
+\begin{pscode}
+wsl --install -d Ubuntu
+\end{pscode}
+
+Restart Windows if asked. When Ubuntu first starts, it asks you to create a Linux username and
+password. Then check that the distribution is registered under the exact name \code{Ubuntu} and
+runs as WSL version~2:
+
+\begin{pscode}
+wsl -l -v
+\end{pscode}
+
+You should see a line like \texttt{Ubuntu\quad Running\quad 2}. An asterisk marks the default
+distribution, but \SF{} does not use the default. It always names \code{Ubuntu} explicitly.
+
+\begin{warningbox}[The distribution name matters]
+\SF{} always starts its programs in the distribution named \code{Ubuntu}. The name is a
+hard-coded constant: \code{DEFAULT_DISTRIBUTION} in \src{crates/app/src/screens/mesh_workspace.rs:22}
+and \src{crates/app/src/screens/run_monitoring.rs:16}, plus a literal in \code{run_script}
+\src{crates/app/src/cli.rs:86}. No setting, environment variable, or flag changes it. A
+versioned distribution such as \code{Ubuntu-24.04} will \emph{not} be found. Error messages tell
+you to \uistr{Open Settings > OpenFOAM}, but that settings page is \planned{} and does not exist
+yet.
+\end{warningbox}
+
+Update the distribution's packages (inside WSL):
+
+\begin{bashcode}
+sudo apt-get update && sudo apt-get -y upgrade
+\end{bashcode}
+
+% ---------------------------------------------------------------------
+\section{Install OpenFOAM inside Ubuntu}\label{sec:getting-started:openfoam}
+\index{OpenFOAM!installing}
+
+\SF{} targets both \OF{} v2406 and \OF{} 11. The as-built code generates \textbf{v2406-style}
+dictionaries and calls \code{simpleFoam} directly, so install v2406 if you want to try the real
+backend today. Run every command in this section inside the \code{Ubuntu} WSL shell. To open it,
+run \cli{wsl -d Ubuntu} in PowerShell.
+
+\subsection{OpenFOAM v2406 (openfoam.com)}\label{sec:getting-started:of2406}
+
+These are the standard steps from openfoam.com's Debian/Ubuntu package repository:
+
+\begin{bashcode}
+# Add the openfoam.com package repository
+curl -s https://dl.openfoam.com/add-debian-repo.sh | sudo bash
+
+# Install v2406 with its default extras (includes the tutorials)
+sudo apt-get update
+sudo apt-get install -y openfoam2406-default
+\end{bashcode}
+
+The package installs into \file{/usr/lib/openfoam/openfoam2406}. Load its environment into an
+interactive shell with:
+
+\begin{bashcode}
+source /usr/lib/openfoam/openfoam2406/etc/bashrc
+\end{bashcode}
+
+Running \cli{openfoam2406} also opens a sub-shell with the environment already loaded.
+
+\subsection{OpenFOAM 11 (openfoam.org)}\label{sec:getting-started:of11}
+
+These are the standard steps from openfoam.org's Ubuntu package repository. First check on
+openfoam.org's download page that an \code{openfoam11} package is published for your Ubuntu
+release.
+
+\begin{bashcode}
+sudo sh -c "wget -O - https://dl.openfoam.org/gpg.key > /etc/apt/trusted.gpg.d/openfoam.asc"
+sudo add-apt-repository http://dl.openfoam.org/ubuntu
+sudo apt-get update
+sudo apt-get -y install openfoam11
+\end{bashcode}
+
+The package installs into \file{/opt/openfoam11}. Load its environment with
+\cli{source /opt/openfoam11/etc/bashrc}.
+
+\begin{warningbox}[OpenFOAM 11 differences that matter to StokesFOAM]
+\OF{} 11 replaced stand-alone solver applications such as \code{simpleFoam} with
+\cli{foamRun -solver incompressibleFluid}, and it names the turbulence dictionary
+\file{constant/momentumTransport}, not \file{constant/turbulenceProperties}. \SF{} 0.1.0 calls
+\code{simpleFoam} \src{crates/run-control/src/session.rs} and writes
+\file{constant/turbulenceProperties} \src{crates/case-writer/src/dict_writer.rs:25}. Handling
+each version's dictionary differences is \planned{} (ConOps \S8, ``Solver versions'').
+\end{warningbox}
+
+\subsection{Check OpenFOAM in an interactive shell}
+
+After sourcing a \file{bashrc} (v2406 shown), run the \code{pitzDaily} tutorial:
+
+\begin{bashcode}
+source /usr/lib/openfoam/openfoam2406/etc/bashrc
+mkdir -p ~/of-check && cp -r "$FOAM_TUTORIALS/incompressible/simpleFoam/pitzDaily" ~/of-check/
+cd ~/of-check/pitzDaily
+blockMesh > log.blockMesh && simpleFoam > log.simpleFoam && echo "OpenFOAM OK"
+\end{bashcode}
+
+This shows that \OF{} itself works. It does \emph{not} show that \SF{} can reach it, because
+\SF{} does not use your interactive shell (\cref{sec:getting-started:invocation}).
+
+% ---------------------------------------------------------------------
+\section{How StokesFOAM finds OpenFOAM}\label{sec:getting-started:invocation}
+\index{Backend!real WSL2 invocation}\index{wsl.exe}
+
+\subsection{What the code runs}
+
+Every \OF{} program goes through the \code{Backend} trait in
+\src{crates/wsl2-bridge/src/lib.rs}. The real implementation, \code{Wsl2Bridge::start}, builds
+this command:
+
+\begin{textcode}
+wsl.exe -d <distribution> <program> <arg1> <arg2> ...
+\end{textcode}
+
+The code passes every part as a separate process argument (\code{Command::arg}). It never builds
+a shell string itself.
+
+\begin{table}[H]
+\centering
+\caption{Every OpenFOAM invocation in StokesFOAM 0.1.0}\label{tab:getting-started:invocations}
+\begin{tabularx}{\textwidth}{@{}L l l l@{}}
+\toprule
+Caller & Distribution & Program & Arguments \\
+\midrule
+Mesh Workspace \ui{Mesh} button: \code{run_mesh_sequence} \src{crates/meshing/src/runner.rs}
+  & \code{Ubuntu} & \code{blockMesh}, then & \code{-case <case_dir>} \\
+  & & \code{snappyHexMesh}, then & \code{-case <case_dir>} \\
+  & & \code{checkMesh} & \code{-case <case_dir>} \\
+Run \& Monitor \ui{Run} button: \code{RunSession::start} \src{crates/run-control/src/session.rs}
+  & \code{Ubuntu} & \code{simpleFoam} & \code{-case <case_dir>} \\
+\cli{stokesfoam run-script <file> --headless}: \code{run_script} \src{crates/app/src/cli.rs}
+  & \code{Ubuntu} & \code{simpleFoam} (one per variant) & \code{-case <variant_dir>} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Facts that follow from this:
+
+\begin{itemize}
+  \item \textbf{No \OF{} \file{bashrc} is sourced.} The code does not source an environment
+    script, does not use \cli{bash -l}, \cli{bash -i}, or \cli{wsl.exe -e}, and sets no \OF{}
+    environment variables. It calls the bare program name.
+  \item \textbf{WSL runs the command through the default shell.} Without \cli{-e}/\cli{--exec},
+    \code{wsl.exe} hands the command line to the default user's shell (\code{bash} on Ubuntu) as a
+    \emph{non-interactive, non-login} command. That shell reads neither \file{~/.bashrc} nor
+    \file{/etc/profile}, and Ubuntu's \file{~/.bashrc} returns early for non-interactive shells
+    anyway. A \code{source} line in \file{~/.bashrc} therefore has no effect on \SF{}.
+  \item \textbf{The default WSL \code{PATH} is used.} It is \file{/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:...}
+    with the Windows \code{PATH} appended. Neither \OF{} package adds its programs to it.
+  \item \textbf{Output capture.} Two reader threads copy \code{wsl.exe}'s stdout and stderr, line
+    by line, into one shared buffer that \code{poll_output} drains. Any warnings \code{wsl.exe}
+    prints itself, such as \uistr{wsl: Failed to translate '...'} for Windows \code{PATH}
+    entries it cannot map, end up in the same mesh or run log.
+  \item \textbf{The ``not found'' banner is stub-only.} Only the stub backend produces
+    \code{BackendError::Unreachable} (the debug-build \ui{Simulate WSL2 error (debug)} button,
+    and tests). If the real \code{Ubuntu} distribution is missing, \code{wsl.exe} still starts,
+    prints its own error, and exits non-zero. The GUI then shows \uistr{Mesh generation failed:
+    blockMesh exited with an error.} or a failed run, not
+    \uistr{WSL2 distribution 'Ubuntu' was not found.}
+\end{itemize}
+
+\subsection{What you must configure}\label{sec:getting-started:configure}
+
+\code{blockMesh}, \code{snappyHexMesh}, \code{checkMesh}, and \code{simpleFoam} must be runnable
+\emph{by bare name} from a non-interactive, non-login \code{bash} in \code{Ubuntu}, with the \OF{}
+environment loaded. The repository does not document how to do this. One way that fits the
+behavior above is a small wrapper script in \file{/usr/local/bin} for each program. It loads the
+\OF{} environment and then runs the real binary through \code{$FOAM_APPBIN}. For \OF{} 11,
+replace the \code{source} line with \cli{source /opt/openfoam11/etc/bashrc}.
+
+\begin{bashcode}
+sudo tee /usr/local/bin/stokesfoam-of-wrapper >/dev/null <<'EOF'
+#!/bin/bash
+# Loads the OpenFOAM environment, then runs the program this wrapper is named after.
+source /usr/lib/openfoam/openfoam2406/etc/bashrc || exit 1
+exec "$FOAM_APPBIN/$(basename "$0")" "$@"
+EOF
+sudo chmod 755 /usr/local/bin/stokesfoam-of-wrapper
+for prog in blockMesh snappyHexMesh checkMesh simpleFoam; do
+  sudo ln -sf /usr/local/bin/stokesfoam-of-wrapper "/usr/local/bin/$prog"
+done
+\end{bashcode}
+
+\begin{notebox}
+This wrapper follows from what the code does. It is a suggestion, not part of the repository,
+and the project has not tested it. To remove it, run
+\cli{sudo rm /usr/local/bin/{blockMesh,snappyHexMesh,checkMesh,simpleFoam,stokesfoam-of-wrapper}}.
+\end{notebox}
+
+\subsection{Checking the configuration by hand}\label{sec:getting-started:manual-check}
+
+From \emph{PowerShell} (not from inside WSL), run the same kind of command \SF{} runs:
+
+\begin{pscode}
+wsl.exe -d Ubuntu blockMesh -help
+wsl.exe -d Ubuntu simpleFoam -help
+\end{pscode}
+
+Each should print the program's usage banner. \uistr{command not found} means
+\cref{sec:getting-started:configure} is missing. A message that no distribution named
+\code{Ubuntu} exists means \cref{sec:getting-started:wsl} is missing.
+
+% ---------------------------------------------------------------------
+\section{Install the Rust toolchain and build tools}\label{sec:getting-started:toolchain}
+\index{Rust toolchain}
+
+\begin{enumerate}
+  \item \textbf{MSVC build tools and the Windows 11 SDK.} Install Visual Studio 2022 Build Tools
+    (or Visual Studio 2022) with the \emph{Desktop development with C++} workload, and make sure
+    the \emph{Windows 11 SDK (10.0.22621)} component
+    (\code{Microsoft.VisualStudio.Component.Windows11SDK.22621}) is selected. The project would
+    not link until this SDK was installed \src{docs/design-notes.md} (decision~15).
+  \item \textbf{Rust through rustup.} Install from \url{https://rustup.rs} with the default host
+    \code{x86_64-pc-windows-msvc}. Then, in a new PowerShell:
+\begin{pscode}
+rustup toolchain install stable
+rustup component add clippy rustfmt
+rustc --version
+cargo --version
+\end{pscode}
+    The repository has no \file{rust-toolchain.toml}. CI uses the current \emph{stable} toolchain
+    \src{.github/workflows/ci.yml}. The workspace uses edition 2021 \src{Cargo.toml}.
+  \item \textbf{Git}, to clone the repository.
+\end{enumerate}
+
+% ---------------------------------------------------------------------
+\section{Build from source}\label{sec:getting-started:build}
+
+\begin{pscode}
+git clone https://github.com/BennyGodwinM/StokesFOAM.git
+cd StokesFOAM
+git checkout develop
+cargo build --release
+\end{pscode}
+
+The repository is private, so you need access to clone it. \code{develop} is the integration
+branch (\cref{sec:developer-guide:git}). The first build compiles every dependency and takes
+several minutes.
+
+\begin{notebox}[Post-Processing]
+The Post-Processing screen (Epic jNF7Dy7, PR~\#17) is merged into \code{develop}, so a build of
+\code{develop} includes every screen this manual describes.
+\end{notebox}
+
+The \crate{app} crate builds the binary \code{stokesfoam} (\code{[[bin]]} in
+\src{crates/app/Cargo.toml}), so the output is:
+
+\begin{table}[H]
+\centering
+\caption{Where the binary lands}\label{tab:getting-started:binary}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Command & Output \\
+\midrule
+\cli{cargo build --release} & \texttt{target\textbackslash release\textbackslash stokesfoam.exe} \\
+\cli{cargo build} & \texttt{target\textbackslash debug\textbackslash stokesfoam.exe} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The \file{.exe} is one native executable, with no Python, .NET, Java, or Electron (ARC-01). It has
+no installer yet~\planned{}. A debug build differs from a release build in two ways. It shows a
+\ui{Simulate WSL2 error (debug)} button on the Geometry Workspace \src{crates/app/src/gui.rs}. It
+also honours the test switches \code{STOKESFOAM_TEST_FAULT}, \code{STOKESFOAM_TEST_LATENCY_MS},
+and \code{STOKESFOAM_TEST_PROJECT_DIR} \src{crates/app/src/test_support.rs}.
+
+% ---------------------------------------------------------------------
+\section{Known limitations of the real OpenFOAM backend}\label{sec:getting-started:limits}
+
+These limitations come from reading the code at this version and have not been fixed yet.
+
+\begin{enumerate}
+  \item \textbf{The case path is passed in Windows form.}\index{case directory} The mesh and
+    solver case directory is \code{std::env::temp_dir().join("stokesfoam-case")}, for example
+    \texttt{C:\textbackslash\allowbreak Users\textbackslash\allowbreak <you>\textbackslash\allowbreak AppData\textbackslash\allowbreak Local\textbackslash\allowbreak Temp\textbackslash\allowbreak stokesfoam-case}
+    \src{crates/app/src/screens/mesh_workspace.rs}. It is passed to \code{-case} as-is
+    (\code{to_string_lossy}), never translated to \file{/mnt/c/...}. Because \code{wsl.exe} hands
+    the command line to \code{bash}, \code{bash} strips the backslashes as escape characters.
+    On the development machine,
+    the command below printed the mangled path that follows it:
+\begin{textcode}
+wsl.exe -d Ubuntu echo C:\Users\benny\AppData\Local\Temp\stokesfoam-case
+C:UsersbennyAppDataLocalTempstokesfoam-case
+\end{textcode} Expect \code{blockMesh} to fail to
+    find the case until path translation is added.
+  \item \textbf{Real-solver validation is not built yet.} Every \OF{} path in the fast suite runs
+    against the stub backend. Validation against real v2406 and 11 runs (the reference-case
+    catalogue, \src{docs/implementation-plan.md} \S7.1) is \planned{}.
+  \item \textbf{The \code{checkMesh} parser expects fixture-shaped lines.}
+    \code{parse_checkmesh_output} recognises only lines shaped
+    \texttt{<Check name>: <value> (limit <limit>)} for four named checks
+    \src{crates/meshing/src/quality_parser.rs}. Real \code{checkMesh} output is not in this shape,
+    so a real run can produce an empty check table.
+  \item \textbf{\code{snappyHexMesh} runs without \cli{-overwrite}.} Real \OF{} then writes each
+    snappy phase to a new numbered time directory instead of replacing
+    \file{constant/polyMesh}. How that interacts with \code{simpleFoam}'s
+    \code{startFrom latestTime} and with Post-Processing's latest-time lookup has not been checked.
+  \item \textbf{All projects share one case directory.} Meshing in a second project overwrites the
+    first project's case files.
+  \item \textbf{\OF{} 11 syntax is not handled} (\cref{sec:getting-started:of11}).
+\end{enumerate}
+
+\begin{tipbox}[What does work]
+Post-Processing reads straight from the case directory on disk, never from in-app run data
+(\tor{TOR-05-jOrfkkV}, \src{crates/app/src/screens/post_processing.rs}). A case solved by hand from
+a WSL terminal in \file{/mnt/c/Users/<you>/AppData/Local/Temp/stokesfoam-case} therefore opens
+normally.
+\end{tipbox}
+
+% ---------------------------------------------------------------------
+\section{First launch}\label{sec:getting-started:first-launch}
+
+\begin{pscode}
+.\target\release\stokesfoam.exe
+\end{pscode}
+
+You can also run \cli{cargo run --release} from the repository root (the \crate{app} crate sets
+\code{default-run = "stokesfoam"}). With no subcommand, the GUI starts
+\src{crates/app/src/main.rs}. On launch:
+
+\begin{enumerate}
+  \item \textbf{Logging starts first.} The first stderr line is
+    \texttt{INFO StokesFOAM v0.1.0 starting} \src{crates/app/src/logging.rs}. Set \code{RUST_LOG}
+    (for example \cli{$env:RUST_LOG = "debug"}) to change the level. The default is \code{info}.
+  \item \textbf{Only one instance runs.} If \SF{} is already running, the new process tells the
+    existing window to un-minimise and take focus, then exits without opening a window
+    \src{crates/app/src/single_instance.rs}.
+  \item \textbf{The window} opens titled \uistr{StokesFOAM --- Geometry Workspace}. The theme
+    follows Windows' light/dark setting. Animations are off if Windows' ``client area animation''
+    setting is off.
+  \item \textbf{The workflow bar} has six tabs: \ui{Geometry}, \ui{Mesh}, \ui{Case Setup},
+    \ui{Run \& Monitor}, \ui{Post-Processing}, and \ui{History \& Trust}. \ui{Case Setup} stays
+    disabled until a mesh passes the quality gate or an override is recorded. \ui{Run \& Monitor}
+    stays disabled until the wizard has written a case. \ui{History \& Trust} shows
+    \uistr{This workflow area is built by a later epic.}~\planned{}
+  \item \textbf{The Geometry Workspace} opens in its Empty state: \uistr{No geometry imported
+    yet.} with \ui{Import Geometry\ldots}, \ui{New Project}, and \ui{Open Project\ldots} buttons.
+  \item \textbf{The native menu bar} has \menu{File}, \menu{Edit}, \menu{View}, \menu{Window},
+    and \menu{Help}. \menu{Help > About StokesFOAM} opens the About dialog, and so does the
+    \ui{StokesFOAM v0.1.0} button on the workflow bar.
+\end{enumerate}
+
+\begin{warningbox}[Window state and crash recovery across relaunches]
+\code{StokesFoamApp::save} and the relaunch check for a leftover lock file both depend on
+\code{eframe}'s persistent storage. \file{Cargo.lock} contains neither \code{ron} nor
+\code{directories}, the crates that \code{eframe}'s \code{persistence} feature pulls in. This
+suggests the feature is off, in which case \code{eframe} provides no storage and window
+size/position and the last-open project are not remembered between launches. This is inferred
+from the dependency tree and has not been tested.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Verify the installation}\label{sec:getting-started:verify}
+
+From the repository root:
+
+\begin{pscode}
+cargo run --release -- --version
+\end{pscode}
+
+This should print exactly \texttt{stokesfoam v0.1.0} to stdout and exit with code~0. To see the
+exit code, run \texttt{.\textbackslash target\textbackslash release\textbackslash stokesfoam.exe --version; \$LASTEXITCODE}.
+
+\begin{table}[H]
+\centering
+\caption{Quick CLI checks}\label{tab:getting-started:cli-checks}
+\begin{tabularx}{\textwidth}{@{}l L c@{}}
+\toprule
+Command & Expected output & Exit \\
+\midrule
+\cli{stokesfoam --help} & Usage on stdout & 0 \\
+\cli{stokesfoam --no-such-flag} & \uistr{Try 'stokesfoam --help' for usage.} on stderr & 2 \\
+\cli{stokesfoam run-script missing.toml --headless} &
+  \uistr{Error: sweep file not found. Check the path and try again.} on stderr & 2 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+To check the whole build without \OF{}, run the test suite, which uses the stub backend:
+
+\begin{pscode}
+cargo test --workspace
+\end{pscode}
+
+% ---------------------------------------------------------------------
+\section{Where StokesFOAM writes files}\label{sec:getting-started:files}
+
+The project directory is the Documents folder (\code{dirs::document_dir}, falling back to
+\texttt{\%TEMP\%}) \src{crates/app/src/screens/geometry_workspace.rs:643}. With no project open,
+overrides and run history are written to \texttt{\%TEMP\%} under the name \code{untitled}
+(\code{project_dir_and_name}, \src{crates/app/src/gui.rs}).
+
+\begin{longtable}{@{}p{0.30\textwidth}p{0.38\textwidth}p{0.26\textwidth}@{}}
+\caption{Files StokesFOAM writes}\label{tab:getting-started:files}\\
+\toprule
+What & Location & Code \\
+\midrule
+\endfirsthead
+\toprule
+What & Location & Code \\
+\midrule
+\endhead
+Project file & \file{<project dir>/<name>.stokesfoam.json} & \src{crates/app/src/gui.rs} \\
+Crash lock file & \file{<project dir>/<name>.lock} & \src{crates/project-store/src/lock.rs} \\
+Recovery segments (every \SI{30}{\second}) & \file{<name>.recovery-a.json}, \file{<name>.recovery-b.json}
+  & \src{crates/project-store/src/autosave.rs} \\
+Change log (mesh-gate overrides) & \file{<project dir>/<name>.history.jsonl} & \src{crates/app/src/change_log.rs} \\
+Run History (interactive) & \file{<project dir>/<name>.runs.json} & \src{crates/app/src/gui.rs} \\
+\OF{} case & \texttt{\%TEMP\%\textbackslash stokesfoam-case\textbackslash} (\file{system/},
+  \file{constant/}, \file{0/}, time directories, \file{mesh-run.log}, \file{<run_id>.log})
+  & \src{crates/app/src/screens/mesh_workspace.rs} \\
+Headless sweep variants & \file{<sweep dir>/<sweep stem>-variants/case-NNNN/} & \src{crates/app/src/cli.rs} \\
+Headless Run History & \file{<base case parent>/<base case name>.runs.json} & \src{crates/app/src/cli.rs} \\
+\bottomrule
+\end{longtable}
+
+% ---------------------------------------------------------------------
+\section{Troubleshooting}\label{sec:getting-started:troubleshooting}
+
+\begin{longtable}{@{}p{0.30\textwidth}p{0.32\textwidth}p{0.32\textwidth}@{}}
+\caption{First-run problems}\label{tab:getting-started:troubleshooting}\\
+\toprule
+Symptom & Likely cause & Fix \\
+\midrule
+\endfirsthead
+\toprule
+Symptom & Likely cause & Fix \\
+\midrule
+\endhead
+Link errors on the first \cli{cargo build} & Windows SDK or MSVC tools missing &
+  Install them (\cref{sec:getting-started:toolchain}) \\
+Window fails to open, or opens blank & No DX12/Vulkan driver for \code{wgpu} & Update the GPU driver \\
+\uistr{Mesh generation failed: blockMesh exited with an error.} & Expected at this version
+  (\cref{sec:getting-started:limits}, item~1). Otherwise \code{Ubuntu} is missing or \OF{} is not
+  reachable. & Click \ui{View log} (opens the log in Notepad). Run the checks in
+  \cref{sec:getting-started:manual-check}. \\
+A second launch does nothing & The single-instance lock focused the existing window instead &
+  Look for the running window \\
+Message says \uistr{Open Settings > OpenFOAM} & That page is \planned{} &
+  Check the distribution name and \OF{} reachability (\cref{sec:getting-started:invocation}) \\
+\bottomrule
+\end{longtable}
+
+Next, \cref{ch:user-interface} and the following user chapters cover each screen,
+\cref{ch:developer-guide} covers contributing, and \cref{ch:glossary} defines the terms used here.
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:getting-started:coverage}
+
+\begin{longtable}{@{}p{0.48\textwidth}p{0.46\textwidth}@{}}
+\caption{Sources documented in this chapter}\label{tab:getting-started:coverage}\\
+\toprule
+Source file & Sections \\
+\midrule
+\endfirsthead
+\toprule
+Source file & Sections \\
+\midrule
+\endhead
+\file{crates/wsl2-bridge/src/lib.rs} & \ref{sec:getting-started:boundary}, \ref{sec:getting-started:invocation} \\
+\file{crates/meshing/src/runner.rs} & \ref{sec:getting-started:invocation} \\
+\file{crates/meshing/src/quality_parser.rs} & \ref{sec:getting-started:limits} \\
+\file{crates/run-control/src/session.rs} & \ref{sec:getting-started:invocation}, \ref{sec:getting-started:of11} \\
+\file{crates/case-writer/src/dict_writer.rs} & \ref{sec:getting-started:of11} \\
+\file{crates/app/src/cli.rs} & \ref{sec:getting-started:invocation}, \ref{sec:getting-started:verify}, \ref{sec:getting-started:files} \\
+\file{crates/app/src/main.rs}, \file{logging.rs} & \ref{sec:getting-started:first-launch} \\
+\file{crates/app/src/gui.rs} & \ref{sec:getting-started:first-launch}, \ref{sec:getting-started:files} \\
+\file{crates/app/src/single_instance.rs} & \ref{sec:getting-started:first-launch} \\
+\file{crates/app/src/test_support.rs} & \ref{sec:getting-started:build} \\
+\file{crates/app/src/screens/mesh_workspace.rs}, \file{run_monitoring.rs} & \ref{sec:getting-started:wsl}, \ref{sec:getting-started:limits}, \ref{sec:getting-started:files} \\
+\file{crates/app/src/screens/geometry_workspace.rs} & \ref{sec:getting-started:requirements}, \ref{sec:getting-started:files} \\
+\file{crates/app/Cargo.toml}, \file{Cargo.toml}, \file{Cargo.lock} & \ref{sec:getting-started:build}, \ref{sec:getting-started:first-launch} \\
+\file{.github/workflows/ci.yml} & \ref{sec:getting-started:toolchain} \\
+\bottomrule
+\end{longtable}

@@ -1,0 +1,965 @@
+\chapter{File formats}\label{ch:file-formats}
+\index{file formats}
+
+\begin{notebox}[Scope]
+Every file \SF{} reads or writes, with schemas derived from the \code{serde} types and writer
+functions in \crate{app}, \crate{project-store}, \crate{run-control}, \crate{meshing},
+\crate{case-writer}, \crate{post-processing} and \crate{geometry}. Documented as of
+\file{develop} at commit \code{6b1e62e} (version 0.1.0), which includes the post-processing
+readers and the report export (PR \#17, merged).
+\end{notebox}
+
+% =====================================================================
+\section{Overview and locations}\label{sec:file-formats:overview}
+
+Three directories matter. Their locations come from code, not configuration:
+
+\begin{description}
+  \item[Project folder] \code{GeometryWorkspace::default_project_dir()} $=$
+    \code{dirs::document_dir()} (on Windows the user's \emph{Documents} folder), falling back to
+    the system temp directory \src{crates/app/src/screens/geometry_workspace.rs:643}. A project
+    opened with \ui{Open Project\ldots} uses the folder of the chosen file for the project file,
+    lock and recovery segments --- but the change log and run history are still written to the
+    default project folder (\cref{sec:file-formats:notes}).
+  \item[Case directory] \src{crates/app/src/screens/mesh_workspace.rs:65}
+    \code{std::env::temp_dir().join("stokesfoam-case")}, i.e.
+    \texttt{\%TEMP\%\textbackslash{}stokesfoam-case}, the default \code{case_dir} of every
+    screen; \file{gui.rs} never changes it.
+    There is one case directory per machine, shared by all projects.
+  \item[Sweep folder] wherever the sweep script lives (headless mode only).
+\end{description}
+
+Without a project, writers that need a project folder and name use the temp directory and the
+name \code{untitled} (\code{project_dir_and_name}, \src{crates/app/src/gui.rs:963}).
+
+\begin{longtable}{@{}p{0.3\textwidth} p{0.27\textwidth} p{0.18\textwidth} p{0.17\textwidth}@{}}
+\caption{Every file \SF{} reads or writes.}\label{tab:file-formats:all}\\
+\toprule
+File & Written by & Format & Section \\
+\midrule
+\endfirsthead
+\toprule
+File & Written by & Format & Section \\
+\midrule
+\endhead
+\file{<name>.stokesfoam.json} & \crate{app} (via \code{project_store::atomic_write}) & JSON & \ref{sec:file-formats:project} \\
+\file{<name>.history.jsonl} & \crate{app} \code{change_log} & JSON lines & \ref{sec:file-formats:history} \\
+\file{<name>.runs.json} & \crate{run-control} \code{history} & JSON & \ref{sec:file-formats:runs} \\
+\file{<name>.recovery-a.json}, \file{-b.json} & \crate{project-store} \code{autosave} & JSON & \ref{sec:file-formats:recovery} \\
+\file{<name>.stokesfoam.json.lock} & \crate{project-store} \code{lock} & empty & \ref{sec:file-formats:lock} \\
+\file{<target>.tmp} & \crate{project-store} \code{atomic_write} & transient & \ref{sec:file-formats:atomic} \\
+window state (\code{eframe} storage) & \crate{app} (inactive) & JSON in RON & \ref{sec:file-formats:window} \\
+case files under \file{stokesfoam-case/} & \crate{meshing}, \crate{case-writer}, \crate{geometry}, \OF{} & \OF{} ASCII & \ref{sec:file-formats:case} \\
+\file{mesh-run.log}, \file{<run_id>.log} & \crate{app} & text & \ref{sec:file-formats:logs} \\
+\file{constant/polyMesh/*}, \file{<time>/*} & \OF{}; read by \crate{post-processing} & \OF{} ASCII & \ref{sec:file-formats:post} \\
+\file{<case>-report.txt} & \crate{post-processing} \code{report} & text & \ref{sec:file-formats:report} \\
+sweep script, variants, \file{sweep_params.json}, \file{run.log} & user / \crate{run-control} & TOML, JSON, text & \ref{sec:file-formats:sweep} \\
+imported \file{*.stl} & user; read by \crate{geometry} & STL & \ref{sec:file-formats:stl} \\
+\bottomrule
+\end{longtable}
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}[t]{0.48\textwidth}
+\dirtree{%
+.1 Documents/ (project folder).
+.2 <name>.stokesfoam.json\DTcomment{project}.
+.2 <name>.stokesfoam.json.lock\DTcomment{while open}.
+.2 <name>.recovery-a.json\DTcomment{autosave A}.
+.2 <name>.recovery-b.json\DTcomment{autosave B}.
+.2 <name>.history.jsonl\DTcomment{change log}.
+.2 <name>.runs.json\DTcomment{run history}.
+}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\dirtree{%
+.1 \%TEMP\%/.
+.2 stokesfoam-case/\DTcomment{\cref{fig:file-formats:case}}.
+.2 untitled.history.jsonl\DTcomment{no project}.
+.2 untitled.runs.json\DTcomment{no project}.
+}
+\end{minipage}
+\caption{Project folder and temp-directory layout. \texttt{<name>} is the project name.}
+\label{fig:file-formats:project-tree}
+\end{figure}
+
+% =====================================================================
+\section{Project file: <name>.stokesfoam.json}\label{sec:file-formats:project}
+\index{project file}
+
+\paragraph{Lifecycle.} \ui{New Project} first writes a bare \code{Project}
+(\code{{"name", "units"}}) with a plain \code{std::fs::write}
+\src{crates/app/src/project.rs:71}; in the same frame \file{gui.rs} overwrites it atomically with
+the full \code{ProjectState}. From then on, every frame in which the captured state changes
+rewrites it with \code{save_json} (\cref{sec:crate-app:undo}). \ui{Open Project\ldots} loads it
+with \code{load_json::<ProjectState>} and runs \code{ProjectState::validate}
+(\cref{tab:crate-app:validate}) before applying it. The file is pretty-printed JSON
+(\code{serde_json::to_vec_pretty}, two-space indent). serde's default representation applies:
+unit enum variants are strings, \code{Option::None} is \code{null}, and a missing
+\code{Option} field reads as \code{null}; every other field is required on load.
+
+\begin{longtable}{@{}p{0.3\textwidth} p{0.25\textwidth} p{0.39\textwidth}@{}}
+\caption{Schema of the project file (ProjectState and nested types).}\label{tab:file-formats:project}\\
+\toprule
+JSON path & Type & Meaning / Rust source \\
+\midrule
+\endfirsthead
+\toprule
+JSON path & Type & Meaning / Rust source \\
+\midrule
+\endhead
+\code{project} & object \textbar{} null & \code{Option<Project>} \\
+\code{project.name} & string & project name; must pass \code{name_problem} \\
+\code{project.units} & \code{"Millimeters"} \textbar{} \code{"Meters"} \textbar{} \code{"Inches"} & \code{Units}; unit of all raw geometry lengths \\
+\code{geometry} & object & \code{GeometryState} \\
+\code{geometry.imported_mesh} & object \textbar{} null & \code{TriangleMesh} \\
+\code{...imported_mesh.vertices} & array of \code{[f32, f32, f32]} & welded vertex positions (finite) \\
+\code{...imported_mesh.triangles} & array of \code{[u32, u32, u32]} & indices into \code{vertices} \\
+\code{geometry.imported_file_name} & string \textbar{} null & file name of the imported STL \\
+\code{geometry.watertight_loop_count} & unsigned integer & open-edge loops last found \\
+\code{geometry.repair_report} & object \textbar{} null & \code{RepairReport} \\
+\code{...loops_fixed} & unsigned integer & loops closed by the repair \\
+\code{...volume_before}, \code{...volume_after} & number (\code{f64}) & signed volumes \\
+\code{...remaining_open_loops} & unsigned integer & loops left after repair \\
+\code{geometry.patches.patches} & array & \code{PatchSet.patches: Vec<Patch>} \\
+\code{...patches[].name} & string & patch name; must be an \OF{} word \\
+\code{...patches[].face_indices} & array of \code{u32} & triangle indices of the patch \\
+\code{geometry.domain.upstream_chords} & number (\code{f64}) & domain length upstream, in chords (default 10) \\
+\code{geometry.domain.downstream_chords} & number (\code{f64}) & domain length downstream, in chords (default 20) \\
+\code{geometry.refinement_boxes} & array & \code{Vec<RefinementBox>} \\
+\code{...[].center}, \code{...[].half_extents} & \code{[f32, f32, f32]} & box centre and half sizes \\
+\code{mesh} & object & \code{MeshState} \\
+\code{mesh.last_outcome} & object \textbar{} null & \code{MeshRunOutcome} \\
+\code{...stage_failed} & \code{"BlockMesh"} \textbar{} \code{"SnappyHexMesh"} \textbar{} \code{"CheckMesh"} \textbar{} null & first failed stage \\
+\code{...log_text} & string & combined log with \code{=== <program> ===} markers \\
+\code{...checks[]} & array & \code{QualityCheck} \\
+\code{...checks[].name} & string & \code{Non-orthogonality}, \code{Skewness}, \code{Aspect ratio} or \code{Volume ratio} \\
+\code{...checks[].value} & number (\code{f64}) & measured value (finite) \\
+\code{...checks[].limit} & string & limit as text (may be a range, e.g. \code{0.01-1}) \\
+\code{...checks[].passed} & boolean & check result \\
+\code{...checks[].failed_cells} & array of unsigned & failing cell indices \\
+\code{...cancelled} & boolean & run was cancelled \\
+\code{mesh.override_recorded} & boolean & justified quality-gate override recorded \\
+\bottomrule
+\end{longtable}
+
+Only Geometry and Mesh Workspace state is stored. Case Setup choices, run state and
+post-processing state are not.
+
+Example (the round-trip fixture of \file{crates/app/src/project_state.rs}, as \code{save_json}
+writes it):
+
+\begin{jsoncode}
+{
+  "project": {
+    "name": "Wing Study",
+    "units": "Meters"
+  },
+  "geometry": {
+    "imported_mesh": {
+      "vertices": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ]
+      ],
+      "triangles": [
+        [
+          0,
+          1,
+          2
+        ]
+      ]
+    },
+    "imported_file_name": "wing.stl",
+    "watertight_loop_count": 2,
+    "repair_report": {
+      "loops_fixed": 2,
+      "volume_before": 1.0,
+      "volume_after": 1.001,
+      "remaining_open_loops": 0
+    },
+    "patches": {
+      "patches": [
+        {
+          "name": "inlet",
+          "face_indices": [
+            0
+          ]
+        }
+      ]
+    },
+    "domain": {
+      "upstream_chords": 10.0,
+      "downstream_chords": 20.0
+    },
+    "refinement_boxes": [
+      {
+        "center": [
+          0.5,
+          0.5,
+          0.0
+        ],
+        "half_extents": [
+          0.5,
+          0.5,
+          0.1
+        ]
+      }
+    ]
+  },
+  "mesh": {
+    "last_outcome": {
+      "stage_failed": null,
+      "log_text": "=== blockMesh ===\nok\n",
+      "checks": [
+        {
+          "name": "Skewness",
+          "value": 2.0,
+          "limit": "4",
+          "passed": true,
+          "failed_cells": []
+        }
+      ],
+      "cancelled": false
+    },
+    "override_recorded": false
+  }
+}
+\end{jsoncode}
+
+% =====================================================================
+\section{Change log: <name>.history.jsonl}\label{sec:file-formats:history}
+\index{change log}
+
+Written by \code{change_log::append_entry} \src{crates/app/src/change_log.rs:57} to
+\file{<project folder>/<name>.history.jsonl}, opened in append-and-create mode: one compact JSON
+object per line, never rewritten. The only writer today is the mesh-quality override
+(\code{MeshWorkspace::submit_override}). Nothing in the application reads the file back.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Field & Type & Meaning \\
+\midrule
+\code{timestamp} & string & UTC, \code{YYYY-MM-DDTHH:MM:SSZ} (\code{now_rfc3339}) \\
+\code{kind} & string & \code{"mesh_quality_override"} \\
+\code{description} & string & \code{"Mesh quality gate overridden"} \\
+\code{justification} & string \textbar{} null & the trimmed, non-empty justification \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{jsoncode}
+{"timestamp":"2026-11-17T14:03:12Z","kind":"mesh_quality_override","description":"Mesh quality gate overridden","justification":"Skewness on trailing edge only; accepted for a first look"}
+\end{jsoncode}
+
+(Timestamp and justification are illustrative; the other values are the fixed strings the
+code writes.)
+
+% =====================================================================
+\section{Run history: <name>.runs.json}\label{sec:file-formats:runs}
+\index{run history}
+
+\code{RunHistory} \src{crates/run-control/src/history.rs:37}, saved whole with
+\code{save_json} (atomic, pretty-printed) after every change. Two writers:
+
+\begin{itemize}
+  \item \textbf{Interactive} (\code{RunMonitoring}): \file{<project folder>/<name>.runs.json}.
+    A \code{Running} record is written when a run starts; the status and \code{log_path} are
+    updated when it converges, finishes, fails or is stopped.
+  \item \textbf{Headless} (\code{cli::record_headless_history}):
+    \file{<parent of base_case>/<base_case name>.runs.json}, one record per case after the sweep.
+\end{itemize}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l p{0.3\textwidth} L@{}}
+\toprule
+Field & Type & Meaning \\
+\midrule
+\code{records} & array & \code{Vec<RunRecord>} in insertion order \\
+\code{records[].id} & string & interactive \code{run-<n>-<pid>}; headless the variant name \code{case-NNNN} \\
+\code{records[].started_at} & string & RFC 3339 UTC \\
+\code{records[].status} & string & \code{Running}, \code{Converged}, \code{Finished}, \code{Failed} or \code{Stopped} \\
+\code{records[].source} & \code{"Interactive"} or \code{{"Headless": "<script>"}} & \code{RunSource} (externally tagged) \\
+\code{records[].log_path} & string \textbar{} null & path of the full solver log \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Captured from a three-case stub sweep (base case \file{base}, relative):
+
+\begin{jsoncode}
+{
+  "records": [
+    {
+      "id": "case-0001",
+      "started_at": "2026-11-18T07:37:54Z",
+      "status": "Failed",
+      "source": {
+        "Headless": "good.toml"
+      },
+      "log_path": null
+    },
+    {
+      "id": "case-0002",
+      "started_at": "2026-11-18T07:37:54Z",
+      "status": "Finished",
+      "source": {
+        "Headless": "good.toml"
+      },
+      "log_path": "good-variants\\case-0002\\run.log"
+    }
+  ]
+}
+\end{jsoncode}
+
+(The third record, identical in shape to the second, is omitted.) Before a Run History row's log
+is opened, \file{gui.rs} canonicalises \code{log_path} and refuses it unless it lies inside the
+current case directory.
+
+% =====================================================================
+\section{Autosave recovery segments}\label{sec:file-formats:recovery}
+\index{autosave}
+
+\code{project_store::autosave} \src{crates/project-store/src/autosave.rs} writes the full
+\code{ProjectState} (same schema as \cref{sec:file-formats:project}) every
+\SI{30}{s} (\code{AUTOSAVE_INTERVAL}) while a project is open, alternating between two files in
+the project folder:
+
+\begin{center}
+\begin{tabular}{@{}l l@{}}
+\toprule
+Generation & File \\
+\midrule
+\code{A} & \file{<name>.recovery-a.json} \\
+\code{B} & \file{<name>.recovery-b.json} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each tick writes only the current generation (atomically) and then flips, so the other file
+holds the previous tick. The first tick after startup writes A.
+
+\begin{algo}[Recovery read, \code{autosave::recover}]\label{alg:file-formats:recover}
+\begin{enumerate}
+  \item Read both files' modification times. If neither exists: no state,
+    \uistr{no autosave segment was found to recover from}.
+  \item The newer one (A wins a tie; a lone existing file is ``newer'') is parsed first. On
+    success, return it with no message.
+  \item Otherwise parse the older one. On success return it with
+    \uistr{the most recent autosave (the A segment) could not be read; recovered from the B segment instead}
+    (or with A and B swapped).
+  \item Otherwise: no state, \uistr{neither autosave segment could be read; nothing was recovered}.
+\end{enumerate}
+\end{algo}
+
+\file{gui.rs} then validates the recovered state (\cref{sec:crate-app:recovery}). Segments are
+never deleted by the application.
+
+% =====================================================================
+\section{Lock file: <name>.stokesfoam.json.lock}\label{sec:file-formats:lock}
+\index{lock file}
+
+\code{project_store::lock} \src{crates/project-store/src/lock.rs}: the path is the project
+file's path with \file{.lock} appended. \code{acquire_lock} writes an \emph{empty} file when a
+project is created or opened; \code{release_lock} deletes it on a clean exit or when the user
+chooses \ui{Discard} in \ui{Recover Project?}. Its presence at launch
+(\code{was_unclean_shutdown}) means the previous session did not exit cleanly. The content is
+never read.
+
+% =====================================================================
+\section{Atomic-write temporary files}\label{sec:file-formats:atomic}
+
+\code{atomic_write(path, bytes)} \src{crates/project-store/src/atomic_write.rs:11} writes
+\file{<path>.tmp} (the full file name plus \file{.tmp}, e.g.
+\file{Wing Study.stokesfoam.json.tmp}) and renames it over \file{<path>}. A crash between the
+two steps leaves the \file{.tmp} file behind and the original intact. Used for the project file,
+recovery segments and run history; \emph{not} for the change log, the bare initial project file,
+the case dictionaries, logs or the report.
+
+% =====================================================================
+\section{Window-state storage}\label{sec:file-formats:window}
+
+\file{gui.rs} serialises \code{PersistedState} to a JSON string and stores it in \code{eframe}'s
+key--value storage under the key \code{stokesfoam-window-state}:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Field & Type & Meaning \\
+\midrule
+\code{window_pos} & \code{[f32, f32]} \textbar{} null & outer-rectangle origin \\
+\code{window_size} & \code{[f32, f32]} \textbar{} null & outer-rectangle size \\
+\code{maximized} & boolean & window maximized \\
+\code{active_tab} & unsigned & workflow tab 0--5 \\
+\code{last_project_dir} & string \textbar{} null & folder of the open project \\
+\code{last_project_name} & string \textbar{} null & name of the open project \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{warningbox}[Not written in the current build]
+\code{eframe}'s storage exists only with its \code{persistence} feature, which \crate{app} does
+not enable (\cref{sec:crate-app:window-state}). No window-state file is created, and nothing is
+restored on relaunch.
+\end{warningbox}
+
+% =====================================================================
+\section{OpenFOAM case directory}\label{sec:file-formats:case}
+\index{case directory}
+
+\begin{figure}[htbp]
+\centering
+\dirtree{%
+.1 \%TEMP\%/stokesfoam-case/.
+.2 system/.
+.3 controlDict\DTcomment{\crate{meshing} \code{case_writer}}.
+.3 blockMeshDict\DTcomment{\crate{meshing} \code{case_writer}}.
+.3 snappyHexMeshDict\DTcomment{\crate{meshing} \code{case_writer}}.
+.3 fvSchemes\DTcomment{\crate{case-writer} \code{dict_writer}}.
+.3 fvSolution\DTcomment{\crate{case-writer} \code{dict_writer}}.
+.2 constant/.
+.3 triSurface/.
+.4 geometry.stl\DTcomment{\crate{meshing} via \crate{geometry} \code{stl::write}}.
+.3 turbulenceProperties\DTcomment{\crate{case-writer} \code{dict_writer}}.
+.3 polyMesh/\DTcomment{written by \OF{}; read by \crate{post-processing}}.
+.4 points, faces, owner, neighbour, \ldots.
+.2 0/.
+.3 U, p, k, epsilon\DTcomment{\crate{case-writer} \code{dict_writer}}.
+.2 <time>/\DTcomment{written by \OF{} solvers; read by \crate{post-processing}}.
+.3 U, p, k, epsilon, \ldots.
+.2 mesh-run.log\DTcomment{\crate{app} \code{open_mesh_log}, on \ui{View log}}.
+.2 run-<n>-<pid>.log\DTcomment{\crate{app} \code{RunMonitoring::finish_run}}.
+}
+\caption{The case directory and which component writes each file.}
+\label{fig:file-formats:case}
+\end{figure}
+
+\paragraph{When files are written.}
+\begin{itemize}
+  \item \ui{Mesh} (and \ui{Apply and Re-mesh}): \code{meshing::case_writer::write_case}
+    \src{crates/meshing/src/case_writer.rs:37} creates \file{system/} and
+    \file{constant/triSurface/} and (over)writes \file{controlDict}, \file{blockMeshDict},
+    \file{snappyHexMeshDict} and \file{geometry.stl}. It first rejects any patch name that is not
+    an \OF{} word. Then \cli{blockMesh}, \cli{snappyHexMesh} and \cli{checkMesh} run, each as
+    \cli{wsl.exe -d Ubuntu <program> -case <case dir>}.
+  \item \ui{Solve} on the Case Setup Review step: \code{case_writer::dict_writer::write_case}
+    \src{crates/case-writer/src/dict_writer.rs:12} validates first and writes nothing on error;
+    otherwise it creates \file{system/}, \file{constant/}, \file{0/} and writes the seven files
+    below. \file{controlDict} and the mesh dictionaries are not rewritten.
+  \item \ui{Run}: \cli{simpleFoam -case <case dir>}; time directories and \file{polyMesh} are
+    \OF's output, not \SF's.
+\end{itemize}
+No file named \file{transportProperties} or \file{physicalProperties} is written by any crate.
+Plain \code{std::fs::write} is used for all case files (not atomic).
+
+\subsection{Common header}
+
+Every generated dictionary starts with this header (\code{class} is \code{dictionary} except
+for the field files):
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      <name>;
+}
+
+\end{foamcode}
+
+\subsection{system/controlDict (meshing)}
+
+\begin{foamcode}
+startFrom       latestTime;
+stopAt          endTime;
+endTime         1000;
+deltaT          1;
+writeControl    timeStep;
+writeInterval   1;
+\end{foamcode}
+
+There is no \code{application} entry. \code{startFrom latestTime} is what lets a stopped run
+resume from the last written time directory.
+
+\subsection{system/blockMeshDict (meshing)}
+
+Let the imported STL's bounding box be $[\vect{b}_{\min}, \vect{b}_{\max}]$, chord
+$c = b_{\max,x} - b_{\min,x}$, and $(U, D)$ the domain's upstream/downstream chord multiples.
+With $u = U c$ and $\delta = D c$ the box corners are
+\begin{equation}
+  x \in [b_{\min,x} - u,\ b_{\max,x} + \delta],\quad
+  y \in [b_{\min,y} - u,\ b_{\max,y} + u],\quad
+  z \in [b_{\min,z} - u,\ b_{\max,z} + u],
+  \label{eq:file-formats:block}
+\end{equation}
+i.e. $y$ and $z$ get the upstream distance as margin on both sides. Numbers are written with
+Rust's \code{f64} \code{Display}.
+
+\begin{foamcode}
+scale   1;
+
+vertices
+(
+    (x_min y_min z_min)
+    (x_max y_min z_min)
+    (x_max y_max z_min)
+    (x_min y_max z_min)
+    (x_min y_min z_max)
+    (x_max y_min z_max)
+    (x_max y_max z_max)
+    (x_min y_max z_max)
+);
+
+blocks
+(
+    hex (0 1 2 3 4 5 6 7) (20 20 20) simpleGrading (1 1 1)
+);
+
+edges
+(
+);
+
+boundary
+(
+    domain
+    {
+        type patch;
+        faces
+        (
+            (0 1 2 3)
+            (4 5 6 7)
+            (0 1 5 4)
+            (1 2 6 5)
+            (2 3 7 6)
+            (3 0 4 7)
+        );
+    }
+);
+\end{foamcode}
+
+The cell count per axis is the constant \code{BACKGROUND_CELLS_PER_AXIS = 20}.
+
+\subsection{system/snappyHexMeshDict (meshing)}
+
+One \code{refinementBox<i>} (index from 0) per refinement box, with
+$\text{min} = \text{center} - \text{half\_extents}$ and $\text{max} = \text{center} +
+\text{half\_extents}$; one \code{<patch> { type wall; }} line per named patch.
+
+\begin{foamcode}
+geometry
+{
+    geometry.stl
+    {
+        type triSurfaceMesh;
+        name geometryShape;
+    }
+    refinementBox0
+    {
+        type searchableBox;
+        min (min_x min_y min_z);
+        max (max_x max_y max_z);
+    }
+};
+
+castellatedMeshControls
+{
+    maxLocalCells 1000000;
+    maxGlobalCells 2000000;
+    refinementSurfaces
+    {
+        geometryShape
+        {
+            level (0 0);
+        inlet { type wall; }
+        }
+    }
+    refinementRegions
+    {
+    }
+};
+
+snapControls
+{
+    nSmoothPatch 3;
+    tolerance 2.0;
+    nSolveIter 30;
+    nRelaxIter 5;
+};
+
+addLayersControls
+{
+    layers { }
+    relativeSizes true;
+};
+
+meshQualityControls
+{
+    maxNonOrtho 70;
+    maxBoundarySkewness 20;
+    maxInternalSkewness 4;
+};
+\end{foamcode}
+
+The file contains no \code{castellatedMesh}/\code{snap}/\code{addLayers} switches and no
+\code{locationInMesh}. The module comment states the dictionary text follows documented \OF{}
+syntax and has not been confirmed against a real run.
+
+\subsection{constant/triSurface/geometry.stl (meshing, via geometry)}
+
+ASCII STL from \code{geometry::stl::write} \src{crates/geometry/src/stl.rs:233}: solid name
+\code{geometry}, every facet normal written as \code{0 0 0}, vertices with \code{f32}
+\code{Display}:
+
+\begin{textcode}
+solid geometry
+facet normal 0 0 0
+  outer loop
+    vertex 0 0 0
+    vertex 1 0 0
+    vertex 0 1 0
+  endloop
+endfacet
+endsolid geometry
+\end{textcode}
+
+\subsection{system/fvSchemes (case-writer)}
+
+\code{<div>}, \code{<grad>} and \code{<laplacian>} are the Numerics-step values (defaults
+\code{Gauss upwind}, \code{Gauss linear}, \code{Gauss linear corrected}).
+
+\begin{foamcode}
+ddtSchemes
+{
+    default steadyState;
+}
+
+gradSchemes
+{
+    default <grad>;
+}
+
+divSchemes
+{
+    default none;
+    div(phi,U) bounded <div>;
+    div(phi,k) bounded <div>;
+    div(phi,epsilon) bounded <div>;
+}
+
+laplacianSchemes
+{
+    default <laplacian>;
+}
+
+interpolationSchemes
+{
+    default linear;
+}
+
+snGradSchemes
+{
+    default corrected;
+}
+\end{foamcode}
+
+\subsection{system/fvSolution (case-writer, fixed text)}
+
+\begin{foamcode}
+solvers
+{
+    p
+    {
+        solver GAMG;
+        tolerance 1e-06;
+        relTol 0.1;
+    }
+    U
+    {
+        solver smoothSolver;
+        tolerance 1e-08;
+        relTol 0.1;
+    }
+}
+
+SIMPLE
+{
+    nNonOrthogonalCorrectors 2;
+    residualControl
+    {
+        p 1e-3;
+        U 1e-4;
+    }
+}
+
+relaxationFactors
+{
+    fields
+    {
+        p 0.3;
+    }
+    equations
+    {
+        U 0.7;
+    }
+}
+\end{foamcode}
+
+The \code{residualControl} values are the same constants
+(\code{PRESSURE_CRITERION}, \code{VELOCITY_CRITERION}) that \crate{run-control} uses to mark a
+run Converged. No solver entries for \code{k} or \code{epsilon} are written.
+
+\subsection{constant/turbulenceProperties (case-writer)}
+
+\begin{foamcode}
+simulationType RAS;
+
+RAS
+{
+    RASModel <model>;
+    turbulence on;
+    printCoeffs on;
+}
+\end{foamcode}
+
+\code{<model>} is \code{kEpsilon} (default) or \code{kOmegaSST}.
+
+\subsection{0/U, 0/p, 0/k, 0/epsilon (case-writer)}
+
+Each field file has \code{boundaryField} entries only for the patches in the wizard's role list,
+in order; no entry is written for the \code{blockMeshDict} patch \code{domain}. With inlet speed
+$V$ (\si{m/s}, default 0 if unset) and turbulence intensity $I$ (percent, default 5):
+\begin{equation}
+  k = \tfrac{3}{2}\,\Bigl(V\,\frac{I}{100}\Bigr)^{2}.
+  \label{eq:file-formats:k}
+\end{equation}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}l L L L L L@{}}
+\toprule
+File & \code{class} & \code{dimensions} & \code{internalField} & Inlet & Outlet / Wall \\
+\midrule
+\file{0/U} & \code{volVectorField} & \code{[0 1 -1 0 0 0 0]} & \code{uniform (0 0 0)} & \code{fixedValue}, \code{uniform (V 0 0)} & \code{zeroGradient} / \code{noSlip} \\
+\file{0/p} & \code{volScalarField} & \code{[0 2 -2 0 0 0 0]} & \code{uniform 0} & \code{zeroGradient} & \code{fixedValue uniform 0} / \code{zeroGradient} \\
+\file{0/k} & \code{volScalarField} & \code{[0 2 -2 0 0 0 0]} & \code{uniform k} & \code{fixedValue}, \code{uniform k} & \code{zeroGradient} / \code{zeroGradient} \\
+\file{0/epsilon} & \code{volScalarField} & \code{[0 2 -2 0 0 0 0]} & \code{uniform k} & \code{fixedValue}, \code{uniform k} & \code{zeroGradient} / \code{zeroGradient} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Example \file{0/U} body for patches \code{inlet} (Inlet, $V = 10$), \code{outlet}, \code{wing}
+(Wall):
+
+\begin{foamcode}
+dimensions [0 1 -1 0 0 0 0];
+internalField uniform (0 0 0);
+
+boundaryField
+{
+    inlet
+    {
+        type fixedValue;
+        value uniform (10 0 0);
+    }
+    outlet
+    {
+        type zeroGradient;
+    }
+    wing
+    {
+        type noSlip;
+    }
+}
+\end{foamcode}
+
+\begin{warningbox}[epsilon]
+\file{0/epsilon} is produced by the same function as \file{0/k}
+(\code{turbulence_field_text(state, "epsilon")}): it carries $k$'s value from
+\cref{eq:file-formats:k} and $k$'s dimensions \code{[0 2 -2 0 0 0 0]}, differing only in
+\code{object epsilon}.
+\end{warningbox}
+
+\subsection{Log files}\label{sec:file-formats:logs}
+
+\begin{description}
+  \item[\file{mesh-run.log}] written by \code{open_mesh_log} only when \ui{View log} is clicked:
+    the last mesh run's combined output, starting at the failing stage's
+    \code{=== <program> ===} marker if a stage failed (whole log otherwise). Each stage's output
+    is preceded by \code{=== blockMesh ===}, \code{=== snappyHexMesh ===} or
+    \code{=== checkMesh ===}; stdout and stderr lines are interleaved in arrival order.
+  \item[\file{run-<n>-<pid>.log}] written by \code{RunMonitoring::finish_run} when an
+    interactive run converges, finishes, fails or is stopped: every output line of
+    \cli{simpleFoam}, newline-terminated. Its path is stored in the run history.
+\end{description}
+
+% =====================================================================
+\section{Files read by post-processing}\label{sec:file-formats:post}
+\index{post-processing input}
+
+\crate{post-processing} reads only \OF's own files, never any \SF{} metadata.
+
+\paragraph{Latest time directory.} \code{find_latest_time_dir(case)}
+\src{crates/post-processing/src/field_reader.rs:82} picks the sub-directory whose name parses as
+\code{f64} with the largest value (\file{constant}, \file{system} and other non-numeric names are
+skipped). The screen treats the case as ``run'' only if that value is $> 0$.
+
+\paragraph{Mesh.} \code{load_poly_mesh} reads \file{constant/polyMesh/points}, \file{faces},
+\file{owner} and \file{neighbour}; all four are required. Recognised shape: \code{//} comments
+are stripped; the first line consisting only of an integer $N$ that is followed by a line
+\code{(} opens the list; entries are one per line until a line \code{)}; the entry count must
+equal $N$. Entries:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+File & Entry & Parsed as \\
+\midrule
+\file{points} & \code{(x y z)} & three \code{f64} \\
+\file{faces} & \code{n(i0 i1 ... )} & point indices between the first \code{(} and the last character \\
+\file{owner}, \file{neighbour} & \code{i} & one cell index per line \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Cell centres are the mean of the centres of all faces touching the cell (via \code{owner} for
+every face and \code{neighbour} for internal faces), with the face centre the mean of its points:
+\begin{equation}
+  \vect{x}_c = \frac{1}{\abs{F_c}} \sum_{f \in F_c} \frac{1}{\abs{f}} \sum_{i \in f} \vect{p}_i .
+  \label{eq:file-formats:centre}
+\end{equation}
+
+\paragraph{Fields.} \code{read_result_fields(time_dir)} reads whichever of \file{U}, \file{p},
+\file{k}, \file{epsilon} exist (at least one is required). In each, the text after
+\code{internalField} must be either \code{uniform <value>;} or
+\code{nonuniform List<...>} followed by the count/list block above; a value is a scalar or a
+parenthesised three-vector. \code{boundaryField} is ignored. A missing or unparsable file yields
+the \uistr{Could not read the result fields: the time directory is incomplete.} banner.
+
+% =====================================================================
+\section{Exported report}\label{sec:file-formats:report}
+\index{report}
+
+\ui{Export Report\ldots} opens a native Save dialog (default
+\file{<case_name>-report.txt}, filter \uistr{Text}) and writes
+\code{generate_report_text} \src{crates/post-processing/src/report.rs:8} with plain
+\code{std::fs::write}. \code{<case_name>} is the project name (or \code{untitled}); the solver is
+always \code{simpleFoam}; the cell count has thousands separators; the point is the picked point
+(or \code{(0.00, 0.00, 0.00)} if none); one line per loaded field at the nearest cell, in
+\code{BTreeMap} order (\code{U}, \code{epsilon}, \code{k}, \code{p}), each value to one decimal.
+
+\begin{textcode}
+Case: Wing Study, simpleFoam, 842,114 cells.
+Point (0.12, 0.40, 0.00)
+U = (10.2, 0.3, 0.0)
+epsilon = 0.1
+k = 0.4
+p = -12.5
+\end{textcode}
+
+(The values above illustrate the format; they are not from a real run.)
+
+% =====================================================================
+\section{Headless sweep files}\label{sec:file-formats:sweep}
+
+\begin{figure}[htbp]
+\centering
+\dirtree{%
+.1 <script dir>/.
+.2 sweep.toml\DTcomment{input, \cref{sec:cli-reference:sweep}}.
+.2 sweep-variants/\DTcomment{\code{<stem>-variants}}.
+.3 case-0001/\DTcomment{full copy of \code{base_case}}.
+.4 \ldots{} base case files \ldots.
+.4 sweep\_params.json\DTcomment{the combination}.
+.4 run.log\DTcomment{solver output, if started}.
+.3 case-0002/.
+.1 <parent of base\_case>/.
+.2 <base case>/.
+.2 <base case name>.runs.json\DTcomment{\cref{sec:file-formats:runs}}.
+}
+\caption{Files created by stokesfoam run-script.}
+\label{fig:file-formats:sweep}
+\end{figure}
+
+\file{sweep_params.json} is the combination table serialised with
+\code{serde_json::to_vec_pretty}, e.g. for \code{inlet_velocity = 10.0},
+\code{turbulence_intensity = 5.0}:
+
+\begin{jsoncode}
+{
+  "inlet_velocity": 10.0,
+  "turbulence_intensity": 5.0
+}
+\end{jsoncode}
+
+An empty combination gives \code{{}}. The file is not read by any \SF{} code.
+
+% =====================================================================
+\section{Imported geometry (STL)}\label{sec:file-formats:stl}
+
+\code{geometry::stl::parse_cancelable} reads ASCII or binary STL; vertices are welded. Only the
+\file{.stl} extension (case-insensitive) is accepted by \code{is_supported_extension}; the import
+dialog also offers \file{.step}/\file{.stp}, which are rejected with
+\uistr{Could not import this file: unsupported format.} Details: \cref{ch:crate-geometry}.
+
+% =====================================================================
+\section{Notes and discrepancies}\label{sec:file-formats:notes}
+
+\begin{enumerate}
+  \item \file{docs/architecture.md} \S3 places the case under \file{<project-dir>/case/}; the
+    code uses one shared \texttt{\%TEMP\%\textbackslash{}stokesfoam-case}.
+  \item Change log and run history always go to the \emph{default} project folder
+    (\code{project_dir_and_name}), even for a project opened from elsewhere.
+  \item Window state is never written (no \code{persistence} feature).
+  \item \file{0/epsilon} duplicates \file{0/k}'s value and dimensions.
+  \item No \file{transportProperties}/\file{physicalProperties} is written.
+  \item \cli{snappyHexMesh} is invoked with only \cli{-case <dir>} (no \cli{-overwrite}).
+  \item The headless \code{base_case} is resolved relative to the working directory, while the
+    variants directory is placed beside the script.
+\end{enumerate}
+
+% =====================================================================
+\section{Coverage}\label{sec:file-formats:coverage}
+
+\begin{longtable}{@{}p{0.36\textwidth} p{0.42\textwidth} p{0.14\textwidth}@{}}
+\toprule
+Source file & Items documented & Section \\
+\midrule
+\endhead
+\file{crates/app/src/project.rs} & \code{Project}, \code{Units}, \code{create} & \ref{sec:file-formats:project} \\
+\file{crates/app/src/project_state.rs} & \code{ProjectState}, \code{GeometryState}, \code{MeshState}, \code{validate} & \ref{sec:file-formats:project} \\
+\file{crates/app/src/change_log.rs} & \code{ChangeLogEntry}, \code{append_entry}, \code{now_rfc3339} & \ref{sec:file-formats:history} \\
+\file{crates/app/src/gui.rs} & \code{PersistedState}, \code{STORAGE_KEY}, \code{open_mesh_log}, \code{export_post_processing_report}, \code{project_dir_and_name} & \ref{sec:file-formats:window}, \ref{sec:file-formats:logs}, \ref{sec:file-formats:report} \\
+\file{crates/app/src/cli.rs} & \code{record_headless_history} & \ref{sec:file-formats:runs} \\
+\file{crates/app/src/screens/geometry_workspace.rs} & \code{default_project_dir} & \ref{sec:file-formats:overview} \\
+\file{crates/app/src/screens/mesh_workspace.rs} & \code{case_dir}, \code{submit_override} & \ref{sec:file-formats:case}, \ref{sec:file-formats:history} \\
+\file{crates/app/src/screens/run_monitoring.rs} & \code{begin_run}, \code{finish_run} & \ref{sec:file-formats:runs}, \ref{sec:file-formats:logs} \\
+\file{crates/project-store/src/atomic_write.rs} & \code{atomic_write}, \code{tmp_path_for}, \code{save_json}, \code{load_json} & \ref{sec:file-formats:atomic} \\
+\file{crates/project-store/src/autosave.rs} & \code{AUTOSAVE_INTERVAL}, \code{should_autosave}, \code{Generation}, \code{write_recovery_segment}, \code{RecoveryOutcome}, \code{recover} & \ref{sec:file-formats:recovery} \\
+\file{crates/project-store/src/lock.rs} & \code{was_unclean_shutdown}, \code{acquire_lock}, \code{release_lock} & \ref{sec:file-formats:lock} \\
+\file{crates/run-control/src/history.rs} & \code{RunStatusRecord}, \code{RunSource}, \code{RunRecord}, \code{RunHistory} & \ref{sec:file-formats:runs} \\
+\file{crates/run-control/src/sweep.rs} & \code{generate_case_variants}, \code{run_sweep} (\file{run.log}) & \ref{sec:file-formats:sweep} \\
+\file{crates/meshing/src/case_writer.rs} & \code{write_case}, \code{is_valid_openfoam_word} & \ref{sec:file-formats:case} \\
+\file{crates/meshing/src/runner.rs} & \code{MeshStage}, \code{MeshRunOutcome}, \code{log_from_stage} & \ref{sec:file-formats:project}, \ref{sec:file-formats:logs} \\
+\file{crates/meshing/src/quality_parser.rs} & \code{QualityCheck} & \ref{sec:file-formats:project} \\
+\file{crates/case-writer/src/dict_writer.rs} & \code{write_case} & \ref{sec:file-formats:case} \\
+\file{crates/post-processing/src/field_reader.rs} & \code{find_latest_time_dir}, \code{read_result_fields}, \code{parse_field_file} & \ref{sec:file-formats:post} \\
+\file{crates/post-processing/src/poly_mesh.rs} & \code{load_poly_mesh}, \code{parse_points}, \code{parse_faces}, \code{parse_owner_or_neighbour}, \code{compute_cell_centers} & \ref{sec:file-formats:post} \\
+\file{crates/post-processing/src/report.rs} & \code{generate_report_text}, \code{write_report} & \ref{sec:file-formats:report} \\
+\file{crates/geometry/src/mesh.rs}, \file{patch.rs}, \file{domain.rs}, \file{repair.rs} & \code{TriangleMesh}, \code{PatchSet}, \code{Patch}, \code{DomainBox}, \code{RefinementBox}, \code{RepairReport} & \ref{sec:file-formats:project} \\
+\file{crates/geometry/src/stl.rs} & \code{write}, \code{parse_cancelable}, \code{is_supported_extension} & \ref{sec:file-formats:case}, \ref{sec:file-formats:stl} \\
+\bottomrule
+\end{longtable}

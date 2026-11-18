@@ -1,0 +1,940 @@
+% =====================================================================
+%  Chapter: Developer Guide
+%  Scope: repo layout, crate graph, build/test/lint, test levels, stub
+%  backend, CI, conventions, adding screens/tabs/backend calls, git
+%  workflow, peak-workflow process, key-decisions log.
+% =====================================================================
+\chapter{Developer Guide}\label{ch:developer-guide}
+
+This chapter is for contributors. It covers how the repository is organised, how to build and
+test it, the conventions every change must follow, how to extend the application (a screen, a
+workflow tab, an \OF{} program call), how work moves through git and the peak-workflow
+process, and why the architecture looks the way it does. It describes the code on \code{develop} at
+commit \code{6b1e62e}, which includes the Post-Processing epic (PR~\#17, merged). The
+per-crate reference chapters (\cref{ch:crate-app} onward) cover each crate's API.
+
+% ---------------------------------------------------------------------
+\section{Repository layout}\label{sec:developer-guide:layout}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.95\textwidth}
+\dirtree{%
+.1 StokesFOAM/.
+.2 Cargo.toml\DTcomment{workspace: 9 members, shared version 0.1.0, edition 2021}.
+.2 Cargo.lock\DTcomment{committed lockfile}.
+.2 CLAUDE.md\DTcomment{project conventions (authoritative)}.
+.2 CHANGELOG.md\DTcomment{Keep a Changelog; 0.1.0 UNDER DEVELOPMENT}.
+.2 README.md.
+.2 \texttt{.github}/workflows/ci.yml\DTcomment{CI: fmt, build, clippy, test on windows-latest}.
+.2 crates/.
+.3 app/\DTcomment{lib \texttt{app} + bin \texttt{stokesfoam}: GUI shell, CLI, screens}.
+.4 src/screens/\DTcomment{S-01 to S-05, one module per screen}.
+.4 src/widgets/\DTcomment{shared widgets (\texttt{error\_banner.rs})}.
+.4 tests/\DTcomment{integration tests (\texttt{cli.rs}, \texttt{geometry\_workspace.rs})}.
+.3 geometry/\DTcomment{STL I/O, watertight check, repair, patches, domain boxes}.
+.3 meshing/\DTcomment{mesh dicts, blockMesh/snappyHexMesh/checkMesh runner, quality parse}.
+.3 case-writer/\DTcomment{Case Setup wizard state + fvSchemes/fvSolution/0/ writer}.
+.3 run-control/\DTcomment{simpleFoam session, residuals, run history, headless sweeps}.
+.3 post-processing/\DTcomment{polyMesh + field reader, cut plane, report}.
+.3 project-store/\DTcomment{atomic writes, autosave, lock file, undo stack, run lock}.
+.3 wsl2-bridge/\DTcomment{\texttt{Backend} trait + real \texttt{wsl.exe} implementation}.
+.3 stub-backend/\DTcomment{fake \texttt{Backend} for fast tests}.
+.2 docs/.
+.3 requirements/\DTcomment{TOR \texttt{.feature.md}, tracing JSON, \texttt{changes/} records}.
+.3 implementation-plan/\DTcomment{phase indexes, epic specs, \texttt{status/}, \texttt{session-handoffs/}}.
+.3 product-vision-planning/\DTcomment{vision, ConOps, \texttt{ux/} screens + wireframes}.
+.3 manual/\DTcomment{this manual (LaTeX)}.
+.3 architecture.md, design-notes.md\DTcomment{as-built architecture and decisions}.
+.3 requirements-specification.md\DTcomment{source specification (ARC-01 \ldots)}.
+.3 atomic-requirements-checklist.md, traceability-table.md.
+.3 implementation-plan.md\DTcomment{the 11-phase plan, test levels, risk register}.
+.2 target/\DTcomment{build output (never committed)}.
+}
+\end{minipage}
+\caption{Repository layout}\label{fig:developer-guide:layout}
+\end{figure}
+
+\begin{notebox}[Directories named elsewhere that do not exist]
+The \file{README.md} Architecture section and the design notes mention \file{cpp/} (the narrow
+C++ interface over OpenCASCADE/VTK) and a top-level \file{app/}. Neither exists. The GUI lives in
+\file{crates/app/}, and the C++ layer is \planned{} (STEP import is Phase~8a). \crate{rayon} and
+MPI are also declared in \file{CLAUDE.md} but are not dependencies yet~\planned{}.
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Crate dependency graph}\label{sec:developer-guide:crates}
+\index{crate dependency graph}
+
+\Cref{fig:developer-guide:crate-graph} is built from the \code{path} dependencies in each
+crate's \file{Cargo.toml}. \crate{app} depends on all eight library crates, including
+\crate{stub-backend} as a \emph{normal} dependency. The stub therefore ships in the release
+binary, where the debug-only ``Simulate WSL2 error'' button and the hidden
+\cli{run-script --stub-backend} flag use it. \crate{meshing} and \crate{run-control} use
+\crate{stub-backend} only as a dev-dependency.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=14mm and 6mm, every node/.style={font=\small}]
+  \node[sfbox, minimum width=28mm, fill=sfAccent!12] (app) {\textbf{app}\\\scriptsize lib + bin \texttt{stokesfoam}};
+  % middle layer
+  \node[sfbox, below left=16mm and 22mm of app] (cw) {case-writer};
+  \node[sfbox, right=6mm of cw] (mesh) {meshing};
+  \node[sfbox, right=6mm of mesh] (rc) {run-control};
+  \node[sfbox, right=6mm of rc] (pp) {post-processing};
+  % bottom layer
+  \node[sfbox, below=16mm of cw] (geo) {geometry};
+  \node[sfbox, below=16mm of rc] (stub) {stub-backend};
+  \node[sfbox, right=6mm of stub] (ps) {project-store};
+  \node[sfbox, below=14mm of stub] (wsl) {wsl2-bridge};
+  % app edges
+  \foreach \x in {cw,mesh,rc,pp} \draw[sfarrow] (app) -- (\x);
+  \draw[sfarrow] (app.west) -| (geo.north west);
+  \draw[sfarrow] (app) to[out=-10,in=60] (ps);
+  \draw[sfarrow] (app.east) -- ++(48mm,0) |- (wsl.east);
+  \draw[sfarrow] (app) to[out=-60,in=80] (stub);
+  % other normal deps
+  \draw[sfarrow] (cw) -- (geo);
+  \draw[sfarrow] (mesh) -- (geo);
+  \draw[sfarrow] (mesh) to[out=-100,in=150] (wsl);
+  \draw[sfarrow] (rc) to[out=-30,in=160] (ps);
+  \draw[sfarrow] (rc) to[out=-70,in=110] (wsl);
+  \draw[sfarrow] (stub) -- (wsl);
+  % dev deps
+  \draw[sfdash] (mesh) -- node[sfnote, left, pos=0.4]{dev} (stub);
+  \draw[sfdash] (rc) to[out=-120,in=60] node[sfnote, right, pos=0.4]{dev} (stub);
+  % legend
+  \node[sfnote, anchor=north west, align=left] at ($(geo.south west)+(0,-6mm)$)
+    {solid arrow: \texttt{[dependencies]} path dep\\ dashed arrow: \texttt{[dev-dependencies]} only};
+\end{tikzpicture}
+\caption{Workspace crate dependency graph (path dependencies only)}
+\label{fig:developer-guide:crate-graph}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Workspace crates}\label{tab:developer-guide:crates}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.17\textwidth} L >{\raggedright\arraybackslash}p{0.25\textwidth}@{}}
+\toprule
+Crate & Purpose & Path dependencies \\
+\midrule
+\crate{app} & GUI shell (\file{gui.rs}), CLI (\file{cli.rs}), logging, screens S-01 to S-05,
+  \code{ProjectState}, change log, theme tokens, 3D viewport & all eight below \\
+\crate{geometry} & STL parse/write, watertight check, fan-triangulation repair, patches, domain
+  and refinement boxes & none (\crate{byteorder}, \crate{serde}) \\
+\crate{meshing} & \file{blockMeshDict}/\file{snappyHexMeshDict}/\file{controlDict} writer,
+  \code{run_mesh_sequence}, \code{checkMesh} parser, suggested fix & \crate{geometry},
+  \crate{wsl2-bridge}; dev: \crate{stub-backend} \\
+\crate{case-writer} & \code{WizardState} and validation; writes \file{fvSchemes},
+  \file{fvSolution}, \file{turbulenceProperties}, \file{0/{U,p,k,epsilon}} & \crate{geometry} \\
+\crate{run-control} & \code{RunSession}, residual parsing and convergence, \code{RunHistory},
+  headless sweeps & \crate{wsl2-bridge}, \crate{project-store}; dev: \crate{stub-backend} \\
+\crate{post-processing} & polyMesh and field-file reader, cut plane, report text & none \\
+\crate{project-store} & atomic writes, autosave segments, lock file, \code{UndoStack<T>}, run lock
+  & none (\crate{serde}, \code{serde_json}) \\
+\crate{wsl2-bridge} & \code{Backend} trait, \code{BackendError}, \code{Wsl2Bridge} & none \\
+\crate{stub-backend} & \code{StubBackend}: configurable fake \code{Backend} & \crate{wsl2-bridge} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Build, test, lint and format}\label{sec:developer-guide:build}
+
+\begin{table}[H]
+\centering
+\caption{Day-to-day commands (run from the repository root)}\label{tab:developer-guide:commands}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Command & Purpose \\
+\midrule
+\cli{cargo build --release} & Release build; binary at \file{target/release/stokesfoam.exe} \\
+\cli{cargo run --} & Launch the GUI (debug build) \\
+\cli{cargo run -- --version} & Prints \texttt{stokesfoam v0.1.0}, exit 0: the smoke check \\
+\cli{cargo test --workspace} & All unit and integration tests (stub backend; no WSL2 needed) \\
+\cli{cargo test -p meshing} & One crate's tests \\
+\cli{cargo clippy --workspace --all-targets -- -D warnings} & Lint exactly as CI does (includes test code) \\
+\cli{cargo fmt --all} / \cli{cargo fmt --all -- --check} & Format / check formatting as CI does \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\file{CLAUDE.md} lists \cli{cargo clippy -- -D warnings}. CI also passes \cli{--workspace} and
+\cli{--all-targets}, which lints test code too. Run the CI form locally so CI holds no surprises.
+
+\subsection{The verification-before-commit rule}\label{sec:developer-guide:verify-rule}
+
+\file{CLAUDE.md} makes this rule \emph{critical}: \textbf{never commit before verification}. A
+successful compile is not working code.
+
+\begin{algo}[Verification before commit]\label{alg:developer-guide:verify}
+\begin{enumerate}
+  \item \textbf{Implement} the change.
+  \item \textbf{Lint}: \cli{cargo clippy -- -D warnings} (and \cli{cargo fmt}).
+  \item \textbf{Build}: \cli{cargo build --release}.
+  \item \textbf{Verify}: run the tool with a known input (\cli{cargo run -- --version}, or a
+    tutorial case once solver integration exists) and confirm the expected output. Run
+    \cli{cargo test}. For UI changes, also review \cli{cargo run} by hand.
+  \item \textbf{Commit} only after step 4 passes.
+\end{enumerate}
+\end{algo}
+
+Changes to \OF{} case files need an actual \OF{} run to verify, not just a type check. Until the
+real-backend gate exists~\planned{}, say plainly in the commit or handoff that a dictionary change
+was verified only against fixtures.
+
+% ---------------------------------------------------------------------
+\section{Test levels and organisation}\label{sec:developer-guide:tests}
+\index{test levels}
+
+\file{docs/implementation-plan.md} \S1.3 defines nine test levels. The four that matter day to day
+are shown in \cref{fig:developer-guide:pyramid}. Lower layers are faster and more numerous.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[every node/.style={font=\small}]
+  \def\h{11mm}
+  \node[trapezium, trapezium angle=72, draw=sfAccent, fill=sfAccent!25, minimum height=\h,
+    text width=40mm, align=center] (sys) at (0,3*\h)
+    {\textbf{System / validation}\\\scriptsize real WSL2 + \OF{} \planned};
+  \node[trapezium, trapezium angle=72, draw=sfAccent, fill=sfAccent!18, minimum height=\h,
+    text width=62mm, align=center] (ui) at (0,2*\h)
+    {\textbf{UI tests on \texttt{egui::Context}}\\\scriptsize synthetic frames, focus, form errors};
+  \node[trapezium, trapezium angle=72, draw=sfAccent, fill=sfAccent!11, minimum height=\h,
+    text width=84mm, align=center] (int) at (0,\h)
+    {\textbf{Integration}\\\scriptsize crate seams over \texttt{StubBackend}; \texttt{assert\_cmd} CLI runs};
+  \node[trapezium, trapezium angle=72, draw=sfAccent, fill=sfAccent!5, minimum height=\h,
+    text width=106mm, align=center] (unit) at (0,0)
+    {\textbf{Unit} (incl. property and golden-file style)\\\scriptsize pure functions: parsers,
+    writers, validation, geometry};
+  \node[sfnote, anchor=west] at (6.6,3*\h) {nightly/weekly, minutes--hours};
+  \node[sfnote, anchor=west] at (6.6,2*\h) {\texttt{cargo test}, ms};
+  \node[sfnote, anchor=west] at (6.6,\h) {\texttt{cargo test}, $<$\SI{30}{\second}};
+  \node[sfnote, anchor=west] at (6.6,0) {\texttt{cargo test}, $<$\SI{1}{\second} each};
+\end{tikzpicture}}
+\caption{Test pyramid as practised in StokesFOAM. The top layer is not built yet.}
+\label{fig:developer-guide:pyramid}
+\end{figure}
+
+\begin{description}
+  \item[Unit.] Each source file has a \texttt{\#[cfg(test)] mod tests} block at the bottom. Examples:
+    \code{geometry::stl} round-trips ASCII and binary STL, \code{case_writer::dict_writer} checks
+    the written dictionaries, and \code{run_control::residual} checks convergence.
+  \item[Integration with the stub backend.] Code that drives \OF{} takes a backend as a parameter
+    (\code{&mut impl Backend} or a \code{FnOnce() -> Box<dyn Backend + Send>} factory). Tests
+    pass a \code{StubBackend}, for example \code{run_mesh_sequence} with
+    \code{forced_unreachable("Ubuntu")}. Process-level CLI tests in
+    \file{crates/app/tests/cli.rs} use \code{assert_cmd} and the hidden \cli{--stub-backend} flag.
+  \item[UI tests on \texttt{egui::Context}.] Screens expose \code{render_*} functions that both
+    \file{gui.rs} and the tests call (\cref{sec:developer-guide:screen-pattern}). A test creates an
+    \code{egui::Context}, calls \code{ctx.begin_frame(egui::RawInput::default())}, renders inside a
+    \code{CentralPanel}, then calls \code{ctx.end_frame()} and checks the returned
+    \code{Response} rectangles, the focus state (\code{ctx.memory(|m| m.has_focus(id))}), or the
+    screen struct's state. Synthetic key events go in through \code{RawInput::events}. See
+    \file{crates/app/tests/geometry_workspace.rs}.
+  \item[System/validation.] \planned{} The reference-case catalogue (\file{docs/implementation-plan.md}
+    \S7.1) runs against real \OF{} v2406 and 11 under WSL2. A scripted native UI harness is to be
+    chosen. \file{CLAUDE.md} rules Playwright out, because there is no web layer.
+\end{description}
+
+\begin{table}[H]
+\centering
+\caption{\texttt{\#[test]} functions per crate at commit 54efe6e}\label{tab:developer-guide:test-counts}
+\begin{tabularx}{\textwidth}{@{}l r L@{}}
+\toprule
+Crate & Tests & Where \\
+\midrule
+\crate{app} & 94 & \file{src/**} unit modules + \file{tests/cli.rs}, \file{tests/geometry_workspace.rs} \\
+\crate{geometry} & 25 & unit modules \\
+\crate{post-processing} & 13 & unit modules (hand-written fixture cases) \\
+\crate{meshing} & 11 & unit modules (stub backend, fixture \code{checkMesh} text) \\
+\crate{project-store} & 11 & unit modules \\
+\crate{run-control} & 11 & unit modules (stub backend) \\
+\crate{case-writer} & 7 & unit modules \\
+\crate{stub-backend} & 4 & unit module \\
+\crate{wsl2-bridge} & 2 & unit module (no real \code{wsl.exe} call) \\
+\midrule
+Total & 178 & \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{warningbox}[Never mock the project's own formats]
+\file{CLAUDE.md}: verification runs against the real project with its real data. Never mock
+the project's own file formats or the stub backend's logs just to make a check pass. Tests write
+real files into unique temporary directories and read them back through the production code.
+Debug-only switches (\code{STOKESFOAM_TEST_FAULT}, \code{STOKESFOAM_TEST_LATENCY_MS},
+\code{STOKESFOAM_TEST_PROJECT_DIR}) exist for fault injection and data isolation, and they
+compile to no-ops in release \src{crates/app/src/test_support.rs}. Because \code{std::env} is
+global to the process, tests that set environment variables must run sequentially inside one
+\texttt{\#[test]}.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{The stub backend}\label{sec:developer-guide:stub}
+\index{stub backend}
+
+\code{StubBackend} \src{crates/stub-backend/src/lib.rs} implements
+\code{wsl2_bridge::Backend} with canned, deterministic behaviour:
+
+\begin{table}[H]
+\centering
+\caption{\texttt{StubBackend} builders}\label{tab:developer-guide:stub}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Builder & Effect \\
+\midrule
+\code{StubBackend::new()} & \code{start} succeeds; \code{try_wait} reports exit 0 at once \\
+\code{forced_unreachable(dist)} & \code{start} returns \code{BackendError::Unreachable { distribution }} \\
+\code{with_output(lines)} & \code{poll_output} returns all lines once the run finishes \\
+\code{with_exit_code(n)} & \code{try_wait} reports \code{Some(Ok(n))} \\
+\code{with_delay_polls(n)} & \code{try_wait} returns \code{None} (still running) $n$ times first:
+  exercises progress and Cancel without sleeping \\
+\code{with_output_per_poll(batches)} & Each \code{poll_output} pops one batch: simulates residual
+  lines streaming in over frames \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\code{cancel()} makes the next \code{try_wait} report \code{Some(Ok(-1))}. Use the stub for every
+fast test of code that drives \OF{}. Use the real \code{Wsl2Bridge} only in \file{gui.rs},
+\file{cli.rs} (without \cli{--stub-backend}), and the planned real-backend validation gate.
+Anything the stub cannot express, such as an unreachable distribution in the middle of a run,
+is mapped to the closest start-time failure (decision D27 in \cref{sec:developer-guide:decisions}).
+
+% ---------------------------------------------------------------------
+\section{Continuous integration}\label{sec:developer-guide:ci}
+\index{CI}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=5mm, every node/.style={font=\small}]
+  \node[sfstate] (trig) {push to \texttt{develop}/\texttt{main}\\or any pull request};
+  \node[sfbox, right=of trig] (co) {\texttt{actions/checkout@v4}};
+  \node[sfbox, right=of co] (tc) {\texttt{dtolnay/rust-toolchain@stable}\\+ clippy, rustfmt};
+  \node[sfbox, below=10mm of tc] (fmt) {\texttt{cargo fmt --all -- --check}};
+  \node[sfbox, left=of fmt] (build) {\texttt{cargo build}\\\texttt{--workspace --verbose}};
+  \node[sfbox, left=of build] (clippy) {\texttt{cargo clippy --workspace}\\\texttt{--all-targets -- -D warnings}};
+  \node[sfbox, below=10mm of clippy] (test) {\texttt{cargo test}\\\texttt{--workspace --verbose}};
+  \node[sfstate, right=of test, fill=sfOk!10, draw=sfOk] (ok) {green check};
+  \draw[sfarrow] (trig) -- (co);
+  \draw[sfarrow] (co) -- (tc);
+  \draw[sfarrow] (tc) -- (fmt);
+  \draw[sfarrow] (fmt) -- (build);
+  \draw[sfarrow] (build) -- (clippy);
+  \draw[sfarrow] (clippy) -- (test);
+  \draw[sfarrow] (test) -- (ok);
+  \begin{scope}[on background layer]
+    \node[draw=black!30, dashed, rounded corners, fit=(co)(tc)(fmt)(build)(clippy)(test)(ok),
+      inner sep=3mm, label={[sfnote]below right:job \texttt{build-test} on \texttt{windows-latest}; any failing step stops the job}] {};
+  \end{scope}
+\end{tikzpicture}}
+\caption{CI pipeline (\texttt{.github/workflows/ci.yml})}\label{fig:developer-guide:ci}
+\end{figure}
+
+CI runs a debug build only. It has no release build, no WSL2, no \OF{}, and no artefact upload.
+Branch protection is not enabled (the repository is private on GitHub's free plan), so CI does not
+block merges. Treat a red build as a blocker anyway.
+
+% ---------------------------------------------------------------------
+\section{Coding conventions}\label{sec:developer-guide:conventions}
+
+\subsection{Error messages}\label{sec:developer-guide:errors}
+Every user-facing error names the \emph{problem} and the \emph{next user action} (BAS-06, BAS-10).
+In the GUI, build an \code{ErrorBanner::new(problem, next_action, action_label)}
+\src{crates/app/src/widgets/error_banner.rs}. It renders the problem, the next action, and one
+button whose response the caller acts on. Examples from the code:
+\uistr{Mesh generation failed: snappyHexMesh exited with an error.} with \uistr{See the log for
+the failing stage.} and \ui{View log}, and \uistr{Could not open this project: the file is
+invalid.} On the CLI, print \texttt{Error: <problem>. <next action>} to stderr, for example
+\uistr{Error: sweep file not found. Check the path and try again.}
+
+\subsection{No shell strings: argument lists only}\label{sec:developer-guide:no-shell}
+Never interpolate user data (case paths, project names, patch names) into a shell string, whether
+\cli{cmd /c} or \cli{wsl.exe -e sh -c "..."}. Pass each argument through its own \code{.arg()}, as
+\code{Wsl2Bridge::start} does. Because \code{wsl.exe} without \cli{-e} still hands its command line
+to the distribution's shell, \code{RunSession::start} adds a second check: it rejects case paths
+that contain \texttt{; \& | \$ ` " ' < > }or a newline \src{crates/run-control/src/session.rs}.
+Validate names before they become paths (\code{project::name_problem}) or dictionary content
+(\code{ProjectState::validate}).
+
+\subsection{Logging}\label{sec:developer-guide:logging}
+Use \crate{tracing} macros at levels \code{DEBUG}, \code{INFO}, \code{WARN}, \code{ERROR}. Logs
+are plain text on stderr, one line per event, starting with the level name. They carry no
+timestamp and no ANSI colour (\code{LevelFirstFormat}, \src{crates/app/src/logging.rs}). The first
+line is always \texttt{INFO StokesFOAM v<semver> starting}. \code{RUST_LOG} overrides the default
+\code{info} filter. Never log secrets, and avoid logging full local paths when a file name is
+enough (Security Baseline). Note that, apart from \file{logging.rs} and \file{main.rs}, the code
+does not call \crate{tracing} yet. New code should log the operations it starts and the errors
+it handles.
+
+\subsection{Exit codes and stdout/stderr discipline}
+\begin{table}[H]
+\centering
+\caption{Exit codes (\texttt{crates/app/src/cli.rs})}\label{tab:developer-guide:exit}
+\begin{tabularx}{\textwidth}{@{}c l L@{}}
+\toprule
+Code & Constant & Meaning \\
+\midrule
+0 & \code{EXIT_SUCCESS} & success, including a sweep that ran even if some cases failed (decision D30) \\
+1 & \code{EXIT_OPERATIONAL_FAILURE} & operational failure: solver crash, file not found, WSL2 unreachable, variants not generated \\
+2 & \code{EXIT_INVALID_INVOCATION} & bad flags, or a missing or invalid sweep script \\
+\bottomrule
+\end{tabularx}
+\end{table}
+stdout carries only parseable automation output: \cli{--version}, \cli{--help}, and one
+\texttt{<case>: completed|failed} line per sweep case. Diagnostics, progress, logs, and errors go
+to stderr.
+
+\subsection{Theme tokens only}\label{sec:developer-guide:theme}
+Colours come from \code{theme::Tokens} (\code{paper}, \code{fill}, \code{line}, \code{mid},
+\code{ink}, \code{accent}) through \code{theme::egui_visuals}, never from per-widget literals
+\src{crates/app/src/theme.rs}. The tokens are tested against WCAG 2.2 contrast as rendered.
+Each sRGB channel $c\in[0,1]$ is linearised, and the relative luminance $L$ is
+\begin{equation}
+  c_{\mathrm{lin}} = \begin{cases} c/12.92 & c \le 0.03928,\\
+    \left(\frac{c+0.055}{1.055}\right)^{2.4} & \text{otherwise},\end{cases}
+  \qquad L = 0.2126\,R_{\mathrm{lin}} + 0.7152\,G_{\mathrm{lin}} + 0.0722\,B_{\mathrm{lin}},
+  \label{eq:developer-guide:luminance}
+\end{equation}
+and the contrast ratio between a lighter colour with luminance $L_1$ and a darker one with $L_2$ is
+\begin{equation}
+  C = \frac{L_1 + 0.05}{L_2 + 0.05}.\label{eq:developer-guide:contrast}
+\end{equation}
+Body text must reach $C\ge 4.5$. Control boundaries (\code{line}) and the \code{accent} must reach
+$C\ge 3$ against \code{fill}, the panel background that is actually drawn, not \code{paper}
+(decision D6).
+
+\begin{warningbox}[Existing deviation]
+\code{ErrorBanner::ui} and the Case Setup error state use the literal
+\code{Color32::from_rgb(0xC0, 0x40, 0x40)} \src{crates/app/src/widgets/error_banner.rs}. There is no
+error-colour token yet. Do not copy this pattern. Add a token if you need a new colour.
+\end{warningbox}
+
+\subsection{The screen-state pattern}\label{sec:developer-guide:screen-pattern}
+\index{screen-state pattern}
+Each screen (\file{crates/app/src/screens/*.rs}) is a \emph{plain state struct} kept separate from
+its \code{egui} drawing:
+\begin{itemize}
+  \item a \code{ScreenState} enum with \code{Loading}, \code{Empty}, \code{Error}, and
+    \code{Populated} variants, each showing distinct visible text (UX Baseline ``Screen
+    states''). S-03 has no Loading state because its writes are synchronous;
+  \item public fields for state and an \code{error: Option<ErrorBanner>};
+  \item \code{begin_*}/\code{poll_*}/\code{cancel_*} methods for long work: a background thread
+    plus an \code{mpsc} channel and an \code{Arc<AtomicBool>} cancel flag
+    (\code{GeometryWorkspace}, \code{MeshWorkspace}), or a non-blocking per-frame \code{poll}
+    (\code{RunMonitoring});
+  \item \code{render_empty_state}/\code{render_loading_state}/\code{render_populated_state} that
+    \emph{return} what the user clicked (a \code{Response}, a \code{bool}, or an action struct
+    such as \code{PopulatedAction}). The \emph{shell} decides what the click does;
+  \item a progress indicator within \SI{1}{\second}, and a Cancel control once an operation passes
+    \SI{10}{\second}.
+\end{itemize}
+
+\paragraph{Focus on the first invalid field.} On a failed submission, set a field error and a
+\code{needs_focus} flag. On the next render, give the field a stable \code{egui::Id}, call
+\code{response.request_focus()} when \code{needs_focus} is set, then clear the flag. Show the error
+text next to the field. See \code{CaseSetupWizard::try_advance} and \code{inlet_velocity_field_id}
+\src{crates/app/src/screens/case_setup_wizard.rs}, and the New Project dialog in
+\file{geometry_workspace.rs}. Modal dialogs start focused on the safe option, keep Tab inside the
+dialog, treat Escape as the safe option, and return focus to the control that opened them.
+
+% ---------------------------------------------------------------------
+\section{Adding a new screen}\label{sec:developer-guide:new-screen}
+
+\Cref{fig:developer-guide:new-screen} summarises the steps. The detailed list follows. The
+History \& Trust tab (index 5, S-06, Epic notBBDU~\planned{}) is the next screen to be built
+this way.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=5mm and 8mm, every node/.style={font=\scriptsize}]
+  \node[sfstate] (s) {Start: wireframe + TORs for S-0x};
+  \node[sfbox, below=of s, text width=52mm] (mod) {Create \texttt{screens/<name>.rs}:\\
+    \texttt{ScreenState}, state struct, \texttt{Default}};
+  \node[sfdec, below=of mod] (long) {Work longer\\than 1 s?};
+  \node[sfbox, right=of long, text width=40mm] (thr) {\texttt{begin\_/poll\_/cancel\_*}\\
+    thread + channel, or per-frame poll};
+  \node[sfbox, below=of long, text width=52mm] (render) {\texttt{render\_*\_state} fns that\\return
+    user actions; tokens only};
+  \node[sfbox, below=of render, text width=52mm] (reg) {\texttt{pub mod} in \texttt{screens/mod.rs};\\
+    field on \texttt{StokesFoamApp} + init in \texttt{new()}};
+  \node[sfbox, below=of reg, text width=52mm] (disp) {\texttt{render\_<name>} on the app;\\branch
+    in \texttt{update()}'s tab chain};
+  \node[sfdec, below=of disp] (gate) {Gated by an\\earlier step?};
+  \node[sfbox, right=of gate, text width=40mm] (te) {add arm to\\\texttt{tab\_enabled}};
+  \node[sfdec, below=of gate] (persist) {Must survive save /\\undo / crash?};
+  \node[sfbox, right=of persist, text width=40mm] (ps) {extend \texttt{ProjectState}\\
+    \texttt{capture}/\texttt{apply}/\texttt{validate}};
+  \node[sfbox, below=of persist, text width=52mm] (tests) {Tests: unit + \texttt{egui::Context}
+    per TOR\\(Given/When/Then), stub backend};
+  \node[sfstate, below=of tests] (e) {Verify (Alg.~\ref{alg:developer-guide:verify}) and commit};
+  \draw[sfarrow] (s) -- (mod);
+  \draw[sfarrow] (mod) -- (long);
+  \draw[sfarrow] (long) -- node[above]{yes} (thr);
+  \draw[sfarrow] (thr) |- (render);
+  \draw[sfarrow] (long) -- node[left]{no} (render);
+  \draw[sfarrow] (render) -- (reg);
+  \draw[sfarrow] (reg) -- (disp);
+  \draw[sfarrow] (disp) -- (gate);
+  \draw[sfarrow] (gate) -- node[above]{yes} (te);
+  \draw[sfarrow] (te) |- (persist);
+  \draw[sfarrow] (gate) -- node[left]{no} (persist);
+  \draw[sfarrow] (persist) -- node[above]{yes} (ps);
+  \draw[sfarrow] (ps) |- (tests);
+  \draw[sfarrow] (persist) -- node[left]{no} (tests);
+  \draw[sfarrow] (tests) -- (e);
+\end{tikzpicture}
+\caption{Adding a new screen}\label{fig:developer-guide:new-screen}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{Read the inputs.} The screen's row and states in
+    \file{docs/product-vision-planning/ux/screens.md}, its wireframe in \file{ux/wireframes/},
+    and the epic's TOR anchors. Quote UI strings exactly as the TORs give them.
+  \item \textbf{Create the module} \file{crates/app/src/screens/<name>.rs} with
+    \code{pub enum ScreenState { Loading, Empty, Error, Populated }}, the state struct, and a
+    \code{Default} impl (\code{state: ScreenState::Empty}). Inject any backend through a
+    \code{make_backend: impl FnOnce() -> Box<dyn Backend + Send>} parameter, as
+    \code{MeshWorkspace::begin_mesh} and \code{RunMonitoring::begin_run} do.
+  \item \textbf{Register it} with \code{pub mod <name>;} in
+    \file{crates/app/src/screens/mod.rs}.
+  \item \textbf{Wire it into the shell} \src{crates/app/src/gui.rs}:
+    \begin{enumerate}
+      \item add a field to \code{StokesFoamApp} and initialise it in \code{StokesFoamApp::new};
+      \item write \code{fn render_<name>(&mut self, ui: &mut egui::Ui)} that matches on
+        \code{self.<name>.state} and calls the screen's \code{render_*} functions, mirroring
+        \code{render_run_monitoring};
+      \item replace the matching branch of the \code{if active_tab == N} chain in
+        \code{update()}. For tab~5 that is the final \code{else}, which currently shows
+        \uistr{This workflow area is built by a later epic.};
+      \item if the tab depends on an earlier step, add an arm to \code{tab_enabled}. Tab 2 checks
+        \code{mesh.case_setup_unlocked()} and tab 3 checks \code{case_setup.solved};
+      \item put native dialogs (\crate{rfd}) and spawning (\code{notepad}) in the shell, never in
+        the screen module, so tests never block.
+    \end{enumerate}
+  \item \textbf{Persistence and undo.} The rendering runs inside \code{with_undo_snapshot}, which
+    compares \code{ProjectState} before and after each frame. A screen's state is undoable and
+    saved \emph{only} if it is part of \code{ProjectState} \src{crates/app/src/project_state.rs}.
+    To include it, extend \code{capture}, \code{apply}, and \code{validate}. Validate any field
+    later written into a dictionary or a path.
+  \item \textbf{Tests.} Write at least one test per TOR that mirrors its Given/When/Then and
+    calls the same \code{render_*} function \file{gui.rs} calls (\cref{sec:developer-guide:tests}).
+    Cite the TOR ID in the test's doc comment.
+  \item \textbf{UX Baseline checklist.} One \code{ui.heading} that matches the window title
+    (\code{page_heading_for_tab}); a keyboard path to every control; error text next to the field
+    plus focus on the first invalid field; destructive actions confirmed with the safe option as
+    default; usable at $1024\times768$; colours from tokens.
+\end{enumerate}
+
+\subsection{Adding a workflow tab}\label{sec:developer-guide:new-tab}
+The six tabs are the \code{WORKFLOW_TABS} array in \file{gui.rs}, and the active tab is persisted
+as a \code{usize} index. To add a tab, you must update (1) \code{WORKFLOW_TABS}, (2)
+\code{page_heading_for_tab}, which also drives the window title through
+\code{window_title_for_tab}, (3) the dispatch chain in \code{update()}, (4) \code{tab_enabled}, and
+(5) \code{test_window_title_and_heading}. Append new tabs rather than inserting them, so persisted
+indices and the convergence auto-switch (\code{self.active_tab = 4}) stay correct. The workflow
+bar uses \code{horizontal_wrapped}, so check the layout at \SI{1024}{px} width (\tor{TOR-01-4yTl4vG}).
+
+% ---------------------------------------------------------------------
+\section{Adding an OpenFOAM program invocation}\label{sec:developer-guide:new-program}
+\index{Backend!adding a program}
+
+All \OF{} processes go through \code{wsl2_bridge::Backend}:
+
+\begin{rustcode}
+pub trait Backend {
+    fn start(&mut self, distribution: &str, program: &str, args: &[String])
+        -> Result<(), BackendError>;
+    fn poll_output(&mut self) -> Vec<String>;                  // non-blocking
+    fn try_wait(&mut self) -> Option<Result<i32, BackendError>>; // None = running
+    fn cancel(&mut self) -> Result<(), BackendError>;
+}
+\end{rustcode}
+
+Pick the driving style that fits:
+\begin{itemize}
+  \item \textbf{Blocking sequence on a worker thread}, as in \code{meshing::runner::run_mesh_sequence}:
+    poll in a loop with a \SI{20}{\milli\second} sleep, check an \code{AtomicBool} cancel flag
+    between polls, and send the outcome over an \code{mpsc} channel to a screen's \code{poll_*}.
+  \item \textbf{Per-frame, non-blocking}, as in \code{run_control::session::RunSession::poll}: call it
+    once per UI frame and request a repaint every \SI{100}{\milli\second}. No extra thread is needed,
+    because \code{Wsl2Bridge} already reads output on its own threads.
+\end{itemize}
+
+An illustrative helper (not in the codebase) that follows the conventions:
+
+\begin{rustcode}
+/// Runs `potentialFoam` once in `case_dir`. Illustrative only.
+pub fn run_potential_foam(
+    backend: &mut (impl Backend + ?Sized),
+    distribution: &str,
+    case_dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(i32, String), BackendError> {
+    let case_arg = case_dir.to_string_lossy().into_owned();
+    // Reject shell metacharacters as RunSession::start does (that check is private today).
+    backend.start(distribution, "potentialFoam", &["-case".to_string(), case_arg])?;
+    let mut log = String::new();
+    loop {
+        if cancelled.load(Ordering::Relaxed) { backend.cancel()?; }
+        for line in backend.poll_output() { log.push_str(&line); log.push('\n'); }
+        match backend.try_wait() {
+            Some(Ok(code)) => return Ok((code, log)),
+            Some(Err(e)) => return Err(e),
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+\end{rustcode}
+
+Checklist:
+\begin{enumerate}
+  \item Arguments go in as a \code{Vec<String>}, one element each. Never join them into a string.
+  \item Pass the distribution in, defaulting to the screen's \code{DEFAULT_DISTRIBUTION}. Do not
+    add another \code{"Ubuntu"} literal.
+  \item Reuse or promote the metacharacter check. \code{contains_shell_metacharacters} is a
+    private function in \file{run-control/src/session.rs}.
+  \item Remember the path-translation gap (\cref{sec:getting-started:limits}). A real run needs
+    the \file{/mnt/c/...} form, and no helper for that exists yet.
+  \item Map failures to an \code{ErrorBanner} that names the program, as
+    \code{MeshWorkspace::failure_banner} does.
+  \item Test with \code{StubBackend}: success, a non-zero exit, \code{forced_unreachable}, and
+    cancel during \code{with_delay_polls}.
+  \item If the program writes files that Post-Processing reads, parse them from disk, not from
+    in-app state (decision D33).
+\end{enumerate}
+
+% ---------------------------------------------------------------------
+\section{Git workflow}\label{sec:developer-guide:git}
+\index{git workflow}
+
+\begin{itemize}
+  \item \textbf{Base branch} \code{develop} (the GitHub default). Epic, docs, and quick-fix branches
+    are cut from it and merge back into it.
+  \item \textbf{Release branch} \code{main}, which receives only release merges from
+    \code{develop} and tags.
+  \item \textbf{Branch names:} \code{feature/epic-<id>-<short-name>} for epics,
+    \code{hotfix/issue-<N>-<slug>} or \code{hotfix/<slug>} for quick fixes, and
+    \code{docs/<task-short-name>} for planning/requirements work.
+  \item \textbf{Merges} use \cli{--no-ff}, so each epic stays visible as one merge commit.
+  \item \textbf{Never commit} \file{.env*} (except \file{.env.example}), credentials or keys, or
+    \file{target/}. Ask before every push to a remote.
+  \item \textbf{Commit messages} follow \texttt{feat(epic-<id>): \ldots}, \texttt{fix(epic-<id>): \ldots},
+    and \texttt{chore: \ldots}, as in the history.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[every node/.style={font=\scriptsize},
+    c/.style={circle, draw=sfAccent, fill=white, inner sep=1.6pt},
+    m/.style={circle, draw=sfAccent, fill=sfAccent, inner sep=1.6pt}]
+  \def\ym{0} \def\yd{-1.3} \def\yf{-2.6} \def\yh{-3.9}
+  \node[anchor=east] at (-0.3,\ym) {\texttt{main}};
+  \node[anchor=east] at (-0.3,\yd) {\texttt{develop}};
+  \node[anchor=east] at (-0.3,\yf) {\texttt{feature/epic-<id>-<name>}};
+  \node[anchor=east] at (-0.3,\yh) {\texttt{hotfix/<slug>}};
+  \draw[thick, black!40] (0,\ym) -- (12,\ym);
+  \draw[thick, sfAccent] (0,\yd) -- (12,\yd);
+  % feature branch
+  \node[c] (d1) at (1,\yd) {};
+  \node[c] (f1) at (2,\yf) {}; \node[c] (f2) at (3,\yf) {}; \node[c] (f3) at (4,\yf) {};
+  \draw[sfarrow] (d1) -- (f1); \draw[thick, sfAccent!60] (f1) -- (f2) -- (f3);
+  \node[m] (d2) at (5,\yd) {}; \draw[sfarrow] (f3) -- (d2);
+  \node[sfnote, below] at (3,\yf) {feat(epic-\ldots) commits; PR into \texttt{develop}};
+  % hotfix
+  \node[c] (h1) at (6,\yh) {}; \node[c] (h2) at (7,\yh) {};
+  \draw[sfarrow] (d2) -- (h1); \draw[thick, sfAccent!60] (h1) -- (h2);
+  \node[m] (d3) at (8,\yd) {}; \draw[sfarrow] (h2) -- (d3);
+  \node[sfnote, below] at (6.5,\yh) {quick fix};
+  % release
+  \node[c] (d4) at (9,\yd) {};
+  \node[sfnote, above] at (9,\yd) {chore: release vX.Y.Z};
+  \node[m] (m1) at (10,\ym) {}; \draw[sfarrow] (d4) -- (m1);
+  \node[sfbox, above=1mm of m1, inner sep=1pt, minimum height=4mm] {tag vX.Y.Z};
+  \node[m] (d5) at (11,\yd) {}; \draw[sfarrow] (m1) -- (d5);
+  \node[sfnote, below] at (11,\yd) {merge back; version bump};
+\end{tikzpicture}}
+\caption{Branching model. All merges use \texttt{--no-ff}. No release has been tagged yet.}
+\label{fig:developer-guide:branches}
+\end{figure}
+
+\subsection{Release protocol (summary)}
+On a clean \code{develop}: (1) change \texttt{\#\# [X.Y.Z] --- UNDER DEVELOPMENT} in
+\file{CHANGELOG.md} to the release date and commit \texttt{chore: release vX.Y.Z}; (2) merge
+\code{develop} into \code{main} with \cli{--no-ff}; (3) on \code{main}, run
+\cli{git tag -a vX.Y.Z}; (4) merge \code{main} back into \code{develop}; (5) on \code{develop},
+bump \code{[workspace.package] version}, add the next \texttt{UNDER DEVELOPMENT} heading, and
+commit \texttt{chore: bump version for next development cycle}; (6) push \code{main},
+\code{develop}, and the tag, \emph{after asking}. Branch protection is not enabled, so nothing
+technical forces the PR-with-one-approval convention.
+
+% ---------------------------------------------------------------------
+\section{The peak-workflow process}\label{sec:developer-guide:peak}
+\index{peak-workflow}
+
+Work is planned and checked with the \emph{peak-workflow} commands, run from Claude Code. The
+artefacts are plain files you can read without the tool:
+
+\begin{description}
+  \item[Vision and ConOps] \file{docs/product-vision-planning/}: what is being built and the
+    operational scenarios S1--S6, whose numbered steps are cited as S1.1, S1.2, and so on
+    (\cli{/peak-workflow:discover}). \file{ux/screens.md} and the wireframes define screens
+    S-01 to S-06 (\cli{/peak-workflow:mockup}).
+  \item[TOR requirements] \file{docs/requirements/NN-*.feature.md}: Gherkin scenarios with IDs
+    \texttt{TOR-NN-XXXXXXX} (\cli{/peak-workflow:capture-requirements}). Each one traces through
+    a \file{.feature.tracing.json} sidecar to the vision, ConOps, and \file{CLAUDE.md}. IDs are
+    immutable. A change in meaning gets a new ID and a \emph{Change Record}
+    (\file{docs/requirements/changes/*.toml}, e.g.\ \code{CR-9oIJVxO} superseding
+    \tor{TOR-01-C1IHBpC} with \tor{TOR-01-fYqRRO5}).
+  \item[Epics] \file{docs/implementation-plan/phase-*/epic-<id>-*.md}: one spec per epic, with
+    a 7-character ID, dependencies, \emph{Requirements Anchors} (the TOR IDs it must satisfy),
+    screens, and key components (\cli{/peak-workflow:plan-project}, \cli{/peak-workflow:add}).
+  \item[Status sidecars] \file{docs/implementation-plan/status/epic-<id>.md}: \code{status},
+    \code{owner}, dates, \code{handoff}, and \code{requirements} (used by \cli{/peak-workflow:status}
+    for coverage).
+  \item[Handoffs] \file{docs/implementation-plan/session-handoffs/epic-<id>-implemented.md}
+    and \code{-complete.md}: what was built, per-TOR evidence tables, \emph{Key Decisions}, and
+    known issues.
+\end{description}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=14mm, every node/.style={font=\small}]
+  \node[sfstate] (ns) {Not Started};
+  \node[sfstate, right=of ns] (ip) {In Progress};
+  \node[sfstate, right=of ip] (im) {Implemented};
+  \node[sfstate, right=of im, draw=sfOk, fill=sfOk!8] (co) {Complete};
+  \draw[sfarrow] (ns) -- node[above, sfnote]{start-epic} (ip);
+  \draw[sfarrow] (ip) -- node[above, sfnote]{start-epic\\finishes} (im);
+  \draw[sfarrow] (im) -- node[above, sfnote]{wrapup-epic\\(independent review)} (co);
+  \draw[sfdash] (ip) to[loop below] node[below, sfnote]{pause (handoff)} (ip);
+\end{tikzpicture}
+\caption{Epic lifecycle}\label{fig:developer-guide:epic-lifecycle}
+\end{figure}
+
+An epic is \emph{implemented} when every anchor TOR has a test that mirrors its Given/When/Then.
+It becomes \emph{complete} only after \cli{/peak-workflow:wrapup-epic} verifies those tests
+independently and closes out the review items. During planning, a \emph{Deferral gate} decides
+whether work a TOR needs but no epic owns is fixed now or deferred to a named successor epic.
+Trivial work goes through \cli{/peak-workflow:triage} and \cli{/peak-workflow:quick-fix} on a
+\code{hotfix/} branch.
+
+\begin{table}[H]
+\centering
+\caption{Epic status at commit 54efe6e}\label{tab:developer-guide:epics}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.17\textwidth} l L >{\raggedright\arraybackslash}p{0.22\textwidth}@{}}
+\toprule
+Phase & Epic & Name & Status \\
+\midrule
+1 Foundation & \code{mVeMcNZ} & Walking skeleton & Complete \\
+2 First Solve & \code{5SBgt9C} & Geometry Import \& Preparation & Complete \\
+ & \code{REIorbV} & Mesh Generation \& Quality Gate & Implemented \\
+ & \code{OD4mavv} & Case Setup Wizard & Implemented \\
+ & \code{YptOlU9} & Run Control \& Monitoring & Implemented \\
+ & \code{jNF7Dy7} & Post-Processing & Implemented (PR \#17 merged) \\
+3 Reliability \& Trust & \code{l44GpCB} & Reliability: autosave, recovery, integrity & Implemented \\
+ & \code{notBBDU} & Change History \& Rollback & Not Started \\
+ & \code{KbcEj8T} & Numerical Trust (mesh convergence/GCI) & Not Started \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The GitHub Projects board tracks the same epics. By convention, Status, Priority, Size, and
+Milestone are set by hand when an epic is created, started, and wrapped up (\file{CLAUDE.md}).
+
+% ---------------------------------------------------------------------
+\section{Key architectural decisions}\label{sec:developer-guide:decisions}
+\index{architectural decisions}
+
+This log combines \file{docs/design-notes.md} (decisions 1--43) and the \emph{Key Decisions}
+sections of every session handoff. Where the two disagree, the later record and the code win.
+For example, the 5SBgt9C implementation handoff narrowed the import filter to STL only, but the
+completion review restored STL+STEP; the code has \code{("Geometry", ["stl", "step", "stp"])}.
+
+{\small
+\begin{longtable}{@{}p{0.04\textwidth}p{0.27\textwidth}p{0.31\textwidth}p{0.31\textwidth}@{}}
+\caption{Key decisions log}\label{tab:developer-guide:decisions}\\
+\toprule
+\# & Decision & Rationale & Consequence \\
+\midrule
+\endfirsthead
+\toprule
+\# & Decision & Rationale & Consequence \\
+\midrule
+\endhead
+\midrule\multicolumn{4}{r}{\footnotesize continued on next page}\\
+\endfoot
+\bottomrule
+\endlastfoot
+D1 & Rust application and job layers; C++ only behind a narrow interface (OpenCASCADE, VTK). &
+  ARC-01/ARC-10: one native executable, no Python/.NET/Java/Electron. & No C++ yet; STEP import
+  waits for Phase~8a. \\
+D2 & Stub backend built in Phase 0 behind the same \code{Backend} trait. & Fast tests without
+  WSL2; de-risks the bridge contract early. & 178 tests run on CI with no \OF{}; the real path is
+  unvalidated. \\
+D3 & No web layer: \code{egui}+\code{eframe}, \code{egui_dock}, \code{muda}, \code{rfd};
+  \code{wgpu} renderer. & ARC-01 bans Electron; install-size and cold-start limits. & No
+  shadcn/Playwright; UI tests run on \code{egui::Context}. \\
+D4 & Offline-first, no telemetry. & INT-22/23, VER-22; proprietary CAD stays local. & No network
+  code anywhere. \\
+D5 & Screen = plain state struct + \code{render_*} shared by shell and tests. & The walking
+  skeleton's first review failed 14 TORs whose tests mirrored rather than exercised behaviour. &
+  Tests drive production code paths; \cref{sec:developer-guide:screen-pattern}. \\
+D6 & Contrast checked against \code{fill}, the background actually rendered. & Checking against
+  \code{paper} passed while real controls failed. & Palette retuned;
+  \cref{eq:developer-guide:contrast}. \\
+D7 & Single instance through an OS lock plus a loopback-TCP focus signal. & \tor{TOR-01-mT5p854}:
+  a second launch restores the first window. & The second process exits before creating a
+  window. \\
+D8 & Window state read from the live viewport, clamped to a visible display. & \tor{TOR-01-vMMxqON}. &
+  Only takes effect if \code{eframe} persistence is enabled; see
+  \cref{sec:developer-guide:known-issues}. \\
+D9 & \code{Backend} takes separate args; typed \code{BackendError}. & Security Baseline: no
+  shell strings; errors name the distribution. & \code{Unreachable} exists but only the stub
+  emits it. \\
+D10 & Test switches read only in debug builds. & A packaged build must never be driven by them. &
+  \code{TestSwitches::from_env} returns defaults in release. \\
+D11 & Plain-text, level-first logging to stderr, no ANSI. & Tool Hygiene convention; greppable. &
+  \code{LevelFirstFormat}. \\
+D12 & Edit-menu items use \code{muda} predefined roles; Ctrl+Z goes through \code{egui} to a real
+  \code{UndoStack<ProjectState>}. & Standard accelerators for free; \tor{TOR-08-DCa18VD} needs
+  exact 100-step undo/redo. & Snapshot stack, not diffs (D21). \\
+D13 & $1024\times768$ floor; wrapping workflow bar; one heading per page. & UX Baseline layout and
+  navigation TORs. & Brand mark is a label, not a heading. \\
+D14 & Windows 11 SDK 22621 required to link. & Found on the first build. &
+  \cref{sec:getting-started:toolchain}. \\
+D15 & STL import, watertight check, and repair in pure Rust. & STL needs no B-rep kernel. &
+  \crate{geometry} has no FFI. \\
+D16 & Import filter lists STL/STEP/STP; only STL parses; message \tor{TOR-01-fYqRRO5}. & Dialog
+  matches the spec; CR-9oIJVxO dropped the misleading ``or STEP'' wording. & STEP files get a
+  named error and Retry. \\
+D17 & Patch selection via context menu and a 2D XY box-select by projected centroid. & Spatial
+  selection that carries over to 3D later. & No 3D picking for patches yet. \\
+D18 & ``Chord'' = bounding-box X-extent, in project units. & A raw STL has no chord line. &
+  A disclosed approximation. \\
+D19 & Import, mesh, and sweep work run on background threads; \code{RunSession} polls per frame. &
+  Frame time $<\SI{50}{\milli\second}$; real Loading states. & Two concurrency patterns
+  (\cref{sec:developer-guide:new-program}). \\
+D20 & \code{Backend} gained \code{poll_output}/\code{try_wait}/\code{cancel} in REIorbV. & Progress,
+  failing stage, and Cancel need them. & Shared by mesh and run control. \\
+D21 & \crate{project-store} generic over \code{T}; \code{ProjectState} lives in \crate{app}. &
+  Avoids an \crate{app}$\leftrightarrow$\crate{project-store} cycle. & Any state type gets atomic
+  writes/autosave/undo. \\
+D22 & Undo detection = one frame-level before/after \code{ProjectState} compare. & Mutations
+  happen deep in render methods with no callback. & New actions are undoable automatically
+  \emph{if} part of \code{ProjectState}. \\
+D23 & Crash detection = lock file removed in \code{on_exit}; recovery = two rotating segments
+  every \SI{30}{\second}. & Simplest design meeting the 60-second loss bound with a fallback. &
+  Worst-case loss: one interval. \\
+D24 & Minimal real \code{wgpu} 3D viewport built in REIorbV; \code{eframe} \code{wgpu} feature
+  enabled explicitly. & \tor{TOR-02-Yo3vqyT} names ``the 3D viewport''; \code{Renderer::default()}
+  had been \code{Glow}. & No depth testing yet. \\
+D25 & Mesh case writer writes only \file{controlDict}, \file{blockMeshDict},
+  \file{snappyHexMeshDict}, and the STL. & Solver dictionaries belong to Case Setup. &
+  \code{endTime} later raised 1$\to$1000 (D29). \\
+D26 & Overrides go to a minimal JSONL change log. & The rich store (notBBDU) would be a
+  backward dependency. & notBBDU extends \file{<name>.history.jsonl}. \\
+D27 & ``WSL2 unreachable mid-run'' tested as a start-time failure. & The trait cannot signal a
+  mid-run loss. & Same mapping as REIorbV. \\
+D28 & Case Setup: per-patch roles (Inlet/Outlet/Wall), one solver family, fixed documented
+  schemes (\code{kEpsilon}, \code{Gauss upwind}/\code{linear}). & Matches the wireframe and the
+  TORs; no recommendation engine required. & Synchronous writes; no Loading state;
+  \code{WizardState::all_errors} gates both the UI and the writer. \\
+D29 & \code{controlDict} \code{endTime} 1000; \code{residualControl} $p<10^{-3}$, $U<10^{-4}$. &
+  A real \code{simpleFoam} could never converge in 1 iteration. & Meshing behaviour unchanged. \\
+D30 & Sweep: explicit \code{[[combinations]]} rows; variant = copy + \file{sweep_params.json};
+  exit code reflects only invocation validity. & Matches \tor{TOR-04-QSCqMYm}/\tor{TOR-04-S1KOUGW}
+  literally. & No per-parameter dictionary injection yet. \\
+D31 & Run History is one JSON array per project/base case. & Status changes in place. & Interactive
+  and headless histories share a format, not necessarily a file. \\
+D32 & No core-count control; \code{simpleFoam} runs serially. & No TOR names decomposition. &
+  \code{decomposePar}/MPI \planned{}. \\
+D33 & Post-Processing reads \file{constant/polyMesh} and the latest time directory from disk
+  only. & \tor{TOR-05-jOrfkkV}: cases run outside the app must read identically. & Cell centres
+  use the face-average formula \eqref{eq:developer-guide:cellcentre}. \\
+D34 & Axis-aligned cut plane drawn as a 2D overlay; picking by closed-form ray--plane
+  intersection, then a linear nearest-cell scan. & No TOR names orientation; no GPU pipeline
+  change needed. & The overlay does not track camera orbit. \\
+D35 & ``A run has happened'' = a time directory beyond \file{0} exists. & Must work with no
+  in-app run metadata. & Snappy's numbered time directories also trigger it. \\
+D36 & Screen dispatch is an \code{if}/\code{else} chain, not a \code{Screen} trait. & Judged
+  scope creep for the TORs. & \Cref{sec:developer-guide:new-screen} edits the chain. \\
+D37 & Distribution name hard-coded \code{"Ubuntu"}. & No settings screen yet. & Settings $>$
+  OpenFOAM picker \planned{}. \\
+\end{longtable}
+}
+
+The two closed-form computations referenced above are as follows. For a cell $P$ with face set
+$\mathcal{F}_P$ (every face whose \code{owner} or \code{neighbour} is $P$), where face $f$ has
+vertices $\vect{x}_{f,1},\dots,\vect{x}_{f,n_f}$, \code{compute_cell_centers} returns
+\begin{equation}
+  \vect{c}_P = \frac{1}{\abs{\mathcal{F}_P}}\sum_{f\in\mathcal{F}_P}\bar{\vect{x}}_f,
+  \qquad \bar{\vect{x}}_f = \frac{1}{n_f}\sum_{k=1}^{n_f}\vect{x}_{f,k},
+  \label{eq:developer-guide:cellcentre}
+\end{equation}
+which is a documented simplification of the volume-weighted centroid. For a pick ray
+$\vect{r}(t) = \vect{o} + t\,\vect{d}$ with origin $\vect{o}$ and direction $\vect{d}$, and a
+plane $x_i = s$ normal to axis $i$ at offset $s$, \code{ray_plane_intersection} returns
+$\vect{r}(t^\ast)$, where
+\begin{equation}
+  t^\ast = \frac{s - o_i}{d_i},\qquad \text{rejected if } \abs{d_i} < 10^{-9}\text{ or } t^\ast<0.
+  \label{eq:developer-guide:rayplane}
+\end{equation}
+
+% ---------------------------------------------------------------------
+\section{Known issues for contributors}\label{sec:developer-guide:known-issues}
+
+\begin{itemize}
+  \item \textbf{\code{eframe} persistence appears to be disabled.} \file{crates/app/Cargo.toml}
+    enables only the \code{wgpu} feature, and \file{Cargo.lock} contains neither \code{ron} nor
+    \code{directories}, the crates the \code{persistence} feature pulls in. Without it,
+    \code{cc.storage} is \code{None} and \code{save()} is never called. That would mean window
+    state, the active tab, and the last-open project (and with it the relaunch crash-recovery
+    prompt) are not persisted in the real binary. Unit tests call the helper functions directly,
+    so they cannot catch this. Not verified by running the binary.
+  \item \textbf{Real backend:} no Windows-to-WSL path translation; \code{checkMesh} parsing
+    accepts only fixture-shaped lines; \code{snappyHexMesh} runs without \cli{-overwrite}; \OF{}~11
+    syntax is not handled (\cref{sec:getting-started:limits}).
+  \item \textbf{One case directory} (\texttt{\%TEMP\%\textbackslash stokesfoam-case}) is shared by
+    every project, although \file{docs/architecture.md} \S3 says \file{<project-dir>/case/}.
+  \item \textbf{Case Setup and Run \& Monitor state} is not part of \code{ProjectState}, so it is
+    not saved, undone, or recovered.
+  \item \textbf{Hard-coded error colour} in \code{ErrorBanner} (\cref{sec:developer-guide:theme}).
+  \item \textbf{No \crate{tracing} calls} beyond the startup line.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:developer-guide:coverage}
+
+\begin{longtable}{@{}p{0.50\textwidth}p{0.44\textwidth}@{}}
+\caption{Sources documented in this chapter}\label{tab:developer-guide:coverage}\\
+\toprule
+Source & Sections \\
+\midrule
+\endfirsthead
+\toprule
+Source & Sections \\
+\midrule
+\endhead
+\file{Cargo.toml}, \file{crates/*/Cargo.toml}, \file{Cargo.lock} & \ref{sec:developer-guide:layout}, \ref{sec:developer-guide:crates}, \ref{sec:developer-guide:known-issues} \\
+\file{.github/workflows/ci.yml} & \ref{sec:developer-guide:ci} \\
+\file{CLAUDE.md} & \ref{sec:developer-guide:build}, \ref{sec:developer-guide:conventions}, \ref{sec:developer-guide:git} \\
+\file{crates/app/src/gui.rs} & \ref{sec:developer-guide:new-screen}, \ref{sec:developer-guide:new-tab} \\
+\file{crates/app/src/cli.rs}, \file{logging.rs}, \file{test_support.rs} & \ref{sec:developer-guide:conventions}, \ref{sec:developer-guide:tests} \\
+\file{crates/app/src/theme.rs}, \file{widgets/error_banner.rs} & \ref{sec:developer-guide:theme}, \ref{sec:developer-guide:errors} \\
+\file{crates/app/src/screens/*.rs}, \file{project_state.rs} & \ref{sec:developer-guide:screen-pattern}, \ref{sec:developer-guide:new-screen} \\
+\file{crates/app/tests/*.rs} & \ref{sec:developer-guide:tests} \\
+\file{crates/wsl2-bridge/src/lib.rs} & \ref{sec:developer-guide:new-program} \\
+\file{crates/stub-backend/src/lib.rs} & \ref{sec:developer-guide:stub} \\
+\file{crates/meshing/src/runner.rs}, \file{run-control/src/session.rs} & \ref{sec:developer-guide:new-program} \\
+\file{crates/post-processing/src/poly_mesh.rs}, \file{cut_plane.rs} & \ref{sec:developer-guide:decisions} \\
+\file{docs/design-notes.md}, \file{docs/implementation-plan/session-handoffs/*.md} & \ref{sec:developer-guide:decisions} \\
+\file{docs/implementation-plan/**}, \file{docs/requirements/**} & \ref{sec:developer-guide:peak} \\
+\bottomrule
+\end{longtable}

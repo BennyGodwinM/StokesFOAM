@@ -1,0 +1,481 @@
+\chapter{Crate reference: wsl2-bridge}\label{ch:crate-wsl2-bridge}
+\index{wsl2-bridge@\texttt{wsl2-bridge}}
+
+\begin{notebox}[Scope]
+Source: \file{crates/wsl2-bridge/} --- one source file, \file{src/lib.rs} (164 lines), plus
+\file{Cargo.toml}. Documented as of \file{develop} at commit
+\code{6b1e62e} (version 0.1.0).
+\end{notebox}
+
+\section{Purpose and position in the pipeline}\label{sec:crate-wsl2-bridge:purpose}
+
+\crate{wsl2-bridge} defines the one process-driving interface that every \OF-invoking part of
+\SF{} goes through, and the real implementation of it that spawns \cli{wsl.exe}.
+
+\begin{itemize}
+  \item The \code{Backend} trait\index{Backend trait} abstracts ``start a program inside a Linux
+    environment, stream its output, see whether it has exited, kill it''
+    \src{crates/wsl2-bridge/src/lib.rs:21}.
+  \item \code{Wsl2Bridge}\index{Wsl2Bridge@\texttt{Wsl2Bridge}} implements it by running
+    \cli{wsl.exe -d <distribution> <program> <args...>} with stdout and stderr piped into a
+    shared, thread-fed buffer \src{crates/wsl2-bridge/src/lib.rs:45}.
+  \item The fast-test double, \code{StubBackend}, lives in a separate crate
+    (\cref{ch:crate-stub-backend}) and implements the same trait.
+\end{itemize}
+
+The Mesh Workspace (\cli{blockMesh}, \cli{snappyHexMesh}, \cli{checkMesh}, via
+\code{meshing::runner}) and the Run \& Monitoring screen and headless sweeps (\cli{simpleFoam},
+via \code{run_control::session::RunSession}, \cref{ch:crate-run-control}) all drive \OF{}
+through this trait. Nothing else in the workspace spawns \cli{wsl.exe}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=8mm and 14mm]
+  \node[sfbox] (mesh) {\code{meshing::runner}\\\scriptsize blockMesh / snappyHexMesh / checkMesh};
+  \node[sfbox, below=of mesh] (run) {\code{run_control::session::RunSession}\\\scriptsize simpleFoam};
+  \node[sfdec, right=22mm of $(mesh)!0.5!(run)$] (trait) {trait\\\code{Backend}};
+  \node[sfbox, right=18mm of trait, yshift=9mm] (real) {\code{Wsl2Bridge}\\\scriptsize spawns wsl.exe};
+  \node[sfbox, right=18mm of trait, yshift=-9mm] (stub) {\code{StubBackend}\\\scriptsize tests, \cli{--stub-backend}};
+  \draw[sfarrow] (mesh) -- (trait);
+  \draw[sfarrow] (run) -- (trait);
+  \draw[sfdash] (real) -- node[sfnote,above,sloped]{implements} (trait);
+  \draw[sfdash] (stub) -- node[sfnote,below,sloped]{implements} (trait);
+\end{tikzpicture}
+\caption{Callers of the Backend trait and its two implementations.}
+\label{fig:crate-wsl2-bridge:position}
+\end{figure}
+
+\section{Dependencies and reverse dependencies}\label{sec:crate-wsl2-bridge:deps}
+
+\paragraph{Dependencies.} None. The \code{[dependencies]} table of
+\file{crates/wsl2-bridge/Cargo.toml} is empty; only \code{std} is used
+(\code{std::process}, \code{std::io}, \code{std::sync}, \code{std::thread},
+\code{std::collections::VecDeque}).
+
+\paragraph{Reverse dependencies} (from \file{crates/*/Cargo.toml} and a workspace search):
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Crate & Kind & What it uses \\
+\midrule
+\crate{stub-backend} & normal & Implements \code{Backend}; returns \code{BackendError}. \\
+\crate{meshing} & normal & \code{run_mesh_sequence} takes a \code{Backend} \src{crates/meshing/src/runner.rs:8}. \\
+\crate{run-control} & normal & \code{RunSession} holds a \code{Box<dyn Backend + Send>}; \code{run_sweep} takes a backend factory. \\
+\crate{app} & normal & \code{Wsl2Bridge::new()} in \file{gui.rs} (\code{start_solver_run}, \code{start_mesh_run}) and \file{cli.rs} (\code{run_script}, real path); \code{Backend}/\code{BackendError} in \file{screens/mesh_workspace.rs}, \file{screens/run_monitoring.rs} and \code{gui.rs::simulate_wsl2_error_debug}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Public API}\label{sec:crate-wsl2-bridge:api}
+
+The crate root exports exactly three items: \code{BackendError}, \code{Backend} and
+\code{Wsl2Bridge}.
+
+\subsection{BackendError}\label{sec:crate-wsl2-bridge:error}
+\index{BackendError@\texttt{BackendError}}
+
+\begin{rustcode}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendError {
+    /// The configured WSL2 distribution could not be reached.
+    Unreachable { distribution: String },
+    /// The underlying process could not be started or failed.
+    ProcessError(String),
+}
+\end{rustcode}
+\src{crates/wsl2-bridge/src/lib.rs:9-15}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L L@{}}
+\toprule
+Variant & Meaning & Who produces it \\
+\midrule
+\code{Unreachable { distribution }} & The configured WSL2 distribution could not be reached; carries
+the distribution name. & Only \code{StubBackend::forced_unreachable} in the current code.
+\code{Wsl2Bridge} never constructs this variant (\cref{sec:crate-wsl2-bridge:limits}). \\
+\code{ProcessError(String)} & The process could not be spawned, waiting on it failed, or killing
+it failed; free-text message. & \code{Wsl2Bridge::start}, \code{try_wait}, \code{cancel}; also
+\code{RunSession::start} for a rejected case path (\cref{ch:crate-run-control}). \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{BackendError} implements \code{Debug}, \code{Clone}, \code{PartialEq} and \code{Eq}. It
+does \emph{not} implement \code{std::fmt::Display} or \code{std::error::Error}; callers that
+format it use \code{{:?}} (for example \code{RunSession::poll} produces
+\code{RunEvent::Failed(format!("{e:?}"))}).
+
+\subsection{The Backend trait}\label{sec:crate-wsl2-bridge:trait}
+
+\begin{rustcode}
+pub trait Backend {
+    fn start(&mut self, distribution: &str, program: &str, args: &[String])
+        -> Result<(), BackendError>;
+    fn poll_output(&mut self) -> Vec<String>;
+    fn try_wait(&mut self) -> Option<Result<i32, BackendError>>;
+    fn cancel(&mut self) -> Result<(), BackendError>;
+}
+\end{rustcode}
+\src{crates/wsl2-bridge/src/lib.rs:21-43}
+
+The trait has no supertraits; callers that move a backend across threads require
+\code{Backend + Send} themselves (\code{RunSession}, \code{run_sweep}).
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Method & Contract (from the trait's doc comments) \\
+\midrule
+\code{start} & Starts \code{program} with \code{args} in the named distribution and returns
+immediately; output is streamed via \code{poll_output}. Must never build a shell string ---
+every argument is a separate \code{.arg()}. \\
+\code{poll_output} & Returns every output line received since the last call, stdout and stderr
+interleaved in arrival order; empty when nothing new arrived. Non-blocking. Line terminators are
+removed. \\
+\code{try_wait} & \code{None} while the process is still running (for \code{Wsl2Bridge}, also
+when no process was ever started); \code{Some(Ok(code))} once it has exited;
+\code{Some(Err(_))} if waiting on the process itself failed. Non-blocking. \\
+\code{cancel} & Kills the running process. A later \code{try_wait} reports it as exited ``not
+necessarily with a meaningful code'' once the OS has reaped it. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The doc comment at lines 17--20 records that \code{poll_output}, \code{try_wait} and
+\code{cancel} were added by Epic REIorbV (Mesh Generation) for \tor{TOR-02-yyvFKQN} (progress)
+and \tor{TOR-02-eWkXWt8} (cancel); before that the trait could only start a process.
+
+\subsection{Wsl2Bridge}\label{sec:crate-wsl2-bridge:wsl2bridge}
+
+\begin{rustcode}
+pub struct Wsl2Bridge {
+    child: Option<Child>,                  // private
+    output: Arc<Mutex<VecDeque<String>>>,  // private
+}
+impl Wsl2Bridge { pub fn new() -> Self; }
+impl Default for Wsl2Bridge { fn default() -> Self { Self::new() } }
+impl Backend for Wsl2Bridge { /* see below */ }
+\end{rustcode}
+\src{crates/wsl2-bridge/src/lib.rs:45-64}
+
+\code{new()} and \code{default()} create a bridge with no process and an empty shared output
+queue; they do no I/O and cannot fail. The fields are private and there is no accessor for the
+child's PID. \code{Wsl2Bridge} is \code{Send} (an \code{Option<std::process::Child>} and an
+\code{Arc<Mutex<...>>}), which is what lets callers box it as \code{Box<dyn Backend + Send>}.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L L@{}}
+\toprule
+Method & Behaviour and return value & Errors / panics \\
+\midrule
+\code{start} \src{lib.rs:67} & Builds and spawns the \cli{wsl.exe} command
+(\cref{sec:crate-wsl2-bridge:command}), spawns one reader thread per pipe, stores the
+\code{Child}; returns \code{Ok(())}. & \code{ProcessError(e.to_string())} if
+\code{Command::spawn} fails (for example \cli{wsl.exe} not found). \\
+\code{poll_output} \src{lib.rs:114} & Locks the shared queue and drains it completely; returns
+the lines oldest first. & Panics if the mutex is poisoned (\code{lock().unwrap()}). \\
+\code{try_wait} \src{lib.rs:119} & \code{None} if no child was ever started; otherwise
+\code{Child::try_wait}: \code{None} running, \code{Some(Ok(status.code().unwrap_or(-1)))}
+exited. & \code{Some(Err(ProcessError(..)))} if the OS wait call fails. \\
+\code{cancel} \src{lib.rs:128} & No child: \code{Ok(())} (no-op). Otherwise
+\code{Child::kill()}. It does not reap the child. & \code{ProcessError(e.to_string())} if
+\code{kill} fails. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A process that exits without an exit code (\code{ExitStatus::code()} is \code{None}) is
+reported as \(-1\).
+
+\section{The Backend lifecycle protocol}\label{sec:crate-wsl2-bridge:lifecycle}
+\index{Backend trait!lifecycle}
+
+Every caller uses the same polling loop: \code{start} once, then repeatedly \code{poll_output}
+and \code{try_wait} until \code{try_wait} returns \code{Some}, optionally calling \code{cancel}
+in between. Both real callers follow it:
+
+\begin{itemize}
+  \item \code{meshing::runner::run_mesh_sequence} runs on its own background thread, sleeps
+    \SI{20}{\milli\second} between polls, and drains \code{poll_output} once more after the exit
+    is seen \src{crates/meshing/src/runner.rs:100-110}.
+  \item \code{RunSession::poll} is called once per UI frame with no thread of its own, or in a
+    tight loop by a sweep worker (\cref{ch:crate-run-control}).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1cm,y=-0.62cm,font=\scriptsize,
+    msg/.style={-{Stealth[length=2mm]},thick,draw=black!70},
+    ret/.style={-{Stealth[length=2mm]},dashed,draw=black!55}]
+  % lifeline heads
+  \foreach \x/\name in {0/Caller, 3.2/Wsl2Bridge, 6.4/{wsl.exe child}, 9.6/{Reader threads}, 12.8/{Shared queue}}{
+    \node[sfbox,minimum width=22mm] at (\x,0) {\name};
+    \draw[black!35] (\x,0.7) -- (\x,19.5);
+  }
+  \draw[msg] (0,1.5) -- node[above]{\code{start(dist, prog, args)}} (3.2,1.5);
+  \draw[msg] (3.2,2.6) -- node[above]{\code{Command::spawn()}} (6.4,2.6);
+  \draw[msg] (3.2,3.7) -- node[above,pos=0.7]{spawn 2 threads} (9.6,3.7);
+  \draw[ret] (3.2,4.6) -- node[above]{\code{Ok(())}} (0,4.6);
+  % loop frame
+  \draw[sfAccent,rounded corners=2pt] (-0.9,5.3) rectangle (13.7,15.4);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=sfAccent] at (-0.85,5.35) {loop until \code{try_wait()} is \code{Some}};
+  \draw[ret] (6.4,6.4) -- node[above]{bytes on stdout/stderr} (9.6,6.4);
+  \draw[msg] (9.6,7.3) -- node[above]{\code{push_back(line)}} (12.8,7.3);
+  \draw[msg] (0,8.3) -- node[above]{\code{poll_output()}} (3.2,8.3);
+  \draw[msg] (3.2,9.2) -- node[above,pos=0.8]{lock + \code{drain(..)}} (12.8,9.2);
+  \draw[ret] (3.2,10.1) -- node[above]{\code{Vec<String>}} (0,10.1);
+  \draw[msg] (0,11.1) -- node[above]{\code{try_wait()}} (3.2,11.1);
+  \draw[msg] (3.2,11.9) -- node[above]{\code{Child::try_wait()}} (6.4,11.9);
+  \draw[ret] (3.2,12.8) -- node[above]{\code{None}} (0,12.8);
+  \draw[sfWarn,dashed,rounded corners=2pt] (-0.7,13.3) rectangle (7.2,15.1);
+  \node[anchor=north west,font=\scriptsize,text=sfWarn] at (-0.65,13.35) {opt: cancel};
+  \draw[msg] (0,14.2) -- node[above]{\code{cancel()}} (3.2,14.2);
+  \draw[msg] (3.2,14.7) -- node[above]{\code{Child::kill()}} (6.4,14.7);
+  \node[sfnote] at (6.4,16.2) {process exits};
+  \draw[msg] (0,17.2) -- node[above]{\code{try_wait()}} (3.2,17.2);
+  \draw[ret] (3.2,18.2) -- node[above]{\code{Some(Ok(code))}} (0,18.2);
+  \node[sfnote,text width=40mm] at (11.2,18.0) {readers stop at EOF; lines pushed after the
+    last \code{poll_output} stay queued};
+\end{tikzpicture}
+\caption{Backend lifecycle sequence for Wsl2Bridge.}
+\label{fig:crate-wsl2-bridge:sequence}
+\end{figure}
+
+\paragraph{Ordering.} Within one pipe, lines arrive in order. Between stdout and stderr, the
+order is whatever the two reader threads achieve when they race for the mutex --- arrival order
+at the buffer, not necessarily the order in which the child wrote them.
+
+\paragraph{Re-use.} Calling \code{start} again on the same bridge replaces \code{child} without
+killing or waiting on the previous process, and keeps the same shared queue, so lines still
+arriving from the previous reader threads mix into the new run's output.
+\code{run_mesh_sequence} re-uses one backend across its three stages, but strictly one after
+another, each only after the previous \code{try_wait} returned \code{Some}.
+
+\section{Command construction and pipe reading}\label{sec:crate-wsl2-bridge:command}
+
+\begin{rustcode}
+let mut cmd = Command::new("wsl.exe");
+cmd.arg("-d").arg(distribution).arg(program);
+for a in args {
+    cmd.arg(a);
+}
+cmd.stdout(Stdio::piped());
+cmd.stderr(Stdio::piped());
+\end{rustcode}
+\src{crates/wsl2-bridge/src/lib.rs:73-79}
+
+So \code{start("Ubuntu", "simpleFoam", &["-case".into(), case_dir])} spawns the argument vector
+\begin{textcode}
+wsl.exe  -d  Ubuntu  simpleFoam  -case  <case_dir exactly as given>
+\end{textcode}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Aspect & Value \\
+\midrule
+Executable & \cli{wsl.exe}, resolved through the normal Windows search path \\
+Distribution & \cli{-d <distribution>} \\
+\cli{--exec} / \cli{-e} (bypass the Linux shell) & not used \\
+Working directory / \cli{--cd} & not set (inherits the parent process's) \\
+Environment & inherited; no \OF{} \file{bashrc} is sourced by this crate \\
+stdin & not configured (Rust's default for \code{spawn}: inherited) \\
+stdout, stderr & \code{Stdio::piped()} \\
+Windows creation flags & none \\
+Windows-to-WSL path translation & none --- arguments are passed exactly as given \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+After \code{spawn}, the stdout and stderr handles are \code{take()}n from the \code{Child},
+boxed as \code{Box<dyn std::io::Read + Send>}, and each is moved into its own
+\code{std::thread::spawn}ed reader \src{crates/wsl2-bridge/src/lib.rs:85-108}:
+
+\begin{rustcode}
+let reader = BufReader::new(pipe_reader);
+for line in reader.lines().map_while(Result::ok) {
+    output.lock().unwrap().push_back(line);
+}
+\end{rustcode}
+
+\begin{itemize}
+  \item \code{BufRead::lines()} splits on newline and strips a trailing CR LF or LF.
+  \item \code{map_while(Result::ok)} stops the thread at the first read error --- including a
+    line that is not valid UTF-8; later output on that pipe is never read.
+  \item The thread exits at EOF. Its \code{JoinHandle} is dropped at once, so the thread is
+    detached and never joined.
+  \item The queue is an unbounded \code{VecDeque<String>}.
+\end{itemize}
+
+The in-code rationale (lines 85--87): reading on separate threads is what makes
+\code{poll_output} non-blocking; otherwise the UI thread would stall on the pipe every frame.
+
+\section{Threading model}\label{sec:crate-wsl2-bridge:threads}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+Thread & Created by & Lifetime and shared state \\
+\midrule
+Caller (UI thread or a mesh/sweep worker) & --- & Owns the \code{Wsl2Bridge}; every method takes
+\code{\&mut self}. \\
+stdout reader & \code{start} & Until stdout EOF or a read error; locks the queue once per line. \\
+stderr reader & \code{start} & Until stderr EOF or a read error; locks the queue once per line. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Apart from a brief mutex acquisition in \code{poll_output}, no method blocks.
+
+\section{Errors and user-facing strings}\label{sec:crate-wsl2-bridge:strings}
+
+This crate defines no user-facing strings. Its error payloads are the operating system's
+\code{std::io::Error} text (for a failed spawn, wait or kill) inside \code{ProcessError}, and the
+distribution name inside \code{Unreachable}. The wording the user sees is built in \crate{app}:
+\code{ErrorBanner::wsl2_unreachable} keys on \code{Unreachable}, and the Run \& Monitoring screen
+shows \code{ErrorBanner::solver_stopped_unexpectedly()} for any start failure
+(\cref{ch:crate-app}, \cref{ch:troubleshooting}).
+
+\section{Usage examples}\label{sec:crate-wsl2-bridge:examples}
+
+Driving a process to completion (the pattern \code{run_mesh_sequence} uses):
+
+\begin{rustcode}
+use wsl2_bridge::{Backend, BackendError, Wsl2Bridge};
+
+fn run_check_mesh(case_dir: &str) -> Result<(i32, Vec<String>), BackendError> {
+    let mut backend = Wsl2Bridge::new();
+    backend.start("Ubuntu", "checkMesh", &["-case".to_string(), case_dir.to_string()])?;
+    let mut log = Vec::new();
+    let code = loop {
+        log.extend(backend.poll_output());
+        match backend.try_wait() {
+            Some(result) => break result?,
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    log.extend(backend.poll_output()); // drain lines that arrived with the exit
+    Ok((code, log))
+}
+\end{rustcode}
+
+Injecting a backend so the same code runs against the stub in tests:
+
+\begin{rustcode}
+fn make_backend(use_stub: bool) -> Box<dyn wsl2_bridge::Backend + Send> {
+    if use_stub {
+        Box::new(stub_backend::StubBackend::new().with_exit_code(0))
+    } else {
+        Box::new(wsl2_bridge::Wsl2Bridge::new())
+    }
+}
+\end{rustcode}
+
+\section{Tests}\label{sec:crate-wsl2-bridge:tests}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Test (\file{src/lib.rs:138-164}) & What it proves \\
+\midrule
+\code{test_unreachable_error_carries_distribution_name} & \code{Unreachable} carries the
+distribution name it was built with. \\
+\code{test_fresh_bridge_has_no_running_process} & On a fresh bridge, \code{try_wait()} is
+\code{None}, \code{poll_output()} is empty and \code{cancel()} is \code{Ok(())} --- no panic
+without a child. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+No test spawns a real \cli{wsl.exe}; per the test's comment that is the nightly/weekly
+validation gate's job. The trait is exercised indirectly through \code{StubBackend} in the
+\crate{meshing}, \crate{run-control} and \crate{app} tests.
+
+\section{Limitations and simplifications}\label{sec:crate-wsl2-bridge:limits}
+
+\begin{warningbox}[Known limitations]
+\begin{itemize}
+  \item \textbf{Raw Windows path.} Every caller passes the case directory as the raw Windows
+    path string (\code{case_dir.to_string_lossy()}). No translation to a \file{/mnt/c/...}
+    path is done anywhere in the workspace.
+  \item \textbf{No \OF{} environment is sourced.} Neither the bridge nor its callers source an
+    \OF{} \file{bashrc}; \code{program} must already be on the path in the distribution's
+    default environment.
+  \item \textbf{Not yet validated against real WSL2.} Every automated test uses
+    \code{StubBackend}. A run against a real WSL2 distribution with \OF{} v2406 or \OF{} 11
+    is the nightly/weekly validation gate's job, and that has not happened yet.
+\end{itemize}
+\end{warningbox}
+
+\begin{enumerate}
+  \item \textbf{\code{Unreachable} is never produced by the real bridge.} \code{start} fails only
+    if \cli{wsl.exe} itself cannot be spawned. A missing or stopped distribution makes
+    \cli{wsl.exe} start and then exit non-zero, which callers see as an ordinary non-zero exit
+    code. The GUI's unreachable banner is reachable today only via
+    \code{StubBackend::forced_unreachable}.
+  \item \textbf{Trailing output can be lost.} \code{try_wait} can report the exit before the
+    reader threads have queued the last lines. A caller that stops polling once it sees
+    \code{Some} (as \code{RunSession::poll} does) can miss them;
+    \code{run_mesh_sequence} drains once more after the exit.
+  \item Non-UTF-8 output stops that pipe's reader permanently.
+  \item Unbounded buffer; no timeouts; a second \code{start} neither kills nor reaps the first
+    child; \code{Drop} is not implemented, so dropping a bridge does not kill a running child.
+  \item \code{cancel} kills the Windows-side \cli{wsl.exe} process. Whether the Linux process
+    tree inside the distribution also ends is not handled by this crate.
+\end{enumerate}
+
+\section{Security notes}\label{sec:crate-wsl2-bridge:security}
+
+\begin{itemize}
+  \item \textbf{Argument-list spawning.} Every argument is passed through its own
+    \code{Command::arg} call; this crate never concatenates a command string or invokes
+    \cli{cmd /c} or \cli{sh -c} itself, as the Security Baseline in \file{CLAUDE.md} requires.
+  \item \textbf{\cli{wsl.exe} runs without \cli{-e}/\cli{--exec}.} \code{start} builds
+    \cli{wsl.exe -d <distro> <program> <args...>} with no \cli{-e} \src{crates/wsl2-bridge/src/lib.rs:74}.
+    Without \cli{-e}, WSL hands the command line to the distribution's default shell, which
+    parses it again. So ``no shell string'' holds on the Windows side only: no Windows shell is
+    involved and each argument is a separate argv entry for \cli{wsl.exe}, but the Linux shell
+    still re-parses the arguments, and shell metacharacters in an argument can be reinterpreted
+    there. This is the reason given in the hardening comment
+    \src{crates/run-control/src/session.rs:8-15}. The defence (commit \code{5cfbcca}) is
+    \emph{not in this crate}: \code{RunSession::start} rejects case paths containing any of
+    \code{; & | $ ` " ' < >} or a newline before calling \code{Backend::start}
+    (\cref{sec:crate-run-control:security}). \code{meshing::runner::run_mesh_sequence} passes
+    its case path to \code{Backend::start} without that check.
+  \item The bridge does no logging, so it cannot leak paths into logs itself.
+\end{itemize}
+
+\section{Notes on discrepancies}\label{sec:crate-wsl2-bridge:notes}
+
+\begin{itemize}
+  \item \file{docs/architecture.md} section 4 says output is read ``on a background thread''
+    (singular); the code spawns two reader threads, one per pipe.
+  \item \file{docs/architecture.md} section 4 lists the stub's builders as \code{with_output},
+    \code{with_exit_code} and \code{with_delay_polls}; \code{with_output_per_poll} also exists
+    (section 5 lists it correctly).
+  \item \file{docs/architecture.md} section 4 says the Geometry Workspace's unreachable banner keys
+    on \code{Unreachable}; the real bridge never returns that variant.
+  \item A doc comment in \file{crates/app/src/widgets/error_banner.rs} refers to
+    \code{wsl2_bridge::Backend::Error::Unreachable}; the type is
+    \code{wsl2_bridge::BackendError::Unreachable} (\code{Backend} has no associated
+    \code{Error} type).
+\end{itemize}
+
+\section{Coverage}\label{sec:crate-wsl2-bridge:coverage}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}p{0.17\textwidth} p{0.5\textwidth} L@{}}
+\toprule
+Source file & Item & Documented in \\
+\midrule
+\file{Cargo.toml} & (no dependencies) & \cref{sec:crate-wsl2-bridge:deps} \\
+\file{src/lib.rs} & \code{pub enum BackendError} (\code{Unreachable}, \code{ProcessError}) & \cref{sec:crate-wsl2-bridge:error} \\
+ & \code{pub trait Backend} (\code{start}, \code{poll_output}, \code{try_wait}, \code{cancel}) & \cref{sec:crate-wsl2-bridge:trait,sec:crate-wsl2-bridge:lifecycle} \\
+ & \code{pub struct Wsl2Bridge} & \cref{sec:crate-wsl2-bridge:wsl2bridge} \\
+ & \code{pub fn Wsl2Bridge::new}, \code{impl Default} & \cref{sec:crate-wsl2-bridge:wsl2bridge} \\
+ & \code{impl Backend for Wsl2Bridge} & \cref{sec:crate-wsl2-bridge:wsl2bridge,sec:crate-wsl2-bridge:command,sec:crate-wsl2-bridge:threads} \\
+ & \code{mod tests} (2 tests) & \cref{sec:crate-wsl2-bridge:tests} \\
+\bottomrule
+\end{tabularx}
+\end{center}

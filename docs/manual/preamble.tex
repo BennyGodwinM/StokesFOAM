@@ -1,0 +1,170 @@
+% =====================================================================
+%  StokesFOAM Manual: shared preamble
+%  Every chapter relies ONLY on the packages and macros defined here.
+%  Target engine: pdfLaTeX (also builds with XeLaTeX/LuaLaTeX/Tectonic).
+% =====================================================================
+
+% ---- Page, fonts, encoding -------------------------------------------
+\usepackage[a4paper,margin=25mm,headheight=14pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{parskip}
+\setlength{\parskip}{0.6em}
+
+% ---- Mathematics -------------------------------------------------------
+\usepackage{amsmath,amssymb,amsthm,mathtools,bm}
+\usepackage{siunitx}
+\sisetup{detect-all, per-mode=symbol, group-separator={,}, group-minimum-digits=4}
+\newcommand{\vect}[1]{\bm{#1}}          % vector:  \vect{x}
+\newcommand{\unitvec}[1]{\hat{\bm{#1}}} % unit vector
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\abs}[1]{\left\lvert #1 \right\rvert}
+\newcommand{\dd}{\,\mathrm{d}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[chapter]
+\newtheorem{algo}{Algorithm}[chapter]
+
+% ---- Tables -----------------------------------------------------------
+\usepackage{booktabs,longtable,tabularx,array,multirow}
+\renewcommand{\arraystretch}{1.2}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+% ---- Lists, colours, boxes -------------------------------------------
+\usepackage{enumitem}
+\usepackage[dvipsnames,table]{xcolor}
+\definecolor{sfAccent}{HTML}{2F6FB3}
+\definecolor{sfInk}{HTML}{1E1E1E}
+\definecolor{sfPaper}{HTML}{F6F7F9}
+\definecolor{sfWarn}{HTML}{B35C00}
+\definecolor{sfPlanned}{HTML}{6B4FA3}
+\definecolor{sfOk}{HTML}{2E7D32}
+\usepackage[most]{tcolorbox}
+\newtcolorbox{notebox}[1][Note]{colback=sfPaper,colframe=sfAccent,
+  fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{warningbox}[1][Caution]{colback=orange!4,colframe=sfWarn,
+  fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{plannedbox}[1][Planned, not yet built]{colback=violet!4,
+  colframe=sfPlanned,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{tipbox}[1][Tip]{colback=green!3,colframe=sfOk,
+  fonttitle=\bfseries,title={#1},breakable}
+
+% ---- Code listings ----------------------------------------------------
+\usepackage{listings}
+\lstdefinelanguage{Rust}{
+  morekeywords={as,async,await,break,const,continue,crate,dyn,else,enum,extern,
+    false,fn,for,if,impl,in,let,loop,match,mod,move,mut,pub,ref,return,Self,self,
+    static,struct,super,trait,true,type,unsafe,use,where,while,Option,Result,
+    Some,None,Ok,Err,Vec,String,Box,usize,u8,u16,u32,u64,i32,i64,f32,f64,bool,str},
+  sensitive=true, morecomment=[l]{//}, morecomment=[s]{/*}{*/},
+  morestring=[b]", morestring=[b]'}
+\lstdefinelanguage{TOML}{
+  morekeywords={true,false}, sensitive=true, morecomment=[l]{\#},
+  morestring=[b]", morestring=[b]'}
+\lstdefinelanguage{Foam}{ % OpenFOAM dictionaries
+  morekeywords={FoamFile,version,format,class,object,dimensions,internalField,
+    boundaryField,type,value,uniform,nonuniform,List,application,startFrom,
+    startTime,stopAt,endTime,deltaT,writeControl,writeInterval,convertToMeters,
+    vertices,blocks,hex,simpleGrading,boundary,faces,patch,wall,
+    castellatedMesh,snap,addLayers,geometry,castellatedMeshControls,
+    snapControls,addLayersControls,meshQualityControls,refinementSurfaces,
+    refinementRegions,locationInMesh,ddtSchemes,gradSchemes,divSchemes,
+    laplacianSchemes,interpSchemes,snGradSchemes,solvers,SIMPLE,
+    residualControl,relaxationFactors,simulationType,RAS,model,turbulence,
+    inletOutlet,fixedValue,zeroGradient,noSlip,symmetry},
+  sensitive=true, morecomment=[l]{//}, morecomment=[s]{/*}{*/}, morestring=[b]"}
+\lstdefinelanguage{PowerShell}{
+  morekeywords={cargo,wsl,Get-ChildItem,Set-Location,if,else,foreach},
+  sensitive=false, morecomment=[l]{\#}, morestring=[b]", morestring=[b]'}
+\lstset{
+  basicstyle=\ttfamily\footnotesize, columns=fullflexible, keepspaces=true,
+  breaklines=true, breakatwhitespace=false, frame=single, rulecolor=\color{black!25},
+  backgroundcolor=\color{sfPaper}, keywordstyle=\color{sfAccent}\bfseries,
+  commentstyle=\color{black!55}\itshape, stringstyle=\color{BrickRed},
+  numbers=none, showstringspaces=false, tabsize=4, upquote=true,
+  literate={–}{{--}}1 {—}{{---}}1 {…}{{\ldots}}1 {→}{{$\rightarrow$}}1
+           {×}{{$\times$}}1 {≥}{{$\geq$}}1 {≤}{{$\leq$}}1 {·}{{$\cdot$}}1
+           {✓}{{\checkmark}}1}
+\lstnewenvironment{rustcode}{\lstset{language=Rust}}{}
+\lstnewenvironment{tomlcode}{\lstset{language=TOML}}{}
+\lstnewenvironment{foamcode}{\lstset{language=Foam}}{}
+\lstnewenvironment{pscode}{\lstset{language=PowerShell}}{}
+\lstnewenvironment{bashcode}{\lstset{language=bash}}{}
+\lstnewenvironment{textcode}{\lstset{language={}}}{}
+\lstnewenvironment{jsoncode}{\lstset{language={},morestring=[b]"}}{}
+
+% ---- Diagrams and plots ----------------------------------------------
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,shapes.multipart,
+  fit,calc,backgrounds,automata,decorations.pathreplacing,3d,matrix,
+  chains,quotes}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepgfplotslibrary{groupplots}
+\tikzset{
+  sfbox/.style={draw=sfAccent,fill=sfPaper,rounded corners=2pt,
+    minimum height=8mm,inner sep=4pt,align=center,font=\small},
+  sfstate/.style={draw=sfAccent,fill=sfPaper,rounded corners=6pt,
+    minimum height=8mm,inner sep=4pt,align=center,font=\small},
+  sfdec/.style={draw=sfWarn,fill=orange!5,diamond,aspect=2,inner sep=1pt,
+    align=center,font=\scriptsize},
+  sfarrow/.style={-{Stealth[length=2.5mm]},thick,draw=black!70},
+  sfdash/.style={-{Stealth[length=2.5mm]},thick,dashed,draw=black!50},
+  sfnote/.style={font=\scriptsize\itshape,text=black!60,align=center},
+}
+\usepackage{dirtree}  % directory trees: \dirtree{.1 root. .2 child. }
+
+% ---- Floats, captions, references ------------------------------------
+\usepackage{float,caption,subcaption}
+\captionsetup{font=small,labelfont=bf}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\nouppercase{\leftmark}}
+\fancyhead[R]{\small StokesFOAM Manual}
+\fancyfoot[C]{\thepage}
+\usepackage[hidelinks,bookmarksnumbered]{hyperref}
+\hypersetup{pdftitle={StokesFOAM Manual},pdfauthor={StokesFOAM project}}
+\usepackage[nameinlink,capitalise]{cleveref}
+\crefname{algo}{Algorithm}{Algorithms}
+
+% ---- Project-specific semantic macros --------------------------------
+% Use these everywhere; never hard-format these concepts by hand.
+\newcommand{\SF}{StokesFOAM}
+\newcommand{\OF}{OpenFOAM}
+% \code/\file/\cli/\src detokenize their argument (so _ # % & $ are safe) and then insert
+% line-break opportunities after _ / . : - and before ( so long identifiers and paths can
+% wrap instead of overflowing the margin.
+\ExplSyntaxOn
+\tl_new:N \l__sf_brk_tl
+\cs_new_protected:Npn \__sf_breakable:n #1
+  {
+    \tl_set:Nx \l__sf_brk_tl { \tl_to_str:n {#1} }
+    \tl_replace_all:Nxn \l__sf_brk_tl { \c_underscore_str } { \c_underscore_str \allowbreak }
+    \tl_replace_all:Nxn \l__sf_brk_tl { \c_colon_str }      { \c_colon_str \allowbreak }
+    \tl_replace_all:Nxn \l__sf_brk_tl { \tl_to_str:n {/} }  { / \allowbreak }
+    \tl_replace_all:Nxn \l__sf_brk_tl { \tl_to_str:n {.} }  { . \allowbreak }
+    \tl_replace_all:Nxn \l__sf_brk_tl { \tl_to_str:n {-} }  { - \allowbreak }
+    \tl_replace_all:Nxn \l__sf_brk_tl { \tl_to_str:n {(} }  { \allowbreak ( }
+    \l__sf_brk_tl
+  }
+\cs_generate_variant:Nn \tl_replace_all:Nnn { Nxn }
+\NewDocumentCommand \code { m } { \texttt { \__sf_breakable:n {#1} } } % identifiers, types, fns
+\NewDocumentCommand \file { m } { \texttt { \__sf_breakable:n {#1} } } % file/dir paths
+\NewDocumentCommand \cli  { m } { \texttt { \__sf_breakable:n {#1} } } % command lines
+\NewDocumentCommand \src  { m }                                        % source cite
+  { { \footnotesize \textsf { [ \, \__sf_breakable:n {#1} \, ] } } }
+\ExplSyntaxOff
+\setlength{\emergencystretch}{3em}
+\newcommand{\ui}[1]{\textsf{\textbf{#1}}}               % UI labels: buttons, tabs, menus
+\newcommand{\uistr}[1]{``\textsf{#1}''}                 % verbatim on-screen text / messages
+\newcommand{\menu}[1]{\textsf{#1}}                      % menu paths: \menu{File > Save}
+\newcommand{\kbd}[1]{\tikz[baseline=(k.base)]\node[draw,rounded corners=1.5pt,
+  inner sep=1.5pt,font=\footnotesize\ttfamily](k){#1};}
+\newcommand{\tor}[1]{\textsf{#1}}                       % requirement IDs: \tor{TOR-05-jOrfkkV}
+\newcommand{\crate}[1]{\texttt{#1}}                     % crate names
+\newcommand{\planned}{\textcolor{sfPlanned}{\textsf{\small[planned]}}}
+\newcommand{\builtmark}{\textcolor{sfOk}{\textsf{\small[built]}}}

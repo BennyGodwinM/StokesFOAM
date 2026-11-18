@@ -1,0 +1,862 @@
+\chapter{Crate reference: meshing}\label{ch:crate-meshing}
+\index{meshing crate}
+
+The \crate{meshing} crate is the pure-Rust meshing core of \SF{}. It writes the minimal \OF{}
+case that the meshing utilities need, runs \cli{blockMesh}, \cli{snappyHexMesh} and
+\cli{checkMesh} in sequence over the \code{wsl2_bridge::Backend} trait with progress and
+cancellation, parses the mesh-quality summary, and maps known failure patterns to a documented
+remedy. Its source is \file{crates/meshing/} (workspace version 0.1.0, Rust edition 2021).
+
+The cell-size relation, domain geometry and quality-metric definitions used here are derived in
+\cref{ch:theory}.
+
+% ---------------------------------------------------------------------
+\section{Purpose and position in the pipeline}\label{sec:crate-meshing:purpose}
+
+\crate{meshing} backs the Mesh Workspace (screen S-02). It takes the \crate{geometry} state
+(\code{TriangleMesh}, \code{DomainBox}, refinement boxes, \code{PatchSet}), writes
+\file{system/controlDict}, \file{system/blockMeshDict}, \file{system/snappyHexMeshDict} and
+\file{constant/triSurface/geometry.stl}, then drives the three \OF{} utilities. Its parsed
+quality checks gate the Case Setup tab in the application (every check passes, or a justified
+override is recorded).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=7mm and 9mm]
+  \node[sfbox] (geo) {\crate{geometry}\\mesh, patches, boxes};
+  \node[sfbox,right=of geo,line width=1.2pt,fill=sfAccent!10] (mesh) {\crate{meshing}\\case\_writer, runner,\\quality\_parser, suggested\_fix};
+  \node[sfbox,right=of mesh] (cw) {\crate{case-writer}};
+  \node[sfbox,below=of mesh] (bridge) {\crate{wsl2-bridge}\\\code{Backend} trait};
+  \node[sfbox,below=of bridge] (of) {\OF{} under WSL2\\(or \crate{stub-backend} in tests)};
+  \node[sfbox,above=of mesh] (app) {\crate{app}\\Mesh Workspace (S-02)};
+  \draw[sfarrow] (geo) -- (mesh);
+  \draw[sfarrow] (mesh) -- node[sfnote,above]{controlDict,\\mesh} (cw);
+  \draw[sfarrow] (mesh) -- (bridge);
+  \draw[sfarrow] (bridge) -- (of);
+  \draw[sfdash] (app) -- (mesh);
+\end{tikzpicture}
+\caption{Position of the meshing crate (highlighted) in the \SF{} pipeline.}
+\label{fig:crate-meshing:pipeline}
+\end{figure}
+
+The crate root \src{crates/meshing/src/lib.rs:1} declares four public modules:
+\code{case_writer}, \code{quality_parser}, \code{runner} and \code{suggested_fix}.
+
+\begin{notebox}[Name clash]
+The module \code{meshing::case_writer} (mesh dictionaries) is unrelated to the separate crate
+\crate{case-writer} (solver dictionaries, \cref{ch:crate-case-writer}).
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Dependencies and dependents}\label{sec:crate-meshing:deps}
+
+\begin{tomlcode}
+[package]
+name = "meshing"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+geometry = { path = "../geometry" }
+wsl2-bridge = { path = "../wsl2-bridge" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+stub-backend = { path = "../stub-backend" }
+\end{tomlcode}
+\src{crates/meshing/Cargo.toml}
+
+\begin{table}[htbp]
+\centering
+\caption{Dependencies of the meshing crate.}
+\label{tab:crate-meshing:deps}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Dependency & Used for \\
+\midrule
+\crate{geometry} & \code{DomainBox}, \code{RefinementBox}, \code{TriangleMesh}, \code{BoundingBox}, \code{PatchSet}, \code{stl::write} \\
+\crate{wsl2-bridge} & The \code{Backend} trait (\code{start}, \code{poll_output}, \code{try_wait}, \code{cancel}) \\
+\crate{serde} & Derives on \code{MeshStage}, \code{MeshRunOutcome}, \code{QualityCheck} (persisted in \code{ProjectState}) \\
+\crate{stub-backend} (dev) & \code{StubBackend} in the runner tests \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The only workspace crate depending on \crate{meshing} is \crate{app}
+(\file{crates/app/Cargo.toml}): \file{screens/mesh_workspace.rs} calls
+\code{case_writer::write_case}, \code{runner::run_mesh_sequence} and
+\code{suggested_fix::suggest_fix}; \file{gui.rs} calls \code{runner::log_from_stage};
+\file{project_state.rs} calls \code{case_writer::is_valid_openfoam_word} and persists
+\code{MeshRunOutcome} and \code{QualityCheck}. \crate{run-control} and \crate{case-writer} do not
+depend on it, but rely on the \file{system/controlDict} it writes.
+
+% ---------------------------------------------------------------------
+\section{Module case\_writer}\label{sec:crate-meshing:case-writer}\index{blockMeshDict}\index{snappyHexMeshDict}
+
+Source: \file{crates/meshing/src/case_writer.rs}. It writes the minimal \OF{} case files that
+\cli{blockMesh}, \cli{snappyHexMesh} and \cli{checkMesh} need. It writes no \file{fvSchemes} or
+\file{fvSolution}: those are solver-only dictionaries the meshing utilities never read.
+
+\begin{warningbox}[Validation status]
+The module comment states that the dictionary text is ``written from documented OpenFOAM dict
+syntax, not confirmed against a real blockMesh/snappyHexMesh run''. The unit tests check that
+the generator writes the expected values, not that \OF{} accepts the result. Confirmation is the
+nightly/weekly validation gate against the real WSL2 backend.
+\end{warningbox}
+
+\subsection{Constants}
+
+\begin{rustcode}
+const BACKGROUND_CELLS_PER_AXIS: u32 = 20;
+\end{rustcode}
+\src{crates/meshing/src/case_writer.rs:19}
+Private. The background block has $20\times20\times20$ cells. The comment notes it is ``fixed for
+now; a future epic can expose this as a user setting''.
+
+\subsection{is\_valid\_openfoam\_word}\index{OpenFOAM word}
+
+\begin{rustcode}
+pub fn is_valid_openfoam_word(s: &str) -> bool
+\end{rustcode}
+\src{crates/meshing/src/case_writer.rs:28}
+Returns \code{true} if and only if \code{s} matches the pattern of \cref{eq:theory:word}: the first
+character is an ASCII letter or underscore and every following character is an ASCII letter,
+digit or underscore. The empty string is rejected.
+
+\textbf{Why.} A patch name becomes a bareword in \file{snappyHexMeshDict} with no quoting. An
+unchecked name containing \texttt{\{}, \texttt{\}}, \code{;} or a newline could inject arbitrary
+dictionary syntax. Patch names are user input and, after a save and reload, untrusted file
+input, so the check sits at the point that writes the dictionary.
+
+\begin{table}[htbp]
+\centering
+\caption{Examples for is\_valid\_openfoam\_word (from the unit test).}
+\label{tab:crate-meshing:word}
+\begin{tabular}{@{}l l@{}}
+\toprule
+Input & Result \\
+\midrule
+\code{inlet} & valid \\
+\code{_inlet_1} & valid \\
+\code{1inlet} & invalid (starts with a digit) \\
+\code{inlet;patch} & invalid \\
+\texttt{inlet\}} & invalid \\
+empty string & invalid \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{write\_case}
+
+\begin{rustcode}
+pub fn write_case(
+    case_dir: &Path,
+    mesh: &TriangleMesh,
+    domain: &DomainBox,
+    refinement_boxes: &[RefinementBox],
+    patches: &PatchSet,
+) -> std::io::Result<()>
+\end{rustcode}
+\src{crates/meshing/src/case_writer.rs:37}
+
+\begin{algo}[Mesh case generation]\label{alg:crate-meshing:write-case}
+\begin{enumerate}
+  \item For every patch, if \code{is_valid_openfoam_word(&patch.name)} is false, return an
+    \code{std::io::Error} of kind \code{InvalidInput} whose text is
+    \uistr{patch name '\{name\}' is not a valid OpenFOAM word (letters, digits, underscore;
+    must not start with a digit)}. Nothing is written in that case.
+  \item Create \file{case_dir/system} and \file{case_dir/constant/triSurface}
+    (\code{create_dir_all}).
+  \item Compute the bounding box $\mathcal{B}$ of the mesh, the chord
+    $c = \mathcal{B}.\text{extent}(0)$ (widened to \code{f64}), and
+    $(u,d) = $ \code{domain.dimensions(c)} (\cref{eq:theory:domain-lengths}).
+  \item Write three dictionaries with \code{std::fs::write} (create or overwrite), in order:
+    \begin{enumerate}
+      \item \file{system/controlDict},
+      \item \file{system/blockMeshDict},
+      \item \file{system/snappyHexMeshDict}.
+    \end{enumerate}
+  \item Write \file{constant/triSurface/geometry.stl} with \code{geometry::stl::write}; an
+    \code{StlError} is converted with \code{std::io::Error::other(e.to_string())}.
+\end{enumerate}
+\end{algo}
+
+\textbf{Errors.} Any \code{std::io::Error} from directory creation or a file write is returned
+unchanged. Writes are not atomic and there is no rollback: an I/O failure part-way leaves the
+files already written in place. Existing files are overwritten.
+
+\textbf{Inputs not used.} The patches' \code{face_indices} are not used anywhere in the output;
+only the names are written. The STL is written as one solid named \code{geometry}.
+
+The resulting directory:
+
+\dirtree{%
+.1 case\_dir/.
+.2 system/.
+.3 controlDict.
+.3 blockMeshDict.
+.3 snappyHexMeshDict.
+.2 constant/.
+.3 triSurface/.
+.4 geometry.stl.
+}
+
+\subsection{Generated files}\label{sec:crate-meshing:files}
+
+All examples below are produced from the unit-test inputs. The mesh is a single triangle with
+vertices $(0,0,0)$, $(1,0,0)$ and $(0,1,0)$. The domain has 10 upstream and 20 downstream
+chords. There is one refinement box with centre $(0.5,0.5,0)$ and half-extents
+$(0.5,0.5,0.1)$, and there are two patches named \code{inlet} and \code{wing}. The bounding box is $[0,1]\times[0,1]\times[0,0]$, so
+$c=1$, $u=10$, $d=20$.
+
+Every file starts with the same header (private \code{foam_file_header},
+\src{crates/meshing/src/case_writer.rs:80}), with \code{class dictionary} and the file's own
+object name.
+
+\paragraph{system/controlDict} \src{crates/meshing/src/case_writer.rs:86}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      controlDict;
+}
+
+startFrom       latestTime;
+stopAt          endTime;
+endTime         1000;
+deltaT          1;
+writeControl    timeStep;
+writeInterval   1;
+\end{foamcode}
+
+Annotations: \code{endTime} is 1000, not 1, because the meshing utilities never read it but
+\crate{run-control}'s \cli{simpleFoam} run does; the \code{residualControl} written by
+\crate{case-writer} stops that run on convergence well before 1000. \code{startFrom latestTime}
+lets a stopped run resume. No \code{application} keyword is written. A result is written every
+iteration (\code{writeInterval 1}).
+
+\paragraph{system/blockMeshDict} \src{crates/meshing/src/case_writer.rs:96}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      blockMeshDict;
+}
+
+scale   1;
+
+vertices
+(
+    (-10 -10 -10)
+    (21 -10 -10)
+    (21 11 -10)
+    (-10 11 -10)
+    (-10 -10 10)
+    (21 -10 10)
+    (21 11 10)
+    (-10 11 10)
+);
+
+blocks
+(
+    hex (0 1 2 3 4 5 6 7) (20 20 20) simpleGrading (1 1 1)
+);
+
+edges
+(
+);
+
+boundary
+(
+    domain
+    {
+        type patch;
+        faces
+        (
+            (0 1 2 3)
+            (4 5 6 7)
+            (0 1 5 4)
+            (1 2 6 5)
+            (2 3 7 6)
+            (3 0 4 7)
+        );
+    }
+);
+\end{foamcode}
+
+Annotations:
+\begin{itemize}
+  \item \textbf{Vertices} are the corners of the box of \cref{eq:theory:domain-box}: $x$ is
+    expanded by $u$ upstream and $d$ downstream; $y$ and $z$ are both expanded by $u$ on each side
+    (a flat margin equal to the upstream distance). Here: $x\in[-10,21]$, $y\in[-10,11]$,
+    $z\in[-10,10]$. Values come from \code{f32} bounds widened to \code{f64} and printed with
+    \code{f64} \code{Display}, so a bound such as $0.1$ (not exact in \code{f32}) prints with
+    widening digits (\code{0.10000000149011612}).
+  \item \textbf{One hex block} with $20\times20\times20$ cells and uniform grading; the cell size
+    on each axis is the box extent divided by 20 (\cref{eq:theory:cellsize}). Here
+    $\Delta x = 1.55$, $\Delta y = 1.05$, $\Delta z = 1$.
+  \item \textbf{One boundary patch} named \code{domain} of type \code{patch} holds all six faces.
+    No inlet/outlet split is made at the domain level.
+  \item \code{scale 1}: coordinates are used as written, in model units.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.55]
+  % domain box (x-y projection)
+  \draw[thick,sfAccent,fill=sfPaper] (-4,-3) rectangle (11,4);
+  % body bounding box
+  \draw[thick,black!70,fill=black!10] (0,0) rectangle (3,1);
+  \node[font=\scriptsize] at (1.5,0.5) {body};
+  % refinement box
+  \draw[sfWarn,dashed,thick] (-0.05,-0.05) rectangle (3.05,1.05);
+  \node[sfnote,text=sfWarn,above] at (1.5,1.05) {refinement box = bbox};
+  % chord
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (0,-0.2) -- node[below=4pt,font=\scriptsize]{$c$} (3,-0.2);
+  % upstream
+  \draw[<->,>=Stealth] (-4,0.5) -- node[above,font=\scriptsize]{$u=U c$} (0,0.5);
+  % downstream
+  \draw[<->,>=Stealth] (3,0.5) -- node[above,font=\scriptsize]{$d=D c$} (11,0.5);
+  % y margins
+  \draw[<->,>=Stealth] (5,1) -- node[right,font=\scriptsize]{$u$} (5,4);
+  \draw[<->,>=Stealth] (5,0) -- node[right,font=\scriptsize]{$u$} (5,-3);
+  \draw[sfarrow] (12,-3) -- (13,-3) node[right,font=\scriptsize]{$x$ (flow, chord axis)};
+  \draw[sfarrow] (12,-3) -- (12,-2) node[above,font=\scriptsize]{$y$};
+  \node[sfnote,text=sfAccent,anchor=north west] at (-4,4) {blockMesh domain, $20^3$ cells};
+\end{tikzpicture}
+\caption{Domain box and refinement box relative to the chord, projected on the $xy$ plane. The
+$z$ direction uses the same margin $u$ as $y$.}
+\label{fig:crate-meshing:domain}
+\end{figure}
+
+\paragraph{system/snappyHexMeshDict} \src{crates/meshing/src/case_writer.rs:122}
+
+\begin{foamcode}
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      snappyHexMeshDict;
+}
+
+geometry
+{
+    geometry.stl
+    {
+        type triSurfaceMesh;
+        name geometryShape;
+    }
+    refinementBox0
+    {
+        type searchableBox;
+        min (0 0 -0.1);
+        max (1 1 0.1);
+    }
+};
+
+castellatedMeshControls
+{
+    maxLocalCells 1000000;
+    maxGlobalCells 2000000;
+    refinementSurfaces
+    {
+        geometryShape
+        {
+            level (0 0);
+        inlet { type wall; }
+        wing { type wall; }
+        }
+    }
+    refinementRegions
+    {
+    }
+};
+
+snapControls
+{
+    nSmoothPatch 3;
+    tolerance 2.0;
+    nSolveIter 30;
+    nRelaxIter 5;
+};
+
+addLayersControls
+{
+    layers { }
+    relativeSizes true;
+};
+
+meshQualityControls
+{
+    maxNonOrtho 70;
+    maxBoundarySkewness 20;
+    maxInternalSkewness 4;
+};
+\end{foamcode}
+
+Annotations:
+\begin{itemize}
+  \item \textbf{geometry}: the STL is registered as \code{triSurfaceMesh} under the name
+    \code{geometryShape}. Each refinement box $i$ becomes \code{refinementBox}$i$ of type
+    \code{searchableBox} with $\min = \text{center} - \text{half}$ and
+    $\max = \text{center} + \text{half}$, computed in \code{f32} and printed with \code{f32}
+    \code{Display}.
+  \item \textbf{refinementSurfaces}: surface refinement level \code{(0 0)}, so surface cells stay
+    at the background size (\cref{eq:theory:refinement-level} with $\ell=0$). Each named patch
+    is written as one line \texttt{<name> \{ type wall; \}} indented by eight spaces directly
+    inside the \code{geometryShape} block.
+  \item \textbf{refinementRegions} is always empty: the refinement boxes are declared as
+    geometry but are not referenced here, so they apply no refinement.
+  \item \textbf{Cell limits}: \code{maxLocalCells} $10^6$, \code{maxGlobalCells} $2\times10^6$.
+  \item \textbf{snapControls}: 3 patch smoothing iterations, tolerance 2.0, 30 solver
+    iterations, 5 relaxation iterations.
+  \item \textbf{addLayersControls}: no layers.
+  \item \textbf{meshQualityControls}: non-orthogonality at most 70 (\code{maxNonOrtho}),
+    boundary skewness at most 20 (\code{maxBoundarySkewness}) and internal skewness at most 4
+    (\code{maxInternalSkewness}). The metrics are defined in \cref{sec:theory:mesh-quality}.
+\end{itemize}
+
+\begin{warningbox}[Differences from the usual snappyHexMeshDict layout]
+These observations compare the generated text with \OF{}'s documented
+\file{snappyHexMeshDict} layout; none has been checked against a real run. The generator does
+not write the top-level switches \code{castellatedMesh}, \code{snap} and \code{addLayers}, nor
+\code{locationInMesh} (in \code{castellatedMeshControls}); named patches are written directly
+inside the surface entry rather than in a \code{regions} sub-dictionary, and the STL has a
+single solid, so the patch names do not correspond to STL regions; refinement boxes are not
+referenced in \code{refinementRegions}. Whether \cli{snappyHexMesh} accepts the file is for the
+validation gate to establish.
+\end{warningbox}
+
+% ---------------------------------------------------------------------
+\section{Module runner}\label{sec:crate-meshing:runner}\index{mesh stage sequence}
+
+Source: \file{crates/meshing/src/runner.rs}. It drives \cli{blockMesh}, then
+\cli{snappyHexMesh}, then \cli{checkMesh} over the \code{Backend} trait, reporting progress and
+the failing stage, and honouring cancellation (\tor{TOR-02-yyvFKQN}, \tor{TOR-02-eWkXWt8},
+\tor{TOR-02-8ZWRzWX}).
+
+\subsection{MeshStage}
+
+\begin{rustcode}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MeshStage {
+    BlockMesh,
+    SnappyHexMesh,
+    CheckMesh,
+}
+
+impl MeshStage {
+    pub fn program(&self) -> &'static str
+}
+\end{rustcode}
+\src{crates/meshing/src/runner.rs:11} \src{crates/meshing/src/runner.rs:18}
+
+\code{program()} returns \code{"blockMesh"}, \code{"snappyHexMesh"} or \code{"checkMesh"}
+respectively: the executable name passed to the backend and the text of the stage's log marker.
+
+\subsection{MeshRunOutcome}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MeshRunOutcome {
+    pub stage_failed: Option<MeshStage>,
+    pub log_text: String,
+    pub checks: Vec<QualityCheck>,
+    pub cancelled: bool,
+}
+\end{rustcode}
+\src{crates/meshing/src/runner.rs:40}
+
+\begin{description}[style=nextline]
+  \item[\code{stage_failed}] \code{None} on success (every stage exited 0) and on cancellation.
+    \code{Some(stage)} names the first stage that failed; later stages never run.
+  \item[\code{log_text}] Combined output of every stage that ran. Before each stage a marker line
+    \code{=== <program> ===} is appended; each output line is followed by a newline.
+  \item[\code{checks}] Parsed by \code{quality_parser::parse_checkmesh_output}; empty unless
+    \cli{checkMesh} ran and exited 0.
+  \item[\code{cancelled}] \code{true} if the run was stopped by the cancellation flag.
+\end{description}
+
+\code{Default} is ``no failure, empty log, no checks, not cancelled''.
+
+\subsection{run\_mesh\_sequence}
+
+\begin{rustcode}
+pub fn run_mesh_sequence(
+    backend: &mut (impl Backend + ?Sized),
+    distribution: &str,
+    case_dir: &Path,
+    cancelled: &AtomicBool,
+) -> MeshRunOutcome
+\end{rustcode}
+\src{crates/meshing/src/runner.rs:57}
+
+\code{backend} may be a \code{dyn Backend} (the application passes
+\code{Box<dyn Backend + Send>}). \code{distribution} is the WSL2 distribution name.
+\code{case_dir} is passed to each utility as \cli{-case <path>}. \code{cancelled} is polled
+throughout. The call blocks until the sequence ends; the application runs it on a background
+thread.
+
+\begin{algo}[Mesh stage sequence]\label{alg:crate-meshing:sequence}
+For each stage in the order \cli{blockMesh}, \cli{snappyHexMesh}, \cli{checkMesh}:
+\begin{enumerate}
+  \item Append \code{=== <program> ===} and a newline to the log.
+  \item Call \code{backend.start(distribution, program, ["-case", case_dir])}, where the path is
+    \code{case_dir.to_string_lossy()} as one separate argument (no shell string). If
+    \code{start} returns an error, return with \code{stage_failed = Some(stage)}. The
+    \code{BackendError} itself is discarded.
+  \item Poll loop:
+  \begin{enumerate}
+    \item If \code{cancelled} is set (relaxed load), call \code{backend.cancel()} (its result is
+      ignored) and return immediately with \code{cancelled = true}, \code{stage_failed = None},
+      and the checks collected so far (always empty in practice).
+    \item Append every line from \code{poll_output()} to the log.
+    \item \code{try_wait()}: \code{Some(Ok(code))} ends the loop with that code;
+      \code{Some(Err(_))} ends it with code $-1$; \code{None} sleeps \SI{20}{\milli\second} and
+      loops.
+  \end{enumerate}
+  \item Drain \code{poll_output()} once more into the log.
+  \item If the exit code is not 0, return with \code{stage_failed = Some(stage)}.
+  \item If the stage is \cli{checkMesh}, set \code{checks} to
+    \code{parse_checkmesh_output(&log_text)}.
+\end{enumerate}
+Return success: \code{stage_failed = None}, \code{cancelled = false}.
+\end{algo}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=6mm and 10mm]
+  \node[sfstate] (bm) {blockMesh};
+  \node[sfstate,right=of bm] (sh) {snappyHexMesh};
+  \node[sfstate,right=of sh] (cm) {checkMesh};
+  \node[sfbox,right=of cm,fill=green!5] (ok) {parse checks\\success};
+  \node[sfbox,below=14mm of sh,fill=orange!8] (fail) {\code{stage_failed = Some(stage)}};
+  \node[sfbox,above=12mm of sh,fill=violet!6] (cancel) {\code{backend.cancel()}\\\code{cancelled = true}};
+  \draw[sfarrow] (bm) -- node[sfnote,above]{exit 0} (sh);
+  \draw[sfarrow] (sh) -- node[sfnote,above]{exit 0} (cm);
+  \draw[sfarrow] (cm) -- node[sfnote,above]{exit 0} (ok);
+  \foreach \s in {bm,sh,cm} {
+    \draw[sfarrow,draw=sfWarn] (\s.south) -- (fail);
+    \draw[sfdash,draw=sfPlanned] (\s.north) -- (cancel);
+  }
+  \node[sfnote,below=1mm of fail] {start error, non-zero exit, or wait error ($-1$)};
+  \node[sfnote,above=1mm of cancel] {flag checked before every poll (every \SI{20}{\milli\second})};
+\end{tikzpicture}
+\caption{Mesh stage sequence with failure and cancellation exits.}
+\label{fig:crate-meshing:sequence}
+\end{figure}
+
+\textbf{Timing.} Cancellation latency is bounded by one poll interval (\SI{20}{\milli\second})
+plus the time taken by \code{poll_output}/\code{try_wait}. Because \code{start} is called before
+the first flag check of each stage, a flag already set when the function is entered still starts
+\cli{blockMesh} once and then cancels it.
+
+\textbf{Panics.} None in this function.
+
+\subsection{log\_from\_stage}
+
+\begin{rustcode}
+pub fn log_from_stage(log_text: &str, stage: MeshStage) -> &str
+\end{rustcode}
+\src{crates/meshing/src/runner.rs:31}
+Returns the slice of \code{log_text} starting at the first occurrence of
+\code{=== <program> ===} for \code{stage}, so opening the result really opens the log at the
+failing stage (\tor{TOR-02-8ZWRzWX}). If the marker is not found it returns the whole text.
+Cost $O(n)$, no allocation beyond the marker string. The application uses it to open the log
+for \code{outcome.stage_failed}.
+
+% ---------------------------------------------------------------------
+\section{Module quality\_parser}\label{sec:crate-meshing:quality}\index{checkMesh parsing}
+
+Source: \file{crates/meshing/src/quality_parser.rs}. Parses a mesh-quality summary into
+per-check pass/fail rows (\tor{TOR-02-O3QQncJ}, \tor{TOR-02-Yo3vqyT}).
+
+\begin{warningbox}[Input format]
+The parser recognises a fixed line pattern, not \cli{checkMesh}'s native output. The module
+comment says a real run's output ``is expected to be post-processed into this shape before
+being handed here (or this parser extended once validated against real output)''. No such
+post-processing exists in the crate: \code{run_mesh_sequence} passes the raw combined log.
+\end{warningbox}
+
+\subsection{QualityCheck}
+
+\begin{rustcode}
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QualityCheck {
+    pub name: String,
+    pub value: f64,
+    pub limit: String,
+    pub passed: bool,
+    pub failed_cells: Vec<usize>,
+}
+\end{rustcode}
+\src{crates/meshing/src/quality_parser.rs:12}
+
+\begin{description}[style=nextline]
+  \item[\code{name}] One of the four named checks below.
+  \item[\code{value}] The measured value as parsed.
+  \item[\code{limit}] The limit kept as text, because one check's limit is a range
+    (\code{0.01-1}).
+  \item[\code{passed}] Result of the rule in \cref{eq:theory:limit-rule}.
+  \item[\code{failed_cells}] Cell indices that failed this check. From a real run these would come
+    from \cli{checkMesh -writeSets vtk}; tests supply them in the fixture text.
+\end{description}
+
+The recognised names (private \code{NAMED_CHECKS}, \src{crates/meshing/src/quality_parser.rs:23})
+are \code{Non-orthogonality}, \code{Skewness}, \code{Aspect ratio} and \code{Volume ratio}.
+
+\subsection{parse\_checkmesh\_output}
+
+\begin{rustcode}
+pub fn parse_checkmesh_output(text: &str) -> Vec<QualityCheck>
+\end{rustcode}
+\src{crates/meshing/src/quality_parser.rs:33}
+Accepted line shape:
+\begin{textcode}
+<Check name>: <value> (limit <limit>) [cells: 1,2,3]
+\end{textcode}
+
+\begin{algo}[checkMesh summary parsing]\label{alg:crate-meshing:parse}
+For each line of \code{text}:
+\begin{enumerate}
+  \item Split at the first \code{:}; trim the left part. Skip the line unless it is exactly one
+    of the four names.
+  \item Trim the rest; split at the first \code{(}. The part before must parse as \code{f64},
+    else skip.
+  \item The part after must start with \code{limit } (with a space), else skip. Split at the
+    first \code{)}; the trimmed text before it is the limit text.
+  \item \code{passed} = not \code{exceeds_limit(value, limit)}, or \code{true} if the limit is not
+    understood.
+  \item If the trimmed remainder starts with \code{[cells:} and ends with \code{]}, split the
+    inside on commas and keep every token that parses as \code{usize} (others are silently
+    dropped); otherwise \code{failed_cells} is empty.
+  \item Push the row.
+\end{enumerate}
+\end{algo}
+
+The private \code{exceeds_limit} \src{crates/meshing/src/quality_parser.rs:87}: if the limit text
+contains \code{-}, it is a range \code{low-high} and the value fails when outside
+$[\text{low},\text{high}]$; otherwise it is a single number and the value fails when greater than
+it. Unparseable limits return \code{None}, which counts as passed.
+
+Properties: rows appear in input order, one per matching line, so a name that appears twice gives
+two rows; \code{failed_cells} are kept even for a passing check; malformed lines are skipped
+without error. Because the split is at the first \code{-}, a negative single limit (\code{-5}) or
+an exponent limit (\code{1e-3}) is read as a malformed range and passes.
+
+\begin{table}[htbp]
+\centering
+\caption{Fixture from the unit test and its parsed result.}
+\label{tab:crate-meshing:fixture}
+\begin{tabular}{@{}l r l l@{}}
+\toprule
+Line & Value & Limit & Passed \\
+\midrule
+\code{Non-orthogonality: 82.4 (limit 70)} & 82.4 & 70 & no \\
+\code{Skewness: 5.1 (limit 4)} & 5.1 & 4 & no \\
+\code{Aspect ratio: 61 (limit 50)} & 61 & 50 & no \\
+\code{Volume ratio: 0.03 (limit 0.01-1)} & 0.03 & 0.01--1 & yes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Module suggested\_fix}\label{sec:crate-meshing:fix}\index{suggested fix}
+
+Source: \file{crates/meshing/src/suggested_fix.rs}. ``A documented, deterministic
+failure-pattern-to-remedy rule table --- not geometric sharp-feature analysis, which no TOR
+requires'' (\tor{TOR-02-tJ0k0k0}).
+
+\begin{rustcode}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestedFix {
+    pub remedy: String,
+}
+
+pub fn suggest_fix(checks: &[QualityCheck]) -> Option<SuggestedFix>
+\end{rustcode}
+\src{crates/meshing/src/suggested_fix.rs:7} \src{crates/meshing/src/suggested_fix.rs:14}
+
+\code{SuggestedFix} is not serde-serialisable. \code{suggest_fix} collects the names of all
+checks with \code{passed == false}, in order, and compares the list against the rule table.
+
+\begin{table}[htbp]
+\centering
+\caption{Suggested-fix rule table.}
+\label{tab:crate-meshing:rules}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Failed checks (exact list) & Remedy text (verbatim) \\
+\midrule
+exactly \code{["Non-orthogonality"]} & \uistr{Add a refinement level near the wing trailing edge (level 5 $\rightarrow$ 6).} \\
+anything else (including no failures) & \code{None} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The match is exact: if Non-orthogonality fails together with any other check, or appears twice
+and fails twice, there is no suggestion. The remedy text refers to a ``level 5 to 6'' change,
+whereas the generator writes surface level \code{(0 0)}; the text comes from the wireframe and is
+not derived from the current dictionary.
+
+% ---------------------------------------------------------------------
+\section{Error messages}\label{sec:crate-meshing:errors}
+
+\begin{table}[htbp]
+\centering
+\caption{Messages produced by the meshing crate.}
+\label{tab:crate-meshing:errors}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+Source & Text \\
+\midrule
+\code{write_case}, invalid patch name & \uistr{patch name '\{name\}' is not a valid OpenFOAM word (letters, digits, underscore; must not start with a digit)} (\code{ErrorKind::InvalidInput}) \\
+\code{write_case}, I/O & The \code{std::io::Error} text from the OS \\
+\code{write_case}, STL write & \code{StlError} display, e.g.\ \uistr{I/O error: \ldots} \\
+\code{suggest_fix} & \uistr{Add a refinement level near the wing trailing edge (level 5 $\rightarrow$ 6).} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\code{run_mesh_sequence} produces no message text; failures are reported through
+\code{stage_failed}. In the application, a \code{write_case} error is shown as
+\uistr{Could not start meshing: the case files could not be written.} followed by the error and
+\uistr{Check the project folder is writable and try again.}
+(\file{crates/app/src/screens/mesh_workspace.rs}).
+
+% ---------------------------------------------------------------------
+\section{Usage examples}\label{sec:crate-meshing:examples}
+
+\begin{rustcode}
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use geometry::domain::{DomainBox, RefinementBox};
+use geometry::mesh::TriangleMesh;
+use geometry::patch::PatchSet;
+use meshing::case_writer::write_case;
+use meshing::runner::{log_from_stage, run_mesh_sequence};
+use meshing::suggested_fix::suggest_fix;
+use wsl2_bridge::Wsl2Bridge;
+
+fn mesh(mesh: &TriangleMesh, patches: &PatchSet) -> std::io::Result<()> {
+    let case_dir = Path::new("case");
+    let domain = DomainBox { upstream_chords: 10.0, downstream_chords: 20.0 };
+    let boxes = [RefinementBox::around_mesh(mesh)];
+    write_case(case_dir, mesh, &domain, &boxes, patches)?;
+
+    let mut backend = Wsl2Bridge::new();
+    let cancelled = AtomicBool::new(false); // set from another thread to cancel
+    let outcome = run_mesh_sequence(&mut backend, "Ubuntu", case_dir, &cancelled);
+
+    if outcome.cancelled {
+        println!("cancelled");
+    } else if let Some(stage) = outcome.stage_failed {
+        eprintln!("{}", log_from_stage(&outcome.log_text, stage));
+    } else {
+        for c in &outcome.checks {
+            println!("{}: {} (limit {}) passed={}", c.name, c.value, c.limit, c.passed);
+        }
+        if let Some(fix) = suggest_fix(&outcome.checks) {
+            println!("suggested: {}", fix.remedy);
+        }
+    }
+    Ok(())
+}
+\end{rustcode}
+
+In tests, replace \code{Wsl2Bridge::new()} with \code{stub_backend::StubBackend::new()} and its
+builders (\code{with_exit_code}, \code{with_delay_polls}, \code{forced_unreachable}).
+
+% ---------------------------------------------------------------------
+\section{Tests}\label{sec:crate-meshing:tests}
+
+Run with \cli{cargo test -p meshing}. All are in-module unit tests; the runner tests use
+\code{StubBackend}.
+
+\begin{longtable}{@{}l p{0.42\linewidth} p{0.3\linewidth}@{}}
+\caption{Unit tests of the meshing crate.}\label{tab:crate-meshing:tests}\\
+\toprule
+Module & Test & Covers \\
+\midrule
+\endfirsthead
+\toprule
+Module & Test & Covers \\
+\midrule
+\endhead
+case\_writer & \code{test_write_case_produces_expected_dict_content} & Cell counts in blockMeshDict, \code{geometry.stl} and \code{refinementBox0} in snappyHexMeshDict, STL file exists \\
+case\_writer & \code{test_write_case_rejects_patch_name_with_dict_injection_characters} & Injection name rejected; no snappyHexMeshDict written \\
+case\_writer & \code{test_is_valid_openfoam_word} & Word rule (\cref{tab:crate-meshing:word}) \\
+runner & \code{test_log_from_stage_drops_earlier_stages} & \tor{TOR-02-8ZWRzWX}: slice starts at the marker \\
+runner & \code{test_successful_run_has_no_failed_stage} & \tor{TOR-02-yyvFKQN}: exit 0 everywhere \\
+runner & \code{test_unreachable_backend_reports_blockmesh_as_failed_stage} & \tor{TOR-02-8ZWRzWX}: start failure names blockMesh \\
+runner & \code{test_cancelled_flag_stops_the_run} & \tor{TOR-02-eWkXWt8}: cancelled, no failed stage \\
+quality\_parser & \code{test_parse_checkmesh_output_matches_wireframe_example} & \tor{TOR-02-O3QQncJ}: 4 rows, 3 failed, range passes \\
+quality\_parser & \code{test_parse_checkmesh_output_extracts_failed_cells_per_check} & \tor{TOR-02-Yo3vqyT}: per-check cell lists \\
+suggested\_fix & \code{test_known_failure_pattern_names_documented_remedy} & \tor{TOR-02-tJ0k0k0} \\
+suggested\_fix & \code{test_unmatched_pattern_returns_none} & Other patterns give none \\
+\bottomrule
+\end{longtable}
+
+Not covered: a failing exit code from a later stage, \code{try_wait} errors, the exact text of
+the generated dictionaries, and real \OF{} acceptance (validation gate).
+
+% ---------------------------------------------------------------------
+\section{Known limitations}\label{sec:crate-meshing:limits}
+
+\begin{itemize}
+  \item \textbf{Fixed resolution}: $20^3$ background cells, surface level \code{(0 0)}, no layers.
+  \item \textbf{Refinement boxes have no effect} (not referenced in \code{refinementRegions}).
+  \item \textbf{Named patches are not mapped to surface regions}: face indices are ignored and the
+    STL is one solid.
+  \item \textbf{No \texttt{locationInMesh}} and no top-level step switches in
+    \file{snappyHexMeshDict}.
+  \item \textbf{Windows path passed as} \cli{-case}: \code{run_mesh_sequence} passes
+    \code{case_dir.to_string_lossy()} unchanged. No Windows-to-WSL path translation is done in
+    this crate or in \code{Wsl2Bridge::start}.
+  \item \textbf{Quality parsing runs over the whole combined log}, not only the \cli{checkMesh}
+    section, and only recognises the post-processed line shape.
+  \item \textbf{Backend error detail is discarded}: a start failure only sets \code{stage_failed}.
+  \item \textbf{Single remedy rule} in \code{suggest_fix}.
+  \item \textbf{Non-atomic writes} in \code{write_case}.
+\end{itemize}
+
+\begin{notebox}[Discrepancies with docs/architecture.md]
+\begin{itemize}
+  \item The architecture document describes a mesh-quality table that highlights failed cells
+    from \cli{checkMesh}; in the code, \code{failed_cells} are only populated from the
+    \texttt{[cells: \ldots]} suffix of the post-processed line format, which real \cli{checkMesh}
+    output does not contain.
+  \item The architecture document says \code{MeshRunOutcome}, \code{QualityCheck} and
+    \code{MeshStage} are serde-serialisable (correct); \code{SuggestedFix} is not.
+\end{itemize}
+\end{notebox}
+
+% ---------------------------------------------------------------------
+\section{Coverage}\label{sec:crate-meshing:coverage}
+
+\begin{longtable}{@{}p{0.3\linewidth} p{0.42\linewidth} p{0.2\linewidth}@{}}
+\caption{Coverage of the meshing crate: every source file and pub item.}\label{tab:crate-meshing:coverage}\\
+\toprule
+Source file & Pub items & Section \\
+\midrule
+\endfirsthead
+\toprule
+Source file & Pub items & Section \\
+\midrule
+\endhead
+\file{Cargo.toml} & dependencies & \cref{sec:crate-meshing:deps} \\
+\file{src/lib.rs} & \code{mod case_writer}, \code{mod quality_parser}, \code{mod runner}, \code{mod suggested_fix} & \cref{sec:crate-meshing:purpose} \\
+\file{src/case_writer.rs} & \code{is_valid_openfoam_word}, \code{write_case} & \cref{sec:crate-meshing:case-writer} \\
+\file{src/runner.rs} & \code{MeshStage} (\code{BlockMesh}, \code{SnappyHexMesh}, \code{CheckMesh}), \code{MeshStage::program}, \code{log_from_stage}, \code{MeshRunOutcome} (\code{stage_failed}, \code{log_text}, \code{checks}, \code{cancelled}), \code{run_mesh_sequence} & \cref{sec:crate-meshing:runner} \\
+\file{src/quality_parser.rs} & \code{QualityCheck} (\code{name}, \code{value}, \code{limit}, \code{passed}, \code{failed_cells}), \code{parse_checkmesh_output} & \cref{sec:crate-meshing:quality} \\
+\file{src/suggested_fix.rs} & \code{SuggestedFix} (\code{remedy}), \code{suggest_fix} & \cref{sec:crate-meshing:fix} \\
+\bottomrule
+\end{longtable}
