@@ -108,9 +108,27 @@ pub fn parse_owner_or_neighbour(text: &str) -> Result<Vec<usize>, PostProcessing
     Ok(values)
 }
 
+/// A wall-boundary face, carried for the derived wall-shear-stress and y+ fields
+/// (TOR-05-qfryvEN). `normal` is a unit outward normal computed from the face's own vertices
+/// (Newell's method); `distance` is the owner cell center's distance from the face along that
+/// normal.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WallFace {
+    pub owner_cell: usize,
+    pub normal: [f64; 3],
+    pub distance: f64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolyMesh {
     pub cell_centers: Vec<[f64; 3]>,
+    /// Cell-adjacency built from `owner`/`neighbour` across internal faces only — the
+    /// connectivity the derived gradient-based fields (vorticity, Q-criterion) walk. See this
+    /// epic's Key Decisions for the divided-difference gradient this feeds.
+    pub cell_neighbours: Vec<Vec<usize>>,
+    /// Keyed by patch name — empty when the case has no `constant/polyMesh/boundary` file, or
+    /// no patch declares `type wall;`.
+    pub wall_faces: std::collections::BTreeMap<String, Vec<WallFace>>,
 }
 
 /// A cell's center is approximated as the average of the centers of every face that touches it
@@ -167,14 +185,173 @@ pub fn compute_cell_centers(
         .collect()
 }
 
+/// `owner`/`neighbour` restricted to internal faces (the first `neighbour.len()` faces) give
+/// each cell its touching-cell adjacency — the connectivity the divided-difference gradient
+/// (this epic's Key Decisions) walks.
+pub fn compute_cell_neighbours(owner: &[usize], neighbour: &[usize]) -> Vec<Vec<usize>> {
+    let cell_count = owner
+        .iter()
+        .chain(neighbour.iter())
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    let mut adjacency = vec![Vec::new(); cell_count];
+    for (face_idx, &n) in neighbour.iter().enumerate() {
+        let o = owner[face_idx];
+        adjacency[o].push(n);
+        adjacency[n].push(o);
+    }
+    adjacency
+}
+
+pub(crate) fn face_center(points: &[[f64; 3]], face: &[usize]) -> [f64; 3] {
+    let mut sum = [0.0_f64; 3];
+    for &idx in face {
+        let p = points[idx];
+        sum[0] += p[0];
+        sum[1] += p[1];
+        sum[2] += p[2];
+    }
+    let n = face.len() as f64;
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+
+/// Newell's method — a robust unit normal for a planar polygon face, used only for its
+/// direction (orientation is not otherwise significant to the wall-shear magnitude this feeds).
+pub(crate) fn face_normal(points: &[[f64; 3]], face: &[usize]) -> [f64; 3] {
+    let mut n = [0.0_f64; 3];
+    let m = face.len();
+    for i in 0..m {
+        let p0 = points[face[i]];
+        let p1 = points[face[(i + 1) % m]];
+        n[0] += (p0[1] - p1[1]) * (p0[2] + p1[2]);
+        n[1] += (p0[2] - p1[2]) * (p0[0] + p1[0]);
+        n[2] += (p0[0] - p1[0]) * (p0[1] + p1[1]);
+    }
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len > 0.0 {
+        [n[0] / len, n[1] / len, n[2] / len]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+/// One `constant/polyMesh/boundary` patch entry — `name { type …; nFaces …; startFace …; }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundaryPatchDef {
+    pub name: String,
+    pub patch_type: String,
+    pub n_faces: usize,
+    pub start_face: usize,
+}
+
+/// Parses `constant/polyMesh/boundary`: a count, then that many
+/// `name { type …; nFaces …; startFace …; }` blocks.
+pub fn parse_boundary(text: &str) -> Result<Vec<BoundaryPatchDef>, PostProcessingError> {
+    let (count, body) = find_count_and_list_body(text).ok_or(PostProcessingError::Incomplete)?;
+    let mut patches = Vec::new();
+    let mut lines = body.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            continue;
+        }
+        let name = line.to_string();
+        let mut patch_type = None;
+        let mut n_faces = None;
+        let mut start_face = None;
+        while let Some(&inner) = lines.peek() {
+            if inner == "{" {
+                lines.next();
+                continue;
+            }
+            if inner == "}" {
+                lines.next();
+                break;
+            }
+            let entry = lines.next().unwrap().trim_end_matches(';');
+            if let Some(v) = entry.strip_prefix("type") {
+                patch_type = Some(v.trim().to_string());
+            } else if let Some(v) = entry.strip_prefix("nFaces") {
+                n_faces = v.trim().parse().ok();
+            } else if let Some(v) = entry.strip_prefix("startFace") {
+                start_face = v.trim().parse().ok();
+            }
+        }
+        patches.push(BoundaryPatchDef {
+            name,
+            patch_type: patch_type.ok_or(PostProcessingError::Incomplete)?,
+            n_faces: n_faces.ok_or(PostProcessingError::Incomplete)?,
+            start_face: start_face.ok_or(PostProcessingError::Incomplete)?,
+        });
+    }
+    if patches.len() != count {
+        return Err(PostProcessingError::Incomplete);
+    }
+    Ok(patches)
+}
+
+/// Every `type wall;` patch's faces, as `WallFace`s keyed by patch name.
+pub fn build_wall_faces(
+    points: &[[f64; 3]],
+    faces: &[Vec<usize>],
+    owner: &[usize],
+    cell_centers: &[[f64; 3]],
+    boundary: &[BoundaryPatchDef],
+) -> std::collections::BTreeMap<String, Vec<WallFace>> {
+    let mut wall_faces: std::collections::BTreeMap<String, Vec<WallFace>> =
+        std::collections::BTreeMap::new();
+    for patch in boundary {
+        if patch.patch_type != "wall" {
+            continue;
+        }
+        let mut entries = Vec::new();
+        let face_range = patch.start_face..patch.start_face + patch.n_faces;
+        for (face_idx, &owner_cell) in owner
+            .iter()
+            .enumerate()
+            .take(face_range.end)
+            .skip(face_range.start)
+        {
+            let Some(face) = faces.get(face_idx) else {
+                continue;
+            };
+            let normal = face_normal(points, face);
+            let fc = face_center(points, face);
+            let cc = cell_centers[owner_cell];
+            let d = [cc[0] - fc[0], cc[1] - fc[1], cc[2] - fc[2]];
+            let distance = (d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2]).abs();
+            entries.push(WallFace {
+                owner_cell,
+                normal,
+                distance,
+            });
+        }
+        wall_faces.insert(patch.name.clone(), entries);
+    }
+    wall_faces
+}
+
 pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> {
     let dir = case_dir.join("constant").join("polyMesh");
     let points = parse_points(&read(&dir.join("points"))?)?;
     let faces = parse_faces(&read(&dir.join("faces"))?)?;
     let owner = parse_owner_or_neighbour(&read(&dir.join("owner"))?)?;
     let neighbour = parse_owner_or_neighbour(&read(&dir.join("neighbour"))?)?;
+    let cell_centers = compute_cell_centers(&points, &faces, &owner, &neighbour);
+    let cell_neighbours = compute_cell_neighbours(&owner, &neighbour);
+
+    let boundary_path = dir.join("boundary");
+    let wall_faces = if boundary_path.exists() {
+        let boundary = parse_boundary(&read(&boundary_path)?)?;
+        build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
     Ok(PolyMesh {
-        cell_centers: compute_cell_centers(&points, &faces, &owner, &neighbour),
+        cell_centers,
+        cell_neighbours,
+        wall_faces,
     })
 }
 
@@ -269,5 +446,92 @@ FoamFile
     fn test_find_count_and_list_body_returns_none_on_truncated_file() {
         let truncated = "4\n(\n(0 0 0)\n(1 0 0)\n"; // never closes with ")"
         assert!(find_count_and_list_body(truncated).is_none());
+    }
+
+    #[test]
+    fn test_compute_cell_neighbours_only_links_cells_across_internal_faces() {
+        // Same 2-cell fixture as the cell-center test above: face 0 is internal, faces 1/2 are
+        // boundary — only face 0 should produce an adjacency link.
+        let owner = vec![0, 0, 1];
+        let neighbour = vec![1]; // only face 0 is internal.
+        let adjacency = compute_cell_neighbours(&owner, &neighbour);
+        assert_eq!(adjacency.len(), 2);
+        assert_eq!(adjacency[0], vec![1]);
+        assert_eq!(adjacency[1], vec![0]);
+    }
+
+    const BOUNDARY_FIXTURE: &str = "\
+FoamFile
+{
+    format ascii;
+    class polyBoundaryMesh;
+    object boundary;
+}
+
+2
+(
+    inlet
+    {
+        type patch;
+        nFaces 1;
+        startFace 0;
+    }
+    walls
+    {
+        type wall;
+        nFaces 2;
+        startFace 1;
+    }
+)
+";
+
+    #[test]
+    fn test_parse_boundary_reads_patch_type_nfaces_and_startface() {
+        let patches = parse_boundary(BOUNDARY_FIXTURE).unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].name, "inlet");
+        assert_eq!(patches[0].patch_type, "patch");
+        assert_eq!(patches[0].n_faces, 1);
+        assert_eq!(patches[0].start_face, 0);
+        assert_eq!(patches[1].name, "walls");
+        assert_eq!(patches[1].patch_type, "wall");
+        assert_eq!(patches[1].n_faces, 2);
+        assert_eq!(patches[1].start_face, 1);
+    }
+
+    #[test]
+    fn test_build_wall_faces_only_keeps_type_wall_patches() {
+        // A unit cube: owner cell 0 touches a bottom face (z=0) that is the sole "walls" patch
+        // face. The owner cell center (0.5,0.5,0.5) is distance 0.5 from that face along z.
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let faces = vec![vec![0, 1, 2, 3]];
+        let owner = vec![0usize];
+        let cell_centers = vec![[0.5, 0.5, 0.5]];
+        let boundary = vec![
+            BoundaryPatchDef {
+                name: "inlet".to_string(),
+                patch_type: "patch".to_string(),
+                n_faces: 0,
+                start_face: 0,
+            },
+            BoundaryPatchDef {
+                name: "walls".to_string(),
+                patch_type: "wall".to_string(),
+                n_faces: 1,
+                start_face: 0,
+            },
+        ];
+        let wall_faces = build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary);
+        assert!(!wall_faces.contains_key("inlet"));
+        let walls = wall_faces.get("walls").unwrap();
+        assert_eq!(walls.len(), 1);
+        assert_eq!(walls[0].owner_cell, 0);
+        assert!((walls[0].distance - 0.5).abs() < 1e-9);
+        assert!((walls[0].normal[2].abs() - 1.0).abs() < 1e-9);
     }
 }
