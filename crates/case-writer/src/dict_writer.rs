@@ -5,6 +5,7 @@
 //! them. TOR-03-2PuprqL / TOR-03-IKDRVS2.
 
 use crate::wizard_state::{FieldError, PatchRole, WizardState};
+use std::io::Write;
 use std::path::Path;
 
 /// Validates first (never writes a partial case) and, on success, writes every file a
@@ -141,6 +142,89 @@ fn turbulence_field_text(state: &WizardState, field_name: &str) -> String {
     )
 }
 
+/// A patch name becomes a bareword list entry in the generated dicts below — same injection
+/// concern `meshing::case_writer::is_valid_openfoam_word` already guards against for
+/// `snappyHexMeshDict`; duplicated here (not shared across the crate boundary) rather than
+/// adding a dependency from `case-writer` back onto `meshing`.
+fn is_valid_openfoam_word(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// TOR-02-beIdTso / TOR-04-RGQuJRC: the core count every parallel run decomposes against —
+/// shared by parallel meshing (`meshing::runner`) and a parallel solve (`run_control::session`),
+/// so the two always decompose the same case the same way.
+pub fn decompose_par_dict_text(num_cores: u32) -> String {
+    format!(
+        "{header}numberOfSubdomains {num_cores};\n\nmethod          scotch;\n",
+        header = foam_file_header("dictionary", "decomposeParDict"),
+    )
+}
+
+pub fn write_decompose_par_dict(case_dir: &Path, num_cores: u32) -> std::io::Result<()> {
+    std::fs::create_dir_all(case_dir.join("system"))?;
+    std::fs::write(
+        case_dir.join("system/decomposeParDict"),
+        decompose_par_dict_text(num_cores),
+    )
+}
+
+/// TOR-04-PAzJ5Rl: the `forceCoeffs` function object's configuration — the handful of inputs
+/// `forceCoeffs` needs beyond the patch list itself. Not validated against a real `simpleFoam`
+/// run in this session (mirrors this crate's own disclaimer at the top of the file); the
+/// project's nightly/weekly validation gate confirms the real solver accepts it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForceCoeffsConfig {
+    pub patches: Vec<String>,
+    pub lift_dir: [f64; 3],
+    pub drag_dir: [f64; 3],
+    pub pitch_axis: [f64; 3],
+    pub mag_u_inf: f64,
+    pub rho_inf: f64,
+    pub l_ref: f64,
+    pub a_ref: f64,
+    pub cof_r: [f64; 3],
+}
+
+/// Appends a `forceCoeffs` function object to the `system/controlDict` that `meshing::case_writer`
+/// already wrote (this crate never rewrites that file wholesale — see the module doc), enabling
+/// live Cl/Cd/Cm output during a solve (TOR-04-PAzJ5Rl). Returns `Err` with no file changed when
+/// any patch name is not a valid OpenFOAM word.
+pub fn append_force_coeffs_function_object(
+    case_dir: &Path,
+    config: &ForceCoeffsConfig,
+) -> std::io::Result<()> {
+    for patch in &config.patches {
+        if !is_valid_openfoam_word(patch) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("patch name '{patch}' is not a valid OpenFOAM word"),
+            ));
+        }
+    }
+    let patch_list = config.patches.join(" ");
+    let v = |p: [f64; 3]| format!("({} {} {})", p[0], p[1], p[2]);
+    let block = format!(
+        "\nfunctions\n{{\n    forceCoeffs1\n    {{\n        type            forceCoeffs;\n        libs            (\"libforces.so\");\n        patches         ({patch_list});\n        rho             rhoInf;\n        rhoInf          {rho_inf};\n        liftDir         {lift_dir};\n        dragDir         {drag_dir};\n        pitchAxis       {pitch_axis};\n        magUInf         {mag_u_inf};\n        lRef            {l_ref};\n        Aref            {a_ref};\n        CofR            {cof_r};\n        writeControl    timeStep;\n        writeInterval   1;\n    }}\n}}\n",
+        rho_inf = config.rho_inf,
+        lift_dir = v(config.lift_dir),
+        drag_dir = v(config.drag_dir),
+        pitch_axis = v(config.pitch_axis),
+        mag_u_inf = config.mag_u_inf,
+        l_ref = config.l_ref,
+        a_ref = config.a_ref,
+        cof_r = v(config.cof_r),
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(case_dir.join("system/controlDict"))?;
+    file.write_all(block.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +323,65 @@ mod tests {
         let result = write_case(&dir, &state);
         assert!(result.is_err());
         assert!(!dir.join("system/fvSchemes").exists());
+    }
+
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: the written `decomposeParDict` names exactly the given
+    /// core count.
+    #[test]
+    fn test_write_decompose_par_dict_names_core_count() {
+        let dir = unique_dir("decompose");
+        write_decompose_par_dict(&dir, 4).expect("should write");
+        let text = std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
+        assert!(text.contains("numberOfSubdomains 4;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn force_coeffs_config(patches: Vec<&str>) -> ForceCoeffsConfig {
+        ForceCoeffsConfig {
+            patches: patches.into_iter().map(|s| s.to_string()).collect(),
+            lift_dir: [0.0, 0.0, 1.0],
+            drag_dir: [1.0, 0.0, 0.0],
+            pitch_axis: [0.0, 1.0, 0.0],
+            mag_u_inf: 50.0,
+            rho_inf: 1.225,
+            l_ref: 1.0,
+            a_ref: 1.0,
+            cof_r: [0.0, 0.0, 0.0],
+        }
+    }
+
+    /// TOR-04-PAzJ5Rl: the appended function object names every configured patch and leaves the
+    /// controlDict that `meshing::case_writer` wrote intact ahead of it.
+    #[test]
+    fn test_append_force_coeffs_function_object_names_patches() {
+        let dir = unique_dir("force-coeffs");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
+
+        append_force_coeffs_function_object(&dir, &force_coeffs_config(vec!["wing", "fuselage"]))
+            .expect("should append");
+
+        let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(text.contains("startFrom latestTime;"), "original content kept");
+        assert!(text.contains("forceCoeffs1"));
+        assert!(text.contains("(wing fuselage)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An invalid patch name is rejected before the controlDict is touched.
+    #[test]
+    fn test_append_force_coeffs_rejects_invalid_patch_name() {
+        let dir = unique_dir("force-coeffs-invalid");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
+
+        let result =
+            append_force_coeffs_function_object(&dir, &force_coeffs_config(vec!["wing; rm -rf"]));
+        assert!(result.is_err());
+        let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert_eq!(text, "startFrom latestTime;\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

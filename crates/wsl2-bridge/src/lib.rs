@@ -42,6 +42,25 @@ pub trait Backend {
     fn cancel(&mut self) -> Result<(), BackendError>;
 }
 
+/// TOR-02-beIdTso / TOR-04-RGQuJRC: the default parallel core count for both parallel meshing
+/// and a parallel solve — physical cores minus one, clamped to at least 1. Pure/parameterized so
+/// a test can check the exact TOR example ("8 physical cores" -> 7) without depending on the
+/// test machine's own core count.
+pub fn default_core_count_from(available_cores: u32) -> u32 {
+    available_cores.saturating_sub(1).max(1)
+}
+
+/// The real default core count for this machine. `std::thread::available_parallelism()` reports
+/// the number of *logical* cores the OS schedules onto, not physical ones — on a machine without
+/// SMT/hyperthreading these are the same; where they differ, this is an accepted, documented
+/// approximation (there is no portable physical-core query in `std`).
+pub fn detected_default_core_count() -> u32 {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2);
+    default_core_count_from(logical)
+}
+
 /// Drives OpenFOAM through a real WSL2 distribution via `wsl.exe`.
 pub struct Wsl2Bridge {
     child: Option<Child>,
@@ -160,5 +179,13 @@ mod tests {
         assert_eq!(bridge.try_wait(), None);
         assert_eq!(bridge.poll_output(), Vec::<String>::new());
         assert_eq!(bridge.cancel(), Ok(()));
+    }
+
+    /// TOR-04-RGQuJRC: the literal example the TOR names — 8 physical cores defaults to 7.
+    #[test]
+    fn test_default_core_count_is_physical_cores_minus_one() {
+        assert_eq!(default_core_count_from(8), 7);
+        assert_eq!(default_core_count_from(1), 1, "never goes below 1");
+        assert_eq!(default_core_count_from(0), 1, "never goes below 1");
     }
 }
