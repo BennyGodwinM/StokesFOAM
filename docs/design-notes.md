@@ -1,8 +1,9 @@
 # StokesFOAM — Design Decision Notes
 
-> **Note:** Refreshed 2026-11-13 after Epic 5SBgt9C (Geometry Import & Preparation) completed, on
-> top of Epic mVeMcNZ (Walking Skeleton). Decisions are
-> drawn from the CLAUDE.md baseline, session handoffs, and the as-built source. Run
+> **Note:** Refreshed 2026-11-18 after Epics QS1WSmb (Results Depth — Derived Fields & Force
+> Breakdown) and cWg5k62 (Geometry, Mesh & Run Depth) were implemented, on top of Epics REIorbV (Mesh
+> Generation), notBBDU (Change History), jNF7Dy7, YptOlU9, OD4mavv, l44GpCB, 5SBgt9C, and mVeMcNZ.
+> Decisions are drawn from the CLAUDE.md baseline, session handoffs, and the as-built source. Run
 > `/peak-workflow:refresh-docs` after completing further epics to consolidate new decisions.
 
 ---
@@ -49,10 +50,11 @@ it also keeps proprietary CAD/CFD data on the user's machine by default.
 
 ## 5. UI Toolkit: egui/eframe, not a Component Library
 
-**Decision:** The GPU viewport uses `wgpu` (planned; not yet wired into the app); the UI is built
-with `egui` + `eframe` 0.28.1, `egui_dock` 0.13.0 for docking, `muda` 0.13.5 for the native
-Windows menu bar, and `rfd` 0.14.1 for native file dialogs. Theme tokens live in one file
-(`crates/app/src/theme.rs`), not per-widget literals.
+**Decision:** The GPU viewport uses `wgpu` 0.20 through `egui-wgpu` 0.28 (a minimal 3D mesh view
+built in Epic REIorbV, decision 24); the UI is built with `egui` + `eframe` 0.28.1 (with the `wgpu`
+feature enabled), `egui_dock` 0.13.0 for docking, `muda` 0.13.5 for the native Windows menu bar, and
+`rfd` 0.14.1 for native file dialogs. Theme tokens live in one file (`crates/app/src/theme.rs`), not
+per-widget literals.
 
 **Rationale:** Immediate-mode `egui` pairs directly with `wgpu` with no intermediate retained
 widget tree, keeping the dependency surface small and native (decision 3 above). `muda` and `rfd`
@@ -163,14 +165,16 @@ on the build machine. It was installed during the walking skeleton.
 **Rationale:** Environment constraint discovered during the walking skeleton; recorded so a fresh
 machine does not fail on first build.
 
-## 16. Headless Run-Script Deferred to Run Control
+## 16. Headless Run-Script Deferred to Run Control (Built by Epic YptOlU9)
 
-**Decision:** `run-script --headless` is wired at the CLI level only. Its stdout discipline and
-error-message wording are deferred to Epic YptOlU9 (Run Control & Monitoring).
+**Decision:** `run-script --headless` was first wired at the CLI level only, with its stdout
+discipline and error wording deferred to Epic YptOlU9 (Run Control & Monitoring). YptOlU9 now
+implements the sweep (decision 37) and its stdout/exit-code behavior.
 
 **Rationale:** The two TORs that name this command (TOR-01-wCJb3Tc, TOR-01-3Vko3rn) were written
-against a command that does not exist until the Run Control epic. Waived by the owner on
-2026-11-12 with that successor recorded in the tracing sidecar. See Known Issues below.
+against a command that did not exist until the Run Control epic. Waived by the owner on
+2026-11-12 with that successor recorded in the tracing sidecar; the successor is now built. The
+`--headless` flag is accepted, but the sweep runs with or without it (`crates/app/src/cli.rs`).
 
 ## 17. STL Import, Watertight Check, and Repair Implemented Natively in Rust
 
@@ -300,6 +304,10 @@ never read.
 yet. Writing solver-only dicts here would preempt Case Setup Wizard's (Epic OD4mavv) scope; this
 epic writes exactly what its own TORs' Given clauses need to run blockMesh/snappyHexMesh/checkMesh
 against a real case directory.
+
+**Extended (Epics cWg5k62 and QS1WSmb):** the same case writer now also writes `system/decomposeParDict`
+for parallel meshing (cWg5k62). Forces and forceCoeffs function objects are appended to `controlDict`
+by `case-writer` (decision 56), not by `meshing`, so `meshing` stays the owner of the mesh dicts only.
 
 ## 26. Change-History Override Entries Seed a Minimal JSONL Log, Not the Rich Store
 
@@ -584,6 +592,141 @@ background thread and a second render pass; unlike Mesh Workspace's `blockMesh`/
 run, there is nothing here for a progress indicator or a Cancel control (CLAUDE.md's
 Progress feedback rule) to attach to.
 
+## 47. checkMesh Output Is Parsed From the Real Format, and an Empty Table Is an Error
+
+**Decision:** `meshing::quality_parser::parse_checkmesh_output` reads the `checkMesh` text as OpenFOAM
+prints it, and every checkMesh-derived value is shown exactly as printed. Zero parsed checks, a missing
+summary line, or an unreadable value returns an error. It is never treated as a pass.
+
+**Rationale:** The first version parsed an invented line format, so real output produced zero rows, and
+`all()` over an empty list unlocked Case Setup. A failing gate that silently passes is the worst outcome
+for a numerical-trust tool, so an unreadable result must stop the workflow (REIorbV wrapup, TOR-02-O3QQncJ,
+TOR-02-eWkXWt8). The named limits (non-orthogonality 70°, skewness 4, aspect ratio 1000, volume ratio 0.01)
+cite OpenFOAM's checkMesh source (`crates/meshing/src/quality_parser.rs`).
+
+## 48. OpenFOAM Programs Run Through an Argument-Only WSL Invocation
+
+**Decision:** Every OpenFOAM program starts as `wsl.exe -d <distribution> --exec bash -c <fixed script>
+stokesfoam-openfoam <bashrc> <program> <args…>` (built by `wsl2_bridge::openfoam_exec_argv`). The fixed
+script sources the OpenFOAM `bashrc` and `exec`s the program. User data (case path, arguments) is passed
+only as positional parameters.
+
+**Rationale:** Before this, a meshing run could not reach the real backend: the raw Windows `-case` path
+was passed through, and the OpenFOAM environment was never loaded. `--exec` avoids a Windows-side shell
+entirely, and the CLAUDE.md Security Baseline forbids interpolating case paths into a `wsl.exe -e sh -c`
+string. The shared metacharacter check is defense in depth, not the primary control
+(`crates/wsl2-bridge/src/lib.rs`). The default bashrc is `/usr/lib/openfoam/openfoam2406/etc/bashrc`, and the
+distribution name is still hardcoded to `Ubuntu` (see Known Issues).
+
+## 49. Failed Cells Are Mapped From the polyMesh and Checkmesh Sets, Not From Triangle Indices
+
+**Decision:** Clicking a failed check highlights the cells that check names. `meshing::poly_topology::PolyTopology::load`
+reads `constant/polyMesh` plus the `checkMesh -writeSets` sets, and `failed_cells_for_check` maps a set to its
+cells and faces. `MeshViewport::set_highlighted_cells` draws exactly those cells' faces.
+
+**Rationale:** The first version used checkMesh's volume-cell IDs as STL triangle indices, which highlighted the
+wrong geometry. This was a TOR-02-Yo3vqyT failure found at wrapup. Mapping through the real polyMesh is the same
+trust rule as Post-Processing (decision 40): read what OpenFOAM actually wrote. Checkmesh set-file names
+(`-writeSets`) are taken from OpenFOAM source, not a live run, and are confirmed by the nightly validation gate.
+
+## 50. The Suggested Fix Changes a Setting Before Re-meshing
+
+**Decision:** `meshing::suggested_fix::suggest_fix` carries a concrete change: when non-orthogonal cells lie at a
+sharp feature (a dihedral edge above 30°, from `sharp_feature_edges`), it raises the surface refinement level
+there (`level (0 1);` in the next `snappyHexMeshDict`). "Apply and Re-mesh" applies that change before the run.
+
+**Rationale:** The first version re-ran with unchanged settings, so the "fix" changed nothing (TOR-02-tJ0k0k0 at
+wrapup). The rule is still one documented pattern, not a general optimizer (see Known Issues). It is also checked
+geometrically, not just by failed-check name.
+
+## 51. Modal Focus Is Filtered Before Each Frame; Tab Bodies Scroll; `error` Has Its Own Token
+
+**Decision:** The Mesh Workspace's modal Override dialog disables the background and filters Tab through
+`StokesFoamApp::raw_input_hook` (which delegates to `MeshWorkspace::filter_modal_input`), so focus cannot leave
+the dialog. The History & Trust dependency-conflict dialog is not covered by this filter yet (see Known Issues). Every tab body renders inside a vertical `ScrollArea`, so a 1024×768 window never clips a
+control. Error text uses a dedicated `error` theme token that clears 4.5:1 against `fill` and `paper` in both themes.
+
+**Rationale:** A focus trap inside `egui`'s per-widget focus logic does not stop Tab from escaping a modal, so the
+filter runs at the input level. The `ScrollArea` is the UX Baseline layout floor (CLAUDE.md, TOR-01-4yTl4vG). The
+contrast test reads the rendered visuals, following decision 7, not just the raw token value.
+
+## 52. A Watertight Surface Wrap Is a Voxel-Grid Boundary, Not a Surface Fit
+
+**Decision:** `geometry::wrap::wrap_surface` makes a cell occupied only when every corner is within the user's
+resolution of the original surface. It then emits the boundary of the occupied set. The result is closed (0 open-edge
+loops) for any occupancy pattern, and every vertex is bounded by the resolution. The wrap reports its largest
+deviation from the original.
+
+**Rationale:** The guarantee holds by construction, so the TOR's closed-and-bounded requirement does not depend on
+how well the wrap resembles the input. An approximate fit was acceptable because the TOR bounds the deviation but does
+not demand a tight one. The cost is brute-force point-to-triangle distance per corner (see Known Issues).
+
+## 53. One Core Stays on the Serial Path; More Cores Add Decompose and Reconstruct Stages
+
+**Decision:** With `num_cores == 1`, `meshing::runner` and `run_control::session` keep their pre-existing single-process
+sequences exactly. Only `num_cores > 1` enters the decompose → parallel → reconstruct staging (`decomposePar`,
+`snappyHexMesh -parallel`, `reconstructParMesh`; and `Decomposing`/`Solving`/`Reconstructing` in `RunSession`).
+Default core count is physical cores − 1.
+
+**Rationale:** Every earlier TOR assumed serial execution, so making the parallel path additive means no prior tested
+behavior changed. The alternative, rewriting the sequencing for all cases, would have forced re-verification of every
+earlier TOR. `wsl2_bridge::default_core_count_from` is tested at 8 → 7.
+
+## 54. Monitored-Quantity Convergence Stops the Run Through the Existing Cancel, and Keeps the Last Write
+
+**Decision:** A monitored quantity (Cl, Cd, or Cm) converges when its spread over a window falls under the user's tolerance
+(`run_control::convergence::is_converged`). That stops the run through the same `cancel()` used for user Stop. No extra
+checkpoint step is added. The `controlDict` `writeControl timeStep; writeInterval 1` already leaves a resumable last
+time directory.
+
+**Rationale:** TOR-04-vLvHbD1 needs a final write without a new mechanism. Reusing `cancel()` and the existing write interval
+keeps the convergence path simple and shared with the user-stop path. The residual criterion still works independently.
+
+## 55. Force Coefficients Are Parsed in Both OpenFOAM Layouts, Detected From the File Name
+
+**Decision:** `run_control::force_coeffs::ForceCoeffsFileFormat` reads OpenFOAM 11's `forceCoeffs.dat` (`Time Cm Cd Cl …`)
+and ESI OpenFOAM v2406's `coefficient.dat` (`Time Cd Cs Cl CmRoll CmPitch CmYaw …`). The format is detected from the file name.
+`find_force_coeffs_file` looks for either name. v2406's aircraft pitching moment is the `CmPitch` column, not `Cm`.
+
+**Rationale:** The two versions write different layouts, and CLAUDE.md targets both. The v2406 column set comes from OpenFOAM's
+published function-object documentation, not a live v2406 run, so the nightly validation gate must confirm it.
+
+## 56. Forces and forceCoeffs Share One `functions {}` Block in `controlDict`
+
+**Decision:** `case-writer` appends the `forces` function object (one block per Wall-role patch) and the `forceCoeffs`
+function object into one `functions {}` block via `case-writer::functions_block`. A second writer inserts into an existing block
+rather than adding a sibling. The forces moment centre is fixed at the origin.
+
+**Rationale:** OpenFOAM does not merge two sibling `functions {}` blocks. Two epics (QS1WSmb and cWg5k62) both write this file, so
+the merge rule makes them mergeable in either order. The moment centre is a parameter, so a later epic can expose it as a control
+without rewriting the writer.
+
+## 57. Derived Fields Use Divided Differences, and Wall Quantities Assume a No-Slip Linear Profile
+
+**Decision:** Vorticity, Q-criterion, and velocity gradients use directional divided differences along each cell's `cell_neighbours`
+links (central when both sides exist, one-sided otherwise). Wall shear stress and y+ assume a no-slip wall and a linear tangential
+profile from the wall face to the owner cell's center. `nu` is read from `constant/transportProperties` (v2406) or
+`constant/physicalProperties` (OpenFOAM 11).
+
+**Rationale:** A one-sided divided difference is exact for an affine field whatever the step size, and it needs no boundary-face value
+(a flux-based Green-Gauss reconstruction would need one). That fits this MVP's near-structured `snappyHexMesh` output. The reference
+fixture, a 10-cell rigid rotation, reconstructs exactly, so the analytic check holds to floating-point precision. A non-positive or
+missing `nu` yields a named "unavailable" message, never a default value (CLAUDE.md, no silent fallbacks). A wall patch is any
+`constant/polyMesh/boundary` entry with `type wall;`, not Case Setup's Wall role, so a case built outside the app still gets
+wall-based fields and forces.
+
+## 58. Forces Output Has Two Layouts, and a Malformed Mesh Is Rejected at Load
+
+**Decision:** `post_processing::forces_reader::read_patch_forces` tries OpenFOAM 11's nested-parens `forces.dat` first, then v2406's
+flat `force.dat`/`moment.dat`. A patch with no output in either layout shows a named message naming both expected paths.
+`load_poly_mesh` validates owner/faces counts, vertex indices, and each boundary patch's face range (with `checked_add`) before anything
+is built from them, returning `PostProcessingError::Incomplete`.
+
+**Rationale:** An unreadable forces file should be reported, not dropped, so the Force Breakdown table never silently omits a patch. A
+partially written or malformed mesh must produce the screen's Error/Retry state, the same behavior TOR-05-NdYX1ws requires for a
+partial time-directory write, rather than a silently wrong derived field. Layout and format parsing are checked against hand-written
+fixtures; a real solver run is the validation gate's job.
+
 ---
 
 ## Known Issues and Deferred Work
@@ -612,13 +755,35 @@ Progress feedback rule) to attach to.
   color-only render pass, which has no depth attachment to give a depth-testing pipeline. A
   concave or self-occluding mesh may show triangles in submission order rather than true
   visibility order (`crates/app/src/viewport.rs`).
-- **`checkMesh` output parsing is validated against fixture text, not a real run:**
-  `meshing::quality_parser::parse_checkmesh_output` matches a documented, fixed line pattern;
-  confirming it against real `checkMesh` output is the nightly/weekly validation gate's job
-  (`docs/implementation-plan.md` §7.1), not a fast unit test.
-- **Suggested-fix rule table is pattern matching on failed-check names, not geometric analysis:**
-  `meshing::suggested_fix::suggest_fix` has exactly one documented pattern (non-orthogonality
-  failing alone); it does not detect "near a sharp feature" geometrically.
+- **`checkMesh` output parsing is validated against golden fixtures, not a live run:**
+  `meshing::quality_parser::parse_checkmesh_output` matches the real checkMesh text format (see
+  decision 47), tested against golden logs under `crates/stub-backend/fixtures/`. Confirming it
+  against a live `checkMesh` run on OpenFOAM v2406 and 11 is the nightly/weekly validation gate's job
+  (`docs/implementation-plan.md` §7.1). The "Face volume ratio" line is the least certain, so Volume ratio
+  is optional in the parser.
+- **Suggested-fix rule table has one documented pattern:** `meshing::suggested_fix::suggest_fix`
+  covers non-orthogonality failing at a sharp feature (decision 50). It does not analyze any other
+  failure pattern, and the sharp-feature test is a dihedral-angle threshold (30°), not a full feature
+  extraction.
+- **The History & Trust dependency-conflict dialog does not trap focus yet:** the Tab filter in
+  `raw_input_hook` (decision 51) covers only the Mesh Workspace Override dialog. The conflict dialog
+  is an `egui::Window` that mirrors that pattern visually, but Tab can leave it.
+- **The surface wrap is brute-force and synchronous:** `geometry::wrap::wrap_surface` tests every grid
+  corner against every original triangle, and `submit_wrap` calls it on the UI thread. That is fine at
+  this epic's test sizes, but a large or dense import would freeze the window and needs a spatial index
+  and a background thread before real use.
+- **`mesh_settings` (refinement levels) is not saved in the project file:** a suggested-fix level change
+  applies to the running Mesh Workspace only. Reopening a project resets the level to its default.
+- **run-control does not translate the case path:** the mesh runner calls `windows_to_wsl_path`, but
+  `run-control` still passes the case directory as a raw Windows path to `simpleFoam`. A real WSL2 solve
+  started from the Run & Monitoring screen is therefore unverified until that call is added.
+- **Parallel meshing and solving are verified against the stub only:** `decomposePar`,
+  `snappyHexMesh -parallel`, `reconstructParMesh`, and the Decomposing/Solving/Reconstructing stages are
+  exercised with simulated processor directories (`StubBackend::with_simulated_decomposition`). Their real
+  behavior against OpenFOAM is the nightly validation gate's job.
+- **Derived fields and forces are verified against hand-written fixtures:** the forces output layouts
+  (decision 58) and the wall-model shear/y+ (decision 57) are exact for the analytic reference fixtures
+  but unconfirmed against a real OpenFOAM run.
 - **OpenFOAM distribution name is hardcoded to `"Ubuntu"`:** no Settings > OpenFOAM distribution
   picker exists yet (`crates/app/src/screens/mesh_workspace.rs::DEFAULT_DISTRIBUTION`) — the same
   gap the pre-existing "Simulate WSL2 error" debug button already had.
