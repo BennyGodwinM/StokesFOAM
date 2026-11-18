@@ -192,8 +192,8 @@ extension) is rejected with the named error "Could not import this file: unsuppo
 Choose an STL file." and a Retry action that reopens the import dialog.
 
 **Rationale:** The filter follows the requirement's wording, so the dialog matches the spec. The
-rejection message is the TOR-01-fYqRRO5 wording (CR-9oIJVxO superseded TOR-01-C1IHBpC specifically
-to drop the earlier "Choose an STL or STEP file." text, which misled users into retrying a format
+rejection message is the TOR-01-fYqRRO5 wording (Change Record CR-9oIJVxO superseded the earlier
+requirement specifically to drop its "Choose an STL or STEP file." text, which misled users into retrying a format
 that can't parse until Phase 8a), and `ErrorBanner` carries the Retry action label so the user has
 a next step. The filter is in `crates/app/src/gui.rs` (`geometry_import_filter`).
 
