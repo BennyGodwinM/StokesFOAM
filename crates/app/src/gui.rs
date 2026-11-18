@@ -379,6 +379,23 @@ fn geometry_import_filter() -> (&'static str, &'static [&'static str]) {
     ("Geometry", &["stl", "step", "stp"])
 }
 
+/// TOR-04-5XAwmFI: `log_path` is read back from a persisted Run History JSON file on disk — a
+/// hand-edited or otherwise tampered file could name a path outside the run's own case
+/// directory. Returns the canonicalized log path only when it genuinely sits inside
+/// `case_dir`'s canonical form; `None` otherwise (nothing is opened).
+fn log_path_within_case_dir(
+    log_path: &std::path::Path,
+    case_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    let canonical_log = log_path.canonicalize().ok()?;
+    let canonical_case_dir = case_dir.canonicalize().ok()?;
+    if canonical_log.starts_with(&canonical_case_dir) {
+        Some(canonical_log)
+    } else {
+        None
+    }
+}
+
 /// TOR-01-uC0G9EH: the text shown in the Help > About dialog, naming StokesFOAM's semantic
 /// version. Pulled out as a pure function so it's testable with no window required.
 fn about_dialog_version_text() -> String {
@@ -834,8 +851,14 @@ impl StokesFoamApp {
         let Some(log_path) = &record.log_path else {
             return;
         };
+        let Some(canonical_log) = log_path_within_case_dir(log_path, &self.run_monitoring.case_dir)
+        else {
+            return;
+        };
         #[cfg(windows)]
-        let _ = std::process::Command::new("notepad").arg(log_path).spawn();
+        let _ = std::process::Command::new("notepad")
+            .arg(&canonical_log)
+            .spawn();
     }
 
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
@@ -1079,6 +1102,34 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TOR-04-5XAwmFI (security hardening): a log path outside the run's case directory is
+    /// refused, even though it came from a persisted (and so, in principle, tamperable) Run
+    /// History file.
+    #[test]
+    fn test_log_path_within_case_dir_rejects_paths_outside_case_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "stokesfoam-gui-security-test-{}",
+            std::process::id()
+        ));
+        let case_dir = base.join("case");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&case_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_log = case_dir.join("run-1.log");
+        std::fs::write(&inside_log, b"log").unwrap();
+        assert!(log_path_within_case_dir(&inside_log, &case_dir).is_some());
+
+        let outside_log = outside_dir.join("run-1.log");
+        std::fs::write(&outside_log, b"log").unwrap();
+        assert!(
+            log_path_within_case_dir(&outside_log, &case_dir).is_none(),
+            "a log path outside the case directory must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// TOR-01-uC0G9EH: the About dialog shows the semantic version, matching the pattern
     /// `StokesFOAM v<semver>`.

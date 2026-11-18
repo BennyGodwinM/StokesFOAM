@@ -5,6 +5,15 @@
 use crate::residual::{is_converged, ResidualAccumulator, ResidualSample};
 use wsl2_bridge::{Backend, BackendError};
 
+/// Defense in depth for a case/sweep path that ultimately reaches `wsl.exe` as an argument: even
+/// though `Backend::start` passes it via a separate `.arg()` call (never a concatenated shell
+/// string), WSL's own command invocation can run through the distribution's default shell —
+/// reject a path containing characters that shell could reinterpret.
+fn contains_shell_metacharacters(s: &str) -> bool {
+    // Backslash is excluded: it's the normal Windows path separator in `case_dir`'s string form.
+    s.contains([';', '&', '|', '$', '`', '"', '\'', '<', '>', '\n'])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
     Running,
@@ -44,6 +53,12 @@ impl RunSession {
         mut backend: Box<dyn Backend + Send>,
     ) -> Result<Self, BackendError> {
         let case_dir_arg = case_dir.to_string_lossy().into_owned();
+        if contains_shell_metacharacters(&case_dir_arg) {
+            return Err(BackendError::ProcessError(format!(
+                "case path '{case_dir_arg}' contains characters that are not safe to pass to the \
+                 WSL2 distribution; rename the project folder and try again."
+            )));
+        }
         backend.start(
             distribution,
             "simpleFoam",
@@ -227,6 +242,22 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             Some(BackendError::Unreachable {
                 distribution: "Ubuntu".to_string()
             })
+        );
+    }
+
+    /// Security hardening: a case path containing a shell metacharacter is refused before ever
+    /// reaching the backend, rather than passed through to `wsl.exe`/the distribution's shell.
+    #[test]
+    fn test_start_rejects_case_path_with_shell_metacharacters() {
+        let backend = StubBackend::new();
+        let result = RunSession::start(
+            "Ubuntu",
+            std::path::Path::new("/tmp/case; rm -rf ~"),
+            Box::new(backend),
+        );
+        assert!(
+            result.is_err(),
+            "a path with a shell metacharacter must be rejected"
         );
     }
 }
