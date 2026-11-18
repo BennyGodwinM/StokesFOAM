@@ -1,7 +1,7 @@
 # Epic YptOlU9: Run Control & Monitoring
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** Implemented — 2026-11-17
 **Dependencies:** Epic OD4mavv (Case Setup Wizard — needs a validated, written case)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-12

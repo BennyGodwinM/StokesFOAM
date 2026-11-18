@@ -404,13 +404,83 @@ a handful of small OpenFOAM dict files is fast enough to do synchronously, unlik
 a real solver run. `system/controlDict` and the mesh dicts already exist from Epic REIorbV;
 `crates/case-writer` does not rewrite them.
 
+## 34. `RunSession::poll` Is Called Once Per UI Frame, Never a Background Thread
+
+**Decision:** Unlike `meshing::runner::run_mesh_sequence` (which needs its own thread because it
+blocks internally across three sequential stages), `run_control::session::RunSession::poll` is
+driven directly from `StokesFoamApp::render_run_monitoring`, once per frame, with no
+`std::thread::spawn` of its own.
+
+**Rationale:** `Backend::poll_output`/`try_wait` are already non-blocking — the real
+`Wsl2Bridge`'s own reader threads already live inside the `Backend` implementation. Adding a
+second thread on top would only add synchronization for no benefit; this is simpler than Mesh
+Generation's pattern, not a smaller version of it.
+
+## 35. "WSL2 Becomes Unreachable Mid-Run" Is Tested as a Start-Time Failure, Like REIorbV's Analogous Stage Failure
+
+**Decision:** TOR-04-g5MAzhl's Given ("the WSL2 distribution... becomes unreachable mid-run") is
+tested via `StubBackend::forced_unreachable`, i.e. the backend's `start()` call itself returning
+`BackendError::Unreachable` — the same mapping Epic REIorbV used for
+`test_unreachable_backend_reports_blockmesh_as_failed_stage`.
+
+**Rationale:** The `Backend` trait has no way to signal "went unreachable after already running"
+distinct from a start-time failure (only `ProcessError` exists for an in-flight wait failure).
+Adding that distinction to the trait is out of this epic's scope — no TOR requires it, and the
+existing mapping was already established and accepted by a prior epic for the identical
+ambiguity.
+
+## 36. Headless Sweep Scripts List Combinations Explicitly, Not a Cartesian-Product Grid
+
+**Decision:** A sweep script is `base_case`, `concurrency`, and one `[[combinations]]` TOML
+array-of-tables row per case — not smaller parameter lists crossed into a grid.
+
+**Rationale:** TOR-04-QSCqMYm's Given says "a sweep script naming a base case and 20 parameter
+combinations" — 20 rows, not 20 derived from crossing smaller lists. This also sidesteps ever
+needing to decide how a cartesian grid's dimensions pair positionally with "exactly one case
+fails" test scenarios (TOR-04-UKZ58Gn). A case variant is a copy of `base_case` plus a
+`sweep_params.json` recording that row's values — no OpenFOAM dict is rewritten per combination,
+since no anchor TOR needs per-parameter dict injection.
+
+## 37. Sweep Exit Code Reflects Invocation Validity Only, Never a Case's Own Outcome
+
+**Decision:** `run-script --headless`'s exit code is non-zero only when the sweep script itself
+can't be read or parsed; it is 0 whenever the sweep actually ran, regardless of any case
+converging, not converging, or crashing.
+
+**Rationale:** TOR-04-S1KOUGW's Then ties "non-zero" only to "an invocation or setup error", and
+TOR-04-UKZ58Gn's Then for a crashed case says only that the other cases should still complete,
+naming no exit-code consequence. CLAUDE.md's own exit-code convention reserves 1 for an
+operational failure and 2 for invalid invocation — neither is "a case didn't converge".
+
+## 38. `meshing::case_writer`'s `controlDict` `endTime` Raised From 1 to 1000
+
+**Decision:** `endTime` in the mesh dicts' `controlDict` is now 1000, not 1.
+
+**Rationale:** `endTime=1` was harmless while only `blockMesh`/`snappyHexMesh`/`checkMesh` (which
+never read it) consumed this file. A real `simpleFoam` run would always stop after one iteration
+regardless of `residualControl`, making TOR-04-TOXhzlQ's convergence Given ("residuals are
+decreasing toward the convergence criterion") physically unreachable.
+`residualControl` (`p` 1e-3, `U` 1e-4 — already written by `case-writer::dict_writer`) makes
+`simpleFoam` exit on its own once met, well before 1000, so this only changes behavior for an
+actual solve, never for meshing.
+
+## 39. Run History Is a Single JSON Array, Not an Append-Only Log
+
+**Decision:** `run_control::history::RunHistory` is persisted as one JSON file
+(`<name>.runs.json`) holding the full `Vec<RunRecord>`, saved via
+`project_store::atomic_write::save_json` — not an append-only JSONL log like
+`change_log.rs`'s.
+
+**Rationale:** A run's status changes in place as it progresses (Running → Converged/Finished/
+Failed/Stopped); an append-only log would need either a second "latest status" index or
+re-scanning the whole file to find the current state of each run, for no benefit over just
+rewriting the small JSON array each time (reusing the exact primitive `ProjectState` already
+uses for save/reopen).
+
 ---
 
 ## Known Issues and Deferred Work
 
-- **Headless run-script unmet (TOR-01-wCJb3Tc, TOR-01-3Vko3rn):** `run-script` writes no results
-  to stdout and prints "not yet implemented" with exit 1. The error text reads "sweep file ... was
-  not read" rather than the "not found" wording. Both are owned by Epic YptOlU9.
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
   winding, so non-planar or concave holes may close with inconsistent normals.
 - **Box-select is 2D only:** patch naming's box-select still runs on the Geometry Workspace's 2D
@@ -453,3 +523,19 @@ a real solver run. `system/controlDict` and the mesh dicts already exist from Ep
   geometry and mesh screens' state round-trips (decision 29, `Known Issues` save/reopen item).
   Closing and reopening a project currently resets the Case Setup Wizard to its Empty state even
   if a case was never written.
+- **`RunMonitoring`'s session/history are not part of `ProjectState` either:** the same gap as
+  above, for the same reason — no TOR in Epic YptOlU9 required an in-flight run or the live plot
+  to survive a relaunch. `RunHistory` itself does survive relaunch (it is its own file,
+  `<name>.runs.json`, loaded fresh in `begin_run`), but the currently-selected screen state does
+  not.
+- **No cores-count control:** the S-04 wireframe's Populated-state `<select>4 cores</select>` is
+  wireframe-only chrome — no anchor TOR names parallel decomposition (`decomposePar`/`mpirun`),
+  and `CLAUDE.md`'s Tech Stack lists `rayon`/`mpi` as planned, not present. `simpleFoam` runs
+  serially in `case_dir`.
+- **Interactive and headless runs share the Run History *mechanism*, not automatically one
+  file:** an interactive run's history lives at the open project's `<project_name>.runs.json`; a
+  headless sweep's lives beside its base case
+  (`<base_case_parent>/<base_case_name>.runs.json`). They appear together in the GUI only once
+  both files happen to resolve to the same path (e.g. a headless sweep run against a case inside
+  an open project's own folder) — Epic YptOlU9's anchors require one shared *type* and format,
+  not a single global history file.

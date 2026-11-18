@@ -1,4 +1,4 @@
-use app::cli::{self, Cli, Command, EXIT_OPERATIONAL_FAILURE, EXIT_SUCCESS};
+use app::cli::{self, Cli, Command, EXIT_SUCCESS};
 use app::{gui, logging};
 
 fn main() {
@@ -13,12 +13,13 @@ fn main() {
             tracing::error!("self-check: error level");
             std::process::exit(EXIT_SUCCESS);
         }
-        Some(Command::RunScript { file, headless: _ }) => {
+        Some(Command::RunScript {
+            file,
+            headless: _,
+            stub_backend,
+        }) => {
             logging::init();
-            eprintln!(
-                "run-script is not yet implemented beyond CLI wiring (see Epic YptOlU9); sweep file '{file}' was not read."
-            );
-            std::process::exit(EXIT_OPERATIONAL_FAILURE);
+            std::process::exit(cli::run_script(&file, stub_backend));
         }
         None => {
             logging::init();
