@@ -140,7 +140,7 @@ fn record_headless_history(
         .join(format!("{base_case_name}.runs.json"));
 
     let mut history = run_control::history::RunHistory::load(&history_path).unwrap_or_default();
-    let started_at = crate::change_log::now_rfc3339();
+    let started_at = change_history::now_rfc3339();
     for case in cases {
         let id = case
             .dir

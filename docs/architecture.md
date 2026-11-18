@@ -51,6 +51,7 @@ real undo/redo) — Epic l44GpCB. Post-processing is not yet built.
 | Meshing core | Rust (`crates/meshing`, no FFI) | Built | Minimal OpenFOAM case-dict generation (`blockMeshDict`/`snappyHexMeshDict`), the `blockMesh` → `snappyHexMesh` → `checkMesh` runner, `checkMesh`-output quality parsing, a documented suggested-fix rule table |
 | Case setup core | Rust (`crates/case-writer`, no FFI) | Built | Wizard state (solver family, per-patch boundary-condition role, inlet velocity/turbulence, scheme defaults) and validation; writes `fvSchemes`/`fvSolution`/`turbulenceProperties`/`0/{U,p,k,epsilon}` — never a partial case (validates first) |
 | Run control core | Rust (`crates/run-control`, no FFI) | Built | `RunSession` drives `simpleFoam` over the existing `Backend` trait with no extra thread (`poll` is called once per UI frame); residual parsing/convergence, a `RunHistory` shared by interactive and headless runs (persisted via `project-store::atomic_write`), and the headless sweep executor (validates a TOML sweep script, generates case variants, runs them under a worker-pool concurrency limit) |
+| Change history core | Rust (`crates/change-history`, no FFI) | Built | `ChangeLog` — ordered, append-only change-history log (field/old value/new value/timestamp); `suppress`/`resolve_and_suppress` (suppress-and-replay, with dependency-graph detection between changes); reads/extends `<name>.history.jsonl` (superseded `crates/app/src/change_log.rs`, which only wrote to it) |
 | Live residual plot | `egui_plot` 0.28.1 | Built | Live per-field residual lines on the Run & Monitoring screen |
 | Geometry/visualization interop | C++ (narrow interface) | Planned | Wraps OpenCASCADE (STEP import, Phase 8a) and VTK (mesh/field data, rendering). No C++ in the tree yet; no `cpp/` directory exists |
 | GPU viewport | `wgpu` 0.20 via `egui-wgpu` 0.28 | Built (minimal) | A real, minimal 3D mesh view in the Mesh Workspace: flat-shaded triangles, one directional light, an orbit camera, per-cell highlight recoloring. `eframe`'s `Renderer` is explicitly `Wgpu` (see Key Decisions below — the walking skeleton only ever wired `wgpu` as `eframe`'s *default* renderer feature, which was never actually enabled; `Renderer::default()` was resolving to `Glow` until this epic turned the `wgpu` feature on) |
@@ -58,7 +59,7 @@ real undo/redo) — Epic l44GpCB. Post-processing is not yet built.
 | CLI | `clap` 4 | Built | `--version`, `--help`, `run-script --headless` (validates a sweep script, runs it with a concurrency limit, sets the exit code per TOR-04-S1KOUGW) |
 | Logging | `tracing` 0.1 + `tracing-subscriber` 0.3 | Built | Level-first plain-text logs to stderr |
 | CI | GitHub Actions | Built | `.github/workflows/ci.yml`: build, test, clippy, fmt on `windows-latest` for push to `develop`/`main` and every PR |
-| Project storage | Plain-text OpenFOAM-compatible dictionaries + JSON-lines change log + JSON run history | Built (minimal case dicts; minimal change log; `<name>.runs.json`) | No database. The change log (`<name>.history.jsonl`) is a seed for Epic notBBDU's richer store, not that store itself |
+| Project storage | Plain-text OpenFOAM-compatible dictionaries + JSON-lines change log + JSON run history | Built | No database. The change log (`<name>.history.jsonl`) is read and extended, never rewritten, by `crates/change-history`'s `ChangeLog` (Epic notBBDU) |
 | External solver | OpenFOAM v2406 / OpenFOAM 11 under WSL2 | Built (via `Backend`) / Planned (real validation) | Real CFD computation — `simpleFoam`/`blockMesh`/`snappyHexMesh`/`checkMesh` are driven against the stub backend in fast tests; a real run is the nightly/weekly validation gate's job |
 
 ---
@@ -126,11 +127,12 @@ is built by Epic YptOlU9 (Run Control & Monitoring).
 
 ## 5. Backend Architecture
 
-Eight workspace crates (`Cargo.toml` members):
+Nine workspace crates (`Cargo.toml` members):
 
 | Crate | Contents |
 | --- | --- |
-| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes, `run_script` — the headless sweep entry point), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning both screens), `change_log.rs` (the minimal JSONL change-history log), `theme.rs` (tokens), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport), `screens/geometry_workspace.rs` (S-01 state and rendering), `screens/mesh_workspace.rs` (S-02 state and rendering), `screens/case_setup_wizard.rs` (S-03 state and rendering), `screens/run_monitoring.rs` (S-04 state and rendering), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes, `run_script` — the headless sweep entry point), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning both screens), `theme.rs` (tokens), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport), `screens/geometry_workspace.rs` (S-01 state and rendering), `screens/mesh_workspace.rs` (S-02 state and rendering), `screens/case_setup_wizard.rs` (S-03 state and rendering), `screens/run_monitoring.rs` (S-04 state and rendering), `screens/history_trust.rs` (S-06 Change History region state and rendering — Epic notBBDU), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/change-history` (lib, pure Rust, no `app` dependency) | `ChangeEntry` (field/old value/new value/timestamp, plus `patch_created`/`patch_referenced` for dependency detection, `suppresses`/`resolves` for the two meta-entry kinds), `ChangeLog` (`load`/`record`/`rebuild_full`/`suppress`/`resolve_and_suppress`/`dependents_of`/`effective_patch_referenced`/`persist_from`), `diff`, `append_entry`/`now_rfc3339` (moved from the walking skeleton's `crates/app/src/change_log.rs`, now deleted) — Epic notBBDU |
 | `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`) — state types now serde-serializable for `ProjectState` |
 | `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL — `controlDict`'s `endTime` is 1000, not 1, since Epic YptOlU9's `simpleFoam` run reads it and `residualControl` stops it early on convergence), `runner.rs` (`run_mesh_sequence`, `MeshStage`, `MeshRunOutcome`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output`), `suggested_fix.rs` (`suggest_fix`) — `MeshRunOutcome`/`QualityCheck`/`MeshStage` now serde-serializable |
 | `crates/case-writer` (lib, pure Rust, depends on `geometry`) | `wizard_state.rs` (`SolverFamily`, `PatchRole`, `PatchAssignment`, `SchemeDefaults`, `WizardState`, `FieldError`), `dict_writer.rs` (`write_case` — validates first via `WizardState::all_errors`, writes `system/fvSchemes`/`system/fvSolution`/`constant/turbulenceProperties`/`0/{U,p,k,epsilon}` only on success) |
@@ -178,11 +180,25 @@ gains a hidden `--stub-backend` test-only flag (mirroring the existing hidden
 `self-check-logging` subcommand) so `assert_cmd` can exercise the full headless path with no
 WSL2/OpenFOAM installation.
 
-Not built yet: the job runner beyond `run-control`, the change-history *store*
-(`crates/change-history`, Epic notBBDU — the rich, UI-backed rollback/diff reader of the JSONL
-log this epic seeds), any OpenFOAM case-file *reader* (the writer now exists, minimally, in
-`crates/meshing`, `crates/case-writer`, and the residual-log reader in `crates/run-control`), and
-Post-Processing (S-05, Epic jNF7Dy7's).
+**Change history & rollback (Epic notBBDU).** `crates/change-history`'s `ChangeLog` is an
+in-memory view over the same `<name>.history.jsonl` file the walking skeleton wrote
+(`crates/app/src/change_log.rs`, now deleted — that module's `append_entry`/`now_rfc3339` moved
+into this crate unchanged, and `ChangeEntry` is a strict superset of its old `ChangeLogEntry`
+schema, so pre-existing log files still parse). The log is append-only end to end: suppressing a
+change, or resolving a dependency conflict, never rewrites an earlier entry — each is recorded
+as a new entry (`kind: "suppression"` / `"dependency_resolution"`) that *marks* an earlier one,
+so "is change #N suppressed" and "what does change #N currently reference" are derived by
+replaying the log (`is_suppressed`, `effective_patch_referenced`), never stored as mutable
+flags. A dependency exists when a live change's effective `patch_referenced` matches another
+change's `patch_created` — a minimal, generic model, not patch-specific logic baked into the
+log. The History & Trust screen (S-06, `crates/app/src/screens/history_trust.rs`) owns only the
+Change History table and the dependency-conflict `AlertDialog` region; the same screen's
+mesh-convergence/GCI and credibility-record regions are Epic KbcEj8T's.
+
+Not built yet: the job runner beyond `run-control`, any OpenFOAM case-file *reader* (the writer
+now exists, minimally, in `crates/meshing`, `crates/case-writer`, and the residual-log reader in
+`crates/run-control`), Post-Processing (S-05, Epic jNF7Dy7's), and the mesh-convergence/GCI and
+credibility-record regions of S-06 (Epic KbcEj8T's).
 
 ---
 
@@ -216,11 +232,11 @@ Screens live under `crates/app/src/screens/`, one module per screen. Each is a p
 kept separate from its `egui` rendering, so UX-contract logic (form validation, state transitions,
 progress-visibility thresholds) stays unit-testable without a windowing system. The reference
 pattern is `crates/app/src/screens/geometry_workspace.rs`, now joined by
-`crates/app/src/screens/mesh_workspace.rs`, `crates/app/src/screens/case_setup_wizard.rs`, and
-`crates/app/src/screens/run_monitoring.rs`; `gui.rs`'s screen dispatch is still a plain
-`if self.active_tab == N` chain (tab 0 → Geometry Workspace, tab 1 →
-Mesh Workspace), not a shared `Screen` trait. Each screen's `render_*` methods are called by both
-`gui.rs` and the integration tests.
+`crates/app/src/screens/mesh_workspace.rs`, `crates/app/src/screens/case_setup_wizard.rs`,
+`crates/app/src/screens/run_monitoring.rs`, and `crates/app/src/screens/history_trust.rs`;
+`gui.rs`'s screen dispatch is still a plain `if self.active_tab == N` chain (tab 0 → Geometry
+Workspace, tab 1 → Mesh Workspace, …, tab 5 → History & Trust), not a shared `Screen` trait.
+Each screen's `render_*` methods are called by both `gui.rs` and the integration tests.
 
 The Geometry Workspace renders the mesh as a 2D top-down (XY) preview. Patches are named from a
 clicked face (right-click context menu) or from a rectangle drag that selects faces by their
@@ -276,6 +292,18 @@ from `RunSession::samples()`, a status line, a Stop button, and a Run History
 (`run_control::residual::is_converged` against the fixed `fvSolution` criteria) switches
 `StokesFoamApp::active_tab` to Post-Processing — S-05's own content is Epic jNF7Dy7's, but the
 tab switch itself is this epic's to build.
+
+The History & Trust screen (S-06, Change History region only) owns a
+`change_history::ChangeLog`, opened lazily (`HistoryTrust::open`, via
+`StokesFoamApp::history_trust_opened`) the first time the tab is shown or a project is
+(re)opened, from `<project_name>.history.jsonl`. The Populated state's `egui::Grid` lists every
+entry (`#`, Field, Old → New, Time, a "Suppress this change" action); clicking it calls
+`ChangeLog::suppress`, which either applies the suppression directly or returns a
+`DependencyConflict` that opens a dependency-conflict `egui::Window` (mirroring the Mesh
+Workspace's override-dialog focus-trap pattern — Escape closes it, "Cancel" gets the initial,
+safe-default focus) naming the dependent change(s); "Resolve and Suppress" calls
+`ChangeLog::resolve_and_suppress`. Both paths persist only the new entries they append
+(`ChangeLog::persist_from`) — the log on disk is never rewritten.
 
 `crates/app/src/single_instance.rs` takes an OS-level single-instance lock (`single-instance`
 crate). A second launch signals the first instance over a loopback TCP port and exits before

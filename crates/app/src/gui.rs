@@ -7,6 +7,7 @@ use crate::screens::geometry_workspace::{
     new_project_open_button_id, GeometryWorkspace, RecoverChoice, ScreenState, MIN_WINDOW_SIZE,
     RETRY_LABEL,
 };
+use crate::screens::history_trust::{HistoryTrust, ScreenState as HistoryScreenState};
 use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
 use crate::screens::run_monitoring::{
     RunMonitoring, RunMonitoringEvent, ScreenState as RunScreenState,
@@ -91,6 +92,10 @@ struct StokesFoamApp {
     mesh: MeshWorkspace,
     case_setup: CaseSetupWizard,
     run_monitoring: RunMonitoring,
+    history_trust: HistoryTrust,
+    /// `true` once `history_trust.open()` has run for the current project — opened lazily the
+    /// first time the History & Trust tab is shown, rather than on every frame.
+    history_trust_opened: bool,
     viewport: MeshViewport,
     show_about: bool,
     /// TOR-08-DCa18VD: the real undo/redo stack, replacing the walking skeleton's demo
@@ -205,6 +210,8 @@ impl StokesFoamApp {
             mesh: MeshWorkspace::default(),
             case_setup: CaseSetupWizard::default(),
             run_monitoring: RunMonitoring::default(),
+            history_trust: HistoryTrust::default(),
+            history_trust_opened: false,
             viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
@@ -323,6 +330,8 @@ impl StokesFoamApp {
         self.open_project_dir = Some(dir);
         self.open_project_name = Some(name);
         self.last_autosave = Instant::now();
+        // A new/switched project has its own history file — re-open it next time the tab shows.
+        self.history_trust_opened = false;
     }
 
     /// TOR-08-EV9wIAO: writes the current state to one of the two rotating recovery-segment
@@ -591,6 +600,8 @@ impl eframe::App for StokesFoamApp {
                     app.render_case_setup_wizard(ui);
                 } else if active_tab == 3 {
                     app.render_run_monitoring(ui);
+                } else if active_tab == 5 {
+                    app.render_history_trust(ui);
                 } else {
                     ui.label("This workflow area is built by a later epic.");
                 }
@@ -828,13 +839,39 @@ impl StokesFoamApp {
         }
     }
 
+    /// TOR-06-euXu5ZG / TOR-06-4WlJ8AX / TOR-06-iTPXv3J / TOR-06-XJQfbcf / TOR-06-yOALijI /
+    /// TOR-06-gIrS165: the History & Trust screen's Loading/Empty/Error/Populated states —
+    /// opened lazily the first time the tab is shown, then re-dispatched on its own state.
+    fn render_history_trust(&mut self, ui: &mut egui::Ui) {
+        if !self.history_trust_opened {
+            let (dir, name) = self.project_dir_and_name();
+            self.history_trust.open(&dir, &name);
+            self.history_trust_opened = true;
+        }
+        match self.history_trust.state {
+            HistoryScreenState::Loading => HistoryTrust::render_loading_state(ui),
+            HistoryScreenState::Empty => HistoryTrust::render_empty_state(ui),
+            HistoryScreenState::Error => {
+                if let Some(banner) = self.history_trust.error.clone() {
+                    if banner.ui(ui).clicked() {
+                        let (dir, name) = self.project_dir_and_name();
+                        self.history_trust.open(&dir, &name);
+                    }
+                }
+            }
+            HistoryScreenState::Populated => {
+                self.history_trust.render_populated_state(ui);
+            }
+        }
+    }
+
     /// Starts the solver against the real WSL2 bridge, in the case directory Case Setup already
     /// wrote, recording the run under the current project's own Run History file.
     fn start_solver_run(&mut self) {
         let case_dir = self.mesh.case_dir.clone();
         let (dir, name) = self.project_dir_and_name();
         let history_path = dir.join(format!("{name}.runs.json"));
-        let started_at = crate::change_log::now_rfc3339();
+        let started_at = change_history::now_rfc3339();
         self.run_monitoring
             .begin_run(&case_dir, history_path, started_at, || {
                 Box::new(wsl2_bridge::Wsl2Bridge::new())
@@ -1295,6 +1332,8 @@ mod tests {
             mesh: MeshWorkspace::default(),
             case_setup: CaseSetupWizard::default(),
             run_monitoring: RunMonitoring::default(),
+            history_trust: HistoryTrust::default(),
+            history_trust_opened: false,
             viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
