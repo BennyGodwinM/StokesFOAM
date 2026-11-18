@@ -139,7 +139,10 @@ pub fn run_sweep(
             let backend = make_backend(index);
             let mut log_path = None;
             let mut case_converged = false;
-            let case_failed = match RunSession::start(&distribution, &dir, backend) {
+            // Headless sweep cases each run single-process; concurrency comes from running
+            // several cases at once (the sweep's own concurrency limit), not from decomposing
+            // any one of them.
+            let case_failed = match RunSession::start(&distribution, &dir, backend, 1) {
                 Ok(mut session) => {
                     while session.status == RunStatus::Running {
                         session.poll();

@@ -2745,6 +2745,7 @@ dependencies = [
 name = "meshing"
 version = "0.1.0"
 dependencies = [
+ "case-writer",
  "geometry",
  "serde",
  "stub-backend",
@@ -3726,6 +3727,7 @@ dependencies = [
 name = "run-control"
 version = "0.1.0"
 dependencies = [
+ "case-writer",
  "project-store",
  "serde",
  "serde_json",
