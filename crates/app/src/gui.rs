@@ -702,6 +702,7 @@ impl StokesFoamApp {
                 if MeshWorkspace::render_empty_state(ui).clicked() {
                     self.start_mesh_run();
                 }
+                self.mesh.render_core_count_field(ui);
             }
             MeshScreenState::Loading => {
                 if !self.mesh.poll_mesh() {
@@ -758,6 +759,7 @@ impl StokesFoamApp {
                 }
             }
         }
+        self.mesh.render_yplus_calculator(ui);
     }
 
     /// TOR-03-gpGbgWg / TOR-03-tJKl1WO / TOR-03-IKDRVS2 / TOR-03-sQ3UyPe / TOR-03-2PuprqL /
@@ -805,6 +807,10 @@ impl StokesFoamApp {
             RunScreenState::Empty => {
                 if RunMonitoring::render_empty_state(ui).clicked() {
                     self.start_solver_run();
+                }
+                let settings_action = self.run_monitoring.render_run_settings(ui);
+                if settings_action.apply_convergence_clicked {
+                    let _ = self.run_monitoring.apply_convergence_criterion();
                 }
             }
             RunScreenState::Loading => {
@@ -990,6 +996,9 @@ impl StokesFoamApp {
         let domain = self.geometry.domain;
         let refinement_boxes = self.geometry.refinement_boxes.clone();
         let patches = self.geometry.patches.clone();
+        // TOR-02-LHT4CV6: the material point set on the Geometry Workspace (S-01) is what the
+        // Mesh Workspace (S-02) checks before meshing.
+        self.mesh.material_point = self.geometry.material_point;
         self.mesh
             .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, || {
                 Box::new(wsl2_bridge::Wsl2Bridge::new())

@@ -35,6 +35,131 @@ impl RefinementBox {
     }
 }
 
+impl DomainBox {
+    /// The domain box's world-space (min, max) corners around `mesh` — mirrors
+    /// `meshing::case_writer::block_mesh_dict_text`'s own domain-box formula (upstream/downstream
+    /// margin along the chord axis X, an upstream-sized margin on Y/Z) so the material-point
+    /// check (TOR-02-LHT4CV6) tests against exactly the box `blockMesh` will actually build.
+    pub fn world_bounds(&self, mesh: &TriangleMesh) -> ([f32; 3], [f32; 3]) {
+        let bbox = mesh.bounding_box();
+        let chord = bbox.extent(0) as f64;
+        let (upstream, downstream) = self.dimensions(chord);
+        let (upstream, downstream) = (upstream as f32, downstream as f32);
+        let min = [
+            bbox.min[0] - upstream,
+            bbox.min[1] - upstream,
+            bbox.min[2] - upstream,
+        ];
+        let max = [
+            bbox.max[0] + downstream,
+            bbox.max[1] + upstream,
+            bbox.max[2] + upstream,
+        ];
+        (min, max)
+    }
+}
+
+/// `point` strictly within `[min, max]` on every axis (inclusive).
+pub fn point_in_box(point: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
+    (0..3).all(|a| point[a] >= min[a] && point[a] <= max[a])
+}
+
+fn sub(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [u[0] - v[0], u[1] - v[1], u[2] - v[2]]
+}
+fn cross(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ]
+}
+fn dot(u: [f64; 3], v: [f64; 3]) -> f64 {
+    u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+}
+
+/// Möller–Trumbore ray-triangle intersection: `Some(t)` (`t > 0`, the ray parameter) when the
+/// ray `origin + t*dir` crosses the triangle, `None` otherwise (including the ray running
+/// parallel to the triangle's plane).
+fn ray_triangle_intersect(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+) -> Option<f64> {
+    const EPS: f64 = 1e-9;
+    let edge1 = sub(v1, v0);
+    let edge2 = sub(v2, v0);
+    let h = cross(dir, edge2);
+    let a = dot(edge1, h);
+    if a.abs() < EPS {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = sub(origin, v0);
+    let u = f * dot(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(s, edge1);
+    let v = f * dot(dir, q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * dot(edge2, q);
+    (t > EPS).then_some(t)
+}
+
+/// Whether `point` lies inside the closed volume `mesh` encloses, via ray-casting parity: a ray
+/// cast from `point` crosses the surface an odd number of times iff it started inside. The ray
+/// direction is jittered off every grid axis (`[1, 1e-3, 1e-4]`) so it doesn't graze along a
+/// triangle edge/vertex for the common case of an axis-aligned test fixture. For a mesh that
+/// isn't actually closed, this is only a well-defined "inside" in the sense a real wrapped/
+/// repaired case needs it for — the mesh handed to `blockMesh`/`snappyHexMesh` here is assumed
+/// closed, same precondition `repair`/`wrap_surface` establish upstream.
+pub fn point_in_mesh(point: [f32; 3], mesh: &TriangleMesh) -> bool {
+    let origin = [point[0] as f64, point[1] as f64, point[2] as f64];
+    let dir = [1.0, 1e-3, 1e-4];
+    let mut crossings = 0u32;
+    for tri in &mesh.triangles {
+        let to64 = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+        let [v0, v1, v2] = tri.map(|i| to64(mesh.vertices[i as usize]));
+        if ray_triangle_intersect(origin, dir, v0, v1, v2).is_some() {
+            crossings += 1;
+        }
+    }
+    crossings % 2 == 1
+}
+
+/// TOR-02-LHT4CV6: what, if anything, is wrong with the material point's placement — checked
+/// before any mesher process starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialPointProblem {
+    /// The material point is inside the (closed) geometry — meshing would fill the wrong
+    /// region.
+    InsideGeometry,
+    /// The material point falls outside the domain box.
+    OutsideDomain,
+}
+
+/// Checked in the order the TOR's own scenarios name them: inside the geometry first, then
+/// outside the domain.
+pub fn check_material_point(
+    point: [f32; 3],
+    mesh: &TriangleMesh,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+) -> Option<MaterialPointProblem> {
+    if point_in_mesh(point, mesh) {
+        return Some(MaterialPointProblem::InsideGeometry);
+    }
+    if !point_in_box(point, domain_min, domain_max) {
+        return Some(MaterialPointProblem::OutsideDomain);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +208,99 @@ mod tests {
                 expected_half_extents[axis]
             );
         }
+    }
+
+    fn unit_cube_mesh() -> TriangleMesh {
+        let vertices = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let triangles = vec![
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 6, 5],
+            [4, 7, 6],
+            [0, 5, 1],
+            [0, 4, 5],
+            [3, 2, 6],
+            [3, 6, 7],
+            [0, 3, 7],
+            [0, 7, 4],
+            [1, 5, 6],
+            [1, 6, 2],
+        ];
+        TriangleMesh {
+            vertices,
+            triangles,
+        }
+    }
+
+    /// TOR-02-LHT4CV6: the ray-casting point-in-mesh test classifies a point deep inside a
+    /// closed unit cube as inside, and one well outside it as outside.
+    #[test]
+    fn test_point_in_mesh_classifies_inside_and_outside() {
+        let mesh = unit_cube_mesh();
+        assert!(point_in_mesh([0.5, 0.5, 0.5], &mesh));
+        assert!(!point_in_mesh([5.0, 5.0, 5.0], &mesh));
+        assert!(!point_in_mesh([-1.0, 0.5, 0.5], &mesh));
+    }
+
+    #[test]
+    fn test_point_in_box() {
+        let min = [0.0, 0.0, 0.0];
+        let max = [10.0, 10.0, 10.0];
+        assert!(point_in_box([5.0, 5.0, 5.0], min, max));
+        assert!(point_in_box([0.0, 0.0, 0.0], min, max)); // boundary counts as in
+        assert!(!point_in_box([11.0, 5.0, 5.0], min, max));
+    }
+
+    /// TOR-02-LHT4CV6: a material point inside a closed geometry is named "inside the geometry"
+    /// before the domain is even checked.
+    #[test]
+    fn test_check_material_point_reports_inside_geometry() {
+        let mesh = unit_cube_mesh();
+        let problem = check_material_point([0.5, 0.5, 0.5], &mesh, [-10.0; 3], [10.0; 3]);
+        assert_eq!(problem, Some(MaterialPointProblem::InsideGeometry));
+    }
+
+    /// TOR-02-LHT4CV6: a material point outside the geometry but also outside the domain box is
+    /// named "outside the domain".
+    #[test]
+    fn test_check_material_point_reports_outside_domain() {
+        let mesh = unit_cube_mesh();
+        let problem = check_material_point([100.0, 100.0, 100.0], &mesh, [-10.0; 3], [10.0; 3]);
+        assert_eq!(problem, Some(MaterialPointProblem::OutsideDomain));
+    }
+
+    /// A material point outside the geometry and inside the domain has no problem.
+    #[test]
+    fn test_check_material_point_reports_none_when_placed_correctly() {
+        let mesh = unit_cube_mesh();
+        let problem = check_material_point([5.0, 5.0, 5.0], &mesh, [-10.0; 3], [10.0; 3]);
+        assert_eq!(problem, None);
+    }
+
+    /// `world_bounds` mirrors the same upstream/downstream-margin formula
+    /// `meshing::case_writer::block_mesh_dict_text` uses, so the two always agree on where the
+    /// domain box actually is.
+    #[test]
+    fn test_world_bounds_applies_chord_margins() {
+        let mesh = unit_cube_mesh();
+        let domain = DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 2.0,
+        };
+        let (min, max) = domain.world_bounds(&mesh);
+        // chord = extent(0) = 1.0, so upstream margin = 1.0, downstream margin = 2.0.
+        assert!((min[0] - (-1.0)).abs() < 1e-6);
+        assert!((max[0] - 3.0).abs() < 1e-6);
+        assert!((min[1] - (-1.0)).abs() < 1e-6);
+        assert!((max[1] - 2.0).abs() < 1e-6);
     }
 }

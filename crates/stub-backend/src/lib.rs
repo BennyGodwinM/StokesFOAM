@@ -18,6 +18,18 @@ pub struct StubBackend {
     delay_polls: usize,
     polls_so_far: usize,
     cancelled: bool,
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: every `(program, args)` this backend has been started
+    /// with, in call order — lets a fast test assert the exact parallel-run sequence (e.g.
+    /// "snappyHexMesh ran with 4 processes") without a real OpenFOAM/mpirun installation.
+    pub programs_started: Vec<(String, Vec<String>)>,
+    /// When set, `start` fabricates the on-disk side effect a real `decomposePar` /
+    /// `reconstructParMesh` / `reconstructPar` would have on the case directory named in the
+    /// `-case <dir>` argument: `decomposePar` creates `processor0..processor(n-1)`;
+    /// `reconstructParMesh`/`reconstructPar` creates the given marker path (a mesh test passes
+    /// `constant/polyMesh`, a solve test passes the final time directory's name) under the case
+    /// root. This is what lets a fast test assert on-disk decomposition/reconstruction state
+    /// without installing OpenFOAM.
+    simulate_decomposition: Option<(u32, String)>,
 }
 
 impl StubBackend {
@@ -30,6 +42,8 @@ impl StubBackend {
             delay_polls: 0,
             polls_so_far: 0,
             cancelled: false,
+            programs_started: Vec::new(),
+            simulate_decomposition: None,
         }
     }
 
@@ -67,6 +81,26 @@ impl StubBackend {
         self.output_per_poll = Some(batches.into());
         self
     }
+
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: fabricates `decomposePar`'s/`reconstructParMesh`'s (or
+    /// `reconstructPar`'s) on-disk side effects for every subsequent `start` call, keyed off the
+    /// `-case <dir>` argument — see the struct doc for exactly what each program creates.
+    pub fn with_simulated_decomposition(
+        mut self,
+        core_count: u32,
+        reconstructed_marker: impl Into<String>,
+    ) -> Self {
+        self.simulate_decomposition = Some((core_count, reconstructed_marker.into()));
+        self
+    }
+}
+
+/// Extracts the directory following a `-case` argument, if present.
+fn case_dir_from_args(args: &[String]) -> Option<std::path::PathBuf> {
+    args.iter()
+        .position(|a| a == "-case")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from)
 }
 
 impl Default for StubBackend {
@@ -79,15 +113,32 @@ impl Backend for StubBackend {
     fn start(
         &mut self,
         distribution: &str,
-        _program: &str,
-        _args: &[String],
+        program: &str,
+        args: &[String],
     ) -> Result<(), BackendError> {
+        self.programs_started
+            .push((program.to_string(), args.to_vec()));
         if let Some(forced) = &self.force_unreachable {
             return Err(BackendError::Unreachable {
                 distribution: forced.clone(),
             });
         }
         let _ = distribution;
+        if let Some((core_count, marker)) = &self.simulate_decomposition {
+            if let Some(case_dir) = case_dir_from_args(args) {
+                match program {
+                    "decomposePar" => {
+                        for i in 0..*core_count {
+                            let _ = std::fs::create_dir_all(case_dir.join(format!("processor{i}")));
+                        }
+                    }
+                    "reconstructParMesh" | "reconstructPar" => {
+                        let _ = std::fs::create_dir_all(case_dir.join(marker));
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.polls_so_far = 0;
         self.cancelled = false;
         Ok(())
@@ -180,5 +231,46 @@ mod tests {
         backend.cancel().unwrap();
         assert_eq!(backend.try_wait(), Some(Ok(-1)));
         assert_eq!(backend.poll_output(), Vec::<String>::new());
+    }
+
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: `decomposePar` fabricates the exact processor directory
+    /// count, and `reconstructParMesh`/`reconstructPar` fabricates the named marker path, both
+    /// under the case directory named in the `-case` argument.
+    #[test]
+    fn test_simulated_decomposition_creates_processor_dirs_and_reconstructed_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-stub-backend-decomp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut backend =
+            StubBackend::new().with_simulated_decomposition(4, "constant/polyMesh".to_string());
+        backend
+            .start(
+                "Ubuntu",
+                "decomposePar",
+                &["-case".to_string(), dir.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        for i in 0..4 {
+            assert!(dir.join(format!("processor{i}")).exists());
+        }
+        assert!(!dir.join("processor4").exists());
+
+        backend
+            .start(
+                "Ubuntu",
+                "reconstructParMesh",
+                &["-case".to_string(), dir.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        assert!(dir.join("constant/polyMesh").exists());
+
+        assert_eq!(backend.programs_started.len(), 2);
+        assert_eq!(backend.programs_started[0].0, "decomposePar");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

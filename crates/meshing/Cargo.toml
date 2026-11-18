@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 geometry = { path = "../geometry" }
 wsl2-bridge = { path = "../wsl2-bridge" }
+case-writer = { path = "../case-writer" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
