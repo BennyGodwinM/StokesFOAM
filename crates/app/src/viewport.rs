@@ -15,10 +15,10 @@ use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Vertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    highlighted: f32,
+pub(crate) struct Vertex {
+    pub(crate) position: [f32; 3],
+    pub(crate) normal: [f32; 3],
+    pub(crate) highlighted: f32,
 }
 
 #[repr(C)]
@@ -274,7 +274,7 @@ impl MeshViewport {
     }
 
     pub fn set_mesh(&mut self, mesh: &TriangleMesh) {
-        self.vertex_data = build_vertex_data(mesh, &[]);
+        self.vertex_data = build_vertex_data_with_overlay(mesh, None);
         let bbox = mesh.bounding_box();
         self.camera.pivot = bbox.center();
         let extent = bbox.extent(0).max(bbox.extent(1)).max(bbox.extent(2));
@@ -282,8 +282,11 @@ impl MeshViewport {
         self.dirty = true;
     }
 
-    pub fn set_highlighted_cells(&mut self, mesh: &TriangleMesh, cells: &[usize]) {
-        self.vertex_data = build_vertex_data(mesh, cells);
+    /// TOR-02-Yo3vqyT: draws `mesh` normally plus `highlight` (the faces of exactly the cells
+    /// that failed the selected Mesh Check row, from `meshing::poly_topology`) highlighted on
+    /// top. `None` clears the highlight. Does not move the camera.
+    pub fn set_highlight_overlay(&mut self, mesh: &TriangleMesh, highlight: Option<&TriangleMesh>) {
+        self.vertex_data = build_vertex_data_with_overlay(mesh, highlight);
         self.dirty = true;
     }
 
@@ -416,20 +419,26 @@ impl Default for MeshViewport {
 }
 
 /// Builds a flat (non-indexed, 3 verts per triangle) vertex buffer with a per-triangle flat
-/// normal and a highlight flag set for triangles whose index is in `highlighted_cells`.
-fn build_vertex_data(mesh: &TriangleMesh, highlighted_cells: &[usize]) -> Vec<Vertex> {
-    let highlighted: std::collections::HashSet<usize> = highlighted_cells.iter().copied().collect();
-    let mut out = Vec::with_capacity(mesh.triangles.len() * 3);
-    for (i, tri) in mesh.triangles.iter().enumerate() {
-        let [a, b, c] = tri.map(|idx| mesh.vertices[idx as usize]);
-        let normal = flat_normal(a, b, c);
-        let flag = if highlighted.contains(&i) { 1.0 } else { 0.0 };
-        for v in [a, b, c] {
-            out.push(Vertex {
-                position: v,
-                normal,
-                highlighted: flag,
-            });
+/// normal: every triangle of `mesh` unflagged, then every triangle of `overlay` (if any) with
+/// its highlight flag set.
+pub(crate) fn build_vertex_data_with_overlay(
+    mesh: &TriangleMesh,
+    overlay: Option<&TriangleMesh>,
+) -> Vec<Vertex> {
+    let overlay_len = overlay.map_or(0, |o| o.triangles.len());
+    let mut out = Vec::with_capacity((mesh.triangles.len() + overlay_len) * 3);
+    for (source, flag) in [(Some(mesh), 0.0), (overlay, 1.0)] {
+        let Some(source) = source else { continue };
+        for tri in &source.triangles {
+            let [a, b, c] = tri.map(|idx| source.vertices[idx as usize]);
+            let normal = flat_normal(a, b, c);
+            for v in [a, b, c] {
+                out.push(Vertex {
+                    position: v,
+                    normal,
+                    highlighted: flag,
+                });
+            }
         }
     }
     out
@@ -500,10 +509,10 @@ mod tests {
         );
     }
 
-    /// TOR-02-Yo3vqyT: exactly the triangles named in `highlighted_cells` get their highlight
-    /// flag set, no others.
+    /// TOR-02-Yo3vqyT: the geometry's triangles are drawn unflagged and exactly the overlay's
+    /// (failed-cell) triangles are flagged highlighted; no overlay flags nothing.
     #[test]
-    fn test_build_vertex_data_flags_exactly_the_highlighted_triangles() {
+    fn test_overlay_triangles_are_exactly_the_highlighted_ones() {
         let mesh = TriangleMesh {
             vertices: vec![
                 [0.0, 0.0, 0.0],
@@ -513,13 +522,17 @@ mod tests {
             ],
             triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 1]],
         };
-        let data = build_vertex_data(&mesh, &[1]);
-        assert_eq!(data.len(), 9);
-        // Triangle 0 (verts 0..3): not highlighted.
-        assert!(data[0..3].iter().all(|v| v.highlighted == 0.0));
-        // Triangle 1 (verts 3..6): highlighted.
-        assert!(data[3..6].iter().all(|v| v.highlighted == 1.0));
-        // Triangle 2 (verts 6..9): not highlighted.
-        assert!(data[6..9].iter().all(|v| v.highlighted == 0.0));
+        let overlay = TriangleMesh {
+            vertices: vec![[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let data = build_vertex_data_with_overlay(&mesh, Some(&overlay));
+        assert_eq!(data.len(), 12);
+        assert!(data[0..9].iter().all(|v| v.highlighted == 0.0));
+        assert!(data[9..12].iter().all(|v| v.highlighted == 1.0));
+        assert_eq!(data[9].position, [5.0, 0.0, 0.0]);
+
+        let plain = build_vertex_data_with_overlay(&mesh, None);
+        assert!(plain.iter().all(|v| v.highlighted == 0.0));
     }
 }

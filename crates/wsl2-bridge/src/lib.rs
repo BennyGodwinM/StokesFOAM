@@ -61,10 +61,156 @@ pub fn detected_default_core_count() -> u32 {
     default_core_count_from(logical)
 }
 
-/// Drives OpenFOAM through a real WSL2 distribution via `wsl.exe`.
+/// Defense in depth for a case path that reaches `wsl.exe` as an argument: even though every
+/// argument is passed as its own argv element (never a concatenated shell string), reject a
+/// path containing characters a shell could reinterpret, so a future regression to a shell
+/// string could not be driven by a crafted folder name. Backslash is allowed: it is the normal
+/// Windows path separator.
+pub fn contains_shell_metacharacters(s: &str) -> bool {
+    s.contains([';', '&', '|', '$', '`', '"', '\'', '<', '>', '\n', '\r'])
+}
+
+/// Why a Windows case path could not be turned into the path WSL2 sees it at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WslPathError {
+    /// `\\server\share\...` or `\\?\UNC\...` — WSL2 only auto-mounts local drive letters under
+    /// `/mnt/<letter>`.
+    NetworkPath(String),
+    /// Not an absolute `<drive>:\...` path (relative, drive-relative `C:foo`, or no drive).
+    NotAbsoluteDrivePath(String),
+    /// Contains characters a shell could reinterpret (see `contains_shell_metacharacters`).
+    UnsafeCharacters(String),
+}
+
+impl std::fmt::Display for WslPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WslPathError::NetworkPath(p) => write!(
+                f,
+                "the case folder '{p}' is on a network path, which WSL2 cannot open by drive \
+                 letter. Move the project to a local drive (for example C:\\) and try again."
+            ),
+            WslPathError::NotAbsoluteDrivePath(p) => write!(
+                f,
+                "the case folder '{p}' is not a full path on a local drive. Save the project to \
+                 a folder on a local drive (for example C:\\Users\\...) and try again."
+            ),
+            WslPathError::UnsafeCharacters(p) => write!(
+                f,
+                "the case folder '{p}' contains characters that are not safe to pass to the \
+                 WSL2 distribution. Rename the project folder and try again."
+            ),
+        }
+    }
+}
+
+/// Translates an absolute Windows path on a local drive (`C:\Users\me\case`, or the verbatim
+/// `\\?\C:\...` form `canonicalize` returns) into the path WSL2's automount shows it at
+/// (`/mnt/c/Users/me/case`). Pure string work — no file-system access — so it is unit tested
+/// directly. Network (UNC) paths, relative paths, and drive-relative paths are rejected with a
+/// named error rather than guessed at.
+pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathError> {
+    let raw = path.to_string_lossy().into_owned();
+    let mut s = raw.as_str();
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return Err(WslPathError::NetworkPath(raw));
+        }
+        s = rest;
+    }
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        return Err(WslPathError::NetworkPath(raw));
+    }
+    let bytes = s.as_bytes();
+    let has_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !has_drive {
+        return Err(WslPathError::NotAbsoluteDrivePath(raw));
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let mut out = format!("/mnt/{drive}");
+    for part in s[3..].split(['\\', '/']).filter(|part| !part.is_empty()) {
+        out.push('/');
+        out.push_str(part);
+    }
+    if contains_shell_metacharacters(&out) {
+        return Err(WslPathError::UnsafeCharacters(raw));
+    }
+    Ok(out)
+}
+
+/// The inverse of `windows_to_wsl_path` for `/mnt/<drive>/...` paths — used by the stub backend
+/// to find the Windows folder a `-case /mnt/c/...` argument names, exactly as WSL2's automount
+/// would. `None` for any path outside `/mnt/<single letter>`.
+pub fn wsl_to_windows_path(wsl_path: &str) -> Option<std::path::PathBuf> {
+    let rest = wsl_path.strip_prefix("/mnt/")?;
+    let mut parts = rest.split('/');
+    let drive = parts.next()?;
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut out = format!("{}:\\", drive.to_ascii_uppercase());
+    out.push_str(
+        &parts
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("\\"),
+    );
+    Some(std::path::PathBuf::from(out))
+}
+
+/// Where OpenFOAM v2406's Ubuntu/Debian package installs its environment file. Hardcoded until a
+/// Settings > OpenFOAM installation picker exists — the same gap as the hardcoded "Ubuntu"
+/// distribution. OpenFOAM 11 users pass `/opt/openfoam11/etc/bashrc` via
+/// `Wsl2Bridge::with_openfoam_bashrc`. A missing file is never silently skipped: the wrapper
+/// script below exits 127 with a message naming the file and the fix.
+pub const DEFAULT_OPENFOAM_BASHRC: &str = "/usr/lib/openfoam/openfoam2406/etc/bashrc";
+
+/// The fixed script `bash -c` runs to load the OpenFOAM environment and then exec the requested
+/// program. It never contains user data: the environment file, program, and every argument
+/// arrive as positional parameters (`$1`, then the rest), which bash never re-parses as code.
+/// The positional parameters are cleared (`set --`) before `.` sources the environment file,
+/// because OpenFOAM's `etc/bashrc` interprets any arguments it is sourced with as settings
+/// overrides.
+pub const OPENFOAM_ENV_SCRIPT: &str = r#"__sf_env="$1"; shift; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution. Open Settings > OpenFOAM to choose the OpenFOAM installation." >&2; exit 127; fi; . "$__sf_env"; exec "${__sf_argv[@]}""#;
+
+/// `$0` for the wrapper script (bash uses it in its own error messages).
+pub const OPENFOAM_ENV_SCRIPT_NAME: &str = "stokesfoam-openfoam";
+
+/// The exact argv (after `wsl.exe` itself) that runs `program args...` inside `distribution` with
+/// the OpenFOAM environment loaded: `-d <distribution> --exec bash -c <fixed script>
+/// stokesfoam-openfoam <bashrc> <program> <args...>`. `--exec` makes WSL start `bash` directly
+/// rather than through the distribution's default shell, and every user-supplied value is its
+/// own argv element after the fixed script — never interpolated into it.
+pub fn openfoam_exec_argv(
+    distribution: &str,
+    openfoam_bashrc: &str,
+    program: &str,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "bash".to_string(),
+        "-c".to_string(),
+        OPENFOAM_ENV_SCRIPT.to_string(),
+        OPENFOAM_ENV_SCRIPT_NAME.to_string(),
+        openfoam_bashrc.to_string(),
+        program.to_string(),
+    ];
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+/// Drives OpenFOAM through a real WSL2 distribution via `wsl.exe`, with the OpenFOAM
+/// environment loaded for every program it starts (see `openfoam_exec_argv`).
 pub struct Wsl2Bridge {
     child: Option<Child>,
     output: Arc<Mutex<VecDeque<String>>>,
+    openfoam_bashrc: String,
 }
 
 impl Wsl2Bridge {
@@ -72,7 +218,15 @@ impl Wsl2Bridge {
         Self {
             child: None,
             output: Arc::new(Mutex::new(VecDeque::new())),
+            openfoam_bashrc: DEFAULT_OPENFOAM_BASHRC.to_string(),
         }
+    }
+
+    /// Uses a different OpenFOAM environment file (a path inside the distribution), e.g.
+    /// `/opt/openfoam11/etc/bashrc` for OpenFOAM 11.
+    pub fn with_openfoam_bashrc(mut self, path: impl Into<String>) -> Self {
+        self.openfoam_bashrc = path.into();
+        self
     }
 }
 
@@ -90,8 +244,7 @@ impl Backend for Wsl2Bridge {
         args: &[String],
     ) -> Result<(), BackendError> {
         let mut cmd = Command::new("wsl.exe");
-        cmd.arg("-d").arg(distribution).arg(program);
-        for a in args {
+        for a in openfoam_exec_argv(distribution, &self.openfoam_bashrc, program, args) {
             cmd.arg(a);
         }
         cmd.stdout(Stdio::piped());
@@ -179,6 +332,114 @@ mod tests {
         assert_eq!(bridge.try_wait(), None);
         assert_eq!(bridge.poll_output(), Vec::<String>::new());
         assert_eq!(bridge.cancel(), Ok(()));
+    }
+
+    /// TOR-02-yyvFKQN: a local-drive Windows case path becomes its `/mnt/<drive>/...` WSL2 path,
+    /// with backslashes, forward slashes, the verbatim `\\?\` prefix, and an upper-case drive
+    /// letter all handled.
+    #[test]
+    fn test_windows_to_wsl_path_translates_drive_paths() {
+        use std::path::Path;
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"C:\Users\me\cases\wing")).unwrap(),
+            "/mnt/c/Users/me/cases/wing"
+        );
+        assert_eq!(
+            windows_to_wsl_path(Path::new("D:/data/run 1/")).unwrap(),
+            "/mnt/d/data/run 1"
+        );
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"\\?\E:\proj\case")).unwrap(),
+            "/mnt/e/proj/case"
+        );
+        assert_eq!(windows_to_wsl_path(Path::new(r"C:\")).unwrap(), "/mnt/c");
+    }
+
+    /// TOR-02-yyvFKQN: paths WSL2 cannot reach by drive letter, or that carry shell
+    /// metacharacters, are rejected with a named error — never guessed at.
+    #[test]
+    fn test_windows_to_wsl_path_rejects_unc_relative_and_unsafe_paths() {
+        use std::path::Path;
+        assert!(matches!(
+            windows_to_wsl_path(Path::new(r"\\server\share\case")),
+            Err(WslPathError::NetworkPath(_))
+        ));
+        assert!(matches!(
+            windows_to_wsl_path(Path::new(r"\\?\UNC\server\share\case")),
+            Err(WslPathError::NetworkPath(_))
+        ));
+        assert!(matches!(
+            windows_to_wsl_path(Path::new(r"cases\wing")),
+            Err(WslPathError::NotAbsoluteDrivePath(_))
+        ));
+        assert!(matches!(
+            windows_to_wsl_path(Path::new("C:cases")),
+            Err(WslPathError::NotAbsoluteDrivePath(_))
+        ));
+        assert!(matches!(
+            windows_to_wsl_path(Path::new(r"C:\cases\a;rm -rf ~")),
+            Err(WslPathError::UnsafeCharacters(_))
+        ));
+        assert!(matches!(
+            windows_to_wsl_path(Path::new(r"C:\cases\$(whoami)")),
+            Err(WslPathError::UnsafeCharacters(_))
+        ));
+        let message = windows_to_wsl_path(Path::new(r"\\server\share\case"))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("Move the project to a local drive"));
+    }
+
+    #[test]
+    fn test_wsl_to_windows_path_round_trips() {
+        let wsl = windows_to_wsl_path(std::path::Path::new(r"C:\Users\me\case")).unwrap();
+        assert_eq!(
+            wsl_to_windows_path(&wsl).unwrap(),
+            std::path::PathBuf::from(r"C:\Users\me\case")
+        );
+        assert_eq!(wsl_to_windows_path("/home/me/case"), None);
+    }
+
+    /// TOR-02-yyvFKQN (security baseline: argument lists only): the OpenFOAM environment is
+    /// loaded by a fixed script, and the case path, program, and environment file only ever
+    /// appear as their own argv elements after it — never inside the script string, even when
+    /// they contain shell metacharacters.
+    #[test]
+    fn test_openfoam_exec_argv_keeps_user_data_out_of_the_script() {
+        let hostile_case = "/mnt/c/x; rm -rf ~ && echo $(whoami)";
+        let args = vec!["-case".to_string(), hostile_case.to_string()];
+        let argv = openfoam_exec_argv("Ubuntu", "/opt/openfoam11/etc/bashrc", "blockMesh", &args);
+        assert_eq!(
+            argv,
+            vec![
+                "-d",
+                "Ubuntu",
+                "--exec",
+                "bash",
+                "-c",
+                OPENFOAM_ENV_SCRIPT,
+                OPENFOAM_ENV_SCRIPT_NAME,
+                "/opt/openfoam11/etc/bashrc",
+                "blockMesh",
+                "-case",
+                hostile_case,
+            ]
+        );
+        for user_value in [
+            hostile_case,
+            "/opt/openfoam11/etc/bashrc",
+            "blockMesh",
+            "Ubuntu",
+        ] {
+            assert!(
+                !OPENFOAM_ENV_SCRIPT.contains(user_value),
+                "user value {user_value:?} must not be inside the script"
+            );
+        }
+        // The environment is sourced with cleared positional parameters, then the saved argv
+        // is exec'd verbatim.
+        assert!(OPENFOAM_ENV_SCRIPT.contains("set --;"));
+        assert!(OPENFOAM_ENV_SCRIPT.contains(r#"exec "${__sf_argv[@]}""#));
     }
 
     /// TOR-04-RGQuJRC: the literal example the TOR names — 8 physical cores defaults to 7.

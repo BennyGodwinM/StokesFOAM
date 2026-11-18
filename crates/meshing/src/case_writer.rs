@@ -34,12 +34,24 @@ pub fn is_valid_openfoam_word(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// User-adjustable snappyHexMesh settings — the values a Suggested Fix (TOR-02-tJ0k0k0) changes
+/// before re-meshing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MeshSettings {
+    /// `refinementSurfaces { geometryShape { level (<min> <max>); } }` — `min` is applied over
+    /// the whole surface, `max` where the surface feature angle exceeds `resolveFeatureAngle`
+    /// (i.e. at sharp features).
+    pub surface_level_min: u32,
+    pub surface_level_max: u32,
+}
+
 pub fn write_case(
     case_dir: &Path,
     mesh: &TriangleMesh,
     domain: &DomainBox,
     refinement_boxes: &[RefinementBox],
     patches: &PatchSet,
+    settings: &MeshSettings,
 ) -> std::io::Result<()> {
     for patch in &patches.patches {
         if !is_valid_openfoam_word(&patch.name) {
@@ -68,7 +80,7 @@ pub fn write_case(
     )?;
     std::fs::write(
         case_dir.join("system/snappyHexMeshDict"),
-        snappy_hex_mesh_dict_text(refinement_boxes, patches),
+        snappy_hex_mesh_dict_text(refinement_boxes, patches, settings),
     )?;
 
     geometry::stl::write(mesh, &case_dir.join("constant/triSurface/geometry.stl"))
@@ -119,7 +131,11 @@ fn block_mesh_dict_text(
     )
 }
 
-fn snappy_hex_mesh_dict_text(refinement_boxes: &[RefinementBox], patches: &PatchSet) -> String {
+fn snappy_hex_mesh_dict_text(
+    refinement_boxes: &[RefinementBox],
+    patches: &PatchSet,
+    settings: &MeshSettings,
+) -> String {
     let mut regions = String::new();
     for (i, rb) in refinement_boxes.iter().enumerate() {
         let min = [
@@ -145,11 +161,14 @@ fn snappy_hex_mesh_dict_text(refinement_boxes: &[RefinementBox], patches: &Patch
 
     format!(
         "{header}geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n    }}\n{regions}}};\n\n\
-         castellatedMeshControls\n{{\n    maxLocalCells 1000000;\n    maxGlobalCells 2000000;\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level (0 0);\n{patch_lines}        }}\n    }}\n    refinementRegions\n    {{\n    }}\n}};\n\n\
+         castellatedMeshControls\n{{\n    maxLocalCells 1000000;\n    maxGlobalCells 2000000;\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n{patch_lines}        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n    }}\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n}};\n\n\
          addLayersControls\n{{\n    layers {{ }}\n    relativeSizes true;\n}};\n\n\
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n}};\n",
         header = foam_file_header("snappyHexMeshDict"),
+        level_min = settings.surface_level_min,
+        level_max = settings.surface_level_max,
+        resolve_feature_angle = crate::suggested_fix::SHARP_FEATURE_ANGLE_DEG,
     )
 }
 
@@ -187,7 +206,15 @@ mod tests {
         }];
         let patches = PatchSet::default();
 
-        write_case(&dir, &mesh, &domain, &refinement_boxes, &patches).expect("write_case");
+        write_case(
+            &dir,
+            &mesh,
+            &domain,
+            &refinement_boxes,
+            &patches,
+            &MeshSettings::default(),
+        )
+        .expect("write_case");
 
         let block_mesh_dict =
             std::fs::read_to_string(dir.join("system/blockMeshDict")).expect("blockMeshDict");
@@ -224,9 +251,32 @@ mod tests {
         let mut patches = PatchSet::default();
         patches.name_patch(&[0], "inlet } }; patch { type wall");
 
-        let result = write_case(&dir, &mesh, &domain, &[], &patches);
+        let result = write_case(
+            &dir,
+            &mesh,
+            &domain,
+            &[],
+            &patches,
+            &MeshSettings::default(),
+        );
         assert!(result.is_err());
         assert!(!dir.join("system/snappyHexMeshDict").exists());
+    }
+
+    /// TOR-02-tJ0k0k0: the surface refinement levels and feature angle come from the settings a
+    /// Suggested Fix changes.
+    #[test]
+    fn test_snappy_dict_reflects_mesh_settings() {
+        let text = snappy_hex_mesh_dict_text(
+            &[],
+            &PatchSet::default(),
+            &MeshSettings {
+                surface_level_min: 0,
+                surface_level_max: 1,
+            },
+        );
+        assert!(text.contains("            level (0 1);\n"));
+        assert!(text.contains("    resolveFeatureAngle 30;\n"));
     }
 
     #[test]

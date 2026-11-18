@@ -12,6 +12,9 @@ pub struct Tokens {
     pub mid: Rgb,
     pub ink: Rgb,
     pub accent: Rgb,
+    /// Error text (validation messages, error-banner problems). Must clear 4.5:1 body-text
+    /// contrast against `fill` and `paper` (see test_error_token_contrast).
+    pub error: Rgb,
 }
 
 pub const DARK: Tokens = Tokens {
@@ -24,6 +27,7 @@ pub const DARK: Tokens = Tokens {
     mid: (0x9B, 0xA3, 0xAA),
     ink: (0xE6, 0xE8, 0xEA),
     accent: (0x4F, 0xA8, 0xD8),
+    error: (0xFF, 0x8A, 0x80),
 };
 
 pub const LIGHT: Tokens = Tokens {
@@ -34,6 +38,7 @@ pub const LIGHT: Tokens = Tokens {
     mid: (0x5B, 0x63, 0x68),
     ink: (0x1B, 0x1E, 0x21),
     accent: (0x1E, 0x6F, 0xA3),
+    error: (0xB0, 0x1E, 0x1E),
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +109,7 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     visuals.widgets.noninteractive.fg_stroke.color = rgb(tokens.ink);
     visuals.widgets.inactive.fg_stroke.color = rgb(tokens.mid);
     visuals.hyperlink_color = rgb(tokens.accent);
+    visuals.error_fg_color = rgb(tokens.error);
     visuals.selection.bg_fill = rgb(tokens.accent);
     // TOR-01-BFxMmJO: `line` is the real control-boundary stroke (every widget state's
     // `bg_stroke`), and `accent` is the real focus-indicator stroke — both genuinely rendered,
@@ -145,6 +151,25 @@ mod tests {
                 focus >= 3.0,
                 "focus indicator contrast {focus} < 3:1 for {tokens:?}"
             );
+        }
+    }
+
+    /// UX Baseline "Contrast" (S-02 Mesh Workspace and every error text): the `error` token
+    /// clears WCAG's 4.5:1 body-text minimum against both backgrounds of each theme, and is the
+    /// color `egui_visuals` really applies as `error_fg_color` (what error text is drawn with).
+    #[test]
+    fn test_error_token_contrast() {
+        for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
+            for (background_name, background) in [("fill", tokens.fill), ("paper", tokens.paper)] {
+                let ratio = contrast_ratio(tokens.error, background);
+                assert!(
+                    ratio >= 4.5,
+                    "error text contrast {ratio:.2} < 4.5:1 against {background_name} for {mode:?}"
+                );
+            }
+            let visuals = egui_visuals(tokens, mode);
+            let c = visuals.error_fg_color;
+            assert_eq!((c.r(), c.g(), c.b()), tokens.error);
         }
     }
 

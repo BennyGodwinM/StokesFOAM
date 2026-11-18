@@ -1,0 +1,266 @@
+//! The generated mesh's cell/face topology, read from `constant/polyMesh`, and the failed-cell
+//! sets `checkMesh` writes under `constant/polyMesh/sets/` — what turns a Mesh Check row into
+//! exactly the cells that failed it, and those cells into viewport geometry. TOR-02-Yo3vqyT.
+//!
+//! `points`/`faces` reuse `post_processing::poly_mesh`'s readers; label lists (`owner`,
+//! `neighbour`, and the sets) use `quality_parser::parse_label_list`, which also reads the
+//! one-line `N(a b c)` layout OpenFOAM writes for lists of 10 or fewer entries.
+
+use crate::quality_parser::{self, QualityCheck, SetKind};
+use geometry::mesh::TriangleMesh;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolyTopology {
+    pub points: Vec<[f64; 3]>,
+    pub faces: Vec<Vec<usize>>,
+    pub owner: Vec<usize>,
+    pub neighbour: Vec<usize>,
+}
+
+/// The viewport geometry for a set of highlighted cells: every face bounding one of `cells`,
+/// fan-triangulated.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CellHighlight {
+    /// The highlighted cells, sorted.
+    pub cells: Vec<usize>,
+    /// Every face that bounds at least one highlighted cell, sorted.
+    pub faces: Vec<usize>,
+    pub mesh: TriangleMesh,
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))
+}
+
+impl PolyTopology {
+    /// Reads `case_dir/constant/polyMesh/{points,faces,owner,neighbour}` and checks every index
+    /// is in range, so later lookups can't panic on a truncated or hand-edited mesh.
+    pub fn load(case_dir: &Path) -> Result<Self, String> {
+        let dir = case_dir.join("constant").join("polyMesh");
+        let points = post_processing::poly_mesh::parse_points(&read(&dir.join("points"))?)
+            .map_err(|_| "constant/polyMesh/points is incomplete or unreadable".to_string())?;
+        let faces = post_processing::poly_mesh::parse_faces(&read(&dir.join("faces"))?)
+            .map_err(|_| "constant/polyMesh/faces is incomplete or unreadable".to_string())?;
+        let owner = quality_parser::parse_label_list(&read(&dir.join("owner"))?)
+            .map_err(|e| format!("constant/polyMesh/owner: {e}"))?;
+        let neighbour = quality_parser::parse_label_list(&read(&dir.join("neighbour"))?)
+            .map_err(|e| format!("constant/polyMesh/neighbour: {e}"))?;
+        let topology = Self {
+            points,
+            faces,
+            owner,
+            neighbour,
+        };
+        topology.validate()?;
+        Ok(topology)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.owner.len() != self.faces.len() {
+            return Err(format!(
+                "constant/polyMesh/owner has {} entries for {} faces",
+                self.owner.len(),
+                self.faces.len()
+            ));
+        }
+        if self.neighbour.len() > self.faces.len() {
+            return Err("constant/polyMesh/neighbour has more entries than faces".to_string());
+        }
+        if self.faces.iter().flatten().any(|&p| p >= self.points.len()) {
+            return Err("constant/polyMesh/faces names a point that does not exist".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn n_cells(&self) -> usize {
+        self.owner
+            .iter()
+            .chain(self.neighbour.iter())
+            .max()
+            .map_or(0, |m| m + 1)
+    }
+
+    /// The cells on either side of each face in `faces` (owner, and neighbour for an internal
+    /// face) — how a `checkMesh` face set becomes the cells that failed the check.
+    pub fn cells_of_faces(&self, faces: &[usize]) -> Result<Vec<usize>, String> {
+        let mut cells = BTreeSet::new();
+        for &f in faces {
+            let owner = *self
+                .owner
+                .get(f)
+                .ok_or_else(|| format!("face {f} does not exist in this mesh"))?;
+            cells.insert(owner);
+            if let Some(&n) = self.neighbour.get(f) {
+                cells.insert(n);
+            }
+        }
+        Ok(cells.into_iter().collect())
+    }
+
+    /// Every face bounding at least one of `cells`, sorted.
+    pub fn faces_of_cells(&self, cells: &[usize]) -> Vec<usize> {
+        let wanted: BTreeSet<usize> = cells.iter().copied().collect();
+        (0..self.faces.len())
+            .filter(|&f| {
+                wanted.contains(&self.owner[f])
+                    || self.neighbour.get(f).is_some_and(|n| wanted.contains(n))
+            })
+            .collect()
+    }
+
+    /// The faces of exactly `cells`, fan-triangulated into a `TriangleMesh` the viewport draws
+    /// highlighted.
+    pub fn highlight_cells(&self, cells: &[usize]) -> CellHighlight {
+        let mut sorted: Vec<usize> = cells.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let faces = self.faces_of_cells(&sorted);
+        let mut mesh = TriangleMesh {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+        };
+        for &f in &faces {
+            let base = mesh.vertices.len() as u32;
+            for &p in &self.faces[f] {
+                let [x, y, z] = self.points[p];
+                mesh.vertices.push([x as f32, y as f32, z as f32]);
+            }
+            for k in 1..self.faces[f].len().saturating_sub(1) as u32 {
+                mesh.triangles.push([base, base + k, base + k + 1]);
+            }
+        }
+        CellHighlight {
+            cells: sorted,
+            faces,
+            mesh,
+        }
+    }
+
+    /// The center (mean of its distinct points) and size (bounding-box diagonal) of `cell`.
+    pub fn cell_center_and_size(&self, cell: usize) -> ([f64; 3], f64) {
+        let mut pts = BTreeSet::new();
+        for f in self.faces_of_cells(&[cell]) {
+            pts.extend(self.faces[f].iter().copied());
+        }
+        let mut center = [0.0; 3];
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for &p in &pts {
+            for a in 0..3 {
+                center[a] += self.points[p][a];
+                min[a] = min[a].min(self.points[p][a]);
+                max[a] = max[a].max(self.points[p][a]);
+            }
+        }
+        let n = pts.len().max(1) as f64;
+        let size = (0..3)
+            .map(|a| (max[a] - min[a]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        (center.map(|c| c / n), size)
+    }
+}
+
+/// Reads the set `checkMesh` wrote for `check` and maps it to cell indices (face sets via
+/// `cells_of_faces`). `Ok(empty)` for a check with no set file; an error names the missing or
+/// unreadable file.
+pub fn failed_cells_for_check(
+    case_dir: &Path,
+    topology: &PolyTopology,
+    check: &QualityCheck,
+) -> Result<Vec<usize>, String> {
+    let Some((set_name, kind)) = quality_parser::set_for_check(&check.name) else {
+        return Ok(Vec::new());
+    };
+    let path = case_dir
+        .join("constant")
+        .join("polyMesh")
+        .join("sets")
+        .join(set_name);
+    let ids = quality_parser::parse_label_list(&read(&path)?)
+        .map_err(|e| format!("constant/polyMesh/sets/{set_name}: {e}"))?;
+    match kind {
+        SetKind::Face => topology.cells_of_faces(&ids),
+        SetKind::Cell => {
+            let n_cells = topology.n_cells();
+            if let Some(bad) = ids.iter().find(|&&c| c >= n_cells) {
+                return Err(format!(
+                    "constant/polyMesh/sets/{set_name} names cell {bad}, but the mesh has {n_cells} cells"
+                ));
+            }
+            let mut cells: Vec<usize> = ids;
+            cells.sort_unstable();
+            cells.dedup();
+            Ok(cells)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stub_backend::fixtures;
+
+    fn write_case(label: &str, files: &[(String, String)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-poly-topology-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, contents) in files {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        dir
+    }
+
+    /// TOR-02-Yo3vqyT: a face set maps to exactly the cells on either side of its faces, and
+    /// highlighting those cells yields exactly their faces.
+    #[test]
+    fn test_face_set_maps_to_adjacent_cells_and_their_faces() {
+        let mut files = fixtures::block_row_polymesh_files(6);
+        files.push(fixtures::set_file("faceSet", "skewFaces", &[3]));
+        let dir = write_case("faceset", &files);
+        let topology = PolyTopology::load(&dir).unwrap();
+        assert_eq!(topology.n_cells(), 6);
+
+        let check = QualityCheck {
+            name: quality_parser::SKEWNESS.to_string(),
+            passed: false,
+            ..QualityCheck::default()
+        };
+        let cells = failed_cells_for_check(&dir, &topology, &check).unwrap();
+        assert_eq!(cells, vec![3, 4]);
+
+        let highlight = topology.highlight_cells(&cells);
+        // Cells 3 and 4 share internal face 3; each has 4 side faces; plus internal faces 2
+        // (cell 3's left) and 4 (cell 4's right): 11 distinct faces, 2 triangles each.
+        assert_eq!(highlight.faces.len(), 11);
+        assert_eq!(highlight.mesh.triangles.len(), 22);
+        for f in &highlight.faces {
+            let owner = topology.owner[*f];
+            let neighbour = topology.neighbour.get(*f).copied();
+            assert!(
+                cells.contains(&owner) || neighbour.is_some_and(|n| cells.contains(&n)),
+                "face {f} does not bound a highlighted cell"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_missing_set_file_is_a_named_error() {
+        let dir = write_case("missing-set", &fixtures::block_row_polymesh_files(2));
+        let topology = PolyTopology::load(&dir).unwrap();
+        let check = QualityCheck {
+            name: quality_parser::ASPECT_RATIO.to_string(),
+            ..QualityCheck::default()
+        };
+        let err = failed_cells_for_check(&dir, &topology, &check).unwrap_err();
+        assert!(err.contains("highAspectRatioCells"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -214,13 +214,16 @@ mod tests {
             mesh: MeshState {
                 last_outcome: Some(MeshRunOutcome {
                     stage_failed: None,
+                    failure_cause: None,
                     log_text: "=== blockMesh ===\nok\n".to_string(),
                     checks: vec![QualityCheck {
                         name: "Skewness".to_string(),
                         value: 2.0,
-                        limit: "4".to_string(),
+                        value_text: "2".to_string(),
+                        limit: "max 4".to_string(),
                         passed: true,
                         failed_cells: vec![],
+                        failed_cells_problem: None,
                     }],
                     layer_coverage: vec![],
                     cancelled: false,

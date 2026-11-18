@@ -50,7 +50,7 @@ impl ErrorBanner {
     /// Renders the banner; returns the action button's response so the caller decides what
     /// the action does.
     pub fn ui(&self, ui: &mut egui::Ui) -> egui::Response {
-        ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), &self.problem);
+        ui.colored_label(ui.visuals().error_fg_color, &self.problem);
         ui.label(&self.next_action);
         ui.button(&self.action_label)
     }
