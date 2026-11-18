@@ -158,19 +158,6 @@ fn turbulence_field_text(state: &WizardState, field_name: &str) -> String {
     )
 }
 
-/// A patch name becomes a bareword list entry in the generated dicts below — same injection
-/// concern `meshing::case_writer::is_valid_openfoam_word` already guards against for
-/// `snappyHexMeshDict`; duplicated here (not shared across the crate boundary) rather than
-/// adding a dependency from `case-writer` back onto `meshing`.
-fn is_valid_openfoam_word(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// TOR-02-beIdTso / TOR-04-RGQuJRC: the core count every parallel run decomposes against —
 /// shared by parallel meshing (`meshing::runner`) and a parallel solve (`run_control::session`),
 /// so the two always decompose the same case the same way.
@@ -218,7 +205,7 @@ pub fn append_force_coeffs_function_object(
     config: &ForceCoeffsConfig,
 ) -> std::io::Result<()> {
     for patch in &config.patches {
-        if !is_valid_openfoam_word(patch) {
+        if !crate::functions_block::is_valid_openfoam_word(patch) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("patch name '{patch}' is not a valid OpenFOAM word"),

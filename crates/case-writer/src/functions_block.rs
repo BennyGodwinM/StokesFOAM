@@ -48,6 +48,22 @@ pub fn find_functions_block_close(text: &str) -> Option<usize> {
     None
 }
 
+/// A patch name becomes a bareword list entry in a generated function-object block — same
+/// injection concern `meshing::case_writer::is_valid_openfoam_word` already guards against for
+/// `snappyHexMeshDict` (duplicated here, not shared across the crate boundary, rather than
+/// adding a dependency from `case-writer` back onto `meshing`). Both `forces_function_object`
+/// and `dict_writer::append_force_coeffs_function_object` validate every patch name against this
+/// before generating any text, so neither can be made to inject arbitrary dict content through
+/// an attacker-controlled patch name.
+pub fn is_valid_openfoam_word(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Inserts `entry` (the body of one or more function-object blocks, with no surrounding
 /// `functions { }` of its own) into `existing`'s top-level `functions {}` block if one is
 /// already present, or appends a new `functions { entry }` block if not. This is how both

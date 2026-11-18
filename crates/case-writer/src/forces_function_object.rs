@@ -43,7 +43,9 @@ pub fn forces_function_object_text(wall_patches: &[String], moment_centre: [f64;
 /// `dict_writer::append_force_coeffs_function_object`: if a top-level `functions {}` block
 /// already exists (written by either writer, whichever ran first), the new entries are inserted
 /// into that same block rather than appending a second sibling `functions {}` block that
-/// OpenFOAM would never read.
+/// OpenFOAM would never read. Returns `Err` with no file changed when any patch name is not a
+/// valid OpenFOAM word — same guard `dict_writer::append_force_coeffs_function_object` applies,
+/// since a patch name becomes a bareword list entry in the generated dict text.
 pub fn append_forces_function_objects(
     case_dir: &Path,
     wall_patches: &[String],
@@ -51,6 +53,14 @@ pub fn append_forces_function_objects(
 ) -> std::io::Result<()> {
     if wall_patches.is_empty() {
         return Ok(());
+    }
+    for patch in wall_patches {
+        if !crate::functions_block::is_valid_openfoam_word(patch) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("patch name '{patch}' is not a valid OpenFOAM word"),
+            ));
+        }
     }
     let path = case_dir.join("system").join("controlDict");
     // In the real app flow, `meshing::case_writer` has already written a real `controlDict` by
@@ -101,6 +111,24 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
         assert!(text.starts_with("application simpleFoam;\n"));
         assert!(text.contains("wing_forces"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_append_forces_function_objects_rejects_invalid_patch_name() {
+        let dir = unique_dir("invalid");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "application simpleFoam;\n").unwrap();
+
+        let result =
+            append_forces_function_objects(&dir, &["wing; rm -rf".to_string()], [0.0, 0.0, 0.0]);
+        assert!(result.is_err());
+        let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert_eq!(
+            text, "application simpleFoam;\n",
+            "no file change on rejection"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
