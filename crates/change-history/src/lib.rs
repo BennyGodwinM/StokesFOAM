@@ -1,0 +1,618 @@
+//! The rich, UI-backed change-history store for Epic notBBDU (Change History & Rollback):
+//! an ordered log of every edit to a case (field, old value, new value, timestamp), a
+//! suppress-and-replay engine, and dependency-graph detection between changes.
+//!
+//! `crates/app/src/change_log.rs` (pre-notBBDU) wrote one JSON line per entry to
+//! `<project_dir>/<project_name>.history.jsonl`, matching `CLAUDE.md`'s stated Storage
+//! convention ("a JSON/TOML change-history log", PHY-35/PRJ-01). This crate is the canonical
+//! home for that format now — [`ChangeEntry`] is a strict superset (every new field is
+//! `#[serde(default)]`) so entries already on disk from before this epic still parse.
+//!
+//! The log is **append-only**: suppressing a change, or resolving a dependency conflict,
+//! never rewrites an earlier entry. Each is recorded as a new entry (`kind: "suppression"` /
+//! `"dependency_resolution"`) that *marks* an earlier change rather than editing it — so the
+//! on-disk log is always a true, tamper-evident append log, and "is this change currently
+//! suppressed" / "what does this change currently reference" are derived by replaying the log,
+//! not stored as mutable flags.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChangeEntry {
+    pub timestamp: String,
+    pub kind: String,
+    pub description: String,
+    #[serde(default)]
+    pub justification: Option<String>,
+    /// The field this entry edits (e.g. "Inlet BC (wing)", "Core count"). `None` for an entry
+    /// that isn't a field-level edit (e.g. the walking-skeleton's `mesh_quality_override`).
+    #[serde(default)]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub old_value: Option<String>,
+    #[serde(default)]
+    pub new_value: Option<String>,
+    /// Set when this edit created a named patch — lets a later entry declare a dependency on
+    /// it via `patch_referenced`.
+    #[serde(default)]
+    pub patch_created: Option<String>,
+    /// Set when this edit reads/depends on a patch created by an earlier entry.
+    #[serde(default)]
+    pub patch_referenced: Option<String>,
+    /// Set only on a `"suppression"` entry: the 1-based ordinal of the change it suppresses.
+    #[serde(default)]
+    pub suppresses: Option<u64>,
+    /// Set only on a `"dependency_resolution"` entry: the 1-based ordinal of the dependent
+    /// change whose effective `patch_referenced` this entry replaces (with this entry's own
+    /// `patch_referenced`, which is `None` when the resolution clears the reference).
+    #[serde(default)]
+    pub resolves: Option<u64>,
+}
+
+impl ChangeEntry {
+    /// A plain field-level edit — the common case ("50 scripted edits").
+    pub fn field_edit(
+        field: impl Into<String>,
+        old_value: impl Into<String>,
+        new_value: impl Into<String>,
+    ) -> Self {
+        Self {
+            timestamp: now_rfc3339(),
+            kind: "field_edit".to_string(),
+            field: Some(field.into()),
+            old_value: Some(old_value.into()),
+            new_value: Some(new_value.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A field-level edit that also creates a named patch, so a later entry can depend on it.
+    pub fn field_edit_creating_patch(
+        field: impl Into<String>,
+        old_value: impl Into<String>,
+        new_value: impl Into<String>,
+        patch_created: impl Into<String>,
+    ) -> Self {
+        Self {
+            patch_created: Some(patch_created.into()),
+            ..Self::field_edit(field, old_value, new_value)
+        }
+    }
+
+    /// A field-level edit that references a patch an earlier entry created.
+    pub fn field_edit_referencing_patch(
+        field: impl Into<String>,
+        old_value: impl Into<String>,
+        new_value: impl Into<String>,
+        patch_referenced: impl Into<String>,
+    ) -> Self {
+        Self {
+            patch_referenced: Some(patch_referenced.into()),
+            ..Self::field_edit(field, old_value, new_value)
+        }
+    }
+}
+
+/// An RFC 3339 (UTC) timestamp. Hand-rolled (no new dependency for one timestamp): converts
+/// seconds since the Unix epoch to a proleptic-Gregorian year/month/day via the standard
+/// civil-from-days algorithm (Howard Hinnant's `chrono`-style `civil_from_days`), which is
+/// correct for any date this application will ever log.
+pub fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let time_of_day = secs % 86_400;
+    let (hour, minute, second) = (
+        time_of_day / 3600,
+        (time_of_day / 60) % 60,
+        time_of_day % 60,
+    );
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Days since the Unix epoch (1970-01-01) to a (year, month, day) triple, proleptic Gregorian.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day)
+}
+
+/// Appends one entry to `<project_dir>/<project_name>.history.jsonl` (true append — never an
+/// overwrite).
+pub fn append_entry(project_dir: &Path, project_name: &str, entry: &ChangeEntry) -> io::Result<()> {
+    let path = history_path(project_dir, project_name);
+    let json =
+        serde_json::to_string(entry).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    writeln!(file, "{json}")
+}
+
+pub fn history_path(project_dir: &Path, project_name: &str) -> std::path::PathBuf {
+    project_dir.join(format!("{project_name}.history.jsonl"))
+}
+
+/// A name-the-dependency conflict, returned by [`ChangeLog::suppress`] when another live
+/// change depends on the one being suppressed (TOR-06-XJQfbcf).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DependencyConflict {
+    pub suppressed_id: u64,
+    /// 1-based ordinals of every live change that depends on `suppressed_id`.
+    pub dependent_ids: Vec<u64>,
+}
+
+/// The result of a successful suppression: which fields changed in the case as a result
+/// (TOR-06-iTPXv3J's diff).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct SuppressOutcome {
+    pub suppressed_id: u64,
+    pub changed_fields: Vec<String>,
+}
+
+/// The ordered change log — an in-memory view over the entries in a project's
+/// `.history.jsonl` file. "Change #N" names the entry at 1-based position `N`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChangeLog {
+    entries: Vec<ChangeEntry>,
+}
+
+impl ChangeLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads every line of `<project_dir>/<project_name>.history.jsonl`. A missing file is an
+    /// empty log, not an error (TOR-06-4WlJ8AX: "a case with zero recorded changes").
+    pub fn load(project_dir: &Path, project_name: &str) -> io::Result<Self> {
+        let path = history_path(project_dir, project_name);
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let mut entries = Vec::new();
+        for line in contents.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: ChangeEntry = serde_json::from_str(line)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            entries.push(entry);
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn entries(&self) -> &[ChangeEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Drops every entry from `len` onward — used to roll back an in-memory `suppress`/
+    /// `resolve_and_suppress` when persisting its new entries to disk fails, so the screen's
+    /// log never shows an effect that was never actually saved.
+    pub fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
+
+    /// Appends a field-level edit and returns its 1-based ordinal ("change #N").
+    pub fn record(&mut self, entry: ChangeEntry) -> u64 {
+        self.entries.push(entry);
+        self.entries.len() as u64
+    }
+
+    fn entry(&self, id: u64) -> Option<&ChangeEntry> {
+        id.checked_sub(1).and_then(|i| self.entries.get(i as usize))
+    }
+
+    /// Whether change `id` is currently suppressed — derived from a later `"suppression"`
+    /// entry naming it, never a stored flag.
+    pub fn is_suppressed(&self, id: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.kind == "suppression" && e.suppresses == Some(id))
+    }
+
+    /// The patch `id` currently references — the latest `"dependency_resolution"` entry for it
+    /// if one exists, else the entry's own `patch_referenced`.
+    pub fn effective_patch_referenced(&self, id: u64) -> Option<String> {
+        if let Some(resolution) = self
+            .entries
+            .iter()
+            .rfind(|e| e.kind == "dependency_resolution" && e.resolves == Some(id))
+        {
+            return resolution.patch_referenced.clone();
+        }
+        self.entry(id).and_then(|e| e.patch_referenced.clone())
+    }
+
+    /// Every live (non-suppressed) change whose effective reference points at the patch `id`
+    /// created (TOR-06-XJQfbcf).
+    pub fn dependents_of(&self, id: u64) -> Vec<u64> {
+        let Some(created) = self.entry(id).and_then(|e| e.patch_created.clone()) else {
+            return Vec::new();
+        };
+        (1..=self.entries.len() as u64)
+            .filter(|&other| other != id && !self.is_suppressed(other))
+            .filter(|&other| {
+                self.effective_patch_referenced(other).as_deref() == Some(created.as_str())
+            })
+            .collect()
+    }
+
+    /// Replays every live (non-suppressed, non-meta) entry in order, last-writer-wins per
+    /// field — the case's current field values.
+    pub fn rebuild_full(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let id = idx as u64 + 1;
+            if entry.kind == "suppression" || entry.kind == "dependency_resolution" {
+                continue;
+            }
+            if self.is_suppressed(id) {
+                continue;
+            }
+            if let (Some(field), Some(new_value)) = (&entry.field, &entry.new_value) {
+                map.insert(field.clone(), new_value.clone());
+            }
+        }
+        map
+    }
+
+    /// Suppresses change `id` — rebuilding the case as if it had never been made — unless
+    /// another live change depends on it, in which case this names the dependency and leaves
+    /// the log untouched (TOR-06-iTPXv3J / TOR-06-XJQfbcf).
+    pub fn suppress(&mut self, id: u64) -> Result<SuppressOutcome, DependencyConflict> {
+        let dependents = self.dependents_of(id);
+        if !dependents.is_empty() {
+            return Err(DependencyConflict {
+                suppressed_id: id,
+                dependent_ids: dependents,
+            });
+        }
+        Ok(self.force_suppress(id))
+    }
+
+    /// Applies a suppression after the user has resolved the named dependency conflict:
+    /// every dependent's effective reference is cleared (consistent with #`id` going away),
+    /// then `id` is suppressed (TOR-06-yOALijI).
+    pub fn resolve_and_suppress(&mut self, id: u64) -> SuppressOutcome {
+        let before = self.rebuild_full();
+        for dependent in self.dependents_of(id) {
+            self.entries.push(ChangeEntry {
+                timestamp: now_rfc3339(),
+                kind: "dependency_resolution".to_string(),
+                description: format!(
+                    "Change #{dependent} updated to resolve its dependency on change #{id}"
+                ),
+                resolves: Some(dependent),
+                patch_referenced: None,
+                ..Default::default()
+            });
+        }
+        self.push_suppression_entry(id, &before)
+    }
+
+    fn force_suppress(&mut self, id: u64) -> SuppressOutcome {
+        let before = self.rebuild_full();
+        self.push_suppression_entry(id, &before)
+    }
+
+    /// Appends the suppression entry itself — a new change-history entry recording the
+    /// suppression (TOR-06-gIrS165) — then computes the diff against the state before it.
+    fn push_suppression_entry(
+        &mut self,
+        id: u64,
+        before: &BTreeMap<String, String>,
+    ) -> SuppressOutcome {
+        let original_field = self
+            .entry(id)
+            .and_then(|e| e.field.clone())
+            .unwrap_or_else(|| format!("change #{id}"));
+        self.entries.push(ChangeEntry {
+            timestamp: now_rfc3339(),
+            kind: "suppression".to_string(),
+            description: format!("Suppression of change #{id}"),
+            suppresses: Some(id),
+            field: Some(format!("change #{id}")),
+            old_value: Some(original_field),
+            new_value: Some("suppressed".to_string()),
+            ..Default::default()
+        });
+        let after = self.rebuild_full();
+        SuppressOutcome {
+            suppressed_id: id,
+            changed_fields: diff(before, &after),
+        }
+    }
+
+    /// Appends every entry from index `start` onward to disk (true append — used after
+    /// `suppress`/`resolve_and_suppress` push new entries that must be persisted).
+    pub fn persist_from(
+        &self,
+        project_dir: &Path,
+        project_name: &str,
+        start: usize,
+    ) -> io::Result<()> {
+        let path = history_path(project_dir, project_name);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        for entry in &self.entries[start..] {
+            let json = serde_json::to_string(entry)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            writeln!(file, "{json}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The field names whose values differ between two replayed states, sorted.
+pub fn diff(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Vec<String> {
+    let mut changed: Vec<String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|field| before.get(*field) != after.get(*field))
+        .cloned()
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_civil_from_days_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn test_now_rfc3339_has_expected_shape() {
+        let ts = now_rfc3339();
+        assert_eq!(ts.len(), "2024-01-01T00:00:00Z".len());
+        assert!(ts.ends_with('Z'));
+    }
+
+    fn unique_dir(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stokesfoam-change-history-test-{label}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    /// Appending twice produces exactly two lines, each a round-trippable entry — a true
+    /// append, never an overwrite.
+    #[test]
+    fn test_append_entry_is_additive() {
+        let dir = unique_dir("append");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let entry = ChangeEntry {
+            timestamp: now_rfc3339(),
+            kind: "mesh_quality_override".to_string(),
+            description: "test".to_string(),
+            justification: Some("first".to_string()),
+            ..Default::default()
+        };
+        append_entry(&dir, "demo", &entry).unwrap();
+        let mut second = entry.clone();
+        second.justification = Some("second".to_string());
+        append_entry(&dir, "demo", &second).unwrap();
+
+        let contents = std::fs::read_to_string(history_path(&dir, "demo")).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: ChangeEntry = serde_json::from_str(lines[0]).unwrap();
+        let second_read: ChangeEntry = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(first.justification, Some("first".to_string()));
+        assert_eq!(second_read.justification, Some("second".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pre-notBBDU entry (only timestamp/kind/description/justification — no new fields)
+    /// still parses: `ChangeEntry` is a strict superset of the old `ChangeLogEntry` schema.
+    #[test]
+    fn test_legacy_entry_without_new_fields_still_parses() {
+        let legacy = r#"{"timestamp":"2026-01-01T00:00:00Z","kind":"mesh_quality_override","description":"Mesh quality gate overridden","justification":"ok"}"#;
+        let entry: ChangeEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.kind, "mesh_quality_override");
+        assert_eq!(entry.field, None);
+        assert_eq!(entry.suppresses, None);
+    }
+
+    /// TOR-06-euXu5ZG: 50 scripted edits are recorded in order, each with field/old/new/timestamp.
+    #[test]
+    fn test_tor_06_eu_xu5zg_records_fifty_edits_in_order_with_field_old_new_timestamp() {
+        let mut log = ChangeLog::new();
+        for i in 1..=50 {
+            log.record(ChangeEntry::field_edit(
+                format!("field_{i}"),
+                format!("old_{i}"),
+                format!("new_{i}"),
+            ));
+        }
+        assert_eq!(log.len(), 50);
+        for (idx, entry) in log.entries().iter().enumerate() {
+            let i = idx + 1;
+            assert_eq!(entry.field, Some(format!("field_{i}")));
+            assert_eq!(entry.old_value, Some(format!("old_{i}")));
+            assert_eq!(entry.new_value, Some(format!("new_{i}")));
+            assert!(!entry.timestamp.is_empty());
+        }
+    }
+
+    /// TOR-06-4WlJ8AX: a freshly loaded log for a case with zero recorded changes is empty.
+    #[test]
+    fn test_tor_06_4wl_j8ax_zero_recorded_changes_is_empty() {
+        let dir = unique_dir("empty");
+        let log = ChangeLog::load(&dir, "demo").unwrap();
+        assert!(log.is_empty());
+    }
+
+    fn fifty_entries_no_dependency() -> ChangeLog {
+        let mut log = ChangeLog::new();
+        for i in 1..=50u32 {
+            log.record(ChangeEntry::field_edit(
+                format!("field_{i}"),
+                format!("old_{i}"),
+                format!("new_{i}"),
+            ));
+        }
+        log
+    }
+
+    /// TOR-06-iTPXv3J: suppressing change #37 (no dependency) rebuilds the case as if it had
+    /// never been made, and the diff lists exactly the fields that changed as a result.
+    #[test]
+    fn test_tor_06_i_tp_xv3j_suppress_with_no_dependency_rebuilds_and_diffs_exactly() {
+        let mut log = fifty_entries_no_dependency();
+        let outcome = log.suppress(37).expect("no dependency on #37");
+        assert_eq!(outcome.suppressed_id, 37);
+        assert_eq!(outcome.changed_fields, vec!["field_37".to_string()]);
+        assert!(log.is_suppressed(37));
+        let rebuilt = log.rebuild_full();
+        assert_eq!(rebuilt.get("field_37"), None, "as if #37 never happened");
+    }
+
+    /// TOR-06-XJQfbcf: change #41 references a patch created by change #37 — suppressing #37
+    /// is blocked and names #41 as the dependent.
+    #[test]
+    fn test_tor_06_xj_qfbcf_suppress_blocked_names_dependent_change() {
+        let mut log = ChangeLog::new();
+        for i in 1..=50u32 {
+            if i == 37 {
+                log.record(ChangeEntry::field_edit_creating_patch(
+                    "Inlet BC (wing)",
+                    "15 m/s",
+                    "20 m/s",
+                    "farfield",
+                ));
+            } else if i == 41 {
+                log.record(ChangeEntry::field_edit_referencing_patch(
+                    "Outlet BC (farfield)",
+                    "0 Pa",
+                    "101325 Pa",
+                    "farfield",
+                ));
+            } else {
+                log.record(ChangeEntry::field_edit(
+                    format!("field_{i}"),
+                    format!("old_{i}"),
+                    format!("new_{i}"),
+                ));
+            }
+        }
+
+        let conflict = log.suppress(37).expect_err("#41 depends on #37");
+        assert_eq!(conflict.suppressed_id, 37);
+        assert_eq!(conflict.dependent_ids, vec![41]);
+        assert!(!log.is_suppressed(37), "suppression must not proceed");
+    }
+
+    fn fifty_with_dependency_37_41() -> ChangeLog {
+        let mut log = ChangeLog::new();
+        for i in 1..=50u32 {
+            if i == 37 {
+                log.record(ChangeEntry::field_edit_creating_patch(
+                    "Inlet BC (wing)",
+                    "15 m/s",
+                    "20 m/s",
+                    "farfield",
+                ));
+            } else if i == 41 {
+                log.record(ChangeEntry::field_edit_referencing_patch(
+                    "Outlet BC (farfield)",
+                    "0 Pa",
+                    "101325 Pa",
+                    "farfield",
+                ));
+            } else {
+                log.record(ChangeEntry::field_edit(
+                    format!("field_{i}"),
+                    format!("old_{i}"),
+                    format!("new_{i}"),
+                ));
+            }
+        }
+        log
+    }
+
+    /// TOR-06-yOALijI: resolving the dependency-conflict dialog for change #37 suppresses it
+    /// and updates change #41 consistently with the resolution.
+    #[test]
+    fn test_tor_06_yo_al_ij_i_resolve_and_suppress_updates_dependent_consistently() {
+        let mut log = fifty_with_dependency_37_41();
+        log.resolve_and_suppress(37);
+
+        assert!(log.is_suppressed(37));
+        assert_eq!(
+            log.effective_patch_referenced(41),
+            None,
+            "#41's reference to the now-suppressed #37 must be cleared"
+        );
+        // Re-checking is now safe: #41 is no longer a dependent of #37.
+        assert!(log.dependents_of(37).is_empty());
+    }
+
+    /// TOR-06-gIrS165: the suppression itself is recorded as a new change-history entry.
+    #[test]
+    fn test_tor_06_g_ir_s165_suppression_recorded_as_new_entry() {
+        let mut log = fifty_entries_no_dependency();
+        let len_before = log.len();
+        log.suppress(37).unwrap();
+
+        assert_eq!(log.len(), len_before + 1, "one new entry appended");
+        let new_entry = log.entries().last().unwrap();
+        assert_eq!(new_entry.kind, "suppression");
+        assert_eq!(new_entry.suppresses, Some(37));
+        assert!(new_entry.description.contains("#37"));
+    }
+
+    #[test]
+    fn test_persist_from_appends_only_new_entries() {
+        let dir = unique_dir("persist");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = fifty_entries_no_dependency();
+        log.persist_from(&dir, "demo", 0).unwrap();
+        let start = log.len();
+        log.suppress(37).unwrap();
+        log.persist_from(&dir, "demo", start).unwrap();
+
+        let reloaded = ChangeLog::load(&dir, "demo").unwrap();
+        assert_eq!(reloaded.len(), 51);
+        assert!(reloaded.is_suppressed(37));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
