@@ -199,6 +199,8 @@ impl ProjectState {
             return Err("patches are recorded but no mesh was imported".to_string());
         }
 
+        self.mesh.mesh_settings.validate()?;
+
         for rb in &self.geometry.refinement_boxes {
             if rb
                 .center
@@ -645,6 +647,19 @@ pub(crate) mod tests {
     fn test_validate_rejects_foreign_history_file_reference() {
         let mut state = non_trivial_state();
         state.history_files.as_mut().unwrap().run_history = "../../elsewhere.json".to_string();
+        assert!(state.validate().is_err());
+    }
+
+    /// Security: a hand-edited refinement level (huge, or min above max) is rejected before it
+    /// can reach snappyHexMeshDict or overflow the Suggested Fix's level + 1.
+    #[test]
+    fn test_validate_rejects_out_of_range_mesh_settings() {
+        let mut state = non_trivial_state();
+        state.mesh.mesh_settings.surface_level_max = u32::MAX;
+        assert!(state.validate().is_err());
+        let mut state = non_trivial_state();
+        state.mesh.mesh_settings.surface_level_min = 3;
+        state.mesh.mesh_settings.surface_level_max = 1;
         assert!(state.validate().is_err());
     }
 
