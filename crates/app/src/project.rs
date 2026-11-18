@@ -1,8 +1,7 @@
-//! Minimal project-file creation. TOR-01-SSU1p1F.
+//! Project-file creation. TOR-01-SSU1p1F.
 //!
-//! This is a plain write, not yet atomic or autosaved — that machinery
-//! (`crates/project-store/`) is Epic l44GpCB's (Reliability). This epic's anchor only needs a
-//! project file to exist after "Create"; l44GpCB wraps this with atomicity and autosave later.
+//! The file is written crash-atomically (`project_store::atomic_write`, TOR-08-4IgNFBl); every
+//! later save of the full `ProjectState` goes through the same write path.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -83,7 +82,7 @@ pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> 
     let path = dir.join(format!("{name}.stokesfoam.json"));
     let json = serde_json::to_string_pretty(&project)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&path, json)?;
+    project_store::atomic_write::atomic_write(&path, json.as_bytes())?;
     Ok(path)
 }
 

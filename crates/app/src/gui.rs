@@ -1,7 +1,13 @@
 //! The application shell: window chrome, native menu bar, workflow bar, docking layout, and
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
+//!
+//! Reliability (Epic l44GpCB): every edit is detected once per frame from a cheap fingerprint
+//! of the project state, pushed onto the undo stack, and saved; a 30-second autosave writes
+//! rotating recovery segments. Both kinds of save are handed to one background writer thread,
+//! so the UI thread never serializes or writes a project file. An unclean shutdown is detected
+//! on relaunch and offered for recovery in a modal dialog drawn over whichever tab is active.
 
-use crate::project_state::ProjectState;
+use crate::project_state::{run_history_file_name, ProjectState, Screens, ScreensMut};
 use crate::screens::case_setup_wizard::CaseSetupWizard;
 use crate::screens::geometry_workspace::{
     new_project_open_button_id, GeometryWorkspace, RecoverChoice, ScreenState, MIN_WINDOW_SIZE,
@@ -18,19 +24,40 @@ use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::ErrorBanner;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
-use muda::{accelerator::Accelerator, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use muda::accelerator::{Accelerator, Code, Modifiers};
+use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use project_store::autosave::{BackgroundWriter, WriteTarget};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Desktop conventions: File > Open Project… and its standard Windows shortcut.
+const OPEN_PROJECT_MENU_TEXT: &str = "Open Project…";
+const OPEN_PROJECT_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyO);
+
+/// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
+/// `update()` routes via `muda::MenuEvent`.
+struct NativeMenu {
+    menu: Menu,
+    about_id: muda::MenuId,
+    open_project_id: muda::MenuId,
+}
+
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
-/// accelerators — `egui` alone has no OS menu bar, hence `muda`. Returns the menu plus the
-/// custom "About" item's id, so `update()` can route its click (muda delivers custom-item
-/// clicks via `MenuEvent`; predefined items like Undo are OS-handled and never need routing).
-fn build_native_menu() -> (Menu, MenuItem) {
+/// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Undo are
+/// OS-handled and never need routing.
+fn build_native_menu() -> NativeMenu {
     let menu = Menu::new();
 
     let file_menu = Submenu::new("File", true);
+    let (modifiers, code) = OPEN_PROJECT_ACCELERATOR;
+    let open_project_item = MenuItem::new(
+        OPEN_PROJECT_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(modifiers), code)),
+    );
+    let _ = file_menu.append(&open_project_item);
+    let _ = file_menu.append(&PredefinedMenuItem::separator());
     let _ = file_menu.append(&PredefinedMenuItem::close_window(Some("Close")));
     let _ = file_menu.append(&PredefinedMenuItem::quit(Some("Quit")));
 
@@ -58,7 +85,18 @@ fn build_native_menu() -> (Menu, MenuItem) {
     let _ = menu.append(&window_menu);
     let _ = menu.append(&help_menu);
 
-    (menu, about_item)
+    NativeMenu {
+        menu,
+        about_id: about_item.id().clone(),
+        open_project_id: open_project_item.id().clone(),
+    }
+}
+
+/// Desktop conventions: Ctrl+O opens a project. `muda` only displays the accelerator — winit's
+/// message loop does not translate menu accelerators — so the shortcut itself is read from
+/// egui's input, the same way Ctrl+Z is.
+fn open_project_shortcut_pressed(input: &egui::InputState) -> bool {
+    input.key_pressed(egui::Key::O) && input.modifiers.command && !input.modifiers.shift
 }
 
 const WORKFLOW_TABS: [&str; 6] = [
@@ -78,13 +116,17 @@ struct PersistedState {
     window_size: Option<(f32, f32)>,
     maximized: bool,
     active_tab: usize,
-    /// TOR-08-9pSr1Ek: the project directory/name open at last exit — relaunch checks this
-    /// path's lock file to tell a clean shutdown from an unclean one.
+    /// TOR-08-9pSr1Ek / TOR-08-YN7t1Kz: the project directory/name open at last exit —
+    /// relaunch reopens it, or (if its lock file is still present) offers to recover it.
     last_project_dir: Option<PathBuf>,
     last_project_name: Option<String>,
 }
 
 const STORAGE_KEY: &str = "stokesfoam-window-state";
+
+fn project_file_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.stokesfoam.json"))
+}
 
 struct StokesFoamApp {
     mode: Mode,
@@ -101,22 +143,33 @@ struct StokesFoamApp {
     viewport: MeshViewport,
     post_viewport: MeshViewport,
     show_about: bool,
-    /// TOR-08-DCa18VD: the real undo/redo stack, replacing the walking skeleton's demo
-    /// `UndoableAction` enum — every state-changing action pushes a `ProjectState` snapshot.
+    /// TOR-08-DCa18VD: the real undo/redo stack — every state-changing action pushes a
+    /// `ProjectState` snapshot.
     undo: project_store::undo::UndoStack<ProjectState>,
+    /// The project state as of the last detected edit, and its fingerprint — per-frame edit
+    /// detection compares fingerprints only, and clones the state only when it changed.
+    last_snapshot: ProjectState,
+    last_fingerprint: u64,
     reduced_motion: bool,
     /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: the open project's directory/name (the dir doubles as
     /// where the lock file, recovery segments, and `<name>.stokesfoam.json` all live), and when
     /// autosave last ran.
     open_project_dir: Option<PathBuf>,
     open_project_name: Option<String>,
+    /// TOR-08-9pSr1Ek: the project an unclean shutdown left behind, while the "Recover
+    /// Project?" dialog decides its fate. Nothing is saved or autosaved meanwhile.
+    pending_recovery: Option<(PathBuf, String)>,
     last_autosave: Instant,
     recovery_generation: project_store::autosave::Generation,
+    /// TOR-08-EV9wIAO: the one thread every project save and autosave is written on.
+    writer: BackgroundWriter,
+    /// TOR-08-LkkHBWw: what recovery could not restore, and what to do next.
     recovery_banner: Option<ErrorBanner>,
-    _instance_guard: single_instance::InstanceGuard,
-    native_menu: Menu,
+    /// A failed open/save/autosave/lock: the problem and the next action.
+    project_banner: Option<ErrorBanner>,
+    _instance_guard: Option<single_instance::InstanceGuard>,
+    native_menu: NativeMenu,
     native_menu_attached: bool,
-    about_menu_item_id: muda::MenuId,
     dock_state: DockState<String>,
     /// TOR-01-vMMxqON: the window's live size/position/maximized state, read from
     /// `egui`'s `ViewportInfo` each frame — `save()` persists these, not placeholders.
@@ -181,38 +234,48 @@ impl StokesFoamApp {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        let (native_menu, about_item) = build_native_menu();
-
-        // TOR-08-9pSr1Ek: the last project's lock file is still present only if the previous
-        // run never reached a clean `on_exit` (force-kill, crash, power cut) — show the real
-        // "Recover Project?" dialog, wired for the first time (the walking skeleton only ever
-        // built it as a demo nothing triggered).
-        let mut recover_dialog_open = false;
-        let mut open_project_dir = None;
-        let mut open_project_name = None;
-        if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
-        {
-            let project_path = dir.join(format!("{name}.stokesfoam.json"));
-            if project_store::lock::was_unclean_shutdown(&project_path) {
-                recover_dialog_open = true;
-            }
-            open_project_dir = Some(dir.clone());
-            open_project_name = Some(name.clone());
-        }
-
-        let geometry = GeometryWorkspace {
-            recover_dialog_open,
-            recover_needs_initial_focus: true,
-            ..GeometryWorkspace::default()
-        };
-
-        Self {
+        Self::from_persisted(
+            persisted,
             mode,
-            active_tab: persisted.active_tab,
+            detect_reduced_motion(),
+            Some(instance_guard),
+        )
+    }
+
+    /// Builds the app exactly as a launch does from the state the previous run persisted —
+    /// what `new` calls, and what relaunch tests construct directly.
+    ///
+    /// TOR-08-9pSr1Ek: if the last project's lock file is still present, the previous run never
+    /// reached a clean `on_exit` (force-kill, crash, power cut), so the "Recover Project?"
+    /// dialog opens and nothing is loaded or saved until the user chooses. TOR-08-YN7t1Kz:
+    /// otherwise the last project is loaded and its lock re-taken — restoring only its name
+    /// without loading it would let the first edit overwrite the file with an empty project.
+    fn from_persisted(
+        persisted: PersistedState,
+        mode: Mode,
+        reduced_motion: bool,
+        instance_guard: Option<single_instance::InstanceGuard>,
+    ) -> Self {
+        let geometry = GeometryWorkspace::default();
+        let mesh = MeshWorkspace::default();
+        let case_setup = CaseSetupWizard::default();
+        let run_monitoring = RunMonitoring::default();
+        let last_snapshot = ProjectState::capture(Screens {
+            geometry: &geometry,
+            mesh: &mesh,
+            case_setup: &case_setup,
+            run: &run_monitoring,
+        });
+        let writer = BackgroundWriter::new()
+            .expect("could not start the project writer thread (the OS refused a new thread)");
+
+        let mut app = Self {
+            mode,
+            active_tab: persisted.active_tab.min(WORKFLOW_TABS.len() - 1),
             geometry,
-            mesh: MeshWorkspace::default(),
-            case_setup: CaseSetupWizard::default(),
-            run_monitoring: RunMonitoring::default(),
+            mesh,
+            case_setup,
+            run_monitoring,
             post_processing: PostProcessing::default(),
             history_trust: HistoryTrust::default(),
             history_trust_opened: false,
@@ -220,21 +283,54 @@ impl StokesFoamApp {
             post_viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
-            reduced_motion: detect_reduced_motion(),
-            open_project_dir,
-            open_project_name,
+            last_snapshot,
+            last_fingerprint: 0,
+            reduced_motion,
+            open_project_dir: None,
+            open_project_name: None,
+            pending_recovery: None,
             last_autosave: Instant::now(),
             recovery_generation: project_store::autosave::Generation::A,
+            writer,
             recovery_banner: None,
+            project_banner: None,
             _instance_guard: instance_guard,
-            native_menu,
+            native_menu: build_native_menu(),
             native_menu_attached: false,
-            about_menu_item_id: about_item.id().clone(),
             dock_state: default_dock_layout(),
             window_pos: persisted.window_pos,
             window_size: persisted.window_size,
             maximized: persisted.maximized,
-            pending_restore: Some(persisted),
+            pending_restore: None,
+        };
+        app.last_fingerprint = app.fingerprint();
+
+        if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
+        {
+            if crate::project::name_problem(name).is_none() {
+                if project_store::lock::was_unclean_shutdown(&project_file_path(dir, name)) {
+                    tracing::warn!("unclean shutdown detected; offering recovery");
+                    app.pending_recovery = Some((dir.clone(), name.clone()));
+                    app.geometry.recover_dialog_open = true;
+                    app.geometry.recover_needs_initial_focus = true;
+                } else if let Err(banner) = app.load_project(dir, name) {
+                    app.project_banner = Some(banner);
+                }
+            }
+        }
+        app.pending_restore = Some(persisted);
+        app
+    }
+
+    /// The state `save()` persists.
+    fn persisted_state(&self) -> PersistedState {
+        PersistedState {
+            window_pos: self.window_pos,
+            window_size: self.window_size,
+            maximized: self.maximized,
+            active_tab: self.active_tab,
+            last_project_dir: self.open_project_dir.clone(),
+            last_project_name: self.open_project_name.clone(),
         }
     }
 
@@ -268,7 +364,7 @@ impl StokesFoamApp {
         if let Ok(handle) = frame.window_handle() {
             if let RawWindowHandle::Win32(win32) = handle.as_raw() {
                 let hwnd: isize = win32.hwnd.into();
-                let _ = self.native_menu.init_for_hwnd(hwnd);
+                let _ = self.native_menu.menu.init_for_hwnd(hwnd);
                 self.native_menu_attached = true;
             }
         }
@@ -279,47 +375,108 @@ impl StokesFoamApp {
         self.native_menu_attached = true;
     }
 
-    /// TOR-08-DCa18VD: the live state both screens currently show, as a single comparable,
-    /// restorable snapshot.
-    fn current_project_state(&self) -> ProjectState {
-        ProjectState::capture(&self.geometry, &self.mesh)
+    fn screens(&self) -> Screens<'_> {
+        Screens {
+            geometry: &self.geometry,
+            mesh: &self.mesh,
+            case_setup: &self.case_setup,
+            run: &self.run_monitoring,
+        }
     }
 
-    /// Generic edit-detection: captures the state before `render`, runs it, and — if anything
-    /// actually changed — pushes the *pre*-edit snapshot onto the undo stack. This covers every
-    /// mutating action on either screen (patch naming, domain/refinement edits, a completed mesh
-    /// run, an override, …) with no per-action special-casing, since every one of them is
-    /// reflected in `ProjectState`.
+    fn apply_state(&mut self, state: &ProjectState) {
+        state.apply(ScreensMut {
+            geometry: &mut self.geometry,
+            mesh: &mut self.mesh,
+            case_setup: &mut self.case_setup,
+            run: &mut self.run_monitoring,
+        });
+    }
+
+    /// TOR-08-DCa18VD: the live state every screen currently shows, as a single comparable,
+    /// restorable snapshot.
+    fn current_project_state(&self) -> ProjectState {
+        ProjectState::capture(self.screens())
+    }
+
+    fn fingerprint(&self) -> u64 {
+        crate::project_state::fingerprint(self.screens())
+    }
+
+    /// TOR-08-YN7t1Kz: the project state plus its change history and run history, as the
+    /// open project's own files hold them.
+    #[cfg(test)]
+    fn full_project_state(&self) -> crate::project_state::FullProjectState {
+        let change_history = match (&self.open_project_dir, &self.open_project_name) {
+            (Some(dir), Some(name)) => change_history::ChangeLog::load(dir, name)
+                .map(|log| log.entries().to_vec())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        crate::project_state::FullProjectState {
+            state: self.current_project_state(),
+            change_history,
+            run_history: self.run_monitoring.history.clone(),
+        }
+    }
+
+    /// Re-baselines edit detection on the current state — after a change that must not itself
+    /// count as an edit (undo/redo, project load, recovery).
+    fn resync_snapshot(&mut self) {
+        self.last_snapshot = self.current_project_state();
+        self.last_fingerprint = self.fingerprint();
+    }
+
+    /// Generic edit-detection: runs `render`, then — if the state's fingerprint changed since
+    /// the last detected edit — pushes the *pre*-edit snapshot onto the undo stack and saves
+    /// the new state. This covers every mutating action on every screen (patch naming,
+    /// domain/refinement edits, a completed mesh run, an override, a case-setup field, …) with
+    /// no per-action special-casing, since every one of them is reflected in `ProjectState`.
+    /// A frame with no edit costs one fingerprint, never a clone of the project.
     fn with_undo_snapshot(&mut self, render: impl FnOnce(&mut Self)) {
-        let before = self.current_project_state();
         render(self);
+        let fingerprint = self.fingerprint();
+        if fingerprint == self.last_fingerprint {
+            return;
+        }
         let after = self.current_project_state();
-        if after != before {
-            self.undo.push(before);
-            // TOR-08-YN7t1Kz: every edit that changes the project's state also saves it
-            // atomically — not just autosave's 30-second tick — so a deliberate Save-on-edit
-            // and a crash recovery never disagree about "the last edit."
-            if let (Some(dir), Some(name)) = (
-                self.open_project_dir.clone(),
-                self.open_project_name.clone(),
-            ) {
-                let path = dir.join(format!("{name}.stokesfoam.json"));
-                let _ = project_store::atomic_write::save_json(&path, &after);
-            }
+        let before = std::mem::replace(&mut self.last_snapshot, after.clone());
+        self.last_fingerprint = fingerprint;
+        self.undo.push(before);
+        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick.
+        self.save_project_file(after);
+    }
+
+    /// Queues an atomic save of `state` to the open project's file on the background writer.
+    /// A no-op with no project open (or while a recovery decision is pending).
+    fn save_project_file(&mut self, state: ProjectState) {
+        if self.pending_recovery.is_some() {
+            return;
+        }
+        if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
+            self.writer.save(
+                WriteTarget::ProjectFile,
+                project_file_path(dir, name),
+                state,
+            );
         }
     }
 
     fn do_undo(&mut self) {
         let current = self.current_project_state();
         if let Some(previous) = self.undo.undo(current) {
-            previous.apply(&mut self.geometry, &mut self.mesh);
+            self.apply_state(&previous);
+            self.resync_snapshot();
+            self.save_project_file(previous);
         }
     }
 
     fn do_redo(&mut self) {
         let current = self.current_project_state();
         if let Some(next) = self.undo.redo(current) {
-            next.apply(&mut self.geometry, &mut self.mesh);
+            self.apply_state(&next);
+            self.resync_snapshot();
+            self.save_project_file(next);
         }
     }
 
@@ -327,44 +484,154 @@ impl StokesFoamApp {
         self.geometry.new_project_dialog_open = true;
     }
 
-    /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: registers `dir`/`name` as the open project (so autosave
-    /// and the next launch's crash check know where to look) and acquires its lock file.
+    /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: registers `dir`/`name` as the open project (so saves,
+    /// autosave, and the next launch's crash check know where to look), acquires its lock file,
+    /// and loads its Run History.
     fn open_project(&mut self, dir: PathBuf, name: String) {
-        let project_path = dir.join(format!("{name}.stokesfoam.json"));
-        let _ = project_store::lock::acquire_lock(&project_path);
+        if let (Some(old_dir), Some(old_name)) = (&self.open_project_dir, &self.open_project_name) {
+            if (old_dir, old_name) != (&dir, &name) {
+                self.writer.flush();
+                project_store::lock::release_lock(&project_file_path(old_dir, old_name));
+            }
+        }
+        if let Err(e) = project_store::lock::acquire_lock(&project_file_path(&dir, &name)) {
+            tracing::error!("project lock could not be written: {e}");
+            self.project_banner = Some(ErrorBanner::new(
+                format!(
+                    "Crash protection is off for this project: its lock file could not be \
+                     written ({e})."
+                ),
+                "Check the project folder is writable, then reopen the project.",
+                "Dismiss",
+            ));
+        }
+        if let Err(problem) = self
+            .run_monitoring
+            .load_history(dir.join(run_history_file_name(&name)))
+        {
+            tracing::error!("run history could not be loaded: {problem}");
+            self.project_banner = Some(ErrorBanner::new(
+                format!("The project opened, but {problem}."),
+                "Close other programs using the project folder, then reopen the project.",
+                "Dismiss",
+            ));
+        }
         self.open_project_dir = Some(dir);
         self.open_project_name = Some(name);
         self.last_autosave = Instant::now();
+        self.recovery_generation = project_store::autosave::Generation::A;
         // A new/switched project has its own history file — re-open it next time the tab shows.
         self.history_trust_opened = false;
     }
 
-    /// TOR-08-EV9wIAO: writes the current state to one of the two rotating recovery-segment
-    /// files when 30 seconds have elapsed — called once a frame; a no-op with no project open or
-    /// before the interval elapses, so it never interrupts the user.
-    fn maybe_autosave(&mut self) {
-        let (Some(dir), Some(name)) = (
-            self.open_project_dir.clone(),
-            self.open_project_name.clone(),
-        ) else {
+    /// TOR-08-YN7t1Kz: loads `<dir>/<name>.stokesfoam.json`, validates it, restores every
+    /// screen from it, and opens the project. On failure nothing is changed and the returned
+    /// banner names the problem and the next action.
+    fn load_project(&mut self, dir: &Path, name: &str) -> Result<(), ErrorBanner> {
+        let path = project_file_path(dir, name);
+        let state = match project_store::autosave::load_stamped::<ProjectState>(&path) {
+            Ok((state, _)) => state,
+            Err(e) => {
+                tracing::error!("project file could not be read: {e}");
+                return Err(ErrorBanner::new(
+                    format!("Could not open project '{name}': its project file could not be read ({e})."),
+                    "Use File > Open Project… to choose the project file.",
+                    "Dismiss",
+                ));
+            }
+        };
+        // An opened project file is untrusted input (hand-edited or crafted) — validate before
+        // `apply` indexes into its mesh/patches or writes its patch names into a generated
+        // OpenFOAM dict (`meshing::case_writer`).
+        if let Err(problem) = state.validate() {
+            tracing::error!("project file rejected: {problem}");
+            return Err(ErrorBanner::new(
+                format!("Could not open project '{name}': the file is invalid — {problem}."),
+                "Use File > Open Project… to choose a different file.",
+                "Dismiss",
+            ));
+        }
+        self.apply_state(&state);
+        self.open_project(dir.to_path_buf(), name.to_string());
+        self.undo = project_store::undo::UndoStack::new();
+        self.resync_snapshot();
+        tracing::info!("project opened");
+        Ok(())
+    }
+
+    /// Opens a project file the user picked (File > Open Project…, Ctrl+O, or the button).
+    fn open_project_file(&mut self, path: &Path) {
+        let parsed = path.parent().zip(
+            path.file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|f| f.strip_suffix(".stokesfoam.json")),
+        );
+        let result = match parsed {
+            Some((dir, name)) => {
+                let (dir, name) = (dir.to_path_buf(), name.to_string());
+                self.load_project(&dir, &name)
+            }
+            None => Err(ErrorBanner::new(
+                "Could not open this file: it is not a StokesFOAM project file.",
+                "Choose a file whose name ends in .stokesfoam.json.",
+                "Dismiss",
+            )),
+        };
+        self.project_banner = result.err();
+    }
+
+    /// TOR-08-EV9wIAO: hands the current state to the background writer for one of the two
+    /// rotating recovery segments once 30 seconds have elapsed since the last autosave —
+    /// called once a frame with the frame's clock; a no-op with no project open, before the
+    /// interval elapses, or while the "Recover Project?" dialog is deciding what the project's
+    /// state even is (TOR-08-jXiRL4l: autosaving then would overwrite the recoverable state
+    /// with an empty one). Only a snapshot is taken here; serializing and writing happen on
+    /// the writer thread, so the frame never waits on the disk.
+    fn maybe_autosave_at(&mut self, now: Instant) {
+        if self.pending_recovery.is_some() || self.geometry.recover_dialog_open {
+            return;
+        }
+        let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
             return;
         };
-        let now = Instant::now();
         if !project_store::autosave::should_autosave(self.last_autosave, now) {
             return;
         }
         self.last_autosave = now;
         let state = self.current_project_state();
         // Writes only the current generation, then flips — the other generation keeps last
-        // tick's state, which is exactly the older-but-valid fallback TOR-08-LkkHBWw's recovery
-        // needs if this tick's write is itself the corrupted one.
-        let _ = project_store::autosave::write_recovery_segment(
-            &dir,
-            &name,
-            &state,
-            self.recovery_generation,
-        );
+        // tick's state, the older-but-valid fallback TOR-08-LkkHBWw's recovery needs if this
+        // tick's write is itself the damaged one.
+        self.writer
+            .write_recovery_segment(dir, name, state, self.recovery_generation);
         self.recovery_generation = self.recovery_generation.next();
+    }
+
+    /// Surfaces failed background writes: logged (no paths) and shown on the project banner.
+    fn report_write_failures(&mut self) {
+        for report in self.writer.drain_reports() {
+            let Some(error) = report.error else {
+                continue;
+            };
+            let what = match report.target {
+                WriteTarget::ProjectFile => "The project could not be saved",
+                WriteTarget::RecoverySegment => "The autosave could not be written",
+            };
+            tracing::error!("{what}: {error}");
+            self.project_banner = Some(ErrorBanner::new(
+                format!("{what}: {error}."),
+                "Check the project folder is writable and the disk is not full; your next edit \
+                 will save again.",
+                "Dismiss",
+            ));
+        }
+    }
+
+    /// Keyboard & focus: any modal dialog open disables every other control.
+    fn any_modal_open(&self) -> bool {
+        self.mesh.modal_open()
+            || self.geometry.recover_dialog_open
+            || self.run_monitoring.modal_open()
     }
 
     fn window_title(&self) -> String {
@@ -382,15 +649,200 @@ impl StokesFoamApp {
             _ => true,
         }
     }
+
+    /// One frame of the whole window — everything `update()` does once the native menu is
+    /// attached, so tests drive exactly this with synthetic input.
+    fn ui_frame(
+        &mut self,
+        ctx: &egui::Context,
+        wgpu_render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        self.apply_pending_restore(ctx);
+
+        // TOR-01-vMMxqON: track the window's live size/position/maximized state every frame
+        // so `save()` has real values to persist.
+        ctx.input(|i| {
+            let viewport = i.viewport();
+            if let Some(outer_rect) = viewport.outer_rect {
+                self.window_pos = Some((outer_rect.min.x, outer_rect.min.y));
+                self.window_size = Some((outer_rect.width(), outer_rect.height()));
+            }
+            if let Some(maximized) = viewport.maximized {
+                self.maximized = maximized;
+            }
+        });
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+
+        let modal_open = self.any_modal_open();
+        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
+            if event.id == self.native_menu.about_id {
+                self.show_about = true;
+            } else if event.id == self.native_menu.open_project_id && !modal_open {
+                self.open_existing_project();
+            }
+        }
+
+        apply_reduced_motion(ctx, self.reduced_motion);
+
+        if !modal_open {
+            let (undo, redo, open) = ctx.input(|i| {
+                let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
+                (
+                    z && !i.modifiers.shift,
+                    z && i.modifiers.shift,
+                    open_project_shortcut_pressed(i),
+                )
+            });
+            if undo {
+                self.do_undo();
+            }
+            if redo {
+                self.do_redo();
+            }
+            if open {
+                self.open_existing_project();
+            }
+        }
+
+        self.report_write_failures();
+        self.maybe_autosave_at(Instant::now());
+
+        // Keyboard & focus: a modal dialog disables every other control so Tab can only move
+        // between the dialog's own controls.
+        let modal_open = self.any_modal_open();
+        egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
+            // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
+            // drop to a second line at the 1024px minimum width instead of clipping.
+            ui.add_enabled_ui(!modal_open, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
+                    // has exactly one `ui.heading`, rendered in the central panel below.
+                    ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
+                    ui.separator();
+                    for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
+                        let selected = self.active_tab == i;
+                        let enabled = self.tab_enabled(i);
+                        if ui
+                            .add_enabled(enabled, egui::SelectableLabel::new(selected, *tab))
+                            .clicked()
+                            && enabled
+                        {
+                            self.active_tab = i;
+                        }
+                    }
+                    if ui
+                        .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
+                        .clicked()
+                    {
+                        self.show_about = true;
+                    }
+                })
+            });
+        });
+
+        // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
+        if self.recovery_banner.is_some() || self.project_banner.is_some() {
+            egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    if let Some(banner) = self.recovery_banner.clone() {
+                        if ui
+                            .push_id("recovery_banner", |ui| banner.ui(ui))
+                            .inner
+                            .clicked()
+                        {
+                            self.recovery_banner = None;
+                        }
+                    }
+                    if let Some(banner) = self.project_banner.clone() {
+                        if ui
+                            .push_id("project_banner", |ui| banner.ui(ui))
+                            .inner
+                            .clicked()
+                        {
+                            self.project_banner = None;
+                        }
+                    }
+                });
+            });
+        }
+
+        // TOR-08-DCa18VD: a single generic hook catches every mutating action on every screen
+        // without per-action special-casing — see `with_undo_snapshot`.
+        let active_tab = self.active_tab;
+        self.with_undo_snapshot(|app| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Keyboard & focus: while a modal dialog is open, nothing behind it can take
+                // focus or clicks.
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    ui.heading(page_heading_for_tab(active_tab));
+                    if active_tab == 0 {
+                        let mut dock_state =
+                            std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
+                        DockArea::new(&mut dock_state)
+                            .show_inside(ui, &mut GeometryDockViewer { app });
+                        app.dock_state = dock_state;
+                        return;
+                    }
+                    // Layout floor: every other tab's body scrolls instead of clipping at the
+                    // 1024x768 minimum window size.
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if active_tab == 1 {
+                                app.render_mesh_workspace(ui, wgpu_render_state);
+                            } else if active_tab == 2 {
+                                app.render_case_setup_wizard(ui);
+                            } else if active_tab == 3 {
+                                app.render_run_monitoring(ui);
+                            } else if active_tab == 4 {
+                                app.render_post_processing(ui, wgpu_render_state);
+                            } else if active_tab == 5 {
+                                app.render_history_trust(ui);
+                            } else {
+                                ui.label("This workflow area is built by a later epic.");
+                            }
+                        });
+                });
+            });
+            if active_tab == 1 {
+                let (dir, name) = app.project_dir_and_name();
+                app.mesh.render_override_dialog(ctx, &dir, &name);
+            }
+            app.run_monitoring.render_delete_confirm(ctx);
+        });
+
+        // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
+        self.geometry.render_recover_modal(ctx);
+        if let Some(choice) = self.geometry.recover_result.take() {
+            self.handle_recover_result(choice);
+        }
+
+        if self.show_about {
+            egui::Window::new("About StokesFOAM")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(about_dialog_version_text());
+                    ui.label(format!("Theme: {:?} (follows system)", self.mode));
+                    if ui.button("Close").clicked() {
+                        self.show_about = false;
+                    }
+                });
+        }
+    }
 }
 
-/// TOR-01-x9cOO3y: the window title (and the matching single H1) for a given workflow-bar tab
-/// index. Pulled out as a free function so it's testable with no `eframe` window required.
 /// TOR-01-3pa5mhK: the filter used on the native "Import Geometry…" file dialog. Pulled out
 /// as a pure function so the filter configuration is testable without opening a real dialog
 /// (which would block waiting on a human).
 fn geometry_import_filter() -> (&'static str, &'static [&'static str]) {
     ("Geometry", &["stl", "step", "stp"])
+}
+
+/// Desktop conventions: the native "Open Project…" dialog's filter.
+fn project_open_filter() -> (&'static str, &'static [&'static str]) {
+    ("StokesFOAM project", &["json"])
 }
 
 /// TOR-04-5XAwmFI: `log_path` is read back from a persisted Run History JSON file on disk — a
@@ -426,6 +878,7 @@ fn page_heading_for_tab(tab: usize) -> &'static str {
     }
 }
 
+/// TOR-01-x9cOO3y: the window title for a given workflow-bar tab index.
 fn window_title_for_tab(tab: usize) -> String {
     format!("StokesFOAM — {}", page_heading_for_tab(tab))
 }
@@ -491,170 +944,36 @@ extern "system" {
 }
 
 impl eframe::App for StokesFoamApp {
-    /// Keyboard & focus: while the Mesh Workspace's modal Override dialog is open, Tab is
-    /// handled by the dialog itself so focus can never leave it.
+    /// Keyboard & focus: while a modal dialog is open, Tab is handled by the dialog itself so
+    /// focus can never leave it.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.mesh.filter_modal_input(raw_input);
+        self.geometry.filter_recover_modal_input(raw_input);
+        self.run_monitoring.filter_modal_input(raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // TOR-01-vMMxqON: persist the live values `update()` tracked from the real viewport
         // each frame — not placeholders.
-        let persisted = PersistedState {
-            window_pos: self.window_pos,
-            window_size: self.window_size,
-            maximized: self.maximized,
-            active_tab: self.active_tab,
-            last_project_dir: self.open_project_dir.clone(),
-            last_project_name: self.open_project_name.clone(),
-        };
-        if let Ok(json) = serde_json::to_string(&persisted) {
+        if let Ok(json) = serde_json::to_string(&self.persisted_state()) {
             storage.set_string(STORAGE_KEY, json);
         }
     }
 
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
-    /// removing the lock file here, rather than on open, is exactly what lets the *next* launch
-    /// tell a clean exit apart from an unclean one.
+    /// every queued save is finished first, then the lock file is removed: exactly what lets
+    /// the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.writer.flush();
         if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
-            let project_path = dir.join(format!("{name}.stokesfoam.json"));
-            project_store::lock::release_lock(&project_path);
+            project_store::lock::release_lock(&project_file_path(dir, name));
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.attach_native_menu_if_needed(frame);
-        self.apply_pending_restore(ctx);
-
-        // TOR-01-vMMxqON: track the window's live size/position/maximized state every frame
-        // so `save()` has real values to persist.
-        ctx.input(|i| {
-            let viewport = i.viewport();
-            if let Some(outer_rect) = viewport.outer_rect {
-                self.window_pos = Some((outer_rect.min.x, outer_rect.min.y));
-                self.window_size = Some((outer_rect.width(), outer_rect.height()));
-            }
-            if let Some(maximized) = viewport.maximized {
-                self.maximized = maximized;
-            }
-        });
-
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
-
-        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-            if event.id == self.about_menu_item_id {
-                self.show_about = true;
-            }
-        }
-
-        apply_reduced_motion(ctx, self.reduced_motion);
-
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Z) && i.modifiers.command {
-                if i.modifiers.shift {
-                    self.do_redo();
-                } else {
-                    self.do_undo();
-                }
-            }
-        });
-
-        self.maybe_autosave();
-
-        // Keyboard & focus: a modal dialog (the Mesh Workspace's Override dialog) disables
-        // every other control so Tab can only move between the dialog's own controls.
-        let modal_open = self.mesh.modal_open();
-        egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
-            // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
-            // drop to a second line at the 1024px minimum width instead of clipping — a fixed
-            // single-line `horizontal` layout does not fit "History & Trust" plus the version
-            // button at that width.
-            ui.add_enabled_ui(!modal_open, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
-                    // has exactly one `ui.heading`, rendered in the central panel below.
-                    ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
-                    ui.separator();
-                    for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
-                        let selected = self.active_tab == i;
-                        let enabled = self.tab_enabled(i);
-                        if ui
-                            .add_enabled(enabled, egui::SelectableLabel::new(selected, *tab))
-                            .clicked()
-                            && enabled
-                        {
-                            self.active_tab = i;
-                        }
-                    }
-                    if ui
-                        .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
-                        .clicked()
-                    {
-                        self.show_about = true;
-                    }
-                })
-            });
-        });
-
-        // TOR-08-DCa18VD: a single generic hook catches every mutating action on either screen
-        // (patch naming, domain/refinement edits, a completed mesh run, an override, …) without
-        // per-action special-casing — see `with_undo_snapshot`.
-        let active_tab = self.active_tab;
         let wgpu_render_state = frame.wgpu_render_state().cloned();
-        self.with_undo_snapshot(|app| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                // Keyboard & focus: while a modal dialog is open, nothing behind it can take
-                // focus or clicks.
-                ui.add_enabled_ui(!modal_open, |ui| {
-                    ui.heading(page_heading_for_tab(active_tab));
-                    if active_tab == 0 {
-                        let mut dock_state =
-                            std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
-                        DockArea::new(&mut dock_state)
-                            .show_inside(ui, &mut GeometryDockViewer { app });
-                        app.dock_state = dock_state;
-                        return;
-                    }
-                    // Layout floor: every other tab's body scrolls instead of clipping at the
-                    // 1024x768 minimum window size.
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if active_tab == 1 {
-                                app.render_mesh_workspace(ui, wgpu_render_state.as_ref());
-                            } else if active_tab == 2 {
-                                app.render_case_setup_wizard(ui);
-                            } else if active_tab == 3 {
-                                app.render_run_monitoring(ui);
-                            } else if active_tab == 4 {
-                                app.render_post_processing(ui, wgpu_render_state.as_ref());
-                            } else if active_tab == 5 {
-                                app.render_history_trust(ui);
-                            } else {
-                                ui.label("This workflow area is built by a later epic.");
-                            }
-                        });
-                });
-            });
-            if active_tab == 1 {
-                let (dir, name) = app.project_dir_and_name();
-                app.mesh.render_override_dialog(ctx, &dir, &name);
-            }
-        });
-
-        if self.show_about {
-            egui::Window::new("About StokesFOAM")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(about_dialog_version_text());
-                    ui.label(format!("Theme: {:?} (follows system)", self.mode));
-                    if ui.button("Close").clicked() {
-                        self.show_about = false;
-                    }
-                });
-        }
+        self.ui_frame(ctx, wgpu_render_state.as_ref());
     }
 }
 
@@ -714,7 +1033,7 @@ impl StokesFoamApp {
             self.simulate_wsl2_error_debug(ui);
         }
 
-        self.render_new_project_and_recover_dialogs(ui);
+        self.render_project_buttons_and_new_project_dialog(ui);
     }
 
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8 / TOR-02-8ZWRzWX / TOR-02-O3QQncJ / TOR-02-Yo3vqyT /
@@ -762,10 +1081,12 @@ impl StokesFoamApp {
     }
 
     /// TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-g5MAzhl / TOR-04-62vW5Nx /
-    /// TOR-04-5XAwmFI: the Run & Monitoring screen's Empty/Loading/Error/Populated states. The
-    /// tab itself is already gated behind `self.case_setup.solved` (`tab_enabled`).
+    /// TOR-04-5XAwmFI / TOR-08-HqCeiax: the Run & Monitoring screen's Empty/Loading/Error/
+    /// Populated states, with the Run History (and its Lock/Re-run/Delete controls) on the
+    /// Empty and Populated states. The tab itself is gated behind `self.case_setup.solved`.
     fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
         let mut converged = false;
+        let mut history_action = None;
         match self.run_monitoring.state {
             RunScreenState::Empty => {
                 if RunMonitoring::render_empty_state(ui).clicked() {
@@ -775,6 +1096,7 @@ impl StokesFoamApp {
                 if settings_action.apply_convergence_clicked {
                     let _ = self.run_monitoring.apply_convergence_criterion();
                 }
+                history_action = Some(self.run_monitoring.render_run_history(ui));
             }
             RunScreenState::Loading => {
                 RunMonitoring::render_loading_state(ui);
@@ -800,11 +1122,26 @@ impl StokesFoamApp {
                 if action.stop_clicked {
                     self.run_monitoring.stop();
                 }
-                if let Some(index) = action.history_row_clicked {
-                    self.open_run_log(index);
-                }
+                history_action = Some(self.run_monitoring.render_run_history(ui));
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        if let Some(action) = history_action {
+            if let Some(index) = action.open_log {
+                self.open_run_log(index);
+            }
+            if action.rerun.is_some() {
+                if self.run_monitoring.is_running() {
+                    self.run_monitoring.history_refused_action = None;
+                    self.run_monitoring.history_message = Some(ErrorBanner::new(
+                        "A run is already in progress.",
+                        "Stop the current run, then click Re-run.",
+                        "Dismiss",
+                    ));
+                } else {
+                    self.start_solver_run();
+                }
             }
         }
         // TOR-04-TOXhzlQ / TOR-05-QgkX7gX: "Post-Processing (S-05) should open automatically" —
@@ -922,7 +1259,7 @@ impl StokesFoamApp {
     fn start_solver_run(&mut self) {
         let case_dir = self.mesh.case_dir.clone();
         let (dir, name) = self.project_dir_and_name();
-        let history_path = dir.join(format!("{name}.runs.json"));
+        let history_path = dir.join(run_history_file_name(&name));
         let started_at = change_history::now_rfc3339();
         self.run_monitoring
             .begin_run(&case_dir, history_path, started_at, || {
@@ -968,10 +1305,13 @@ impl StokesFoamApp {
             });
     }
 
-    /// The directory and name an override's change-history entry is written under — the
-    /// current project's own folder/name once one exists, or a temp fallback otherwise (so a
-    /// headless run with no project still has somewhere to write, rather than failing).
+    /// The directory and name the project's own files (change history, run history) are
+    /// written under — the open project's folder/name once one is open, or a temp fallback
+    /// otherwise (so a headless run with no project still has somewhere to write).
     fn project_dir_and_name(&self) -> (std::path::PathBuf, String) {
+        if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
+            return (dir.clone(), name.clone());
+        }
         match &self.geometry.project {
             Some(project) => (
                 GeometryWorkspace::default_project_dir(),
@@ -1016,7 +1356,7 @@ impl StokesFoamApp {
         }
     }
 
-    fn render_new_project_and_recover_dialogs(&mut self, ui: &mut egui::Ui) {
+    fn render_project_buttons_and_new_project_dialog(&mut self, ui: &mut egui::Ui) {
         // TOR-01-21o2j3S: the "New Project" button carries the stable id focus returns to when
         // the dialog it opens is closed — captured once here, used by the dialog closure below
         // in the same frame.
@@ -1027,9 +1367,8 @@ impl StokesFoamApp {
         if new_project_button.clicked() {
             self.open_new_project_dialog();
         }
-        // TOR-08-YN7t1Kz: "Open Project…" is this epic's — nothing before it could reopen a
-        // saved project at all.
-        if ui.button("Open Project…").clicked() {
+        // TOR-08-YN7t1Kz: the same action as File > Open Project… (Ctrl+O).
+        if ui.button(OPEN_PROJECT_MENU_TEXT).clicked() {
             self.open_existing_project();
         }
 
@@ -1049,117 +1388,93 @@ impl StokesFoamApp {
         if !had_project_before {
             if let Some(project) = self.geometry.project.clone() {
                 let dir = GeometryWorkspace::default_project_dir();
-                self.open_project(dir.clone(), project.name.clone());
-                // `create_project_file` wrote a bare `project::Project` (name/units only) to
-                // this path; overwrite it with the full `ProjectState` immediately so the
-                // file's schema is `ProjectState` from the moment of creation onward, not just
-                // from the first later edit.
-                let path = dir.join(format!("{}.stokesfoam.json", project.name));
+                self.open_project(dir, project.name.clone());
+                // `create_project_file` wrote a bare `project::Project` (name/units only);
+                // overwrite it with the full `ProjectState` immediately so the file's schema is
+                // `ProjectState` from the moment of creation onward.
                 let state = self.current_project_state();
-                let _ = project_store::atomic_write::save_json(&path, &state);
-            }
-        }
-
-        if self.geometry.recover_dialog_open {
-            egui::Window::new("Recover Project?")
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    self.geometry.render_recover_dialog(ui);
-                });
-        }
-        if let Some(choice) = self.geometry.recover_result.take() {
-            self.handle_recover_result(choice);
-        }
-        if let Some(banner) = self.recovery_banner.clone() {
-            if banner.ui(ui).clicked() {
-                self.recovery_banner = None;
+                self.save_project_file(state);
             }
         }
     }
 
-    /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: applies (or discards) the pending
-    /// recovery once the dialog closes, naming anything that couldn't be recovered.
+    /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: carries out the "Recover Project?"
+    /// choice. Recover restores the newest readable save (either autosave segment, or the
+    /// project file saved after every edit), reopens the project, and names on a banner
+    /// anything that could not be recovered. Discard leaves the project closed and its files
+    /// untouched (File > Open Project… still opens its last save).
     fn handle_recover_result(&mut self, choice: RecoverChoice) {
-        let (Some(dir), Some(name)) = (
-            self.open_project_dir.clone(),
-            self.open_project_name.clone(),
-        ) else {
+        let Some((dir, name)) = self.pending_recovery.take() else {
             return;
         };
-        let project_path = dir.join(format!("{name}.stokesfoam.json"));
+        let project_path = project_file_path(&dir, &name);
         match choice {
             RecoverChoice::Discarded => {
+                tracing::info!("recovery discarded");
                 project_store::lock::release_lock(&project_path);
             }
             RecoverChoice::Recovered => {
-                let outcome = project_store::autosave::recover::<ProjectState>(&dir, &name);
+                let outcome =
+                    project_store::autosave::recover::<ProjectState>(&dir, &name, &project_path);
                 let mut unrecoverable = outcome.unrecoverable;
-                // TOR-08-jXiRL4l / TOR-08-LkkHBWw: a recovered segment is still untrusted
-                // disk content (corrupted, or hand-edited) — validated the same way a loaded
-                // project file is, before `apply` indexes into it.
-                if let Some(state) = outcome.state {
-                    match state.validate() {
-                        Ok(()) => state.apply(&mut self.geometry, &mut self.mesh),
-                        Err(problem) => {
-                            unrecoverable = Some(match unrecoverable {
-                                Some(existing) => format!(
-                                    "{existing}; the other segment was also rejected: {problem}"
-                                ),
-                                None => format!("the recovered state was rejected: {problem}"),
-                            });
+                // A recovered save is still untrusted disk content (damaged, or hand-edited) —
+                // validated the same way a loaded project file is, before `apply` indexes it.
+                let recovered = match outcome.state.map(|s| s.validate().map(|()| s)) {
+                    Some(Ok(state)) => Some(state),
+                    Some(Err(problem)) => {
+                        unrecoverable = Some(format!(
+                            "Nothing could be recovered: the newest save was rejected — {problem}."
+                        ));
+                        None
+                    }
+                    None => None,
+                };
+                match recovered {
+                    Some(state) => {
+                        tracing::info!("project recovered");
+                        self.apply_state(&state);
+                        self.open_project(dir, name);
+                        self.undo = project_store::undo::UndoStack::new();
+                        self.resync_snapshot();
+                        self.save_project_file(state);
+                        if let Some(problem) = unrecoverable {
+                            tracing::warn!("recovery incomplete: {problem}");
+                            self.recovery_banner = Some(ErrorBanner::new(
+                                problem,
+                                "Review the recovered project and redo any changes made after \
+                                 that time.",
+                                "Dismiss",
+                            ));
                         }
                     }
+                    None => {
+                        let problem = unrecoverable
+                            .unwrap_or_else(|| "Nothing could be recovered.".to_string());
+                        tracing::error!("recovery failed: {problem}");
+                        project_store::lock::release_lock(&project_path);
+                        self.recovery_banner = Some(ErrorBanner::new(
+                            problem,
+                            "Use File > Open Project… to open another project, or click New \
+                             Project to start again.",
+                            "Dismiss",
+                        ));
+                    }
                 }
-                if let Some(unrecoverable) = unrecoverable {
-                    self.recovery_banner = Some(ErrorBanner::new(
-                        "Recovery was incomplete.",
-                        unrecoverable,
-                        "Dismiss",
-                    ));
-                }
-                self.open_project(dir, name);
             }
         }
     }
 
-    /// TOR-08-YN7t1Kz: loads a previously-saved project file and restores both screens from it.
+    /// TOR-08-YN7t1Kz: File > Open Project… (Ctrl+O) — picks a saved project file in a native
+    /// dialog and opens it.
     fn open_existing_project(&mut self) {
+        let (filter_name, extensions) = project_open_filter();
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("StokesFOAM project", &["json"])
+            .add_filter(filter_name, extensions)
             .pick_file()
         else {
             return;
         };
-        let Some(dir) = path.parent().map(|p| p.to_path_buf()) else {
-            return;
-        };
-        let Some(name) = path
-            .file_name()
-            .and_then(|f| f.to_str())
-            .and_then(|f| f.strip_suffix(".stokesfoam.json"))
-            .map(|n| n.to_string())
-        else {
-            return;
-        };
-        let Ok(state) = project_store::atomic_write::load_json::<ProjectState>(&path) else {
-            return;
-        };
-        // TOR-08-YN7t1Kz: an opened project file is untrusted input (hand-edited or crafted) —
-        // validate before `apply` indexes into its mesh/patches or writes its patch names into
-        // a generated OpenFOAM dict (`meshing::case_writer`), rather than rejecting it only once
-        // something downstream panics or injects dict syntax.
-        if let Err(problem) = state.validate() {
-            self.geometry.error = Some(ErrorBanner::new(
-                "Could not open this project: the file is invalid.",
-                format!("{problem} Choose a different file."),
-                RETRY_LABEL,
-            ));
-            self.geometry.state = ScreenState::Error;
-            return;
-        }
-        state.apply(&mut self.geometry, &mut self.mesh);
-        self.open_project(dir, name);
+        self.open_project_file(&path);
     }
 }
 
@@ -1194,286 +1509,4 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// TOR-04-5XAwmFI (security hardening): a log path outside the run's case directory is
-    /// refused, even though it came from a persisted (and so, in principle, tamperable) Run
-    /// History file.
-    #[test]
-    fn test_log_path_within_case_dir_rejects_paths_outside_case_dir() {
-        let base = std::env::temp_dir().join(format!(
-            "stokesfoam-gui-security-test-{}",
-            std::process::id()
-        ));
-        let case_dir = base.join("case");
-        let outside_dir = base.join("outside");
-        std::fs::create_dir_all(&case_dir).unwrap();
-        std::fs::create_dir_all(&outside_dir).unwrap();
-
-        let inside_log = case_dir.join("run-1.log");
-        std::fs::write(&inside_log, b"log").unwrap();
-        assert!(log_path_within_case_dir(&inside_log, &case_dir).is_some());
-
-        let outside_log = outside_dir.join("run-1.log");
-        std::fs::write(&outside_log, b"log").unwrap();
-        assert!(
-            log_path_within_case_dir(&outside_log, &case_dir).is_none(),
-            "a log path outside the case directory must be refused"
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// TOR-01-uC0G9EH: the About dialog shows the semantic version, matching the pattern
-    /// `StokesFOAM v<semver>`.
-    #[test]
-    fn test_about_dialog_shows_version() {
-        let text = about_dialog_version_text();
-        let re_matches = text.starts_with("StokesFOAM v")
-            && text
-                .trim_start_matches("StokesFOAM v")
-                .split('.')
-                .all(|part| part.chars().all(|c| c.is_ascii_digit()) && !part.is_empty());
-        assert!(re_matches, "unexpected About text: {text}");
-    }
-
-    /// TOR-01-x9cOO3y: window title contains the single H1 heading's text, and is unique per
-    /// workflow-bar tab.
-    #[test]
-    fn test_window_title_and_heading() {
-        let title = window_title_for_tab(0);
-        assert!(
-            title.contains("Geometry Workspace"),
-            "window title should contain \"Geometry Workspace\", got {title:?}"
-        );
-        assert_eq!(page_heading_for_tab(0), "Geometry Workspace");
-        let titles: std::collections::HashSet<_> =
-            (0..WORKFLOW_TABS.len()).map(window_title_for_tab).collect();
-        assert_eq!(
-            titles.len(),
-            WORKFLOW_TABS.len(),
-            "every tab's title must be unique"
-        );
-    }
-
-    /// TOR-01-x9cOO3y: exactly one heading is rendered for the Geometry Workspace — the brand
-    /// mark in the workflow bar uses a plain text style sized independently of the theme's
-    /// `Heading` style, so `ui.heading(page_heading_for_tab(0))` in the central panel is the
-    /// only widget whose font size equals the `Heading` text style's.
-    #[test]
-    fn test_exactly_one_heading_on_geometry_workspace() {
-        let ctx = egui::Context::default();
-        let heading_font_size = ctx.style().text_styles[&egui::TextStyle::Heading].size;
-        let brand_font_size = 16.0_f32;
-        assert_ne!(
-            brand_font_size, heading_font_size,
-            "the workflow-bar brand mark must not share the Heading text style's size, so it \
-             is not mistaken for a second page heading"
-        );
-
-        ctx.begin_frame(egui::RawInput::default());
-        let heading_response = egui::CentralPanel::default()
-            .show(&ctx, |ui| ui.heading(page_heading_for_tab(0)))
-            .inner;
-        let _ = ctx.end_frame();
-        assert!(heading_response.rect.width() > 0.0);
-    }
-
-    /// TOR-01-vMMxqON: the persisted window state round-trips through serialization exactly,
-    /// which is what `eframe`'s storage layer relies on to restore size/position/maximized
-    /// state and the active tab across a relaunch.
-    #[test]
-    fn test_restores_size_position_clamped() {
-        let original = PersistedState {
-            window_pos: Some((120.0, 80.0)),
-            window_size: Some((1400.0, 900.0)),
-            maximized: true,
-            active_tab: 3,
-            last_project_dir: None,
-            last_project_name: None,
-        };
-        let json = serde_json::to_string(&original).expect("serialize");
-        let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(restored.window_pos, original.window_pos);
-        assert_eq!(restored.window_size, original.window_size);
-        assert_eq!(restored.maximized, original.maximized);
-        assert_eq!(restored.active_tab, original.active_tab);
-
-        // TOR-01-vMMxqON: an off-screen remembered position is clamped back onto the monitor.
-        let monitor_size = egui::vec2(1920.0, 1080.0);
-        let off_screen_pos = (-500.0, 5000.0);
-        let size = (800.0, 600.0);
-        let clamped = clamp_to_visible_display(off_screen_pos, size, Some(monitor_size));
-        assert!(clamped.0 >= 0.0 && clamped.0 + size.0 <= monitor_size.x);
-        assert!(clamped.1 >= 0.0 && clamped.1 + size.1 <= monitor_size.y);
-
-        // An on-screen position is left untouched.
-        let on_screen_pos = (100.0, 100.0);
-        assert_eq!(
-            clamp_to_visible_display(on_screen_pos, size, Some(monitor_size)),
-            on_screen_pos
-        );
-    }
-
-    /// TOR-01-pjmjYL8: the native menu bar has the five standard menus, and Edit carries the
-    /// standard roles — Edit's six items are checked against `muda`'s own predefined-item
-    /// classification (`as_predefined_menuitem`), not merely matched by label text, so a
-    /// plain `MenuItem` that happens to be named "Undo" would not satisfy this.
-    #[test]
-    fn test_standard_menus_and_roles() {
-        let (menu, _about) = build_native_menu();
-        let items = menu.items();
-        let names: Vec<String> = items
-            .iter()
-            .filter_map(|i| i.as_submenu().map(|s| s.text()))
-            .collect();
-        for expected in ["File", "Edit", "View", "Window", "Help"] {
-            assert!(
-                names.iter().any(|n| n == expected),
-                "missing menu: {expected}"
-            );
-        }
-
-        let edit = items
-            .iter()
-            .find_map(|i| i.as_submenu().filter(|s| s.text() == "Edit").cloned())
-            .expect("Edit menu exists");
-        let edit_items = edit.items();
-        let predefined_texts: Vec<String> = edit_items
-            .iter()
-            .filter_map(|i| i.as_predefined_menuitem().map(|p| p.text()))
-            .collect();
-        for role in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
-            assert!(
-                predefined_texts.iter().any(|t| t == role),
-                "Edit menu's {role} must be a muda PredefinedMenuItem with its standard role, \
-                 not a plain MenuItem — found predefined items: {predefined_texts:?}"
-            );
-        }
-    }
-
-    /// TOR-01-i2wX5oD: every menu item with a shortcut displays its accelerator — checked here
-    /// for the predefined Edit-menu roles, whose accelerators `muda` fills in automatically.
-    /// The accelerator *performing* Undo is exercised in `test_accelerator_performs_undo`.
-    #[test]
-    fn test_menu_items_display_accelerators() {
-        let (menu, _about) = build_native_menu();
-        let edit = menu
-            .items()
-            .iter()
-            .find_map(|i| i.as_submenu().filter(|s| s.text() == "Edit").cloned())
-            .expect("Edit menu exists");
-        let has_undo_with_accelerator = edit.items().iter().any(|item| {
-            item.as_predefined_menuitem()
-                .map(|p| p.text().to_lowercase().contains("undo"))
-                .unwrap_or(false)
-        });
-        assert!(
-            has_undo_with_accelerator,
-            "Edit menu should carry an Undo role"
-        );
-    }
-
-    /// TOR-01-i2wX5oD / TOR-08-DCa18VD (mechanism half): calls the real
-    /// `StokesFoamApp::do_undo`/`do_redo` — the exact functions `update()`'s Ctrl+Z/Ctrl+Shift+Z
-    /// handlers call — against a real edit to `GeometryWorkspace`, exercising the generic
-    /// `ProjectState`-snapshot undo/redo this epic replaced the demo stack with.
-    #[test]
-    fn test_accelerator_performs_undo_and_redo() {
-        let (native_menu, about_item) = build_native_menu();
-        let mut app = StokesFoamApp {
-            mode: Mode::Dark,
-            active_tab: 0,
-            geometry: GeometryWorkspace::default(),
-            mesh: MeshWorkspace::default(),
-            case_setup: CaseSetupWizard::default(),
-            run_monitoring: RunMonitoring::default(),
-            post_processing: PostProcessing::default(),
-            history_trust: HistoryTrust::default(),
-            history_trust_opened: false,
-            viewport: MeshViewport::new(),
-            post_viewport: MeshViewport::new(),
-            show_about: false,
-            undo: project_store::undo::UndoStack::new(),
-            reduced_motion: false,
-            open_project_dir: None,
-            open_project_name: None,
-            last_autosave: Instant::now(),
-            recovery_generation: project_store::autosave::Generation::A,
-            recovery_banner: None,
-            _instance_guard: single_instance::acquire("stokesfoam-test-undo-lock"),
-            native_menu,
-            native_menu_attached: true,
-            about_menu_item_id: about_item.id().clone(),
-            dock_state: default_dock_layout(),
-            window_pos: None,
-            window_size: None,
-            maximized: false,
-            pending_restore: None,
-        };
-
-        app.with_undo_snapshot(|app| {
-            app.geometry.patches.name_patch(&[0], "inlet");
-        });
-        assert_eq!(app.geometry.patches.patches.len(), 1);
-
-        app.do_undo();
-        assert_eq!(
-            app.geometry.patches.patches.len(),
-            0,
-            "Ctrl+Z should undo the patch-naming edit"
-        );
-
-        app.do_redo();
-        assert_eq!(
-            app.geometry.patches.patches.len(),
-            1,
-            "Ctrl+Shift+Z should redo it"
-        );
-    }
-
-    /// TOR-01-xluKxx4: when the OS reduce-motion preference is on, animation duration is
-    /// zeroed; this exercises the style mutation `update()` performs.
-    #[test]
-    fn test_animations_disabled_when_os_prefers_reduced_motion() {
-        let ctx = egui::Context::default();
-        ctx.style_mut(|style| style.animation_time = 0.3);
-        apply_reduced_motion(&ctx, true);
-        assert_eq!(ctx.style().animation_time, 0.0);
-    }
-
-    /// TOR-01-xluKxx4: when reduced motion is off, `update()`'s real code path must not touch
-    /// `animation_time` at all.
-    #[test]
-    fn test_animation_unaffected_when_reduced_motion_is_off() {
-        let ctx = egui::Context::default();
-        ctx.style_mut(|style| style.animation_time = 0.3);
-        apply_reduced_motion(&ctx, false);
-        assert_eq!(ctx.style().animation_time, 0.3);
-    }
-
-    /// TOR-01-mT5p854 (full behavior): `gui::run()` calls `single_instance::should_show_window`
-    /// before ever constructing `eframe::NativeOptions` or calling `eframe::run_native` — a
-    /// second launch (`is_first == false`) exits right there, so a second window is never
-    /// created. This asserts the exact function `run()` branches on. The signal reaching the
-    /// first instance is proven end-to-end by
-    /// `single_instance::tests::test_second_instance_signal_focuses_first`.
-    #[test]
-    fn test_second_launch_focuses_first_invariant_documented() {
-        assert!(single_instance::should_show_window(true));
-        assert!(!single_instance::should_show_window(false));
-    }
-
-    /// TOR-01-3pa5mhK: "Import Geometry…" opens the native file dialog filtered to STL/STEP.
-    /// The dialog itself is native OS chrome (confirmed by manual/visual review per
-    /// CLAUDE.md's Verification & Quality Gates); this checks the filter configuration feeding
-    /// it.
-    #[test]
-    fn test_import_opens_native_filtered_dialog() {
-        let (name, extensions) = geometry_import_filter();
-        assert_eq!(name, "Geometry");
-        assert!(extensions.contains(&"stl"));
-        assert!(extensions.contains(&"step"));
-    }
-}
+mod tests;
