@@ -32,6 +32,16 @@ impl ErrorBanner {
         )
     }
 
+    /// TOR-04-g5MAzhl: the exact wording Run & Monitoring (S-04) shows when the solver process
+    /// stops unexpectedly because its WSL2 distribution became unreachable.
+    pub fn solver_stopped_unexpectedly() -> Self {
+        Self::new(
+            "The solver process stopped unexpectedly: WSL2 distribution became unreachable.",
+            "Open Settings > OpenFOAM to check the distribution.",
+            "Retry",
+        )
+    }
+
     /// The single-sentence form shown on screen: problem, then the next action.
     pub fn display_text(&self) -> String {
         format!("{} {}", self.problem, self.next_action)
@@ -64,5 +74,17 @@ mod tests {
             text.contains("Open Settings > OpenFOAM to choose a distribution."),
             "missing next action: {text}"
         );
+    }
+
+    /// TOR-04-g5MAzhl: the exact text named by the TOR and the S-04 wireframe.
+    #[test]
+    fn test_solver_stopped_unexpectedly_exact_text() {
+        let banner = ErrorBanner::solver_stopped_unexpectedly();
+        assert_eq!(
+            banner.display_text(),
+            "The solver process stopped unexpectedly: WSL2 distribution became unreachable. \
+             Open Settings > OpenFOAM to check the distribution."
+        );
+        assert_eq!(banner.action_label, "Retry");
     }
 }

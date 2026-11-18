@@ -19,11 +19,13 @@ geometry = { path = "../geometry" }
 meshing = { path = "../meshing" }
 project-store = { path = "../project-store" }
 case-writer = { path = "../case-writer" }
+run-control = { path = "../run-control" }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.28", features = ["wgpu"] }
 egui = "0.28"
+egui_plot = "0.28"
 egui-wgpu = "0.28"
 wgpu = "0.20"
 glow = "0.13"

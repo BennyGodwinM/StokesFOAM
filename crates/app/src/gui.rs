@@ -8,6 +8,9 @@ use crate::screens::geometry_workspace::{
     RETRY_LABEL,
 };
 use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
+use crate::screens::run_monitoring::{
+    RunMonitoring, RunMonitoringEvent, ScreenState as RunScreenState,
+};
 use crate::single_instance;
 use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
@@ -87,6 +90,7 @@ struct StokesFoamApp {
     geometry: GeometryWorkspace,
     mesh: MeshWorkspace,
     case_setup: CaseSetupWizard,
+    run_monitoring: RunMonitoring,
     viewport: MeshViewport,
     show_about: bool,
     /// TOR-08-DCa18VD: the real undo/redo stack, replacing the walking skeleton's demo
@@ -200,6 +204,7 @@ impl StokesFoamApp {
             geometry,
             mesh: MeshWorkspace::default(),
             case_setup: CaseSetupWizard::default(),
+            run_monitoring: RunMonitoring::default(),
             viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
@@ -353,11 +358,13 @@ impl StokesFoamApp {
     }
 
     /// TOR-02-hE7TqDN: the Case Setup tab (index 2) stays disabled until the Mesh Workspace's
-    /// gate unlocks it — every other tab is always enabled (their own gates, if any, are later
-    /// epics' jobs).
+    /// gate unlocks it. TOR-04-alxx3vv's Given ("a validated case ready to solve") gates the
+    /// Run & Monitor tab (index 3) behind the Case Setup Wizard's own `solved` flag. Every
+    /// other tab is always enabled (their own gates, if any, are later epics' jobs).
     fn tab_enabled(&self, index: usize) -> bool {
         match index {
             2 => self.mesh.case_setup_unlocked(),
+            3 => self.case_setup.solved,
             _ => true,
         }
     }
@@ -370,6 +377,23 @@ impl StokesFoamApp {
 /// (which would block waiting on a human).
 fn geometry_import_filter() -> (&'static str, &'static [&'static str]) {
     ("Geometry", &["stl", "step", "stp"])
+}
+
+/// TOR-04-5XAwmFI: `log_path` is read back from a persisted Run History JSON file on disk — a
+/// hand-edited or otherwise tampered file could name a path outside the run's own case
+/// directory. Returns the canonicalized log path only when it genuinely sits inside
+/// `case_dir`'s canonical form; `None` otherwise (nothing is opened).
+fn log_path_within_case_dir(
+    log_path: &std::path::Path,
+    case_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    let canonical_log = log_path.canonicalize().ok()?;
+    let canonical_case_dir = case_dir.canonicalize().ok()?;
+    if canonical_log.starts_with(&canonical_case_dir) {
+        Some(canonical_log)
+    } else {
+        None
+    }
 }
 
 /// TOR-01-uC0G9EH: the text shown in the Help > About dialog, naming StokesFOAM's semantic
@@ -565,6 +589,8 @@ impl eframe::App for StokesFoamApp {
                     app.render_mesh_workspace(ui, wgpu_render_state.as_ref());
                 } else if active_tab == 2 {
                     app.render_case_setup_wizard(ui);
+                } else if active_tab == 3 {
+                    app.render_run_monitoring(ui);
                 } else {
                     ui.label("This workflow area is built by a later epic.");
                 }
@@ -750,6 +776,89 @@ impl StokesFoamApp {
                 }
             }
         }
+    }
+
+    /// TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-g5MAzhl / TOR-04-62vW5Nx /
+    /// TOR-04-5XAwmFI: the Run & Monitoring screen's Empty/Loading/Error/Populated states. The
+    /// tab itself is already gated behind `self.case_setup.solved` (`tab_enabled`).
+    fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
+        let mut converged = false;
+        match self.run_monitoring.state {
+            RunScreenState::Empty => {
+                if RunMonitoring::render_empty_state(ui).clicked() {
+                    self.start_solver_run();
+                }
+            }
+            RunScreenState::Loading => {
+                RunMonitoring::render_loading_state(ui);
+                if self.run_monitoring.poll() == RunMonitoringEvent::Converged {
+                    converged = true;
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            RunScreenState::Error => {
+                if let Some(banner) = self.run_monitoring.error.clone() {
+                    if banner.ui(ui).clicked() {
+                        self.run_monitoring.state = RunScreenState::Empty;
+                        self.run_monitoring.error = None;
+                    }
+                }
+            }
+            RunScreenState::Populated => {
+                if self.run_monitoring.poll() == RunMonitoringEvent::Converged {
+                    converged = true;
+                }
+                let action = self.run_monitoring.render_populated_state(ui);
+                if action.stop_clicked {
+                    self.run_monitoring.stop();
+                }
+                if let Some(index) = action.history_row_clicked {
+                    self.open_run_log(index);
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        // TOR-04-TOXhzlQ: "Post-Processing (S-05) should open automatically" — S-05's own
+        // content is Epic jNF7Dy7's; switching the current workflow-bar tab is what this epic
+        // can and does build now.
+        if converged {
+            self.active_tab = 4;
+        }
+    }
+
+    /// Starts the solver against the real WSL2 bridge, in the case directory Case Setup already
+    /// wrote, recording the run under the current project's own Run History file.
+    fn start_solver_run(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        let (dir, name) = self.project_dir_and_name();
+        let history_path = dir.join(format!("{name}.runs.json"));
+        let started_at = crate::change_log::now_rfc3339();
+        self.run_monitoring
+            .begin_run(&case_dir, history_path, started_at, || {
+                Box::new(wsl2_bridge::Wsl2Bridge::new())
+            });
+    }
+
+    /// TOR-04-5XAwmFI: opens a Run History row's actual solver log, mirroring
+    /// `open_mesh_log`'s write-then-`notepad`-open pattern (the log is already written to disk
+    /// by `RunMonitoring::finish_run`; this just opens it).
+    fn open_run_log(&mut self, index: usize) {
+        let Some(record) = self.run_monitoring.history.records.get(index) else {
+            return;
+        };
+        let Some(log_path) = &record.log_path else {
+            return;
+        };
+        let Some(canonical_log) = log_path_within_case_dir(log_path, &self.run_monitoring.case_dir)
+        else {
+            return;
+        };
+        #[cfg(windows)]
+        let _ = std::process::Command::new("notepad")
+            .arg(&canonical_log)
+            .spawn();
     }
 
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
@@ -994,6 +1103,34 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    /// TOR-04-5XAwmFI (security hardening): a log path outside the run's case directory is
+    /// refused, even though it came from a persisted (and so, in principle, tamperable) Run
+    /// History file.
+    #[test]
+    fn test_log_path_within_case_dir_rejects_paths_outside_case_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "stokesfoam-gui-security-test-{}",
+            std::process::id()
+        ));
+        let case_dir = base.join("case");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&case_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_log = case_dir.join("run-1.log");
+        std::fs::write(&inside_log, b"log").unwrap();
+        assert!(log_path_within_case_dir(&inside_log, &case_dir).is_some());
+
+        let outside_log = outside_dir.join("run-1.log");
+        std::fs::write(&outside_log, b"log").unwrap();
+        assert!(
+            log_path_within_case_dir(&outside_log, &case_dir).is_none(),
+            "a log path outside the case directory must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// TOR-01-uC0G9EH: the About dialog shows the semantic version, matching the pattern
     /// `StokesFOAM v<semver>`.
     #[test]
@@ -1157,6 +1294,7 @@ mod tests {
             geometry: GeometryWorkspace::default(),
             mesh: MeshWorkspace::default(),
             case_setup: CaseSetupWizard::default(),
+            run_monitoring: RunMonitoring::default(),
             viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),

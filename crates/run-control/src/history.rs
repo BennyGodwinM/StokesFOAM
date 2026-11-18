@@ -1,0 +1,138 @@
+//! TOR-04-5XAwmFI: one Run History shared by interactive and headless runs. Persisted as a
+//! single JSON array (not an append-only log) via `project_store::atomic_write`, since a run's
+//! status is updated in place as it progresses (Running → Converged/Finished/Failed/Stopped).
+
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunStatusRecord {
+    Running,
+    Converged,
+    Finished,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunSource {
+    Interactive,
+    /// Names the sweep script that started it (e.g. `"sweep.toml"`).
+    Headless(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub id: String,
+    /// RFC3339.
+    pub started_at: String,
+    pub status: RunStatusRecord,
+    pub source: RunSource,
+    /// Where this run's full solver log was written — `None` until the run finishes.
+    pub log_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunHistory {
+    pub records: Vec<RunRecord>,
+}
+
+impl RunHistory {
+    pub fn push(&mut self, record: RunRecord) {
+        self.records.push(record);
+    }
+
+    pub fn update_status(&mut self, id: &str, status: RunStatusRecord, log_path: Option<PathBuf>) {
+        if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
+            record.status = status;
+            if log_path.is_some() {
+                record.log_path = log_path;
+            }
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        project_store::atomic_write::save_json(path, self)
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        project_store::atomic_write::load_json(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_path(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stokesfoam-run-history-test-{label}-{}-{n}.json",
+            std::process::id()
+        ))
+    }
+
+    /// TOR-04-5XAwmFI: 2 headless runs and 1 interactive run all appear, each with its source.
+    #[test]
+    fn test_history_lists_interactive_and_headless_runs_with_source_and_log_path() {
+        let mut history = RunHistory::default();
+        history.push(RunRecord {
+            id: "run-1".to_string(),
+            started_at: "2026-11-17T09:14:00Z".to_string(),
+            status: RunStatusRecord::Converged,
+            source: RunSource::Interactive,
+            log_path: Some(PathBuf::from("case/run-1.log")),
+        });
+        history.push(RunRecord {
+            id: "run-2".to_string(),
+            started_at: "2026-11-16T23:01:00Z".to_string(),
+            status: RunStatusRecord::Converged,
+            source: RunSource::Headless("sweep.toml".to_string()),
+            log_path: Some(PathBuf::from("case/run-2.log")),
+        });
+        history.push(RunRecord {
+            id: "run-3".to_string(),
+            started_at: "2026-11-16T23:02:00Z".to_string(),
+            status: RunStatusRecord::Converged,
+            source: RunSource::Headless("sweep.toml".to_string()),
+            log_path: Some(PathBuf::from("case/run-3.log")),
+        });
+
+        assert_eq!(history.records.len(), 3);
+        assert_eq!(history.records[0].source, RunSource::Interactive);
+        assert_eq!(
+            history.records[1].source,
+            RunSource::Headless("sweep.toml".to_string())
+        );
+        assert!(history.records.iter().all(|r| r.log_path.is_some()));
+    }
+
+    /// Round-trips through `save`/`load` exactly, including an in-place status update.
+    #[test]
+    fn test_save_then_load_round_trips_records() {
+        let path = unique_path("roundtrip");
+        let mut history = RunHistory::default();
+        history.push(RunRecord {
+            id: "run-1".to_string(),
+            started_at: "2026-11-17T09:14:00Z".to_string(),
+            status: RunStatusRecord::Running,
+            source: RunSource::Interactive,
+            log_path: None,
+        });
+        history.update_status(
+            "run-1",
+            RunStatusRecord::Converged,
+            Some(PathBuf::from("case/run-1.log")),
+        );
+        history.save(&path).unwrap();
+
+        let loaded = RunHistory::load(&path).unwrap();
+        assert_eq!(loaded, history);
+        assert_eq!(loaded.records[0].status, RunStatusRecord::Converged);
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

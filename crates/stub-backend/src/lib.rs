@@ -1,6 +1,7 @@
 //! A fake OpenFOAM backend implementing `wsl2_bridge::Backend`, for fast tests that don't
 //! need a real WSL2 distribution installed, plus a forced-failure mode for error-path TORs.
 
+use std::collections::VecDeque;
 use wsl2_bridge::{Backend, BackendError};
 
 /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: configurable canned behavior so a fast test can prove the
@@ -8,6 +9,10 @@ use wsl2_bridge::{Backend, BackendError};
 pub struct StubBackend {
     pub force_unreachable: Option<String>,
     output: Vec<String>,
+    /// TOR-04-alxx3vv: when set, each `poll_output` call pops the next batch instead of
+    /// returning `output` all at once — simulates residual lines streaming in over several
+    /// frames. `try_wait` reports "still running" until every batch has been popped.
+    output_per_poll: Option<VecDeque<Vec<String>>>,
     exit_code: i32,
     /// How many `try_wait` calls return "still running" before the configured exit happens.
     delay_polls: usize,
@@ -20,6 +25,7 @@ impl StubBackend {
         Self {
             force_unreachable: None,
             output: Vec::new(),
+            output_per_poll: None,
             exit_code: 0,
             delay_polls: 0,
             polls_so_far: 0,
@@ -53,6 +59,14 @@ impl StubBackend {
         self.delay_polls = n;
         self
     }
+
+    /// Each `poll_output` call pops and returns the next batch (an empty `Vec` is a valid
+    /// batch — "no new output that poll"); `try_wait` returns "still running" until every batch
+    /// has been popped, then reports the configured exit code.
+    pub fn with_output_per_poll(mut self, batches: Vec<Vec<String>>) -> Self {
+        self.output_per_poll = Some(batches.into());
+        self
+    }
 }
 
 impl Default for StubBackend {
@@ -80,6 +94,9 @@ impl Backend for StubBackend {
     }
 
     fn poll_output(&mut self) -> Vec<String> {
+        if let Some(batches) = &mut self.output_per_poll {
+            return batches.pop_front().unwrap_or_default();
+        }
         if self.polls_so_far >= self.delay_polls {
             std::mem::take(&mut self.output)
         } else {
@@ -90,6 +107,12 @@ impl Backend for StubBackend {
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
         if self.cancelled {
             return Some(Ok(-1));
+        }
+        if let Some(batches) = &self.output_per_poll {
+            if !batches.is_empty() {
+                return None;
+            }
+            return Some(Ok(self.exit_code));
         }
         if self.polls_so_far < self.delay_polls {
             self.polls_so_far += 1;

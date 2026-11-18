@@ -84,8 +84,11 @@ fn foam_file_header(object: &str) -> String {
 }
 
 fn control_dict_text() -> String {
+    // `endTime` is 1000, not 1: `blockMesh`/`snappyHexMesh`/`checkMesh` (this crate's own job)
+    // never read it, but Epic YptOlU9's `simpleFoam` run does — residualControl (written by
+    // `case-writer::dict_writer`) makes it exit on its own once converged, well before 1000.
     format!(
-        "{}startFrom       latestTime;\nstopAt          endTime;\nendTime         1;\ndeltaT          1;\nwriteControl    timeStep;\nwriteInterval   1;\n",
+        "{}startFrom       latestTime;\nstopAt          endTime;\nendTime         1000;\ndeltaT          1;\nwriteControl    timeStep;\nwriteInterval   1;\n",
         foam_file_header("controlDict")
     )
 }

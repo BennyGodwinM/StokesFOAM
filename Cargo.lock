@@ -228,6 +228,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui_dock",
+ "egui_plot",
  "geometry",
  "glam",
  "glow",
@@ -237,6 +238,7 @@ dependencies = [
  "project-store",
  "raw-window-handle 0.6.2",
  "rfd",
+ "run-control",
  "serde",
  "serde_json",
  "single-instance",
@@ -1469,6 +1471,17 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "winit",
+]
+
+[[package]]
+name = "egui_plot"
+version = "0.28.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7acc4fe778c41b91d57e04c1a2cf5765b3dc977f9f8384d2bb2eb4254855365"
+dependencies = [
+ "ahash 0.8.12",
+ "egui",
+ "emath",
 ]
 
 [[package]]
@@ -3702,6 +3715,18 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows-sys 0.48.0",
+]
+
+[[package]]
+name = "run-control"
+version = "0.1.0"
+dependencies = [
+ "project-store",
+ "serde",
+ "serde_json",
+ "stub-backend",
+ "toml",
+ "wsl2-bridge",
 ]
 
 [[package]]
