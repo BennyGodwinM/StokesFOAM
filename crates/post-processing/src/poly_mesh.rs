@@ -348,18 +348,62 @@ pub fn build_wall_faces(
     wall_faces
 }
 
+/// A malformed or still-being-written mesh (an out-of-range vertex/owner index, a count
+/// mismatch, or a boundary face range past the end of `faces`) is `Incomplete`, the same error
+/// TOR-05-NdYX1ws already covers for a partial time-directory write — never silently dropped or
+/// clamped. `load_poly_mesh` calls this before building anything downstream from the raw
+/// indices, so the screen's Error state (with Retry) is what the user sees, not a quietly wrong
+/// or partial derived field.
+fn validate_mesh_consistency(
+    points: &[[f64; 3]],
+    faces: &[Vec<usize>],
+    owner: &[usize],
+    neighbour: &[usize],
+) -> Result<(), PostProcessingError> {
+    if owner.len() != faces.len() {
+        return Err(PostProcessingError::Incomplete); // every face needs exactly one owner.
+    }
+    if neighbour.len() > owner.len() {
+        return Err(PostProcessingError::Incomplete); // internal faces can't outnumber all faces.
+    }
+    for face in faces {
+        if face.iter().any(|&idx| idx >= points.len()) {
+            return Err(PostProcessingError::Incomplete);
+        }
+    }
+    Ok(())
+}
+
+fn validate_boundary_consistency(
+    boundary: &[BoundaryPatchDef],
+    face_count: usize,
+) -> Result<(), PostProcessingError> {
+    for patch in boundary {
+        let Some(end) = patch.start_face.checked_add(patch.n_faces) else {
+            return Err(PostProcessingError::Incomplete);
+        };
+        if end > face_count {
+            return Err(PostProcessingError::Incomplete);
+        }
+    }
+    Ok(())
+}
+
 pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> {
     let dir = case_dir.join("constant").join("polyMesh");
     let points = parse_points(&read(&dir.join("points"))?)?;
     let faces = parse_faces(&read(&dir.join("faces"))?)?;
     let owner = parse_owner_or_neighbour(&read(&dir.join("owner"))?)?;
     let neighbour = parse_owner_or_neighbour(&read(&dir.join("neighbour"))?)?;
+    validate_mesh_consistency(&points, &faces, &owner, &neighbour)?;
+
     let cell_centers = compute_cell_centers(&points, &faces, &owner, &neighbour);
     let cell_neighbours = compute_cell_neighbours(&owner, &neighbour);
 
     let boundary_path = dir.join("boundary");
     let wall_faces = if boundary_path.exists() {
         let boundary = parse_boundary(&read(&boundary_path)?)?;
+        validate_boundary_consistency(&boundary, faces.len())?;
         build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary)
     } else {
         std::collections::BTreeMap::new()
@@ -550,5 +594,123 @@ FoamFile
         assert_eq!(walls[0].owner_cell, 0);
         assert!((walls[0].distance - 0.5).abs() < 1e-9);
         assert!((walls[0].normal[2].abs() - 1.0).abs() < 1e-9);
+    }
+
+    // --- Malformed-mesh validation (reviewer follow-up): an out-of-range index is the mesh
+    // being malformed or still being written — TOR-05-NdYX1ws's `Incomplete`, surfaced to the
+    // user as the screen's Error state with Retry, never silently dropped or clamped. ---
+
+    fn unique_mesh_dir(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stokesfoam-poly-mesh-validation-test-{label}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn test_validate_mesh_consistency_rejects_an_owner_count_that_does_not_match_faces() {
+        let points = vec![[0.0, 0.0, 0.0]];
+        let faces: Vec<Vec<usize>> = vec![vec![0, 0, 0, 0]];
+        let owner: Vec<usize> = vec![]; // one face, but no owner for it.
+        let neighbour: Vec<usize> = vec![];
+        assert_eq!(
+            validate_mesh_consistency(&points, &faces, &owner, &neighbour),
+            Err(PostProcessingError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn test_validate_mesh_consistency_rejects_an_out_of_range_vertex_index() {
+        let points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        // Index 5 does not exist in `points` — a malformed or truncated `faces` file.
+        let faces: Vec<Vec<usize>> = vec![vec![0, 1, 5, 0]];
+        let owner = vec![0usize];
+        let neighbour: Vec<usize> = vec![];
+        assert_eq!(
+            validate_mesh_consistency(&points, &faces, &owner, &neighbour),
+            Err(PostProcessingError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn test_validate_mesh_consistency_accepts_the_two_cell_fixture() {
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 0.0, 2.0],
+            [1.0, 1.0, 2.0],
+            [0.0, 1.0, 2.0],
+        ];
+        let faces = vec![vec![4, 5, 6, 7], vec![0, 1, 2, 3], vec![8, 9, 10, 11]];
+        let owner = vec![0, 0, 1];
+        let neighbour = vec![1];
+        assert_eq!(
+            validate_mesh_consistency(&points, &faces, &owner, &neighbour),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_validate_boundary_consistency_rejects_a_range_past_the_end_of_faces() {
+        let boundary = vec![BoundaryPatchDef {
+            name: "walls".to_string(),
+            patch_type: "wall".to_string(),
+            n_faces: 5,
+            start_face: 2,
+        }];
+        // Only 4 faces exist in total — this patch's range (2..7) runs past the end.
+        assert_eq!(
+            validate_boundary_consistency(&boundary, 4),
+            Err(PostProcessingError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn test_validate_boundary_consistency_rejects_start_face_plus_n_faces_overflow() {
+        let boundary = vec![BoundaryPatchDef {
+            name: "walls".to_string(),
+            patch_type: "wall".to_string(),
+            n_faces: usize::MAX,
+            start_face: 1,
+        }];
+        assert_eq!(
+            validate_boundary_consistency(&boundary, 4),
+            Err(PostProcessingError::Incomplete)
+        );
+    }
+
+    /// End to end: `load_poly_mesh` on a case whose `owner` file is truncated relative to
+    /// `faces` reports `Incomplete`, so the Post-Processing screen shows its Error state with
+    /// Retry (TOR-05-NdYX1ws) instead of building wrong or partial derived fields from it.
+    #[test]
+    fn test_load_poly_mesh_reports_incomplete_for_a_malformed_owner_file() {
+        let case_dir = unique_mesh_dir("malformed-owner");
+        let dir = case_dir.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("points"),
+            "4\n(\n(0 0 0)\n(1 0 0)\n(1 1 0)\n(0 1 0)\n)\n",
+        )
+        .unwrap();
+        // 2 faces, but `owner` (parses cleanly — its own count matches its own body) has only
+        // 1 entry — a case still being written, not a truncated-list parse failure.
+        std::fs::write(dir.join("faces"), "2\n(\n4(0 1 2 3)\n4(0 1 2 3)\n)\n").unwrap();
+        std::fs::write(dir.join("owner"), "1\n(\n0\n)\n").unwrap();
+        std::fs::write(dir.join("neighbour"), "0\n(\n)\n").unwrap();
+
+        let result = load_poly_mesh(&case_dir);
+        assert_eq!(result, Err(PostProcessingError::Incomplete));
+
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 }
