@@ -36,6 +36,23 @@ pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldE
     )
     .map_err(io_error)?;
 
+    // TOR-05-2qbyXRx: a `forces` function object per wall patch, so the Force Breakdown table
+    // has a source. Appends to the `system/controlDict` `meshing::case_writer` already wrote;
+    // never rewrites it. No TOR or control yet exposes a custom moment centre, so it defaults
+    // to the origin (this epic's Key Decisions).
+    let wall_patches: Vec<String> = state
+        .patch_roles
+        .iter()
+        .filter(|p| p.role == Some(PatchRole::Wall))
+        .map(|p| p.patch_name.clone())
+        .collect();
+    crate::forces_function_object::append_forces_function_objects(
+        case_dir,
+        &wall_patches,
+        [0.0, 0.0, 0.0],
+    )
+    .map_err(io_error)?;
+
     Ok(())
 }
 

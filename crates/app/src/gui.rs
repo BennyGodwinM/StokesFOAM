@@ -920,6 +920,8 @@ impl StokesFoamApp {
                 }
                 self.post_processing.draw_viewport_overlay(ui, rect);
                 self.post_processing.render_readout_and_preview(ui);
+                self.post_processing.render_field_selector(ui);
+                self.post_processing.render_force_breakdown(ui);
             }
         }
     }
