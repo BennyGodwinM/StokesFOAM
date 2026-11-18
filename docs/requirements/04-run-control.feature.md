@@ -71,3 +71,28 @@ Scenario: [TOR-04-S1KOUGW] The tool shall exit 0 when every headless case ran to
     Given a sweep script whose file does not exist
     When the Tool is Run with 'run-script missing.toml --headless'
     Then the exit code should be non-zero
+
+
+# --------------------------------------------------------------------------------------------------
+# Force Monitoring, Monitored-Quantity Convergence, and Parallel Runs
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-04-PAzJ5Rl] The Run & Monitoring screen shall plot the lift, drag, and moment coefficients live against iteration
+    Given a validated case with force-coefficient output enabled on its wall patches
+    When the user clicks "Run" on Run & Monitoring (S-04)
+    Then the force-coefficient plot should add a Cl, a Cd, and a Cm point within 1 second of each solver iteration
+    And when the run ends, the last plotted Cl, Cd, and Cm values should equal the last row of the forceCoeffs output file in the case's postProcessing directory
+
+Scenario: [TOR-04-vLvHbD1] The Run & Monitoring screen shall mark a run Converged and stop it with a final write when a monitored quantity varies by less than the user's tolerance over the user's iteration window
+    Given a running case with a convergence criterion on Cd of 0.1 percent over the last 100 iterations, and residuals still above their convergence criterion
+    When the spread between the largest and smallest Cd over the last 100 iterations falls below 0.1 percent of their mean
+    Then Run & Monitoring (S-04) should mark the run "Converged" and name "Cd" as the criterion that was met
+    And the solver should stop with a final write that leaves the run resumable from its last written time directory
+
+Scenario: [TOR-04-RGQuJRC] The Run & Monitoring screen shall run the solver in parallel on a user-chosen core count, defaulting to the number of physical cores minus one, and reconstruct the result
+    Given a validated case on a machine with 8 physical cores
+    When the user opens the run settings on Run & Monitoring (S-04)
+    Then the core count field should show 7
+    When the user sets the core count to 4 and clicks "Run"
+    Then the case should be decomposed into 4 processor directories before the solver starts
+    And when the run ends, the final time directory should be reconstructed at the case root

@@ -154,6 +154,82 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-02-LHT4CV6",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "Engineers lose hours to a meshing run that was set up around the wrong region, so catching a misplaced material point before the mesher starts answers a pain point the problem statement names."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "When the engineer presses Mesh, the workspace should refuse to start the mesher if the material point sits in the wrong place, and say what to move."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-Ioz8qju",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The Meshing scope includes a mesh-size estimate, and sizing the first boundary layer from flow conditions is the estimate an engineer needs to set refinement before meshing."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 5,
+            "paraphrase": "While defining the domain and refinement region, the engineer needs the first-layer thickness that a chosen target y-plus implies, so the refinement is set against a real number."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-5cX7LFj",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "The problem statement calls out the lack of boundary-layer feedback before a long meshing run, and per-wall layer coverage is the feedback that closes that gap."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 7,
+            "paraphrase": "The Mesh Check results should show whether each wall actually received its boundary layers, so the engineer can judge the mesh before the Case Setup tab unlocks."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-beIdTso",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The Meshing scope specifies snappyHexMesh running in parallel on the project's core count, so the mesher must split the case across those cores and rejoin the result."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Pressing Mesh runs the surface mesher across the cores and then reassembles the mesh, so the quality check that follows reads one complete mesh."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []
