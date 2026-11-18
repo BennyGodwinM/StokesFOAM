@@ -1163,8 +1163,22 @@ impl StokesFoamApp {
         else {
             return;
         };
-        let Ok(state) = project_store::atomic_write::load_json::<ProjectState>(&path) else {
-            return;
+        // A file that can't be read or parsed (not a project file, truncated, or from an
+        // incompatible version) is reported, not silently ignored.
+        let state = match project_store::atomic_write::load_json::<ProjectState>(&path) {
+            Ok(state) => state,
+            Err(e) => {
+                self.geometry.error = Some(ErrorBanner::new(
+                    "Could not open this project: the file could not be read.",
+                    format!(
+                        "{e}. Check that this is a StokesFOAM project file \
+                         (*.stokesfoam.json), or choose a different file."
+                    ),
+                    RETRY_LABEL,
+                ));
+                self.geometry.state = ScreenState::Error;
+                return;
+            }
         };
         // TOR-08-YN7t1Kz: an opened project file is untrusted input (hand-edited or crafted) —
         // validate before `apply` indexes into its mesh/patches or writes its patch names into

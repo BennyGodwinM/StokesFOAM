@@ -24,6 +24,12 @@ pub struct GeometryState {
     pub patches: PatchSet,
     pub domain: DomainBox,
     pub refinement_boxes: Vec<RefinementBox>,
+    /// TOR-02-LHT4CV6: the point snappyHexMesh keeps the mesh region around
+    /// (`locationInMesh`). A file saved before it was persisted reads it as the origin — what a
+    /// new project starts with — and the pre-mesh check still rejects it if it is inside the
+    /// geometry or outside the domain.
+    #[serde(default)]
+    pub material_point: [f32; 3],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -110,6 +116,9 @@ impl ProjectState {
         {
             return Err("the domain box contains a non-finite value".to_string());
         }
+        if self.geometry.material_point.iter().any(|c| !c.is_finite()) {
+            return Err("the material point contains a non-finite coordinate".to_string());
+        }
 
         if let Some(outcome) = &self.mesh.last_outcome {
             for check in &outcome.checks {
@@ -138,6 +147,7 @@ impl ProjectState {
                 patches: geometry.patches.clone(),
                 domain: geometry.domain,
                 refinement_boxes: geometry.refinement_boxes.clone(),
+                material_point: geometry.material_point,
             },
             mesh: MeshState {
                 last_outcome: mesh.last_outcome.clone(),
@@ -156,6 +166,7 @@ impl ProjectState {
         geometry.repair_report = self.geometry.repair_report;
         geometry.patches = self.geometry.patches.clone();
         geometry.domain = self.geometry.domain;
+        geometry.material_point = self.geometry.material_point;
         geometry.refinement_boxes = self.geometry.refinement_boxes.clone();
 
         mesh.last_outcome = self.mesh.last_outcome.clone();
@@ -210,6 +221,7 @@ mod tests {
                     center: [0.5, 0.5, 0.0],
                     half_extents: [0.5, 0.5, 0.1],
                 }],
+                material_point: [-0.5, 0.25, 0.75],
             },
             mesh: MeshState {
                 last_outcome: Some(MeshRunOutcome {
@@ -245,6 +257,64 @@ mod tests {
 
         assert_eq!(loaded, original);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-08-YN7t1Kz: a project file saved before the material point and the mesh run's layer
+    /// coverage were persisted (no `material_point`, no `layer_coverage` key) still opens; the
+    /// missing values come back as a new project's (origin) and as "no coverage rows".
+    #[test]
+    fn test_project_saved_before_layer_coverage_still_loads() {
+        let mut json = serde_json::to_value(non_trivial_state()).unwrap();
+        json["geometry"]
+            .as_object_mut()
+            .unwrap()
+            .remove("material_point");
+        json["mesh"]["last_outcome"]
+            .as_object_mut()
+            .unwrap()
+            .remove("layer_coverage");
+        let path = unique_path("legacy");
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let loaded: ProjectState = project_store::atomic_write::load_json(&path)
+            .expect("an older project file must still load");
+
+        assert_eq!(loaded.geometry.material_point, [0.0, 0.0, 0.0]);
+        assert!(loaded
+            .mesh
+            .last_outcome
+            .as_ref()
+            .unwrap()
+            .layer_coverage
+            .is_empty());
+        assert_eq!(loaded.validate(), Ok(()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-08-YN7t1Kz: the material point is part of the saved state and survives
+    /// save → load → apply onto the Geometry Workspace.
+    #[test]
+    fn test_material_point_survives_save_load_and_apply() {
+        let path = unique_path("material-point");
+        let mut original = non_trivial_state();
+        original.geometry.material_point = [1.5, 2.0, -3.0];
+
+        project_store::atomic_write::save_json(&path, &original).unwrap();
+        let loaded: ProjectState = project_store::atomic_write::load_json(&path).unwrap();
+        assert_eq!(loaded, original);
+
+        let mut geometry = GeometryWorkspace::default();
+        let mut mesh = MeshWorkspace::default();
+        loaded.apply(&mut geometry, &mut mesh);
+        assert_eq!(geometry.material_point, [1.5, 2.0, -3.0]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_validate_rejects_non_finite_material_point() {
+        let mut state = non_trivial_state();
+        state.geometry.material_point = [0.0, f32::NAN, 0.0];
+        assert!(state.validate().is_err());
     }
 
     /// `capture`/`apply` round-trip through the real screen structs, not just the DTO.

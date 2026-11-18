@@ -195,6 +195,8 @@ impl MeshWorkspace {
             refinement_boxes,
             patches,
             &self.mesh_settings,
+            // TOR-02-LHT4CV6: the point just checked is the one snappyHexMesh keeps.
+            self.material_point,
         ) {
             self.error = Some(ErrorBanner::new(
                 "Could not start meshing: the case files could not be written.",

@@ -89,7 +89,9 @@ pub struct MeshRunOutcome {
     /// set checkMesh wrote for it — empty if `checkMesh` never ran or its report was unreadable.
     pub checks: Vec<QualityCheck>,
     /// TOR-02-5cX7LFj: parsed from the layer-addition log — empty if layer addition never ran or
-    /// produced no named rows.
+    /// produced no named rows. Defaults to empty when reading an outcome saved before this
+    /// field existed, so older project files still open (TOR-08-YN7t1Kz).
+    #[serde(default)]
     pub layer_coverage: Vec<LayerCoverage>,
     pub cancelled: bool,
 }

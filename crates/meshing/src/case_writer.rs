@@ -52,7 +52,17 @@ pub fn write_case(
     refinement_boxes: &[RefinementBox],
     patches: &PatchSet,
     settings: &MeshSettings,
+    location_in_mesh: [f32; 3],
 ) -> std::io::Result<()> {
+    // TOR-02-LHT4CV6: the material point becomes snappyHexMesh's `locationInMesh` — the region
+    // around it is the one kept. A non-finite coordinate would write `NaN`/`inf` into the dict.
+    if location_in_mesh.iter().any(|c| !c.is_finite()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the material point has a non-finite coordinate; set it to a point in the fluid \
+             region on the Geometry Workspace",
+        ));
+    }
     for patch in &patches.patches {
         if !is_valid_openfoam_word(&patch.name) {
             return Err(std::io::Error::new(
@@ -80,7 +90,7 @@ pub fn write_case(
     )?;
     std::fs::write(
         case_dir.join("system/snappyHexMeshDict"),
-        snappy_hex_mesh_dict_text(refinement_boxes, patches, settings),
+        snappy_hex_mesh_dict_text(refinement_boxes, patches, settings, location_in_mesh),
     )?;
 
     geometry::stl::write(mesh, &case_dir.join("constant/triSurface/geometry.stl"))
@@ -135,6 +145,7 @@ fn snappy_hex_mesh_dict_text(
     refinement_boxes: &[RefinementBox],
     patches: &PatchSet,
     settings: &MeshSettings,
+    location_in_mesh: [f32; 3],
 ) -> String {
     let mut regions = String::new();
     for (i, rb) in refinement_boxes.iter().enumerate() {
@@ -161,7 +172,7 @@ fn snappy_hex_mesh_dict_text(
 
     format!(
         "{header}geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n    }}\n{regions}}};\n\n\
-         castellatedMeshControls\n{{\n    maxLocalCells 1000000;\n    maxGlobalCells 2000000;\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n{patch_lines}        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n    }}\n}};\n\n\
+         castellatedMeshControls\n{{\n    maxLocalCells 1000000;\n    maxGlobalCells 2000000;\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n{patch_lines}        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n    }}\n    locationInMesh ({loc_x} {loc_y} {loc_z});\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n}};\n\n\
          addLayersControls\n{{\n    layers {{ }}\n    relativeSizes true;\n}};\n\n\
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n}};\n",
@@ -169,6 +180,9 @@ fn snappy_hex_mesh_dict_text(
         level_min = settings.surface_level_min,
         level_max = settings.surface_level_max,
         resolve_feature_angle = crate::suggested_fix::SHARP_FEATURE_ANGLE_DEG,
+        loc_x = location_in_mesh[0],
+        loc_y = location_in_mesh[1],
+        loc_z = location_in_mesh[2],
     )
 }
 
@@ -213,6 +227,7 @@ mod tests {
             &refinement_boxes,
             &patches,
             &MeshSettings::default(),
+            [0.25, -1.5, 3.0],
         )
         .expect("write_case");
 
@@ -226,6 +241,14 @@ mod tests {
             .expect("snappyHexMeshDict");
         assert!(snappy_dict.contains("geometry.stl"));
         assert!(snappy_dict.contains("refinementBox0"));
+        // TOR-02-LHT4CV6: the material point is written as snappyHexMesh's locationInMesh,
+        // inside castellatedMeshControls.
+        let castellated = snappy_dict
+            .split("castellatedMeshControls")
+            .nth(1)
+            .and_then(|rest| rest.split("snapControls").next())
+            .expect("castellatedMeshControls block");
+        assert!(castellated.contains("    locationInMesh (0.25 -1.5 3);\n"));
 
         assert!(dir.join("constant/triSurface/geometry.stl").exists());
 
@@ -258,8 +281,36 @@ mod tests {
             &[],
             &patches,
             &MeshSettings::default(),
+            [0.0, 0.0, 0.0],
         );
         assert!(result.is_err());
+        assert!(!dir.join("system/snappyHexMeshDict").exists());
+    }
+
+    /// A non-finite material point would put `NaN`/`inf` into `locationInMesh`; it is rejected
+    /// before anything is written.
+    #[test]
+    fn test_write_case_rejects_non_finite_location_in_mesh() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-nan-location-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let result = write_case(
+            &dir,
+            &test_mesh(),
+            &DomainBox {
+                upstream_chords: 1.0,
+                downstream_chords: 1.0,
+            },
+            &[],
+            &PatchSet::default(),
+            &MeshSettings::default(),
+            [0.0, f32::INFINITY, 0.0],
+        );
+        let err = result.expect_err("a non-finite location must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!dir.join("system/snappyHexMeshDict").exists());
     }
 
@@ -274,6 +325,7 @@ mod tests {
                 surface_level_min: 0,
                 surface_level_max: 1,
             },
+            [0.0, 0.0, 0.0],
         );
         assert!(text.contains("            level (0 1);\n"));
         assert!(text.contains("    resolveFeatureAngle 30;\n"));
