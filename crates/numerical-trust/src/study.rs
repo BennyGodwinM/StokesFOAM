@@ -387,11 +387,20 @@ pub fn read_cell_count(case_dir: &Path) -> Result<usize, String> {
         .map_err(|_| "has no mesh (constant/polyMesh/owner)".to_string())?;
     let owner = post_processing::poly_mesh::parse_owner_or_neighbour(&text)
         .map_err(|_| "has an unreadable mesh owner file".to_string())?;
-    owner
+    let max = *owner
         .iter()
         .max()
-        .map(|m| m + 1)
-        .ok_or_else(|| "has an empty mesh".to_string())
+        .ok_or_else(|| "has an empty mesh".to_string())?;
+    // Every cell owns at least one face, so a valid mesh never has more cells than faces. A
+    // larger index means a corrupt (or hostile) owner file — rejected rather than trusted,
+    // which also rules out `max + 1` overflowing.
+    if max >= owner.len() {
+        return Err(format!(
+            "has a corrupt mesh owner file (cell index {max} with only {} faces)",
+            owner.len()
+        ));
+    }
+    Ok(max + 1)
 }
 
 fn read_final_values(case_dir: &Path) -> Result<ForceValues, String> {
@@ -912,6 +921,21 @@ pub(crate) mod tests {
 
         let dirs = prepare_study(&base, &study_dir, RefinementRatio::Two).unwrap();
         assert_eq!(dirs, planned_case_dirs(&study_dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A corrupt owner file naming a cell index beyond the face count (here `usize::MAX`,
+    /// whose `+ 1` would overflow) is a named error, never a cell count.
+    #[test]
+    fn test_read_cell_count_rejects_out_of_range_owner_index() {
+        let root = unique_dir("owner-corrupt");
+        let dir = root.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("owner"), format!("2\n(\n0\n{}\n)\n", usize::MAX)).unwrap();
+        let err = read_cell_count(&root).unwrap_err();
+        assert!(err.contains("corrupt mesh owner file"), "{err}");
+        write_owner(&root, 5);
+        assert_eq!(read_cell_count(&root), Ok(5));
         let _ = std::fs::remove_dir_all(&root);
     }
 
