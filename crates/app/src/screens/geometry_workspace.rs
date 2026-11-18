@@ -10,6 +10,7 @@ use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
 use geometry::repair::RepairReport;
 use geometry::stl::StlError;
+use geometry::wrap::WrapReport;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -158,6 +159,19 @@ pub struct GeometryWorkspace {
     /// imported mesh's bounding-box X-extent) and every refinement box added so far.
     pub domain: DomainBox,
     pub refinement_boxes: Vec<RefinementBox>,
+
+    /// TOR-02-LHT4CV6: the material point the Mesh Workspace (S-02) checks before meshing.
+    pub material_point: [f32; 3],
+
+    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: the "Wrap Surface" panel's state.
+    pub wrap_dialog_open: bool,
+    pub wrap_resolution_mm: String,
+    pub wrap_resolution_error: Option<String>,
+    /// Set when a failed confirmation should move focus to the resolution field; `gui.rs`
+    /// requests focus and clears this the frame it is rendered (mirrors
+    /// `new_project_focus_name_field`).
+    pub wrap_focus_resolution_field: bool,
+    pub wrap_report: Option<WrapReport>,
 }
 
 impl Default for GeometryWorkspace {
@@ -196,6 +210,12 @@ impl Default for GeometryWorkspace {
                 downstream_chords: 20.0,
             },
             refinement_boxes: Vec::new(),
+            material_point: [0.0, 0.0, 0.0],
+            wrap_dialog_open: false,
+            wrap_resolution_mm: String::new(),
+            wrap_resolution_error: None,
+            wrap_focus_resolution_field: false,
+            wrap_report: None,
         }
     }
 }
@@ -212,6 +232,11 @@ pub fn new_project_open_button_id() -> egui::Id {
 
 pub fn recover_button_id() -> egui::Id {
     egui::Id::new("stokesfoam.recover.recover_button")
+}
+
+/// TOR-01-15Ha9W0: the stable id focus moves to on a rejected wrap resolution.
+pub fn wrap_resolution_field_id() -> egui::Id {
+    egui::Id::new("stokesfoam.wrap.resolution_field")
 }
 
 impl GeometryWorkspace {
@@ -431,6 +456,44 @@ impl GeometryWorkspace {
                 ));
                 self.state = ScreenState::Error;
                 true
+            }
+        }
+    }
+
+    /// TOR-01-15Ha9W0: the exact validation error text shown next to the wrap-resolution field.
+    pub const WRAP_RESOLUTION_ERROR: &'static str = "Enter a wrap resolution greater than 0 mm.";
+
+    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: parses the wrap-resolution field and, if valid, replaces
+    /// the imported mesh with its wrapped surface, recording the deviation report. On an
+    /// invalid (zero/negative/unparseable) resolution, sets the field's validation error and
+    /// moves focus to it — the geometry is left completely unchanged (this never mutates
+    /// `self.imported_mesh` on the error path). A no-op when nothing has been imported.
+    pub fn submit_wrap(&mut self) -> bool {
+        let Some(mesh) = &self.imported_mesh else {
+            return false;
+        };
+        let resolution_mm: f64 = match self.wrap_resolution_mm.trim().parse() {
+            Ok(v) => v,
+            Err(_) => {
+                self.wrap_resolution_error = Some(Self::WRAP_RESOLUTION_ERROR.to_string());
+                self.wrap_focus_resolution_field = true;
+                return false;
+            }
+        };
+        match geometry::wrap::wrap_surface(mesh, resolution_mm) {
+            Ok((wrapped, report)) => {
+                self.watertight_loop_count = report.remaining_open_loops;
+                self.wrap_report = Some(report);
+                self.imported_mesh = Some(wrapped);
+                self.wrap_resolution_error = None;
+                self.wrap_dialog_open = false;
+                self.selected_faces.clear();
+                true
+            }
+            Err(geometry::wrap::WrapError::NonPositiveResolution) => {
+                self.wrap_resolution_error = Some(Self::WRAP_RESOLUTION_ERROR.to_string());
+                self.wrap_focus_resolution_field = true;
+                false
             }
         }
     }
@@ -671,6 +734,49 @@ impl GeometryWorkspace {
         }
     }
 
+    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: the "Wrap Surface" panel — a labelled wrap-resolution
+    /// field, inline validation error (naming the problem and the fix, moving focus to the
+    /// field on a failed confirmation), and the deviation report once a wrap has run.
+    pub fn render_wrap_panel(&mut self, ui: &mut egui::Ui) {
+        if self.imported_mesh.is_none() {
+            return;
+        }
+        if !self.wrap_dialog_open {
+            if ui.button("Wrap Surface").clicked() {
+                self.wrap_dialog_open = true;
+                self.wrap_resolution_error = None;
+            }
+        } else {
+            ui.label("Wrap resolution (mm)");
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.wrap_resolution_mm)
+                    .id(wrap_resolution_field_id()),
+            );
+            if self.wrap_focus_resolution_field {
+                field.request_focus();
+                self.wrap_focus_resolution_field = false;
+            }
+            if let Some(err) = &self.wrap_resolution_error {
+                ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), err);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    self.wrap_dialog_open = false;
+                    self.wrap_resolution_error = None;
+                }
+                if ui.button("Confirm").clicked() {
+                    self.submit_wrap();
+                }
+            });
+        }
+        if let Some(report) = &self.wrap_report {
+            ui.label(format!(
+                "Wrapped surface: {} open-edge loops · largest deviation {:.3} mm",
+                report.remaining_open_loops, report.largest_deviation
+            ));
+        }
+    }
+
     /// Renders the Populated state: the mesh summary and watertight/repair status, the
     /// face-selection list with its "Name as patch…" context menu, and the domain/refinement
     /// form — called by `gui.rs` and by this crate's tests, so a test exercising this function
@@ -737,6 +843,9 @@ impl GeometryWorkspace {
                     });
                 });
         }
+
+        ui.separator();
+        self.render_wrap_panel(ui);
 
         ui.separator();
         ui.label("Drag a rectangle to box-select faces (top view); right-click to name them.");
@@ -852,6 +961,17 @@ impl GeometryWorkspace {
         for label in self.refinement_box_labels() {
             ui.label(label);
         }
+
+        ui.separator();
+        ui.label("Material point (checked before meshing — TOR-02-LHT4CV6)");
+        ui.horizontal(|ui| {
+            ui.label("X");
+            ui.add(egui::DragValue::new(&mut self.material_point[0]).speed(0.1));
+            ui.label("Y");
+            ui.add(egui::DragValue::new(&mut self.material_point[1]).speed(0.1));
+            ui.label("Z");
+            ui.add(egui::DragValue::new(&mut self.material_point[2]).speed(0.1));
+        });
     }
 
     /// TOR-01-HVR247g: a top-down preview of the mesh; dragging on it box-selects faces, and
@@ -1225,6 +1345,76 @@ endsolid cube
         assert_eq!(report.remaining_open_loops, 0);
         assert_eq!(screen.watertight_loop_count, 0);
         assert!(report.volume_change_percent() < 1.0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-01-gjbVCHn: wrapping an imported mesh with open-edge loops at a 2mm resolution
+    /// produces a watertight surface whose deviation is reported and bounded by the resolution.
+    #[test]
+    fn test_wrap_closes_imported_mesh_and_reports_deviation() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        assert_eq!(screen.watertight_loop_count, 1);
+
+        screen.wrap_dialog_open = true;
+        screen.wrap_resolution_mm = "2".to_string();
+        let submitted = screen.submit_wrap();
+
+        assert!(submitted);
+        assert_eq!(screen.watertight_loop_count, 0);
+        assert!(!screen.wrap_dialog_open);
+        let report = screen.wrap_report.expect("should have a wrap report");
+        assert_eq!(report.remaining_open_loops, 0);
+        assert!(report.largest_deviation <= 2.0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-01-15Ha9W0: a zero wrap resolution is rejected with the exact text next to the
+    /// field, focus moves there, and the geometry is left completely unchanged.
+    #[test]
+    fn test_wrap_rejects_zero_resolution_and_moves_focus() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let mesh_before = screen.imported_mesh.clone();
+        let loops_before = screen.watertight_loop_count;
+
+        screen.wrap_dialog_open = true;
+        screen.wrap_resolution_mm = "0".to_string();
+        let submitted = screen.submit_wrap();
+
+        assert!(!submitted);
+        assert_eq!(
+            screen.wrap_resolution_error.as_deref(),
+            Some("Enter a wrap resolution greater than 0 mm.")
+        );
+        assert!(screen.wrap_focus_resolution_field);
+        assert_eq!(
+            screen.imported_mesh, mesh_before,
+            "geometry must be unchanged"
+        );
+        assert_eq!(screen.watertight_loop_count, loops_before);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A negative wrap resolution is rejected the same way as zero.
+    #[test]
+    fn test_wrap_rejects_negative_resolution() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+
+        screen.wrap_dialog_open = true;
+        screen.wrap_resolution_mm = "-5".to_string();
+        assert!(!screen.submit_wrap());
+        assert_eq!(
+            screen.wrap_resolution_error.as_deref(),
+            Some("Enter a wrap resolution greater than 0 mm.")
+        );
 
         let _ = std::fs::remove_file(&path);
     }

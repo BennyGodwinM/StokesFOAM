@@ -5,6 +5,8 @@
 //! TOR-04-62vW5Nx / TOR-04-5XAwmFI.
 
 use crate::widgets::error_banner::ErrorBanner;
+use run_control::convergence::ConvergenceCriterion;
+use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
 use run_control::session::{RunEvent, RunSession};
 use std::path::PathBuf;
@@ -40,6 +42,12 @@ pub struct PopulatedAction {
     pub history_row_clicked: Option<usize>,
 }
 
+/// What a click on the run settings panel asked for.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunSettingsAction {
+    pub apply_convergence_clicked: bool,
+}
+
 pub struct RunMonitoring {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -49,6 +57,18 @@ pub struct RunMonitoring {
     current_run_id: Option<String>,
     pub case_dir: PathBuf,
     history_path: PathBuf,
+    /// TOR-04-RGQuJRC: the run settings' core-count field — defaults to physical cores minus
+    /// one, the same default `MeshWorkspace` uses (TOR-02-beIdTso).
+    pub num_cores: u32,
+    /// TOR-04-vLvHbD1: the monitored-quantity convergence criterion the user has configured, if
+    /// any — applied to the session on `begin_run`.
+    pub convergence_criterion: Option<ConvergenceCriterion>,
+    /// The convergence-criterion editor's text field for tolerance/window, kept as text so an
+    /// in-progress edit isn't silently coerced.
+    pub convergence_quantity: MonitoredQuantity,
+    pub convergence_tolerance_percent: String,
+    pub convergence_window: String,
+    pub convergence_enabled: bool,
 }
 
 impl Default for RunMonitoring {
@@ -62,6 +82,12 @@ impl Default for RunMonitoring {
             current_run_id: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             history_path: std::env::temp_dir().join("stokesfoam.runs.json"),
+            num_cores: wsl2_bridge::detected_default_core_count(),
+            convergence_criterion: None,
+            convergence_quantity: MonitoredQuantity::Cd,
+            convergence_tolerance_percent: "0.1".to_string(),
+            convergence_window: "100".to_string(),
+            convergence_enabled: false,
         }
     }
 }
@@ -90,8 +116,14 @@ impl RunMonitoring {
             self.history = loaded;
         }
 
-        match RunSession::start(DEFAULT_DISTRIBUTION, case_dir, make_backend()) {
-            Ok(session) => {
+        match RunSession::start(
+            DEFAULT_DISTRIBUTION,
+            case_dir,
+            make_backend(),
+            self.num_cores,
+        ) {
+            Ok(mut session) => {
+                session.convergence_criterion = self.convergence_criterion;
                 let id = next_run_id();
                 self.current_run_id = Some(id.clone());
                 self.history.push(RunRecord {
@@ -112,6 +144,54 @@ impl RunMonitoring {
                 self.state = ScreenState::Error;
             }
         }
+    }
+
+    /// TOR-04-vLvHbD1: builds the convergence criterion from the editor's text fields, storing
+    /// either the parsed criterion or a validation error naming the problem — called when the
+    /// user applies the convergence-criterion editor.
+    pub fn apply_convergence_criterion(&mut self) -> Result<(), String> {
+        if !self.convergence_enabled {
+            self.convergence_criterion = None;
+            return Ok(());
+        }
+        let tolerance_percent: f64 = self
+            .convergence_tolerance_percent
+            .trim()
+            .parse()
+            .map_err(|_| "Enter a valid tolerance percentage.".to_string())?;
+        let window: usize = self
+            .convergence_window
+            .trim()
+            .parse()
+            .map_err(|_| "Enter a valid iteration window (a whole number).".to_string())?;
+        if tolerance_percent <= 0.0 {
+            return Err("Enter a tolerance percentage greater than 0.".to_string());
+        }
+        if window == 0 {
+            return Err("Enter an iteration window greater than 0.".to_string());
+        }
+        self.convergence_criterion = Some(ConvergenceCriterion {
+            quantity: self.convergence_quantity,
+            tolerance_percent,
+            window,
+        });
+        Ok(())
+    }
+
+    /// TOR-04-PAzJ5Rl: every Cl/Cd/Cm sample tailed so far.
+    pub fn force_coeff_samples(&self) -> &[run_control::force_coeffs::ForceCoeffSample] {
+        self.session
+            .as_ref()
+            .map(|s| s.force_coeff_samples())
+            .unwrap_or(&[])
+    }
+
+    /// TOR-04-vLvHbD1: the criterion name the run converged on, if the last convergence was a
+    /// monitored-quantity one rather than the residual-based criterion.
+    pub fn converged_criterion_name(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.converged_criterion_name.clone())
     }
 
     /// Called once per frame while a run is in flight. Returns the event the caller must act on.
@@ -190,15 +270,58 @@ impl RunMonitoring {
         ui.spinner();
     }
 
-    /// TOR-04-alxx3vv / TOR-04-5XAwmFI: the live residual plot, status line, Stop control, and
-    /// Run History table.
+    /// TOR-04-RGQuJRC / TOR-04-vLvHbD1: the run settings panel — the core-count field
+    /// (defaulting to physical cores minus one) and the monitored-quantity convergence-criterion
+    /// editor (quantity, tolerance, window).
+    pub fn render_run_settings(&mut self, ui: &mut egui::Ui) -> RunSettingsAction {
+        let mut action = RunSettingsAction::default();
+        ui.label("Run settings");
+        ui.horizontal(|ui| {
+            ui.label("Core count");
+            ui.add(egui::DragValue::new(&mut self.num_cores).range(1..=256));
+        });
+
+        ui.checkbox(&mut self.convergence_enabled, "Stop on monitored quantity");
+        if self.convergence_enabled {
+            egui::Grid::new("convergence_criterion_grid").show(ui, |ui| {
+                ui.label("Quantity");
+                egui::ComboBox::from_id_source("convergence_quantity")
+                    .selected_text(self.convergence_quantity.label())
+                    .show_ui(ui, |ui| {
+                        for q in [
+                            MonitoredQuantity::Cl,
+                            MonitoredQuantity::Cd,
+                            MonitoredQuantity::Cm,
+                        ] {
+                            ui.selectable_value(&mut self.convergence_quantity, q, q.label());
+                        }
+                    });
+                ui.end_row();
+                ui.label("Tolerance (%)");
+                ui.text_edit_singleline(&mut self.convergence_tolerance_percent);
+                ui.end_row();
+                ui.label("Window (iterations)");
+                ui.text_edit_singleline(&mut self.convergence_window);
+                ui.end_row();
+            });
+            if ui.button("Apply").clicked() {
+                action.apply_convergence_clicked = true;
+            }
+        }
+        action
+    }
+
+    /// TOR-04-alxx3vv / TOR-04-5XAwmFI / TOR-04-PAzJ5Rl / TOR-04-vLvHbD1: the live residual
+    /// plot, the Cl/Cd/Cm force-coefficient plot, status line (naming the monitored-quantity
+    /// convergence criterion once one has fired), Stop control, and Run History table.
     pub fn render_populated_state(&self, ui: &mut egui::Ui) -> PopulatedAction {
         let mut action = PopulatedAction::default();
 
         let samples = self.samples();
-        let status_text = match samples.last() {
-            Some(last) => format!("Iteration {} · Status: Running", last.iteration),
-            None => "Status: Running".to_string(),
+        let status_text = match (self.converged_criterion_name(), samples.last()) {
+            (Some(name), _) => format!("Converged — {name}"),
+            (None, Some(last)) => format!("Iteration {} · Status: Running", last.iteration),
+            (None, None) => "Status: Running".to_string(),
         };
         ui.label(status_text);
 
@@ -220,6 +343,30 @@ impl RunMonitoring {
                         .filter_map(|s| s.fields.get(field).map(|r| [s.iteration as f64, *r]))
                         .collect();
                     plot_ui.line(egui_plot::Line::new(points).name(field));
+                }
+            });
+
+        let force_coeffs = self.force_coeff_samples();
+        ui.label("Force coefficients");
+        egui_plot::Plot::new("force_coeffs_plot")
+            .height(220.0)
+            .y_axis_label("Coefficient")
+            .x_axis_label("Iteration")
+            .show(ui, |plot_ui| {
+                for (label, pick) in [
+                    (
+                        "Cl",
+                        (|s: &run_control::force_coeffs::ForceCoeffSample| s.cl)
+                            as fn(&run_control::force_coeffs::ForceCoeffSample) -> f64,
+                    ),
+                    ("Cd", |s| s.cd),
+                    ("Cm", |s| s.cm),
+                ] {
+                    let points: egui_plot::PlotPoints = force_coeffs
+                        .iter()
+                        .map(|s| [s.iteration as f64, pick(s)])
+                        .collect();
+                    plot_ui.line(egui_plot::Line::new(points).name(label));
                 }
             });
 
@@ -315,7 +462,12 @@ mod tests {
     /// caller is told to switch to Post-Processing.
     #[test]
     fn test_converged_run_is_recorded_in_history_with_log_path() {
-        let mut screen = RunMonitoring::default();
+        // Single-process: this test is about history recording, not TOR-04-RGQuJRC's parallel
+        // core count.
+        let mut screen = RunMonitoring {
+            num_cores: 1,
+            ..RunMonitoring::default()
+        };
         let dir = unique_dir("converged");
         std::fs::create_dir_all(&dir).unwrap();
         let history_path = dir.join("test.runs.json");
@@ -378,5 +530,142 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(dir.join("500/U").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-RGQuJRC: the literal example the TOR names — on a machine the test tells it has 8
+    /// physical cores, the core-count field defaults to 7.
+    #[test]
+    fn test_default_core_count_field_is_physical_cores_minus_one() {
+        assert_eq!(wsl2_bridge::default_core_count_from(8), 7);
+        let screen = RunMonitoring {
+            num_cores: wsl2_bridge::default_core_count_from(8),
+            ..RunMonitoring::default()
+        };
+        assert_eq!(screen.num_cores, 7);
+    }
+
+    /// TOR-04-RGQuJRC: a core count above 1 decomposes the case before the solver starts, and
+    /// the final time directory is reconstructed at the case root once the run ends.
+    #[test]
+    fn test_begin_run_with_core_count_decomposes_and_reconstructs() {
+        let mut screen = RunMonitoring {
+            num_cores: 4,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("parallel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let history_path = dir.join("test.runs.json");
+
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(4, "1000");
+        screen.begin_run(
+            &dir,
+            history_path,
+            "2026-11-17T09:14:00Z".to_string(),
+            || Box::new(backend),
+        );
+        for i in 0..4 {
+            assert!(dir.join(format!("processor{i}")).exists());
+        }
+
+        // Decomposing -> Solving -> Reconstructing -> done.
+        for _ in 0..3 {
+            screen.poll();
+        }
+        assert!(dir.join("1000").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-vLvHbD1: a Cd convergence criterion of 0.1% over 100 iterations marks the run
+    /// "Converged — Cd" and stops the backend.
+    #[test]
+    fn test_monitored_convergence_marks_converged_with_criterion_name() {
+        let mut screen = RunMonitoring {
+            num_cores: 1,
+            ..RunMonitoring::default()
+        };
+        screen.convergence_enabled = true;
+        screen.convergence_quantity = MonitoredQuantity::Cd;
+        screen.convergence_tolerance_percent = "0.1".to_string();
+        screen.convergence_window = "100".to_string();
+        screen.apply_convergence_criterion().expect("should apply");
+
+        let dir = unique_dir("monitored");
+        let post = dir.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&post).unwrap();
+        let mut text = String::from("# Time Cm Cd Cl\n");
+        for t in 1..=100 {
+            let cd = if t == 100 { 1.0005 } else { 1.0 };
+            text.push_str(&format!("{t} 0.0 {cd} 0.0\n"));
+        }
+        std::fs::write(post.join("forceCoeffs.dat"), text).unwrap();
+
+        let history_path = dir.join("test.runs.json");
+        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        screen.begin_run(
+            &dir,
+            history_path,
+            "2026-11-17T09:14:00Z".to_string(),
+            || Box::new(backend),
+        );
+
+        let event = screen.poll();
+        assert_eq!(event, RunMonitoringEvent::Converged);
+        assert_eq!(screen.converged_criterion_name(), Some("Cd".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-PAzJ5Rl: the last plotted Cl/Cd/Cm values equal the last row of the forceCoeffs
+    /// output file once the run ends.
+    #[test]
+    fn test_force_coeffs_last_sample_matches_last_file_row_at_run_end() {
+        let mut screen = RunMonitoring {
+            num_cores: 1,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("force-coeffs-ui");
+        let post = dir.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&post).unwrap();
+        std::fs::write(
+            post.join("forceCoeffs.dat"),
+            "# Time Cm Cd Cl\n1 0.01 0.02 0.03\n2 0.012 0.019 0.031\n",
+        )
+        .unwrap();
+
+        let history_path = dir.join("test.runs.json");
+        let backend = StubBackend::new().with_exit_code(0);
+        screen.begin_run(
+            &dir,
+            history_path,
+            "2026-11-17T09:14:00Z".to_string(),
+            || Box::new(backend),
+        );
+        screen.poll();
+
+        let last = screen
+            .force_coeff_samples()
+            .last()
+            .expect("should have a last sample");
+        assert_eq!(last.iteration, 2);
+        assert_eq!(last.cl, 0.031);
+        assert_eq!(last.cd, 0.019);
+        assert_eq!(last.cm, 0.012);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An invalid convergence editor field is rejected rather than silently applied.
+    #[test]
+    fn test_apply_convergence_criterion_rejects_invalid_tolerance() {
+        let mut screen = RunMonitoring {
+            convergence_enabled: true,
+            convergence_tolerance_percent: "not a number".to_string(),
+            ..RunMonitoring::default()
+        };
+        assert!(screen.apply_convergence_criterion().is_err());
+        assert!(screen.convergence_criterion.is_none());
     }
 }

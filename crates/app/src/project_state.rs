@@ -222,6 +222,7 @@ mod tests {
                         passed: true,
                         failed_cells: vec![],
                     }],
+                    layer_coverage: vec![],
                     cancelled: false,
                 }),
                 override_recorded: false,

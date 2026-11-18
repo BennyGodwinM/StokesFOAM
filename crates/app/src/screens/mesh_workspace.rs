@@ -4,11 +4,13 @@
 //! own Loading state.
 
 use crate::widgets::error_banner::ErrorBanner;
-use geometry::domain::{DomainBox, RefinementBox};
+use geometry::domain::{DomainBox, MaterialPointProblem, RefinementBox};
 use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
+use meshing::layer_coverage::LayerCoverage;
 use meshing::quality_parser::QualityCheck;
 use meshing::runner::{run_mesh_sequence, MeshRunOutcome, MeshStage};
+use meshing::yplus::{self, YPlusInputs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -60,6 +62,23 @@ pub struct MeshWorkspace {
     pub override_validation_error: Option<String>,
 
     pub case_dir: PathBuf,
+
+    /// TOR-02-LHT4CV6: the material point checked before any mesher process starts. Set from
+    /// the Geometry Workspace (S-01); defaults to the origin, which is almost never a correct
+    /// placement for real geometry, so a real project is expected to set this explicitly.
+    pub material_point: [f32; 3],
+    /// TOR-02-beIdTso: the project's parallel core count — defaults to physical cores minus
+    /// one, shared with Run & Monitoring's own default (TOR-04-RGQuJRC).
+    pub num_cores: u32,
+
+    /// TOR-02-Ioz8qju: the y-plus calculator's input fields (kept as text so an in-progress or
+    /// invalid edit doesn't get silently coerced) and its last result.
+    pub yplus_freestream_speed: String,
+    pub yplus_reference_length: String,
+    pub yplus_density: String,
+    pub yplus_viscosity: String,
+    pub yplus_target_y_plus: String,
+    pub yplus_result: Option<Result<f64, String>>,
 }
 
 impl Default for MeshWorkspace {
@@ -78,6 +97,14 @@ impl Default for MeshWorkspace {
             override_needs_initial_focus: true,
             override_validation_error: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
+            material_point: [0.0, 0.0, 0.0],
+            num_cores: wsl2_bridge::detected_default_core_count(),
+            yplus_freestream_speed: String::new(),
+            yplus_reference_length: String::new(),
+            yplus_density: String::new(),
+            yplus_viscosity: String::new(),
+            yplus_target_y_plus: String::new(),
+            yplus_result: None,
         }
     }
 }
@@ -95,6 +122,12 @@ impl MeshWorkspace {
         patches: &PatchSet,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
     ) {
+        if let Some(banner) = Self::check_material_point(mesh, domain, self.material_point) {
+            self.error = Some(banner);
+            self.state = ScreenState::Error;
+            return;
+        }
+
         if let Err(e) = meshing::case_writer::write_case(
             &self.case_dir,
             mesh,
@@ -117,11 +150,17 @@ impl MeshWorkspace {
         let cancelled = Arc::clone(&self.mesh_cancelled);
         let case_dir = self.case_dir.clone();
 
+        let num_cores = self.num_cores;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut backend = make_backend();
-            let outcome =
-                run_mesh_sequence(&mut *backend, DEFAULT_DISTRIBUTION, &case_dir, &cancelled);
+            let outcome = run_mesh_sequence(
+                &mut *backend,
+                DEFAULT_DISTRIBUTION,
+                &case_dir,
+                num_cores,
+                &cancelled,
+            );
             let _ = tx.send(outcome);
         });
 
@@ -188,11 +227,7 @@ impl MeshWorkspace {
 
     /// TOR-02-8ZWRzWX: the exact message a failed run shows, naming the failing stage.
     fn failure_banner(stage: MeshStage) -> ErrorBanner {
-        let program = match stage {
-            MeshStage::BlockMesh => "blockMesh",
-            MeshStage::SnappyHexMesh => "snappyHexMesh",
-            MeshStage::CheckMesh => "checkMesh",
-        };
+        let program = stage.program();
         ErrorBanner::new(
             format!("Mesh generation failed: {program} exited with an error."),
             "See the log for the failing stage.",
@@ -216,6 +251,61 @@ impl MeshWorkspace {
             .as_ref()
             .map(|o| o.checks.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// TOR-02-5cX7LFj: the last run's per-patch layer coverage rows.
+    pub fn layer_coverage(&self) -> &[LayerCoverage] {
+        self.last_outcome
+            .as_ref()
+            .map(|o| o.layer_coverage.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// TOR-02-LHT4CV6: the exact banner to show (and block meshing with) when the material
+    /// point is placed wrong — checked before any case is written or mesher process started.
+    pub fn check_material_point(
+        mesh: &TriangleMesh,
+        domain: &DomainBox,
+        material_point: [f32; 3],
+    ) -> Option<ErrorBanner> {
+        let (domain_min, domain_max) = domain.world_bounds(mesh);
+        match geometry::domain::check_material_point(material_point, mesh, domain_min, domain_max) {
+            Some(MaterialPointProblem::InsideGeometry) => Some(ErrorBanner::new(
+                "Cannot mesh: the material point is inside the geometry, so the wrong region \
+                 would be meshed.",
+                "Move the material point into the fluid region on the Geometry Workspace (S-01).",
+                "OK",
+            )),
+            Some(MaterialPointProblem::OutsideDomain) => Some(ErrorBanner::new(
+                "Cannot mesh: the material point is outside the domain.",
+                "Move the material point inside the domain box on the Geometry Workspace (S-01).",
+                "OK",
+            )),
+            None => None,
+        }
+    }
+
+    /// TOR-02-Ioz8qju: parses the calculator's text fields and computes the first-layer
+    /// thickness, storing either the value or an error message naming the problem — never
+    /// silently defaulting a missing/invalid field.
+    pub fn calculate_yplus(&mut self) {
+        let parse = |s: &str, field: &str| -> Result<f64, String> {
+            s.trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Enter a valid number for {field}."))
+        };
+        let result = (|| -> Result<f64, String> {
+            let inputs = YPlusInputs {
+                freestream_speed_mps: parse(&self.yplus_freestream_speed, "freestream speed")?,
+                reference_length_m: parse(&self.yplus_reference_length, "reference length")?,
+                density_kg_m3: parse(&self.yplus_density, "density")?,
+                kinematic_viscosity_m2s: parse(&self.yplus_viscosity, "kinematic viscosity")?,
+                target_y_plus: parse(&self.yplus_target_y_plus, "target y-plus")?,
+            };
+            yplus::first_layer_thickness_m(&inputs)
+                .map_err(|_| "Every value must be greater than 0.".to_string())
+        })();
+        self.yplus_result = Some(result);
     }
 
     /// TOR-02-Yo3vqyT: selects (or, on a repeat click, clears) the check whose row was clicked,
@@ -271,6 +361,51 @@ impl MeshWorkspace {
         ui.button("Mesh")
     }
 
+    /// TOR-02-beIdTso: the project's parallel core count, used by both meshing and solving.
+    pub fn render_core_count_field(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Parallel core count");
+            ui.add(egui::DragValue::new(&mut self.num_cores).range(1..=256));
+        });
+    }
+
+    /// TOR-02-Ioz8qju: the y-plus first-layer-thickness calculator panel, with the Cf formula it
+    /// uses stated alongside the result.
+    pub fn render_yplus_calculator(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label("y-plus calculator");
+        egui::Grid::new("yplus_calculator_grid").show(ui, |ui| {
+            ui.label("Freestream speed (m/s)");
+            ui.text_edit_singleline(&mut self.yplus_freestream_speed);
+            ui.end_row();
+            ui.label("Reference length (m)");
+            ui.text_edit_singleline(&mut self.yplus_reference_length);
+            ui.end_row();
+            ui.label("Density (kg/m^3)");
+            ui.text_edit_singleline(&mut self.yplus_density);
+            ui.end_row();
+            ui.label("Kinematic viscosity (m^2/s)");
+            ui.text_edit_singleline(&mut self.yplus_viscosity);
+            ui.end_row();
+            ui.label("Target y-plus");
+            ui.text_edit_singleline(&mut self.yplus_target_y_plus);
+            ui.end_row();
+        });
+        if ui.button("Calculate").clicked() {
+            self.calculate_yplus();
+        }
+        ui.label(yplus::CF_FORMULA_STATEMENT);
+        match &self.yplus_result {
+            Some(Ok(value)) => {
+                ui.label(format!("First-layer thickness: {value:.3e} m"));
+            }
+            Some(Err(message)) => {
+                ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), message);
+            }
+            None => {}
+        }
+    }
+
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: progress indicator always visible; Cancel only once the
     /// run has been going for more than 10 seconds. Mirrors
     /// `GeometryWorkspace::render_loading_state`'s elapsed-time gate.
@@ -316,6 +451,24 @@ impl MeshWorkspace {
                     ui.end_row();
                 }
             });
+
+        let layer_coverage = self.layer_coverage().to_vec();
+        if !layer_coverage.is_empty() {
+            ui.separator();
+            ui.label("Layer Coverage");
+            egui::Grid::new("layer_coverage_table")
+                .striped(false)
+                .show(ui, |ui| {
+                    ui.label("Patch");
+                    ui.label("Full-coverage faces");
+                    ui.end_row();
+                    for row in &layer_coverage {
+                        ui.label(&row.patch);
+                        ui.label(format!("{:.1}%", row.percent));
+                        ui.end_row();
+                    }
+                });
+        }
 
         if let Some(fix) = meshing::suggested_fix::suggest_fix(&checks) {
             ui.separator();
@@ -516,6 +669,7 @@ mod tests {
                 stage_failed: None,
                 log_text: String::new(),
                 checks,
+                layer_coverage: Vec::new(),
                 cancelled: false,
             }),
             ..MeshWorkspace::default()
@@ -618,5 +772,181 @@ mod tests {
         let dir = unique_case_dir();
         assert!(workspace.submit_override(&dir, "demo").is_err());
         assert!(!workspace.override_recorded);
+    }
+
+    fn unit_cube_mesh() -> TriangleMesh {
+        let vertices = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let triangles = vec![
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 6, 5],
+            [4, 7, 6],
+            [0, 5, 1],
+            [0, 4, 5],
+            [3, 2, 6],
+            [3, 6, 7],
+            [0, 3, 7],
+            [0, 7, 4],
+            [1, 5, 6],
+            [1, 6, 2],
+        ];
+        TriangleMesh {
+            vertices,
+            triangles,
+        }
+    }
+
+    /// TOR-02-LHT4CV6: a material point inside a closed geometry blocks meshing with the exact
+    /// named problem and fix, and no mesher process starts.
+    #[test]
+    fn test_begin_mesh_blocked_when_material_point_inside_geometry() {
+        let mesh = unit_cube_mesh();
+        let domain = DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 10.0,
+        };
+        let mut workspace = MeshWorkspace {
+            case_dir: unique_case_dir(),
+            material_point: [0.5, 0.5, 0.5], // inside the unit cube
+            ..MeshWorkspace::default()
+        };
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_clone = started.clone();
+        workspace.begin_mesh(&mesh, &domain, &[], &PatchSet::default(), move || {
+            started_clone.store(true, Ordering::Relaxed);
+            Box::new(StubBackend::new())
+        });
+
+        assert_eq!(workspace.state, ScreenState::Error);
+        assert_eq!(
+            workspace.error.as_ref().unwrap().display_text(),
+            "Cannot mesh: the material point is inside the geometry, so the wrong region would \
+             be meshed. Move the material point into the fluid region on the Geometry Workspace \
+             (S-01)."
+        );
+        assert!(
+            !started.load(Ordering::Relaxed),
+            "no mesher process should start"
+        );
+    }
+
+    /// TOR-02-LHT4CV6: a material point outside the domain box blocks meshing with the exact
+    /// named problem and fix.
+    #[test]
+    fn test_begin_mesh_blocked_when_material_point_outside_domain() {
+        let mesh = unit_cube_mesh();
+        let domain = DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 1.0,
+        };
+        let mut workspace = MeshWorkspace {
+            case_dir: unique_case_dir(),
+            material_point: [1000.0, 1000.0, 1000.0], // outside both geometry and domain
+            ..MeshWorkspace::default()
+        };
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_clone = started.clone();
+        workspace.begin_mesh(&mesh, &domain, &[], &PatchSet::default(), move || {
+            started_clone.store(true, Ordering::Relaxed);
+            Box::new(StubBackend::new())
+        });
+
+        assert_eq!(workspace.state, ScreenState::Error);
+        assert_eq!(
+            workspace.error.as_ref().unwrap().display_text(),
+            "Cannot mesh: the material point is outside the domain. Move the material point \
+             inside the domain box on the Geometry Workspace (S-01)."
+        );
+        assert!(!started.load(Ordering::Relaxed));
+    }
+
+    /// A correctly-placed material point lets meshing proceed as normal.
+    #[test]
+    fn test_begin_mesh_proceeds_when_material_point_placed_correctly() {
+        let mesh = test_mesh();
+        let domain = DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 1.0,
+        };
+        let mut workspace = MeshWorkspace {
+            case_dir: unique_case_dir(),
+            ..MeshWorkspace::default()
+        };
+        workspace.begin_mesh(&mesh, &domain, &[], &PatchSet::default(), || {
+            Box::new(StubBackend::new().with_exit_code(0))
+        });
+        assert_eq!(workspace.state, ScreenState::Loading);
+        let _ = std::fs::remove_dir_all(&workspace.case_dir);
+    }
+
+    /// TOR-02-Ioz8qju: the exact TOR example produces a first-layer thickness within 1% of
+    /// 7.69e-6 m, via the real calculator state machine (text fields -> Calculate -> result).
+    #[test]
+    fn test_calculate_yplus_from_fields_matches_tor_example() {
+        let mut workspace = MeshWorkspace {
+            yplus_freestream_speed: "50".to_string(),
+            yplus_reference_length: "1".to_string(),
+            yplus_density: "1.225".to_string(),
+            yplus_viscosity: "1.5e-5".to_string(),
+            yplus_target_y_plus: "1".to_string(),
+            ..MeshWorkspace::default()
+        };
+        workspace.calculate_yplus();
+        let value = workspace
+            .yplus_result
+            .expect("should have a result")
+            .expect("should be Ok");
+        let expected = 7.69e-6;
+        assert!((value - expected).abs() / expected <= 0.01);
+    }
+
+    /// An invalid calculator field names the problem rather than silently defaulting.
+    #[test]
+    fn test_calculate_yplus_rejects_invalid_field() {
+        let mut workspace = MeshWorkspace {
+            yplus_freestream_speed: "not a number".to_string(),
+            yplus_reference_length: "1".to_string(),
+            yplus_density: "1.225".to_string(),
+            yplus_viscosity: "1.5e-5".to_string(),
+            yplus_target_y_plus: "1".to_string(),
+            ..MeshWorkspace::default()
+        };
+        workspace.calculate_yplus();
+        assert!(workspace.yplus_result.unwrap().is_err());
+    }
+
+    /// TOR-02-5cX7LFj: a run whose outcome carries layer-coverage rows exposes them unchanged.
+    #[test]
+    fn test_layer_coverage_exposes_last_outcome_rows() {
+        let workspace = MeshWorkspace {
+            last_outcome: Some(MeshRunOutcome {
+                stage_failed: None,
+                log_text: String::new(),
+                checks: Vec::new(),
+                layer_coverage: vec![
+                    LayerCoverage {
+                        patch: "wing".to_string(),
+                        percent: 97.3,
+                    },
+                    LayerCoverage {
+                        patch: "fuselage".to_string(),
+                        percent: 88.1,
+                    },
+                ],
+                cancelled: false,
+            }),
+            ..MeshWorkspace::default()
+        };
+        assert_eq!(workspace.layer_coverage().len(), 2);
+        assert_eq!(workspace.layer_coverage()[0].patch, "wing");
     }
 }
