@@ -2,7 +2,7 @@
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
 
 use crate::project_state::ProjectState;
-use crate::screens::case_setup_wizard::{CaseSetupWizard, ScreenState as CaseSetupScreenState};
+use crate::screens::case_setup_wizard::CaseSetupWizard;
 use crate::screens::geometry_workspace::{
     new_project_open_button_id, GeometryWorkspace, RecoverChoice, ScreenState, MIN_WINDOW_SIZE,
     RETRY_LABEL,
@@ -750,36 +750,15 @@ impl StokesFoamApp {
     /// TOR-03-uvQrkP0: the Case Setup Wizard's Empty/Error/Populated states. The tab itself is
     /// already gated by `MeshWorkspace::case_setup_unlocked()` (Epic REIorbV's `tab_enabled`),
     /// so this is only ever reached once a mesh has passed the quality gate or been overridden.
+    /// The screen owns its whole state machine (including writing the case and showing a
+    /// failed write's problem and next action) so its tests drive the exact same code path.
     fn render_case_setup_wizard(&mut self, ui: &mut egui::Ui) {
-        match self.case_setup.state {
-            CaseSetupScreenState::Empty => {
-                if let Some(family) = CaseSetupWizard::render_empty_state(ui) {
-                    self.case_setup.start(family, &self.geometry.patches);
-                }
-            }
-            CaseSetupScreenState::Error => {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "Could not write the case. Check the project folder is writable and try again.",
-                );
-                if ui.button("Retry").clicked() {
-                    self.case_setup.state = CaseSetupScreenState::Populated;
-                }
-            }
-            CaseSetupScreenState::Populated => {
-                if self.case_setup.solved {
-                    ui.label("Case written — no manual dictionary edit required.");
-                    return;
-                }
-                if self.case_setup.render_populated_state(ui) {
-                    let case_dir = self.mesh.case_dir.clone();
-                    match case_writer::dict_writer::write_case(&case_dir, &self.case_setup.wizard) {
-                        Ok(()) => self.case_setup.solved = true,
-                        Err(_) => self.case_setup.state = CaseSetupScreenState::Error,
-                    }
-                }
-            }
-        }
+        self.case_setup.render_screen(
+            ui,
+            &self.mesh.case_dir,
+            &self.geometry.patches,
+            self.geometry.chord_meters(),
+        );
     }
 
     /// TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-g5MAzhl / TOR-04-62vW5Nx /

@@ -539,6 +539,16 @@ impl GeometryWorkspace {
         Some(self.domain.dimensions(chord))
     }
 
+    /// The characteristic length (chord: the imported mesh's bounding-box X-extent) in meters,
+    /// via the project's length unit. `None` until both a project and a geometry exist, or when
+    /// the extent is not a positive finite length.
+    pub fn chord_meters(&self) -> Option<f64> {
+        let units = self.length_units()?;
+        let mesh = self.imported_mesh.as_ref()?;
+        let chord = units.to_meters(mesh.bounding_box().extent(0) as f64);
+        (chord.is_finite() && chord > 0.0).then_some(chord)
+    }
+
     /// TOR-01-SSU1p1F: the domain dimensions in meters, interpreting the geometry's lengths in
     /// the project's unit. `None` until both a project and a geometry exist.
     pub fn domain_dimensions_meters(&self) -> Option<(f64, f64)> {
