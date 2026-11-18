@@ -39,8 +39,8 @@ pub fn first_layer_thickness_m(inputs: &YPlusInputs) -> Result<f64, YPlusError> 
         return Err(YPlusError::NonPositiveInput);
     }
 
-    let reynolds = inputs.freestream_speed_mps * inputs.reference_length_m
-        / inputs.kinematic_viscosity_m2s;
+    let reynolds =
+        inputs.freestream_speed_mps * inputs.reference_length_m / inputs.kinematic_viscosity_m2s;
     let cf = 0.026 * reynolds.powf(-1.0 / 7.0);
     let tau_wall = cf * 0.5 * inputs.density_kg_m3 * inputs.freestream_speed_mps.powi(2);
     let u_tau = (tau_wall / inputs.density_kg_m3).sqrt();

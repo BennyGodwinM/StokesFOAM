@@ -136,10 +136,9 @@ impl RunSession {
         let Some(path) = force_coeffs::find_force_coeffs_file(&self.case_dir) else {
             return false;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(samples) = force_coeffs::read_force_coeffs_samples(&path) else {
             return false;
         };
-        let samples = force_coeffs::parse_force_coeffs_file(&text);
         if samples.len() != self.force_coeff_samples.len() {
             self.force_coeff_samples = samples;
             return true;
@@ -525,8 +524,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             );
         }
 
-        let decompose_dict =
-            std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
+        let decompose_dict = std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
         assert!(decompose_dict.contains("numberOfSubdomains 4;"));
 
         // Decomposing -> Solving.
@@ -552,7 +550,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let post = dir.join("postProcessing/forceCoeffs1/0");
         std::fs::create_dir_all(&post).unwrap();
         std::fs::write(
-            post.join("coefficient.dat"),
+            post.join("forceCoeffs.dat"),
             "# Time Cm Cd Cl\n1 0.01 0.02 0.03\n",
         )
         .unwrap();
@@ -568,7 +566,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         // A second row arrives before the run ends — the last plotted values must equal this
         // new last row.
         std::fs::write(
-            post.join("coefficient.dat"),
+            post.join("forceCoeffs.dat"),
             "# Time Cm Cd Cl\n1 0.01 0.02 0.03\n2 0.012 0.019 0.031\n",
         )
         .unwrap();
@@ -581,6 +579,39 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert_eq!(last.cd, 0.019);
         assert_eq!(last.cl, 0.031);
         assert_eq!(last.cm, 0.012);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-PAzJ5Rl: ESI OpenFOAM v2406's `coefficient.dat` layout (`Time Cd Cs Cl CmRoll
+    /// CmPitch CmYaw`) is tailed just as well as OpenFOAM 11's `forceCoeffs.dat` — the session
+    /// doesn't care which distribution wrote the file.
+    #[test]
+    fn test_force_coeffs_file_tails_the_esi_layout_too() {
+        let dir = unique_dir("force-coeffs-esi");
+        let post = dir.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&post).unwrap();
+        std::fs::write(
+            post.join("coefficient.dat"),
+            "# Time Cd Cs Cl CmRoll CmPitch CmYaw\n1 0.02 0.0 0.03 0.0 0.01 0.0\n",
+        )
+        .unwrap();
+
+        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        let mut session =
+            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
+        session.poll();
+
+        let sample = session
+            .force_coeff_samples()
+            .first()
+            .expect("should have a sample");
+        assert_eq!(sample.cd, 0.02);
+        assert_eq!(sample.cl, 0.03);
+        assert_eq!(
+            sample.cm, 0.01,
+            "Cm must come from CmPitch in the ESI layout"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -602,7 +633,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             let cd = if t == 100 { 1.0005 } else { 1.0 };
             text.push_str(&format!("{t} 0.0 {cd} 0.0\n"));
         }
-        std::fs::write(post.join("coefficient.dat"), text).unwrap();
+        std::fs::write(post.join("forceCoeffs.dat"), text).unwrap();
 
         let backend = StubBackend::new().with_delay_polls(1_000_000); // never exits on its own
         let mut session =

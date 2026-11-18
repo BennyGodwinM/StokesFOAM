@@ -132,7 +132,7 @@ pub fn wrap_surface(
     mesh: &TriangleMesh,
     resolution: f64,
 ) -> Result<(TriangleMesh, WrapReport), WrapError> {
-    if !(resolution > 0.0) {
+    if resolution <= 0.0 || resolution.is_nan() {
         return Err(WrapError::NonPositiveResolution);
     }
     let h = resolution;
@@ -180,9 +180,7 @@ pub fn wrap_surface(
         }
         let (i, j, k) = idx;
         let v = (0..2).all(|di| {
-            (0..2).all(|dj| {
-                (0..2).all(|dk| distance_at((i + di, j + dj, k + dk)) <= resolution)
-            })
+            (0..2).all(|dj| (0..2).all(|dk| distance_at((i + di, j + dj, k + dk)) <= resolution))
         });
         occupied.insert(idx, v);
         v
@@ -211,30 +209,12 @@ pub fn wrap_surface(
     // The 6 face directions, each naming the 4 corner offsets (in a consistent winding) of the
     // face shared between a cell and its neighbor one step in that direction.
     let faces: [([i32; 3], [[i32; 3]; 4]); 6] = [
-        (
-            [1, 0, 0],
-            [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]],
-        ),
-        (
-            [-1, 0, 0],
-            [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
-        ),
-        (
-            [0, 1, 0],
-            [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]],
-        ),
-        (
-            [0, -1, 0],
-            [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
-        ),
-        (
-            [0, 0, 1],
-            [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
-        ),
-        (
-            [0, 0, -1],
-            [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],
-        ),
+        ([1, 0, 0], [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]]),
+        ([-1, 0, 0], [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]]),
+        ([0, 1, 0], [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]]),
+        ([0, -1, 0], [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]),
+        ([0, 0, 1], [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]),
+        ([0, 0, -1], [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]]),
     ];
 
     for i in 0..dims[0] - 1 {

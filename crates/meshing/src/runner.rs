@@ -297,8 +297,7 @@ mod tests {
             ]
         );
 
-        let decompose_dict =
-            std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
+        let decompose_dict = std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
         assert!(decompose_dict.contains("numberOfSubdomains 4;"));
 
         let _ = std::fs::remove_dir_all(&dir);

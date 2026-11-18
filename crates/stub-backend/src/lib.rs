@@ -129,9 +129,7 @@ impl Backend for StubBackend {
                 match program {
                     "decomposePar" => {
                         for i in 0..*core_count {
-                            let _ = std::fs::create_dir_all(
-                                case_dir.join(format!("processor{i}")),
-                            );
+                            let _ = std::fs::create_dir_all(case_dir.join(format!("processor{i}")));
                         }
                     }
                     "reconstructParMesh" | "reconstructPar" => {

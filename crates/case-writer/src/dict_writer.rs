@@ -5,7 +5,6 @@
 //! them. TOR-03-2PuprqL / TOR-03-IKDRVS2.
 
 use crate::wizard_state::{FieldError, PatchRole, WizardState};
-use std::io::Write;
 use std::path::Path;
 
 /// Validates first (never writes a partial case) and, on success, writes every file a
@@ -190,10 +189,60 @@ pub struct ForceCoeffsConfig {
     pub cof_r: [f64; 3],
 }
 
-/// Appends a `forceCoeffs` function object to the `system/controlDict` that `meshing::case_writer`
-/// already wrote (this crate never rewrites that file wholesale — see the module doc), enabling
-/// live Cl/Cd/Cm output during a solve (TOR-04-PAzJ5Rl). Returns `Err` with no file changed when
-/// any patch name is not a valid OpenFOAM word.
+/// Finds an existing top-level `functions { ... }` block in `text` (dict syntax, not a general
+/// parser — a bareword `functions` immediately followed, past whitespace, by `{`), returning the
+/// byte offset of its matching closing `}` so a new entry can be inserted just before it. `None`
+/// when no such block exists yet. Other epics' own dict-writer code (e.g. a `forces` function
+/// object written by another epic) may already have created this block before this function
+/// ever runs — merging into it, rather than appending a second `functions {}` block, is what
+/// keeps both entries live: OpenFOAM does not merge two sibling `functions` dictionaries at the
+/// same level.
+fn find_functions_block_close(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("functions") {
+        let start = search_from + rel;
+        let end = start + "functions".len();
+        let is_word_boundary = |i: usize, before: bool| -> bool {
+            if before {
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+            } else {
+                i >= bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+            }
+        };
+        if is_word_boundary(start, true) && is_word_boundary(end, false) {
+            let mut i = end;
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'{' {
+                let mut depth = 1i32;
+                let mut j = i + 1;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    return Some(j - 1); // index of the matching closing brace
+                }
+            }
+        }
+        search_from = end;
+    }
+    None
+}
+
+/// Appends a `forceCoeffs` function object into the `system/controlDict` that
+/// `meshing::case_writer` already wrote (this crate never rewrites that file wholesale — see the
+/// module doc), enabling live Cl/Cd/Cm output during a solve (TOR-04-PAzJ5Rl). If a top-level
+/// `functions {}` block already exists in the file (e.g. written by another epic's own function
+/// object), `forceCoeffs1` is inserted inside it rather than appending a second, sibling
+/// `functions {}` block — OpenFOAM would not merge two of those, only read one. Returns `Err`
+/// with no file changed when any patch name is not a valid OpenFOAM word.
 pub fn append_force_coeffs_function_object(
     case_dir: &Path,
     config: &ForceCoeffsConfig,
@@ -208,8 +257,8 @@ pub fn append_force_coeffs_function_object(
     }
     let patch_list = config.patches.join(" ");
     let v = |p: [f64; 3]| format!("({} {} {})", p[0], p[1], p[2]);
-    let block = format!(
-        "\nfunctions\n{{\n    forceCoeffs1\n    {{\n        type            forceCoeffs;\n        libs            (\"libforces.so\");\n        patches         ({patch_list});\n        rho             rhoInf;\n        rhoInf          {rho_inf};\n        liftDir         {lift_dir};\n        dragDir         {drag_dir};\n        pitchAxis       {pitch_axis};\n        magUInf         {mag_u_inf};\n        lRef            {l_ref};\n        Aref            {a_ref};\n        CofR            {cof_r};\n        writeControl    timeStep;\n        writeInterval   1;\n    }}\n}}\n",
+    let entry = format!(
+        "    forceCoeffs1\n    {{\n        type            forceCoeffs;\n        libs            (\"libforces.so\");\n        patches         ({patch_list});\n        rho             rhoInf;\n        rhoInf          {rho_inf};\n        liftDir         {lift_dir};\n        dragDir         {drag_dir};\n        pitchAxis       {pitch_axis};\n        magUInf         {mag_u_inf};\n        lRef            {l_ref};\n        Aref            {a_ref};\n        CofR            {cof_r};\n        writeControl    timeStep;\n        writeInterval   1;\n    }}\n",
         rho_inf = config.rho_inf,
         lift_dir = v(config.lift_dir),
         drag_dir = v(config.drag_dir),
@@ -219,10 +268,18 @@ pub fn append_force_coeffs_function_object(
         a_ref = config.a_ref,
         cof_r = v(config.cof_r),
     );
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(case_dir.join("system/controlDict"))?;
-    file.write_all(block.as_bytes())
+
+    let control_dict_path = case_dir.join("system/controlDict");
+    let existing = std::fs::read_to_string(&control_dict_path)?;
+    let new_text = match find_functions_block_close(&existing) {
+        Some(close_brace_index) => {
+            let mut s = existing;
+            s.insert_str(close_brace_index, &entry);
+            s
+        }
+        None => format!("{existing}\nfunctions\n{{\n{entry}}}\n"),
+    };
+    std::fs::write(&control_dict_path, new_text)
 }
 
 #[cfg(test)]
@@ -362,9 +419,46 @@ mod tests {
             .expect("should append");
 
         let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
-        assert!(text.contains("startFrom latestTime;"), "original content kept");
+        assert!(
+            text.contains("startFrom latestTime;"),
+            "original content kept"
+        );
         assert!(text.contains("forceCoeffs1"));
         assert!(text.contains("(wing fuselage)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `functions {}` block another epic's own writer already created (e.g. a `forces`
+    /// function object) is merged into — `forceCoeffs1` lands inside the SAME block, not a
+    /// second sibling `functions {}` block OpenFOAM would never read.
+    #[test]
+    fn test_append_force_coeffs_merges_into_an_existing_functions_block() {
+        let dir = unique_dir("force-coeffs-merge");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "startFrom latestTime;\n\nfunctions\n{\n    wing_forces\n    {\n        type forces;\n    }\n}\n",
+        )
+        .unwrap();
+
+        append_force_coeffs_function_object(&dir, &force_coeffs_config(vec!["wing"]))
+            .expect("should append");
+
+        let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert_eq!(
+            text.matches("functions").count(),
+            1,
+            "exactly one functions block, not two: {text}"
+        );
+        assert!(text.contains("wing_forces"), "earlier entry kept");
+        assert!(text.contains("forceCoeffs1"), "new entry merged in");
+        // Both entries fall inside the same single pair of braces.
+        let functions_at = text.find("functions").unwrap();
+        let open_brace = text[functions_at..].find('{').unwrap() + functions_at;
+        let wing_forces_at = text.find("wing_forces").unwrap();
+        let force_coeffs_at = text.find("forceCoeffs1").unwrap();
+        assert!(wing_forces_at > open_brace && force_coeffs_at > open_brace);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
