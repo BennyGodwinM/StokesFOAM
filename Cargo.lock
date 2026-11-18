@@ -221,6 +221,7 @@ dependencies = [
  "assert_cmd",
  "bytemuck",
  "case-writer",
+ "change-history",
  "clap",
  "dark-light",
  "dirs 5.0.1",
@@ -932,6 +933,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ced0551234e87afee12411d535648dd89d2e7f34c78b753395567aff3d447ff"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "change-history"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

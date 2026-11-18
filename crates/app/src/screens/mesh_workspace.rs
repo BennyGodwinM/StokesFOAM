@@ -336,14 +336,15 @@ impl MeshWorkspace {
             self.override_validation_error = Some(err.clone());
             return Err(err);
         }
-        crate::change_log::append_entry(
+        change_history::append_entry(
             project_dir,
             project_name,
-            &crate::change_log::ChangeLogEntry {
-                timestamp: crate::change_log::now_rfc3339(),
+            &change_history::ChangeEntry {
+                timestamp: change_history::now_rfc3339(),
                 kind: "mesh_quality_override".to_string(),
                 description: "Mesh quality gate overridden".to_string(),
                 justification: Some(justification.to_string()),
+                ..Default::default()
             },
         )
         .map_err(|e| e.to_string())?;

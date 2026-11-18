@@ -312,6 +312,12 @@ this epic — building it here would create a backwards dependency. This matches
 already-stated Storage convention ("a JSON/TOML change-history log", PHY-35/PRJ-01); Epic
 notBBDU reads and extends this same file rather than replacing it.
 
+**Superseded (Epic notBBDU):** `crates/change-history` now exists. `crates/app/src/change_log.rs`
+was deleted — its `append_entry`/`now_rfc3339`/`ChangeLogEntry` moved into the new crate verbatim
+(`ChangeLogEntry` renamed `ChangeEntry`, with every new field `#[serde(default)]` so files
+written by this epic's code still parse). The `.history.jsonl` file itself was never replaced,
+only extended, exactly as planned above — see design-notes entry 40.
+
 ## 27. `crates/project-store` Is Generic Over the Caller's State Type
 
 **Decision:** `crates/project-store` (atomic writes, autosave, lock detection, undo/redo,
@@ -534,6 +540,50 @@ failed), but TOR-05-NdYX1ws's own Error state already covers "exists but not yet
 no TOR requires the Empty/Populated boundary to track convergence specifically rather than "any
 run at all".
 
+## 44. Change History Is Append-Only End to End; Suppression Is Derived, Never a Stored Flag
+
+**Decision:** `crates/change-history::ChangeLog` never rewrites an earlier entry. Suppressing a
+change, or resolving a dependency conflict, appends a new entry (`kind: "suppression"` /
+`"dependency_resolution"`) that *marks* an earlier one rather than editing it in place. Whether
+change #N is currently suppressed (`is_suppressed`) and what it currently references
+(`effective_patch_referenced`) are both derived by replaying the log, not read from a mutable
+field on the original entry.
+
+**Rationale:** The pre-existing `change_log.rs` test (`test_append_entry_is_additive`, moved into
+this crate) already asserts "a true append, never an overwrite" as a trust property of the log —
+mutating an entry's `suppressed` flag in place to implement TOR-06-iTPXv3J/XJQfbcf/yOALijI would
+have broken that property for the sake of this epic's own TORs. Deriving state from the full
+replay instead keeps the on-disk log tamper-evident (every past state is reconstructible from the
+unmodified entries) while still satisfying TOR-06-gIrS165's "the suppression itself [is] a new
+entry" literally rather than figuratively.
+
+## 45. Dependency Detection Is Patch-Name Matching, Not a Generic Field Graph
+
+**Decision:** A change can optionally declare `patch_created`/`patch_referenced` (both
+`Option<String>`); `ChangeLog::dependents_of` finds every live change whose effective
+`patch_referenced` equals another change's `patch_created`.
+
+**Rationale:** TOR-06-XJQfbcf's own example ("change #41 references a patch created by change
+#37") is a patch-name dependency, and no TOR in this epic asks for a more general field-level
+dependency graph (e.g. "change B edited a field change A also touched"). A generic graph would
+be unused machinery; this two-field model is the minimal shape the TOR's Given/When/Then
+actually exercises, and a later epic can extend `ChangeEntry` further if a richer dependency
+kind is ever required.
+
+## 46. History & Trust's File Read Is Synchronous; `Loading` Exists but Is Never Visibly Reached
+
+**Decision:** `HistoryTrust::open` reads `<name>.history.jsonl` synchronously (no background
+thread, unlike the Mesh/Geometry Workspaces' long-running external processes) and resolves
+straight through `ScreenState::Loading` to Empty/Populated/Error within the same call.
+
+**Rationale:** The S-06 wireframe's switcher includes a Loading state with its own region text
+("Loading change history…"), and `CLAUDE.md`'s UX Baseline requires every data-bearing screen to
+render all four states — so the state, its text, and `render_loading_state` all exist and are
+directly unit-tested. But a local file read of this size has no observable latency worth a
+background thread and a second render pass; unlike Mesh Workspace's `blockMesh`/`snappyHexMesh`
+run, there is nothing here for a progress indicator or a Cancel control (CLAUDE.md's
+Progress feedback rule) to attach to.
+
 ---
 
 ## Known Issues and Deferred Work
@@ -551,9 +601,9 @@ run at all".
   step.
 - **"Save and reopen with zero differences" (TOR-08-YN7t1Kz) scopes to editable project state,
   not the change-history log:** `ProjectState` covers the geometry and mesh screens' own state;
-  the separate `<name>.history.jsonl` audit trail (Epic REIorbV's `change_log.rs`) is
-  intentionally not part of the save/reopen comparison — it is an append-only log, not editable
-  state to round-trip.
+  the separate `<name>.history.jsonl` audit trail (originally Epic REIorbV's `change_log.rs`,
+  now `crates/change-history`, Epic notBBDU) is intentionally not part of the save/reopen
+  comparison — it is an append-only log, not editable state to round-trip.
 - **No literal OS-level crash test:** TOR-08-4IgNFBl's "1,000 simulated power cuts" and
   TOR-08-9pSr1Ek/jXiRL4l's "force-stopped" are tested by exercising the atomic-write and
   recovery-segment primitives directly (a structural proof, not a sampled one) — a real

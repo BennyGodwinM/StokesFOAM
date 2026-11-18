@@ -1,4 +1,3 @@
-pub mod change_log;
 pub mod cli;
 pub mod gui;
 pub mod logging;
