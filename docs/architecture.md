@@ -1,10 +1,11 @@
 # StokesFOAM — Architecture Document
 
-> **Note:** Refreshed 2026-11-17 after Epic YptOlU9 (Run Control & Monitoring) completed, on top of
-> Epic OD4mavv (Case Setup Wizard), Epic l44GpCB (Reliability), Epic REIorbV (Mesh Generation &
-> Quality Gate), Epic 5SBgt9C (Geometry Import & Preparation), and Epic mVeMcNZ (Walking
-> Skeleton). Sections that describe unbuilt epics are marked *(planned)* or *(to be completed
-> during implementation)*. Run `/peak-workflow:refresh-docs` after completing further epics.
+> **Note:** Refreshed 2026-11-18 after Epic jNF7Dy7 (Post-Processing) completed — the last Phase 2
+> epic — on top of Epic YptOlU9 (Run Control & Monitoring), Epic OD4mavv (Case Setup Wizard),
+> Epic l44GpCB (Reliability), Epic REIorbV (Mesh Generation & Quality Gate), Epic 5SBgt9C
+> (Geometry Import & Preparation), and Epic mVeMcNZ (Walking Skeleton). Sections that describe
+> unbuilt epics are marked *(planned)* or *(to be completed during implementation)*. Run
+> `/peak-workflow:refresh-docs` after completing further epics.
 
 ---
 
@@ -17,9 +18,10 @@ drives OpenFOAM (v2406 and OpenFOAM 11) as an external process inside WSL2, with
 standing in for the real solver during fast tests.
 
 The built system is the application shell, the CLI entry point, the backend interface, the theme
-system, the native geometry/meshing/case-writer/run-control crates, a minimal real 3D viewport,
-and the Geometry Workspace (S-01), Mesh Workspace (S-02), Case Setup Wizard (S-03), and Run &
-Monitoring (S-04) screens. The Geometry Workspace imports ASCII and binary STL files, runs a
+system, the native geometry/meshing/case-writer/run-control/post-processing crates, a minimal
+real 3D viewport, and the Geometry Workspace (S-01), Mesh Workspace (S-02), Case Setup Wizard
+(S-03), Run & Monitoring (S-04), and Post-Processing (S-05) screens. The Geometry Workspace
+imports ASCII and binary STL files, runs a
 watertight check and open-loop repair, names patches from selected faces, sizes a domain box, and
 adds refinement boxes. The Mesh Workspace writes a minimal OpenFOAM case, runs `blockMesh` then
 `snappyHexMesh` then `checkMesh` with progress and cancel, shows a mesh-quality check table that
@@ -35,8 +37,12 @@ residuals cross the written `fvSolution` criteria (auto-switching to Post-Proces
 cause when the solver stops unexpectedly, and keeps one Run History shared by interactive and
 headless runs; `run-script --headless` validates a sweep script, generates one case variant per
 combination, and runs them under a concurrency limit without letting one failure stop the rest.
-A project now saves and reopens exactly (atomic writes, a 30-second autosave with crash recovery,
-real undo/redo) — Epic l44GpCB. Post-processing is not yet built.
+Post-Processing reads a converged run's final time directory straight from the real
+`constant/polyMesh` and field files on disk — never from any in-app run metadata, so a case
+solved from a plain WSL terminal reads identically to one solved through the GUI — lets the user
+add a cut plane and read a field value at a picked point, and exports a short text report of the
+case name, cell count, and displayed values. A project now saves and reopens exactly (atomic
+writes, a 30-second autosave with crash recovery, real undo/redo) — Epic l44GpCB.
 
 ---
 
@@ -52,6 +58,7 @@ real undo/redo) — Epic l44GpCB. Post-processing is not yet built.
 | Case setup core | Rust (`crates/case-writer`, no FFI) | Built | Wizard state (solver family, per-patch boundary-condition role, inlet velocity/turbulence, scheme defaults) and validation; writes `fvSchemes`/`fvSolution`/`turbulenceProperties`/`0/{U,p,k,epsilon}` — never a partial case (validates first) |
 | Run control core | Rust (`crates/run-control`, no FFI) | Built | `RunSession` drives `simpleFoam` over the existing `Backend` trait with no extra thread (`poll` is called once per UI frame); residual parsing/convergence, a `RunHistory` shared by interactive and headless runs (persisted via `project-store::atomic_write`), and the headless sweep executor (validates a TOML sweep script, generates case variants, runs them under a worker-pool concurrency limit) |
 | Change history core | Rust (`crates/change-history`, no FFI) | Built | `ChangeLog` — ordered, append-only change-history log (field/old value/new value/timestamp); `suppress`/`resolve_and_suppress` (suppress-and-replay, with dependency-graph detection between changes); reads/extends `<name>.history.jsonl` (superseded `crates/app/src/change_log.rs`, which only wrote to it) |
+| Post-processing core | Rust (`crates/post-processing`, no FFI) | Built | Reads the real `constant/polyMesh/{points,faces,owner,neighbour}` and `<time>/{U,p,k,epsilon}` files OpenFOAM itself wrote (no app-specific metadata); axis-aligned cut-plane ray intersection and nearest-cell lookup; plain-text report generation |
 | Live residual plot | `egui_plot` 0.28.1 | Built | Live per-field residual lines on the Run & Monitoring screen |
 | Geometry/visualization interop | C++ (narrow interface) | Planned | Wraps OpenCASCADE (STEP import, Phase 8a) and VTK (mesh/field data, rendering). No C++ in the tree yet; no `cpp/` directory exists |
 | GPU viewport | `wgpu` 0.20 via `egui-wgpu` 0.28 | Built (minimal) | A real, minimal 3D mesh view in the Mesh Workspace: flat-shaded triangles, one directional light, an orbit camera, per-cell highlight recoloring. `eframe`'s `Renderer` is explicitly `Wgpu` (see Key Decisions below — the walking skeleton only ever wired `wgpu` as `eframe`'s *default* renderer feature, which was never actually enabled; `Renderer::default()` was resolving to `Glow` until this epic turned the `wgpu` feature on) |
@@ -127,11 +134,11 @@ is built by Epic YptOlU9 (Run Control & Monitoring).
 
 ## 5. Backend Architecture
 
-Nine workspace crates (`Cargo.toml` members):
+Ten workspace crates (`Cargo.toml` members):
 
 | Crate | Contents |
 | --- | --- |
-| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes, `run_script` — the headless sweep entry point), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning both screens), `theme.rs` (tokens), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport), `screens/geometry_workspace.rs` (S-01 state and rendering), `screens/mesh_workspace.rs` (S-02 state and rendering), `screens/case_setup_wizard.rs` (S-03 state and rendering), `screens/run_monitoring.rs` (S-04 state and rendering), `screens/history_trust.rs` (S-06 Change History region state and rendering — Epic notBBDU), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes, `run_script` — the headless sweep entry point), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning both screens), `theme.rs` (tokens), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport, now with `OrbitCamera::screen_to_ray`), `screens/geometry_workspace.rs` (S-01 state and rendering), `screens/mesh_workspace.rs` (S-02 state and rendering), `screens/case_setup_wizard.rs` (S-03 state and rendering), `screens/run_monitoring.rs` (S-04 state and rendering), `screens/post_processing.rs` (S-05 state and rendering), `screens/history_trust.rs` (S-06 Change History region state and rendering — Epic notBBDU), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
 | `crates/change-history` (lib, pure Rust, no `app` dependency) | `ChangeEntry` (field/old value/new value/timestamp, plus `patch_created`/`patch_referenced` for dependency detection, `suppresses`/`resolves` for the two meta-entry kinds), `ChangeLog` (`load`/`record`/`rebuild_full`/`suppress`/`resolve_and_suppress`/`dependents_of`/`effective_patch_referenced`/`persist_from`), `diff`, `append_entry`/`now_rfc3339` (moved from the walking skeleton's `crates/app/src/change_log.rs`, now deleted) — Epic notBBDU |
 | `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`) — state types now serde-serializable for `ProjectState` |
 | `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL — `controlDict`'s `endTime` is 1000, not 1, since Epic YptOlU9's `simpleFoam` run reads it and `residualControl` stops it early on convergence), `runner.rs` (`run_mesh_sequence`, `MeshStage`, `MeshRunOutcome`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output`), `suggested_fix.rs` (`suggest_fix`) — `MeshRunOutcome`/`QualityCheck`/`MeshStage` now serde-serializable |
@@ -140,6 +147,7 @@ Nine workspace crates (`Cargo.toml` members):
 | `crates/project-store` (lib, pure Rust, no `app` dependency) | `atomic_write.rs` (`atomic_write`, `save_json`/`load_json`), `autosave.rs` (`should_autosave`, rotating-segment `write_recovery_segment`/`recover`), `lock.rs` (`acquire_lock`/`release_lock`/`was_unclean_shutdown`), `undo.rs` (`UndoStack<T>`), `run_lock.rs` (`Run`, `RunLockedError`) — generic over the caller's own state type, so it has no dependency on `app` and no cycle |
 | `crates/wsl2-bridge` | `Backend` trait (`start`/`poll_output`/`try_wait`/`cancel`), `BackendError`, `Wsl2Bridge` (drives `wsl.exe` with piped output and a kept `Child` handle) |
 | `crates/stub-backend` | `StubBackend` (succeeds by default; `forced_unreachable(distribution)` returns `Unreachable`; `with_output`/`with_exit_code`/`with_delay_polls`/`with_output_per_poll` builders for deterministic progress/cancel/streaming tests) |
+| `crates/post-processing` (lib, pure Rust, no FFI, no `app` dependency) | `poly_mesh.rs` (`parse_points`/`parse_faces`/`parse_owner_or_neighbour`, `compute_cell_centers` — averages every touching face's center), `field_reader.rs` (`parse_field_file` — `uniform`/`nonuniform` `internalField`, `find_latest_time_dir`, `read_result_fields`), `cut_plane.rs` (`Axis`, `CutPlane`, `ray_plane_intersection`, `nearest_cell`), `report.rs` (`generate_report_text`, `write_report`) — reads only real on-disk OpenFOAM files, never any `app`-specific metadata |
 
 Geometry import and mesh generation both run on a background thread with the same
 channel-plus-shared-cancellation-flag shape: `GeometryWorkspace::begin_import`/`poll_import`/
@@ -180,6 +188,22 @@ gains a hidden `--stub-backend` test-only flag (mirroring the existing hidden
 `self-check-logging` subcommand) so `assert_cmd` can exercise the full headless path with no
 WSL2/OpenFOAM installation.
 
+**Post-processing (Epic jNF7Dy7).** `crates/post-processing` reads real OpenFOAM output files
+directly — `constant/polyMesh/{points,faces,owner,neighbour}` and `<time>/{U,p,k,epsilon}` — with
+no dependency on `run_control::session::RunSession` or any other in-app run metadata, so a case
+solved from a plain WSL terminal (TOR-05-jOrfkkV) reads identically to one solved through the
+GUI. A cell's center is the average of the centers of every face that touches it (via `owner` for
+every face, `neighbour` for internal faces) — a documented simplification of the true
+volume-weighted centroid, in the same spirit as `meshing::quality_parser`'s own disclaimer. The
+cut plane is logically axis-aligned, and the picked point comes from ray–plane intersection
+against it (`OrbitCamera::screen_to_ray` → `cut_plane::ray_plane_intersection` →
+`cut_plane::nearest_cell`) — never mesh/triangle ray casting. The plane and the picked point are
+drawn as a 2D `egui` painter overlay on the *same* `MeshViewport` rect Mesh Workspace already
+uses (`PostProcessing::draw_viewport_overlay`), not a second `wgpu` render pipeline —
+`MeshViewport`'s existing flat-shaded-triangle path is completely unchanged. `MeshWorkspace` and
+`PostProcessing` each get their own `MeshViewport` instance (`gui.rs`'s `viewport` and
+`post_viewport` fields).
+
 **Change history & rollback (Epic notBBDU).** `crates/change-history`'s `ChangeLog` is an
 in-memory view over the same `<name>.history.jsonl` file the walking skeleton wrote
 (`crates/app/src/change_log.rs`, now deleted — that module's `append_entry`/`now_rfc3339` moved
@@ -195,9 +219,9 @@ log. The History & Trust screen (S-06, `crates/app/src/screens/history_trust.rs`
 Change History table and the dependency-conflict `AlertDialog` region; the same screen's
 mesh-convergence/GCI and credibility-record regions are Epic KbcEj8T's.
 
-Not built yet: the job runner beyond `run-control`, any OpenFOAM case-file *reader* (the writer
-now exists, minimally, in `crates/meshing`, `crates/case-writer`, and the residual-log reader in
-`crates/run-control`), Post-Processing (S-05, Epic jNF7Dy7's), and the mesh-convergence/GCI and
+Not built yet: the job runner beyond `run-control`, any OpenFOAM case-file *reader* beyond
+`crates/post-processing` (the writer exists, minimally, in `crates/meshing`, `crates/case-writer`,
+and the residual-log reader in `crates/run-control`), and the mesh-convergence/GCI and
 credibility-record regions of S-06 (Epic KbcEj8T's).
 
 ---
@@ -233,10 +257,11 @@ kept separate from its `egui` rendering, so UX-contract logic (form validation, 
 progress-visibility thresholds) stays unit-testable without a windowing system. The reference
 pattern is `crates/app/src/screens/geometry_workspace.rs`, now joined by
 `crates/app/src/screens/mesh_workspace.rs`, `crates/app/src/screens/case_setup_wizard.rs`,
-`crates/app/src/screens/run_monitoring.rs`, and `crates/app/src/screens/history_trust.rs`;
-`gui.rs`'s screen dispatch is still a plain `if self.active_tab == N` chain (tab 0 → Geometry
-Workspace, tab 1 → Mesh Workspace, …, tab 5 → History & Trust), not a shared `Screen` trait.
-Each screen's `render_*` methods are called by both `gui.rs` and the integration tests.
+`crates/app/src/screens/run_monitoring.rs`, `crates/app/src/screens/post_processing.rs`, and
+`crates/app/src/screens/history_trust.rs`; `gui.rs`'s screen dispatch is still a plain
+`if self.active_tab == N` chain (tab 0 → Geometry Workspace, tab 1 → Mesh Workspace, …, tab 4 →
+Post-Processing, tab 5 → History & Trust), not a shared `Screen` trait. Each screen's `render_*`
+methods are called by both `gui.rs` and the integration tests.
 
 The Geometry Workspace renders the mesh as a 2D top-down (XY) preview. Patches are named from a
 clicked face (right-click context menu) or from a rectangle drag that selects faces by their
@@ -290,8 +315,28 @@ from `RunSession::samples()`, a status line, a Stop button, and a Run History
 `<case_dir>/<run_id>.log` by `RunMonitoring::finish_run`, then opened via the same
 `notepad`-spawn pattern `gui.rs::open_mesh_log` already uses). Reaching convergence
 (`run_control::residual::is_converged` against the fixed `fvSolution` criteria) switches
-`StokesFoamApp::active_tab` to Post-Processing — S-05's own content is Epic jNF7Dy7's, but the
-tab switch itself is this epic's to build.
+`StokesFoamApp::active_tab` to Post-Processing and calls `PostProcessing::open` directly, so the
+screen already has fields loaded the instant the tab switches.
+
+The Post-Processing screen (S-05) reads straight from disk, never from `RunSession`/`RunHistory`
+or any other in-app run metadata — `PostProcessing::open` calls
+`post_processing::field_reader::find_latest_time_dir` and `read_result_fields`, then
+`post_processing::poly_mesh::load_poly_mesh`, so a case solved from a plain WSL terminal reads
+identically to one solved through the GUI (TOR-05-jOrfkkV). `PostProcessing::maybe_open` (called
+every frame the tab renders) keeps the Empty state showing with zero disk access until some time
+directory beyond `0` exists (a practical, file-only proxy for "a run has happened here"), then
+makes a real `open` attempt — `open` itself is what Retry calls again on the same `case_dir`.
+"Add Cut Plane" picks an axis-aligned plane through the mesh's own bounding-box center
+(`cut_plane::default_cut_plane`); clicking inside the Populated state's viewport calls
+`MeshViewport::screen_to_ray` (an `OrbitCamera` passthrough) and intersects the resulting
+world-space ray with that plane (`cut_plane::ray_plane_intersection`), then looks up the nearest
+real cell center (`cut_plane::nearest_cell`, computed from the polyMesh `owner`/`neighbour`
+face-touch average, never mesh/triangle ray casting) to read every loaded field at that cell. The
+plane and the picked point are drawn as a 2D `egui` painter overlay directly on the viewport's
+own `rect` (`PostProcessing::draw_viewport_overlay`) — `MeshViewport`'s `wgpu` pipeline is
+completely unchanged; Post-Processing gets its own `MeshViewport` instance (`gui.rs`'s
+`post_viewport` field) rather than sharing Mesh Workspace's. "Export Report…" writes
+`post_processing::report::generate_report_text`'s output to a native Save dialog's chosen path.
 
 The History & Trust screen (S-06, Change History region only) owns a
 `change_history::ChangeLog`, opened lazily (`HistoryTrust::open`, via

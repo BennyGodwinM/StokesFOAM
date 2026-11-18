@@ -97,6 +97,44 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-05-qfryvEN",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Post-processing in the MVP includes derived quantities, so the user must be able to view computed fields such as pressure, vorticity, and wall-related values."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§7",
+            "step": null,
+            "paraphrase": "The functional summary groups derived quantities under post-processing, so the listed fields belong to that function and must be selectable for display."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-2qbyXRx",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The zero-manual-edit goal requires that force coefficients match a manual OpenFOAM run, so the force totals must be broken out and checkable against the solver output."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§7",
+            "step": null,
+            "paraphrase": "Post-processing covers derived quantities, and the force breakdown by patch is the reportable form of those quantities that the engineer reviews."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []

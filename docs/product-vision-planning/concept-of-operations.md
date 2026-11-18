@@ -1,7 +1,7 @@
 # StokesFOAM — Concept of Operations (ConOps)
 
-**Document Version:** 1.1
-**Date:** 2026-11-13
+**Document Version:** 1.2
+**Date:** 2026-11-17
 **Status:** Draft
 
 ---
@@ -70,13 +70,17 @@ is accompanied by an explicit statement of how much it can be trusted.
 2. On the Geometry Workspace (S-01), clicks the "Import Geometry…" button, selects the STL file.
    The geometry tree shows triangle count and a watertight-check result.
 3. If the check finds open-edge loops, clicks the "Repair" button on the Geometry Workspace
-   (S-01); the panel reports the count fixed and the resulting volume change.
+   (S-01); the panel reports the count fixed and the resulting volume change. If Repair cannot
+   close the surface (e.g. a multi-part export with gaps and overlaps), clicks "Wrap Surface" on
+   S-01, sets the wrap resolution, and the panel reports a watertight wrapped surface and its
+   largest deviation from the original.
 4. On the Geometry Workspace (S-01), selects faces in the 3D viewport (click, or box-select) and
    names them as patches (inlet, outlet, wall, farfield) via the right-click context menu.
 5. On the Geometry Workspace (S-01), defines a domain box (chord multiples upstream/downstream)
    and clicks "Add Refinement Box" for one refinement region around the geometry.
 6. On the Mesh Workspace (S-02), clicks the "Mesh" button — blockMesh then snappyHexMesh run,
-   with a live progress indicator and cancel button.
+   with a live progress indicator and cancel button; snappyHexMesh runs in parallel on the
+   project's core count, and the mesh is reconstructed before the quality check.
 7. On the Mesh Workspace (S-02), the Mesh Check table shows pass/fail per check; on pass, the
    workflow bar's "Case Setup" tab becomes enabled.
 8. On the Case Setup Wizard (S-03), picks "Steady incompressible (simpleFoam)," sets inlet
@@ -232,8 +236,8 @@ STL/STEP ──▶ [Geometry] ──▶ [Mesh] ──▶ [Case Setup] ──▶ 
 | Area | MVP functions |
 | --- | --- |
 | Project Management | New/save/open, autosave, crash recovery, undo/redo, change history + rollback/replay, run queue + history, locking |
-| Geometry | STL import, watertight check + repair, patch naming/selection, domain + refinement shapes |
-| Meshing | blockMesh/snappyHexMesh wrappers, mesh-quality gate + override, size estimate |
+| Geometry | STL import, watertight check + repair, surface wrap, patch naming/selection, domain + refinement shapes |
+| Meshing | blockMesh/snappyHexMesh wrappers, parallel snappyHexMesh, mesh-quality gate + override, size estimate |
 | Case Setup | Steady incompressible RANS wizard, boundary-condition validation, scheme/solver defaults |
 | Run Control | Run/stop/restart, parallel decomposition, queueing, failure diagnosis |
 | Live Monitoring | Live residuals/forces, picking/query, context menus |
@@ -270,3 +274,6 @@ Never Happen" hazard table does not apply.
 | Change history | The ordered log of edits a project has had, supporting undo and selective rollback/replay |
 | WSL2 | Windows Subsystem for Linux v2 — runs the real OpenFOAM solver on Windows |
 | Stub backend | A fake OpenFOAM used in tests that writes known logs/time directories without a real solve |
+| Surface wrap | Replacing a dirty or multi-part surface with a single watertight surface that follows it within a set resolution |
+| Decomposition | Splitting a mesh or case into per-core parts (decomposePar) so a mesher or solver runs in parallel, then joining them back (reconstructPar) |
+| Material point | The point that tells snappyHexMesh which side of the geometry is the fluid region to mesh |
