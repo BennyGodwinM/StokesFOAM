@@ -147,7 +147,7 @@ original in-memory demo stack, which only ever remembered "opened the New Projec
 **Rationale:** Predefined roles give standard behavior and accelerators for free (TOR-01-pjmjYL8,
 TOR-01-i2wX5oD). TOR-08-DCa18VD required exact state matching across 100 undo/100 redo steps, so
 the demo stack had to become real rather than stay a placeholder. It is a snapshot stack (full
-`ProjectState` clones), not a diff/patch scheme — see decision 27.
+`ProjectState` snapshots), not a diff/patch scheme — see decision 28.
 
 ## 14. Layout Floor and Single Heading
 
@@ -233,10 +233,10 @@ silent scale error between the entered value and the OpenFOAM case in meters
 **Decision:** `project::create()` still validates the name (`project::name_problem` rejects an
 empty name, path separators and other reserved characters, control characters, and a trailing
 period) before anything is written. What changes in Epic l44GpCB: the moment a project exists,
-`gui.rs` immediately overwrites that same path with a full `project_state::ProjectState` via
-`project_store::atomic_write::save_json` (write-temp-then-rename, never a partial file), every
-edit re-saves atomically the same way, and a 30-second autosave plus crash recovery exist on top
-(see decisions 28–30).
+`project.rs` writes a full `project_state::ProjectState` through `project_store::atomic_write`
+(write-temp-then-rename, `sync_all` before rename, never a partial file). Every later edit, undo/redo,
+and autosave is queued on the one ordered `BackgroundWriter` worker, so writes never block the UI
+thread, and a 30-second autosave plus crash recovery exist on top (see decisions 28–30).
 
 **Rationale:** The project name becoming part of a file path is still why `name_problem` exists
 (CLAUDE.md Security Baseline). TOR-01-SSU1p1F only ever required a project file to exist after
@@ -343,42 +343,45 @@ reusable shape regardless (any future state type gets atomic writes/autosave/und
 
 ## 28. Undo/Redo Detection Is One Generic Frame-Level Hook, Not Per-Action Wiring
 
-**Decision:** `StokesFoamApp::with_undo_snapshot` captures `ProjectState` immediately before and
-after rendering the active screen each frame; if the two differ, it pushes the *before* snapshot
-onto `undo: UndoStack<ProjectState>` and atomically re-saves the project. Individual actions
-(patch naming, domain/refinement edits, a completed mesh run, an override, …) do not each call
-`undo.push` themselves.
+**Decision:** `StokesFoamApp::with_undo_snapshot` fingerprints `ProjectState` immediately before and after
+rendering the active screen each frame; if the fingerprint changed, it pushes the *before* snapshot onto
+`undo: UndoStack<ProjectState>` and queues an atomic re-save of the project. Undo and redo also save the
+project file. Individual actions (patch naming, domain/refinement edits, a completed mesh run, an override, …)
+do not each call `undo.push` themselves. Ctrl+O and Ctrl+Z are handled through egui input, because winit's
+loop does not dispatch muda menu accelerators; the native menu displays the accelerator.
 
 **Rationale:** Most of those mutations happen inside `GeometryWorkspace`/`MeshWorkspace`'s own
-`render_populated_state` methods, which `gui.rs` calls with no per-mutation callback. Rather than
-threading a "something changed" signal out of every widget method, comparing the whole
-`ProjectState` before/after (cheap at this project's scale) catches every one of them uniformly,
-correctly, and with no risk of a newly-added action forgetting to call `push`.
+`render_populated_state` methods, which `gui.rs` calls with no per-mutation callback. Rather than threading a
+"something changed" signal out of every widget method, a per-frame fingerprint catches every one of them
+uniformly, with no risk of a newly-added action forgetting to call `push`. The mesh is shared between
+snapshots, so the per-frame cost stays small.
 
 ## 29. Crash Detection Is a Lock File; Recovery Is Two Rotating Autosave Segments
 
-**Decision:** Opening a project creates `<name>.lock`; it is removed only in `eframe::App::on_exit`
-(called on a clean shutdown only — never on a force-kill or power cut), so its presence at the
-next launch means the previous run didn't exit cleanly. Autosave writes the full `ProjectState`
-to one of two alternating files, `<name>.recovery-a.json` / `<name>.recovery-b.json`, each tick —
-never both at once — so the *other* file always still holds the previous tick's state if the
-newest one is corrupted.
+**Decision:** Opening a project (including a relaunch that reloads the last project) creates or re-takes
+`<name>.lock`; it is removed only in `eframe::App::on_exit` (called on a clean shutdown only — never on a
+force-kill or power cut), so its presence at the next launch means the previous run didn't exit cleanly.
+Autosave writes the full `ProjectState` to one of two alternating files, `<name>.recovery-a.json` /
+`<name>.recovery-b.json`, never both at once, through the background writer. Autosave is suspended while the
+"Recover Project?" decision is pending. Recovery takes the newest readable of segment A, segment B, and the
+project file, ordered by each file's recorded write time; Discard leaves the project closed and its files
+untouched. Recovery times on the banner are shown in UTC.
 
 **Rationale:** This is the simplest mechanism that satisfies all of TOR-08-9pSr1Ek (detection),
-TOR-08-jXiRL4l (losing at most one 30s interval, under the 60s bound), and TOR-08-LkkHBWw (a
-named fallback when the latest segment is unreadable) without incremental diffs or a database.
+TOR-08-jXiRL4l (losing at most one 30s interval, under the 60s bound), and TOR-08-LkkHBWw (a named fallback
+and a banner when the latest segment is unreadable) without incremental diffs or a database. Suspending
+autosave while the prompt is open prevents an empty state from overwriting the segments Recover needs.
 
-## 30. Run Locking Ships as a Data Primitive With No Run Control Screen
+## 30. Run Locks Are Persisted and Enforced in Run History
 
-**Decision:** `project_store::run_lock::Run { id, locked }` with `attempt_rerun`/`attempt_delete`
-is the entirety of TOR-08-HqCeiax's implementation — no run list, no Run Control screen, no real
-solver-run content.
+**Decision:** A run's `locked` flag is persisted with the run history. Run History rows offer Lock/Unlock,
+Re-run, and Delete (Delete asks for confirmation, with the safe option as the default). A locked run's Re-run
+and Delete are refused, and the UI names the reason ("this run is locked"). The refusal logic is
+`project_store::run_lock::Run` (`attempt_rerun`/`attempt_delete`).
 
-**Rationale:** Raised via the Deferral gate during planning: no run/solver-execution model exists
-anywhere (Run Control & Monitoring is Epic YptOlU9's, not a dependency of this epic), but this
-epic's own Key Components already named "run locking" as in scope, and the TOR's Then clause
-("the action should be refused... the reason... shown") needs no screen to be satisfiable.
-Epic YptOlU9 attaches real content to this same `Run` type later.
+**Rationale:** TOR-08-HqCeiax's Then clause requires the refusal and its reason to be visible to the user,
+which needs the run list that Run Control (Epic YptOlU9) provides. An earlier draft of this epic shipped the
+lock as a data primitive with no caller; the wrapup connected it to Run History so the app actually uses it.
 
 ## 31. Boundary Conditions Are Per-Patch Roles, Not a Generic Per-Patch Field Model
 
@@ -825,8 +828,6 @@ case writable (decision 31).
   corner against every original triangle, and `submit_wrap` calls it on the UI thread. That is fine at
   this epic's test sizes, but a large or dense import would freeze the window and needs a spatial index
   and a background thread before real use.
-- **`mesh_settings` (refinement levels) is not saved in the project file:** a suggested-fix level change
-  applies to the running Mesh Workspace only. Reopening a project resets the level to its default.
 - **run-control does not translate the case path:** the mesh runner calls `windows_to_wsl_path`, but
   `run-control` still passes the case directory as a raw Windows path to `simpleFoam`. A real WSL2 solve
   started from the Run & Monitoring screen is therefore unverified until that call is added.
@@ -847,14 +848,13 @@ case writable (decision 31).
 - **OpenFOAM distribution name is hardcoded to `"Ubuntu"`:** no Settings > OpenFOAM distribution
   picker exists yet (`crates/app/src/screens/mesh_workspace.rs::DEFAULT_DISTRIBUTION`) — the same
   gap the pre-existing "Simulate WSL2 error" debug button already had.
+- **Re-run on an unlocked run starts a new solver run in the current case folder,** not in the run's own
+  case folder.
+- **Recovery banner times are UTC:** the project has no time-zone library, so "Changes after HH:MM:SS UTC"
+  is not local time.
 - **Planned dependencies not yet present:** `rayon` and the C++ OpenCASCADE/VTK interface are
   declared in the stack but absent from the tree. (`wgpu` is now a direct dependency — see
   decision 24.)
-- **`CaseSetupWizard::wizard` is not part of `ProjectState`:** no TOR in Epic OD4mavv required
-  the wizard's in-progress state to survive save/reopen, undo/redo, or crash recovery — only the
-  geometry and mesh screens' state round-trips (decision 29, `Known Issues` save/reopen item).
-  Closing and reopening a project currently resets the Case Setup Wizard to its Empty state even
-  if a case was never written.
 - **`RunMonitoring`'s session/history are not part of `ProjectState` either:** the same gap as
   above, for the same reason — no TOR in Epic YptOlU9 required an in-flight run or the live plot
   to survive a relaunch. `RunHistory` itself does survive relaunch (it is its own file,
