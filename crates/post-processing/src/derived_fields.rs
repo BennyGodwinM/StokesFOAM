@@ -29,28 +29,40 @@ fn scalar_gradient(
     cell_neighbours: &[Vec<usize>],
     values: &[f64],
 ) -> [f64; 3] {
-    let center = cell_centers[cell];
-    let value = values[cell];
+    // Defensive against a malformed mesh on disk (an out-of-range index in `owner`/`neighbour`,
+    // or a cell with no recorded center/value): never panic, just contribute nothing.
+    let Some(center) = cell_centers.get(cell).copied() else {
+        return [0.0; 3];
+    };
+    let Some(&value) = values.get(cell) else {
+        return [0.0; 3];
+    };
+    let neighbours = cell_neighbours.get(cell).map(Vec::as_slice).unwrap_or(&[]);
     let mut grad = [0.0_f64; 3];
     for axis in 0..3 {
         let mut pos: Option<(f64, f64)> = None;
         let mut neg: Option<(f64, f64)> = None;
-        for &n in &cell_neighbours[cell] {
+        for &n in neighbours {
+            let (Some(&neighbour_center), Some(&neighbour_value)) =
+                (cell_centers.get(n), values.get(n))
+            else {
+                continue;
+            };
             let d = [
-                cell_centers[n][0] - center[0],
-                cell_centers[n][1] - center[1],
-                cell_centers[n][2] - center[2],
+                neighbour_center[0] - center[0],
+                neighbour_center[1] - center[1],
+                neighbour_center[2] - center[2],
             ];
-            let dominant = (0..3)
-                .max_by(|&a, &b| d[a].abs().partial_cmp(&d[b].abs()).unwrap())
-                .unwrap();
+            let Some(dominant) = (0..3).max_by(|&a, &b| d[a].abs().total_cmp(&d[b].abs())) else {
+                continue;
+            };
             if dominant != axis {
                 continue;
             }
             if d[axis] > 0.0 {
-                pos = Some((d[axis], values[n]));
+                pos = Some((d[axis], neighbour_value));
             } else if d[axis] < 0.0 {
-                neg = Some((d[axis], values[n]));
+                neg = Some((d[axis], neighbour_value));
             }
         }
         grad[axis] = match (pos, neg) {

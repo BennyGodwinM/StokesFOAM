@@ -204,26 +204,36 @@ pub fn compute_cell_neighbours(owner: &[usize], neighbour: &[usize]) -> Vec<Vec<
     adjacency
 }
 
+/// Out-of-range vertex indices (a malformed `faces`/`points` pair) contribute nothing rather
+/// than panicking.
 pub(crate) fn face_center(points: &[[f64; 3]], face: &[usize]) -> [f64; 3] {
     let mut sum = [0.0_f64; 3];
+    let mut n = 0.0_f64;
     for &idx in face {
-        let p = points[idx];
+        let Some(p) = points.get(idx) else {
+            continue;
+        };
         sum[0] += p[0];
         sum[1] += p[1];
         sum[2] += p[2];
+        n += 1.0;
     }
-    let n = face.len() as f64;
+    if n == 0.0 {
+        return [0.0; 3];
+    }
     [sum[0] / n, sum[1] / n, sum[2] / n]
 }
 
 /// Newell's method — a robust unit normal for a planar polygon face, used only for its
 /// direction (orientation is not otherwise significant to the wall-shear magnitude this feeds).
+/// Out-of-range vertex indices contribute nothing rather than panicking.
 pub(crate) fn face_normal(points: &[[f64; 3]], face: &[usize]) -> [f64; 3] {
     let mut n = [0.0_f64; 3];
     let m = face.len();
     for i in 0..m {
-        let p0 = points[face[i]];
-        let p1 = points[face[(i + 1) % m]];
+        let (Some(&p0), Some(&p1)) = (points.get(face[i]), points.get(face[(i + 1) % m])) else {
+            continue;
+        };
         n[0] += (p0[1] - p1[1]) * (p0[2] + p1[2]);
         n[1] += (p0[2] - p1[2]) * (p0[0] + p1[0]);
         n[2] += (p0[0] - p1[0]) * (p0[1] + p1[1]);
@@ -305,7 +315,12 @@ pub fn build_wall_faces(
             continue;
         }
         let mut entries = Vec::new();
-        let face_range = patch.start_face..patch.start_face + patch.n_faces;
+        // `checked_add`: a malformed `boundary` file's `startFace`/`nFaces` could otherwise
+        // overflow `usize` here; treat that the same as an empty range rather than panicking.
+        let Some(face_range_end) = patch.start_face.checked_add(patch.n_faces) else {
+            continue;
+        };
+        let face_range = patch.start_face..face_range_end;
         for (face_idx, &owner_cell) in owner
             .iter()
             .enumerate()
@@ -315,9 +330,11 @@ pub fn build_wall_faces(
             let Some(face) = faces.get(face_idx) else {
                 continue;
             };
+            let Some(&cc) = cell_centers.get(owner_cell) else {
+                continue;
+            };
             let normal = face_normal(points, face);
             let fc = face_center(points, face);
-            let cc = cell_centers[owner_cell];
             let d = [cc[0] - fc[0], cc[1] - fc[1], cc[2] - fc[2]];
             let distance = (d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2]).abs();
             entries.push(WallFace {

@@ -255,13 +255,16 @@ impl PostProcessing {
                 .wall_faces
                 .values()
                 .flatten()
-                .map(|wf| {
-                    let sample = derived_fields::wall_shear_and_y_plus(u[wf.owner_cell], wf, nu);
-                    match field {
+                // A malformed mesh on disk could name an out-of-range owner cell; skip rather
+                // than panic.
+                .filter_map(|wf| {
+                    let u_cell = *u.get(wf.owner_cell)?;
+                    let sample = derived_fields::wall_shear_and_y_plus(u_cell, wf, nu);
+                    Some(match field {
                         DerivedField::WallShearStress => sample.tau_w,
                         DerivedField::YPlus => sample.y_plus,
                         _ => unreachable!(),
-                    }
+                    })
                 })
                 .collect(),
         )
