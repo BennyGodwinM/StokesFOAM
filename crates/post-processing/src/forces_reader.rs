@@ -3,13 +3,21 @@
 //! (TOR-05-2qbyXRx): pressure and viscous force and moment totals for each named patch and for
 //! the whole model.
 //!
-//! **File format (Key Decision):** OpenFOAM's real `forces` function object writes
-//! `<time> ((px py pz) (vx vy vz) (porx pory porz)) ((mpx mpy mpz) (mvx mvy mvz) (…))` to
-//! `postProcessing/<name>/<time>/forces.dat` — the nested-parens layout this parser reads
-//! (porous is always present as a third group and is read but not surfaced, since this MVP has
-//! no porous-zone support). Matching this against a real solver run is the nightly/weekly
-//! validation gate's job (`docs/implementation-plan.md` §7.1); this parser is exercised here
-//! against a hand-written fixture in that same layout, mirroring `field_reader`'s convention.
+//! **File format (Key Decision):** two on-disk layouts are supported, since the OpenFOAM
+//! version this MVP drives (`CLAUDE.md`: v2406 and OpenFOAM 11) write different ones for the
+//! same `forces` function object:
+//! - **OpenFOAM 11:** one combined `postProcessing/<name>/<time>/forces.dat`, nested-parens:
+//!   `<time> ((px py pz) (vx vy vz) (porx pory porz)) ((mpx mpy mpz) (mvx mvy mvz) (…))`.
+//! - **OpenFOAM v2406 (ESI):** separate `force.dat` and `moment.dat`, each flat columns:
+//!   `<time> <total xyz> <pressure xyz> <viscous xyz> <porous xyz>`.
+//!
+//! Both are read but porous is not surfaced (no porous-zone support in this MVP). Matching
+//! either against a real solver run of the matching version is the nightly/weekly validation
+//! gate's job (`docs/implementation-plan.md` §7.1); both are exercised here against
+//! hand-written fixtures in their respective layouts, mirroring `field_reader`'s convention.
+//! If neither layout is found, `read_patch_forces` reports `PostProcessingError::Incomplete`;
+//! `read_all_patch_forces` turns that into a named message identifying which patch and layout
+//! was expected, for the Force Breakdown table to show instead of silently disappearing.
 
 use crate::field_reader::find_latest_time_dir;
 use crate::PostProcessingError;
@@ -53,8 +61,8 @@ pub struct PatchForces {
     pub moment: ForceMomentComponents,
 }
 
-/// Parses one data line: `<time> ((px py pz)(vx vy vz)(porx pory porz)) ((mpx mpy mpz)(mvx mvy mvz)(…))`.
-fn parse_forces_line(line: &str) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
+/// OpenFOAM 11's layout: `<time> ((px py pz)(vx vy vz)(porx pory porz)) ((mpx mpy mpz)(mvx mvy mvz)(…))`.
+fn parse_nested_forces_line(line: &str) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
     let floats: Vec<f64> = line
         .split(['(', ')'])
         .flat_map(|s| s.split_whitespace())
@@ -75,23 +83,55 @@ fn parse_forces_line(line: &str) -> Option<(ForceMomentComponents, ForceMomentCo
     Some((force, moment))
 }
 
+/// ESI OpenFOAM v2406's layout (one component group, `force.dat` or `moment.dat`): flat
+/// `<time> <total xyz> <pressure xyz> <viscous xyz> <porous xyz>`.
+fn parse_flat_components_line(line: &str) -> Option<ForceMomentComponents> {
+    let floats: Vec<f64> = line
+        .split_whitespace()
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    // time + total(3) + pressure(3) + viscous(3) + porous(3).
+    if floats.len() != 13 {
+        return None;
+    }
+    Some(ForceMomentComponents {
+        pressure: [floats[4], floats[5], floats[6]],
+        viscous: [floats[7], floats[8], floats[9]],
+    })
+}
+
 fn last_data_line(text: &str) -> Option<&str> {
     text.lines()
         .rev()
         .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
 }
 
+fn read_nested_forces(time_dir: &Path) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
+    let text = std::fs::read_to_string(time_dir.join("forces.dat")).ok()?;
+    let line = last_data_line(&text)?;
+    parse_nested_forces_line(line)
+}
+
+fn read_flat_forces(time_dir: &Path) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
+    let force_text = std::fs::read_to_string(time_dir.join("force.dat")).ok()?;
+    let moment_text = std::fs::read_to_string(time_dir.join("moment.dat")).ok()?;
+    let force = parse_flat_components_line(last_data_line(&force_text)?)?;
+    let moment = parse_flat_components_line(last_data_line(&moment_text)?)?;
+    Some((force, moment))
+}
+
 /// Reads one patch's latest-time forces/moments from
-/// `<case_dir>/postProcessing/<patch>_forces/<time>/forces.dat`.
+/// `<case_dir>/postProcessing/<patch>_forces/<time>/`, trying OpenFOAM 11's combined
+/// `forces.dat` first, then ESI v2406's separate `force.dat`/`moment.dat`.
 pub fn read_patch_forces(case_dir: &Path, patch: &str) -> Result<PatchForces, PostProcessingError> {
     let post_dir = case_dir
         .join("postProcessing")
         .join(format!("{patch}_forces"));
     let time_dir = find_latest_time_dir(&post_dir).ok_or(PostProcessingError::Incomplete)?;
-    let text = std::fs::read_to_string(time_dir.join("forces.dat"))
-        .map_err(|_| PostProcessingError::Incomplete)?;
-    let line = last_data_line(&text).ok_or(PostProcessingError::Incomplete)?;
-    let (force, moment) = parse_forces_line(line).ok_or(PostProcessingError::Incomplete)?;
+
+    let (force, moment) = read_nested_forces(&time_dir)
+        .or_else(|| read_flat_forces(&time_dir))
+        .ok_or(PostProcessingError::Incomplete)?;
     Ok(PatchForces {
         patch: patch.to_string(),
         force,
@@ -112,14 +152,23 @@ fn total_row(rows: &[PatchForces]) -> PatchForces {
     total
 }
 
-/// TOR-05-2qbyXRx: every named wall patch's row, plus a "Total" row summing them all.
+/// TOR-05-2qbyXRx: every named wall patch's row, plus a "Total" row summing them all. Reports a
+/// named message (not a silent gap) naming the patch and the layouts it looked for, when
+/// neither forces-output layout exists for a patch.
 pub fn read_all_patch_forces(
     case_dir: &Path,
     wall_patches: &[String],
-) -> Result<Vec<PatchForces>, PostProcessingError> {
+) -> Result<Vec<PatchForces>, String> {
     let mut rows = Vec::new();
     for patch in wall_patches {
-        rows.push(read_patch_forces(case_dir, patch)?);
+        let forces = read_patch_forces(case_dir, patch).map_err(|_| {
+            format!(
+                "No forces output found for patch '{patch}'. Expected \
+                 postProcessing/{patch}_forces/<time>/forces.dat (OpenFOAM 11) or \
+                 force.dat + moment.dat (OpenFOAM v2406)."
+            )
+        })?;
+        rows.push(forces);
     }
     let total = total_row(&rows);
     rows.push(total);
@@ -212,5 +261,91 @@ mod tests {
         let case_dir = unique_dir("missing");
         let result = read_patch_forces(&case_dir, "wing");
         assert_eq!(result, Err(PostProcessingError::Incomplete));
+    }
+
+    fn write_flat_force_and_moment_files(
+        case_dir: &Path,
+        patch: &str,
+        force_line: &str,
+        moment_line: &str,
+    ) {
+        let dir = case_dir
+            .join("postProcessing")
+            .join(format!("{patch}_forces"))
+            .join("1000");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("force.dat"),
+            format!("# Force\n# Time total_x total_y total_z pressure_x pressure_y pressure_z viscous_x viscous_y viscous_z porous_x porous_y porous_z\n{force_line}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("moment.dat"),
+            format!("# Moment\n# Time total_x total_y total_z pressure_x pressure_y pressure_z viscous_x viscous_y viscous_z porous_x porous_y porous_z\n{moment_line}\n"),
+        )
+        .unwrap();
+    }
+
+    /// TOR-05-2qbyXRx: ESI OpenFOAM v2406's separate `force.dat`/`moment.dat` flat layout
+    /// parses into the exact pressure/viscous components, same as the nested-parens layout.
+    #[test]
+    fn test_read_patch_forces_parses_esi_v2406_flat_force_and_moment_files() {
+        let case_dir = unique_dir("esi-flat");
+        // total(3) pressure(3) viscous(3) porous(3) — total/porous are present but ignored.
+        write_flat_force_and_moment_files(
+            &case_dir,
+            "wing",
+            "1000 1.55 0.21 0.0 1.5 0.2 0.0 0.05 0.01 0.0 0 0 0",
+            "1000 0.31 0.102 0.02 0.3 0.1 0.02 0.01 0.002 0.0 0 0 0",
+        );
+
+        let forces = read_patch_forces(&case_dir, "wing").unwrap();
+        assert_eq!(forces.patch, "wing");
+        assert_eq!(forces.force.pressure, [1.5, 0.2, 0.0]);
+        assert_eq!(forces.force.viscous, [0.05, 0.01, 0.0]);
+        assert_eq!(forces.moment.pressure, [0.3, 0.1, 0.02]);
+        assert_eq!(forces.moment.viscous, [0.01, 0.002, 0.0]);
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-2qbyXRx: the OpenFOAM 11 nested-parens layout is still tried first and still
+    /// works when only it is present (no `force.dat`/`moment.dat` alongside it).
+    #[test]
+    fn test_read_patch_forces_still_parses_nested_layout_when_flat_files_are_absent() {
+        let case_dir = unique_dir("of11-only");
+        write_forces_file(
+            &case_dir,
+            "wing",
+            "1000 ((1.5 0.2 0.0) (0.05 0.01 0.0) (0 0 0)) ((0.3 0.1 0.02) (0.01 0.002 0.0) (0 0 0))",
+        );
+        assert!(!case_dir
+            .join("postProcessing/wing_forces/1000/force.dat")
+            .exists());
+
+        let forces = read_patch_forces(&case_dir, "wing").unwrap();
+        assert_eq!(forces.force.pressure, [1.5, 0.2, 0.0]);
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Reviewer follow-up: when neither layout's output exists for a patch, the caller gets a
+    /// named message identifying the patch — not a silently empty table.
+    #[test]
+    fn test_read_all_patch_forces_names_the_patch_when_no_output_exists_for_it() {
+        let case_dir = unique_dir("named-error");
+        write_forces_file(
+            &case_dir,
+            "wing",
+            "1000 ((1.0 0.0 0.0) (0.0 0.0 0.0) (0 0 0)) ((0.0 0.0 0.0) (0.0 0.0 0.0) (0 0 0))",
+        );
+        // "fuselage" has no forces output at all — neither forces.dat nor force.dat/moment.dat.
+
+        let result =
+            read_all_patch_forces(&case_dir, &["wing".to_string(), "fuselage".to_string()]);
+        let message = result.expect_err("fuselage has no forces output");
+        assert!(message.contains("fuselage"));
+
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 }

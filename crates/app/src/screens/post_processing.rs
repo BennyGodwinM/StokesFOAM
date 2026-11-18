@@ -70,8 +70,11 @@ pub struct PostProcessing {
     picked_screen_pos: Option<egui::Pos2>,
     /// TOR-05-qfryvEN: the field selector's current choice.
     pub selected_field: DerivedField,
-    /// `constant/transportProperties`' `nu` — `None` when the file is missing or unparsable;
-    /// wall shear stress and y+ are simply unavailable then (never a silent default).
+    /// The case's kinematic viscosity — `constant/transportProperties` (OpenFOAM v2406) or
+    /// `constant/physicalProperties` (OpenFOAM 11), see
+    /// `derived_fields::read_case_kinematic_viscosity`. `None` when neither file is readable or
+    /// parses to a positive value; wall shear stress and y+ then show a named unavailable
+    /// message (`selected_field_value_text`), never a silent default.
     pub nu: Option<f64>,
 }
 
@@ -160,9 +163,7 @@ impl PostProcessing {
             }
         };
 
-        self.nu = std::fs::read_to_string(case_dir.join("constant/transportProperties"))
-            .ok()
-            .and_then(|text| derived_fields::parse_kinematic_viscosity(&text).ok());
+        self.nu = derived_fields::read_case_kinematic_viscosity(case_dir);
 
         self.fields = Some(fields);
         self.poly_mesh = Some(poly_mesh);
@@ -272,8 +273,17 @@ impl PostProcessing {
 
     /// The currently-selected field's value at the picked point's nearest cell (cell-based
     /// fields) or its first wall face (wall-based fields) — the field selector's live readout.
+    /// For a wall-based field with no valid `nu`, this is a named "unavailable" message rather
+    /// than a silent gap (reviewer follow-up on TOR-05-qfryvEN).
     pub fn selected_field_value_text(&self) -> Option<String> {
         if self.selected_field.is_wall_based() {
+            if self.nu.is_none() {
+                return Some(format!(
+                    "{} unavailable: no valid kinematic viscosity (nu > 0) found in \
+                     constant/transportProperties or constant/physicalProperties.",
+                    self.selected_field.label()
+                ));
+            }
             let values = self.derived_wall_face_values(self.selected_field)?;
             let value = values.first()?;
             return Some(format!("{} = {value:.4}", self.selected_field.label()));
@@ -295,13 +305,17 @@ impl PostProcessing {
     }
 
     /// TOR-05-2qbyXRx: the Force Breakdown table rows — every wall patch, plus "Total". `None`
-    /// when the case has no wall patches, or the forces output isn't readable yet.
-    pub fn force_breakdown(&self) -> Option<Vec<PatchForces>> {
+    /// when the case has no wall patches at all (nothing to show); `Some(Err(message))` names
+    /// which patch's forces output is missing rather than leaving the table silently empty.
+    pub fn force_breakdown(&self) -> Option<Result<Vec<PatchForces>, String>> {
         let wall_patches = self.wall_patch_names();
         if wall_patches.is_empty() {
             return None;
         }
-        forces_reader::read_all_patch_forces(&self.case_dir, &wall_patches).ok()
+        Some(forces_reader::read_all_patch_forces(
+            &self.case_dir,
+            &wall_patches,
+        ))
     }
 
     /// TOR-05-z7SkUGs: a plane through the mesh's own bounding-box center.
@@ -453,10 +467,16 @@ impl PostProcessing {
     }
 
     /// TOR-05-2qbyXRx: the Force Breakdown table — one row per wall patch, plus Total, each
-    /// with pressure, viscous, and total force and moment components.
+    /// with pressure, viscous, and total force and moment components. A patch with no readable
+    /// forces output shows a named message instead of a silently empty table.
     pub fn render_force_breakdown(&self, ui: &mut egui::Ui) {
-        let Some(rows) = self.force_breakdown() else {
-            return;
+        let rows = match self.force_breakdown() {
+            None => return,
+            Some(Err(message)) => {
+                ui.label(message);
+                return;
+            }
+            Some(Ok(rows)) => rows,
         };
         egui::Grid::new("force_breakdown_table")
             .striped(true)
@@ -1056,7 +1076,7 @@ mod tests {
             std::fs::write(time_dir.join("forces.dat"), format!("{line}\n")).unwrap();
         }
 
-        let rows = screen.force_breakdown().unwrap();
+        let rows = screen.force_breakdown().unwrap().unwrap();
         let names: Vec<&str> = rows.iter().map(|r| r.patch.as_str()).collect();
         assert!(names.contains(&"wing"));
         assert!(names.contains(&"fuselage"));
@@ -1066,6 +1086,77 @@ mod tests {
         assert!((total.force.viscous[0] - 0.3).abs() < 1e-9);
         assert_eq!(total.force.viscous[1], 0.0);
         assert_eq!(total.force.viscous[2], 0.0);
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Reviewer follow-up on TOR-05-qfryvEN: with no `nu` available (neither
+    /// `constant/transportProperties` nor `constant/physicalProperties`), the wall-based
+    /// fields show a named "unavailable" message rather than silently disappearing.
+    #[test]
+    fn test_selected_field_value_text_names_wall_field_unavailable_without_nu() {
+        let case_dir = unique_case_dir("no-nu");
+        rotation_fixture::write_fixture(&case_dir);
+        std::fs::remove_file(case_dir.join("constant/transportProperties")).unwrap();
+
+        let mut screen = PostProcessing::default();
+        screen.open(&case_dir, "reference");
+        assert_eq!(screen.nu, None);
+
+        screen.selected_field = DerivedField::WallShearStress;
+        let text = screen.selected_field_value_text().unwrap();
+        assert!(text.contains("Wall shear stress"));
+        assert!(text.contains("unavailable"));
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// OpenFOAM 11 cases keep `nu` in `constant/physicalProperties` — the screen still reads it
+    /// and the wall-based fields work.
+    #[test]
+    fn test_open_reads_nu_from_physical_properties_when_transport_properties_is_absent() {
+        let case_dir = unique_case_dir("physical-properties");
+        rotation_fixture::write_fixture(&case_dir);
+        std::fs::remove_file(case_dir.join("constant/transportProperties")).unwrap();
+        std::fs::write(
+            case_dir.join("constant/physicalProperties"),
+            format!(
+                "viscosityModel constant;\nnu [0 2 -1 0 0 0 0] {};\n",
+                rotation_fixture::NU
+            ),
+        )
+        .unwrap();
+
+        let mut screen = PostProcessing::default();
+        screen.open(&case_dir, "reference");
+        assert_eq!(screen.nu, Some(rotation_fixture::NU));
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Reviewer follow-up on TOR-05-2qbyXRx: a wall patch with no readable forces output
+    /// surfaces a named message through the screen, not a silently empty table.
+    #[test]
+    fn test_force_breakdown_names_the_patch_with_no_forces_output() {
+        let case_dir = unique_case_dir("force-breakdown-missing");
+        write_poly_mesh(&case_dir);
+        write_fields(&case_dir.join("1000"));
+        let dir = case_dir.join("constant").join("polyMesh");
+        std::fs::write(
+            dir.join("boundary"),
+            "FoamFile\n{\n}\n\n1\n(\n    walls\n    {\n        type wall;\n        nFaces 1;\n        startFace 0;\n    }\n)\n",
+        )
+        .unwrap();
+
+        let mut screen = PostProcessing::default();
+        screen.open(&case_dir, "plane.stl");
+        // No postProcessing/walls_forces output written at all.
+
+        let message = screen
+            .force_breakdown()
+            .expect("a wall patch exists")
+            .expect_err("no forces output exists for it");
+        assert!(message.contains("walls"));
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }

@@ -118,8 +118,12 @@ pub fn q_criterion(jacobian: [[f64; 3]; 3]) -> f64 {
     0.5 * (omega_norm_sq - s_norm_sq)
 }
 
-/// Parses `constant/transportProperties`' `nu [dims] <value>;` entry — the kinematic viscosity
-/// wall shear stress and y+ need. `[dims]` is optional (plain `nu <value>;` also parses).
+/// Parses an `nu [dims] <value>;` entry — the kinematic viscosity wall shear stress and y+
+/// need, from either `constant/transportProperties` (OpenFOAM v2406) or
+/// `constant/physicalProperties` (OpenFOAM 11 — see `read_case_kinematic_viscosity`). `[dims]`
+/// is optional (plain `nu <value>;` also parses). A non-positive value is rejected — `nu` is
+/// always a positive physical quantity, and a silent fallback could otherwise mask a malformed
+/// file as a measured zero (`CLAUDE.md`: "No Silent Fallbacks").
 pub fn parse_kinematic_viscosity(text: &str) -> Result<f64, PostProcessingError> {
     let cleaned = crate::poly_mesh::strip_comments(text);
     for line in cleaned.lines() {
@@ -135,11 +139,34 @@ pub fn parse_kinematic_viscosity(text: &str) -> Result<f64, PostProcessingError>
             Some(idx) => rest[idx + 1..].trim(),
             None => rest,
         };
-        return value_text
+        let value = value_text
             .parse::<f64>()
-            .map_err(|_| PostProcessingError::Incomplete);
+            .map_err(|_| PostProcessingError::Incomplete)?;
+        return if value > 0.0 {
+            Ok(value)
+        } else {
+            Err(PostProcessingError::Incomplete)
+        };
     }
     Err(PostProcessingError::Incomplete)
+}
+
+/// TOR-05-qfryvEN: tries `constant/transportProperties` (OpenFOAM v2406) first, then
+/// `constant/physicalProperties` (OpenFOAM 11) — `CLAUDE.md` names both versions as targets,
+/// and they keep `nu` in different files. `None` (never a silent default) when neither file
+/// exists or parses to a positive value.
+pub fn read_case_kinematic_viscosity(case_dir: &std::path::Path) -> Option<f64> {
+    for file in [
+        "constant/transportProperties",
+        "constant/physicalProperties",
+    ] {
+        if let Ok(text) = std::fs::read_to_string(case_dir.join(file)) {
+            if let Ok(value) = parse_kinematic_viscosity(&text) {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 /// TOR-05-qfryvEN's wall shear stress (kinematic, `tau_w`) and y+ at one wall face: a no-slip
@@ -261,6 +288,52 @@ mod tests {
     fn test_parse_kinematic_viscosity_reads_bare_value_with_no_dimensions() {
         let text = "nu 0.01;\n";
         assert_eq!(parse_kinematic_viscosity(text), Ok(0.01));
+    }
+
+    /// `nu` is always positive — a zero or negative value (a malformed file, not a measured
+    /// quantity) is rejected rather than silently accepted.
+    #[test]
+    fn test_parse_kinematic_viscosity_rejects_non_positive_values() {
+        assert_eq!(
+            parse_kinematic_viscosity("nu 0;\n"),
+            Err(PostProcessingError::Incomplete)
+        );
+        assert_eq!(
+            parse_kinematic_viscosity("nu -0.01;\n"),
+            Err(PostProcessingError::Incomplete)
+        );
+    }
+
+    fn unique_case_dir(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stokesfoam-derived-fields-nu-test-{label}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    /// TOR-05-qfryvEN: OpenFOAM 11 cases keep `nu` in `constant/physicalProperties`, not
+    /// `constant/transportProperties` — the fallback finds it there.
+    #[test]
+    fn test_read_case_kinematic_viscosity_falls_back_to_physical_properties() {
+        let case_dir = unique_case_dir("physical-properties");
+        std::fs::create_dir_all(case_dir.join("constant")).unwrap();
+        std::fs::write(
+            case_dir.join("constant/physicalProperties"),
+            "viscosityModel constant;\nnu [0 2 -1 0 0 0 0] 0.02;\n",
+        )
+        .unwrap();
+
+        assert_eq!(read_case_kinematic_viscosity(&case_dir), Some(0.02));
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    #[test]
+    fn test_read_case_kinematic_viscosity_is_none_when_neither_file_exists() {
+        let case_dir = unique_case_dir("missing");
+        assert_eq!(read_case_kinematic_viscosity(&case_dir), None);
     }
 
     /// TOR-05-qfryvEN: a linear-to-zero-at-the-wall tangential profile — `U = (-k*y, k*x, 0)`

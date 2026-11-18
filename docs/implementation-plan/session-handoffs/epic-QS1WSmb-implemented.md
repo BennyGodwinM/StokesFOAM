@@ -7,7 +7,10 @@ jNF7Dy7 reads — total pressure, vorticity, Q-criterion, wall shear stress, and
 from a field-selector combo box, and shows a Force Breakdown table listing each named wall
 patch plus a "Total" row, each with pressure, viscous, and total force and moment components.
 `case-writer` appends a `forces` function object per wall patch to the case's `controlDict` so
-there is a real output for that table to read.
+there is a real output for that table to read. Both OpenFOAM 11's and OpenFOAM v2406's forces
+output layouts are read, and both of `nu`'s file locations across the two versions; a patch
+with no readable forces output, or a wall-based field with no valid `nu`, shows a named message
+rather than disappearing silently (post-review follow-up, see Key Decisions).
 
 ## Deferrals
 
@@ -49,21 +52,32 @@ None against the TOR text. See Key Decisions for the documented approximations t
 - **Wall shear stress / y+ model:** a no-slip wall is assumed, and the tangential velocity is
   taken to vary linearly from zero at the wall face to the owner cell's center value — exact
   when the true near-wall profile is itself locally affine (as the reference fixture is), a
-  first-order approximation otherwise. `nu` comes from `constant/transportProperties`; if that
-  file is missing or unparsable, wall shear stress and y+ are simply unavailable (`None`), never
-  a silent default.
+  first-order approximation otherwise. `nu` is read via
+  `derived_fields::read_case_kinematic_viscosity`, which tries `constant/transportProperties`
+  (OpenFOAM v2406) then `constant/physicalProperties` (OpenFOAM 11) — `CLAUDE.md` targets both
+  versions, and they keep `nu` in different files. `parse_kinematic_viscosity` rejects a
+  non-positive value. If neither file yields a valid `nu`, wall shear stress and y+ are
+  unavailable — never a silent default — and `PostProcessing::selected_field_value_text` shows
+  a named "… unavailable: no valid kinematic viscosity …" message when one of them is selected,
+  rather than the field silently disappearing (post-review follow-up).
 - **Wall patches are read from the mesh, not app state:** a wall patch is any
   `constant/polyMesh/boundary` entry with `type wall;`, independent of `case-writer`'s own
   Wall-role assignment — consistent with TOR-05-jOrfkkV's "a run the application did not start"
   philosophy (jNF7Dy7's Key Decisions), so a case built entirely outside the app still gets
   correct wall-based fields and a Force Breakdown table.
-- **Forces function object output format:** OpenFOAM's real `forces` function object writes
+- **Forces function object output format:** OpenFOAM 11 writes one combined
   `<time> ((px py pz)(vx vy vz)(porous)) ((mpx mpy mpz)(mvx mvy mvz)(porous))` to
-  `postProcessing/<name>/<time>/forces.dat`; `forces_reader` reads that exact nested-parens
-  layout (porous is parsed but not surfaced — no porous-zone support in this MVP). Matching it
-  against a real solver run is the nightly/weekly validation gate's job
-  (`docs/implementation-plan.md` §7.1); here it is exercised against a hand-written fixture in
-  that same layout, mirroring `field_reader`'s own convention.
+  `postProcessing/<name>/<time>/forces.dat`; ESI OpenFOAM v2406 writes it as two flat files,
+  `force.dat` and `moment.dat` (`<time> <total xyz> <pressure xyz> <viscous xyz> <porous xyz>`
+  each). `forces_reader::read_patch_forces` tries the nested layout first, then the flat pair
+  (post-review follow-up — the original implementation only read the nested layout); porous is
+  parsed but not surfaced in either (no porous-zone support in this MVP). Matching either
+  against a real solver run of the matching version is the nightly/weekly validation gate's job
+  (`docs/implementation-plan.md` §7.1); both are exercised here against hand-written fixtures in
+  their respective layouts, mirroring `field_reader`'s own convention. When a patch's forces
+  output exists in neither layout, `read_all_patch_forces` returns a message naming that patch
+  and both expected paths, and `PostProcessing::force_breakdown`/`render_force_breakdown` show
+  it in place of the table rather than a silently empty table.
 - **Project moment centre:** fixed at the origin `(0 0 0)` — no TOR or control yet makes it
   user-configurable. A future epic can expose it as a Case Setup control; `case-writer`'s
   `append_forces_function_objects` already takes it as a parameter, so only the UI/state wiring
