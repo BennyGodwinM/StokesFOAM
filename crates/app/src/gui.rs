@@ -8,6 +8,7 @@ use crate::screens::geometry_workspace::{
     RETRY_LABEL,
 };
 use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
+use crate::screens::post_processing::{PostProcessing, ScreenState as PostProcessingScreenState};
 use crate::screens::run_monitoring::{
     RunMonitoring, RunMonitoringEvent, ScreenState as RunScreenState,
 };
@@ -91,7 +92,9 @@ struct StokesFoamApp {
     mesh: MeshWorkspace,
     case_setup: CaseSetupWizard,
     run_monitoring: RunMonitoring,
+    post_processing: PostProcessing,
     viewport: MeshViewport,
+    post_viewport: MeshViewport,
     show_about: bool,
     /// TOR-08-DCa18VD: the real undo/redo stack, replacing the walking skeleton's demo
     /// `UndoableAction` enum — every state-changing action pushes a `ProjectState` snapshot.
@@ -205,7 +208,9 @@ impl StokesFoamApp {
             mesh: MeshWorkspace::default(),
             case_setup: CaseSetupWizard::default(),
             run_monitoring: RunMonitoring::default(),
+            post_processing: PostProcessing::default(),
             viewport: MeshViewport::new(),
+            post_viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
             reduced_motion: detect_reduced_motion(),
@@ -591,6 +596,8 @@ impl eframe::App for StokesFoamApp {
                     app.render_case_setup_wizard(ui);
                 } else if active_tab == 3 {
                     app.render_run_monitoring(ui);
+                } else if active_tab == 4 {
+                    app.render_post_processing(ui, wgpu_render_state.as_ref());
                 } else {
                     ui.label("This workflow area is built by a later epic.");
                 }
@@ -820,11 +827,85 @@ impl StokesFoamApp {
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
-        // TOR-04-TOXhzlQ: "Post-Processing (S-05) should open automatically" — S-05's own
-        // content is Epic jNF7Dy7's; switching the current workflow-bar tab is what this epic
-        // can and does build now.
+        // TOR-04-TOXhzlQ / TOR-05-QgkX7gX: "Post-Processing (S-05) should open automatically" —
+        // switch the workflow-bar tab and load the fields that are already there to show.
         if converged {
+            let case_dir = self.mesh.case_dir.clone();
+            let (_, case_name) = self.project_dir_and_name();
+            self.post_processing.open(&case_dir, &case_name);
             self.active_tab = 4;
+        }
+    }
+
+    /// TOR-05-jOrfkkV / TOR-05-z7SkUGs / TOR-05-7Bqk6Wh / TOR-05-QgkX7gX / TOR-05-NdYX1ws: the
+    /// Post-Processing screen's Empty/Loading/Error/Populated states.
+    fn render_post_processing(
+        &mut self,
+        ui: &mut egui::Ui,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        let case_dir = self.mesh.case_dir.clone();
+        let (_, case_name) = self.project_dir_and_name();
+        self.post_processing.maybe_open(&case_dir, &case_name);
+
+        match self.post_processing.state {
+            PostProcessingScreenState::Empty => {
+                if PostProcessing::render_empty_state(ui) {
+                    self.active_tab = 3;
+                }
+            }
+            PostProcessingScreenState::Loading => {
+                PostProcessing::render_loading_state(ui);
+            }
+            PostProcessingScreenState::Error => {
+                if self.post_processing.render_error_state(ui) {
+                    let case_dir = self.post_processing.case_dir.clone();
+                    let case_name = self.post_processing.case_name.clone();
+                    self.post_processing.open(&case_dir, &case_name);
+                }
+            }
+            PostProcessingScreenState::Populated => {
+                ui.horizontal(|ui| {
+                    if ui.button("Add Cut Plane").clicked() {
+                        self.post_processing.add_cut_plane();
+                    }
+                    if ui.button("Export Report…").clicked() {
+                        self.export_post_processing_report();
+                    }
+                });
+                let response = self.post_viewport.ui_with_response(ui, render_state);
+                let rect = response.rect;
+                if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let (origin, direction) = self.post_viewport.screen_to_ray(pos, rect);
+                        self.post_processing.handle_click(pos, origin, direction);
+                    }
+                }
+                self.post_processing.draw_viewport_overlay(ui, rect);
+                self.post_processing.render_readout_and_preview(ui);
+            }
+        }
+    }
+
+    /// TOR-05-7Bqk6Wh: writes the report to a native Save dialog's chosen path (Desktop
+    /// conventions: native Windows file dialogs for Export).
+    fn export_post_processing_report(&mut self) {
+        let point = self.post_processing.picked_point.unwrap_or([0.0; 3]);
+        let field_values = self.post_processing.picked_field_values();
+        let text = post_processing::report::generate_report_text(
+            &self.post_processing.case_name,
+            "simpleFoam",
+            self.post_processing.cell_count(),
+            point,
+            &field_values,
+        );
+        let default_name = format!("{}-report.txt", self.post_processing.case_name);
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Text", &["txt"])
+            .save_file()
+        {
+            let _ = post_processing::report::write_report(&path, &text);
         }
     }
 
@@ -1295,7 +1376,9 @@ mod tests {
             mesh: MeshWorkspace::default(),
             case_setup: CaseSetupWizard::default(),
             run_monitoring: RunMonitoring::default(),
+            post_processing: PostProcessing::default(),
             viewport: MeshViewport::new(),
+            post_viewport: MeshViewport::new(),
             show_about: false,
             undo: project_store::undo::UndoStack::new(),
             reduced_motion: false,

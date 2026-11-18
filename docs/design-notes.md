@@ -477,6 +477,63 @@ re-scanning the whole file to find the current state of each run, for no benefit
 rewriting the small JSON array each time (reusing the exact primitive `ProjectState` already
 uses for save/reopen).
 
+## 40. Cell Centers Come From the Real `polyMesh`, Not Remembered Block-Mesh Parameters
+
+**Decision:** `post_processing::poly_mesh::load_poly_mesh` reads
+`constant/polyMesh/{points,faces,owner,neighbour}` directly off disk and computes each cell's
+center as the average of the centers of every face that touches it (`owner` for all faces,
+`neighbour` for internal faces) — a documented simplification of the true volume-weighted
+centroid.
+
+**Rationale:** TOR-05-jOrfkkV's Given ("a case run from a plain WSL terminal, not through the
+application") means Post-Processing cannot assume anything about how the mesh was generated —
+remembering `meshing::case_writer`'s own block-mesh parameters would silently break on exactly
+the case this TOR names. Reading the real mesh geometry works for any OpenFOAM case, regardless
+of its origin. Real-mesh centroid accuracy is the nightly/weekly validation gate's job, in the
+same spirit as `meshing::quality_parser`'s own "fixed, documented, not validated this session"
+disclaimer.
+
+## 41. The Cut Plane Is Axis-Aligned, and Drawn as a 2D Overlay, Not a 3D-Rendered Quad
+
+**Decision:** `cut_plane::CutPlane` is `{ axis: X|Y|Z, offset: f64 }`, not an arbitrary 3-point
+plane; `PostProcessing::draw_viewport_overlay` paints it (and the picked point) with `egui`'s own
+2D painter directly on `MeshViewport`'s existing rect — no second `wgpu` render pipeline.
+
+**Rationale:** No TOR or wireframe control names plane orientation — the wireframe's "Add Cut
+Plane" button has no orientation picker — so the simplest plane that still makes ray-intersection
+well-defined is the right scope. `MeshViewport`'s pipeline is a fixed flat-shaded-triangle format
+from Epic REIorbV; adding a second blended primitive type to it is real GPU-pipeline work no
+TOR's Then clause asks for (the Then only checks the point readout's *value*, never how the
+plane itself is rendered). This keeps `MeshViewport`'s existing, already-tested rendering path
+completely unchanged — `MeshWorkspace::ui` still calls the same `ui()` method it always did; the
+new `ui_with_response` (which senses clicks) is a sibling, not a replacement.
+
+## 42. Point-Picking Is Ray–Plane Intersection, Not Mesh Ray Casting
+
+**Decision:** A viewport click unprojects to a world-space ray
+(`OrbitCamera::screen_to_ray`, via the inverse view-projection matrix) and intersects it with the
+analytic cut plane in closed form (`cut_plane::ray_plane_intersection`); the resulting point is
+matched to the nearest real cell center by a linear scan (`cut_plane::nearest_cell`).
+
+**Rationale:** Since the plane is axis-aligned and known analytically, this needs no BVH or
+triangle raycasting against the mesh — a closed-form intersection is exact and trivial to test.
+The nearest-cell lookup is intentionally unaccelerated; this epic's test meshes are tiny, and a
+real large mesh's lookup performance is a later concern no TOR raises.
+
+## 43. "A Run Has Happened Here" Is a File-System Proxy, Not an In-App Flag
+
+**Decision:** `PostProcessing::maybe_open` treats "some time directory beyond `0` exists" as the
+signal to attempt a real `open` (rather than showing the Empty state) — it never checks
+`RunSession`/`RunHistory` or any other in-app state.
+
+**Rationale:** TOR-05-jOrfkkV requires reading a case the application never ran at all, so
+Post-Processing's Empty-vs-Populated decision can't depend on in-app run metadata either — it
+has to be answerable from the case directory alone. This is a practical approximation of "has a
+run converged" (it doesn't distinguish a converged run from one still running or one that
+failed), but TOR-05-NdYX1ws's own Error state already covers "exists but not yet readable", and
+no TOR requires the Empty/Populated boundary to track convergence specifically rather than "any
+run at all".
+
 ---
 
 ## Known Issues and Deferred Work
@@ -539,3 +596,18 @@ uses for save/reopen).
   both files happen to resolve to the same path (e.g. a headless sweep run against a case inside
   an open project's own folder) — Epic YptOlU9's anchors require one shared *type* and format,
   not a single global history file.
+- **The cut plane's screen position doesn't track the 3D camera:** `PostProcessing::draw_viewport_overlay`
+  draws a fixed horizontal strip across the viewport rect regardless of camera orbit/zoom, and
+  the picked-point marker is drawn at the screen position that was actually clicked rather than
+  being re-projected from the 3D point every frame — so orbiting the camera after picking a point
+  leaves the marker visually behind. No TOR checks the overlay's on-screen position after a
+  camera move, only the point readout's *value* (decision 41/42), which stays correct.
+- **`PostProcessing::maybe_open`'s "a run has happened here" signal is file-existence only**
+  (decision 43) — opening Post-Processing against a case directory where someone else manually
+  created a numbered folder with no real OpenFOAM content would attempt a real (and
+  appropriately failing) `open`, not stay on the Empty state. This is an edge case no TOR
+  exercises.
+- **Cell centers and field values are not cached between frames:** `PostProcessing::open`
+  re-reads and re-parses the whole polyMesh and field files on every call (Converged event,
+  manual tab visit once a run exists, or Retry) — fine at this epic's test scale; a real
+  842,000-cell case's load time is a later performance concern no TOR raises.

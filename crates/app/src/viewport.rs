@@ -238,6 +238,21 @@ impl OrbitCamera {
             glam::Mat4::perspective_rh(45.0_f32.to_radians(), aspect.max(0.01), 0.01, 1000.0);
         proj * view
     }
+
+    /// TOR-05-z7SkUGs: unprojects a screen-space position (in `rect`'s own coordinates) into a
+    /// world-space ray, via the inverse of the same `view_proj` matrix the renderer uses —
+    /// Post-Processing intersects this ray with its analytic cut plane, never with mesh
+    /// triangles directly.
+    pub fn screen_to_ray(&self, screen_pos: egui::Pos2, rect: egui::Rect) -> ([f32; 3], [f32; 3]) {
+        let aspect = rect.width() / rect.height().max(1.0);
+        let inv_view_proj = self.view_proj(aspect).inverse();
+        let ndc_x = ((screen_pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((screen_pos.y - rect.top()) / rect.height().max(1.0)) * 2.0;
+        let near = inv_view_proj.project_point3(glam::Vec3::new(ndc_x, ndc_y, -1.0));
+        let far = inv_view_proj.project_point3(glam::Vec3::new(ndc_x, ndc_y, 1.0));
+        let direction = (far - near).normalize();
+        (self.eye().into(), direction.into())
+    }
 }
 
 /// A minimal 3D mesh view. `set_mesh`/`set_highlighted_cells` are cheap to call every frame;
@@ -272,12 +287,30 @@ impl MeshViewport {
         self.dirty = true;
     }
 
+    /// TOR-05-z7SkUGs: passes through to the camera's own unprojection — Post-Processing turns
+    /// a click into a world-space ray without needing access to the camera itself.
+    pub fn screen_to_ray(&self, screen_pos: egui::Pos2, rect: egui::Rect) -> ([f32; 3], [f32; 3]) {
+        self.camera.screen_to_ray(screen_pos, rect)
+    }
+
     /// Allocates the viewport's screen space, updates the camera from drag/scroll input, and
     /// (when a real `wgpu` render state is available) registers the paint callback that
     /// actually draws the mesh.
     pub fn ui(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
+        self.ui_with_response(ui, render_state);
+    }
+
+    /// TOR-05-z7SkUGs: the same rendering `ui` does, but senses clicks too and returns the
+    /// `Response` so a caller (Post-Processing) can turn a click into a point-pick. `ui()` is
+    /// an unchanged wrapper around this that discards the response — `MeshWorkspace`'s existing
+    /// drag-to-orbit/scroll-to-zoom behavior is identical either way.
+    pub fn ui_with_response(
+        &mut self,
+        ui: &mut egui::Ui,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) -> egui::Response {
         let desired_size = egui::vec2(ui.available_width(), 280.0);
-        let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::drag());
+        let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
 
         if response.dragged() {
             self.camera.orbit(response.drag_delta());
@@ -297,7 +330,7 @@ impl MeshViewport {
                 egui::FontId::default(),
                 egui::Color32::from_gray(180),
             );
-            return;
+            return response;
         };
 
         let aspect = rect.width() / rect.height().max(1.0);
@@ -316,6 +349,7 @@ impl MeshViewport {
         };
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
+        response
     }
 }
 
@@ -436,6 +470,34 @@ mod tests {
             camera.zoom(1000.0);
         }
         assert!(camera.distance > 0.0);
+    }
+
+    /// TOR-05-z7SkUGs: a click at the exact center of the viewport rect produces a ray pointing
+    /// from the camera's eye straight at its pivot (the point the camera is looking at).
+    #[test]
+    fn test_screen_to_ray_through_a_known_point_hits_that_point_on_the_near_plane() {
+        let camera = OrbitCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 5.0,
+            pivot: [0.0, 0.0, 0.0],
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let (origin, direction) = camera.screen_to_ray(rect.center(), rect);
+
+        let eye = camera.eye();
+        assert!((origin[0] - eye.x).abs() < 1e-4);
+        assert!((origin[1] - eye.y).abs() < 1e-4);
+        assert!((origin[2] - eye.z).abs() < 1e-4);
+
+        let expected_dir = (glam::Vec3::from(camera.pivot) - eye).normalize();
+        let dot = direction[0] * expected_dir.x
+            + direction[1] * expected_dir.y
+            + direction[2] * expected_dir.z;
+        assert!(
+            dot > 0.999,
+            "a center-screen ray should point almost exactly at the pivot, got dot={dot}"
+        );
     }
 
     /// TOR-02-Yo3vqyT: exactly the triangles named in `highlighted_cells` get their highlight
