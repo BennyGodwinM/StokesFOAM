@@ -206,53 +206,6 @@ pub struct ForceCoeffsConfig {
     pub cof_r: [f64; 3],
 }
 
-/// Finds an existing top-level `functions { ... }` block in `text` (dict syntax, not a general
-/// parser — a bareword `functions` immediately followed, past whitespace, by `{`), returning the
-/// byte offset of its matching closing `}` so a new entry can be inserted just before it. `None`
-/// when no such block exists yet. Other epics' own dict-writer code (e.g. a `forces` function
-/// object written by another epic) may already have created this block before this function
-/// ever runs — merging into it, rather than appending a second `functions {}` block, is what
-/// keeps both entries live: OpenFOAM does not merge two sibling `functions` dictionaries at the
-/// same level.
-fn find_functions_block_close(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut search_from = 0;
-    while let Some(rel) = text[search_from..].find("functions") {
-        let start = search_from + rel;
-        let end = start + "functions".len();
-        let is_word_boundary = |i: usize, before: bool| -> bool {
-            if before {
-                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
-            } else {
-                i >= bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-            }
-        };
-        if is_word_boundary(start, true) && is_word_boundary(end, false) {
-            let mut i = end;
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'{' {
-                let mut depth = 1i32;
-                let mut j = i + 1;
-                while j < bytes.len() && depth > 0 {
-                    match bytes[j] {
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                if depth == 0 {
-                    return Some(j - 1); // index of the matching closing brace
-                }
-            }
-        }
-        search_from = end;
-    }
-    None
-}
-
 /// Appends a `forceCoeffs` function object into the `system/controlDict` that
 /// `meshing::case_writer` already wrote (this crate never rewrites that file wholesale — see the
 /// module doc), enabling live Cl/Cd/Cm output during a solve (TOR-04-PAzJ5Rl). If a top-level
@@ -288,14 +241,7 @@ pub fn append_force_coeffs_function_object(
 
     let control_dict_path = case_dir.join("system/controlDict");
     let existing = std::fs::read_to_string(&control_dict_path)?;
-    let new_text = match find_functions_block_close(&existing) {
-        Some(close_brace_index) => {
-            let mut s = existing;
-            s.insert_str(close_brace_index, &entry);
-            s
-        }
-        None => format!("{existing}\nfunctions\n{{\n{entry}}}\n"),
-    };
+    let new_text = crate::functions_block::insert_or_append_functions_entry(existing, &entry);
     std::fs::write(&control_dict_path, new_text)
 }
 
@@ -478,6 +424,55 @@ mod tests {
         assert!(wing_forces_at > open_brace && force_coeffs_at > open_brace);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whichever of the two controlDict function-object writers (`forces_function_object` from
+    /// Epic QS1WSmb, `append_force_coeffs_function_object` from this epic) runs first, the other
+    /// must merge into the same `functions {}` block rather than appending a second one — tested
+    /// in both orders.
+    #[test]
+    fn test_forces_and_force_coeffs_writers_share_one_functions_block_either_order() {
+        for forces_first in [true, false] {
+            let dir = unique_dir(if forces_first {
+                "dual-order-forces-first"
+            } else {
+                "dual-order-coeffs-first"
+            });
+            std::fs::create_dir_all(dir.join("system")).unwrap();
+            std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
+
+            let write_forces = |dir: &std::path::Path| {
+                crate::forces_function_object::append_forces_function_objects(
+                    dir,
+                    &["wing".to_string()],
+                    [0.0, 0.0, 0.0],
+                )
+                .expect("forces writer should succeed");
+            };
+            let write_force_coeffs = |dir: &std::path::Path| {
+                append_force_coeffs_function_object(dir, &force_coeffs_config(vec!["wing"]))
+                    .expect("forceCoeffs writer should succeed");
+            };
+
+            if forces_first {
+                write_forces(&dir);
+                write_force_coeffs(&dir);
+            } else {
+                write_force_coeffs(&dir);
+                write_forces(&dir);
+            }
+
+            let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+            assert_eq!(
+                text.matches("functions").count(),
+                1,
+                "forces_first={forces_first}: expected exactly one functions block: {text}"
+            );
+            assert!(text.contains("wing_forces"), "forces_first={forces_first}");
+            assert!(text.contains("forceCoeffs1"), "forces_first={forces_first}");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// An invalid patch name is rejected before the controlDict is touched.

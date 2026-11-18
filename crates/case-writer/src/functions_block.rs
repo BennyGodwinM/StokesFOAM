@@ -1,0 +1,113 @@
+//! Shared helper for the two `system/controlDict` function-object writers
+//! (`forces_function_object` and `dict_writer::append_force_coeffs_function_object`): both need
+//! to add one or more entries under the same top-level `functions { ... }` block, regardless of
+//! which of them runs first. OpenFOAM does not merge two sibling `functions {}` dictionaries at
+//! the same level — only one would ever be read — so whichever writer runs second must insert
+//! into the block the first one created rather than appending a second one.
+
+/// Finds an existing top-level `functions { ... }` block in `text` (dict syntax, not a general
+/// parser — a bareword `functions` immediately followed, past whitespace, by `{`), returning the
+/// byte offset of its matching closing `}` so a new entry can be inserted just before it. `None`
+/// when no such block exists yet.
+pub fn find_functions_block_close(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("functions") {
+        let start = search_from + rel;
+        let end = start + "functions".len();
+        let is_word_boundary = |i: usize, before: bool| -> bool {
+            if before {
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+            } else {
+                i >= bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+            }
+        };
+        if is_word_boundary(start, true) && is_word_boundary(end, false) {
+            let mut i = end;
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'{' {
+                let mut depth = 1i32;
+                let mut j = i + 1;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    return Some(j - 1); // index of the matching closing brace
+                }
+            }
+        }
+        search_from = end;
+    }
+    None
+}
+
+/// Inserts `entry` (the body of one or more function-object blocks, with no surrounding
+/// `functions { }` of its own) into `existing`'s top-level `functions {}` block if one is
+/// already present, or appends a new `functions { entry }` block if not. This is how both
+/// controlDict function-object writers stay order-independent of each other.
+pub fn insert_or_append_functions_entry(existing: String, entry: &str) -> String {
+    match find_functions_block_close(&existing) {
+        Some(close_brace_index) => {
+            let mut s = existing;
+            s.insert_str(close_brace_index, entry);
+            s
+        }
+        None => format!("{existing}\nfunctions\n{{\n{entry}}}\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_functions_block_close_is_none_when_absent() {
+        assert_eq!(
+            find_functions_block_close("application simpleFoam;\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_find_functions_block_close_finds_matching_brace_with_nested_braces() {
+        let text = "functions\n{\n    wing_forces\n    {\n        type forces;\n    }\n}\n";
+        let close = find_functions_block_close(text).expect("block should be found");
+        assert_eq!(&text[close..close + 1], "}");
+        // Nothing after the found closing brace except the trailing newline.
+        assert_eq!(&text[close + 1..], "\n");
+    }
+
+    #[test]
+    fn test_insert_or_append_functions_entry_appends_new_block_when_absent() {
+        let result = insert_or_append_functions_entry(
+            "application simpleFoam;\n".to_string(),
+            "    wing_forces\n    {\n        type forces;\n    }\n",
+        );
+        assert_eq!(result.matches("functions").count(), 1);
+        assert!(result.contains("wing_forces"));
+    }
+
+    #[test]
+    fn test_insert_or_append_functions_entry_merges_into_existing_block() {
+        let existing =
+            "functions\n{\n    wing_forces\n    {\n        type forces;\n    }\n}\n".to_string();
+        let result = insert_or_append_functions_entry(
+            existing,
+            "    forceCoeffs1\n    {\n        type forceCoeffs;\n    }\n",
+        );
+        assert_eq!(
+            result.matches("functions").count(),
+            1,
+            "exactly one functions block: {result}"
+        );
+        assert!(result.contains("wing_forces"));
+        assert!(result.contains("forceCoeffs1"));
+    }
+}

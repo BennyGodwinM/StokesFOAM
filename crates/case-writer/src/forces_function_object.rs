@@ -5,14 +5,15 @@
 //! content) so this stays easy to merge alongside Epic cWg5k62's own controlDict function
 //! objects (`forceCoeffs`, `decomposeParDict`), which also append to it.
 
-use std::io::Write;
 use std::path::Path;
 
-/// One `<patch>_forces` function-object block per wall patch, moments about `moment_centre`
-/// (the project's moment centre — a fixed `(0 0 0)` default today; no TOR or control yet makes
-/// it user-configurable, see this epic's Key Decisions).
+/// The `<patch>_forces` function-object block bodies, one per wall patch, moments about
+/// `moment_centre` (the project's moment centre — a fixed `(0 0 0)` default today; no TOR or
+/// control yet makes it user-configurable, see this epic's Key Decisions). No surrounding
+/// `functions { }` of its own — the caller inserts this into the shared block via
+/// `functions_block::insert_or_append_functions_entry`.
 pub fn forces_function_object_text(wall_patches: &[String], moment_centre: [f64; 3]) -> String {
-    let mut text = String::from("\nfunctions\n{\n");
+    let mut text = String::new();
     for patch in wall_patches {
         text.push_str(&format!(
             concat!(
@@ -34,12 +35,15 @@ pub fn forces_function_object_text(wall_patches: &[String], moment_centre: [f64;
             cz = moment_centre[2],
         ));
     }
-    text.push_str("}\n");
     text
 }
 
 /// Appends the function objects to the case's existing `system/controlDict` (written earlier by
-/// `meshing::case_writer`). Does nothing if there are no wall patches.
+/// `meshing::case_writer`). Does nothing if there are no wall patches. Order-independent of
+/// `dict_writer::append_force_coeffs_function_object`: if a top-level `functions {}` block
+/// already exists (written by either writer, whichever ran first), the new entries are inserted
+/// into that same block rather than appending a second sibling `functions {}` block that
+/// OpenFOAM would never read.
 pub fn append_forces_function_objects(
     case_dir: &Path,
     wall_patches: &[String],
@@ -49,15 +53,14 @@ pub fn append_forces_function_objects(
         return Ok(());
     }
     let path = case_dir.join("system").join("controlDict");
-    // `.create(true)`: in the real app flow, `meshing::case_writer` has already written a real
-    // `controlDict` by the time this runs, and this only appends to it. If it hasn't (this
-    // crate exercised standalone, e.g. in its own tests), create a minimal file rather than
-    // failing — the real flow's ordering means that never happens outside a test.
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(forces_function_object_text(wall_patches, moment_centre).as_bytes())
+    // In the real app flow, `meshing::case_writer` has already written a real `controlDict` by
+    // the time this runs. If it hasn't (this crate exercised standalone, e.g. in its own
+    // tests), start from an empty string rather than failing — the real flow's ordering means
+    // that never happens outside a test.
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let entry = forces_function_object_text(wall_patches, moment_centre);
+    let new_text = crate::functions_block::insert_or_append_functions_entry(existing, &entry);
+    std::fs::write(&path, new_text)
 }
 
 #[cfg(test)]
