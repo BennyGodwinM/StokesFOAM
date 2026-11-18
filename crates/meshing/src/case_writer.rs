@@ -153,6 +153,84 @@ fn snappy_hex_mesh_dict_text(refinement_boxes: &[RefinementBox], patches: &Patch
     )
 }
 
+/// TOR-07-NFsnsuB: rescales every `hex (v0 … v7) (nx ny nz)` block's cell counts in a
+/// `blockMeshDict` by `factor` (rounded to the nearest whole cell, never below 1) — how a
+/// convergence study produces a mesh refined by a chosen ratio from the same case. Every
+/// `snappyHexMesh` refinement level is relative to this background mesh, so scaling it scales
+/// the whole mesh. Errors (rather than writing an unrefined copy) when the dict has no `hex`
+/// block or a block's cell counts cannot be read.
+pub fn rescale_block_mesh_cells(dict_text: &str, factor: f64) -> std::io::Result<String> {
+    let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
+    if !(factor.is_finite() && factor > 0.0) {
+        return Err(invalid("refinement factor must be a positive number"));
+    }
+    let mut out = String::with_capacity(dict_text.len());
+    let mut rest = dict_text;
+    let mut blocks = 0;
+    while let Some(pos) = find_hex_keyword(rest) {
+        let after_kw = pos + "hex".len();
+        out.push_str(&rest[..after_kw]);
+        let tail = &rest[after_kw..];
+        // Vertex list `( … )`, then the cell-count list `( nx ny nz )`.
+        let v_open = tail
+            .find('(')
+            .ok_or_else(|| invalid("hex block has no vertex list"))?;
+        let v_close = v_open
+            + tail[v_open..]
+                .find(')')
+                .ok_or_else(|| invalid("hex block vertex list is not closed"))?;
+        let c_open = v_close
+            + 1
+            + tail[v_close + 1..]
+                .find('(')
+                .ok_or_else(|| invalid("hex block has no cell counts"))?;
+        let c_close = c_open
+            + tail[c_open..]
+                .find(')')
+                .ok_or_else(|| invalid("hex block cell counts are not closed"))?;
+        let counts: Vec<u64> = tail[c_open + 1..c_close]
+            .split_whitespace()
+            .map(|s| s.parse::<u64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| invalid("hex block cell counts are not whole numbers"))?;
+        if counts.len() != 3 {
+            return Err(invalid("hex block must have exactly three cell counts"));
+        }
+        let scaled: Vec<String> = counts
+            .iter()
+            .map(|&n| ((n as f64 * factor).round() as u64).max(1).to_string())
+            .collect();
+        out.push_str(&tail[..c_open]);
+        out.push_str(&format!("({})", scaled.join(" ")));
+        rest = &tail[c_close + 1..];
+        blocks += 1;
+    }
+    if blocks == 0 {
+        return Err(invalid("blockMeshDict has no hex block to refine"));
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Finds `hex` as a whole word (so a patch named e.g. `hexagon` is not mistaken for a block).
+fn find_hex_keyword(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(i) = text[start..].find("hex") {
+        let pos = start + i;
+        let before_ok =
+            pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        let end = pos + 3;
+        let after_ok =
+            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+        start = end;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +315,34 @@ mod tests {
         assert!(!is_valid_openfoam_word("inlet;patch"));
         assert!(!is_valid_openfoam_word("inlet}"));
         assert!(!is_valid_openfoam_word(""));
+    }
+
+    /// TOR-07-NFsnsuB: a √2 refinement of the fixed 20³ background block gives 28³ (20·√2 =
+    /// 28.28 → 28), and a second √2 step (factor 2) gives 40³; nothing else in the dict changes.
+    #[test]
+    fn test_tor_07_nfsnsub_rescale_block_mesh_cells_by_root2_and_2() {
+        let bbox = geometry::mesh::BoundingBox {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+        };
+        let original = block_mesh_dict_text(&bbox, 1.0, 2.0);
+        assert!(original.contains("(20 20 20)"));
+
+        let r1 = rescale_block_mesh_cells(&original, std::f64::consts::SQRT_2).unwrap();
+        assert!(r1.contains("hex (0 1 2 3 4 5 6 7) (28 28 28)"), "{r1}");
+        let r2 = rescale_block_mesh_cells(&original, 2.0).unwrap();
+        assert!(r2.contains("hex (0 1 2 3 4 5 6 7) (40 40 40)"), "{r2}");
+        assert_eq!(
+            r1.replace("(28 28 28)", "(20 20 20)"),
+            original,
+            "only the cell counts change"
+        );
+    }
+
+    #[test]
+    fn test_rescale_block_mesh_cells_without_hex_block_is_an_error() {
+        assert!(rescale_block_mesh_cells("blocks\n(\n);\n", 2.0).is_err());
+        assert!(rescale_block_mesh_cells("hex (0 1 2 3 4 5 6 7) (a b c)", 2.0).is_err());
+        assert!(rescale_block_mesh_cells("hex (0 1 2 3 4 5 6 7) (2 2 2)", 0.0).is_err());
     }
 }

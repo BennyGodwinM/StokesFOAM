@@ -1,0 +1,878 @@
+//! A three-mesh convergence study: two refined copies of a case, a queue of three runs (mesh
+//! where needed, then solve), and the GCI for each chosen output quantity once all three
+//! complete. TOR-07-NFsnsuB / TOR-07-m4G4lEn / TOR-07-oj6yD5f.
+
+use crate::gci::{compute_gci, GciError, GciInput, GciResult, SAFETY_FACTOR_THREE_GRID};
+use crate::verdict::{asymptotic_range_check, verdict, AsymptoticCheck, Verdict};
+use run_control::force_coeffs::{find_force_coeffs_file, read_force_coeffs_samples};
+use run_control::session::{RunSession, RunStatus};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use wsl2_bridge::Backend;
+
+/// The refinement ratio between consecutive meshes of a study.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefinementRatio {
+    Sqrt2,
+    Two,
+}
+
+impl RefinementRatio {
+    pub const ALL: [RefinementRatio; 2] = [RefinementRatio::Sqrt2, RefinementRatio::Two];
+
+    pub fn value(self) -> f64 {
+        match self {
+            RefinementRatio::Sqrt2 => std::f64::consts::SQRT_2,
+            RefinementRatio::Two => 2.0,
+        }
+    }
+
+    /// The S-06 wireframe's option text.
+    pub fn label(self) -> &'static str {
+        match self {
+            RefinementRatio::Sqrt2 => "√2 (1.41)",
+            RefinementRatio::Two => "2.0",
+        }
+    }
+}
+
+/// An output quantity the study computes a GCI for — the force coefficients the solver's
+/// `forceCoeffs` function object writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputQuantity {
+    Cd,
+    Cl,
+    Cm,
+}
+
+impl OutputQuantity {
+    pub const ALL: [OutputQuantity; 3] =
+        [OutputQuantity::Cd, OutputQuantity::Cl, OutputQuantity::Cm];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputQuantity::Cd => "Cd",
+            OutputQuantity::Cl => "Cl",
+            OutputQuantity::Cm => "Cm",
+        }
+    }
+
+    fn value(self, v: &ForceValues) -> f64 {
+        match self {
+            OutputQuantity::Cd => v.cd,
+            OutputQuantity::Cl => v.cl,
+            OutputQuantity::Cm => v.cm,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForceValues {
+    pub cd: f64,
+    pub cl: f64,
+    pub cm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CaseStatus {
+    Queued,
+    Meshing,
+    Solving,
+    Done,
+    Failed(String),
+}
+
+impl CaseStatus {
+    pub fn label(&self) -> String {
+        match self {
+            CaseStatus::Queued => "Queued".to_string(),
+            CaseStatus::Meshing => "Meshing".to_string(),
+            CaseStatus::Solving => "Solving".to_string(),
+            CaseStatus::Done => "Done".to_string(),
+            CaseStatus::Failed(why) => format!("Failed — {why}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StudyCase {
+    /// `mesh-0` (the original, coarsest), `mesh-1`, `mesh-2` (finest).
+    pub name: String,
+    pub dir: PathBuf,
+    pub status: CaseStatus,
+    pub cell_count: Option<usize>,
+    pub final_values: Option<ForceValues>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuantityResult {
+    pub quantity: OutputQuantity,
+    pub gci: GciResult,
+    pub verdict: Verdict,
+    pub asymptotic: AsymptoticCheck,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConvergenceStudy {
+    pub id: u32,
+    pub base_case: PathBuf,
+    pub ratio: RefinementRatio,
+    pub quantities: Vec<OutputQuantity>,
+    pub tolerance_percent: f64,
+    /// 2 or 3 — sets the representative cell size `h = N^(-1/d)`.
+    pub dimension: u8,
+    /// Ordered coarse → fine: the original case, then one and two refinement steps.
+    pub cases: Vec<StudyCase>,
+    pub results: Vec<QuantityResult>,
+    /// Why the study stopped, if it did not complete.
+    pub failure: Option<String>,
+}
+
+impl ConvergenceStudy {
+    /// TOR-07-NFsnsuB: a study over the three case directories `prepare_study` produced, with
+    /// every run queued.
+    pub fn new(
+        id: u32,
+        base_case: &Path,
+        case_dirs: [PathBuf; 3],
+        ratio: RefinementRatio,
+        quantities: Vec<OutputQuantity>,
+        tolerance_percent: f64,
+    ) -> Self {
+        let cases = case_dirs
+            .into_iter()
+            .enumerate()
+            .map(|(i, dir)| StudyCase {
+                name: format!("mesh-{i}"),
+                dir,
+                status: CaseStatus::Queued,
+                cell_count: None,
+                final_values: None,
+            })
+            .collect();
+        Self {
+            id,
+            base_case: base_case.to_path_buf(),
+            ratio,
+            quantities,
+            tolerance_percent,
+            dimension: 3,
+            cases,
+            results: Vec::new(),
+            failure: None,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.failure.is_none() && !self.results.is_empty()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.failure.is_none() && self.results.is_empty()
+    }
+
+    /// The finest mesh's GCI for the first chosen quantity, as a percent — what the
+    /// credibility record's mesh-convergence item reports.
+    pub fn headline_gci_percent(&self) -> Option<f64> {
+        self.results.first().map(|r| r.gci.gci_fine21 * 100.0)
+    }
+}
+
+/// Every study recorded for a project, in `<project>.convergence.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StudyStore {
+    pub studies: Vec<ConvergenceStudy>,
+}
+
+impl StudyStore {
+    pub fn path(project_dir: &Path, project_name: &str) -> PathBuf {
+        project_dir.join(format!("{project_name}.convergence.json"))
+    }
+
+    /// A missing file means no study has been run yet; a file that exists but cannot be read
+    /// or parsed is an error.
+    pub fn load(project_dir: &Path, project_name: &str) -> io::Result<Self> {
+        let path = Self::path(project_dir, project_name);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        project_store::atomic_write::load_json(&path)
+    }
+
+    pub fn save(&self, project_dir: &Path, project_name: &str) -> io::Result<()> {
+        project_store::atomic_write::save_json(&Self::path(project_dir, project_name), self)
+    }
+
+    pub fn next_id(&self) -> u32 {
+        self.studies.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    /// Replaces the study with the same id, or appends it.
+    pub fn upsert(&mut self, study: ConvergenceStudy) {
+        match self.studies.iter_mut().find(|s| s.id == study.id) {
+            Some(existing) => *existing = study,
+            None => self.studies.push(study),
+        }
+    }
+
+    pub fn latest_completed_for(&self, base_case: &Path) -> Option<&ConvergenceStudy> {
+        self.studies
+            .iter()
+            .rev()
+            .find(|s| s.base_case == base_case && s.is_complete())
+    }
+
+    pub fn latest(&self) -> Option<&ConvergenceStudy> {
+        self.studies.last()
+    }
+}
+
+fn contains_shell_metacharacters(s: &str) -> bool {
+    s.contains([';', '&', '|', '$', '`', '"', '\'', '<', '>', '\n'])
+}
+
+/// TOR-07-NFsnsuB: copies `original_case` into `study_dir/mesh-0` (as-is, keeping its mesh)
+/// and into `study_dir/mesh-1` / `mesh-2` with `system/blockMeshDict` refined by `ratio` and
+/// `ratio²` and without `constant/polyMesh`, so the two copies must be meshed again. Solver
+/// output (`postProcessing`, `processor*`, time directories other than `0`) is never copied.
+pub fn prepare_study(
+    original_case: &Path,
+    study_dir: &Path,
+    ratio: RefinementRatio,
+) -> io::Result<[PathBuf; 3]> {
+    if contains_shell_metacharacters(&study_dir.to_string_lossy()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the study folder path contains characters that are not safe to pass to the WSL2 \
+             distribution; rename the project folder and try again",
+        ));
+    }
+    let block_mesh = original_case.join("system").join("blockMeshDict");
+    let block_mesh_text = std::fs::read_to_string(&block_mesh).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("the case has no readable system/blockMeshDict ({e})"),
+        )
+    })?;
+    // Fail before copying anything if the dict cannot be refined.
+    let refined: Vec<String> = [ratio.value(), ratio.value().powi(2)]
+        .iter()
+        .map(|f| meshing::case_writer::rescale_block_mesh_cells(&block_mesh_text, *f))
+        .collect::<io::Result<_>>()?;
+
+    std::fs::create_dir_all(study_dir)?;
+    let dirs = [
+        study_dir.join("mesh-0"),
+        study_dir.join("mesh-1"),
+        study_dir.join("mesh-2"),
+    ];
+    copy_case(original_case, &dirs[0], true)?;
+    for (dir, text) in dirs[1..].iter().zip(refined) {
+        copy_case(original_case, dir, false)?;
+        std::fs::write(dir.join("system").join("blockMeshDict"), text)?;
+    }
+    Ok(dirs)
+}
+
+fn is_solver_output_dir(name: &str) -> bool {
+    name.starts_with("processor")
+        || name == "postProcessing"
+        || name.starts_with("convergence-study-")
+        || name.parse::<f64>().map(|t| t != 0.0).unwrap_or(false)
+}
+
+fn copy_case(src: &Path, dst: &Path, keep_mesh: bool) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type()?.is_dir() {
+            if is_solver_output_dir(&name) {
+                continue;
+            }
+            if name == "constant" {
+                copy_constant(&entry.path(), &dst.join("constant"), keep_mesh)?;
+            } else {
+                copy_dir_all(&entry.path(), &dst.join(&*name))?;
+            }
+        } else {
+            std::fs::copy(entry.path(), dst.join(&*name))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_constant(src: &Path, dst: &Path, keep_mesh: bool) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir() {
+            if !keep_mesh && name == "polyMesh" {
+                continue;
+            }
+            copy_dir_all(&entry.path(), &dst.join(&name))?;
+        } else {
+            std::fs::copy(entry.path(), dst.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &path)?;
+        } else {
+            std::fs::copy(entry.path(), path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The mesh's cell count, from `constant/polyMesh/owner` (every cell owns at least one face,
+/// so the largest owner index + 1 is the cell count).
+pub fn read_cell_count(case_dir: &Path) -> Result<usize, String> {
+    let path = case_dir.join("constant").join("polyMesh").join("owner");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| "has no mesh (constant/polyMesh/owner)".to_string())?;
+    let owner = post_processing::poly_mesh::parse_owner_or_neighbour(&text)
+        .map_err(|_| "has an unreadable mesh owner file".to_string())?;
+    owner
+        .iter()
+        .max()
+        .map(|m| m + 1)
+        .ok_or_else(|| "has an empty mesh".to_string())
+}
+
+fn read_final_values(case_dir: &Path) -> Result<ForceValues, String> {
+    let path =
+        find_force_coeffs_file(case_dir).ok_or_else(|| "wrote no forceCoeffs file".to_string())?;
+    let samples = read_force_coeffs_samples(&path)
+        .ok_or_else(|| "has an unreadable forceCoeffs file".to_string())?;
+    let last = samples
+        .last()
+        .ok_or_else(|| "wrote an empty forceCoeffs file".to_string())?;
+    Ok(ForceValues {
+        cd: last.cd,
+        cl: last.cl,
+        cm: last.cm,
+    })
+}
+
+/// TOR-07-m4G4lEn / TOR-07-oj6yD5f: the GCI, verdict, and asymptotic-range check for every
+/// chosen quantity, from three completed cases. Any failure names the quantity.
+pub fn compute_results(study: &ConvergenceStudy) -> Result<Vec<QuantityResult>, String> {
+    if study.cases.len() != 3 {
+        return Err("a convergence study needs exactly three meshes".to_string());
+    }
+    // Celik's numbering is fine → coarse; the study's cases are coarse → fine.
+    let ordered = [&study.cases[2], &study.cases[1], &study.cases[0]];
+    let mut cell_counts = [0usize; 3];
+    let mut values = [ForceValues {
+        cd: 0.0,
+        cl: 0.0,
+        cm: 0.0,
+    }; 3];
+    for (i, case) in ordered.iter().enumerate() {
+        cell_counts[i] = case
+            .cell_count
+            .ok_or_else(|| format!("{} has no cell count", case.name))?;
+        values[i] = case
+            .final_values
+            .ok_or_else(|| format!("{} has no final force coefficients", case.name))?;
+    }
+    if study.quantities.is_empty() {
+        return Err("no output quantity was chosen".to_string());
+    }
+    study
+        .quantities
+        .iter()
+        .map(|&q| {
+            let input = GciInput {
+                cell_counts,
+                values: [
+                    q.value(&values[0]),
+                    q.value(&values[1]),
+                    q.value(&values[2]),
+                ],
+                dimension: study.dimension,
+            };
+            let gci = compute_gci(&input, SAFETY_FACTOR_THREE_GRID)
+                .map_err(|e: GciError| format!("{}: {e}", q.label()))?;
+            let verdict = verdict(gci.gci_fine21, study.tolerance_percent)
+                .map_err(|e| format!("{}: {e}", q.label()))?;
+            Ok(QuantityResult {
+                quantity: q,
+                gci,
+                verdict,
+                asymptotic: asymptotic_range_check(gci.asymptotic_ratio),
+            })
+        })
+        .collect()
+}
+
+/// TOR-07-NFsnsuB / TOR-07-m4G4lEn: works through the queue in order — meshes each case that
+/// has no `constant/polyMesh` yet, runs the solver, reads its cell count and final force
+/// coefficients — then computes the results. `on_update` is called after every state change
+/// so a caller on another thread can show progress. One failed case stops the study with a
+/// named reason; no partial GCI is ever reported.
+#[allow(clippy::too_many_arguments)]
+pub fn run_study(
+    study: &mut ConvergenceStudy,
+    distribution: &str,
+    num_cores: u32,
+    make_backend: &dyn Fn() -> Box<dyn Backend + Send>,
+    cancelled: &AtomicBool,
+    on_update: &mut dyn FnMut(&ConvergenceStudy),
+) {
+    for i in 0..study.cases.len() {
+        let dir = study.cases[i].dir.clone();
+        let name = study.cases[i].name.clone();
+
+        if !dir.join("constant").join("polyMesh").join("owner").exists() {
+            study.cases[i].status = CaseStatus::Meshing;
+            on_update(study);
+            let mut backend = make_backend();
+            let outcome = meshing::runner::run_mesh_sequence(
+                &mut *backend,
+                distribution,
+                &dir,
+                num_cores,
+                cancelled,
+            );
+            if outcome.cancelled || cancelled.load(Ordering::Relaxed) {
+                return fail(study, i, "the study was cancelled".to_string(), on_update);
+            }
+            if let Some(stage) = outcome.stage_failed {
+                return fail(
+                    study,
+                    i,
+                    format!("{name}: {} failed", stage.program()),
+                    on_update,
+                );
+            }
+        }
+
+        study.cases[i].status = CaseStatus::Solving;
+        on_update(study);
+        let mut session = match RunSession::start(distribution, &dir, make_backend(), num_cores) {
+            Ok(s) => s,
+            Err(e) => {
+                let why = match e {
+                    wsl2_bridge::BackendError::Unreachable { distribution } => format!(
+                        "{name}: the solver could not start (WSL2 distribution '{distribution}' was not found)"
+                    ),
+                    wsl2_bridge::BackendError::ProcessError(msg) => {
+                        format!("{name}: the solver could not start ({msg})")
+                    }
+                };
+                return fail(study, i, why, on_update);
+            }
+        };
+        while session.status == RunStatus::Running {
+            if cancelled.load(Ordering::Relaxed) {
+                session.cancel();
+                return fail(study, i, "the study was cancelled".to_string(), on_update);
+            }
+            session.poll();
+        }
+        let _ = std::fs::write(dir.join("run.log"), session.log_text());
+        if !matches!(session.status, RunStatus::Converged | RunStatus::Finished) {
+            return fail(
+                study,
+                i,
+                format!("{name}: the solver run failed"),
+                on_update,
+            );
+        }
+
+        let cell_count = match read_cell_count(&dir) {
+            Ok(n) => n,
+            Err(why) => return fail(study, i, format!("{name} {why}"), on_update),
+        };
+        let values = match read_final_values(&dir) {
+            Ok(v) => v,
+            Err(why) => return fail(study, i, format!("{name} {why}"), on_update),
+        };
+        study.cases[i].cell_count = Some(cell_count);
+        study.cases[i].final_values = Some(values);
+        study.cases[i].status = CaseStatus::Done;
+        on_update(study);
+    }
+
+    match compute_results(study) {
+        Ok(results) => study.results = results,
+        Err(why) => study.failure = Some(why),
+    }
+    on_update(study);
+}
+
+fn fail(
+    study: &mut ConvergenceStudy,
+    index: usize,
+    why: String,
+    on_update: &mut dyn FnMut(&ConvergenceStudy),
+) {
+    study.cases[index].status = CaseStatus::Failed(why.clone());
+    study.failure = Some(why);
+    on_update(study);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
+    use stub_backend::StubBackend;
+    use wsl2_bridge::BackendError;
+
+    /// What the fake solver writes for a case, by case name: its cell count and final values.
+    pub type PerCase = Arc<dyn Fn(&str) -> (usize, ForceValues) + Send + Sync>;
+
+    pub fn unique_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-numerical-trust-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Writes an OpenFOAM `owner` file for a mesh of `cells` cells (one face per cell).
+    pub fn write_owner(case_dir: &Path, cells: usize) {
+        let dir = case_dir.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = format!("{cells}\n(\n");
+        for i in 0..cells {
+            text.push_str(&format!("{i}\n"));
+        }
+        text.push_str(")\n");
+        std::fs::write(dir.join("owner"), text).unwrap();
+    }
+
+    /// Writes an OpenFOAM 11 `forceCoeffs.dat` whose last row carries `cd`/`cl`/`cm`.
+    pub fn write_force_coeffs(case_dir: &Path, cd: f64, cl: f64, cm: f64) {
+        let dir = case_dir
+            .join("postProcessing")
+            .join("forceCoeffs")
+            .join("0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("forceCoeffs.dat"),
+            format!("# Time Cm Cd Cl Cl(f) Cl(r)\n1 0 1 1 0 0\n2 {cm} {cd} {cl} 0 0\n"),
+        )
+        .unwrap();
+    }
+
+    /// A minimal case: a 20³ background block, an initial-conditions `0/` directory, and a
+    /// solver output directory that must not be copied.
+    pub fn write_base_case(case_dir: &Path, cells: usize) {
+        std::fs::create_dir_all(case_dir.join("system")).unwrap();
+        std::fs::create_dir_all(case_dir.join("0")).unwrap();
+        std::fs::create_dir_all(case_dir.join("100")).unwrap();
+        std::fs::write(
+            case_dir.join("0").join("U"),
+            "internalField uniform (1 0 0);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            case_dir.join("system").join("blockMeshDict"),
+            "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (20 20 20) simpleGrading (1 1 1)\n);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            case_dir.join("system").join("controlDict"),
+            "endTime 1000;\n",
+        )
+        .unwrap();
+        write_owner(case_dir, cells);
+    }
+
+    /// The solver a fake backend stands in for: on `blockMesh` it writes a mesh with the cell
+    /// count for that case, and on `simpleFoam` it writes that case's final force
+    /// coefficients — as the real utilities would write to the same files. Every
+    /// `(program, case)` started is recorded so a test can see what was queued and run.
+    pub struct FakeSolver {
+        pub inner: StubBackend,
+        pub started: Arc<Mutex<Vec<(String, String)>>>,
+        pub per_case: PerCase,
+    }
+
+    impl Backend for FakeSolver {
+        fn start(
+            &mut self,
+            distribution: &str,
+            program: &str,
+            args: &[String],
+        ) -> Result<(), BackendError> {
+            let case = args
+                .iter()
+                .position(|a| a == "-case")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_default();
+            let case_name = Path::new(&case)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (cells, values) = (self.per_case)(&case_name);
+            if program == "blockMesh" {
+                write_owner(Path::new(&case), cells);
+            }
+            if program == "simpleFoam" {
+                write_force_coeffs(Path::new(&case), values.cd, values.cl, values.cm);
+            }
+            self.started
+                .lock()
+                .unwrap()
+                .push((program.to_string(), case_name));
+            self.inner.start(distribution, program, args)
+        }
+        fn poll_output(&mut self) -> Vec<String> {
+            self.inner.poll_output()
+        }
+        fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
+            self.inner.try_wait()
+        }
+        fn cancel(&mut self) -> Result<(), BackendError> {
+            self.inner.cancel()
+        }
+    }
+
+    /// A 2:1 manufactured solution φ(h) = φ∞ + C·h², with mesh-0 = 1 000, mesh-1 = 8 000 and
+    /// mesh-2 = 64 000 cells.
+    pub fn manufactured(case_name: &str) -> (usize, ForceValues) {
+        let cells = match case_name {
+            "mesh-0" => 1_000,
+            "mesh-1" => 8_000,
+            _ => 64_000,
+        };
+        let h2 = (cells as f64).powf(-2.0 / 3.0);
+        (
+            cells,
+            ForceValues {
+                cd: 0.30 + 4.0 * h2,
+                cl: 0.80 - 6.0 * h2,
+                cm: -0.05 + 1.0 * h2,
+            },
+        )
+    }
+
+    pub fn fake_factory(
+        started: Arc<Mutex<Vec<(String, String)>>>,
+        per_case: PerCase,
+    ) -> impl Fn() -> Box<dyn Backend + Send> {
+        move || {
+            Box::new(FakeSolver {
+                inner: StubBackend::new().with_exit_code(0),
+                started: Arc::clone(&started),
+                per_case: Arc::clone(&per_case),
+            })
+        }
+    }
+
+    /// TOR-07-NFsnsuB: Given a case and a chosen refinement ratio of √2, When the study is
+    /// confirmed, Then two additional meshes are generated at that ratio (28³ and 40³
+    /// background blocks from the 20³ original, each meshed by blockMesh) And all three runs
+    /// (original plus two) are queued — and then run by the solver.
+    #[test]
+    fn test_tor_07_nfsnsub_root2_ratio_generates_two_meshes_and_queues_three_runs() {
+        let root = unique_dir("nfsnsub");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+
+        let dirs = prepare_study(
+            &base,
+            &root.join("convergence-study-1"),
+            RefinementRatio::Sqrt2,
+        )
+        .unwrap();
+        let block = |d: &Path| std::fs::read_to_string(d.join("system/blockMeshDict")).unwrap();
+        assert!(block(&dirs[0]).contains("(20 20 20)"));
+        assert!(
+            block(&dirs[1]).contains("(28 28 28)"),
+            "{}",
+            block(&dirs[1])
+        );
+        assert!(
+            block(&dirs[2]).contains("(40 40 40)"),
+            "{}",
+            block(&dirs[2])
+        );
+        // The original keeps its mesh; the refined copies must be meshed again.
+        assert!(dirs[0].join("constant/polyMesh/owner").exists());
+        assert!(!dirs[1].join("constant/polyMesh").exists());
+        assert!(!dirs[2].join("constant/polyMesh").exists());
+        // Initial conditions copied, solver output not.
+        assert!(dirs[1].join("0/U").exists());
+        assert!(!dirs[1].join("100").exists());
+
+        let mut study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Sqrt2,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        assert_eq!(study.cases.len(), 3);
+        assert!(study.cases.iter().all(|c| c.status == CaseStatus::Queued));
+
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let factory = fake_factory(Arc::clone(&started), Arc::new(manufactured));
+        let mut updates = 0;
+        run_study(
+            &mut study,
+            "Ubuntu",
+            1,
+            &factory,
+            &AtomicBool::new(false),
+            &mut |_| updates += 1,
+        );
+        let started = started.lock().unwrap().clone();
+        let ran =
+            |program: &str, case: &str| started.iter().any(|(p, c)| p == program && c == case);
+        assert!(!ran("blockMesh", "mesh-0"), "the original is not re-meshed");
+        assert!(ran("blockMesh", "mesh-1"));
+        assert!(ran("blockMesh", "mesh-2"));
+        for case in ["mesh-0", "mesh-1", "mesh-2"] {
+            assert!(
+                ran("simpleFoam", case),
+                "{case} was not solved: {started:?}"
+            );
+        }
+        assert!(updates >= 6);
+        assert!(
+            study.cases.iter().all(|c| c.status == CaseStatus::Done),
+            "{:?}",
+            study.cases
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// TOR-07-m4G4lEn: Given three completed runs at three mesh refinements in a 2:1 ratio
+    /// sequence, When the convergence study completes, Then a GCI is computed for each chosen
+    /// output quantity (Cd and Cl), and the manufactured solution's order (2) is recovered.
+    #[test]
+    fn test_tor_07_m4g4len_study_completes_with_gci_per_chosen_quantity() {
+        let root = unique_dir("m4g4len");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let dirs = prepare_study(
+            &base,
+            &root.join("convergence-study-1"),
+            RefinementRatio::Two,
+        )
+        .unwrap();
+        let mut study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd, OutputQuantity::Cl],
+            3.0,
+        );
+        let factory = fake_factory(Arc::new(Mutex::new(Vec::new())), Arc::new(manufactured));
+        run_study(
+            &mut study,
+            "Ubuntu",
+            1,
+            &factory,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(study.is_complete(), "{:?}", study.failure);
+        assert_eq!(study.results.len(), 2);
+        assert_eq!(study.results[0].quantity, OutputQuantity::Cd);
+        assert_eq!(study.results[1].quantity, OutputQuantity::Cl);
+        for r in &study.results {
+            assert!((r.gci.p - 2.0).abs() < 1e-9, "p = {}", r.gci.p);
+            assert!((r.gci.r21 - 2.0).abs() < 1e-9);
+            assert!(r.gci.gci_fine21 > 0.0);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_run_study_case_failure_marks_study_failed_with_named_case() {
+        let root = unique_dir("fail");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let dirs = prepare_study(
+            &base,
+            &root.join("convergence-study-1"),
+            RefinementRatio::Two,
+        )
+        .unwrap();
+        let mut study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        // A solver that never writes force coefficients (no forces function object).
+        let factory =
+            || -> Box<dyn Backend + Send> { Box::new(StubBackend::new().with_exit_code(0)) };
+        // mesh-0 already has a mesh, so the first failure is its missing forceCoeffs file.
+        run_study(
+            &mut study,
+            "Ubuntu",
+            1,
+            &factory,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(
+            study.failure.as_deref(),
+            Some("mesh-0 wrote no forceCoeffs file")
+        );
+        assert!(matches!(study.cases[0].status, CaseStatus::Failed(_)));
+        assert_eq!(study.cases[1].status, CaseStatus::Queued);
+        assert!(study.results.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_prepare_study_without_block_mesh_dict_is_named_error() {
+        let root = unique_dir("nodict");
+        std::fs::create_dir_all(root.join("case")).unwrap();
+        let err =
+            prepare_study(&root.join("case"), &root.join("s"), RefinementRatio::Two).unwrap_err();
+        assert!(err.to_string().contains("system/blockMeshDict"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_study_store_round_trips_and_missing_file_is_empty() {
+        let root = unique_dir("store");
+        std::fs::create_dir_all(&root).unwrap();
+        let empty = StudyStore::load(&root, "proj").unwrap();
+        assert!(empty.studies.is_empty());
+        let mut store = StudyStore::default();
+        let study = ConvergenceStudy::new(
+            store.next_id(),
+            &root,
+            [root.join("a"), root.join("b"), root.join("c")],
+            RefinementRatio::Sqrt2,
+            vec![OutputQuantity::Cl],
+            3.0,
+        );
+        store.upsert(study);
+        store.save(&root, "proj").unwrap();
+        assert_eq!(StudyStore::load(&root, "proj").unwrap(), store);
+        std::fs::write(StudyStore::path(&root, "proj"), "not json").unwrap();
+        assert!(StudyStore::load(&root, "proj").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
