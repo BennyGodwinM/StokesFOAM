@@ -22,6 +22,7 @@ case-writer = { path = "../case-writer" }
 run-control = { path = "../run-control" }
 change-history = { path = "../change-history" }
 post-processing = { path = "../post-processing" }
+numerical-trust = { path = "../numerical-trust" }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
