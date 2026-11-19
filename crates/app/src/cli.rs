@@ -160,6 +160,7 @@ fn record_headless_history(
             },
             source: run_control::history::RunSource::Headless(script_name.to_string()),
             log_path: case.log_path.clone(),
+            locked: false,
         });
     }
     let _ = history.save(&history_path);

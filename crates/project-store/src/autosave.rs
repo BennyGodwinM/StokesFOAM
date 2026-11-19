@@ -1,19 +1,26 @@
 //! A 30-second-interval autosave writing the full project state to one of two rotating
-//! recovery-segment files, and the recovery read that picks the newer valid one, falling back
-//! to the older one (and naming the failure) if the newest is corrupted.
+//! recovery-segment files on a background writer thread, and the recovery read that picks the
+//! newest readable candidate (either segment, or the project file itself), naming what could
+//! not be recovered when a newer candidate was damaged.
 //! TOR-08-EV9wIAO / TOR-08-jXiRL4l / TOR-08-LkkHBWw.
+//!
+//! Every file this module writes is a [`Stamped`] document: the state plus the instant it was
+//! written (`saved_at_unix_ns`, strictly increasing per writer). Recovery orders candidates by
+//! that stamp rather than by file modification time, whose resolution is too coarse to order
+//! writes made in quick succession.
 
-use crate::atomic_write::{load_json, save_json};
+use crate::atomic_write::{atomic_write, load_json};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// `true` once `AUTOSAVE_INTERVAL` has elapsed since `last`. A pure function (no I/O, no
-/// `cfg(debug_assertions)` test-only switch needed) so it's trivially unit-testable and cheap to
-/// call every frame — mirrors `GeometryWorkspace::progress_visibility`'s style.
+/// `true` once `AUTOSAVE_INTERVAL` has elapsed since `last`. A pure function so it is cheap to
+/// call every frame.
 pub fn should_autosave(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= AUTOSAVE_INTERVAL
 }
@@ -40,71 +47,261 @@ impl Generation {
     }
 }
 
-fn segment_path(dir: &Path, name: &str, generation: Generation) -> PathBuf {
+pub fn segment_path(dir: &Path, name: &str, generation: Generation) -> PathBuf {
     dir.join(format!("{name}.{}.json", generation.suffix()))
 }
 
-/// Writes `state` to the given generation's recovery-segment file, atomically. The caller
-/// alternates `generation` each tick (`Generation::next`) so the *other* generation's file
-/// always still holds the previous tick's state — the fallback TOR-08-LkkHBWw needs.
-pub fn write_recovery_segment<T: Serialize>(
-    dir: &Path,
-    name: &str,
-    state: &T,
-    generation: Generation,
-) -> std::io::Result<()> {
-    save_json(&segment_path(dir, name, generation), state)
+/// A saved state plus when it was written.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Stamped<T> {
+    pub saved_at_unix_ns: u64,
+    pub state: T,
+}
+
+/// Writes `state` atomically as a [`Stamped`] document.
+pub fn save_stamped<T: Serialize>(path: &Path, state: &T, saved_at_unix_ns: u64) -> io::Result<()> {
+    let doc = Stamped {
+        saved_at_unix_ns,
+        state,
+    };
+    let json =
+        serde_json::to_vec(&doc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    atomic_write(path, &json)
+}
+
+/// Reads a project/segment file: a [`Stamped`] document, or (for files written before stamps
+/// existed) a bare state, whose time is then its file modification time.
+pub fn load_stamped<T: DeserializeOwned>(path: &Path) -> io::Result<(T, u64)> {
+    let bytes = std::fs::read(path)?;
+    if let Ok(doc) = serde_json::from_slice::<Stamped<T>>(&bytes) {
+        return Ok((doc.state, doc.saved_at_unix_ns));
+    }
+    let state: T = load_json(path)?;
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(unix_ns)
+        .unwrap_or(0);
+    Ok((state, mtime))
+}
+
+fn unix_ns(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// `HH:MM:SS UTC` for a stamp — what the recovery banner names.
+pub fn format_time_of_day_utc(unix_ns: u64) -> String {
+    let secs = unix_ns / 1_000_000_000;
+    let t = secs % 86_400;
+    format!("{:02}:{:02}:{:02} UTC", t / 3600, (t / 60) % 60, t % 60)
+}
+
+/// What a background write was for — so the UI can say which save failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteTarget {
+    ProjectFile,
+    RecoverySegment,
+}
+
+/// The outcome of one background write. `error` never contains a file path (only the OS's
+/// own description of what went wrong), so it is safe to log and to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteReport {
+    pub target: WriteTarget,
+    pub error: Option<String>,
+}
+
+enum Job {
+    Write {
+        target: WriteTarget,
+        write: Box<dyn FnOnce(u64) -> io::Result<()> + Send>,
+    },
+    Flush(mpsc::Sender<()>),
+    Hold(mpsc::Receiver<()>),
+}
+
+/// TOR-08-EV9wIAO: the one background thread every project save and autosave goes through.
+/// The UI thread only hands over an already-captured snapshot; serializing and writing happen
+/// here, one job at a time and in submission order, so two writes never race and a frame never
+/// waits on the disk. Dropping the writer finishes every queued write first.
+pub struct BackgroundWriter {
+    tx: Option<mpsc::Sender<Job>>,
+    reports: mpsc::Receiver<WriteReport>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundWriter {
+    pub fn new() -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (report_tx, reports) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("stokesfoam-autosave".to_string())
+            .spawn(move || {
+                let mut last_stamp = 0u64;
+                for job in rx {
+                    match job {
+                        Job::Write { target, write } => {
+                            // Strictly increasing, so recovery can always order two writes.
+                            let stamp = unix_ns(SystemTime::now()).max(last_stamp + 1);
+                            last_stamp = stamp;
+                            let error = write(stamp).err().map(|e| e.to_string());
+                            let _ = report_tx.send(WriteReport { target, error });
+                        }
+                        Job::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                        Job::Hold(release) => {
+                            let _ = release.recv();
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            reports,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, job: Job) {
+        if let Some(tx) = &self.tx {
+            // The worker only exits once `tx` is dropped (in `Drop`), so this cannot fail while
+            // `self` is alive.
+            let _ = tx.send(job);
+        }
+    }
+
+    /// Queues a stamped atomic write of `state` to `path`.
+    pub fn save<T: Serialize + Send + 'static>(
+        &self,
+        target: WriteTarget,
+        path: PathBuf,
+        state: T,
+    ) {
+        self.submit(Job::Write {
+            target,
+            write: Box::new(move |stamp| save_stamped(&path, &state, stamp)),
+        });
+    }
+
+    /// Queues a write of `state` to `generation`'s recovery segment.
+    pub fn write_recovery_segment<T: Serialize + Send + 'static>(
+        &self,
+        dir: &Path,
+        name: &str,
+        state: T,
+        generation: Generation,
+    ) {
+        self.save(
+            WriteTarget::RecoverySegment,
+            segment_path(dir, name, generation),
+            state,
+        );
+    }
+
+    /// Blocks until every write queued so far has finished.
+    pub fn flush(&self) {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.submit(Job::Flush(done_tx));
+        let _ = done_rx.recv();
+    }
+
+    /// Test hook: stalls the worker until the returned sender is dropped (or sends), so a test
+    /// can prove a save returned to the caller before the disk write happened.
+    pub fn hold(&self) -> mpsc::Sender<()> {
+        let (release_tx, release_rx) = mpsc::channel();
+        self.submit(Job::Hold(release_rx));
+        release_tx
+    }
+
+    /// Every write that has finished since the last call.
+    pub fn drain_reports(&self) -> Vec<WriteReport> {
+        self.reports.try_iter().collect()
+    }
+}
+
+impl Drop for BackgroundWriter {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct RecoveryOutcome<T> {
     pub state: Option<T>,
-    /// Set when the newer segment existed but could not be read — names which one, so the UI
-    /// can show it on a banner (TOR-08-LkkHBWw). `None` when recovery is clean or nothing at
-    /// all could be read.
+    /// When the recovered state was saved.
+    pub recovered_at_unix_ns: Option<u64>,
+    /// Set when something could not be recovered: a sentence naming what was lost, for the
+    /// recovery banner (TOR-08-LkkHBWw). `None` when recovery is complete.
     pub unrecoverable: Option<String>,
 }
 
-/// Reads both rotating segments and returns the newer-by-mtime one if it parses; if it exists
-/// but doesn't parse, falls back to the older one and names the failure. If neither segment
-/// exists or parses, `state` is `None`.
-pub fn recover<T: DeserializeOwned>(dir: &Path, name: &str) -> RecoveryOutcome<T> {
-    let a_path = segment_path(dir, name, Generation::A);
-    let b_path = segment_path(dir, name, Generation::B);
-    let a_mtime = std::fs::metadata(&a_path).and_then(|m| m.modified()).ok();
-    let b_mtime = std::fs::metadata(&b_path).and_then(|m| m.modified()).ok();
+/// Recovers the newest readable state among both recovery segments and `project_file` (saved
+/// after every edit), ordered by their save stamps. Any candidate that exists but cannot be read
+/// — unless it is clearly older than what was recovered — means edits after the recovered
+/// state's time may be lost, and the outcome says so.
+pub fn recover<T: DeserializeOwned>(
+    dir: &Path,
+    name: &str,
+    project_file: &Path,
+) -> RecoveryOutcome<T> {
+    let candidates = [
+        segment_path(dir, name, Generation::A),
+        segment_path(dir, name, Generation::B),
+        project_file.to_path_buf(),
+    ];
+    let mut readable: Vec<(T, u64)> = Vec::new();
+    let mut damaged_mtimes: Vec<Option<u64>> = Vec::new();
+    for path in candidates.iter().filter(|p| p.exists()) {
+        match load_stamped::<T>(path) {
+            Ok(found) => readable.push(found),
+            Err(_) => damaged_mtimes.push(
+                std::fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(unix_ns),
+            ),
+        }
+    }
+    readable.sort_by_key(|(_, stamp)| *stamp);
 
-    let (newer_path, newer_label, older_path, older_label) = match (a_mtime, b_mtime) {
-        (Some(a), Some(b)) if a >= b => (a_path, "the A segment", b_path, "the B segment"),
-        (Some(_), Some(_)) => (b_path, "the B segment", a_path, "the A segment"),
-        (Some(_), None) => (a_path, "the A segment", b_path, "the B segment"),
-        (None, Some(_)) => (b_path, "the B segment", a_path, "the A segment"),
-        (None, None) => {
-            return RecoveryOutcome {
-                state: None,
-                unrecoverable: Some("no autosave segment was found to recover from".to_string()),
+    match readable.pop() {
+        Some((state, stamp)) => {
+            // A damaged file whose modification time is more than a second before the
+            // recovered state's stamp held only older edits; anything else may have held newer.
+            let lost_newer = damaged_mtimes.iter().any(|mtime| match mtime {
+                Some(m) => m.saturating_add(1_000_000_000) >= stamp,
+                None => true,
+            });
+            RecoveryOutcome {
+                state: Some(state),
+                recovered_at_unix_ns: Some(stamp),
+                unrecoverable: lost_newer.then(|| {
+                    format!(
+                        "Changes after {} could not be recovered: the last autosave was damaged.",
+                        format_time_of_day_utc(stamp)
+                    )
+                }),
             }
         }
-    };
-
-    match load_json::<T>(&newer_path) {
-        Ok(state) => RecoveryOutcome {
-            state: Some(state),
-            unrecoverable: None,
+        None if !damaged_mtimes.is_empty() => RecoveryOutcome {
+            state: None,
+            recovered_at_unix_ns: None,
+            unrecoverable: Some(
+                "Nothing could be recovered: every autosave and the project file were damaged."
+                    .to_string(),
+            ),
         },
-        Err(_) => match load_json::<T>(&older_path) {
-            Ok(state) => RecoveryOutcome {
-                state: Some(state),
-                unrecoverable: Some(format!(
-                    "the most recent autosave ({newer_label}) could not be read; recovered from {older_label} instead"
-                )),
-            },
-            Err(_) => RecoveryOutcome {
-                state: None,
-                unrecoverable: Some(
-                    "neither autosave segment could be read; nothing was recovered".to_string(),
-                ),
-            },
+        None => RecoveryOutcome {
+            state: None,
+            recovered_at_unix_ns: None,
+            unrecoverable: Some(
+                "Nothing could be recovered: no autosave or project file was found.".to_string(),
+            ),
         },
     }
 }
@@ -131,7 +328,7 @@ mod tests {
         dir
     }
 
-    /// TOR-08-EV9wIAO: exactly at (and past) the 30-second mark, not before.
+    /// TOR-08-EV9wIAO (interval half): exactly at (and past) the 30-second mark, not before.
     #[test]
     fn test_should_autosave_fires_at_30_seconds_not_before() {
         let last = Instant::now();
@@ -140,70 +337,107 @@ mod tests {
         assert!(should_autosave(last, last + Duration::from_secs(31)));
     }
 
-    /// TOR-08-jXiRL4l: simulate 100 edits ticking an autosave every 30 simulated seconds, then
-    /// "crash" between ticks — recovery returns the state as of the last completed segment,
-    /// never the in-progress (lost) edit, and the gap between them is at most one autosave
-    /// interval (30s), comfortably under the 60s bound the TOR names.
+    /// The writer returns before the disk write happens (a held worker has written nothing),
+    /// then completes it in order.
     #[test]
-    fn test_recover_after_100_edits_loses_at_most_one_autosave_interval() {
-        let dir = unique_dir("hundred-edits");
-        let start = Instant::now();
-        let mut last_autosave = start;
-        let mut simulated_now = start;
-        let mut generation = Generation::A;
-        let mut last_segmented_count = 0u32;
+    fn test_background_writer_does_not_block_caller_and_writes_in_order() {
+        let dir = unique_dir("writer");
+        let writer = BackgroundWriter::new().unwrap();
+        let release = writer.hold();
+        writer.write_recovery_segment(&dir, "demo", DemoState { edit_count: 1 }, Generation::A);
+        writer.write_recovery_segment(&dir, "demo", DemoState { edit_count: 2 }, Generation::B);
+        assert!(!segment_path(&dir, "demo", Generation::A).exists());
+        drop(release);
+        writer.flush();
+        let (a, stamp_a) =
+            load_stamped::<DemoState>(&segment_path(&dir, "demo", Generation::A)).unwrap();
+        let (b, stamp_b) =
+            load_stamped::<DemoState>(&segment_path(&dir, "demo", Generation::B)).unwrap();
+        assert_eq!((a.edit_count, b.edit_count), (1, 2));
+        assert!(stamp_b > stamp_a, "stamps must be strictly increasing");
+        assert_eq!(writer.drain_reports().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        for edit_count in 1..=100u32 {
-            simulated_now += Duration::from_millis(300); // ~0.3s per edit, accumulating
-            if should_autosave(last_autosave, simulated_now) {
-                write_recovery_segment(&dir, "demo", &DemoState { edit_count }, generation)
-                    .unwrap();
-                generation = generation.next();
-                last_autosave = simulated_now;
-                last_segmented_count = edit_count;
-            }
-        }
-        assert!(
-            last_segmented_count > 0,
-            "100 edits over 30s should have triggered at least one autosave tick"
-        );
-        // The process is "force-stopped" here — the last few edits since `last_segmented_count`
-        // are lost, never written anywhere.
-
-        let outcome = recover::<DemoState>(&dir, "demo");
+    /// The newest readable candidate wins, ordered by stamp — a project file saved after the
+    /// last segment is newer than it.
+    #[test]
+    fn test_recover_picks_newest_stamp_across_segments_and_project_file() {
+        let dir = unique_dir("newest");
+        let project = dir.join("demo.stokesfoam.json");
+        save_stamped(
+            &segment_path(&dir, "demo", Generation::A),
+            &DemoState { edit_count: 1 },
+            10,
+        )
+        .unwrap();
+        save_stamped(
+            &segment_path(&dir, "demo", Generation::B),
+            &DemoState { edit_count: 2 },
+            20,
+        )
+        .unwrap();
+        save_stamped(&project, &DemoState { edit_count: 3 }, 30).unwrap();
+        let outcome = recover::<DemoState>(&dir, "demo", &project);
+        assert_eq!(outcome.state, Some(DemoState { edit_count: 3 }));
         assert_eq!(outcome.unrecoverable, None);
-        assert_eq!(outcome.state.unwrap().edit_count, last_segmented_count);
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-08-LkkHBWw: when the newer segment is corrupted, recovery falls back to the older
-    /// one and names the corrupted segment on the outcome.
+    /// With no segments at all, the project file alone is recovered.
     #[test]
-    fn test_corrupted_latest_segment_falls_back_and_names_it() {
-        let dir = unique_dir("corrupted");
+    fn test_recover_falls_back_to_project_file_without_segments() {
+        let dir = unique_dir("project-only");
+        let project = dir.join("demo.stokesfoam.json");
+        save_stamped(&project, &DemoState { edit_count: 9 }, 5).unwrap();
+        let outcome = recover::<DemoState>(&dir, "demo", &project);
+        assert_eq!(outcome.state, Some(DemoState { edit_count: 9 }));
+        assert_eq!(outcome.unrecoverable, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        write_recovery_segment(&dir, "demo", &DemoState { edit_count: 7 }, Generation::A).unwrap();
-        // Make B the newer-by-mtime segment, but corrupt its contents.
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(dir.join("demo.recovery-b.json"), b"{ not valid json").unwrap();
-
-        let outcome = recover::<DemoState>(&dir, "demo");
+    /// A damaged newest segment falls back to the next readable candidate and names the loss.
+    #[test]
+    fn test_damaged_newest_segment_falls_back_and_names_the_loss() {
+        let dir = unique_dir("damaged");
+        let project = dir.join("demo.stokesfoam.json");
+        let stamp = unix_ns(SystemTime::now());
+        save_stamped(
+            &segment_path(&dir, "demo", Generation::A),
+            &DemoState { edit_count: 7 },
+            stamp,
+        )
+        .unwrap();
+        std::fs::write(
+            segment_path(&dir, "demo", Generation::B),
+            b"{ not valid json",
+        )
+        .unwrap();
+        let outcome = recover::<DemoState>(&dir, "demo", &project);
         assert_eq!(outcome.state, Some(DemoState { edit_count: 7 }));
-        let message = outcome
-            .unrecoverable
-            .expect("should name the corrupted segment");
-        assert!(message.contains("could not be read"));
-
+        assert_eq!(
+            outcome.unrecoverable,
+            Some(format!(
+                "Changes after {} could not be recovered: the last autosave was damaged.",
+                format_time_of_day_utc(stamp)
+            ))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_recover_with_no_segments_reports_nothing_recovered() {
+    fn test_recover_with_nothing_on_disk_reports_nothing_recovered() {
         let dir = unique_dir("empty");
-        let outcome = recover::<DemoState>(&dir, "demo");
+        let outcome = recover::<DemoState>(&dir, "demo", &dir.join("demo.stokesfoam.json"));
         assert_eq!(outcome.state, None);
         assert!(outcome.unrecoverable.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_time_of_day_utc() {
+        // 1970-01-02T01:02:03Z
+        let ns = (86_400 + 3600 + 120 + 3) * 1_000_000_000u64;
+        assert_eq!(format_time_of_day_utc(ns), "01:02:03 UTC");
     }
 }

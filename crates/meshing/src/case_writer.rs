@@ -51,6 +51,31 @@ pub struct MeshSettings {
     pub surface_level_max: u32,
 }
 
+/// The highest surface refinement level StokesFOAM will write. Each level halves the cell size
+/// (8x the cells in 3D), so a level above this is never a sensible request — it comes only from a
+/// corrupt or hand-edited project file and would make snappyHexMesh exhaust memory.
+pub const MAX_SURFACE_LEVEL: u32 = 10;
+
+impl MeshSettings {
+    /// Rejects settings no valid project can hold: `min` above `max`, or a level above
+    /// `MAX_SURFACE_LEVEL`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.surface_level_max > MAX_SURFACE_LEVEL {
+            return Err(format!(
+                "the surface refinement level {} is above the maximum of {MAX_SURFACE_LEVEL}",
+                self.surface_level_max
+            ));
+        }
+        if self.surface_level_min > self.surface_level_max {
+            return Err(format!(
+                "the surface refinement level range ({} {}) has its minimum above its maximum",
+                self.surface_level_min, self.surface_level_max
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn write_case(
     case_dir: &Path,
     mesh: &TriangleMesh,
@@ -261,6 +286,25 @@ fn find_hex_keyword(text: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use geometry::domain::DomainBox;
+
+    #[test]
+    fn test_mesh_settings_validate_bounds_levels() {
+        let ok = MeshSettings {
+            surface_level_min: 0,
+            surface_level_max: MAX_SURFACE_LEVEL,
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        let too_high = MeshSettings {
+            surface_level_min: 0,
+            surface_level_max: MAX_SURFACE_LEVEL + 1,
+        };
+        assert!(too_high.validate().is_err());
+        let inverted = MeshSettings {
+            surface_level_min: 2,
+            surface_level_max: 1,
+        };
+        assert!(inverted.validate().is_err());
+    }
 
     fn test_mesh() -> TriangleMesh {
         TriangleMesh {

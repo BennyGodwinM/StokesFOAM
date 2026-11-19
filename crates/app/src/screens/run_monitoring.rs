@@ -38,8 +38,6 @@ pub enum RunMonitoringEvent {
 #[derive(Clone, Debug, Default)]
 pub struct PopulatedAction {
     pub stop_clicked: bool,
-    /// Index into `history.records` of a clicked row, if any.
-    pub history_row_clicked: Option<usize>,
 }
 
 /// What a click on the run settings panel asked for.
@@ -69,6 +67,14 @@ pub struct RunMonitoring {
     pub convergence_tolerance_percent: String,
     pub convergence_window: String,
     pub convergence_enabled: bool,
+    /// TOR-08-HqCeiax: why the last Run History action was refused (or a save failure) —
+    /// problem + next action — and which action it was.
+    pub history_message: Option<ErrorBanner>,
+    pub history_refused_action: Option<String>,
+    /// The run awaiting the "Delete run?" confirmation, if any.
+    pub delete_confirm: Option<String>,
+    delete_confirm_needs_initial_focus: bool,
+    delete_focus: crate::widgets::modal::ModalFocus,
 }
 
 impl Default for RunMonitoring {
@@ -88,6 +94,11 @@ impl Default for RunMonitoring {
             convergence_tolerance_percent: "0.1".to_string(),
             convergence_window: "100".to_string(),
             convergence_enabled: false,
+            history_message: None,
+            history_refused_action: None,
+            delete_confirm: None,
+            delete_confirm_needs_initial_focus: true,
+            delete_focus: crate::widgets::modal::ModalFocus::default(),
         }
     }
 }
@@ -132,8 +143,9 @@ impl RunMonitoring {
                     status: RunStatusRecord::Running,
                     source: RunSource::Interactive,
                     log_path: None,
+                    locked: false,
                 });
-                let _ = self.history.save(&self.history_path);
+                self.save_history();
                 self.session = Some(session);
                 self.error = None;
                 self.run_started_at = Some(std::time::Instant::now());
@@ -241,7 +253,7 @@ impl RunMonitoring {
         let log_path = self.case_dir.join(format!("{id}.log"));
         let _ = std::fs::write(&log_path, &log_text);
         self.history.update_status(&id, status, Some(log_path));
-        let _ = self.history.save(&self.history_path);
+        self.save_history();
     }
 
     /// TOR-04-J9U9MFT: stops the in-flight run, leaving it resumable — nothing here touches the
@@ -251,6 +263,14 @@ impl RunMonitoring {
             session.cancel();
         }
         self.finish_run(RunStatusRecord::Stopped);
+    }
+
+    /// Whether a solver run is in flight — its Run History record still says Running.
+    pub fn is_running(&self) -> bool {
+        self.current_run_id
+            .as_ref()
+            .and_then(|id| self.history.records.iter().find(|r| &r.id == id))
+            .is_some_and(|r| r.status == RunStatusRecord::Running)
     }
 
     pub fn samples(&self) -> &[run_control::residual::ResidualSample] {
@@ -374,19 +394,41 @@ impl RunMonitoring {
             action.stop_clicked = true;
         }
 
+        action
+    }
+
+    /// TOR-04-5XAwmFI / TOR-08-HqCeiax: the Run History table, shown on the Empty and
+    /// Populated states. Each row has "Lock"/"Unlock", "Re-run" and "Delete" controls; a locked
+    /// run's Re-run and Delete are refused with the reason "this run is locked", and an
+    /// unlocked run's Delete asks for confirmation first (`render_delete_confirm`).
+    pub fn render_run_history(&mut self, ui: &mut egui::Ui) -> HistoryAction {
+        let mut action = HistoryAction::default();
         ui.separator();
         ui.label("Run History");
+        if let Some(banner) = self.history_message.clone() {
+            if let Some(refused) = &self.history_refused_action {
+                ui.colored_label(ui.visuals().error_fg_color, refused);
+            }
+            if banner.ui(ui).clicked() {
+                self.history_message = None;
+                self.history_refused_action = None;
+            }
+        }
+        if self.history.records.is_empty() {
+            ui.label("No runs recorded yet.");
+            return action;
+        }
+        let mut clicked: Option<(usize, RowControl)> = None;
         egui::Grid::new("run_history_table")
             .striped(false)
             .show(ui, |ui| {
-                ui.label("Run");
-                ui.label("Started");
-                ui.label("Status");
-                ui.label("Source");
+                for heading in ["Run", "Started", "Status", "Source", "", "", ""] {
+                    ui.label(heading);
+                }
                 ui.end_row();
                 for (i, record) in self.history.records.iter().enumerate() {
                     if ui.selectable_label(false, &record.id).clicked() {
-                        action.history_row_clicked = Some(i);
+                        clicked = Some((i, RowControl::OpenLog));
                     }
                     ui.label(&record.started_at);
                     ui.label(format!("{:?}", record.status));
@@ -395,12 +437,171 @@ impl RunMonitoring {
                         RunSource::Headless(script) => format!("Headless ({script})"),
                     };
                     ui.label(source);
+                    let lock_label = if record.locked { "Unlock" } else { "Lock" };
+                    if ui
+                        .push_id(("run_lock", i), |ui| ui.button(lock_label))
+                        .inner
+                        .clicked()
+                    {
+                        clicked = Some((i, RowControl::ToggleLock));
+                    }
+                    if ui
+                        .push_id(("run_rerun", i), |ui| ui.button("Re-run"))
+                        .inner
+                        .clicked()
+                    {
+                        clicked = Some((i, RowControl::Rerun));
+                    }
+                    if ui
+                        .push_id(("run_delete", i), |ui| ui.button("Delete"))
+                        .inner
+                        .clicked()
+                    {
+                        clicked = Some((i, RowControl::Delete));
+                    }
                     ui.end_row();
                 }
             });
 
+        let Some((index, control)) = clicked else {
+            return action;
+        };
+        let Some(record) = self.history.records.get(index).cloned() else {
+            return action;
+        };
+        match control {
+            RowControl::OpenLog => action.open_log = Some(index),
+            RowControl::ToggleLock => {
+                self.history.set_locked(&record.id, !record.locked);
+                self.save_history();
+            }
+            RowControl::Rerun => match record.lock_state().attempt_rerun() {
+                Ok(()) => action.rerun = Some(record.id),
+                Err(reason) => self.refuse("Re-run", &record.id, reason),
+            },
+            RowControl::Delete => match record.lock_state().attempt_delete() {
+                Ok(()) => {
+                    self.delete_confirm = Some(record.id);
+                    self.delete_confirm_needs_initial_focus = true;
+                }
+                Err(reason) => self.refuse("Delete", &record.id, reason),
+            },
+        }
         action
     }
+
+    /// Shows why `verb` on run `id` was refused: the exact reason, and what to do next.
+    fn refuse(&mut self, verb: &str, id: &str, reason: project_store::run_lock::RunLockedError) {
+        tracing::warn!("run history: {verb} refused for a locked run");
+        self.history_refused_action = Some(format!("{verb} refused for {id}."));
+        self.history_message = Some(ErrorBanner::new(
+            reason.to_string(),
+            format!("Click Unlock on {id}'s row to {} it.", verb.to_lowercase()),
+            "Dismiss",
+        ));
+    }
+
+    /// Persists the Run History, showing a banner (problem + next action) if it can't be.
+    fn save_history(&mut self) {
+        if let Err(e) = self.history.save(&self.history_path) {
+            tracing::error!("run history: could not be saved: {e}");
+            self.history_refused_action = None;
+            self.history_message = Some(ErrorBanner::new(
+                format!("The run history could not be saved: {e}."),
+                "Check the project folder is writable, then try again.",
+                "Dismiss",
+            ));
+        }
+    }
+
+    /// Loads the project's Run History from `history_path` (a missing file is an empty
+    /// history). Every later change is saved back there.
+    pub fn load_history(&mut self, history_path: PathBuf) -> Result<(), String> {
+        self.history_path = history_path;
+        self.history = RunHistory::default();
+        match RunHistory::load(&self.history_path) {
+            Ok(history) => {
+                self.history = history;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("the run history could not be read ({e})")),
+        }
+    }
+
+    /// Keyboard & focus: the Delete confirmation is modal.
+    pub fn modal_open(&self) -> bool {
+        self.delete_confirm.is_some()
+    }
+
+    /// Call before the frame runs (`eframe::App::raw_input_hook`).
+    pub fn filter_modal_input(&mut self, raw_input: &mut egui::RawInput) {
+        if self.modal_open() {
+            self.delete_focus.filter_input(raw_input);
+        }
+    }
+
+    /// TOR-08-HqCeiax + UX Baseline "Destructive actions": the modal "Delete run?"
+    /// confirmation. "Cancel" (the safe option) takes initial focus and Escape triggers it;
+    /// only an explicit "Delete" removes the run.
+    pub fn render_delete_confirm(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.delete_confirm.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.delete_confirm = None;
+            return;
+        }
+        crate::widgets::modal::backdrop(ctx, "run_delete_backdrop");
+        let mut cancel = None;
+        let mut delete = None;
+        crate::widgets::modal::dialog_window(DELETE_RUN_DIALOG_TITLE).show(ctx, |ui| {
+            ui.label(format!(
+                "Delete {id} from the Run History? This cannot be undone."
+            ));
+            ui.horizontal(|ui| {
+                cancel = Some(ui.button("Cancel"));
+                delete = Some(ui.button("Delete run"));
+            });
+        });
+        let (Some(cancel), Some(delete)) = (cancel, delete) else {
+            return;
+        };
+        if self.delete_confirm_needs_initial_focus {
+            cancel.request_focus();
+            self.delete_confirm_needs_initial_focus = false;
+        }
+        self.delete_focus.cycle(ctx, &[cancel.id, delete.id]);
+        if cancel.clicked() {
+            self.delete_confirm = None;
+        } else if delete.clicked() {
+            self.delete_confirm = None;
+            match self.history.delete(&id) {
+                Ok(()) => self.save_history(),
+                Err(reason) => self.refuse("Delete", &id, reason),
+            }
+        }
+    }
+}
+
+/// TOR-08-HqCeiax: the Delete confirmation's title.
+pub const DELETE_RUN_DIALOG_TITLE: &str = "Delete run?";
+
+#[derive(Clone, Copy, Debug)]
+enum RowControl {
+    OpenLog,
+    ToggleLock,
+    Rerun,
+    Delete,
+}
+
+/// What a click on the Run History table asked the caller (`gui.rs`) to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryAction {
+    /// Index into `history.records` of a row whose log should open.
+    pub open_log: Option<usize>,
+    /// An unlocked run the user asked to re-run.
+    pub rerun: Option<String>,
 }
 
 #[cfg(test)]

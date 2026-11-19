@@ -5,6 +5,7 @@
 
 use crate::project::{self, Units};
 use crate::widgets::error_banner::ErrorBanner;
+use crate::widgets::modal::{self, ModalFocus};
 use geometry::domain::{DomainBox, RefinementBox};
 use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
@@ -13,6 +14,12 @@ use geometry::stl::StlError;
 use geometry::wrap::WrapReport;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+
+/// TOR-08-9pSr1Ek: the crash-relaunch dialog's title and body, verbatim from the S-01
+/// wireframe.
+pub const RECOVER_DIALOG_TITLE: &str = "Recover Project?";
+pub const RECOVER_DIALOG_BODY: &str = "An unclean shutdown was detected. Recovering restores the \
+                                       project to its state just before the crash.";
 
 /// Label of the action button on import errors (TOR-01-fYqRRO5).
 pub const RETRY_LABEL: &str = "Retry";
@@ -172,6 +179,15 @@ pub struct GeometryWorkspace {
     /// `new_project_focus_name_field`).
     pub wrap_focus_resolution_field: bool,
     pub wrap_report: Option<WrapReport>,
+    /// Bumped every time `imported_mesh` is replaced or modified — the cheap stand-in for
+    /// comparing the whole mesh that `gui.rs`'s per-frame edit detection uses.
+    pub mesh_revision: u64,
+    /// Keyboard & focus: Tab cycling inside the modal "Recover Project?" dialog.
+    pub recover_focus: ModalFocus,
+    /// The "Recover Project?" dialog's (Discard, Recover) button ids, as last rendered.
+    pub recover_button_ids: Option<(egui::Id, egui::Id)>,
+    /// `shared_mesh`'s cache: the mesh revision it was copied at, and the copy.
+    pub shared_mesh_cache: std::cell::RefCell<Option<(u64, Arc<TriangleMesh>)>>,
 }
 
 impl Default for GeometryWorkspace {
@@ -216,6 +232,10 @@ impl Default for GeometryWorkspace {
             wrap_resolution_error: None,
             wrap_focus_resolution_field: false,
             wrap_report: None,
+            mesh_revision: 0,
+            recover_focus: ModalFocus::default(),
+            recover_button_ids: None,
+            shared_mesh_cache: std::cell::RefCell::new(None),
         }
     }
 }
@@ -378,6 +398,7 @@ impl GeometryWorkspace {
             Ok((mesh, loops)) => {
                 self.watertight_loop_count = loops;
                 self.imported_mesh = Some(mesh);
+                self.mesh_revision += 1;
                 self.imported_file_name = outcome.file_name;
                 self.repair_report = None;
                 self.patches = PatchSet::default();
@@ -404,6 +425,7 @@ impl GeometryWorkspace {
     pub fn repair(&mut self) -> Option<RepairReport> {
         let mesh = self.imported_mesh.as_mut()?;
         let report = geometry::repair::repair(mesh);
+        self.mesh_revision += 1;
         self.watertight_loop_count = report.remaining_open_loops;
         self.repair_report = Some(report);
         Some(report)
@@ -439,6 +461,7 @@ impl GeometryWorkspace {
         match rx.try_recv() {
             Ok((mesh, report)) => {
                 self.imported_mesh = Some(mesh);
+                self.mesh_revision += 1;
                 self.watertight_loop_count = report.remaining_open_loops;
                 self.repair_report = Some(report);
                 self.pending_repair = None;
@@ -485,6 +508,7 @@ impl GeometryWorkspace {
                 self.watertight_loop_count = report.remaining_open_loops;
                 self.wrap_report = Some(report);
                 self.imported_mesh = Some(wrapped);
+                self.mesh_revision += 1;
                 self.wrap_resolution_error = None;
                 self.wrap_dialog_open = false;
                 self.selected_faces.clear();
@@ -710,6 +734,28 @@ impl GeometryWorkspace {
         }
     }
 
+    /// The imported mesh as a shared snapshot for `ProjectState` — copied once per mesh
+    /// revision, then shared by every undo entry and save until the mesh changes again.
+    pub fn shared_mesh(&self) -> Option<Arc<TriangleMesh>> {
+        let mesh = self.imported_mesh.as_ref()?;
+        let mut cache = self.shared_mesh_cache.borrow_mut();
+        if let Some((revision, shared)) = cache.as_ref() {
+            if *revision == self.mesh_revision {
+                return Some(shared.clone());
+            }
+        }
+        let shared = Arc::new(mesh.clone());
+        *cache = Some((self.mesh_revision, shared.clone()));
+        Some(shared)
+    }
+
+    /// Replaces the imported mesh (project load, recovery, undo/redo), bumping its revision.
+    pub fn set_shared_mesh(&mut self, mesh: Option<Arc<TriangleMesh>>) {
+        self.mesh_revision += 1;
+        self.imported_mesh = mesh.as_deref().cloned();
+        *self.shared_mesh_cache.get_mut() = mesh.map(|m| (self.mesh_revision, m));
+    }
+
     /// The default directory a new project file is written to when the user hasn't chosen one
     /// — the OS "Documents" folder, falling back to the system temp directory when that isn't
     /// available (e.g. a locked-down or headless environment).
@@ -717,30 +763,56 @@ impl GeometryWorkspace {
         dirs::document_dir().unwrap_or_else(std::env::temp_dir)
     }
 
-    /// TOR-01-lC7e5HY: renders the "Recover Project?" AlertDialog's body exactly as `gui.rs`
-    /// shows it — Recover takes initial focus (the safe default), and Escape takes the same
-    /// `RecoverChoice::Recovered` path as clicking "Recover", never `Discarded`.
-    pub fn render_recover_dialog(&mut self, ui: &mut egui::Ui) {
-        ui.label("An unclean shutdown was detected.");
-        let recover_response = ui
-            .push_id(recover_button_id(), |ui| ui.button("Recover"))
-            .inner;
+    /// Keyboard & focus: while the "Recover Project?" dialog is open, Tab only cycles its own
+    /// two buttons. Call before the frame runs (`eframe::App::raw_input_hook`).
+    pub fn filter_recover_modal_input(&mut self, raw_input: &mut egui::RawInput) {
+        if self.recover_dialog_open {
+            self.recover_focus.filter_input(raw_input);
+        }
+    }
+
+    /// TOR-08-9pSr1Ek / TOR-01-lC7e5HY: the modal "Recover Project?" AlertDialog, drawn over
+    /// whichever workflow tab is active (`gui.rs` calls this from `update()` after the rest of
+    /// the window, which it disables while the dialog is open). Body and button order follow
+    /// the S-01 wireframe (Discard, then Recover). Discarding is the destructive choice, so
+    /// "Recover" is the safe default: it takes initial focus and Escape triggers it.
+    pub fn render_recover_modal(&mut self, ctx: &egui::Context) {
+        if !self.recover_dialog_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.recover_dialog_open = false;
+            self.recover_result = Some(RecoverChoice::Recovered);
+            return;
+        }
+        modal::backdrop(ctx, "recover_project_backdrop");
+        let mut discard = None;
+        let mut recover = None;
+        modal::dialog_window(RECOVER_DIALOG_TITLE).show(ctx, |ui| {
+            ui.label(RECOVER_DIALOG_BODY);
+            ui.horizontal(|ui| {
+                discard = Some(ui.button("Discard"));
+                recover = Some(
+                    ui.push_id(recover_button_id(), |ui| ui.button("Recover"))
+                        .inner,
+                );
+            });
+        });
+        let (Some(discard), Some(recover)) = (discard, recover) else {
+            return;
+        };
         if self.recover_needs_initial_focus {
-            ui.memory_mut(|m| m.request_focus(recover_response.id));
+            recover.request_focus();
             self.recover_needs_initial_focus = false;
         }
-        let discard_clicked = ui.button("Discard").clicked();
-        if recover_response.clicked() {
+        self.recover_button_ids = Some((discard.id, recover.id));
+        self.recover_focus.cycle(ctx, &[discard.id, recover.id]);
+        if recover.clicked() {
             self.recover_dialog_open = false;
             self.recover_result = Some(RecoverChoice::Recovered);
-        }
-        if discard_clicked {
+        } else if discard.clicked() {
             self.recover_dialog_open = false;
             self.recover_result = Some(RecoverChoice::Discarded);
-        }
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.recover_dialog_open = false;
-            self.recover_result = Some(RecoverChoice::Recovered);
         }
     }
 

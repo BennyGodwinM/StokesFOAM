@@ -215,6 +215,7 @@ pub(crate) mod tests {
             status: RunStatusRecord::Converged,
             source: RunSource::Interactive,
             log_path: None,
+            locked: false,
         }
     }
 

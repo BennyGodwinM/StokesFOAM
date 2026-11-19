@@ -31,6 +31,20 @@ pub struct RunRecord {
     pub source: RunSource,
     /// Where this run's full solver log was written — `None` until the run finishes.
     pub log_path: Option<PathBuf>,
+    /// TOR-08-HqCeiax: a locked run refuses Re-run and Delete. Persisted with the history;
+    /// histories written before locking existed read as unlocked.
+    #[serde(default)]
+    pub locked: bool,
+}
+
+impl RunRecord {
+    /// This record's lock semantics, as `project_store::run_lock::Run`.
+    pub fn lock_state(&self) -> project_store::run_lock::Run {
+        project_store::run_lock::Run {
+            id: self.id.clone(),
+            locked: self.locked,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,6 +64,27 @@ impl RunHistory {
                 record.log_path = log_path;
             }
         }
+    }
+
+    /// TOR-08-HqCeiax: sets run `id`'s lock flag. Returns `false` if no such run exists.
+    pub fn set_locked(&mut self, id: &str, locked: bool) -> bool {
+        match self.records.iter_mut().find(|r| r.id == id) {
+            Some(record) => {
+                record.locked = locked;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// TOR-08-HqCeiax: removes run `id` from the history — refused (nothing removed) when the
+    /// run is locked. Removing an id that does not exist is a no-op.
+    pub fn delete(&mut self, id: &str) -> Result<(), project_store::run_lock::RunLockedError> {
+        if let Some(record) = self.records.iter().find(|r| r.id == id) {
+            record.lock_state().attempt_delete()?;
+        }
+        self.records.retain(|r| r.id != id);
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -85,6 +120,7 @@ mod tests {
             status: RunStatusRecord::Converged,
             source: RunSource::Interactive,
             log_path: Some(PathBuf::from("case/run-1.log")),
+            locked: false,
         });
         history.push(RunRecord {
             id: "run-2".to_string(),
@@ -92,6 +128,7 @@ mod tests {
             status: RunStatusRecord::Converged,
             source: RunSource::Headless("sweep.toml".to_string()),
             log_path: Some(PathBuf::from("case/run-2.log")),
+            locked: false,
         });
         history.push(RunRecord {
             id: "run-3".to_string(),
@@ -99,6 +136,7 @@ mod tests {
             status: RunStatusRecord::Converged,
             source: RunSource::Headless("sweep.toml".to_string()),
             log_path: Some(PathBuf::from("case/run-3.log")),
+            locked: false,
         });
 
         assert_eq!(history.records.len(), 3);
@@ -121,6 +159,7 @@ mod tests {
             status: RunStatusRecord::Running,
             source: RunSource::Interactive,
             log_path: None,
+            locked: true,
         });
         history.update_status(
             "run-1",
@@ -132,7 +171,39 @@ mod tests {
         let loaded = RunHistory::load(&path).unwrap();
         assert_eq!(loaded, history);
         assert_eq!(loaded.records[0].status, RunStatusRecord::Converged);
+        assert!(loaded.records[0].locked, "the lock flag must persist");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-08-HqCeiax: a locked run is not deleted; an unlocked one is.
+    #[test]
+    fn test_delete_refuses_locked_run() {
+        let mut history = RunHistory::default();
+        history.push(RunRecord {
+            id: "run-1".to_string(),
+            started_at: "2026-11-17T09:14:00Z".to_string(),
+            status: RunStatusRecord::Converged,
+            source: RunSource::Interactive,
+            log_path: None,
+            locked: false,
+        });
+        assert!(history.set_locked("run-1", true));
+        assert_eq!(
+            history.delete("run-1").unwrap_err().to_string(),
+            "this run is locked"
+        );
+        assert_eq!(history.records.len(), 1);
+        history.set_locked("run-1", false);
+        assert_eq!(history.delete("run-1"), Ok(()));
+        assert!(history.records.is_empty());
+    }
+
+    /// A history written before the lock flag existed still loads, as unlocked.
+    #[test]
+    fn test_history_without_lock_field_loads_unlocked() {
+        let json = r#"{"records":[{"id":"run-1","started_at":"x","status":"Converged","source":"Interactive","log_path":null}]}"#;
+        let history: RunHistory = serde_json::from_str(json).unwrap();
+        assert!(!history.records[0].locked);
     }
 }

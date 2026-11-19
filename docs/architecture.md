@@ -55,8 +55,9 @@ stop the rest. Post-Processing reads a converged run's final time directory stra
 from a plain WSL terminal reads identically to one solved through the GUI. It adds a cut plane, reads
 a field value at a picked point, offers five derived fields (total pressure, vorticity, Q-criterion,
 wall shear stress, y+), shows a per-wall-patch Force Breakdown table, and exports a short text report.
-A project now saves and reopens exactly (atomic writes, a 30-second autosave with crash recovery, real
-undo/redo) — Epic l44GpCB.
+A project now saves and reopens exactly, including case setup, mesh settings, and both histories (atomic
+writes, a 30-second autosave with crash recovery, real undo/redo, and a relaunch that reloads the last
+project) — Epic l44GpCB.
 
 Later epics extended the same screens rather than adding new ones. The Geometry Workspace gained
 a voxel-grid surface wrap for surfaces that repair cannot close, plus a material-point editor. The
@@ -75,7 +76,7 @@ which can be attached to the exported report (Epic KbcEj8T).
 | Layer | Technology | Status | Purpose |
 | --- | --- | --- | --- |
 | Application & job orchestration | Rust | Built (mesh runner, parallel run/mesh sequencing, project reliability); `rayon` planned | GUI logic, project/case model, run queue, change history |
-| Project reliability | Rust (`crates/project-store`, no FFI) | Built | Crash-atomic writes, 30s autosave with rotating recovery segments, unclean-shutdown lock-file detection, a snapshot undo/redo stack, a minimal run-locking primitive. Generic over the caller's own state type — depends on nothing app-specific |
+| Project reliability | Rust (`crates/project-store`, no FFI) | Built | Crash-atomic writes, 30s autosave with rotating recovery segments, unclean-shutdown lock-file detection, a snapshot undo/redo stack, persisted run locks (Lock/Re-run/Delete in Run History), and one ordered `BackgroundWriter` worker that performs every project and autosave write. Generic over the caller's own state type — depends on nothing app-specific |
 | WSL2 bridge | Rust (`crates/wsl2-bridge`) | Built (start/poll/wait/cancel) | Drives OpenFOAM via `wsl.exe -d <dist> --exec bash -c <fixed script> …` with every user value passed as a separate argument; Windows→WSL path translation (`windows_to_wsl_path`); OpenFOAM environment sourced per program; default core count = physical cores − 1. Stub backend implements the same trait |
 | Geometry core | Rust (`crates/geometry`, no FFI) | Built (STL only) | STL parsing/writing (ASCII/binary, vertex welding), open-edge-loop watertight check, fan-triangulation repair, voxel-grid surface wrap (`wrap.rs`) for surfaces repair cannot close, patch naming, box-select, domain/refinement boxes, material-point check (`point_in_mesh`, `check_material_point`). STEP is not parsed |
 | Meshing core | Rust (`crates/meshing`, no FFI) | Built | Minimal OpenFOAM case-dict generation (`blockMeshDict`/`snappyHexMeshDict`), the `blockMesh` → `snappyHexMesh` → `checkMesh` runner (with optional decompose/reconstruct around a parallel `snappyHexMesh`), real `checkMesh`-output quality parsing, polyMesh-based failed-cell topology, layer-addition log parsing (Layer Coverage), y+ first-layer-thickness calculator, a documented suggested-fix rule table |
@@ -220,15 +221,21 @@ the blocking wrapper used by headless code and tests for import; mesh generation
 headless wrapper yet (not needed by this epic's TORs). The surface wrap runs synchronously when the
 user submits it (see Known Issues in `docs/design-notes.md`).
 
-**Reliability (Epic l44GpCB).** `StokesFoamApp::with_undo_snapshot` wraps the central panel's
-render call each frame: it captures `ProjectState` before and after, and — if anything actually
-changed — pushes the pre-edit snapshot onto `undo: UndoStack<ProjectState>` and atomically saves
-the new state to the open project's file. This single generic hook covers every mutating action
-on either screen with no per-action wiring. `maybe_autosave` separately writes a full
-`ProjectState` snapshot to one of two rotating recovery-segment files every 30 seconds. A
-`<name>.lock` file is created when a project opens and removed only in `on_exit` (never called on
-a force-kill), so its presence at the next launch means the previous shutdown was unclean —
-`StokesFoamApp::new` checks this and opens the "Recover Project?" dialog.
+**Reliability (Epic l44GpCB).** `StokesFoamApp::with_undo_snapshot` wraps the central panel's render call
+each frame. It fingerprints `ProjectState` before and after rendering (a cheap per-frame fingerprint, not a
+full clone or compare); if the state changed, it pushes the pre-edit snapshot onto
+`undo: UndoStack<ProjectState>` and queues an atomic save of the new state to the open project's file. Undo
+and redo also save the project file. Every project-file and autosave-segment write goes through one
+`project_store::autosave::BackgroundWriter`, a single ordered worker, so the UI frame never blocks on disk.
+Each file records its write time, and recovery orders by that rather than by file mtime. `maybe_autosave`
+checks every 30 seconds and queues a full `ProjectState` write to one of two rotating recovery-segment files;
+autosave is suspended while a recovery decision is pending. A `<name>.lock` file is created whenever a project
+opens (a relaunch reloads the last project and re-takes its lock) and removed only in `on_exit` (never called
+on a force-kill), so its presence at the next launch means the previous shutdown was unclean. `StokesFoamApp::new`
+then opens the modal "Recover Project?" prompt, which is drawn on every tab; Recover is the default and Escape
+triggers it. Recovery takes the newest readable of segment A, segment B, and the project file, and a banner
+names what a damaged autosave lost. Project files are written through `project_store::atomic_write`, which calls
+`sync_all` before rename (directory fsync is a documented no-op on Windows).
 
 **Case setup (Epic OD4mavv).** `crates/case-writer` models the wizard as a `WizardState` that is
 checked, not trusted: `WizardState::all_errors()` (every unassigned patch role plus the
@@ -465,7 +472,7 @@ A command registry (UIX-32/33) is not yet built. The workflow bar is the only na
 
 ## 7. Background Services
 
-Autosave is a per-frame timer check (`maybe_autosave`, Epic l44GpCB), not a background thread.
+Autosave is decided by a per-frame timer check (`maybe_autosave`, Epic l44GpCB), but the write itself runs on the single ordered `BackgroundWriter` worker, so the UI frame never blocks on disk.
 Live residual and force-coefficient tailing (Epics YptOlU9 and cWg5k62) are likewise not background
 threads — `RunSession::poll` drains whatever output the `Backend`'s own reader thread (inside
 `Wsl2Bridge`) has buffered, called once per UI frame, and the Decomposing/Solving/Reconstructing stages

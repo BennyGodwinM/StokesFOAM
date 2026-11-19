@@ -10,7 +10,7 @@ use crate::is_valid_openfoam_word;
 /// The MVP's single solver family. An enum of one — the wireframe's selector lists a second
 /// ("Transient incompressible") as wireframe content only; no TOR requires it to work, so it
 /// isn't offered as a real choice (see this epic's Context in the implementation plan).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SolverFamily {
     SteadyIncompressibleRans,
 }
@@ -29,7 +29,7 @@ impl SolverFamily {
 /// `Freestream` is for an outer far-field boundary such as the single `domain` patch
 /// `blockMeshDict` writes around the whole background box: `freestreamVelocity` /
 /// `freestreamPressure` switch per face between inflow and outflow, so one patch can carry both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PatchRole {
     Inlet,
     Outlet,
@@ -75,7 +75,7 @@ pub struct MeshPatch {
     pub patch_type: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PatchAssignment {
     pub patch_name: String,
     pub mesh_patch_type: Option<String>,
@@ -92,7 +92,7 @@ impl PatchAssignment {
 }
 
 /// The RANS turbulence models the wizard offers for simpleFoam.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TurbulenceModel {
     KEpsilon,
     KOmegaSst,
@@ -121,7 +121,7 @@ impl TurbulenceModel {
 /// A small, documented, fixed set of simpleFoam-appropriate schemes — not a scheme-
 /// recommendation engine computed from the mesh/flow regime (see this epic's Context).
 /// TOR-03-IKDRVS2: these are what get written when the user doesn't override them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SchemeDefaults {
     pub turbulence_model: TurbulenceModel,
     pub div_scheme: String,
@@ -210,7 +210,7 @@ pub fn default_text(value: f64) -> String {
     rounded.to_string()
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WizardState {
     pub solver_family: Option<SolverFamily>,
     pub patch_roles: Vec<PatchAssignment>,
