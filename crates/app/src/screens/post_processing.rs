@@ -76,6 +76,10 @@ pub struct PostProcessing {
     /// parses to a positive value; wall shear stress and y+ then show a named unavailable
     /// message (`selected_field_value_text`), never a silent default.
     pub nu: Option<f64>,
+    /// TOR-07-6iiNBJ9: the credibility record attached from History & Trust (S-06) with
+    /// "Attach to Report", as report lines. Shown in the Report Preview and written into the
+    /// exported report.
+    pub attached_credibility: Option<Vec<String>>,
 }
 
 impl Default for PostProcessing {
@@ -92,6 +96,7 @@ impl Default for PostProcessing {
             picked_screen_pos: None,
             selected_field: DerivedField::TotalPressure,
             nu: None,
+            attached_credibility: None,
         }
     }
 }
@@ -514,11 +519,40 @@ impl PostProcessing {
             ui.label(line);
         }
         ui.separator();
-        ui.label(format!(
+        for line in self.report_preview_lines() {
+            ui.label(line);
+        }
+    }
+
+    /// TOR-05-7Bqk6Wh / TOR-07-6iiNBJ9: the Report Preview's lines — the case line, then the
+    /// attached credibility record (if any), exactly as the exported report writes them.
+    pub fn report_preview_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
             "Case: {}, simpleFoam, {} cells.",
             self.case_name,
             self.cell_count()
-        ));
+        )];
+        if let Some(credibility) = &self.attached_credibility {
+            lines.extend(credibility.iter().cloned());
+        }
+        lines
+    }
+
+    /// TOR-05-7Bqk6Wh / TOR-07-6iiNBJ9: the full exported report text — case, picked point and
+    /// field values, then the attached credibility record.
+    pub fn report_text(&self) -> String {
+        let point = self.picked_point.unwrap_or([0.0; 3]);
+        let text = post_processing::report::generate_report_text(
+            &self.case_name,
+            "simpleFoam",
+            self.cell_count(),
+            point,
+            &self.picked_field_values(),
+        );
+        match &self.attached_credibility {
+            Some(lines) => post_processing::report::append_credibility_section(&text, lines),
+            None => text,
+        }
     }
 }
 
