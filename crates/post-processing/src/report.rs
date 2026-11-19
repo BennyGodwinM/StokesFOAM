@@ -143,7 +143,12 @@ mod tests {
     /// after the case and field-value lines.
     #[test]
     fn test_tor_07_6iinbj9_report_text_includes_attached_credibility_record() {
-        let base = generate_report_text("plane.stl", "simpleFoam", 842_114, [0.0; 3], &[]);
+        let base = generate_report_text(&ReportContent {
+            case_name: "plane.stl".to_string(),
+            solver: "simpleFoam".to_string(),
+            cell_count: 842_114,
+            ..Default::default()
+        });
         let lines = vec![
             "Credibility record — run run-1".to_string(),
             "Mesh convergence (GCI): Done — 1.8% (Cd), verdict Pass (tolerance 3%)".to_string(),

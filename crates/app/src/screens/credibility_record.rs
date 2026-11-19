@@ -317,6 +317,7 @@ pub(crate) mod tests {
             log_path: None,
             locked: false,
             case_dir: None,
+            final_iteration: None,
         }
     }
 
