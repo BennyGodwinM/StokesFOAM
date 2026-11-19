@@ -1,13 +1,17 @@
 # StokesFOAM — Design Decision Notes
 
-> **Note:** Refreshed 2026-11-18 after Epics QS1WSmb (Results Depth — Derived Fields & Force
-> Breakdown) and cWg5k62 (Geometry, Mesh & Run Depth) were implemented. The cWg5k62 wrapup corrections are
-> reflected in decisions 25, 52–54 and 70–74 and the Known Issues list. Epic OD4mavv's wrapup
-> made the case writer a complete steady RANS case (decisions 31–33, 59–61). Epic YptOlU9's wrapup corrections
-> are reflected in decisions 16, 35, and 36 and the Known Issues list (sweep parameters applied, case path
-> translated, failure classification, one per-project Run History file). Earlier epics: REIorbV (Mesh
-> Generation), notBBDU (Change History), jNF7Dy7 (Post-Processing, including its wrapup decisions 42, 43, 65–69), l44GpCB, 5SBgt9C, and mVeMcNZ.
-> Decisions are drawn from the CLAUDE.md baseline, session handoffs, and the as-built source. Run
+> **Note:** Refreshed 2026-11-18 after Epic KbcEj8T (Numerical Trust) completed, on top of Epics
+> QS1WSmb (Results Depth — Derived Fields & Force Breakdown) and cWg5k62 (Geometry, Mesh & Run
+> Depth). The cWg5k62 wrapup corrections are reflected in decisions 25, 52–54 and 70–74 and the
+> Known Issues list. Epic OD4mavv's wrapup made the case writer a complete steady RANS case
+> (decisions 31–33, 59–61). Epic YptOlU9's wrapup corrections are reflected in decisions 16, 35, and
+> 36 and the Known Issues list (sweep parameters applied, case path translated, failure
+> classification, one per-project Run History file). Earlier epics: REIorbV (Mesh Generation),
+> notBBDU (Change History), jNF7Dy7 (Post-Processing, including its wrapup decisions 42, 43, 65–69),
+> l44GpCB, 5SBgt9C, and mVeMcNZ. Decisions are drawn from the CLAUDE.md baseline, session handoffs,
+> and the as-built source. Decisions 47–58 record the as-built meshing, parallel-run, and
+> results-depth corrections; decisions 75–91 were added with Epic KbcEj8T's refresh (75–83 restate
+> the cWg5k62/QS1WSmb choices from that refresh, 84–91 are KbcEj8T's own). Run
 > `/peak-workflow:refresh-docs` after completing further epics to consolidate new decisions.
 
 ---
@@ -797,8 +801,6 @@ are written from their mesh type and need no role.
 out of OD4mavv's scope. The role model is the minimum that makes every patch of a real blockMesh/snappyHexMesh
 case writable (decision 31).
 
----
-
 ## 62. Case Edits Are Recorded on Completion, Not per Keystroke
 
 **Decision:** The Case Setup Wizard records an edit when it completes: focus loss or Enter in a text field,
@@ -867,8 +869,6 @@ the rows visible, but not actionable, preserves the audit trail.
 
 **Rationale:** Post-Processing needs to state the iteration at which the run converged, and the run's own record is the only place that value is kept. The field is optional so an existing `<project>.runs.json` is never rejected (wrapup of jNF7Dy7).
 
----
-
 ## 70. Boundary Layers Are Enabled on Every Wall Patch, With Declared Editable Settings
 
 **Decision:** `snappyHexMeshDict` sets `addLayers true` and gives each wall patch its own `nSurfaceLayers` entry.
@@ -931,12 +931,200 @@ same distance function it had used to build the surface (so the check was not in
 mesh units (TOR-01-gjbVCHn). Each of those would let an unverified surface look verified. The background run keeps
 the window responsive, as decision 22 requires for import.
 
+## 75. Surface Wrap Is a Voxel Grid, Watertight by Construction
+
+**Decision:** When `Repair` cannot close a surface, the Geometry Workspace's Wrap Surface panel
+replaces it with a voxel-grid wrap at the user's resolution. A grid cell is occupied only when all
+eight of its corners lie within that resolution of the original surface. The wrapped surface is the
+boundary between occupied and unoccupied cells. The panel reports the largest point-to-surface
+deviation.
+
+**Rationale:** Because every emitted vertex is bounded by the resolution, the result is structurally
+closed (zero open-edge loops) for any occupancy pattern. The bound is provable, while a tight fit is
+not. TOR-01-gjbVCHn and TOR-01-15Ha9W0 require the bound, not a tight fit. The construction is brute
+force, so very dense imports would need a spatial index (see Known Issues) (`crates/geometry/src/wrap.rs`).
+
+## 76. The Parallel Path Is Added Beside the Serial Path, Not in Place of It
+
+**Decision:** `num_cores` of 1 never enters a decompose or reconstruct step, in either
+`meshing::runner::run_mesh_sequence` or `run_control::session::RunSession`. Only `num_cores > 1`
+uses the new `DecomposePar` / `ReconstructParMesh` and `Decomposing` / `Solving` / `Reconstructing`
+stages.
+
+**Rationale:** Every earlier TOR and test assumed serial execution. Keeping the serial path
+unchanged means no tested behavior moved, and the parallel change is purely additive
+(`crates/meshing/src/runner.rs`, `crates/run-control/src/session.rs`).
+
+## 77. Monitored-Quantity Convergence Is Independent of the Residual Criterion
+
+**Decision:** A run is Converged when a chosen quantity (Cl, Cd, or Cm) has a spread under
+`tolerance_percent` of its mean across the last `window` samples. This evaluator is separate from
+the residual criterion and may fire first. Stopping uses the existing `cancel()` path. No extra
+checkpoint step is added.
+
+**Rationale:** TOR-04-vLvHbD1 names a monitored quantity, not residuals. The case's
+`writeInterval 1` already writes a time directory every iteration, so a stopped run can be resumed
+from its last write without new code (`crates/run-control/src/convergence.rs`).
+
+## 78. One Shared `functions {}` Block in `controlDict`
+
+**Decision:** Every writer that adds a function object to `system/controlDict` (the per-patch
+`forces` objects, the `forceCoeffs` object) merges into one existing `functions {}` block. It finds
+the block with a balanced-brace scan and inserts into it rather than appending a sibling. The
+`decomposeParDict` and `forceCoeffs` writers live in `crates/case-writer`, so meshing and run-control
+share them.
+
+**Rationale:** OpenFOAM does not merge two sibling `functions {}` dictionaries, and only one would be
+read. Merging makes the two writers' order irrelevant (`crates/case-writer/src/functions_block.rs`,
+`dict_writer.rs`).
+
+## 79. Force Output Is Read in Whichever Layout the Installed OpenFOAM Writes
+
+**Decision:** The two OpenFOAM targets name and lay out function-object output differently. OpenFOAM
+11 writes `postProcessing/<name>/<time>/forces.dat` in nested parentheses, and `forceCoeffs.dat` with
+`Time Cm Cd Cl …` columns. ESI v2406 writes flat `force.dat` and `moment.dat` files, and
+`coefficient.dat` with `CmPitch` in place of `Cm`. The readers try the nested or named layout first
+and then the other. If a patch's output exists in neither layout, the message names that patch and
+both expected paths.
+
+**Rationale:** `CLAUDE.md` targets both versions, and neither layout has been confirmed against a
+real run in this project. A silent empty table would look like zero force
+(`crates/post-processing/src/forces_reader.rs`, `crates/run-control/src/force_coeffs.rs`).
+
+## 80. Velocity Gradients Use Directional Divided Differences, Not Green-Gauss
+
+**Decision:** Each gradient component is a divided difference along the dominant axis of each
+`cell_neighbours` link. It is central when both neighbours exist and one-sided when only one does.
+Vorticity and Q-criterion are built from these gradients.
+
+**Rationale:** A Green-Gauss flux reconstruction needs a face value at every face, including
+boundary faces. Boundary condition types are not modeled here. A one-sided difference of an affine
+field is exact at any step size, so it reconstructs the reference fixture exactly and is a reasonable
+approximation for the smooth fields that post-processing shows
+(`crates/post-processing/src/derived_fields.rs`).
+
+## 81. Wall Shear and y+ Need a Valid Kinematic Viscosity, or the UI Says So
+
+**Decision:** `nu` is read from `constant/transportProperties` (v2406) or
+`constant/physicalProperties` (OpenFOAM 11). A non-positive value is rejected. If neither file gives
+a valid `nu`, wall shear stress and y+ are unavailable. The selected field then shows a named
+"unavailable: no valid kinematic viscosity" message rather than a default value or a silently
+missing field.
+
+**Rationale:** The project rule against silent fallbacks for physical parameters (`CLAUDE.md`
+Numerical Rules). A missing viscosity would otherwise produce plausible-looking but wrong
+wall quantities (`crates/post-processing/src/derived_fields.rs`).
+
+## 82. Mesh Consistency Is Checked at Load
+
+**Decision:** `load_poly_mesh` checks that the owner and faces counts match, that every face vertex
+index is in range, and that every patch's `startFace..startFace+nFaces` lies inside `faces`, using
+`checked_add`. Failures return `PostProcessingError::Incomplete`. The face-center, face-normal, and
+wall-face helpers return errors instead of skipping out-of-range indices.
+
+**Rationale:** A partially written or malformed mesh should reach the screen's Error state with
+Retry. It must never produce a silently wrong or partial derived field, which is the same failure
+mode TOR-05-NdYX1ws covers (`crates/post-processing/src/poly_mesh.rs`).
+
+## 83. Wall Patches Are Read From the Mesh Boundary File, Not App State
+
+**Decision:** A wall patch is any `constant/polyMesh/boundary` entry with `type wall;`. This is
+independent of `case-writer`'s own Wall role.
+
+**Rationale:** Consistent with decisions 40 and 43. A case built entirely outside the application
+still gets correct wall-based fields and a Force Breakdown (TOR-05-jOrfkkV, TOR-05-2qbyXRx).
+
+## 84. The GCI Follows Celik et al. (2008) With Measured Cell Counts
+
+**Decision:** The representative cell size is `h = N^(-1/d)` for `N` cells, taken from the measured
+counts in `constant/polyMesh/owner`. The refinement ratios `r21` and `r32` come from those measured
+meshes, not from the requested ratio, because snappyHexMesh never produces exactly `r³` times the
+cells. The order iteration handles `r21 ≠ r32`. The safety factor is `Fs = 1.25`. App studies use
+`d = 3`.
+
+**Rationale:** The method is validated two ways: against the published worked example (Table 1)
+within 1 % (MSH-39), and against a manufactured 2:1 solution to 1e-9. Named `GciError`s replace
+silent defaults for a zero difference, a zero fine value, a non-finite input, a ratio not greater
+than 1, or a non-converging iteration (`crates/numerical-trust/src/gci.rs`).
+
+## 85. All Three Runs Share One Queue, and a GCI Waits for All Three
+
+**Decision:** The original case is solved again in `mesh-0` rather than reusing an earlier run, so
+all three results share solver settings and run conditions. A GCI is shown only after all three cases
+succeed. Any failure stops the study with a named reason. A run that does not meet its convergence
+criteria still gives a usable value. Its iterative convergence is reported separately in the
+credibility record.
+
+**Rationale:** A GCI computed from runs with different settings or a partly failed study would
+overstate confidence (`crates/numerical-trust/src/study.rs`).
+
+## 86. Refined Meshes Are Made by Scaling the Background Mesh
+
+**Decision:** `prepare_study` copies the case to `convergence-study-<id>/mesh-0..2`. It multiplies the
+blockMesh background cell counts by `r` and `r²`, and omits `polyMesh`, `postProcessing`, processor
+directories, and non-zero time directories. snappyHexMesh refinement levels are relative to the
+background mesh, so scaling the background scales the whole mesh. Both refined meshes are then meshed
+again.
+
+**Rationale:** Refinement levels stay consistent across the three meshes without rewriting any
+refinement settings. Copying solver output would make a study depend on earlier runs
+(`crates/numerical-trust/src/study.rs`, `prepare_study`).
+
+## 87. The Asymptotic-Range Check Is Shown With Its Band
+
+**Decision:** The asymptotic-range check tests whether `GCI_32 / (r21^p · GCI_21)` lies within ±10 %
+of 1 (`ASYMPTOTIC_BAND`). The band is displayed beside the result.
+
+**Rationale:** A bare "Pass" with no stated threshold cannot be checked by a reviewer. Showing the
+band keeps the verdict explainable (`crates/numerical-trust/src/verdict.rs`, TOR-07-oj6yD5f).
+
+## 88. Starting a Study Writes No Change-History Entry
+
+**Decision:** Creating a convergence study does not append a `ChangeLog` entry.
+
+**Rationale:** A study does not edit the case. A "Suppress this change" action on it would have no
+meaning, and no TOR requires the entry (`crates/numerical-trust/src/study.rs`).
+
+## 89. Credibility Bases Are Chosen per Run, and Tolerances Come Only From the Specification
+
+**Decision:** Each run has its own saved basis choices in `<project>.credibility.json`. Mesh
+convergence comes from the latest completed study for the case. Iterative convergence comes from the
+selected run's `Converged` status. Reference-library entries carry only tolerances from the
+specification's acceptance criteria (MSH-39, PHY-20/PST-08, MSH-13, MSH-07, ADV-04). A basis that
+cites an unknown library id is a named error and is never shown as Done. The credibility card always
+lists all four items, and any missing one reads "Not Done".
+
+**Rationale:** The record must not claim evidence that does not exist, and no tolerance may be
+invented. Catalogue cases with no stated tolerance are left out
+(`crates/numerical-trust/src/credibility.rs`, `reference_library.rs`).
+
+## 90. Attach to Report Passes Plain Lines, Not a Crate Dependency
+
+**Decision:** The credibility card hands its report lines to the app, which stores them on the
+Post-Processing screen. `post_processing::report::append_credibility_section` takes plain strings.
+The confirmation toast is a timed text line (4 s).
+
+**Rationale:** `numerical-trust` depends on `post-processing`, so `post-processing` cannot depend on
+`numerical-trust` without a cycle. The app had no toast widget yet, so a timed text line was used
+(`crates/post-processing/src/report.rs`, `crates/app/src/screens/credibility_record.rs`).
+
+## 91. S-06 Scrolls as One Body, and Its Region Titles Are Not Headings
+
+**Decision:** The History & Trust body, containing the Change History, convergence, and credibility
+regions, renders in one vertical `ScrollArea`. Region titles are strong labels, not headings, so the
+screen keeps one visible heading.
+
+**Rationale:** With about 20 change entries, the credibility card and Attach to Report were below
+the 1024x768 minimum window and could not be reached (UX Baseline layout floor). A second heading on
+the screen would break the navigation rule (decision 14).
+
 ---
 
 ## Known Issues and Deferred Work
 
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
-  winding, so non-planar or concave holes may close with inconsistent normals.
+  winding, so non-planar or concave holes may close with inconsistent normals. Surfaces that repair
+  cannot close can be replaced by the voxel wrap instead (decisions 52 and 75).
 - **Box-select is 2D only:** patch naming's box-select still runs on the Geometry Workspace's 2D
   top-down preview. A real 3D viewport now exists (Mesh Workspace's `MeshViewport`, Epic
   REIorbV) — moving box-select onto it is still unbuilt, not blocked on a missing viewport
@@ -1026,5 +1214,42 @@ the window responsive, as decision 22 requires for import.
 - **The disk fallback for a case with no Run History record is file-existence only** (decision 43): such a case is judged by any numbered time directory, so a folder with no OpenFOAM content makes a real `open` attempt, which fails with a named error rather than staying Empty. No TOR exercises this.
 - **Cell centers and field values are not cached between loads:** every `open` (a Converged event, a tab visit once a run exists, or Retry) re-reads and re-parses the polyMesh and field files on the background loader. That is fine at this epic's test scale; a real 842,000-cell case's load time is a later performance concern no TOR raises.
 - **The point value uses the nearest-centred cell, not a true point-in-cell test:** it is exact for the hex meshes StokesFOAM produces; other cell shapes are not validated.
-- **The report has no credibility-record line:** nothing stores credibility data yet; that is Epic KbcEj8T's surface.
 - **The coloured boundary is checked by triangle count and colours in tests:** the rendered picture itself needs a manual `cargo run` look.
+- **Wrap is brute force:** `geometry::wrap` tests every grid corner against every original triangle.
+  This is fine for the sizes the Epic cWg5k62 TORs exercise, but a very large or dense import needs
+  a spatial index first.
+- **Parallel meshing and solving are unverified against a real solver:** the `decomposePar` →
+  parallel `snappyHexMesh` → `reconstructParMesh` sequence, the `RunSession` stage machine, and the
+  y-plus estimate (`Cf = 0.026 Re^(-1/7)`) are documented engineering estimates. Confirmation belongs
+  to the nightly/weekly reference-case gate (`docs/implementation-plan.md` §7.1).
+- **Layer-coverage log format is fixture-tested only:** `meshing::layer_coverage` recognizes one
+  documented line shape. Real `snappyHexMesh` output varies across OpenFOAM versions and has not
+  been checked against a real run.
+- **ESI v2406 `coefficient.dat` layout is from the published documentation:** it has not been
+  confirmed against a real v2406 run. The same applies to the `force.dat`/`moment.dat` layout
+  (decision 79).
+- **2D cases are not supported by the GCI study:** `numerical-trust::study` hard-codes `dimension: 3`,
+  and `rescale_block_mesh_cells` also refines the one-cell empty direction. A 2D case such as
+  pitzDaily would get wrong refinement ratios and a two-cell-thick refined mesh. The fix needs a
+  design decision: detect the empty direction, refine only the others, and derive `d` from the mesh.
+- **`prepare_study` copies on the UI thread:** `submit_form` copies the whole case, including
+  `polyMesh`, synchronously. A large mesh may freeze frames with no progress shown (Progress
+  feedback and Responsiveness budget). This has not been measured.
+- **A failed save at study start is ignored:** `submit_form` calls `let _ = self.store.save(…)`. The
+  end-of-study save does report its errors.
+- **The credibility mesh-convergence item is not tied to the run's mesh revision:** it takes the
+  case's latest completed study, not one matched to the selected run's mesh.
+- **An existing study folder is reused silently:** if `<project>.convergence.json` is removed,
+  `prepare_study` copies into an existing `convergence-study-<id>/` without warning.
+- **`numerical-trust` emits no `tracing` events:** study start, finish, and failure are not logged.
+- **GCI study not run on a real solver:** the host tests use a scripted backend and a fake solver
+  that writes the same `owner` and `forceCoeffs.dat` files. A √2 study on a real case belongs to the
+  nightly reference-case gate (Roache grid convergence data set, `docs/implementation-plan.md` §7.1).
+- **Wireframe deviations on S-06 (PASS):** "New Convergence Study…" sits in the region header rather
+  than the page header. Ratio and tolerance are set in a form dialog. The result line adds `p` and
+  the asymptotic ratio and band.
+- **Intermittent menu test:** `gui::tests::test_standard_menus_and_roles` failed once in about six
+  full `cargo test -p app` runs and passed on rerun. It builds a native `muda` menu, which the GCI
+  epic does not touch. It may be a native menu race between parallel test threads.
+- **OpenFOAM distribution name is still hardcoded to `"Ubuntu"`** in both `MeshWorkspace` and
+  `RunMonitoring` (`DEFAULT_DISTRIBUTION`). Unchanged by Epic cWg5k62.

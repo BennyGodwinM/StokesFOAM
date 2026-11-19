@@ -1,9 +1,10 @@
-//! The History & Trust screen (S-06) — Change History region only (Epic notBBDU). Composes
-//! the S-06 wireframe's `PageHeader`, `Table`, and `AlertDialog` regions
-//! (`docs/product-vision-planning/ux/wireframes/S-06-history-trust.html`); the Form/Card
-//! mesh-convergence and credibility-record regions on the same screen are Epic KbcEj8T's.
-//! TOR-06-euXu5ZG / TOR-06-4WlJ8AX / TOR-06-iTPXv3J / TOR-06-XJQfbcf / TOR-06-yOALijI /
-//! TOR-06-gIrS165.
+//! The History & Trust screen (S-06). The Change History region (Epic notBBDU) composes the
+//! S-06 wireframe's `PageHeader`, `Table`, and `AlertDialog` regions
+//! (`docs/product-vision-planning/ux/wireframes/S-06-history-trust.html`); the `Form`/`Card`
+//! mesh-convergence region and the credibility-record `Card` (Epic KbcEj8T) live in
+//! `convergence_study` and `credibility_record` and render below it via
+//! `render_trust_regions`. TOR-06-euXu5ZG / TOR-06-4WlJ8AX / TOR-06-iTPXv3J / TOR-06-XJQfbcf /
+//! TOR-06-yOALijI / TOR-06-gIrS165.
 //!
 //! Rows are listed oldest first — change #1 at the top — so "in order" (TOR-06-euXu5ZG) reads
 //! top to bottom and a row's position matches its "#". Suppressing a change rebuilds the case
@@ -13,6 +14,8 @@
 //! appended history entries.
 
 use crate::screens::case_setup_wizard::{CaseRebuild, CaseSetupWizard};
+use crate::screens::convergence_study::ConvergenceStudyPanel;
+use crate::screens::credibility_record::CredibilityPanel;
 use crate::widgets::error_banner::ErrorBanner;
 use crate::widgets::modal::{self, ModalFocus};
 use change_history::{ChangeEntry, ChangeLog, DependencyConflict, SuppressOutcome};
@@ -102,6 +105,10 @@ pub struct HistoryTrust {
     /// Set when a suppression/restoration could not be applied or saved — the in-memory log is
     /// rolled back to match the disk, so this is the only trace left.
     pub persist_error: Option<ErrorBanner>,
+    /// Epic KbcEj8T: the Mesh Convergence / GCI Study region.
+    pub convergence: ConvergenceStudyPanel,
+    /// Epic KbcEj8T: the Credibility Record card.
+    pub credibility: CredibilityPanel,
 }
 
 impl Default for HistoryTrust {
@@ -122,6 +129,8 @@ impl Default for HistoryTrust {
             last_rebuild: None,
             scroll_to_rebuild: false,
             persist_error: None,
+            convergence: ConvergenceStudyPanel::default(),
+            credibility: CredibilityPanel::default(),
         }
     }
 }
@@ -185,6 +194,41 @@ impl HistoryTrust {
         if self.modal_open() {
             self.modal_focus.filter_input(raw_input);
         }
+    }
+
+    /// Layout floor baseline: the scroll area the screen body (change log, then the trust
+    /// regions) renders in, so no control is clipped at the 1024 × 768 minimum window size.
+    pub fn scroll_area() -> egui::ScrollArea {
+        egui::ScrollArea::vertical()
+            .id_source("history_trust_scroll")
+            .auto_shrink([false, false])
+    }
+
+    /// Epic KbcEj8T: loads the convergence-study and credibility-record regions for the case
+    /// in `case_dir`. Independent of the change log — a study or a record is shown whether or
+    /// not any change has been recorded.
+    pub fn open_trust_regions(&mut self, case_dir: &std::path::Path) {
+        let (dir, name) = (self.project_dir.clone(), self.project_name.clone());
+        self.convergence.open(&dir, &name, case_dir);
+        self.credibility
+            .open(&dir, &name, self.convergence.store(), case_dir);
+    }
+
+    /// TOR-07-NFsnsuB / TOR-07-m4G4lEn / TOR-07-oj6yD5f / TOR-07-96GojK7 / TOR-07-vX3k9qZ /
+    /// TOR-07-6iiNBJ9: the convergence-study region, then the credibility-record card.
+    pub fn render_trust_regions(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let was_running = self.convergence.is_running();
+        self.convergence.render(ui);
+        let base_case = self.convergence.base_case().to_path_buf();
+        if was_running && !self.convergence.is_running() {
+            // A study just finished — the record's mesh-convergence item may now be Done.
+            self.credibility
+                .rebuild(self.convergence.store(), &base_case);
+        }
+        ui.separator();
+        self.credibility
+            .render(ui, self.convergence.store(), &base_case);
     }
 
     /// TOR-06-euXu5ZG / TOR-06-4WlJ8AX: the Loading region's exact wireframe wording.

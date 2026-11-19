@@ -803,6 +803,7 @@ impl StokesFoamApp {
             || self.geometry.recover_dialog_open
             || self.run_monitoring.modal_open()
             || self.history_trust.modal_open()
+            || self.history_trust.convergence.modal_open()
     }
 
     fn window_title(&self) -> String {
@@ -1014,6 +1015,13 @@ impl StokesFoamApp {
                         app.dock_state = dock_state;
                         return;
                     }
+                    if active_tab == 5 {
+                        // History & Trust owns its own single vertical scroll area
+                        // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
+                        // vertical `ScrollArea` would nest two and break its layout.
+                        app.render_history_trust(ui);
+                        return;
+                    }
                     // Layout floor: every other tab's body scrolls instead of clipping at the
                     // 1024x768 minimum window size.
                     egui::ScrollArea::vertical()
@@ -1027,8 +1035,6 @@ impl StokesFoamApp {
                                 app.render_run_monitoring(ui);
                             } else if active_tab == 4 {
                                 app.render_post_processing(ui, wgpu_render_state);
-                            } else if active_tab == 5 {
-                                app.render_history_trust(ui);
                             } else {
                                 ui.label("This workflow area is built by a later epic.");
                             }
@@ -1230,6 +1236,7 @@ impl eframe::App for StokesFoamApp {
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
         self.history_trust.filter_modal_input(raw_input);
+        self.history_trust.convergence.filter_modal_input(raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1488,8 +1495,36 @@ impl StokesFoamApp {
         if !self.history_trust_opened {
             let (dir, name) = self.project_dir_and_name();
             self.history_trust.open(&dir, &name);
+            // Epic KbcEj8T: the study meshes on as many cores as the Mesh Workspace is set to.
+            self.history_trust.convergence.num_cores = self.mesh.num_cores;
+            // The trust regions are re-read on tab entry too, but never under a study still
+            // running in the background — its live progress is in memory, not yet on disk.
+            if !self.history_trust.convergence.is_running()
+                && !self.history_trust.convergence.preparing
+            {
+                let case_dir = self.mesh.case_dir.clone();
+                self.history_trust.open_trust_regions(&case_dir);
+            }
             self.history_trust_opened = true;
         }
+        // Layout floor: the change log has no height limit and the trust regions sit below
+        // it, so the screen body scrolls — every control stays reachable at 1024 × 768.
+        HistoryTrust::scroll_area().show(ui, |ui| {
+            self.render_history_trust_change_log(ui);
+            // The convergence-study and credibility-record regions do not depend on the change
+            // log, so they show in every change-log state except a failed load.
+            if self.history_trust.state != HistoryScreenState::Error {
+                self.history_trust.render_trust_regions(ui);
+            }
+        });
+        // TOR-07-6iiNBJ9: "Attach to Report" puts the record into the Post-Processing (S-05)
+        // Report Preview and the exported report.
+        if let Some(lines) = self.history_trust.credibility.attach_request.take() {
+            self.post_processing.attached_credibility = Some(lines);
+        }
+    }
+
+    fn render_history_trust_change_log(&mut self, ui: &mut egui::Ui) {
         match self.history_trust.state {
             HistoryScreenState::Loading => HistoryTrust::render_loading_state(ui),
             HistoryScreenState::Empty => HistoryTrust::render_empty_state(ui),

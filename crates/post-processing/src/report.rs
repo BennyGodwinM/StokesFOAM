@@ -74,6 +74,26 @@ pub fn format_thousands(n: usize) -> String {
     out.chars().rev().collect()
 }
 
+/// TOR-07-6iiNBJ9: appends an attached credibility record (one line per item, from
+/// `numerical_trust::credibility::CredibilityRecord::report_lines`) to the report text, after a
+/// blank line. The lines are passed in rather than the record itself so this crate does not
+/// depend on `numerical-trust` (which depends on this crate).
+pub fn append_credibility_section(report_text: &str, credibility_lines: &[String]) -> String {
+    let mut text = report_text.to_string();
+    if credibility_lines.is_empty() {
+        return text;
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push('\n');
+    for line in credibility_lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
 pub fn write_report(path: &Path, text: &str) -> io::Result<()> {
     std::fs::write(path, text)
 }
@@ -117,5 +137,28 @@ mod tests {
         assert_eq!(format_thousands(842_114), "842,114");
         assert_eq!(format_thousands(5), "5");
         assert_eq!(format_thousands(1000), "1,000");
+    }
+
+    /// TOR-07-6iiNBJ9: an attached credibility record appears in full in the report text,
+    /// after the case and field-value lines.
+    #[test]
+    fn test_tor_07_6iinbj9_report_text_includes_attached_credibility_record() {
+        let base = generate_report_text(&ReportContent {
+            case_name: "plane.stl".to_string(),
+            solver: "simpleFoam".to_string(),
+            cell_count: 842_114,
+            ..Default::default()
+        });
+        let lines = vec![
+            "Credibility record — run run-1".to_string(),
+            "Mesh convergence (GCI): Done — 1.8% (Cd), verdict Pass (tolerance 3%)".to_string(),
+            "Validation basis: Not Done".to_string(),
+        ];
+        let text = append_credibility_section(&base, &lines);
+        assert!(text.starts_with(&base));
+        for line in &lines {
+            assert!(text.contains(line.as_str()), "missing {line}");
+        }
+        assert_eq!(append_credibility_section(&base, &[]), base);
     }
 }
