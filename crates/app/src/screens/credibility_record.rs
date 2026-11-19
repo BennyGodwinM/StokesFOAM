@@ -531,6 +531,7 @@ pub(crate) mod tests {
         s06.open(&root, "proj");
         s06.open_trust_regions(&base);
         s06.credibility.visible = true;
+        let mut case_setup = crate::screens::case_setup_wizard::CaseSetupWizard::default();
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
         let ctx = egui::Context::default();
@@ -547,7 +548,7 @@ pub(crate) mod tests {
             egui::CentralPanel::default().show(&ctx, |ui| {
                 ui.heading("History & Trust");
                 HistoryTrust::scroll_area().show(ui, |ui| {
-                    s06.render_populated_state(ui);
+                    s06.render_populated_state(ui, &mut case_setup, &base);
                     s06.render_trust_regions(ui);
                 });
             });

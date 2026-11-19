@@ -669,6 +669,7 @@ impl StokesFoamApp {
             || self.geometry.recover_dialog_open
             || self.run_monitoring.modal_open()
             || self.history_trust.modal_open()
+            || self.history_trust.convergence.modal_open()
     }
 
     fn window_title(&self) -> String {
@@ -1013,6 +1014,7 @@ impl eframe::App for StokesFoamApp {
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
         self.history_trust.filter_modal_input(raw_input);
+        self.history_trust.convergence.filter_modal_input(raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1228,8 +1230,14 @@ impl StokesFoamApp {
             self.history_trust.open(&dir, &name);
             // Epic KbcEj8T: the study meshes on as many cores as the Mesh Workspace is set to.
             self.history_trust.convergence.num_cores = self.mesh.num_cores;
-            let case_dir = self.mesh.case_dir.clone();
-            self.history_trust.open_trust_regions(&case_dir);
+            // The trust regions are re-read on tab entry too, but never under a study still
+            // running in the background — its live progress is in memory, not yet on disk.
+            if !self.history_trust.convergence.is_running()
+                && !self.history_trust.convergence.preparing
+            {
+                let case_dir = self.mesh.case_dir.clone();
+                self.history_trust.open_trust_regions(&case_dir);
+            }
             self.history_trust_opened = true;
         }
         // Layout floor: the change log has no height limit and the trust regions sit below
