@@ -40,6 +40,11 @@ pub struct RunRecord {
     /// Histories written before this field existed read as `None`.
     #[serde(default)]
     pub case_dir: Option<PathBuf>,
+    /// The solver iteration the run ended at (for a converged run, the iteration convergence
+    /// was reached) — S-05's "Run N · Converged at iteration N" line. Histories written
+    /// before this field existed, and runs that never iterated, read as `None`.
+    #[serde(default)]
+    pub final_iteration: Option<u32>,
 }
 
 impl RunStatusRecord {
@@ -93,6 +98,13 @@ impl RunHistory {
             if log_path.is_some() {
                 record.log_path = log_path;
             }
+        }
+    }
+
+    /// Records the iteration run `id` ended at (see `RunRecord::final_iteration`).
+    pub fn set_final_iteration(&mut self, id: &str, iteration: Option<u32>) {
+        if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
+            record.final_iteration = iteration;
         }
     }
 
@@ -152,6 +164,7 @@ mod tests {
             log_path: Some(PathBuf::from("case/run-1.log")),
             locked: false,
             case_dir: None,
+            final_iteration: None,
         });
         history.push(RunRecord {
             id: "run-2".to_string(),
@@ -161,6 +174,7 @@ mod tests {
             log_path: Some(PathBuf::from("case/run-2.log")),
             locked: false,
             case_dir: None,
+            final_iteration: None,
         });
         history.push(RunRecord {
             id: "run-3".to_string(),
@@ -170,6 +184,7 @@ mod tests {
             log_path: Some(PathBuf::from("case/run-3.log")),
             locked: false,
             case_dir: None,
+            final_iteration: None,
         });
 
         assert_eq!(history.records.len(), 3);
@@ -194,6 +209,7 @@ mod tests {
             log_path: None,
             locked: true,
             case_dir: None,
+            final_iteration: None,
         });
         history.update_status(
             "run-1",
@@ -222,6 +238,7 @@ mod tests {
             log_path: None,
             locked: false,
             case_dir: None,
+            final_iteration: None,
         });
         assert!(history.set_locked("run-1", true));
         assert_eq!(

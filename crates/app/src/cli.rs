@@ -234,6 +234,7 @@ pub fn record_headless_history(
             log_path: case.log_path.clone(),
             locked: false,
             case_dir: Some(case.dir.clone()),
+            final_iteration: None,
         });
     }
     history.save(&history_path)

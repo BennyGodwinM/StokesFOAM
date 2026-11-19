@@ -1569,7 +1569,10 @@ mod tests {
         // highlighted.
         let vertex_data =
             crate::viewport::build_vertex_data_with_overlay(&test_mesh(), Some(&highlight.mesh));
-        let flagged = vertex_data.iter().filter(|v| v.highlighted == 1.0).count();
+        let flagged = vertex_data
+            .iter()
+            .filter(|v| v.color == crate::theme::rgb_f32(crate::theme::DARK.mesh_highlight))
+            .count();
         assert_eq!(flagged, highlight.mesh.triangles.len() * 3);
         assert_eq!(vertex_data.len() - flagged, test_mesh().triangles.len() * 3);
         assert!(

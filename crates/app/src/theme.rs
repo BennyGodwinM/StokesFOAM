@@ -15,6 +15,17 @@ pub struct Tokens {
     /// Error text (validation messages, error-banner problems). Must clear 4.5:1 body-text
     /// contrast against `fill` and `paper` (see test_error_token_contrast).
     pub error: Rgb,
+    /// The 3D viewport's canvas, its placeholder text, the plain mesh surface, and the
+    /// highlighted (failed-check) cells' surface. The canvas is dark in both themes, as 3D
+    /// viewports conventionally are.
+    pub viewport_bg: Rgb,
+    pub viewport_text: Rgb,
+    pub mesh_surface: Rgb,
+    pub mesh_highlight: Rgb,
+    /// S-05's cut-plane outline (its fill is this at low alpha) and picked-point marker —
+    /// both non-text graphics, so >= 3:1 against `viewport_bg` (test_viewport_token_contrast).
+    pub cut_plane: Rgb,
+    pub pick_marker: Rgb,
 }
 
 pub const DARK: Tokens = Tokens {
@@ -28,6 +39,12 @@ pub const DARK: Tokens = Tokens {
     ink: (0xE6, 0xE8, 0xEA),
     accent: (0x4F, 0xA8, 0xD8),
     error: (0xFF, 0x8A, 0x80),
+    viewport_bg: (0x28, 0x2B, 0x30),
+    viewport_text: (0xC8, 0xCD, 0xD2),
+    mesh_surface: (0x8C, 0x94, 0x9E),
+    mesh_highlight: (0xD9, 0x40, 0x33),
+    cut_plane: (0x4F, 0xC3, 0xF7),
+    pick_marker: (0xFF, 0xD5, 0x4F),
 };
 
 pub const LIGHT: Tokens = Tokens {
@@ -39,6 +56,12 @@ pub const LIGHT: Tokens = Tokens {
     ink: (0x1B, 0x1E, 0x21),
     accent: (0x1E, 0x6F, 0xA3),
     error: (0xB0, 0x1E, 0x1E),
+    viewport_bg: (0x28, 0x2B, 0x30),
+    viewport_text: (0xC8, 0xCD, 0xD2),
+    mesh_surface: (0x8C, 0x94, 0x9E),
+    mesh_highlight: (0xD9, 0x40, 0x33),
+    cut_plane: (0x4F, 0xC3, 0xF7),
+    pick_marker: (0xFF, 0xD5, 0x4F),
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +116,48 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
         la / lb
     } else {
         lb / la
+    }
+}
+
+/// The field colour map (low → high) S-05's viewport colours the mesh surface with — the
+/// perceptually uniform, colour-blind-safe viridis ramp, the same in both themes.
+pub const FIELD_COLORMAP: [Rgb; 5] = [
+    (0x44, 0x01, 0x54),
+    (0x3B, 0x52, 0x8B),
+    (0x21, 0x91, 0x8C),
+    (0x5E, 0xC9, 0x62),
+    (0xFD, 0xE7, 0x25),
+];
+
+/// `FIELD_COLORMAP` sampled at `t` in [0, 1] (clamped; NaN reads as 0), linearly between
+/// stops, as linear 0-1 floats for the GPU.
+pub fn colormap(t: f32) -> [f32; 3] {
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+    let scaled = t * (FIELD_COLORMAP.len() - 1) as f32;
+    let i = (scaled.floor() as usize).min(FIELD_COLORMAP.len() - 2);
+    let f = scaled - i as f32;
+    let (a, b) = (FIELD_COLORMAP[i], FIELD_COLORMAP[i + 1]);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f) / 255.0;
+    [lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2)]
+}
+
+/// A token as linear 0-1 floats, for GPU vertex colours.
+pub fn rgb_f32((r, g, b): Rgb) -> [f32; 3] {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
+}
+
+/// A token as an `egui` colour.
+pub fn color32((r, g, b): Rgb) -> egui::Color32 {
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// The token set behind the visuals a screen is drawn with (screens get `ui.visuals()`, not
+/// the `Mode`).
+pub fn tokens_for(visuals: &egui::Visuals) -> Tokens {
+    if visuals.dark_mode {
+        DARK
+    } else {
+        LIGHT
     }
 }
 
@@ -195,5 +260,27 @@ mod tests {
                 "rendered focus-indicator stroke fails 3:1 against the rendered panel fill for {mode:?}"
             );
         }
+    }
+
+    /// UX Baseline "Contrast" (S-05): the viewport's placeholder text clears 4.5:1, and the
+    /// cut-plane outline and picked-point marker (non-text graphics) clear 3:1, against the
+    /// viewport canvas, in both themes.
+    #[test]
+    fn test_viewport_token_contrast() {
+        for tokens in [DARK, LIGHT] {
+            assert!(contrast_ratio(tokens.viewport_text, tokens.viewport_bg) >= 4.5);
+            assert!(contrast_ratio(tokens.cut_plane, tokens.viewport_bg) >= 3.0);
+            assert!(contrast_ratio(tokens.pick_marker, tokens.viewport_bg) >= 3.0);
+            assert!(contrast_ratio(tokens.mesh_surface, tokens.viewport_bg) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn test_colormap_endpoints_and_clamping() {
+        assert_eq!(colormap(0.0), rgb_f32(FIELD_COLORMAP[0]));
+        assert_eq!(colormap(1.0), rgb_f32(FIELD_COLORMAP[4]));
+        assert_eq!(colormap(-5.0), colormap(0.0));
+        assert_eq!(colormap(f32::NAN), colormap(0.0));
+        assert_eq!(colormap(0.5), rgb_f32(FIELD_COLORMAP[2]));
     }
 }

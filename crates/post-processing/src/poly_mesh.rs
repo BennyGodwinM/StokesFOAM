@@ -119,8 +119,23 @@ pub struct WallFace {
     pub distance: f64,
 }
 
+/// One boundary face (every face past the internal ones — `faces[neighbour.len()..]`), kept
+/// so Post-Processing's 3D viewport can draw the case's own outer surface coloured by its
+/// owner cell's field value (TOR-05-jOrfkkV).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoundaryFace {
+    /// Indices into `PolyMesh::points`.
+    pub vertices: Vec<usize>,
+    pub owner_cell: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolyMesh {
+    /// The mesh's vertices, as `constant/polyMesh/points` lists them (all finite — a NaN or
+    /// infinite coordinate is rejected at load).
+    pub points: Vec<[f64; 3]>,
+    /// Every boundary face, in face order.
+    pub boundary_faces: Vec<BoundaryFace>,
     pub cell_centers: Vec<[f64; 3]>,
     /// Cell-adjacency built from `owner`/`neighbour` across internal faces only — the
     /// connectivity the derived gradient-based fields (vorticity, Q-criterion) walk. See this
@@ -377,6 +392,11 @@ fn validate_mesh_consistency(
     if neighbour.len() > owner.len() {
         return Err(PostProcessingError::Incomplete); // internal faces can't outnumber all faces.
     }
+    // A NaN/infinite coordinate (`"nan"` parses as an `f64`) would poison every cell centre,
+    // nearest-cell lookup, and camera fit downstream — rejected here instead.
+    if points.iter().flatten().any(|c| !c.is_finite()) {
+        return Err(PostProcessingError::Incomplete);
+    }
     for face in faces {
         if face.iter().any(|&idx| idx >= points.len()) {
             return Err(PostProcessingError::Incomplete);
@@ -430,7 +450,19 @@ pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> 
         std::collections::BTreeMap::new()
     };
 
+    let boundary_faces = faces
+        .iter()
+        .zip(owner.iter())
+        .skip(neighbour.len())
+        .map(|(face, &owner_cell)| BoundaryFace {
+            vertices: face.clone(),
+            owner_cell,
+        })
+        .collect();
+
     Ok(PolyMesh {
+        points,
+        boundary_faces,
         cell_centers,
         cell_neighbours,
         wall_faces,

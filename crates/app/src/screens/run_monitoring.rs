@@ -224,6 +224,7 @@ impl RunMonitoring {
                     log_path: None,
                     locked: false,
                     case_dir: Some(case_dir.to_path_buf()),
+                    final_iteration: None,
                 });
                 self.save_history();
                 self.session = Some(session);
@@ -380,6 +381,8 @@ impl RunMonitoring {
             }
         };
         self.history.update_status(&id, status, log_path);
+        let final_iteration = self.samples().last().map(|s| s.iteration);
+        self.history.set_final_iteration(&id, final_iteration);
         self.save_history();
     }
 
