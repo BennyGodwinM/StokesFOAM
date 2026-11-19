@@ -1,7 +1,8 @@
 # StokesFOAM — Design Decision Notes
 
 > **Note:** Refreshed 2026-11-18 after Epics QS1WSmb (Results Depth — Derived Fields & Force
-> Breakdown) and cWg5k62 (Geometry, Mesh & Run Depth) were implemented, and after Epic OD4mavv's wrapup
+> Breakdown) and cWg5k62 (Geometry, Mesh & Run Depth) were implemented. The cWg5k62 wrapup corrections are
+> reflected in decisions 25, 52–54 and 70–74 and the Known Issues list. Epic OD4mavv's wrapup
 > made the case writer a complete steady RANS case (decisions 31–33, 59–61). Epic YptOlU9's wrapup corrections
 > are reflected in decisions 16, 35, and 36 and the Known Issues list (sweep parameters applied, case path
 > translated, failure classification, one per-project Run History file). Earlier epics: REIorbV (Mesh
@@ -312,6 +313,10 @@ against a real case directory.
 **Extended (Epics cWg5k62 and QS1WSmb):** the same case writer now also writes `system/decomposeParDict`
 for parallel meshing (cWg5k62). Forces and forceCoeffs function objects are appended to `controlDict`
 by `case-writer` (decision 56), not by `meshing`, so `meshing` stays the owner of the mesh dicts only.
+
+**Extended again (Epic cWg5k62 wrapup):** the `snappyHexMeshDict` now switches on `castellatedMesh`,
+`snap`, and `addLayers`, carries `locationInMesh`, and holds boundary-layer settings for every wall patch
+(decisions 70 and 71). The "no fvSchemes" scope above still holds.
 
 ## 26. Change-History Override Entries Seed a Minimal JSONL Log, Not the Rich Store
 
@@ -670,14 +675,16 @@ contrast test reads the rendered visuals, following decision 7, not just the raw
 
 ## 52. A Watertight Surface Wrap Is a Voxel-Grid Boundary, Not a Surface Fit
 
-**Decision:** `geometry::wrap::wrap_surface` makes a cell occupied only when every corner is within the user's
-resolution of the original surface. It then emits the boundary of the occupied set. The result is closed (0 open-edge
-loops) for any occupancy pattern, and every vertex is bounded by the resolution. The wrap reports its largest
-deviation from the original.
+**Decision:** `geometry::wrap::wrap_surface` is a voxel-band wrap. With wrap resolution `h`, the surface is voxelised
+on cubes of edge `s = h / 2.5`; a cell is occupied only when all 8 corners lie within `t = h − s/√2` of the original
+surface. The wrapped surface is the boundary of the occupied set, so it is closed (0 open-edge loops) for any input,
+including one Repair left open. Every point of the wrapped surface is within `h` of the original, not just its
+vertices. The wrap reports the two-way (Hausdorff) deviation, sampled every `h/16` on both surfaces.
 
 **Rationale:** The guarantee holds by construction, so the TOR's closed-and-bounded requirement does not depend on
 how well the wrap resembles the input. An approximate fit was acceptable because the TOR bounds the deviation but does
-not demand a tight one. The cost is brute-force point-to-triangle distance per corner (see Known Issues).
+not demand a tight one. Distance queries go through a uniform-grid triangle index, and only voxels next to the surface are visited, so the
+cost scales with surface area rather than bounding-box volume (decision 74 covers the background run).
 
 ## 53. One Core Stays on the Serial Path; More Cores Add Decompose and Reconstruct Stages
 
@@ -688,17 +695,21 @@ Default core count is physical cores − 1.
 
 **Rationale:** Every earlier TOR assumed serial execution, so making the parallel path additive means no prior tested
 behavior changed. The alternative, rewriting the sequencing for all cases, would have forced re-verification of every
-earlier TOR. `wsl2_bridge::default_core_count_from` is tested at 8 → 7.
+earlier TOR. The default count comes from `wsl2_bridge::physical_core_count()` (decision 73), not logical cores, and
+is tested by injecting 8 physical cores and seeing 7.
 
 ## 54. Monitored-Quantity Convergence Stops the Run Through the Existing Cancel, and Keeps the Last Write
 
 **Decision:** A monitored quantity (Cl, Cd, or Cm) converges when its spread over a window falls under the user's tolerance
-(`run_control::convergence::is_converged`). That stops the run through the same `cancel()` used for user Stop. No extra
-checkpoint step is added. The `controlDict` `writeControl timeStep; writeInterval 1` already leaves a resumable last
-time directory.
+(`run_control::convergence::is_converged`). That starts a FinalWrite stage: `controlDict` gets `stopAt writeNow;`, the solver writes its current
+time directory (per processor when parallel), and the run waits up to `FINAL_WRITE_TIMEOUT` (120 s) before it is
+stopped. A timeout is stated on screen. Afterwards `stopAt` is restored, `startFrom latestTime;` is set, and a
+parallel run is reconstructed.
 
-**Rationale:** TOR-04-vLvHbD1 needs a final write without a new mechanism. Reusing `cancel()` and the existing write interval
-keeps the convergence path simple and shared with the user-stop path. The residual criterion still works independently.
+**Rationale:** TOR-04-vLvHbD1 requires a final write. The first version ended the run with a plain kill and relied on
+`writeInterval 1`, which left no final write for a parallel run and skipped `reconstructPar`. Asking the solver for
+its own write (`stopAt writeNow;`) makes the final state come from OpenFOAM, and the bounded wait with a stated
+fallback keeps the UI from hanging. The residual criterion still works independently.
 
 ## 55. Force Coefficients Are Parsed in Both OpenFOAM Layouts, Detected From the File Name
 
@@ -858,6 +869,70 @@ the rows visible, but not actionable, preserves the audit trail.
 
 ---
 
+## 70. Boundary Layers Are Enabled on Every Wall Patch, With Declared Editable Settings
+
+**Decision:** `snappyHexMeshDict` sets `addLayers true` and gives each wall patch its own `nSurfaceLayers` entry.
+The settings are `LayerSettings`: 3 layers, expansion ratio 1.2, final layer 0.3, minimum 0.1, all relative to the
+local cell size (`relativeSizes true`). These values are visible on the Mesh Workspace, marked "Default:", editable,
+and validated before any dict is written. The Layer Coverage table reports, per wall patch, the average layers and
+the achieved thickness as a percentage of the requested thickness, read from snappyHexMesh's own `printLayerInfo` table.
+
+**Rationale:** The first version never enabled layer addition and parsed a log line that snappyHexMesh does not
+print, so Layer Coverage could not be trusted. The requirement was amended to what the real report contains
+(CR-Si9rL7G, TOR-02-u3UOhXx); the earlier "% of faces with the full layer count" is not printed by snappyHexMesh.
+The defaults follow OpenFOAM's motorBike tutorial, with three layers rather than one so a wall has a resolved
+near-wall profile. Showing them as editable values follows CLAUDE.md's rule against unseen defaults for physical
+parameters (`crates/meshing/src/case_writer.rs`, `LayerSettings`; `crates/meshing/src/layer_coverage.rs`).
+
+## 71. `locationInMesh` Is the Validated Material Point, in the Geometry's Own Unit
+
+**Decision:** `snappyHexMeshDict` writes `locationInMesh` from the material point the Mesh Workspace has already
+validated (inside the domain and outside the geometry). The point is written in the geometry's own unit, the same
+system as the STL and `blockMeshDict` (`scale 1`).
+
+**Rationale:** snappyHexMesh needs a point inside the fluid region to decide which side of the surface to keep. Using
+the validated point means meshing cannot start with a point that would keep the wrong region. Keeping one unit for
+the whole case is what makes the STL, the blocks, and the point agree. That unit is a cross-cutting decision with
+its own Known Issue below.
+
+## 72. `forceCoeffs1` Is Written From Wizard Inputs at Case Write
+
+**Decision:** `case-writer`'s `write_case` adds a `forceCoeffs1` function object to `controlDict` from the wizard's
+validated inputs. `magUInf` is the inlet velocity, `lRef` is prefilled from the chord (a declared default), `Aref` is
+required with no default, and the directions and centre of rotation are declared. `rhoInf` is 1, which the handoff
+records as not affecting the coefficients. A re-write replaces the earlier `forceCoeffs1`.
+
+**Rationale:** The function-object helper existed but had no production caller, so no real run wrote `forceCoeffs`
+and the Cl/Cd/Cm plot stayed empty (TOR-04-PAzJ5Rl). Writing it from the same validated inputs as the solver's
+freestream means the coefficients are normalised with the case's own speed and reference length. A declared
+`lRef` default and a required `Aref` follow decision 60's rule that physical references are never silent.
+
+## 73. The Default Core Count Is Physical Cores − 1, Shared, and Never Silently Guessed
+
+**Decision:** `wsl2_bridge::physical_core_count()` reads Windows' `GetLogicalProcessorInformationEx` with
+`RelationProcessorCore`. The default is physical cores − 1. One project core count is persisted and shared by the
+Mesh Workspace and Run & Monitoring. If detection fails, the core-count field shows the reason and Run and Mesh are
+refused until the user fixes the value.
+
+**Rationale:** The earlier default used logical cores, with an `unwrap_or(2)` that silently replaced a failed
+detection. That made the default wrong on hyper-threaded machines and hid the failure (TOR-04-RGQuJRC). Two
+separate core counts could also disagree between meshing and solving. This refines decision 53, whose default
+was described in terms of logical cores in the first version.
+
+## 74. The Surface Wrap Runs in the Background and Its Deviation Is Measured
+
+**Decision:** `GeometryWorkspace::submit_wrap` starts the wrap on a background thread. Progress is shown while it
+runs, and a "Cancel wrap" control stops it through a shared cancel flag. The reported deviation is the two-way
+Hausdorff distance, sampled on both surfaces, and it is checked by an independent brute-force sampler in the tests.
+The resolution is entered in mm and converted through the project unit.
+
+**Rationale:** The first version ran the wrap on the UI thread, measured deviation only at wrapped vertices with the
+same distance function it had used to build the surface (so the check was not independent), and passed a mm value as
+mesh units (TOR-01-gjbVCHn). Each of those would let an unverified surface look verified. The background run keeps
+the window responsive, as decision 22 requires for import.
+
+---
+
 ## Known Issues and Deferred Work
 
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
@@ -880,6 +955,17 @@ the rows visible, but not actionable, preserves the audit trail.
   TOR-08-9pSr1Ek/jXiRL4l's "force-stopped" are tested by exercising the atomic-write and
   recovery-segment primitives directly (a structural proof, not a sampled one) — a real
   Task-Manager "End Task" test is a manual verification step, not a fast unit test.
+- **The written case is in the geometry's own unit:** the case (STL, `blockMeshDict` with `scale 1`, refinement
+  boxes, `locationInMesh`) is written in the geometry's unit, so a millimetre project produces a non-SI case. This
+  is a cross-cutting unit decision beyond Epic cWg5k62 and is not yet resolved.
+- **Layer settings and the snappyHexMesh log format need the nightly gate:** the layer defaults (decision 70) come
+  from the motorBike tutorial, and the `printLayerInfo` table and `nProcs : N` banner were checked against a golden
+  fixture, not a live OpenFOAM v2406 or OpenFOAM 11 run.
+- **A monitored-quantity stop can time out its final write:** it waits up to 120 s (decision 54). On timeout the
+  solver is stopped and the screen says so, so the last time directory may not contain the final state.
+- **`forceCoeffs1` reference inputs are the user's:** `lRef` is prefilled from the chord bounding-box X-extent
+  (decision 20) and `Aref` has no default, so the coefficients are only as meaningful as those inputs. No real run
+  has confirmed the coefficient values (decision 72).
 - **The 3D viewport has no depth testing:** the paint callback draws into `egui`'s own shared,
   color-only render pass, which has no depth attachment to give a depth-testing pipeline. A
   concave or self-occluding mesh may show triangles in submission order rather than true
@@ -899,10 +985,10 @@ the rows visible, but not actionable, preserves the audit trail.
   really depend on it. It never misses a real dependency (decision 45).
 - **The S-06 wireframe's "last edit … ago" header meta is not implemented, and the Change History table
   is oldest-first** where the wireframe is newest-first (rows keep their "#" position, decision 63).
-- **The surface wrap is brute-force and synchronous:** `geometry::wrap::wrap_surface` tests every grid
-  corner against every original triangle, and `submit_wrap` calls it on the UI thread. That is fine at
-  this epic's test sizes, but a large or dense import would freeze the window and needs a spatial index
-  and a background thread before real use.
+- **The surface wrap has a size ceiling:** it runs in the background with progress and Cancel (decision 74),
+  but a resolution whose voxel band would exceed `MAX_CANDIDATE_VOXELS` (60 million) is refused with a
+  coarser resolution named as the fix. A very large import at a fine resolution can still take a long time.
+  The deviation figure is a sampled two-way bound (every `h/16`), not an exact Hausdorff distance.
 - **Parallel meshing and solving are verified against the stub only:** `decomposePar`,
   `snappyHexMesh -parallel`, `reconstructParMesh`, and the Decomposing/Solving/Reconstructing stages are
   exercised with simulated processor directories (`StubBackend::with_simulated_decomposition`). Their real
