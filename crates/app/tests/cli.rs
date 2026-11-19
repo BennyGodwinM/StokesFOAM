@@ -25,6 +25,10 @@ fn test_invalid_flag_exit_code() {
         .code(2)
         .stderr(predicate::str::contains(
             "Try 'stokesfoam --help' for usage.",
+        ))
+        // TOR-01-3Vko3rn: the problem is named, not only the usage hint.
+        .stderr(predicate::str::contains(
+            "Error: unknown option '--bogus-flag'.",
         ));
 }
 

@@ -54,6 +54,20 @@ impl ErrorBanner {
         )
     }
 
+    /// An OpenFOAM program the shell could not find (exit 127): OpenFOAM is missing from the
+    /// distribution — named as that, not as a solver crash whose log would explain nothing.
+    pub fn solver_not_found(program: &str) -> Self {
+        Self::new(
+            format!(
+                "Could not start the solver: {program} was not found in the WSL2 distribution, \
+                 so OpenFOAM is not installed or not set up there."
+            ),
+            "Install OpenFOAM in that distribution, or open Settings > OpenFOAM to choose one \
+             that has it, then click Retry.",
+            "Retry",
+        )
+    }
+
     /// The single-sentence form shown on screen: problem, then the next action.
     pub fn display_text(&self) -> String {
         format!("{} {}", self.problem, self.next_action)

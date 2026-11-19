@@ -189,6 +189,11 @@ fn start_failure_banner(error: BackendError) -> ErrorBanner {
 fn failure_banner(failure: &RunFailure) -> ErrorBanner {
     match failure {
         RunFailure::Unreachable { .. } => ErrorBanner::solver_stopped_unexpectedly(),
+        RunFailure::ProgramExited { program, code }
+            if *code == run_control::session::COMMAND_NOT_FOUND =>
+        {
+            ErrorBanner::solver_not_found(program)
+        }
         RunFailure::ProgramExited { program, code } => ErrorBanner::solver_crashed(program, *code),
         RunFailure::StartFailed(message) => ErrorBanner::new(
             format!("The solver process stopped unexpectedly: the next stage could not start ({message})"),
@@ -892,6 +897,28 @@ pub struct HistoryAction {
 mod tests {
     use super::*;
     use stub_backend::StubBackend;
+
+    /// Exit 127 (command not found) means OpenFOAM is missing from the distribution: the banner
+    /// and the headless failure text say so and what to do, instead of a bare exit code. Any
+    /// other exit code is still a solver crash.
+    #[test]
+    fn test_command_not_found_names_missing_openfoam() {
+        let exited = |code| RunFailure::ProgramExited {
+            program: "simpleFoam".to_string(),
+            code,
+        };
+        let missing = failure_banner(&exited(127)).display_text();
+        assert!(missing.contains("simpleFoam was not found"), "{missing}");
+        assert!(missing.contains("Install OpenFOAM"), "{missing}");
+        assert!(missing.contains("Settings > OpenFOAM"), "{missing}");
+        let crashed = failure_banner(&exited(1)).display_text();
+        assert!(crashed.contains("exited with code 1"), "{crashed}");
+
+        let headless = exited(127).to_string();
+        assert!(headless.contains("was not found"), "{headless}");
+        assert!(headless.contains("Install OpenFOAM"), "{headless}");
+        assert_eq!(exited(1).to_string(), "simpleFoam exited with code 1");
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(|l| l.to_string()).collect()

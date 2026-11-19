@@ -120,10 +120,16 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
         .and_then(|s| s.to_str())
         .unwrap_or("sweep")
         .to_string();
-    let variants_dir = sweep_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(format!("{sweep_stem}-variants"));
+    let variants_dir = match variants_dir_for(sweep_path, &sweep_stem) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!(
+                "Error: could not resolve the folder of sweep file '{file}' ({e}). Run the \
+                 command from a folder you can read, or give the sweep file's full path."
+            );
+            return EXIT_OPERATIONAL_FAILURE;
+        }
+    };
     let variants = match run_control::sweep::generate_case_variants(&sweep, &variants_dir) {
         Ok(variants) => variants,
         Err(e) => {
@@ -180,6 +186,53 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
     }
 
     EXIT_SUCCESS
+}
+
+/// TOR-01-3Vko3rn / TOR-01-WdZJz4m: the stderr text for an invalid command line — the problem
+/// named (which option, command or argument), then the usage hint.
+pub fn invalid_invocation_message(err: &clap::Error) -> String {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let context = |kind| match err.get(kind) {
+        Some(ContextValue::String(s)) => Some(s.clone()),
+        Some(ContextValue::Strings(v)) if !v.is_empty() => Some(v.join(", ")),
+        _ => None,
+    };
+    let named = match err.kind() {
+        ErrorKind::UnknownArgument => {
+            context(ContextKind::InvalidArg).map(|a| format!("unknown option '{a}'"))
+        }
+        ErrorKind::InvalidSubcommand => {
+            context(ContextKind::InvalidSubcommand).map(|c| format!("unknown command '{c}'"))
+        }
+        ErrorKind::MissingRequiredArgument => {
+            context(ContextKind::InvalidArg).map(|a| format!("missing required argument {a}"))
+        }
+        _ => None,
+    };
+    let problem = named.unwrap_or_else(|| {
+        let rendered = err.render().to_string();
+        let first = rendered
+            .lines()
+            .next()
+            .unwrap_or("the command line is not valid");
+        first.trim_start_matches("error: ").trim().to_string()
+    });
+    format!("Error: {problem}.\nTry 'stokesfoam --help' for usage.")
+}
+
+/// Where a sweep's case variants are written: `<sweep folder>/<stem>-variants`, as a full
+/// path. The real backend translates each case folder to a WSL path and refuses a relative
+/// one, so `run-script sweep.toml` (a path relative to the current folder) must resolve here.
+/// `std::path::absolute` keeps a plain `C:\...` path (no `\\?\` prefix, unlike `canonicalize`).
+pub fn variants_dir_for(
+    sweep_path: &std::path::Path,
+    sweep_stem: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let absolute = std::path::absolute(sweep_path)?;
+    let folder = absolute
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the sweep file has no parent folder"))?;
+    Ok(folder.join(format!("{sweep_stem}-variants")))
 }
 
 /// The sweep file's own name (e.g. `sweep.toml`), as the Run History shows it.
@@ -256,10 +309,64 @@ pub fn parse() -> Cli {
                     std::process::exit(EXIT_SUCCESS);
                 }
                 _ => {
-                    eprintln!("Try 'stokesfoam --help' for usage.");
+                    eprintln!("{}", invalid_invocation_message(&err));
                     std::process::exit(EXIT_INVALID_INVOCATION);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// `run-script sweep.toml` (relative to the current folder) still hands the backend full
+    /// case paths — the real WSL2 bridge refuses a relative one.
+    #[test]
+    fn test_variants_dir_is_absolute_for_a_relative_sweep_path() {
+        let dir = variants_dir_for(std::path::Path::new("sweep.toml"), "sweep").unwrap();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert_eq!(dir, std::env::current_dir().unwrap().join("sweep-variants"));
+        assert!(
+            !dir.to_string_lossy().starts_with(r"\?\"),
+            "{}",
+            dir.display()
+        );
+
+        let nested = variants_dir_for(std::path::Path::new(r"studies\wing.toml"), "wing").unwrap();
+        assert_eq!(
+            nested,
+            std::env::current_dir()
+                .unwrap()
+                .join("studies")
+                .join("wing-variants")
+        );
+    }
+
+    /// TOR-01-3Vko3rn: an invalid command line names what is wrong, then the usage hint
+    /// TOR-01-WdZJz4m's scenario checks for.
+    #[test]
+    fn test_invalid_invocation_names_the_problem() {
+        let message = |args: &[&str]| {
+            let err = Cli::try_parse_from(args).expect_err("invalid");
+            invalid_invocation_message(&err)
+        };
+        assert_eq!(
+            message(&["stokesfoam", "--bogus"]),
+            "Error: unknown option '--bogus'.\nTry 'stokesfoam --help' for usage."
+        );
+        let missing = message(&["stokesfoam", "run-script"]);
+        assert!(
+            missing.starts_with("Error: missing required argument"),
+            "{missing}"
+        );
+        assert!(missing.contains("<FILE>"), "{missing}");
+        let unknown = message(&["stokesfoam", "frobnicate"]);
+        assert!(
+            unknown.starts_with("Error: unknown command 'frobnicate'"),
+            "{unknown}"
+        );
     }
 }

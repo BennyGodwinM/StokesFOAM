@@ -28,6 +28,10 @@ pub enum RunStatus {
     Stopped,
 }
 
+/// The exit code a POSIX shell gives a program it could not find — for an OpenFOAM program,
+/// OpenFOAM is missing (or not sourced) in the distribution, not a solver crash.
+pub const COMMAND_NOT_FOUND: i32 = 127;
+
 /// TOR-04-g5MAzhl: why a run stopped unexpectedly — each cause is shown under its own name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunFailure {
@@ -47,6 +51,12 @@ impl std::fmt::Display for RunFailure {
             RunFailure::Unreachable { distribution } => {
                 write!(f, "WSL2 distribution '{distribution}' became unreachable")
             }
+            RunFailure::ProgramExited { program, code } if *code == COMMAND_NOT_FOUND => write!(
+                f,
+                "{program} was not found in the WSL2 distribution (exit code {code}: command not \
+                 found), so OpenFOAM is not installed or not set up there. Install OpenFOAM in \
+                 that distribution, or choose one that has it in Settings > OpenFOAM"
+            ),
             RunFailure::ProgramExited { program, code } => {
                 write!(f, "{program} exited with code {code}")
             }
