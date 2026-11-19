@@ -675,6 +675,11 @@ pub(crate) mod tests {
                 .and_then(|i| args.get(i + 1))
                 .cloned()
                 .unwrap_or_default();
+            // The mesher and solver pass the case as a WSL path (`/mnt/<drive>/…`, via
+            // `windows_to_wsl_path`); the files the real utilities would write land in the
+            // Windows case folder that path names.
+            let case = wsl2_bridge::wsl_to_windows_path(&case)
+                .unwrap_or_else(|| std::path::PathBuf::from(&case));
             let case_name = Path::new(&case)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())

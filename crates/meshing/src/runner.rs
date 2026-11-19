@@ -2,12 +2,21 @@
 //! then `checkMesh` in sequence over the `Backend` trait, reporting progress and the failing
 //! stage, and honoring cancellation. TOR-02-yyvFKQN / TOR-02-eWkXWt8 / TOR-02-8ZWRzWX /
 //! TOR-02-beIdTso / TOR-02-5cX7LFj.
+//!
+//! The case folder is passed to every program as its WSL2 path (`/mnt/<drive>/...`, see
+//! `wsl2_bridge::windows_to_wsl_path`), always as its own argument — never inside a shell
+//! string. The OpenFOAM environment itself is loaded by the backend (`Wsl2Bridge`).
 
 use crate::layer_coverage::{self, LayerCoverage};
+use crate::poly_topology::{self, PolyTopology};
 use crate::quality_parser::{self, QualityCheck};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use wsl2_bridge::Backend;
+use wsl2_bridge::{Backend, BackendError};
+
+/// How often a running stage is polled for output, exit, and cancellation. Cancel is honored
+/// within one interval of the flag being set (TOR-02-eWkXWt8 allows 3 seconds).
+pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MeshStage {
@@ -34,6 +43,24 @@ impl MeshStage {
     }
 }
 
+/// Why a run stopped at `MeshRunOutcome::stage_failed` — kept so the screen can name the real
+/// cause and the next action instead of always saying the program "exited with an error".
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FailureCause {
+    /// The stage's program ran and exited non-zero (see the log).
+    ExitedWithError,
+    /// The stage's program could not be started because the WSL2 distribution was not found.
+    DistributionUnreachable { distribution: String },
+    /// The stage's program could not be started for another reason (the backend's message).
+    CouldNotStart(String),
+    /// The run could not be set up (case path not reachable from WSL2, a dict not writable):
+    /// a full problem-and-next-action sentence.
+    Setup(String),
+    /// `checkMesh` ran, but its quality report could not be read (see
+    /// `quality_parser::QualityParseError`).
+    QualityReportUnreadable(String),
+}
+
 /// TOR-02-8ZWRzWX: the log, sliced to start at `stage`'s own `=== <program> ===` marker — so
 /// opening this (rather than the full combined log) really does open the log *at* the failing
 /// stage, not just somewhere in a file that happens to mention it. Falls back to the whole text
@@ -48,14 +75,18 @@ pub fn log_from_stage(log_text: &str, stage: MeshStage) -> &str {
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MeshRunOutcome {
-    /// `None` on success (every stage exited 0). `Some(stage)` names the first stage that
-    /// failed; later stages never run.
+    /// `None` on success (every stage exited 0 and the quality report was read). `Some(stage)`
+    /// names the first stage that failed; later stages never run.
     pub stage_failed: Option<MeshStage>,
+    /// Why `stage_failed` is set. `None` alongside a `Some` stage (an outcome saved before this
+    /// field existed) means `FailureCause::ExitedWithError`.
+    #[serde(default)]
+    pub failure_cause: Option<FailureCause>,
     /// Combined output from every stage that ran, with a marker line before each stage so a
     /// viewer can scroll to the failing one.
     pub log_text: String,
-    /// Parsed from `checkMesh`'s output — empty if `checkMesh` never ran (an earlier stage
-    /// failed, or the run was cancelled).
+    /// Parsed from `checkMesh`'s output, with each failed check's `failed_cells` read from the
+    /// set checkMesh wrote for it — empty if `checkMesh` never ran or its report was unreadable.
     pub checks: Vec<QualityCheck>,
     /// TOR-02-5cX7LFj: parsed from the layer-addition log — empty if layer addition never ran or
     /// produced no named rows.
@@ -63,13 +94,72 @@ pub struct MeshRunOutcome {
     pub cancelled: bool,
 }
 
+impl MeshRunOutcome {
+    fn failed(
+        stage: MeshStage,
+        cause: FailureCause,
+        log_text: String,
+        checks: Vec<QualityCheck>,
+    ) -> Self {
+        let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
+        Self {
+            stage_failed: Some(stage),
+            failure_cause: Some(cause),
+            log_text,
+            checks,
+            layer_coverage,
+            cancelled: false,
+        }
+    }
+
+    /// The failure cause, treating an outcome saved before `failure_cause` existed as
+    /// `ExitedWithError`. `None` when the run succeeded.
+    pub fn cause(&self) -> Option<FailureCause> {
+        self.stage_failed?;
+        Some(
+            self.failure_cause
+                .clone()
+                .unwrap_or(FailureCause::ExitedWithError),
+        )
+    }
+}
+
+/// Reads each failed check's cells from the set `checkMesh` wrote for it. A set that can't be
+/// read is recorded on the check (`failed_cells_problem`) and in the log — never silently
+/// treated as "no failed cells".
+fn attach_failed_cells(case_dir: &Path, checks: &mut [QualityCheck], log_text: &mut String) {
+    if checks.iter().all(|c| c.passed) {
+        return;
+    }
+    let topology = PolyTopology::load(case_dir);
+    for check in checks.iter_mut().filter(|c| !c.passed) {
+        if quality_parser::set_for_check(&check.name).is_none() {
+            continue;
+        }
+        let result = topology
+            .as_ref()
+            .map_err(|e| e.clone())
+            .and_then(|t| poly_topology::failed_cells_for_check(case_dir, t, check));
+        match result {
+            Ok(cells) => check.failed_cells = cells,
+            Err(e) => {
+                log_text.push_str(&format!(
+                    "StokesFOAM: could not read the failed cells for {}: {e}\n",
+                    check.name
+                ));
+                check.failed_cells_problem = Some(e);
+            }
+        }
+    }
+}
+
 /// Runs `blockMesh`, then (TOR-02-beIdTso) `decomposePar` → `snappyHexMesh -parallel` on
-/// `num_cores` processes → `reconstructParMesh`, then `checkMesh`, in `case_dir`, in sequence,
-/// polling `backend` until each exits before starting the next. Checks `cancelled` between polls
-/// so a long-running stage can be stopped promptly (TOR-02-eWkXWt8) rather than only at stage
-/// boundaries. `num_cores` of 1 still goes through decompose/reconstruct — a degenerate but
-/// correct single-processor "parallel" run — so there is exactly one code path regardless of
-/// core count.
+/// `num_cores` processes → `reconstructParMesh`, then `checkMesh -allGeometry`, in `case_dir`, in
+/// sequence, polling `backend` until each exits before starting the next. Checks `cancelled`
+/// between polls so a long-running stage is stopped promptly (TOR-02-eWkXWt8) rather than only
+/// at stage boundaries. `num_cores` of 1 still goes through decompose/reconstruct — a degenerate
+/// but correct single-processor "parallel" run — so there is exactly one code path regardless
+/// of core count.
 pub fn run_mesh_sequence(
     backend: &mut (impl Backend + ?Sized),
     distribution: &str,
@@ -77,15 +167,48 @@ pub fn run_mesh_sequence(
     num_cores: u32,
     cancelled: &AtomicBool,
 ) -> MeshRunOutcome {
+    run_mesh_sequence_with_progress(
+        backend,
+        distribution,
+        case_dir,
+        num_cores,
+        cancelled,
+        &|_| {},
+    )
+}
+
+/// `run_mesh_sequence`, calling `on_stage` as each stage starts — what drives the Mesh
+/// Workspace's "Running <program>" progress text (TOR-02-yyvFKQN).
+pub fn run_mesh_sequence_with_progress(
+    backend: &mut (impl Backend + ?Sized),
+    distribution: &str,
+    case_dir: &Path,
+    num_cores: u32,
+    cancelled: &AtomicBool,
+    on_stage: &dyn Fn(MeshStage),
+) -> MeshRunOutcome {
     let num_cores = num_cores.max(1);
+    let case_dir_arg = match wsl2_bridge::windows_to_wsl_path(case_dir) {
+        Ok(path) => path,
+        Err(e) => {
+            return MeshRunOutcome::failed(
+                MeshStage::BlockMesh,
+                FailureCause::Setup(format!("Mesh generation could not start: {e}")),
+                String::new(),
+                Vec::new(),
+            );
+        }
+    };
     if let Err(e) = case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores) {
-        return MeshRunOutcome {
-            stage_failed: Some(MeshStage::DecomposePar),
-            log_text: format!("could not write decomposeParDict: {e}\n"),
-            checks: Vec::new(),
-            layer_coverage: Vec::new(),
-            cancelled: false,
-        };
+        return MeshRunOutcome::failed(
+            MeshStage::DecomposePar,
+            FailureCause::Setup(format!(
+                "Mesh generation could not start: system/decomposeParDict could not be written \
+                 ({e}). Check the project folder is writable and try again."
+            )),
+            format!("could not write decomposeParDict: {e}\n"),
+            Vec::new(),
+        );
     }
 
     let mut log_text = String::new();
@@ -98,41 +221,64 @@ pub fn run_mesh_sequence(
         MeshStage::ReconstructParMesh,
         MeshStage::CheckMesh,
     ] {
+        on_stage(stage);
         log_text.push_str(&format!("=== {} ===\n", stage.program()));
 
-        let case_dir_arg = case_dir.to_string_lossy().into_owned();
-        let start_result = if stage == MeshStage::SnappyHexMesh {
-            log_text.push_str(&format!(
-                "Running snappyHexMesh in parallel on {num_cores} processes\n"
-            ));
-            backend.start(
+        let start_result = match stage {
+            MeshStage::SnappyHexMesh => {
+                log_text.push_str(&format!(
+                    "Running snappyHexMesh in parallel on {num_cores} processes\n"
+                ));
+                backend.start(
+                    distribution,
+                    "mpirun",
+                    &[
+                        "-np".to_string(),
+                        num_cores.to_string(),
+                        "snappyHexMesh".to_string(),
+                        "-parallel".to_string(),
+                        "-overwrite".to_string(),
+                        "-case".to_string(),
+                        case_dir_arg.clone(),
+                    ],
+                )
+            }
+            MeshStage::CheckMesh => backend.start(
                 distribution,
-                "mpirun",
+                "checkMesh",
                 &[
-                    "-np".to_string(),
-                    num_cores.to_string(),
-                    "snappyHexMesh".to_string(),
-                    "-parallel".to_string(),
+                    "-allGeometry".to_string(),
                     "-case".to_string(),
-                    case_dir_arg,
+                    case_dir_arg.clone(),
                 ],
-            )
-        } else {
-            backend.start(
+            ),
+            MeshStage::ReconstructParMesh => backend.start(
+                distribution,
+                "reconstructParMesh",
+                &[
+                    "-constant".to_string(),
+                    "-case".to_string(),
+                    case_dir_arg.clone(),
+                ],
+            ),
+            _ => backend.start(
                 distribution,
                 stage.program(),
-                &["-case".to_string(), case_dir_arg],
-            )
+                &["-case".to_string(), case_dir_arg.clone()],
+            ),
         };
-        if start_result.is_err() {
-            let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
-            return MeshRunOutcome {
-                stage_failed: Some(stage),
-                log_text,
-                checks,
-                layer_coverage,
-                cancelled: false,
+        if let Err(e) = start_result {
+            let cause = match e {
+                BackendError::Unreachable { distribution } => {
+                    FailureCause::DistributionUnreachable { distribution }
+                }
+                BackendError::ProcessError(message) => FailureCause::CouldNotStart(message),
             };
+            log_text.push_str(&format!(
+                "StokesFOAM: {} could not start\n",
+                stage.program()
+            ));
+            return MeshRunOutcome::failed(stage, cause, log_text, checks);
         }
 
         let exit_code = loop {
@@ -141,6 +287,7 @@ pub fn run_mesh_sequence(
                 let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
                 return MeshRunOutcome {
                     stage_failed: None,
+                    failure_cause: None,
                     log_text,
                     checks,
                     layer_coverage,
@@ -154,7 +301,7 @@ pub fn run_mesh_sequence(
             match backend.try_wait() {
                 Some(Ok(code)) => break code,
                 Some(Err(_)) => break -1,
-                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+                None => std::thread::sleep(POLL_INTERVAL),
             }
         };
         for line in backend.poll_output() {
@@ -163,24 +310,29 @@ pub fn run_mesh_sequence(
         }
 
         if exit_code != 0 {
-            let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
-            return MeshRunOutcome {
-                stage_failed: Some(stage),
-                log_text,
-                checks,
-                layer_coverage,
-                cancelled: false,
-            };
+            return MeshRunOutcome::failed(stage, FailureCause::ExitedWithError, log_text, checks);
         }
 
         if stage == MeshStage::CheckMesh {
-            checks = quality_parser::parse_checkmesh_output(&log_text);
+            match quality_parser::parse_checkmesh_output(log_from_stage(&log_text, stage)) {
+                Ok(parsed) => checks = parsed,
+                Err(e) => {
+                    return MeshRunOutcome::failed(
+                        stage,
+                        FailureCause::QualityReportUnreadable(e.to_string()),
+                        log_text,
+                        Vec::new(),
+                    );
+                }
+            }
+            attach_failed_cells(case_dir, &mut checks, &mut log_text);
         }
     }
 
     let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
     MeshRunOutcome {
         stage_failed: None,
+        failure_cause: None,
         log_text,
         checks,
         layer_coverage,
@@ -227,15 +379,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-02-8ZWRzWX: the backend reports a start-time failure (distribution unreachable) and
-    /// the first stage attempted is reported as the failing one.
+    /// TOR-02-yyvFKQN / H2: every program gets the case folder as its WSL2 `/mnt/<drive>/...`
+    /// path, as its own argument after `-case` — never the raw Windows path.
     #[test]
-    fn test_unreachable_backend_reports_blockmesh_as_failed_stage() {
+    fn test_case_dir_is_passed_as_wsl_path_argument() {
+        let dir = unique_case_dir("wslpath");
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
+        let mut backend = StubBackend::new();
+        run_mesh_sequence(&mut backend, "Ubuntu", &dir, 2, &AtomicBool::new(false));
+        assert_eq!(backend.programs_started.len(), 5);
+        for (program, args) in &backend.programs_started {
+            let i = args.iter().position(|a| a == "-case").expect("-case");
+            assert_eq!(args[i + 1], expected, "{program}");
+            assert!(
+                !args.iter().any(|a| a.contains('\\')),
+                "{program}: {args:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H2: a case path WSL2 cannot reach (UNC) or carrying shell metacharacters never reaches
+    /// the backend; the outcome names the problem and the next action.
+    #[test]
+    fn test_unreachable_or_unsafe_case_path_is_rejected_before_any_program_starts() {
+        for path in [r"\\server\share\case", r"C:\cases\a;b"] {
+            let mut backend = StubBackend::new();
+            let outcome = run_mesh_sequence(
+                &mut backend,
+                "Ubuntu",
+                Path::new(path),
+                1,
+                &AtomicBool::new(false),
+            );
+            assert!(backend.programs_started.is_empty(), "{path}");
+            match outcome.cause() {
+                Some(FailureCause::Setup(message)) => {
+                    assert!(message.contains("try again"), "{message}")
+                }
+                other => panic!("expected a setup failure for {path}, got {other:?}"),
+            }
+        }
+    }
+
+    /// TOR-02-8ZWRzWX: snappyHexMesh exiting with an error (blockMesh before it succeeded)
+    /// stops the run at snappyHexMesh, checkMesh never runs, and the log sliced at the failing
+    /// stage starts at snappyHexMesh's own marker.
+    #[test]
+    fn test_snappyhexmesh_failure_names_snappyhexmesh_stage() {
+        let dir = unique_case_dir("snappy-fails");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut backend = StubBackend::new()
+            .with_program_output(
+                "snappyHexMesh",
+                vec!["--> FOAM FATAL ERROR: cannot find surface geometry.stl".to_string()],
+            )
+            .with_program_exit_code("snappyHexMesh", 1);
+        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 2, &AtomicBool::new(false));
+
+        assert_eq!(outcome.stage_failed, Some(MeshStage::SnappyHexMesh));
+        assert_eq!(outcome.cause(), Some(FailureCause::ExitedWithError));
+        assert!(!backend
+            .programs_started
+            .iter()
+            .any(|(p, _)| p == "checkMesh"));
+        let sliced = log_from_stage(&outcome.log_text, MeshStage::SnappyHexMesh);
+        assert!(sliced.starts_with("=== snappyHexMesh ===\n"));
+        assert!(sliced.contains("FOAM FATAL ERROR: cannot find surface geometry.stl"));
+        assert!(!sliced.contains("=== blockMesh ==="));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-02-8ZWRzWX: a stage that could not even start keeps the backend's cause (here, the
+    /// distribution was not found) instead of reporting that the program "exited".
+    #[test]
+    fn test_unreachable_backend_keeps_the_cause() {
         let dir = unique_case_dir("unreachable");
         std::fs::create_dir_all(&dir).unwrap();
         let mut backend = StubBackend::forced_unreachable("Ubuntu");
         let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 1, &AtomicBool::new(false));
         assert_eq!(outcome.stage_failed, Some(MeshStage::BlockMesh));
+        assert_eq!(
+            outcome.cause(),
+            Some(FailureCause::DistributionUnreachable {
+                distribution: "Ubuntu".to_string()
+            })
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -250,6 +480,101 @@ mod tests {
         let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 1, &cancelled);
         assert!(outcome.cancelled);
         assert_eq!(outcome.stage_failed, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-02-eWkXWt8: with a run in progress (a stage that would otherwise never finish),
+    /// setting the cancel flag from another thread — as the Cancel button does — stops the
+    /// run within the TOR's 3 seconds and kills the running process.
+    #[test]
+    fn test_cancel_from_another_thread_stops_run_within_3_seconds() {
+        let dir = unique_case_dir("cancel-thread");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_dir = dir.clone();
+        let thread_flag = std::sync::Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            let mut backend = StubBackend::new().with_delay_polls(usize::MAX);
+            let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &thread_dir, 1, &thread_flag);
+            tx.send(outcome).unwrap();
+        });
+        // The run is genuinely in progress (no outcome yet) before Cancel is clicked.
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
+
+        let clicked_at = std::time::Instant::now();
+        cancelled.store(true, Ordering::Relaxed);
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("run must stop within 3 seconds of Cancel");
+        assert!(clicked_at.elapsed() < std::time::Duration::from_secs(3));
+        assert!(outcome.cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-02-O3QQncJ / TOR-02-Yo3vqyT: on completion the checks come from checkMesh's real
+    /// output format, and each failed check carries exactly the cells from the set checkMesh
+    /// wrote for it (face sets mapped to the cells on both sides of each face).
+    #[test]
+    fn test_checks_and_failed_cells_come_from_real_checkmesh_output_and_sets() {
+        use stub_backend::fixtures;
+        let dir = unique_case_dir("checks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut checkmesh_files = fixtures::block_row_polymesh_files(6);
+        checkmesh_files.push(fixtures::set_file("faceSet", "nonOrthoFaces", &[0]));
+        checkmesh_files.push(fixtures::set_file("faceSet", "skewFaces", &[3]));
+        checkmesh_files.push(fixtures::set_file("cellSet", "highAspectRatioCells", &[5]));
+        let mut backend = StubBackend::new()
+            .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_FAIL_3))
+            .with_program_files("checkMesh", checkmesh_files);
+
+        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 1, &AtomicBool::new(false));
+
+        assert_eq!(outcome.stage_failed, None);
+        let rows: Vec<(&str, &str, bool, Vec<usize>)> = outcome
+            .checks
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.value_text.as_str(),
+                    c.passed,
+                    c.failed_cells.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("Non-orthogonality", "82.4", false, vec![0, 1]),
+                ("Skewness", "5.1", false, vec![3, 4]),
+                ("Aspect ratio", "1.2e+03", false, vec![5]),
+                ("Min volume", "1", true, vec![]),
+                ("Volume ratio", "0.03", true, vec![]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H1: checkMesh output the parser can't read is a named failure at the checkMesh stage,
+    /// never an empty (and so "all passed") check table.
+    #[test]
+    fn test_unreadable_checkmesh_output_is_a_failure_not_a_pass() {
+        let dir = unique_case_dir("unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut backend = StubBackend::new()
+            .with_program_output("checkMesh", vec!["Checking geometry...".to_string()]);
+        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 1, &AtomicBool::new(false));
+        assert_eq!(outcome.stage_failed, Some(MeshStage::CheckMesh));
+        assert_eq!(
+            outcome.cause(),
+            Some(FailureCause::QualityReportUnreadable(
+                "checkMesh did not report the Non-orthogonality check".to_string()
+            ))
+        );
+        assert!(outcome.checks.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

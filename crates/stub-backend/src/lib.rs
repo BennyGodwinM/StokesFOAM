@@ -1,19 +1,34 @@
 //! A fake OpenFOAM backend implementing `wsl2_bridge::Backend`, for fast tests that don't
 //! need a real WSL2 distribution installed, plus a forced-failure mode for error-path TORs.
 
-use std::collections::VecDeque;
+pub mod fixtures;
+
+use std::collections::{HashMap, VecDeque};
 use wsl2_bridge::{Backend, BackendError};
 
 /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: configurable canned behavior so a fast test can prove the
 /// progress-indicator and cancel-before-done paths deterministically, without a real process.
 pub struct StubBackend {
     pub force_unreachable: Option<String>,
+    /// Generic output: handed (once) to the first run that has no program-specific output.
     output: Vec<String>,
     /// TOR-04-alxx3vv: when set, each `poll_output` call pops the next batch instead of
     /// returning `output` all at once — simulates residual lines streaming in over several
     /// frames. `try_wait` reports "still running" until every batch has been popped.
     output_per_poll: Option<VecDeque<Vec<String>>>,
     exit_code: i32,
+    /// TOR-02-8ZWRzWX: per-program exit codes, keyed by the OpenFOAM program actually run (for
+    /// an `mpirun -np N <program> ...` start, `<program>`), overriding `exit_code` — lets a test
+    /// make exactly `snappyHexMesh` fail while `blockMesh` before it succeeds.
+    program_exit_codes: HashMap<String, i32>,
+    /// Per-program output, overriding the generic `output` for that program's run.
+    program_outputs: HashMap<String, Vec<String>>,
+    /// Files (case-relative path, contents) a program "writes" into the `-case` directory when
+    /// it starts — e.g. `checkMesh` writing `constant/polyMesh/sets/skewFaces`.
+    program_files: HashMap<String, Vec<(String, String)>>,
+    /// The output and exit code of the run currently in flight (set by `start`).
+    current_output: Vec<String>,
+    current_exit_code: i32,
     /// How many `try_wait` calls return "still running" before the configured exit happens.
     delay_polls: usize,
     polls_so_far: usize,
@@ -39,6 +54,11 @@ impl StubBackend {
             output: Vec::new(),
             output_per_poll: None,
             exit_code: 0,
+            program_exit_codes: HashMap::new(),
+            program_outputs: HashMap::new(),
+            program_files: HashMap::new(),
+            current_output: Vec::new(),
+            current_exit_code: 0,
             delay_polls: 0,
             polls_so_far: 0,
             cancelled: false,
@@ -54,15 +74,43 @@ impl StubBackend {
         }
     }
 
-    /// The output lines `poll_output` returns (all at once) once the run finishes.
+    /// The output lines `poll_output` returns (all at once) once the first run without
+    /// program-specific output finishes. A `checkMesh` run with no output of its own configured
+    /// prints the passing golden fixture (`fixtures::CHECKMESH_PASS`), as a real run on a clean
+    /// mesh would.
     pub fn with_output(mut self, lines: Vec<String>) -> Self {
         self.output = lines;
         self
     }
 
-    /// The exit code `try_wait` reports once the run finishes.
+    /// The exit code `try_wait` reports once the run finishes, for every program without its
+    /// own code (see `with_program_exit_code`).
     pub fn with_exit_code(mut self, code: i32) -> Self {
         self.exit_code = code;
+        self
+    }
+
+    /// TOR-02-8ZWRzWX: `program` (e.g. `"snappyHexMesh"`, even when started via `mpirun`) exits
+    /// with `code`; every other program keeps `with_exit_code`'s code.
+    pub fn with_program_exit_code(mut self, program: &str, code: i32) -> Self {
+        self.program_exit_codes.insert(program.to_string(), code);
+        self
+    }
+
+    /// The output `program`'s run prints, instead of the generic output.
+    pub fn with_program_output(mut self, program: &str, lines: Vec<String>) -> Self {
+        self.program_outputs.insert(program.to_string(), lines);
+        self
+    }
+
+    /// Files `program` writes into its `-case` directory when it starts (case-relative path,
+    /// contents) — e.g. the `constant/polyMesh` a mesher produces, or the cell/face sets
+    /// `checkMesh` writes for each failed check.
+    pub fn with_program_files(mut self, program: &str, files: Vec<(String, String)>) -> Self {
+        self.program_files
+            .entry(program.to_string())
+            .or_default()
+            .extend(files);
         self
     }
 
@@ -95,12 +143,36 @@ impl StubBackend {
     }
 }
 
-/// Extracts the directory following a `-case` argument, if present.
+/// Extracts the directory following a `-case` argument, if present. A `/mnt/<drive>/...` path
+/// (what the real runners pass, see `wsl2_bridge::windows_to_wsl_path`) is mapped back to the
+/// Windows folder WSL2's automount exposes it as, so the stub touches the same files a real
+/// distribution would.
 fn case_dir_from_args(args: &[String]) -> Option<std::path::PathBuf> {
-    args.iter()
+    let raw = args
+        .iter()
         .position(|a| a == "-case")
-        .and_then(|i| args.get(i + 1))
-        .map(std::path::PathBuf::from)
+        .and_then(|i| args.get(i + 1))?;
+    Some(wsl2_bridge::wsl_to_windows_path(raw).unwrap_or_else(|| std::path::PathBuf::from(raw)))
+}
+
+/// The OpenFOAM program a start really runs: `program` itself, or for `mpirun -np N <program>
+/// ...` the wrapped `<program>`.
+pub fn effective_program(program: &str, args: &[String]) -> String {
+    if program != "mpirun" {
+        return program.to_string();
+    }
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-np" {
+            i += 2;
+            continue;
+        }
+        if !args[i].starts_with('-') {
+            return args[i].clone();
+        }
+        i += 1;
+    }
+    program.to_string()
 }
 
 impl Default for StubBackend {
@@ -124,8 +196,10 @@ impl Backend for StubBackend {
             });
         }
         let _ = distribution;
+        let effective = effective_program(program, args);
+        let case_dir = case_dir_from_args(args);
         if let Some((core_count, marker)) = &self.simulate_decomposition {
-            if let Some(case_dir) = case_dir_from_args(args) {
+            if let Some(case_dir) = &case_dir {
                 match program {
                     "decomposePar" => {
                         for i in 0..*core_count {
@@ -139,6 +213,31 @@ impl Backend for StubBackend {
                 }
             }
         }
+        if let (Some(files), Some(case_dir)) = (self.program_files.get(&effective), &case_dir) {
+            for (relative, contents) in files {
+                let path = case_dir.join(relative);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+                }
+                std::fs::write(&path, contents)
+                    .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+            }
+        }
+        self.current_exit_code = self
+            .program_exit_codes
+            .get(&effective)
+            .copied()
+            .unwrap_or(self.exit_code);
+        self.current_output = if let Some(lines) = self.program_outputs.get(&effective) {
+            lines.clone()
+        } else if !self.output.is_empty() {
+            std::mem::take(&mut self.output)
+        } else if effective == "checkMesh" {
+            fixtures::lines(fixtures::CHECKMESH_PASS)
+        } else {
+            Vec::new()
+        };
         self.polls_so_far = 0;
         self.cancelled = false;
         Ok(())
@@ -148,8 +247,11 @@ impl Backend for StubBackend {
         if let Some(batches) = &mut self.output_per_poll {
             return batches.pop_front().unwrap_or_default();
         }
+        if self.cancelled {
+            return Vec::new();
+        }
         if self.polls_so_far >= self.delay_polls {
-            std::mem::take(&mut self.output)
+            std::mem::take(&mut self.current_output)
         } else {
             Vec::new()
         }
@@ -163,13 +265,13 @@ impl Backend for StubBackend {
             if !batches.is_empty() {
                 return None;
             }
-            return Some(Ok(self.exit_code));
+            return Some(Ok(self.current_exit_code));
         }
         if self.polls_so_far < self.delay_polls {
             self.polls_so_far += 1;
             return None;
         }
-        Some(Ok(self.exit_code))
+        Some(Ok(self.current_exit_code))
     }
 
     fn cancel(&mut self) -> Result<(), BackendError> {
@@ -231,6 +333,68 @@ mod tests {
         backend.cancel().unwrap();
         assert_eq!(backend.try_wait(), Some(Ok(-1)));
         assert_eq!(backend.poll_output(), Vec::<String>::new());
+    }
+
+    /// TOR-02-8ZWRzWX: a per-program exit code applies to exactly that program — including when
+    /// it is started through `mpirun` — while every other program keeps the default code.
+    #[test]
+    fn test_per_program_exit_code_applies_only_to_that_program() {
+        let mut backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_program_exit_code("snappyHexMesh", 1);
+        backend.start("Ubuntu", "blockMesh", &[]).unwrap();
+        assert_eq!(backend.try_wait(), Some(Ok(0)));
+        let mpirun_args: Vec<String> = ["-np", "4", "snappyHexMesh", "-parallel"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        backend.start("Ubuntu", "mpirun", &mpirun_args).unwrap();
+        assert_eq!(backend.try_wait(), Some(Ok(1)));
+        backend.start("Ubuntu", "checkMesh", &[]).unwrap();
+        assert_eq!(backend.try_wait(), Some(Ok(0)));
+    }
+
+    /// TOR-02-O3QQncJ: a `checkMesh` run with no output of its own prints the real-format
+    /// passing golden fixture, ending in OpenFOAM's own "Mesh OK." summary line.
+    #[test]
+    fn test_checkmesh_defaults_to_golden_passing_output() {
+        let mut backend = StubBackend::new();
+        backend.start("Ubuntu", "checkMesh", &[]).unwrap();
+        assert_eq!(backend.try_wait(), Some(Ok(0)));
+        let output = backend.poll_output();
+        assert!(output
+            .iter()
+            .any(|l| l.trim() == "Max skewness = 1.2e-16 OK."));
+        assert!(output.iter().any(|l| l.trim() == "Mesh OK."));
+    }
+
+    /// TOR-02-Yo3vqyT: files configured for a program are written under the directory its
+    /// `-case /mnt/<drive>/...` argument names, mapped back to the Windows folder.
+    #[test]
+    fn test_program_files_are_written_under_the_wsl_case_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-stub-backend-files-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wsl_dir = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
+
+        let mut backend = StubBackend::new().with_program_files(
+            "checkMesh",
+            vec![(
+                "constant/polyMesh/sets/skewFaces".to_string(),
+                "x".to_string(),
+            )],
+        );
+        backend
+            .start("Ubuntu", "checkMesh", &["-case".to_string(), wsl_dir])
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("constant/polyMesh/sets/skewFaces")).unwrap(),
+            "x"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: `decomposePar` fabricates the exact processor directory

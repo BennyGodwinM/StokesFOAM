@@ -150,7 +150,7 @@ impl CaseSetupWizard {
         self.wizard.inlet_velocity_mps = velocity_text.trim().parse::<f64>().ok();
         if let Some(error) = &self.step_error {
             if error.location == "inlet_velocity" {
-                ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), &error.message);
+                ui.colored_label(ui.visuals().error_fg_color, &error.message);
                 if self.needs_focus {
                     velocity_field.request_focus();
                     self.needs_focus = false;

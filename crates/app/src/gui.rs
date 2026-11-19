@@ -491,6 +491,12 @@ extern "system" {
 }
 
 impl eframe::App for StokesFoamApp {
+    /// Keyboard & focus: while the Mesh Workspace's modal Override dialog is open, Tab is
+    /// handled by the dialog itself so focus can never leave it.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.mesh.filter_modal_input(raw_input);
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // TOR-01-vMMxqON: persist the live values `update()` tracked from the real viewport
         // each frame — not placeholders.
@@ -556,33 +562,38 @@ impl eframe::App for StokesFoamApp {
 
         self.maybe_autosave();
 
+        // Keyboard & focus: a modal dialog (the Mesh Workspace's Override dialog) disables
+        // every other control so Tab can only move between the dialog's own controls.
+        let modal_open = self.mesh.modal_open();
         egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
             // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
             // drop to a second line at the 1024px minimum width instead of clipping — a fixed
             // single-line `horizontal` layout does not fit "History & Trust" plus the version
             // button at that width.
-            ui.horizontal_wrapped(|ui| {
-                // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
-                // has exactly one `ui.heading`, rendered in the central panel below.
-                ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
-                ui.separator();
-                for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
-                    let selected = self.active_tab == i;
-                    let enabled = self.tab_enabled(i);
-                    if ui
-                        .add_enabled(enabled, egui::SelectableLabel::new(selected, *tab))
-                        .clicked()
-                        && enabled
-                    {
-                        self.active_tab = i;
+            ui.add_enabled_ui(!modal_open, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
+                    // has exactly one `ui.heading`, rendered in the central panel below.
+                    ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
+                    ui.separator();
+                    for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
+                        let selected = self.active_tab == i;
+                        let enabled = self.tab_enabled(i);
+                        if ui
+                            .add_enabled(enabled, egui::SelectableLabel::new(selected, *tab))
+                            .clicked()
+                            && enabled
+                        {
+                            self.active_tab = i;
+                        }
                     }
-                }
-                if ui
-                    .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
-                    .clicked()
-                {
-                    self.show_about = true;
-                }
+                    if ui
+                        .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
+                        .clicked()
+                    {
+                        self.show_about = true;
+                    }
+                })
             });
         });
 
@@ -593,26 +604,48 @@ impl eframe::App for StokesFoamApp {
         let wgpu_render_state = frame.wgpu_render_state().cloned();
         self.with_undo_snapshot(|app| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading(page_heading_for_tab(active_tab));
-                if active_tab == 0 {
-                    let mut dock_state =
-                        std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
-                    DockArea::new(&mut dock_state).show_inside(ui, &mut GeometryDockViewer { app });
-                    app.dock_state = dock_state;
-                } else if active_tab == 1 {
-                    app.render_mesh_workspace(ui, wgpu_render_state.as_ref());
-                } else if active_tab == 2 {
-                    app.render_case_setup_wizard(ui);
-                } else if active_tab == 3 {
-                    app.render_run_monitoring(ui);
-                } else if active_tab == 4 {
-                    app.render_post_processing(ui, wgpu_render_state.as_ref());
-                } else if active_tab == 5 {
-                    app.render_history_trust(ui);
-                } else {
-                    ui.label("This workflow area is built by a later epic.");
-                }
+                // Keyboard & focus: while a modal dialog is open, nothing behind it can take
+                // focus or clicks.
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    ui.heading(page_heading_for_tab(active_tab));
+                    if active_tab == 0 {
+                        let mut dock_state =
+                            std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
+                        DockArea::new(&mut dock_state)
+                            .show_inside(ui, &mut GeometryDockViewer { app });
+                        app.dock_state = dock_state;
+                        return;
+                    }
+                    if active_tab == 5 {
+                        // History & Trust owns its own single vertical scroll area
+                        // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
+                        // vertical `ScrollArea` would nest two and break its layout.
+                        app.render_history_trust(ui);
+                        return;
+                    }
+                    // Layout floor: every other tab's body scrolls instead of clipping at the
+                    // 1024x768 minimum window size.
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if active_tab == 1 {
+                                app.render_mesh_workspace(ui, wgpu_render_state.as_ref());
+                            } else if active_tab == 2 {
+                                app.render_case_setup_wizard(ui);
+                            } else if active_tab == 3 {
+                                app.render_run_monitoring(ui);
+                            } else if active_tab == 4 {
+                                app.render_post_processing(ui, wgpu_render_state.as_ref());
+                            } else {
+                                ui.label("This workflow area is built by a later epic.");
+                            }
+                        });
+                });
             });
+            if active_tab == 1 {
+                let (dir, name) = app.project_dir_and_name();
+                app.mesh.render_override_dialog(ctx, &dir, &name);
+            }
         });
 
         if self.show_about {
@@ -690,74 +723,30 @@ impl StokesFoamApp {
     }
 
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8 / TOR-02-8ZWRzWX / TOR-02-O3QQncJ / TOR-02-Yo3vqyT /
-    /// TOR-02-tJ0k0k0 / TOR-02-U0wFzhR: the Mesh Workspace's Loading/Empty/Error/Populated
-    /// states, mirroring `render_geometry_workspace`'s dispatch.
+    /// TOR-02-tJ0k0k0 / TOR-02-U0wFzhR: the Mesh Workspace. The screen's own states are drawn
+    /// by `MeshWorkspace::render_screen`; this adds the 3D viewport (with the selected check's
+    /// failed cells highlighted) above the Populated table, and carries out the actions that
+    /// need the geometry, the real backend, or the OS.
     fn render_mesh_workspace(
         &mut self,
         ui: &mut egui::Ui,
         render_state: Option<&egui_wgpu::RenderState>,
     ) {
-        match self.mesh.state {
-            MeshScreenState::Empty => {
-                if MeshWorkspace::render_empty_state(ui).clicked() {
-                    self.start_mesh_run();
-                }
-                self.mesh.render_core_count_field(ui);
+        if self.mesh.state == MeshScreenState::Populated {
+            if let Some(mesh) = &self.geometry.imported_mesh {
+                self.viewport.set_mesh(mesh);
+                self.viewport
+                    .set_highlight_overlay(mesh, self.mesh.highlight.as_ref().map(|h| &h.mesh));
             }
-            MeshScreenState::Loading => {
-                if !self.mesh.poll_mesh() {
-                    let elapsed = self
-                        .mesh
-                        .mesh_started_at
-                        .map(|t| Instant::now().duration_since(t))
-                        .unwrap_or_default();
-                    if MeshWorkspace::render_loading_state(ui, elapsed) {
-                        self.mesh.cancel_mesh();
-                    }
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(100));
-                }
-            }
-            MeshScreenState::Error => {
-                let banner = self.mesh.error.clone().unwrap_or_else(|| {
-                    ErrorBanner::new("Mesh generation failed.", "Try again.", "Retry")
-                });
-                let response = banner.ui(ui);
-                if response.clicked() {
-                    if banner.action_label == crate::screens::mesh_workspace::VIEW_LOG_LABEL {
-                        self.open_mesh_log();
-                    } else {
-                        self.mesh.error = None;
-                        self.mesh.state = MeshScreenState::Empty;
-                    }
-                }
-            }
-            MeshScreenState::Populated => {
-                if let Some(mesh) = &self.geometry.imported_mesh {
-                    self.viewport.set_mesh(mesh);
-                    let highlighted = self
-                        .mesh
-                        .highlighted_check
-                        .and_then(|i| self.mesh.checks().get(i))
-                        .map(|c| c.failed_cells.clone())
-                        .unwrap_or_default();
-                    self.viewport.set_highlighted_cells(mesh, &highlighted);
-                }
-                self.viewport.ui(ui, render_state);
-                ui.label("Click a failed check below to highlight its cells above.");
-
-                let action = self.mesh.render_populated_state(ui);
-                if let Some(index) = action.row_clicked {
-                    self.mesh.toggle_highlighted_check(index);
-                }
-                if action.apply_fix {
-                    self.start_mesh_run();
-                }
-                if action.override_submitted {
-                    let (dir, name) = self.project_dir_and_name();
-                    let _ = self.mesh.submit_override(&dir, &name);
-                }
-            }
+            self.viewport.ui(ui, render_state);
+            ui.label("Click a failed check below to highlight its cells above.");
+        }
+        let action = self.mesh.render_screen(ui, Instant::now());
+        if action.start_mesh {
+            self.start_mesh_run();
+        }
+        if action.view_log {
+            self.open_mesh_log();
         }
         self.mesh.render_yplus_calculator(ui);
     }
@@ -775,7 +764,7 @@ impl StokesFoamApp {
             }
             CaseSetupScreenState::Error => {
                 ui.colored_label(
-                    egui::Color32::from_rgb(0xC0, 0x40, 0x40),
+                    ui.visuals().error_fg_color,
                     "Could not write the case. Check the project folder is writable and try again.",
                 );
                 if ui.button("Retry").clicked() {
@@ -1034,21 +1023,23 @@ impl StokesFoamApp {
     }
 
     /// TOR-02-8ZWRzWX: opens the log "at the failing stage" — since there is no portable way to
-    /// tell the OS's default text viewer to scroll to a line, this writes out only the slice
-    /// from the failing stage's own marker onward (`meshing::runner::log_from_stage`), so
-    /// opening the file really does start the reader at that stage, not just somewhere in the
-    /// full combined log that happens to mention it.
+    /// tell the OS's default text viewer to scroll to a line, `MeshWorkspace::view_log` writes
+    /// out only the slice from the failing stage's own marker onward
+    /// (`meshing::runner::log_from_stage`), so opening the file really does start the reader
+    /// at that stage. A write or launch failure is shown on the Error state.
     fn open_mesh_log(&mut self) {
-        let log_path = self.mesh.case_dir.join("mesh-run.log");
-        if let Some(outcome) = &self.mesh.last_outcome {
-            let text = match outcome.stage_failed {
-                Some(stage) => meshing::runner::log_from_stage(&outcome.log_text, stage),
-                None => &outcome.log_text,
-            };
-            let _ = std::fs::write(&log_path, text);
-        }
+        let Some(log_path) = self.mesh.view_log() else {
+            return;
+        };
         #[cfg(windows)]
-        let _ = std::process::Command::new("notepad").arg(&log_path).spawn();
+        if let Err(e) = std::process::Command::new("notepad").arg(&log_path).spawn() {
+            self.mesh.log_problem = Some(format!(
+                "Could not open the log in Notepad ({e}). Open {} in a text editor.",
+                log_path.display()
+            ));
+        }
+        #[cfg(not(windows))]
+        let _ = log_path;
     }
 
     fn simulate_wsl2_error_debug(&mut self, _ui: &mut egui::Ui) {

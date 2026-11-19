@@ -1,136 +1,458 @@
-//! Parses `checkMesh`'s mesh-quality summary into per-check pass/fail rows. TOR-02-O3QQncJ /
+//! Parses real OpenFOAM `checkMesh` output (v2406 and OpenFOAM 11 print the same lines for the
+//! checks read here) into the Mesh Check table's per-check pass/fail rows. TOR-02-O3QQncJ /
 //! TOR-02-Yo3vqyT.
 //!
-//! `checkMesh`'s exact text format is documented OpenFOAM behavior, not something confirmed
-//! against a real run in this session — that confirmation is the project's own nightly/weekly
-//! validation gate. This parser recognizes four named checks by a fixed, documented line
-//! pattern (`"<Check name>: <value> (limit <limit>)"`); a real run's checkMesh invocation is
-//! expected to be post-processed into this shape before being handed here (or this parser
-//! extended once validated against real output — see the epic handoff's Known Issues).
+//! Lines recognised (leading whitespace and `*`/`***` warning markers are ignored):
+//!
+//! | Row                 | OK form                                   | Failing form                                                       |
+//! |---------------------|-------------------------------------------|--------------------------------------------------------------------|
+//! | Non-orthogonality   | `Mesh non-orthogonality Max: 65.3 average: 10.2` (always printed)                                               ||
+//! | Skewness            | `Max skewness = 0.53 OK.`                 | `***Max skewness = 5.2, 12 highly skew faces detected which ...`   |
+//! | Aspect ratio        | `Max aspect ratio = 4.1 OK.`              | `***High aspect ratio cells found, Max aspect ratio: 1.2e+03, ...` |
+//! | Min volume          | `Min volume = 1e-05. Max volume = ...`    | `***Zero or negative cell volume detected.  Minimum negative volume: -1e-05, ...` |
+//! | Volume ratio        | `Face volume ratio : minimum: 0.03 average: 0.9` (`-allGeometry` only)                                         ||
+//!
+//! and the final summary, `Mesh OK.` or `Failed N mesh checks.`.
+//!
+//! The measured value is kept exactly as `checkMesh` printed it (`value_text`) so the table
+//! never rounds it. Pass/fail is decided against OpenFOAM's own `checkMesh` thresholds (the
+//! named constants below), not against checkMesh's own `***` markers — e.g. non-orthogonality
+//! above 70 degrees is only a `*` warning to checkMesh, but fails this quality gate.
+//!
+//! Never a silent pass: missing any of the three required rows (non-orthogonality, skewness,
+//! aspect ratio), an unreadable value, or a missing summary line is a `QualityParseError`, and
+//! the screen shows it as an error — zero parsed checks can never be read as "all passed".
+
+/// `primitiveMesh::nonOrthThreshold_` (primitiveMeshCheck.C): faces above 70 degrees are
+/// "severely non-orthogonal" and written to the `nonOrthoFaces` set.
+pub const NON_ORTHOGONALITY_LIMIT_DEG: f64 = 70.0;
+/// `primitiveMesh::skewThreshold_` (primitiveMeshCheck.C): faces above 4 are "highly skew" and
+/// written to the `skewFaces` set.
+pub const SKEWNESS_LIMIT: f64 = 4.0;
+/// `primitiveMesh::aspectThreshold_` (primitiveMeshCheck.C): cells above 1000 are written to
+/// the `highAspectRatioCells` set.
+pub const ASPECT_RATIO_LIMIT: f64 = 1000.0;
+/// `polyMesh::checkVolRatio`'s warning ratio (polyMeshCheck.C): faces between cells whose
+/// volume ratio is below 0.01 are written to the `lowVolRatioFaces` set.
+pub const VOLUME_RATIO_MIN: f64 = 0.01;
+/// `primitiveMesh::checkCellVolumes`: any cell volume at or below zero is an error, written to
+/// the `zeroVolumeCells` set.
+pub const MIN_CELL_VOLUME_EXCLUSIVE: f64 = 0.0;
+
+pub const NON_ORTHOGONALITY: &str = "Non-orthogonality";
+pub const SKEWNESS: &str = "Skewness";
+pub const ASPECT_RATIO: &str = "Aspect ratio";
+pub const VOLUME_RATIO: &str = "Volume ratio";
+pub const MIN_VOLUME: &str = "Min volume";
+/// The row added when `checkMesh` itself reports failed checks but none of the named rows
+/// above failed — so a checkMesh failure this table has no dedicated row for is never shown as
+/// a fully passing mesh.
+pub const OTHER_CHECKMESH_FAILURES: &str = "Other checkMesh checks";
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QualityCheck {
     pub name: String,
+    /// The measured value, parsed from `value_text`.
     pub value: f64,
+    /// The measured value exactly as `checkMesh` printed it — what the table shows.
+    #[serde(default)]
+    pub value_text: String,
+    /// The limit, as shown in the table (e.g. `"max 70"`, `"min 0.01"`, `"> 0"`).
     pub limit: String,
     pub passed: bool,
-    /// Cell indices that failed this specific check — from a real run, `checkMesh -writeSets
-    /// vtk`'s per-criterion sets; fast tests supply these directly via fixture text (see the
-    /// test fixture format below).
+    /// Cell indices that failed this specific check, read from the set `checkMesh` writes for
+    /// it under `constant/polyMesh/sets/` (face sets are mapped to the cells on either side of
+    /// each flagged face). Filled in by the runner after parsing; empty when the check passed.
     pub failed_cells: Vec<usize>,
+    /// Why `failed_cells` could not be read for a failed check (the set file was missing or
+    /// unreadable), shown instead of silently highlighting nothing.
+    #[serde(default)]
+    pub failed_cells_problem: Option<String>,
 }
 
-const NAMED_CHECKS: [&str; 4] = [
-    "Non-orthogonality",
-    "Skewness",
-    "Aspect ratio",
-    "Volume ratio",
-];
+/// Which `constant/polyMesh/sets/` set `checkMesh` writes a check's offending entities to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetKind {
+    Face,
+    Cell,
+}
 
-/// Parses lines shaped `"<Check name>: <value> (limit <limit>) [cells: 1,2,3]"` — one per named
-/// check in `NAMED_CHECKS`. A check whose `value` exceeds its numeric `limit` is marked failed;
-/// `limit` is kept as text because one check's limit is a range ("0.01-1"), not a single number.
-pub fn parse_checkmesh_output(text: &str) -> Vec<QualityCheck> {
-    let mut checks = Vec::new();
-    for line in text.lines() {
-        let Some((name, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim();
-        if !NAMED_CHECKS.contains(&name) {
+/// The set file a named check's failing entities are written to, or `None` for a row with no
+/// set (the "Other checkMesh checks" summary row).
+pub fn set_for_check(name: &str) -> Option<(&'static str, SetKind)> {
+    match name {
+        NON_ORTHOGONALITY => Some(("nonOrthoFaces", SetKind::Face)),
+        SKEWNESS => Some(("skewFaces", SetKind::Face)),
+        ASPECT_RATIO => Some(("highAspectRatioCells", SetKind::Cell)),
+        VOLUME_RATIO => Some(("lowVolRatioFaces", SetKind::Face)),
+        MIN_VOLUME => Some(("zeroVolumeCells", SetKind::Cell)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QualityParseError {
+    /// A required row's line never appeared in the output.
+    MissingCheck(&'static str),
+    /// A recognised line's value could not be read as a finite number.
+    UnreadableValue { check: &'static str, line: String },
+    /// Neither `Mesh OK.` nor `Failed N mesh checks.` appeared — the output was cut short.
+    MissingSummary,
+}
+
+impl std::fmt::Display for QualityParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QualityParseError::MissingCheck(name) => {
+                write!(f, "checkMesh did not report the {name} check")
+            }
+            QualityParseError::UnreadableValue { check, line } => write!(
+                f,
+                "the {check} value in checkMesh line '{}' is not a number",
+                line.trim()
+            ),
+            QualityParseError::MissingSummary => write!(
+                f,
+                "checkMesh output ended before its 'Mesh OK.' / 'Failed N mesh checks.' summary"
+            ),
+        }
+    }
+}
+
+enum Limit {
+    Max(f64),
+    Min(f64),
+    GreaterThan(f64),
+}
+
+impl Limit {
+    fn passes(&self, value: f64) -> bool {
+        match *self {
+            Limit::Max(l) => value <= l,
+            Limit::Min(l) => value >= l,
+            Limit::GreaterThan(l) => value > l,
+        }
+    }
+
+    fn text(&self) -> String {
+        match *self {
+            Limit::Max(l) => format!("max {l}"),
+            Limit::Min(l) => format!("min {l}"),
+            Limit::GreaterThan(l) => format!("> {l}"),
+        }
+    }
+}
+
+/// Reads the number token that follows `key` in `line` (up to whitespace or a comma, with a
+/// sentence-ending `.` stripped). `Some(Err)` when `key` is present but its value isn't a finite
+/// number.
+fn value_after<'a>(line: &'a str, key: &str) -> Option<Result<(f64, &'a str), ()>> {
+    let start = line.find(key)? + key.len();
+    let rest = line[start..].trim_start();
+    let token_end = rest
+        .find(|c: char| c.is_whitespace() || c == ',')
+        .unwrap_or(rest.len());
+    let token = rest[..token_end]
+        .strip_suffix('.')
+        .unwrap_or(&rest[..token_end]);
+    Some(match token.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok((v, token)),
+        _ => Err(()),
+    })
+}
+
+/// Parses a `checkMesh` log (or the combined mesh-run log ending in one) into Mesh Check rows,
+/// in table order: Non-orthogonality, Skewness, Aspect ratio, then Min volume / Volume ratio
+/// when reported. `failed_cells` is left empty — the runner fills it from the set files.
+pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityParseError> {
+    // (name, key, limit) — the first matching key on a line wins. Several keys per row cover
+    // its OK and failing forms.
+    let patterns: [(&'static str, &str, Limit); 7] = [
+        (
+            NON_ORTHOGONALITY,
+            "Mesh non-orthogonality Max:",
+            Limit::Max(NON_ORTHOGONALITY_LIMIT_DEG),
+        ),
+        (SKEWNESS, "Max skewness =", Limit::Max(SKEWNESS_LIMIT)),
+        (
+            ASPECT_RATIO,
+            "Max aspect ratio =",
+            Limit::Max(ASPECT_RATIO_LIMIT),
+        ),
+        (
+            ASPECT_RATIO,
+            "Max aspect ratio:",
+            Limit::Max(ASPECT_RATIO_LIMIT),
+        ),
+        (
+            MIN_VOLUME,
+            "Min volume =",
+            Limit::GreaterThan(MIN_CELL_VOLUME_EXCLUSIVE),
+        ),
+        (
+            MIN_VOLUME,
+            "Minimum negative volume:",
+            Limit::GreaterThan(MIN_CELL_VOLUME_EXCLUSIVE),
+        ),
+        (
+            VOLUME_RATIO,
+            "Face volume ratio : minimum:",
+            Limit::Min(VOLUME_RATIO_MIN),
+        ),
+    ];
+
+    let mut found: Vec<QualityCheck> = Vec::new();
+    let mut summary_failed: Option<u32> = None;
+    let mut summary_seen = false;
+
+    // Only the last checkMesh run in the text counts (the combined log could, in principle,
+    // hold an earlier one).
+    let start = text.rfind("Checking geometry...").unwrap_or(0);
+    for line in text[start..].lines() {
+        let trimmed = line.trim().trim_start_matches('*').trim();
+        if trimmed == "Mesh OK." {
+            summary_seen = true;
+            summary_failed = Some(0);
             continue;
         }
-        let rest = rest.trim();
-        let Some((value_part, after_value)) = rest.split_once('(') else {
-            continue;
-        };
-        let Ok(value) = value_part.trim().parse::<f64>() else {
-            continue;
-        };
-        let Some(limit_part) = after_value.strip_prefix("limit ") else {
-            continue;
-        };
-        let Some((limit_text, after_limit)) = limit_part.split_once(')') else {
-            continue;
-        };
-        let limit_text = limit_text.trim().to_string();
+        if let Some(rest) = trimmed.strip_prefix("Failed ") {
+            if let Some(n) = rest
+                .strip_suffix(" mesh checks.")
+                .or_else(|| rest.strip_suffix(" mesh check."))
+            {
+                if let Ok(n) = n.trim().parse::<u32>() {
+                    summary_seen = true;
+                    summary_failed = Some(n);
+                    continue;
+                }
+            }
+        }
+        for (name, key, limit) in &patterns {
+            let Some(parsed) = value_after(trimmed, key) else {
+                continue;
+            };
+            let (value, value_text) = parsed.map_err(|()| QualityParseError::UnreadableValue {
+                check: name,
+                line: line.to_string(),
+            })?;
+            found.retain(|c| c.name != *name);
+            found.push(QualityCheck {
+                name: name.to_string(),
+                value,
+                value_text: value_text.to_string(),
+                limit: limit.text(),
+                passed: limit.passes(value),
+                failed_cells: Vec::new(),
+                failed_cells_problem: None,
+            });
+            break;
+        }
+    }
 
-        let passed = exceeds_limit(value, &limit_text)
-            .map(|exceeds| !exceeds)
-            .unwrap_or(true);
+    let order = [
+        NON_ORTHOGONALITY,
+        SKEWNESS,
+        ASPECT_RATIO,
+        MIN_VOLUME,
+        VOLUME_RATIO,
+    ];
+    for required in [NON_ORTHOGONALITY, SKEWNESS, ASPECT_RATIO] {
+        if !found.iter().any(|c| c.name == required) {
+            return Err(QualityParseError::MissingCheck(required));
+        }
+    }
+    if !summary_seen {
+        return Err(QualityParseError::MissingSummary);
+    }
+    found.sort_by_key(|c| order.iter().position(|n| *n == c.name));
 
-        let failed_cells = after_limit
-            .trim()
-            .strip_prefix("[cells:")
-            .and_then(|s| s.strip_suffix(']'))
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|n| n.trim().parse::<usize>().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        checks.push(QualityCheck {
-            name: name.to_string(),
-            value,
-            limit: limit_text,
-            passed,
-            failed_cells,
+    let failed_count = summary_failed.unwrap_or(0);
+    if failed_count > 0 && found.iter().all(|c| c.passed) {
+        found.push(QualityCheck {
+            name: OTHER_CHECKMESH_FAILURES.to_string(),
+            value: failed_count as f64,
+            value_text: format!("{failed_count} failed"),
+            limit: "0 failed".to_string(),
+            passed: false,
+            failed_cells: Vec::new(),
+            failed_cells_problem: None,
         });
     }
-    checks
+    Ok(found)
 }
 
-/// A single-number limit ("70") fails when `value` exceeds it; a range ("0.01-1") fails when
-/// `value` falls outside it. Returns `None` for text this function doesn't understand (treated
-/// as passed, since an unrecognized limit can't be enforced).
-fn exceeds_limit(value: f64, limit_text: &str) -> Option<bool> {
-    if let Some((low, high)) = limit_text.split_once('-') {
-        let low: f64 = low.trim().parse().ok()?;
-        let high: f64 = high.trim().parse().ok()?;
-        Some(value < low || value > high)
-    } else {
-        let limit: f64 = limit_text.trim().parse().ok()?;
-        Some(value > limit)
+/// Reads an OpenFOAM ascii label list (a `cellSet`/`faceSet`, `owner`, or `neighbour` file):
+/// the FoamFile header and `//`/`/* */` comments are skipped, then either the multi-line
+/// `N\n(\n a\n b\n)` layout or the one-line `N(a b)` layout OpenFOAM uses for short lists is
+/// read. Errors (rather than guessing) when the count does not match the entries.
+pub fn parse_label_list(text: &str) -> Result<Vec<usize>, String> {
+    let without_block_comments = {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(i) = rest.find("/*") {
+            out.push_str(&rest[..i]);
+            match rest[i..].find("*/") {
+                Some(j) => rest = &rest[i + j + 2..],
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    let cleaned: String = without_block_comments
+        .lines()
+        .map(|l| l.find("//").map(|i| &l[..i]).unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Skip the FoamFile { ... } header dictionary.
+    let body = match cleaned.find("FoamFile") {
+        Some(i) => {
+            let after = &cleaned[i..];
+            let close = after
+                .find('}')
+                .ok_or_else(|| "the FoamFile header is not closed".to_string())?;
+            &after[close + 1..]
+        }
+        None => cleaned.as_str(),
+    };
+    let body = body.trim_start();
+    let count_end = body
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| "the list has no '(' after its count".to_string())?;
+    let count: usize = body[..count_end]
+        .parse()
+        .map_err(|_| "the list does not start with an entry count".to_string())?;
+    let after_count = body[count_end..].trim_start();
+    let inner = after_count
+        .strip_prefix('(')
+        .ok_or_else(|| "the list has no '(' after its count".to_string())?;
+    let close = inner
+        .find(')')
+        .ok_or_else(|| "the list is not closed with ')' (file still being written?)".to_string())?;
+    let values: Vec<usize> = inner[..close]
+        .split_whitespace()
+        .map(|t| {
+            t.parse::<usize>()
+                .map_err(|_| format!("'{t}' is not a cell/face index"))
+        })
+        .collect::<Result<_, _>>()?;
+    if values.len() != count {
+        return Err(format!(
+            "the list declares {count} entries but holds {}",
+            values.len()
+        ));
     }
+    Ok(values)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stub_backend::fixtures::{CHECKMESH_FAIL_3, CHECKMESH_PASS};
 
-    /// TOR-02-O3QQncJ: a fixture shaped like the wireframe's own example numbers produces
-    /// exactly 4 rows, the first three marked failed and the fourth passed.
+    /// TOR-02-O3QQncJ: the real-format failing golden fixture produces one row per check with
+    /// the exact value checkMesh printed and OpenFOAM's own limit, and each value above its limit
+    /// is marked failed.
     #[test]
-    fn test_parse_checkmesh_output_matches_wireframe_example() {
-        let text = "\
-Non-orthogonality: 82.4 (limit 70)
-Skewness: 5.1 (limit 4)
-Aspect ratio: 61 (limit 50)
-Volume ratio: 0.03 (limit 0.01-1)
-";
-        let checks = parse_checkmesh_output(text);
-        assert_eq!(checks.len(), 4);
-        assert_eq!(checks[0].name, "Non-orthogonality");
-        assert_eq!(checks[0].value, 82.4);
-        assert!(!checks[0].passed);
-        assert!(!checks[1].passed);
-        assert!(!checks[2].passed);
-        assert!(checks[3].passed, "0.03 is within 0.01-1, should pass");
+    fn test_parse_real_checkmesh_failing_output() {
+        let checks = parse_checkmesh_output(CHECKMESH_FAIL_3).unwrap();
+        let rows: Vec<(&str, &str, &str, bool)> = checks
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.value_text.as_str(),
+                    c.limit.as_str(),
+                    c.passed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("Non-orthogonality", "82.4", "max 70", false),
+                ("Skewness", "5.1", "max 4", false),
+                ("Aspect ratio", "1.2e+03", "max 1000", false),
+                ("Min volume", "1", "> 0", true),
+                ("Volume ratio", "0.03", "min 0.01", true),
+            ]
+        );
+        assert_eq!(checks[2].value, 1200.0);
     }
 
-    /// TOR-02-Yo3vqyT: a check's `[cells: ...]` suffix becomes exactly its `failed_cells`, with
-    /// no bleed between checks.
+    /// TOR-02-O3QQncJ: the passing golden fixture parses to all-pass rows with exact values.
     #[test]
-    fn test_parse_checkmesh_output_extracts_failed_cells_per_check() {
-        let text = "\
-Non-orthogonality: 82.4 (limit 70) [cells: 10,11,12]
-Skewness: 5.1 (limit 4) [cells: 20,21]
-Aspect ratio: 61 (limit 50) [cells: 30]
-";
-        let checks = parse_checkmesh_output(text);
-        assert_eq!(checks[0].failed_cells, vec![10, 11, 12]);
-        assert_eq!(checks[1].failed_cells, vec![20, 21]);
-        assert_eq!(checks[2].failed_cells, vec![30]);
+    fn test_parse_real_checkmesh_passing_output() {
+        let checks = parse_checkmesh_output(CHECKMESH_PASS).unwrap();
+        assert_eq!(checks.len(), 5);
+        assert!(checks.iter().all(|c| c.passed));
+        assert_eq!(checks[1].value_text, "1.2e-16");
+    }
+
+    /// Negative cell volumes are read from checkMesh's own error line and fail the Min volume
+    /// row.
+    #[test]
+    fn test_negative_volume_line_fails_min_volume() {
+        let text = "Checking geometry...\n    Mesh non-orthogonality Max: 10 average: 2\n    Max skewness = 0.5 OK.\n    Max aspect ratio = 3 OK.\n ***Zero or negative cell volume detected.  Minimum negative volume: -1e-05, Number of negative volume cells: 3\n  <<Writing 3 zero volume cells to set zeroVolumeCells\n\nFailed 1 mesh checks.\n";
+        let checks = parse_checkmesh_output(text).unwrap();
+        let min_volume = checks.iter().find(|c| c.name == MIN_VOLUME).unwrap();
+        assert_eq!(min_volume.value_text, "-1e-05");
+        assert!(!min_volume.passed);
+    }
+
+    /// H1: zero parsed checks is an error, never an all-pass empty table.
+    #[test]
+    fn test_empty_or_unrelated_output_is_an_error_not_a_pass() {
+        assert_eq!(
+            parse_checkmesh_output(""),
+            Err(QualityParseError::MissingCheck(NON_ORTHOGONALITY))
+        );
+        assert!(parse_checkmesh_output("blockMesh finished\nEnd\n").is_err());
+    }
+
+    /// H1: an unreadable value is an error naming the check, not a silent pass.
+    #[test]
+    fn test_unreadable_value_is_an_error() {
+        let text = CHECKMESH_PASS.replace("Max skewness = 1.2e-16 OK.", "Max skewness = nan OK.");
+        assert_eq!(
+            parse_checkmesh_output(&text),
+            Err(QualityParseError::UnreadableValue {
+                check: SKEWNESS,
+                line: "    Max skewness = nan OK.".to_string()
+            })
+        );
+    }
+
+    /// H1: output cut short before checkMesh's summary is an error.
+    #[test]
+    fn test_missing_summary_is_an_error() {
+        let text = CHECKMESH_PASS.replace("Mesh OK.", "");
+        assert_eq!(
+            parse_checkmesh_output(&text),
+            Err(QualityParseError::MissingSummary)
+        );
+    }
+
+    /// A checkMesh failure with no dedicated row still fails the table.
+    #[test]
+    fn test_checkmesh_failure_without_named_row_adds_failing_row() {
+        let text = CHECKMESH_PASS.replace("Mesh OK.", "Failed 1 mesh checks.");
+        let checks = parse_checkmesh_output(&text).unwrap();
+        let last = checks.last().unwrap();
+        assert_eq!(last.name, OTHER_CHECKMESH_FAILURES);
+        assert!(!last.passed);
+    }
+
+    #[test]
+    fn test_parse_label_list_both_layouts() {
+        let multi = "FoamFile\n{\n    class faceSet;\n}\n// comment\n3\n(\n4\n7\n9\n)\n";
+        assert_eq!(parse_label_list(multi).unwrap(), vec![4, 7, 9]);
+        let inline = "/* banner */\nFoamFile\n{\n    class labelList;\n}\n2(1 5)\n";
+        assert_eq!(parse_label_list(inline).unwrap(), vec![1, 5]);
+        assert!(parse_label_list("FoamFile\n{\n}\n3\n(\n1\n2\n)\n").is_err());
+        assert!(parse_label_list("FoamFile\n{\n}\n3\n(\n1\n2\n").is_err());
     }
 }

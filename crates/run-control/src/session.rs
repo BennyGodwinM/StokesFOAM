@@ -13,15 +13,6 @@ use crate::residual::{is_converged, ResidualAccumulator, ResidualSample};
 use std::path::{Path, PathBuf};
 use wsl2_bridge::{Backend, BackendError};
 
-/// Defense in depth for a case/sweep path that ultimately reaches `wsl.exe` as an argument: even
-/// though `Backend::start` passes it via a separate `.arg()` call (never a concatenated shell
-/// string), WSL's own command invocation can run through the distribution's default shell —
-/// reject a path containing characters that shell could reinterpret.
-fn contains_shell_metacharacters(s: &str) -> bool {
-    // Backslash is excluded: it's the normal Windows path separator in `case_dir`'s string form.
-    s.contains([';', '&', '|', '$', '`', '"', '\'', '<', '>', '\n'])
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
     Running,
@@ -56,6 +47,8 @@ pub struct RunSession {
     backend: Box<dyn Backend + Send>,
     distribution: String,
     case_dir: PathBuf,
+    /// `case_dir` as the WSL2 path passed to every program's `-case` argument.
+    case_dir_arg: String,
     num_cores: u32,
     stage: Stage,
     accumulator: ResidualAccumulator,
@@ -85,8 +78,10 @@ impl RunSession {
         num_cores: u32,
     ) -> Result<Self, BackendError> {
         let num_cores = num_cores.max(1);
+        // Defense in depth (shared with `meshing::runner` via `wsl2_bridge`): a case path
+        // carrying shell metacharacters is refused before anything starts.
         let case_dir_arg = case_dir.to_string_lossy().into_owned();
-        if contains_shell_metacharacters(&case_dir_arg) {
+        if wsl2_bridge::contains_shell_metacharacters(&case_dir_arg) {
             return Err(BackendError::ProcessError(format!(
                 "case path '{case_dir_arg}' contains characters that are not safe to pass to the \
                  WSL2 distribution; rename the project folder and try again."
@@ -116,6 +111,7 @@ impl RunSession {
             backend,
             distribution: distribution.to_string(),
             case_dir: case_dir.to_path_buf(),
+            case_dir_arg,
             num_cores,
             stage,
             accumulator: ResidualAccumulator::default(),
@@ -200,7 +196,7 @@ impl RunSession {
         }
         match self.backend.try_wait() {
             Some(Ok(0)) => {
-                let case_dir_arg = self.case_dir.to_string_lossy().into_owned();
+                let case_dir_arg = self.case_dir_arg.clone();
                 self.log_text.push_str(&format!(
                     "Running simpleFoam in parallel on {} processes\n",
                     self.num_cores
@@ -291,7 +287,7 @@ impl RunSession {
                     return RunEvent::Failed(format!("solver exited with code {code}"));
                 }
                 if self.num_cores > 1 {
-                    let case_dir_arg = self.case_dir.to_string_lossy().into_owned();
+                    let case_dir_arg = self.case_dir_arg.clone();
                     let start_result = self.backend.start(
                         &self.distribution,
                         "reconstructPar",

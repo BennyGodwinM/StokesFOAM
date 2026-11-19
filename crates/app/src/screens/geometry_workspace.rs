@@ -662,7 +662,7 @@ impl GeometryWorkspace {
         );
         let is_invalid = self.new_project_name_error.is_some();
         if let Some(err) = &self.new_project_name_error {
-            ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), err);
+            ui.colored_label(ui.visuals().error_fg_color, err);
         }
         if is_invalid && self.new_project_focus_name_field {
             name_field.request_focus();
@@ -757,7 +757,7 @@ impl GeometryWorkspace {
                 self.wrap_focus_resolution_field = false;
             }
             if let Some(err) = &self.wrap_resolution_error {
-                ui.colored_label(egui::Color32::from_rgb(0xC0, 0x40, 0x40), err);
+                ui.colored_label(ui.visuals().error_fg_color, err);
             }
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
