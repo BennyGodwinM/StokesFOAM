@@ -16,9 +16,9 @@ use crate::widgets::error_banner::ErrorBanner;
 use geometry::mesh::TriangleMesh;
 use post_processing::case_loader::{self, CaseLoadError, LoadedCase};
 use post_processing::cut_plane::{self, CutPlane};
-use post_processing::derived_fields;
+use post_processing::derived_fields::{self, DerivedFields, WallFaceSample};
 use post_processing::field_reader::ResultFields;
-use post_processing::forces_reader::{self, PatchForces};
+use post_processing::forces_reader::{ForceBreakdown, ForceBreakdownState};
 use post_processing::poly_mesh::PolyMesh;
 use post_processing::report::{self, ReportContent};
 use run_control::history::{RunHistory, RunStatusRecord};
@@ -43,6 +43,27 @@ pub const SAMPLING_NOTE: &str = "Point values are reconstructed linearly at the 
      cell whose centre is nearest it: the cell value plus its gradient times the offset.";
 /// UX Baseline "Progress feedback": a load lasting this long offers Cancel.
 pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
+/// Re-reads the case from disk (fields, derived fields, forces output) — the next action every
+/// "unavailable" message on the Populated state names.
+pub const RELOAD_LABEL: &str = "Reload Results";
+/// TOR-05-qfryvEN: the derived-field selector's label.
+pub const FIELD_SELECTOR_LABEL: &str = "Field";
+/// TOR-05-2qbyXRx: the Force Breakdown table's (collapsible) caption — clicking it opens the
+/// table.
+pub const FORCE_BREAKDOWN_TITLE: &str = "Force Breakdown";
+/// TOR-05-2qbyXRx: the table's column headers.
+pub const FORCE_TABLE_HEADERS: [&str; 6] = [
+    "Patch",
+    "Quantity",
+    "Part",
+    "x-component",
+    "y-component",
+    "z-component",
+];
+/// UX Baseline "Screen states": the Force Breakdown's Empty state.
+pub const FORCE_EMPTY_TEXT: &str = "No wall patches in this case: the Force Breakdown lists \
+     forces on wall patches only. Assign the Wall role to a patch in Case Setup, re-write and \
+     re-run the case, then click Reload Results.";
 
 /// TOR-05-qfryvEN: the five derived fields the field selector lists, on top of the raw fields
 /// jNF7Dy7 already reads.
@@ -74,8 +95,18 @@ impl DerivedField {
         }
     }
 
-    /// Cell-based fields are shown at the picked point; wall-based fields are shown per wall
-    /// face (no cut-plane pick needed).
+    /// The unit each derived field is displayed in (kinematic: per unit density).
+    pub fn unit(&self) -> &'static str {
+        match self {
+            DerivedField::TotalPressure | DerivedField::WallShearStress => "m²/s²",
+            DerivedField::Vorticity => "1/s",
+            DerivedField::QCriterion => "1/s²",
+            DerivedField::YPlus => "",
+        }
+    }
+
+    /// Cell-based fields are read at the cell nearest the picked point; wall-based fields at
+    /// the wall face nearest it.
     fn is_wall_based(&self) -> bool {
         matches!(self, DerivedField::WallShearStress | DerivedField::YPlus)
     }
@@ -149,6 +180,21 @@ struct LoadJob {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PopulatedAction {
     pub export_report: bool,
+    /// "Reload Results" was clicked: re-read the case (the caller has the clock for `retry`).
+    pub reload: bool,
+}
+
+/// Everything the Populated state draws that costs more than O(1) to derive — rebuilt only
+/// when an input changes (`refresh_view`), never per frame (UX Baseline "Responsiveness
+/// budget").
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ViewCache {
+    /// (raw field name, display name) for the "Colour by" selector.
+    field_choices: Vec<(String, String)>,
+    summary_lines: Vec<String>,
+    legend: Option<String>,
+    point_readout: Option<String>,
+    selected_value_text: Option<String>,
 }
 
 pub struct PostProcessing {
@@ -182,6 +228,19 @@ pub struct PostProcessing {
     /// parses to a positive value; wall shear stress and y+ then show a named unavailable
     /// message (`selected_field_value_text`), never a silent default.
     pub nu: Option<f64>,
+    /// TOR-05-qfryvEN: every derived field, computed once by the background loader.
+    pub derived: Option<DerivedFields>,
+    /// TOR-05-2qbyXRx: the Force Breakdown, read once by the background loader (again on
+    /// Retry / Reload Results).
+    pub forces: Option<ForceBreakdownState>,
+    /// `derived_fields::resolved_axes` of the loaded mesh, for point reconstruction.
+    resolved_axes: [bool; 3],
+    /// The loaded mesh's bounding box.
+    bounds: Option<([f64; 3], [f64; 3])>,
+    view: ViewCache,
+    /// How many times `view` has been rebuilt — a frame with no input change must not rebuild
+    /// it (tests assert this; no timing involved).
+    pub view_refreshes: usize,
     /// The viewport needs the (re)coloured mesh surface (`take_mesh_update`).
     mesh_dirty: bool,
     /// Where the viewport was drawn on the last frame.
@@ -217,6 +276,12 @@ impl Default for PostProcessing {
             selected_field: DerivedField::TotalPressure,
             color_field: "p".to_string(),
             nu: None,
+            derived: None,
+            forces: None,
+            resolved_axes: [false; 3],
+            bounds: None,
+            view: ViewCache::default(),
+            view_refreshes: 0,
             mesh_dirty: false,
             viewport_rect: None,
             report_status: None,
@@ -294,10 +359,6 @@ fn format_vector(v: [f64; 3]) -> String {
     )
 }
 
-fn format_vec3(v: [f64; 3]) -> String {
-    format!("({:.3}, {:.3}, {:.3})", v[0], v[1], v[2])
-}
-
 /// The order fields are listed in: pressure first, then velocity, then turbulence.
 const DISPLAY_ORDER: [&str; 4] = ["p", "U", "k", "epsilon"];
 
@@ -346,12 +407,38 @@ impl PostProcessing {
         self.time_name.clear();
         self.solver = Err("no case is open".to_string());
         self.nu = None;
+        self.derived = None;
+        self.forces = None;
+        self.resolved_axes = [false; 3];
+        self.bounds = None;
         self.cut_plane = None;
         self.picked_point = None;
         self.pick_message = None;
         self.report_status = None;
         self.report_banner = None;
         self.error = None;
+        self.refresh_view();
+    }
+
+    /// Rebuilds `view` from the current inputs. Called by every mutator that changes what the
+    /// Populated state shows (load, colour field, cut plane, pick, field selection) — never
+    /// from a plain redraw.
+    fn refresh_view(&mut self) {
+        self.view = ViewCache {
+            field_choices: self
+                .field_names()
+                .into_iter()
+                .map(|n| {
+                    let shown = self.display_name(&n);
+                    (n, shown)
+                })
+                .collect(),
+            summary_lines: self.field_summary_lines(),
+            legend: self.color_legend(),
+            point_readout: self.point_readout(),
+            selected_value_text: self.selected_field_value_text(),
+        };
+        self.view_refreshes += 1;
     }
 
     fn cancel_job(&mut self) {
@@ -473,17 +560,22 @@ impl PostProcessing {
                     loaded.poly_mesh.cell_centers.len(),
                     loaded.time_name
                 );
+                self.resolved_axes = derived_fields::resolved_axes(&loaded.poly_mesh);
+                self.bounds = cut_plane::bounds(&loaded.poly_mesh.points);
                 self.poly_mesh = Some(loaded.poly_mesh);
                 self.fields = Some(loaded.fields);
                 self.time_name = loaded.time_name;
                 self.nu = loaded.nu;
                 self.solver = loaded.solver;
+                self.derived = Some(loaded.derived);
+                self.forces = Some(loaded.forces);
                 if !self.field_names().contains(&self.color_field) {
                     self.color_field = "p".to_string();
                 }
                 self.mesh_dirty = true;
                 self.error = None;
                 self.state = ScreenState::Populated;
+                self.refresh_view();
             }
             Err(e) => {
                 tracing::warn!("post-processing: case could not be loaded: {e:?}");
@@ -646,7 +738,7 @@ impl PostProcessing {
 
     /// The bounding box of the mesh's points.
     fn mesh_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
-        cut_plane::bounds(&self.poly_mesh.as_ref()?.points)
+        self.bounds
     }
 
     /// TOR-05-z7SkUGs: a plane normal to z through the mesh's own bounding-box centre.
@@ -661,6 +753,7 @@ impl PostProcessing {
         ]));
         self.picked_point = None;
         self.pick_message = None;
+        self.refresh_view();
     }
 
     /// The cut plane's description, e.g. `z = 0.5 m` (OpenFOAM meshes are in metres).
@@ -696,6 +789,7 @@ impl PostProcessing {
                 );
             }
         }
+        self.refresh_view();
     }
 
     /// Keyboard & focus: picks the cut plane's centre (the "Pick at Plane Centre" button, and
@@ -707,6 +801,7 @@ impl PostProcessing {
         };
         self.picked_point = Some(cut_plane::plane_centre(plane, bounds));
         self.pick_message = None;
+        self.refresh_view();
     }
 
     /// TOR-05-z7SkUGs: every raw field's value at the picked point, reconstructed linearly
@@ -725,18 +820,21 @@ impl PostProcessing {
             .into_iter()
             .map(|name| {
                 let unit = fields.unit(&name).to_string();
+                let resolved = self.resolved_axes;
                 let text = if let Some(values) = fields.scalar_values(&name, n) {
-                    derived_fields::reconstruct_scalar_at(point, cell, mesh, &values)
+                    derived_fields::reconstruct_scalar_at(point, cell, mesh, resolved, &values)
                         .map(format_number)
+                        .map_err(|e| e.to_string())
+                } else if let Some(values) = fields.vector_values(&name, n) {
+                    derived_fields::reconstruct_vector_at(point, cell, mesh, resolved, &values)
+                        .map(format_vector)
+                        .map_err(|e| e.to_string())
                 } else {
-                    fields.vector_values(&name, n).and_then(|values| {
-                        derived_fields::reconstruct_vector_at(point, cell, mesh, &values)
-                            .map(format_vector)
-                    })
+                    Err(format!("{name} has no per-cell values"))
                 };
                 let text = match text {
-                    Some(t) => with_unit(t, &unit),
-                    None => "unavailable".to_string(),
+                    Ok(t) => with_unit(t, &unit),
+                    Err(reason) => format!("unavailable ({reason})"),
                 };
                 (name, text)
             })
@@ -872,97 +970,107 @@ impl PostProcessing {
         result
     }
 
-    /// TOR-05-qfryvEN: the cell-based derived fields' per-cell value, in cell order. `None` for
-    /// the wall-based fields (`is_wall_based`) or when a required raw field is missing.
-    pub fn derived_cell_values(&self, field: DerivedField) -> Option<Vec<f64>> {
-        let poly_mesh = self.poly_mesh.as_ref()?;
-        let fields = self.fields.as_ref()?;
-        let n = poly_mesh.cell_centers.len();
-        let u = fields.vector_values("U", n)?;
-        match field {
-            DerivedField::TotalPressure => {
-                let p = fields.scalar_values("p", n)?;
-                Some(
-                    (0..n)
-                        .map(|i| derived_fields::total_pressure(p[i], u[i]))
-                        .collect(),
-                )
+    /// TOR-05-qfryvEN: a cell-based derived field's per-cell values, in cell order, as the
+    /// background loader computed them — or the message naming why it is unavailable.
+    pub fn derived_cell_values(&self, field: DerivedField) -> Result<&[f64], String> {
+        let derived = self
+            .derived
+            .as_ref()
+            .ok_or_else(|| "no case is loaded".to_string())?;
+        let values = match field {
+            DerivedField::TotalPressure => &derived.total_pressure,
+            DerivedField::Vorticity => &derived.vorticity,
+            DerivedField::QCriterion => &derived.q_criterion,
+            DerivedField::WallShearStress | DerivedField::YPlus => {
+                return Err(format!("{} is a wall-face field", field.label()))
             }
-            DerivedField::Vorticity => Some(
-                (0..n)
-                    .map(|i| {
-                        derived_fields::vorticity_magnitude(derived_fields::velocity_jacobian(
-                            i, poly_mesh, &u,
-                        ))
-                    })
-                    .collect(),
-            ),
-            DerivedField::QCriterion => Some(
-                (0..n)
-                    .map(|i| {
-                        derived_fields::q_criterion(derived_fields::velocity_jacobian(
-                            i, poly_mesh, &u,
-                        ))
-                    })
-                    .collect(),
-            ),
-            DerivedField::WallShearStress | DerivedField::YPlus => None,
-        }
+        };
+        values.as_deref().map_err(Clone::clone)
     }
 
-    /// TOR-05-qfryvEN: the wall-based derived fields' per-wall-face value, across every wall
-    /// patch's faces in patch order. `None` for the cell-based fields, or when `nu` or `U` is
-    /// unavailable.
-    pub fn derived_wall_face_values(&self, field: DerivedField) -> Option<Vec<f64>> {
+    /// TOR-05-qfryvEN: the wall-based derived fields' per-wall-face samples (every wall
+    /// patch's faces, patches in name order), as the background loader computed them.
+    pub fn derived_wall_samples(&self) -> Result<&[WallFaceSample], String> {
+        let derived = self
+            .derived
+            .as_ref()
+            .ok_or_else(|| "no case is loaded".to_string())?;
+        derived.wall.as_deref().map_err(Clone::clone)
+    }
+
+    /// TOR-05-qfryvEN: one wall-based field's value per wall face, in `derived_wall_samples`
+    /// order.
+    pub fn derived_wall_face_values(&self, field: DerivedField) -> Result<Vec<f64>, String> {
         if !field.is_wall_based() {
-            return None;
+            return Err(format!("{} is a cell field", field.label()));
         }
-        let poly_mesh = self.poly_mesh.as_ref()?;
-        let nu = self.nu?;
-        let u = self
-            .fields
-            .as_ref()?
-            .vector_values("U", poly_mesh.cell_centers.len())?;
-        poly_mesh
-            .wall_faces
-            .values()
-            .flatten()
-            .map(|wf| {
-                // The loader validated every owner index against the cell count; an
-                // out-of-range one is still refused rather than skipped.
-                let u_cell = *u.get(wf.owner_cell)?;
-                let sample = derived_fields::wall_shear_and_y_plus(u_cell, wf, nu);
-                Some(match field {
-                    DerivedField::WallShearStress => sample.tau_w,
-                    _ => sample.y_plus,
-                })
+        Ok(self
+            .derived_wall_samples()?
+            .iter()
+            .map(|s| match field {
+                DerivedField::WallShearStress => s.tau_w,
+                _ => s.y_plus,
             })
-            .collect()
+            .collect())
     }
 
-    /// The currently-selected field's value at the picked point's nearest cell (cell-based
-    /// fields) or its first wall face (wall-based fields) — the field selector's live readout.
-    /// For a wall-based field with no valid `nu`, this is a named "unavailable" message rather
-    /// than a silent gap (reviewer follow-up on TOR-05-qfryvEN).
+    /// TOR-05-qfryvEN: the field selector's readout — the selected field at the cell nearest
+    /// the picked point (cell-based fields) or at the wall face nearest it (wall-based
+    /// fields), with its units and which cell/face it is. Without a pick it says how to make
+    /// one; an unavailable field shows its named reason and next action, never a gap.
     pub fn selected_field_value_text(&self) -> Option<String> {
-        if self.selected_field.is_wall_based() {
-            if self.nu.is_none() {
+        self.derived.as_ref()?;
+        let field = self.selected_field;
+        let label = field.label();
+        let with_field_unit = |v: f64| with_unit(format_significant(v), field.unit());
+        if field.is_wall_based() {
+            let samples = match self.derived_wall_samples() {
+                Ok(samples) => samples,
+                Err(reason) => return Some(format!("{label} {reason}")),
+            };
+            let Some(point) = self.picked_point else {
                 return Some(format!(
-                    "{} unavailable: no valid kinematic viscosity (nu > 0) found in \
-                     constant/transportProperties or constant/physicalProperties.",
-                    self.selected_field.label()
+                    "{label}: Add Cut Plane, then click a point to read it at the nearest wall \
+                     face."
                 ));
-            }
-            let values = self.derived_wall_face_values(self.selected_field)?;
-            let value = values.first()?;
-            return Some(format!("{} = {value:.4}", self.selected_field.label()));
+            };
+            let Some(sample) = samples.iter().min_by(|a, b| {
+                distance_sq(a.centre, point).total_cmp(&distance_sq(b.centre, point))
+            }) else {
+                return Some(format!(
+                    "{label} unavailable: the case has no wall faces. Assign the Wall role to a \
+                     patch in Case Setup, re-write and re-run the case."
+                ));
+            };
+            let value = match field {
+                DerivedField::WallShearStress => sample.tau_w,
+                _ => sample.y_plus,
+            };
+            return Some(format!(
+                "{label} = {} at wall face {} of patch '{}', centre {} m (the wall face nearest \
+                 the picked point)",
+                with_field_unit(value),
+                sample.index_in_patch,
+                sample.patch,
+                format_vector(sample.centre)
+            ));
         }
-        let point = self.picked_point?;
+        let values = match self.derived_cell_values(field) {
+            Ok(values) => values,
+            Err(reason) => return Some(format!("{label} {reason}")),
+        };
+        let Some(point) = self.picked_point else {
+            return Some(format!(
+                "{label}: Add Cut Plane, then click a point to read it in the nearest cell."
+            ));
+        };
         let poly_mesh = self.poly_mesh.as_ref()?;
         let cell = cut_plane::nearest_cell(point, &poly_mesh.cell_centers)?;
-        let values = self.derived_cell_values(self.selected_field)?;
-        let value = values.get(cell)?;
-        Some(format!("{} = {value:.4}", self.selected_field.label()))
+        let value = *values.get(cell)?;
+        Some(format!(
+            "{label} = {} in cell {cell} (the cell nearest the picked point)",
+            with_field_unit(value)
+        ))
     }
 
     /// Every wall-patch name this case declares (`type wall;` in `constant/polyMesh/boundary`).
@@ -973,19 +1081,55 @@ impl PostProcessing {
             .unwrap_or_default()
     }
 
-    /// TOR-05-2qbyXRx: the Force Breakdown table rows — every wall patch, plus "Total". `None`
-    /// when the case has no wall patches at all (nothing to show); `Some(Err(message))` names
-    /// which patch's forces output is missing rather than leaving the table silently empty.
-    pub fn force_breakdown(&self) -> Option<Result<Vec<PatchForces>, String>> {
-        let wall_patches = self.wall_patch_names();
-        if wall_patches.is_empty() {
-            return None;
-        }
-        Some(forces_reader::read_all_patch_forces(
-            &self.case_dir,
-            &wall_patches,
-        ))
+    /// TOR-05-2qbyXRx: the Force Breakdown as the background loader read it — `None` only
+    /// when no case is loaded.
+    pub fn force_breakdown(&self) -> Option<&ForceBreakdownState> {
+        self.forces.as_ref()
     }
+}
+
+fn distance_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// A value to 6 significant figures (relative rounding under 5e-6), trailing zeros trimmed —
+/// scientific notation outside 1e-3..1e6 so small values keep their precision. Parses back
+/// with `str::parse::<f64>`.
+pub fn format_significant(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return if v == 0.0 {
+            "0".to_string()
+        } else {
+            v.to_string()
+        };
+    }
+    let exponent = v.abs().log10().floor() as i32;
+    let trim = |s: &str| -> String {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if (-3..6).contains(&exponent) {
+        let decimals = (5 - exponent).max(0) as usize;
+        let s = trim(&format!("{v:.decimals$}"));
+        if s == "-0" {
+            "0".to_string()
+        } else {
+            s
+        }
+    } else {
+        let s = format!("{v:.5e}");
+        match s.split_once('e') {
+            Some((mantissa, exp)) => format!("{}e{exp}", trim(mantissa)),
+            None => s,
+        }
+    }
+}
+
+fn format_vector_significant(v: [f64; 3]) -> [String; 3] {
+    v.map(format_significant)
 }
 
 impl PostProcessing {
@@ -1051,6 +1195,8 @@ impl PostProcessing {
     /// TOR-05-jOrfkkV / TOR-05-z7SkUGs / TOR-05-7Bqk6Wh: the Populated state — actions, run
     /// line, the coloured mesh with its cut plane and pick, the point readout, the field
     /// summary, the report preview, the derived-field selector, and the Force Breakdown.
+    /// Draws only stored values (`view`, `derived`, `forces`): a redraw reads no file and
+    /// recomputes nothing over the cells.
     pub fn render_populated(
         &mut self,
         ui: &mut egui::Ui,
@@ -1074,6 +1220,9 @@ impl PostProcessing {
             if ui.button(PICK_CENTRE_LABEL).clicked() {
                 self.pick_plane_centre();
             }
+            if ui.button(RELOAD_LABEL).clicked() {
+                action.reload = true;
+            }
         });
         ui.label(self.run_line());
         if let Some(status) = &self.report_status {
@@ -1089,18 +1238,25 @@ impl PostProcessing {
             }
         }
 
-        let names = self.field_names();
         let mut color_field = self.color_field.clone();
+        let selected_text = self
+            .view
+            .field_choices
+            .iter()
+            .find(|(n, _)| *n == color_field)
+            .map(|(_, shown)| shown.clone())
+            .unwrap_or_else(|| color_field.clone());
         egui::ComboBox::from_label("Colour by")
-            .selected_text(self.display_name(&color_field))
+            .selected_text(selected_text)
             .show_ui(ui, |ui| {
-                for name in &names {
-                    ui.selectable_value(&mut color_field, name.clone(), self.display_name(name));
+                for (name, shown) in &self.view.field_choices {
+                    ui.selectable_value(&mut color_field, name.clone(), shown);
                 }
             });
         if color_field != self.color_field {
             self.color_field = color_field;
             self.mesh_dirty = true;
+            self.refresh_view();
         }
 
         let response = viewport.ui_with_response(ui, render_state);
@@ -1117,7 +1273,7 @@ impl PostProcessing {
             }
         }
         self.draw_viewport_overlay(ui, viewport, rect);
-        if let Some(legend) = self.color_legend() {
+        if let Some(legend) = &self.view.legend {
             ui.label(legend);
         }
         if let Some(text) = self.cut_plane_text() {
@@ -1128,7 +1284,7 @@ impl PostProcessing {
         if let Some(message) = &self.pick_message {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
-        if let Some(line) = self.point_readout() {
+        if let Some(line) = &self.view.point_readout {
             ui.label(line);
             ui.label(SAMPLING_NOTE);
         }
@@ -1141,7 +1297,7 @@ impl PostProcessing {
             ))
             .strong(),
         );
-        for line in self.field_summary_lines() {
+        for line in &self.view.summary_lines {
             ui.label(line);
         }
 
@@ -1153,58 +1309,104 @@ impl PostProcessing {
 
         ui.separator();
         self.render_field_selector(ui);
-        self.render_force_breakdown(ui);
+        ui.separator();
+        if self.render_force_breakdown(ui) {
+            action.reload = true;
+        }
         action
     }
 
     /// TOR-05-qfryvEN: the field selector — lists the five derived fields and shows the
-    /// currently-selected one's value.
+    /// selected one at the picked point (its stored value; see `selected_field_value_text`).
     pub fn render_field_selector(&mut self, ui: &mut egui::Ui) {
-        egui::ComboBox::from_label("Field")
+        let before = self.selected_field;
+        egui::ComboBox::from_label(FIELD_SELECTOR_LABEL)
             .selected_text(self.selected_field.label())
             .show_ui(ui, |ui| {
                 for field in DerivedField::ALL {
                     ui.selectable_value(&mut self.selected_field, field, field.label());
                 }
             });
-        if let Some(text) = self.selected_field_value_text() {
+        if self.selected_field != before {
+            self.refresh_view();
+        }
+        if let Some(text) = &self.view.selected_value_text {
             ui.label(text);
         }
     }
 
-    /// TOR-05-2qbyXRx: the Force Breakdown table — one row per wall patch, plus Total, each
-    /// with pressure, viscous, and total force and moment components. A patch with no readable
-    /// forces output shows a named message instead of a silently empty table.
-    pub fn render_force_breakdown(&self, ui: &mut egui::Ui) {
-        let rows = match self.force_breakdown() {
-            None => return,
-            Some(Err(message)) => {
-                ui.label(message);
-                return;
-            }
-            Some(Ok(rows)) => rows,
-        };
-        egui::Grid::new("force_breakdown_table")
-            .striped(true)
-            .show(ui, |ui| {
-                ui.label("Patch");
-                ui.label("Pressure force");
-                ui.label("Viscous force");
-                ui.label("Total force");
-                ui.label("Pressure moment");
-                ui.label("Viscous moment");
-                ui.label("Total moment");
-                ui.end_row();
-                for row in &rows {
-                    ui.label(&row.patch);
-                    ui.label(format_vec3(row.force.pressure));
-                    ui.label(format_vec3(row.force.viscous));
-                    ui.label(format_vec3(row.force.total()));
-                    ui.label(format_vec3(row.moment.pressure));
-                    ui.label(format_vec3(row.moment.viscous));
-                    ui.label(format_vec3(row.moment.total()));
-                    ui.end_row();
+    /// TOR-05-2qbyXRx: the Force Breakdown — a collapsible section the user opens by its
+    /// caption. Inside: the moment centre and units it was computed with, then one row per
+    /// (patch, force/moment, pressure/viscous/total) with x/y/z columns, every wall patch then
+    /// "Total" — a compact long layout that fits the 1024 px minimum window, inside a
+    /// horizontal scroll area for very long patch names. Empty and error states are explicit
+    /// text with the next action. Returns whether "Reload Results" was clicked.
+    pub fn render_force_breakdown(&self, ui: &mut egui::Ui) -> bool {
+        let mut reload = false;
+        egui::CollapsingHeader::new(egui::RichText::new(FORCE_BREAKDOWN_TITLE).strong())
+            .id_source("force_breakdown")
+            .default_open(false)
+            .show(ui, |ui| match &self.forces {
+                None => {
+                    ui.label("No case is loaded.");
                 }
+                Some(ForceBreakdownState::NoWallPatches) => {
+                    ui.label(FORCE_EMPTY_TEXT);
+                }
+                Some(ForceBreakdownState::Unavailable(message)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                    reload = ui
+                        .push_id("force_breakdown_reload", |ui| ui.button(RELOAD_LABEL))
+                        .inner
+                        .clicked();
+                }
+                Some(ForceBreakdownState::Ready(breakdown)) => {
+                    Self::render_force_table(ui, breakdown);
+                }
+            });
+        reload
+    }
+
+    fn render_force_table(ui: &mut egui::Ui, breakdown: &ForceBreakdown) {
+        let [cx, cy, cz] = breakdown.moment_centre.map(format_significant);
+        ui.label(format!(
+            "Moments about the project moment centre ({cx}, {cy}, {cz}) m (CofR of the forces \
+             function objects in system/controlDict)."
+        ));
+        ui.label(breakdown.units.note());
+        let force_quantity = format!("Force ({})", breakdown.units.force_unit());
+        let moment_quantity = format!("Moment ({})", breakdown.units.moment_unit());
+        egui::ScrollArea::horizontal()
+            .id_source("force_breakdown_scroll")
+            .show(ui, |ui| {
+                egui::Grid::new("force_breakdown_table")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for header in FORCE_TABLE_HEADERS {
+                            ui.label(egui::RichText::new(header).strong());
+                        }
+                        ui.end_row();
+                        for row in &breakdown.rows {
+                            for (quantity, parts) in [
+                                (&force_quantity, &row.force),
+                                (&moment_quantity, &row.moment),
+                            ] {
+                                for (part, v) in [
+                                    ("Pressure", parts.pressure),
+                                    ("Viscous", parts.viscous),
+                                    ("Total", parts.total()),
+                                ] {
+                                    ui.label(&row.patch);
+                                    ui.label(quantity.as_str());
+                                    ui.label(part);
+                                    for component in format_vector_significant(v) {
+                                        ui.label(component);
+                                    }
+                                    ui.end_row();
+                                }
+                            }
+                        }
+                    });
             });
     }
 }
@@ -1482,6 +1684,102 @@ pub(crate) mod fixtures {
 
     pub fn linear_u(c: [f64; 3]) -> [f64; 3] {
         [1.0 + 0.1 * c[0], 2.0 - 0.1 * c[1], 0.0]
+    }
+
+    /// Splits the grid's single `walls` patch (the `NX` faces at y = 0, in x order) into
+    /// consecutive named wall patches of the given face counts — e.g. "wing" and "fuselage".
+    pub fn split_wall_patch(case_dir: &Path, parts: &[(&str, usize)]) {
+        let path = case_dir.join("constant/polyMesh/boundary");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let entry_start = text.find("    walls\n").expect("the walls patch");
+        let entry_end = entry_start + text[entry_start..].find("    }\n").unwrap() + 6;
+        let entry = &text[entry_start..entry_end];
+        let start_face: usize = entry
+            .split("startFace ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .and_then(|s| s.trim().parse().ok())
+            .expect("startFace");
+        assert_eq!(parts.iter().map(|(_, n)| n).sum::<usize>(), NX * NZ);
+        let mut replacement = String::new();
+        let mut next = start_face;
+        for (name, n_faces) in parts {
+            replacement.push_str(&format!(
+                "    {name}\n    {{\n        type wall;\n        nFaces {n_faces};\n        startFace {next};\n    }}\n"
+            ));
+            next += n_faces;
+        }
+        let count_before = "\n5\n(\n";
+        let count_after = format!("\n{}\n(\n", 4 + parts.len());
+        let new_text = format!(
+            "{}{}{}",
+            &text[..entry_start],
+            replacement,
+            &text[entry_end..]
+        )
+        .replacen(count_before, &count_after, 1);
+        std::fs::write(path, new_text).unwrap();
+    }
+
+    /// The two on-disk layouts of the `forces` function object's output.
+    #[derive(Clone, Copy, Debug)]
+    pub enum ForcesLayout {
+        /// OpenFOAM 11: one `forces.dat`, nested parentheses.
+        Nested,
+        /// OpenFOAM v2406 (ESI): flat `force.dat` + `moment.dat`.
+        Flat,
+    }
+
+    /// One patch's forces output under `postProcessing/<patch>_forces/0/` (the run's start
+    /// time, as OpenFOAM names it): an earlier (time 500) row, then the final (time 1000) row
+    /// `force`/`moment` = (pressure, viscous); porous is zero.
+    pub fn write_forces_output(
+        case_dir: &Path,
+        patch: &str,
+        layout: ForcesLayout,
+        force: ([f64; 3], [f64; 3]),
+        moment: ([f64; 3], [f64; 3]),
+    ) {
+        let dir = case_dir
+            .join("postProcessing")
+            .join(format!("{patch}_forces"))
+            .join("0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |a: [f64; 3]| format!("{} {} {}", a[0], a[1], a[2]);
+        let sum = |p: [f64; 3], q: [f64; 3]| [p[0] + q[0], p[1] + q[1], p[2] + q[2]];
+        match layout {
+            ForcesLayout::Nested => {
+                std::fs::write(
+                    dir.join("forces.dat"),
+                    format!(
+                        "# Forces\n# CofR : (0 0 0)\n# Time forces(pressure viscous porous) moment(pressure viscous porous)\n\
+                         500\t((9 9 9) (9 9 9) (0 0 0)) ((9 9 9) (9 9 9) (0 0 0))\n\
+                         1000\t(({}) ({}) (0 0 0)) (({}) ({}) (0 0 0))\n",
+                        v(force.0),
+                        v(force.1),
+                        v(moment.0),
+                        v(moment.1)
+                    ),
+                )
+                .unwrap();
+            }
+            ForcesLayout::Flat => {
+                for (file, (p, q)) in [("force.dat", force), ("moment.dat", moment)] {
+                    std::fs::write(
+                        dir.join(file),
+                        format!(
+                            "# {file}\n# Time total_x total_y total_z pressure_x pressure_y pressure_z viscous_x viscous_y viscous_z porous_x porous_y porous_z\n\
+                             500\t9 9 9 9 9 9 9 9 9 0 0 0\n\
+                             1000\t{}\t{}\t{}\t0 0 0\n",
+                            v(sum(p, q)),
+                            v(p),
+                            v(q)
+                        ),
+                    )
+                    .unwrap();
+                }
+            }
+        }
     }
 }
 
@@ -1937,68 +2235,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
-    /// TOR-05-2qbyXRx: the Force Breakdown table lists "wing", "fuselage", and "Total", each
-    /// matching the hand-written forces output within 0.01 percent (exact here).
-    #[test]
-    fn test_force_breakdown_lists_every_wall_patch_and_a_total_row() {
-        let case_dir = unique_dir("force-breakdown");
-        write_poly_mesh(&case_dir); // from the existing single-cell fixture, no boundary file.
-        write_fields(&case_dir.join("1000"));
-
-        // Override with a mesh that has two named wall patches ("wing", "fuselage"), reusing
-        // the rotation fixture's writer but with a two-patch boundary override afterward.
-        let dir = case_dir.join("constant").join("polyMesh");
-        let mut boundary_text = String::from("FoamFile\n{\n}\n\n2\n(\n");
-        boundary_text.push_str(
-            "    wing\n    {\n        type wall;\n        nFaces 1;\n        startFace 0;\n    }\n",
-        );
-        boundary_text.push_str(
-            "    fuselage\n    {\n        type wall;\n        nFaces 0;\n        startFace 1;\n    }\n",
-        );
-        boundary_text.push_str(")\n");
-        std::fs::write(dir.join("boundary"), boundary_text).unwrap();
-
-        let mut screen = PostProcessing::default();
-        screen.open_now(&case_dir, "plane.stl");
-        assert_eq!(screen.state, ScreenState::Populated);
-
-        let mut wall_patches = screen.wall_patch_names();
-        wall_patches.sort();
-        assert_eq!(
-            wall_patches,
-            vec!["fuselage".to_string(), "wing".to_string()]
-        );
-
-        let post_dir = case_dir.join("postProcessing");
-        for (patch, line) in [
-            (
-                "wing",
-                "1000 ((1.0 0.0 0.0) (0.1 0.0 0.0) (0 0 0)) ((0.0 0.1 0.0) (0.0 0.0 0.0) (0 0 0))",
-            ),
-            (
-                "fuselage",
-                "1000 ((2.0 0.0 0.0) (0.2 0.0 0.0) (0 0 0)) ((0.0 0.2 0.0) (0.0 0.0 0.0) (0 0 0))",
-            ),
-        ] {
-            let time_dir = post_dir.join(format!("{patch}_forces")).join("1000");
-            std::fs::create_dir_all(&time_dir).unwrap();
-            std::fs::write(time_dir.join("forces.dat"), format!("{line}\n")).unwrap();
-        }
-
-        let rows = screen.force_breakdown().unwrap().unwrap();
-        let names: Vec<&str> = rows.iter().map(|r| r.patch.as_str()).collect();
-        assert!(names.contains(&"wing"));
-        assert!(names.contains(&"fuselage"));
-        assert!(names.contains(&"Total"));
-        let total = rows.iter().find(|r| r.patch == "Total").unwrap();
-        assert_eq!(total.force.pressure, [3.0, 0.0, 0.0]);
-        assert!((total.force.viscous[0] - 0.3).abs() < 1e-9);
-        assert_eq!(total.force.viscous[1], 0.0);
-        assert_eq!(total.force.viscous[2], 0.0);
-
-        let _ = std::fs::remove_dir_all(&case_dir);
-    }
-
     /// Reviewer follow-up on TOR-05-qfryvEN: with no `nu` available (neither
     /// `constant/transportProperties` nor `constant/physicalProperties`), the wall-based
     /// fields show a named "unavailable" message rather than silently disappearing.
@@ -2016,6 +2252,10 @@ mod tests {
         let text = screen.selected_field_value_text().unwrap();
         assert!(text.contains("Wall shear stress"));
         assert!(text.contains("unavailable"));
+        assert!(
+            text.contains("Add `nu [0 2 -1 0 0 0 0] <value>;` to constant/transportProperties"),
+            "names the next action: {text}"
+        );
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }
@@ -2061,12 +2301,32 @@ mod tests {
         screen.open_now(&case_dir, "plane.stl");
         // No postProcessing/walls_forces output written at all.
 
-        let message = screen
-            .force_breakdown()
-            .expect("a wall patch exists")
-            .expect_err("no forces output exists for it");
-        assert!(message.contains("walls"));
+        let Some(ForceBreakdownState::Unavailable(message)) = screen.force_breakdown() else {
+            panic!(
+                "no forces output exists for it: {:?}",
+                screen.force_breakdown()
+            );
+        };
+        assert!(message.contains("walls"), "{message}");
+        assert!(
+            message.contains("Re-write the case in Case Setup"),
+            "names the next action: {message}"
+        );
 
         let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    #[test]
+    fn test_format_significant_keeps_six_significant_figures() {
+        assert_eq!(format_significant(0.0), "0");
+        assert_eq!(format_significant(12.5), "12.5");
+        assert_eq!(format_significant(-3.25), "-3.25");
+        assert_eq!(format_significant(1.0625e-3), "0.0010625");
+        assert_eq!(format_significant(1.234567e-5), "1.23457e-5");
+        assert_eq!(format_significant(123456789.0), "1.23457e8");
+        for v in [0.003125_f64, -0.00125, 7.5e-4, 1.0 / 3.0, 98765.4321] {
+            let back: f64 = format_significant(v).parse().unwrap();
+            assert!((back - v).abs() / v.abs() < 1e-5, "{v} -> {back}");
+        }
     }
 }

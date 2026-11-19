@@ -738,9 +738,10 @@ impl CaseSetupWizard {
                     t.to_string()
                 }
             };
+            let [cx, cy, cz] = case_writer::dict_writer::MOMENT_CENTRE;
             ui.label(format!(
                 "Force coefficients: lRef {} m, Aref {} m^2, magUInf = inlet velocity; drag +x, \
-                 lift +y, pitch axis +z, moment centre (0, 0, 0)",
+                 lift +y, pitch axis +z, moment centre ({cx}, {cy}, {cz})",
                 text(FieldId::ReferenceLength),
                 text(FieldId::ReferenceArea)
             ));

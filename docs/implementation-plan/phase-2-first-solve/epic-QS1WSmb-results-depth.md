@@ -1,7 +1,7 @@
 # Epic QS1WSmb: Results Depth — Derived Fields & Force Breakdown
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** Complete — 2026-11-18
 **Dependencies:** Epic jNF7Dy7 (Post-Processing — the field reader and Post-Processing screen this extends)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-17

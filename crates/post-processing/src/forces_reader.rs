@@ -163,9 +163,9 @@ pub fn read_all_patch_forces(
     for patch in wall_patches {
         let forces = read_patch_forces(case_dir, patch).map_err(|_| {
             format!(
-                "No forces output found for patch '{patch}'. Expected \
+                "No forces output found for patch '{patch}': expected \
                  postProcessing/{patch}_forces/<time>/forces.dat (OpenFOAM 11) or \
-                 force.dat + moment.dat (OpenFOAM v2406)."
+                 force.dat + moment.dat (OpenFOAM v2406). {REWRITE_AND_RERUN}"
             )
         })?;
         rows.push(forces);
@@ -173,6 +173,277 @@ pub fn read_all_patch_forces(
     let total = total_row(&rows);
     rows.push(total);
     Ok(rows)
+}
+
+/// The next action for any missing or inconsistent forces set-up.
+pub const REWRITE_AND_RERUN: &str = "Re-write the case in Case Setup (click Solve on its Review \
+     step), re-run it on Run & Monitor, then click Reload Results.";
+
+/// The body between the braces of the top-level-or-nested dictionary entry named `name`
+/// (e.g. `wing_forces { … }` inside `functions { … }`), comments already stripped.
+fn dict_block<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let mut search_from = 0;
+    while let Some(found) = text[search_from..].find(name) {
+        let start = search_from + found;
+        let end = start + name.len();
+        search_from = end;
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if !(before_ok && after_ok) {
+            continue;
+        }
+        let rest = &text[end..];
+        let open = rest.len() - rest.trim_start().len();
+        if !rest[open..].starts_with('{') {
+            continue;
+        }
+        let body_start = end + open + 1;
+        let mut depth = 1usize;
+        for (i, c) in text[body_start..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&text[body_start..body_start + i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b':'
+}
+
+/// The value text of `key <value>;` directly inside `body` (one level, not nested blocks).
+fn entry_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    // Only statements at depth 0 count, so a same-named key inside a sub-dictionary is not
+    // taken for this block's own entry.
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    start = i + 1;
+                }
+            }
+            ';' if depth == 0 => {
+                let statement = body[start..i].trim();
+                start = i + 1;
+                if let Some(rest) = statement.strip_prefix(key) {
+                    if rest.starts_with(char::is_whitespace) || rest.starts_with('(') {
+                        return Some(rest.trim());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_vector(text: &str) -> Option<[f64; 3]> {
+    let inner = text.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let v: Vec<f64> = inner
+        .split_whitespace()
+        .map(|s| s.parse::<f64>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+}
+
+/// What the `<patch>_forces` function object in `system/controlDict` was configured with — the
+/// moment centre and density the forces output was computed with, read from disk so the table
+/// states them rather than assuming them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForcesSettings {
+    /// `CofR`, m.
+    pub moment_centre: [f64; 3],
+    /// `rhoInf`, kg/m³, when `rho rhoInf;` — the density kinematic pressure is scaled by.
+    pub rho_inf: Option<f64>,
+}
+
+/// Reads every wall patch's `<patch>_forces` block from `system/controlDict`; they must all
+/// carry the same `CofR` (the project moment centre) and `rhoInf`.
+pub fn read_forces_settings(
+    case_dir: &Path,
+    wall_patches: &[String],
+) -> Result<ForcesSettings, String> {
+    let text = std::fs::read_to_string(case_dir.join("system").join("controlDict"))
+        .map_err(|_| format!("system/controlDict could not be read. {REWRITE_AND_RERUN}"))?;
+    let text = crate::poly_mesh::strip_comments(&text);
+    let mut settings: Option<(String, ForcesSettings)> = None;
+    for patch in wall_patches {
+        let name = format!("{patch}_forces");
+        let body = dict_block(&text, &name).ok_or_else(|| {
+            format!(
+                "system/controlDict has no {name} function object, so the centre the moments \
+                 were taken about is unknown. {REWRITE_AND_RERUN}"
+            )
+        })?;
+        let moment_centre = entry_value(body, "CofR")
+            .and_then(parse_vector)
+            .ok_or_else(|| {
+                format!(
+                    "The {name} function object in system/controlDict has no readable \
+                     `CofR (x y z);` moment centre. {REWRITE_AND_RERUN}"
+                )
+            })?;
+        let rho_inf = match entry_value(body, "rho") {
+            Some("rhoInf") => Some(
+                entry_value(body, "rhoInf")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| *v > 0.0 && v.is_finite())
+                    .ok_or_else(|| {
+                        format!(
+                            "The {name} function object in system/controlDict sets `rho \
+                             rhoInf;` but has no positive `rhoInf` value. {REWRITE_AND_RERUN}"
+                        )
+                    })?,
+            ),
+            _ => None,
+        };
+        let this = ForcesSettings {
+            moment_centre,
+            rho_inf,
+        };
+        match &settings {
+            None => settings = Some((name, this)),
+            Some((first, s)) if *s != this => {
+                return Err(format!(
+                    "The {first} and {name} function objects in system/controlDict use \
+                     different moment centres or densities, so their rows cannot be summed \
+                     into one Total. {REWRITE_AND_RERUN}"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    settings.map(|(_, s)| s).ok_or_else(|| {
+        "The case has no wall patches, so there are no forces to break down.".to_string()
+    })
+}
+
+/// The physical units the forces output is in — decided from the case's own pressure units and
+/// the forces function object's density setting, never assumed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ForceUnits {
+    /// Kinematic pressure (incompressible) with `rhoInf = 1`: the output is per unit density.
+    PerUnitDensity,
+    /// Kinematic pressure scaled by `rhoInf` (kg/m³) into newtons.
+    ScaledByRhoInf(f64),
+    /// Static pressure in pascals (compressible): newtons.
+    Newtons,
+}
+
+impl ForceUnits {
+    pub fn force_unit(&self) -> &'static str {
+        match self {
+            ForceUnits::PerUnitDensity => "m⁴/s²",
+            _ => "N",
+        }
+    }
+
+    pub fn moment_unit(&self) -> &'static str {
+        match self {
+            ForceUnits::PerUnitDensity => "m⁵/s²",
+            _ => "N·m",
+        }
+    }
+
+    /// The table's units note.
+    pub fn note(&self) -> String {
+        match self {
+            ForceUnits::PerUnitDensity => "Kinematic values (per unit density): the forces \
+                 function object uses rhoInf = 1 with the case's kinematic pressure, so force \
+                 is in m⁴/s² and moment in m⁵/s². Multiply by the fluid density in kg/m³ for N \
+                 and N·m."
+                .to_string(),
+            ForceUnits::ScaledByRhoInf(rho) => format!(
+                "Force in N and moment in N·m: the case's kinematic pressure is scaled by \
+                 rhoInf = {rho} kg/m³ in the forces function object."
+            ),
+            ForceUnits::Newtons => {
+                "Force in N and moment in N·m (the case's pressure is in Pa).".to_string()
+            }
+        }
+    }
+}
+
+/// TOR-05-2qbyXRx: the whole Force Breakdown — rows, the moment centre they are about, and
+/// their units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForceBreakdown {
+    /// Every wall patch (name order), then "Total".
+    pub rows: Vec<PatchForces>,
+    pub moment_centre: [f64; 3],
+    pub units: ForceUnits,
+}
+
+/// TOR-05-2qbyXRx: the Force Breakdown's three states once a case has loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForceBreakdownState {
+    /// The case declares no `type wall;` patch.
+    NoWallPatches,
+    /// The forces output or its settings are missing/inconsistent: the problem and next action.
+    Unavailable(String),
+    Ready(ForceBreakdown),
+}
+
+/// TOR-05-2qbyXRx: reads the Force Breakdown once (on the case loader's thread). `p_unit` is
+/// the unit label of the case's `p` field (`field_reader::unit_label`).
+pub fn read_force_breakdown(
+    case_dir: &Path,
+    wall_patches: &[String],
+    p_unit: &str,
+) -> ForceBreakdownState {
+    if wall_patches.is_empty() {
+        return ForceBreakdownState::NoWallPatches;
+    }
+    let result = (|| {
+        // The output itself first: its absence is the more fundamental problem to name.
+        let rows = read_all_patch_forces(case_dir, wall_patches)?;
+        let settings = read_forces_settings(case_dir, wall_patches)?;
+        let units = if p_unit == crate::derived_fields::KINEMATIC_PRESSURE_UNIT {
+            match settings.rho_inf {
+                Some(1.0) => ForceUnits::PerUnitDensity,
+                Some(rho) => ForceUnits::ScaledByRhoInf(rho),
+                None => {
+                    return Err(format!(
+                        "The case's pressure is kinematic ({p_unit}) but its forces function \
+                         objects do not set `rho rhoInf;` with a density, so the force units \
+                         are unknown. {REWRITE_AND_RERUN}"
+                    ))
+                }
+            }
+        } else if p_unit == "Pa" {
+            ForceUnits::Newtons
+        } else {
+            return Err(format!(
+                "The case's pressure field p is in {p_unit}, so the units of its forces output \
+                 are unknown. Give 0/p and the final time's p a `dimensions` entry, then click \
+                 Reload Results."
+            ));
+        };
+        Ok(ForceBreakdown {
+            rows,
+            moment_centre: settings.moment_centre,
+            units,
+        })
+    })();
+    match result {
+        Ok(breakdown) => ForceBreakdownState::Ready(breakdown),
+        Err(message) => ForceBreakdownState::Unavailable(message),
+    }
 }
 
 #[cfg(test)]
@@ -345,7 +616,94 @@ mod tests {
             read_all_patch_forces(&case_dir, &["wing".to_string(), "fuselage".to_string()]);
         let message = result.expect_err("fuselage has no forces output");
         assert!(message.contains("fuselage"));
+        assert!(message.contains("Re-write the case in Case Setup"));
 
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    fn write_control_dict(case_dir: &Path, blocks: &[(&str, &str, &str)]) {
+        std::fs::create_dir_all(case_dir.join("system")).unwrap();
+        let mut text =
+            String::from("application simpleFoam;\n// a comment { with braces }\nfunctions\n{\n");
+        for (patch, cofr, rho_inf) in blocks {
+            text.push_str(&format!(
+                "    {patch}_forces\n    {{\n        type forces;\n        libs (\"libforces.so\");\n        patches ({patch});\n        rho rhoInf;\n        rhoInf {rho_inf};\n        CofR {cofr};\n    }}\n"
+            ));
+        }
+        text.push_str("}\n");
+        std::fs::write(case_dir.join("system/controlDict"), text).unwrap();
+    }
+
+    /// TOR-05-2qbyXRx "moments about the project moment centre": the centre is read from each
+    /// patch's `forces` block in `system/controlDict` — a non-zero one included.
+    #[test]
+    fn test_read_forces_settings_reads_cofr_and_rho_inf_from_control_dict() {
+        let case_dir = unique_dir("settings");
+        write_control_dict(
+            &case_dir,
+            &[
+                ("wing", "(0.25 -0.5 1.5)", "1"),
+                ("fuselage", "(0.25 -0.5 1.5)", "1"),
+            ],
+        );
+        let settings =
+            read_forces_settings(&case_dir, &["wing".to_string(), "fuselage".to_string()]).unwrap();
+        assert_eq!(settings.moment_centre, [0.25, -0.5, 1.5]);
+        assert_eq!(settings.rho_inf, Some(1.0));
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    #[test]
+    fn test_read_forces_settings_refuses_missing_block_and_mismatched_centres() {
+        let case_dir = unique_dir("settings-bad");
+        write_control_dict(&case_dir, &[("wing", "(0 0 0)", "1")]);
+        let message =
+            read_forces_settings(&case_dir, &["wing".to_string(), "fuselage".to_string()])
+                .unwrap_err();
+        assert!(message.contains("fuselage_forces"), "{message}");
+        assert!(message.contains(REWRITE_AND_RERUN), "{message}");
+
+        write_control_dict(
+            &case_dir,
+            &[("wing", "(0 0 0)", "1"), ("fuselage", "(1 0 0)", "1")],
+        );
+        let message =
+            read_forces_settings(&case_dir, &["wing".to_string(), "fuselage".to_string()])
+                .unwrap_err();
+        assert!(message.contains("different moment centres"), "{message}");
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Units are decided from the case's pressure units and rhoInf — never assumed.
+    #[test]
+    fn test_read_force_breakdown_states_units_from_pressure_and_rho_inf() {
+        let case_dir = unique_dir("units");
+        write_control_dict(&case_dir, &[("wing", "(0 0 0)", "1")]);
+        write_forces_file(
+            &case_dir,
+            "wing",
+            "1000 ((1 2 3) (4 5 6) (0 0 0)) ((7 8 9) (10 11 12) (0 0 0))",
+        );
+        let wing = ["wing".to_string()];
+        let ForceBreakdownState::Ready(b) = read_force_breakdown(&case_dir, &wing, "m²/s²")
+        else {
+            panic!("expected a ready breakdown");
+        };
+        assert_eq!(b.units, ForceUnits::PerUnitDensity);
+        assert_eq!(b.units.force_unit(), "m⁴/s²");
+        assert_eq!(b.rows.len(), 2);
+        let ForceBreakdownState::Ready(b) = read_force_breakdown(&case_dir, &wing, "Pa") else {
+            panic!("expected a ready breakdown");
+        };
+        assert_eq!(b.units, ForceUnits::Newtons);
+        assert!(matches!(
+            read_force_breakdown(&case_dir, &wing, "(units unknown)"),
+            ForceBreakdownState::Unavailable(_)
+        ));
+        assert_eq!(
+            read_force_breakdown(&case_dir, &[], "Pa"),
+            ForceBreakdownState::NoWallPatches
+        );
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 }
