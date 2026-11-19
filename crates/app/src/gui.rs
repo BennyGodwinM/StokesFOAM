@@ -1716,8 +1716,15 @@ impl StokesFoamApp {
         // Mesh Workspace (S-02) checks before meshing.
         self.mesh.material_point = self.geometry.material_point;
         let backend = (self.mesh_backend)();
-        self.mesh
-            .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, move || backend);
+        let case_rewritten =
+            self.mesh
+                .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, move || backend);
+        // Re-meshing replaces Case Setup's controlDict/fvSchemes/fvSolution with the meshing
+        // versions, so the case is no longer solvable as written: Run & Monitor stays disabled
+        // until the user runs Case Setup's "Solve" again (PR #56 review).
+        if case_rewritten {
+            self.case_setup.solved = false;
+        }
     }
 
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: one project core count — whichever screen's field the

@@ -3668,6 +3668,46 @@ fn mesh_through_s02(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullO
     frames_until_visible(ctx, app, &["Layer Coverage"])
 }
 
+/// TOR-04-alxx3vv's Given ("a validated case ready to solve") / PR #56 review: re-meshing
+/// rewrites `controlDict`, `fvSchemes`, and `fvSolution` with their meshing versions, so a case
+/// Case Setup had already written is no longer solvable — Run & Monitor must lock again until
+/// "Solve" is re-run. A mesh attempt blocked before any file is written leaves it unlocked.
+#[test]
+fn test_remesh_after_case_setup_relocks_run_until_solve_again() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("s02-remesh-relocks", 1);
+    app.case_setup.solved = true;
+    // Blocked before writing anything (material point outside the domain): still solvable.
+    app.geometry.material_point = [1.0e6, 0.5, 0.5];
+    app.start_mesh_run();
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(
+        app.case_setup.solved,
+        "a blocked mesh attempt wrote no file"
+    );
+
+    // `start_mesh_run` takes a backend before the material-point check; give the real run its
+    // own stub.
+    let backend = Mutex::new(Some(
+        StubBackend::new()
+            .with_simulated_decomposition(1, "constant/polyMesh")
+            .with_golden_snappy_log(),
+    ));
+    app.mesh_backend = Box::new(move || Box::new(backend.lock().unwrap().take().unwrap()));
+    app.geometry.material_point = [-2.0, 0.5, 0.5];
+    app.start_mesh_run();
+    assert!(
+        !app.case_setup.solved,
+        "re-meshing replaced the solver dicts, so Run & Monitor must lock"
+    );
+    assert!(!app.tab_enabled(3));
+    let schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+    assert!(schemes.contains("steadyState"));
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// TOR-02-u3UOhXx — Given a mesh generated with layer addition enabled on the wall patches
 /// "wing" and "fuselage" (the written snappyHexMeshDict says so), When mesh generation
 /// completes, Then S-02 shows a Layer Coverage row for "wing" and for "fuselage", And each

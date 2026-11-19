@@ -1,13 +1,16 @@
 //! Writes the minimal OpenFOAM case files `blockMesh`, `snappyHexMesh`, and `checkMesh` need to
 //! run — no prior epic writes any OpenFOAM case file yet (`docs/architecture.md`: "Not built
-//! yet: ... any OpenFOAM case-file reader or writer"). No `fvSchemes`/`fvSolution`: those are
-//! solver-only dicts the meshing utilities never read; Case Setup Wizard's job.
+//! yet: ... any OpenFOAM case-file reader or writer"). `fvSchemes`/`fvSolution` are written in
+//! their minimal meshing form: `snappyHexMesh` and `checkMesh` construct an `fvMesh`, which reads
+//! both (issue #54: without them real v2406 aborts snappyHexMesh). Case Setup Wizard later
+//! overwrites both with the solver's versions.
 //!
-//! The exact dict text here is written from documented OpenFOAM dict syntax, not confirmed
-//! against a real `blockMesh`/`snappyHexMesh` run in this session — that confirmation is the
-//! project's own nightly/weekly validation gate (`CLAUDE.md`'s Verification & Quality Gates,
-//! run against the real WSL2 backend), not a fast unit test. The tests here check the generator
-//! writes the expected *values* into the files, not that OpenFOAM accepts the result.
+//! The dict text has been run on the real WSL2 backend (2026-11-19, issue #54 and the PR #56
+//! review): blockMesh, decomposePar, `snappyHexMesh -parallel -overwrite` with layers,
+//! reconstructParMesh, and `checkMesh -allGeometry` all complete on ESI v2406 and OpenFOAM 11.
+//! Ongoing confirmation is the project's nightly/weekly validation gate (`CLAUDE.md`'s
+//! Verification & Quality Gates); the tests here check the generator writes the expected
+//! *values* into the files.
 
 use geometry::domain::{DomainBox, RefinementBox};
 use geometry::mesh::TriangleMesh;
@@ -267,6 +270,8 @@ pub fn write_case(
     let (upstream, downstream) = domain.dimensions(chord);
 
     std::fs::write(case_dir.join("system/controlDict"), control_dict_text())?;
+    std::fs::write(case_dir.join("system/fvSchemes"), fv_schemes_text())?;
+    std::fs::write(case_dir.join("system/fvSolution"), fv_solution_text())?;
     std::fs::write(
         case_dir.join("system/blockMeshDict"),
         block_mesh_dict_text(&bbox, upstream, downstream),
@@ -307,6 +312,28 @@ fn control_dict_text() -> String {
         "{}startFrom       latestTime;\nstopAt          endTime;\nendTime         1000;\ndeltaT          1;\nwriteControl    timeStep;\nwriteInterval   1;\n",
         foam_file_header("controlDict")
     )
+}
+
+/// TOR-02-yyvFKQN (issue #54): the minimal `fvSchemes` that `snappyHexMesh` and `checkMesh`
+/// need to construct an `fvMesh`. This is the OpenFOAM motorBike tutorial's meshing set. Case Setup
+/// (`case-writer::dict_writer`, `system/fvSchemes`) later overwrites it with the solver's schemes.
+fn fv_schemes_text() -> String {
+    format!(
+        "{}ddtSchemes\n{{\n    default         steadyState;\n}}\n\n\
+         gradSchemes\n{{\n    default         Gauss linear;\n}}\n\n\
+         divSchemes\n{{\n    default         none;\n}}\n\n\
+         laplacianSchemes\n{{\n    default         Gauss linear corrected;\n}}\n\n\
+         interpolationSchemes\n{{\n    default         linear;\n}}\n\n\
+         snGradSchemes\n{{\n    default         corrected;\n}}\n\n\
+         wallDist\n{{\n    method          meshWave;\n}}\n",
+        foam_file_header("fvSchemes")
+    )
+}
+
+/// TOR-02-yyvFKQN (issue #54): the minimal `fvSolution` the meshing utilities need to construct
+/// an `fvMesh`; they solve no equations. Case Setup overwrites it with the solver's settings.
+fn fv_solution_text() -> String {
+    format!("{}solvers\n{{\n}}\n", foam_file_header("fvSolution"))
 }
 
 fn block_mesh_dict_text(
@@ -801,5 +828,51 @@ mod tests {
         assert!(rescale_block_mesh_cells("blocks\n(\n);\n", 2.0).is_err());
         assert!(rescale_block_mesh_cells("hex (0 1 2 3 4 5 6 7) (a b c)", 2.0).is_err());
         assert!(rescale_block_mesh_cells("hex (0 1 2 3 4 5 6 7) (2 2 2)", 0.0).is_err());
+    }
+
+    /// TOR-02-yyvFKQN / TOR-02-beIdTso (issue #54): snappyHexMesh and checkMesh construct an
+    /// `fvMesh`, which reads `system/fvSchemes` and `system/fvSolution`. Without them, real
+    /// OpenFOAM v2406 aborts snappyHexMesh with `cannot find file ".../system/fvSchemes"`
+    /// (seen on the real WSL2 backend; the stub backend cannot catch it).
+    #[test]
+    fn test_tor_02_yyvfkqn_write_case_writes_fv_schemes_and_fv_solution() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-fv-dicts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_case(
+            &dir,
+            &test_mesh(),
+            &DomainBox {
+                upstream_chords: 10.0,
+                downstream_chords: 20.0,
+            },
+            &[],
+            &PatchSet::default(),
+            [-5.0, 0.5, 0.0],
+            &MeshSettings::default(),
+        )
+        .expect("write_case");
+
+        let schemes =
+            std::fs::read_to_string(dir.join("system/fvSchemes")).expect("system/fvSchemes");
+        assert!(schemes.contains("object      fvSchemes;"));
+        for entry in [
+            "ddtSchemes",
+            "gradSchemes",
+            "divSchemes",
+            "laplacianSchemes",
+            "interpolationSchemes",
+            "snGradSchemes",
+            "wallDist",
+        ] {
+            assert!(schemes.contains(entry), "fvSchemes is missing {entry}");
+        }
+        let solution =
+            std::fs::read_to_string(dir.join("system/fvSolution")).expect("system/fvSolution");
+        assert!(solution.contains("object      fvSolution;"));
+        assert!(solution.contains("solvers"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
