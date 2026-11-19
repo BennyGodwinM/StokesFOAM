@@ -5,11 +5,12 @@
 //! both (issue #54: without them real v2406 aborts snappyHexMesh). Case Setup Wizard later
 //! overwrites both with the solver's versions.
 //!
-//! The exact dict text here is written from documented OpenFOAM dict syntax, not confirmed
-//! against a real `blockMesh`/`snappyHexMesh` run in this session — that confirmation is the
-//! project's own nightly/weekly validation gate (`CLAUDE.md`'s Verification & Quality Gates,
-//! run against the real WSL2 backend), not a fast unit test. The tests here check the generator
-//! writes the expected *values* into the files, not that OpenFOAM accepts the result.
+//! The dict text has been run on the real WSL2 backend (2026-11-19, issue #54 and the PR #56
+//! review): blockMesh, decomposePar, `snappyHexMesh -parallel -overwrite` with layers,
+//! reconstructParMesh, and `checkMesh -allGeometry` all complete on ESI v2406 and OpenFOAM 11.
+//! Ongoing confirmation is the project's nightly/weekly validation gate (`CLAUDE.md`'s
+//! Verification & Quality Gates); the tests here check the generator writes the expected
+//! *values* into the files.
 
 use geometry::domain::{DomainBox, RefinementBox};
 use geometry::mesh::TriangleMesh;

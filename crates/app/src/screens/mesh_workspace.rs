@@ -205,6 +205,10 @@ impl MeshWorkspace {
     /// geometry STL) and starts `blockMesh` → `snappyHexMesh` → `checkMesh` on a background
     /// thread, entering the Loading state so the UI keeps drawing a progress indicator (and,
     /// after 10s, a Cancel control) while the run is in flight.
+    ///
+    /// Returns `true` once it has (re)written the case's files, so the caller knows a case that
+    /// Case Setup already wrote no longer holds the solver's dicts (PR #56 review: re-meshing
+    /// replaces `controlDict`, `fvSchemes`, and `fvSolution` with their meshing versions).
     pub fn begin_mesh(
         &mut self,
         mesh: &TriangleMesh,
@@ -212,11 +216,11 @@ impl MeshWorkspace {
         refinement_boxes: &[RefinementBox],
         patches: &PatchSet,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
-    ) {
+    ) -> bool {
         if let Some(banner) = Self::check_material_point(mesh, domain, self.material_point) {
             self.error = Some(banner);
             self.state = ScreenState::Error;
-            return;
+            return false;
         }
         let Some(num_cores) = self.cores.value else {
             self.error = Some(ErrorBanner::new(
@@ -225,7 +229,7 @@ impl MeshWorkspace {
                 "OK",
             ));
             self.state = ScreenState::Error;
-            return;
+            return false;
         };
 
         if let Err(e) = meshing::case_writer::write_case(
@@ -243,7 +247,8 @@ impl MeshWorkspace {
                 "Retry",
             ));
             self.state = ScreenState::Error;
-            return;
+            // Some files may already have been replaced before the failure.
+            return true;
         }
 
         self.override_recorded = false;
@@ -282,6 +287,7 @@ impl MeshWorkspace {
         self.pending_mesh = Some(rx);
         self.mesh_started_at = Some(Instant::now());
         self.state = ScreenState::Loading;
+        true
     }
 
     /// Applies the background run's result if it has arrived. Returns `true` once done.
