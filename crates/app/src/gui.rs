@@ -1496,7 +1496,7 @@ impl StokesFoamApp {
             let (dir, name) = self.project_dir_and_name();
             self.history_trust.open(&dir, &name);
             // Epic KbcEj8T: the study meshes on as many cores as the Mesh Workspace is set to.
-            self.history_trust.convergence.num_cores = self.mesh.num_cores;
+            self.history_trust.convergence.num_cores = self.mesh.cores.value;
             // The trust regions are re-read on tab entry too, but never under a study still
             // running in the background — its live progress is in memory, not yet on disk.
             if !self.history_trust.convergence.is_running()
