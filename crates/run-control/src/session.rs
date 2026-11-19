@@ -28,10 +28,6 @@ pub enum RunStatus {
     Stopped,
 }
 
-/// The exit code a POSIX shell gives a program it could not find — for an OpenFOAM program,
-/// OpenFOAM is missing (or not sourced) in the distribution, not a solver crash.
-pub const COMMAND_NOT_FOUND: i32 = 127;
-
 /// TOR-04-g5MAzhl: why a run stopped unexpectedly — each cause is shown under its own name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunFailure {
@@ -39,8 +35,18 @@ pub enum RunFailure {
     /// failed, or waiting on it failed) — not the solver's own doing.
     Unreachable { distribution: String },
     /// An OpenFOAM program ran and exited with a non-zero code (a solver crash, a divergence,
-    /// a bad dictionary) — its log says why.
+    /// a bad dictionary) — its log says why. A 127 here is the program's own (or bash's) and is
+    /// reported as the plain exit code: the wrapper's own failures have dedicated codes.
     ProgramExited { program: String, code: i32 },
+    /// The bridge's wrapper found no OpenFOAM environment file in the distribution
+    /// (`wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE`): OpenFOAM is not installed there.
+    OpenFoamNotInstalled { distribution: String },
+    /// The environment loaded but the program was not on its `PATH`
+    /// (`wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE`): an incomplete installation.
+    OpenFoamProgramMissing {
+        distribution: String,
+        program: String,
+    },
     /// A later stage could not even be started (problem text from the backend).
     StartFailed(String),
 }
@@ -51,17 +57,49 @@ impl std::fmt::Display for RunFailure {
             RunFailure::Unreachable { distribution } => {
                 write!(f, "WSL2 distribution '{distribution}' became unreachable")
             }
-            RunFailure::ProgramExited { program, code } if *code == COMMAND_NOT_FOUND => write!(
+            RunFailure::OpenFoamNotInstalled { distribution } => write!(
                 f,
-                "{program} was not found in the WSL2 distribution (exit code {code}: command not \
-                 found), so OpenFOAM is not installed or not set up there. Install OpenFOAM in \
-                 that distribution, or choose one that has it in Settings > OpenFOAM"
+                "OpenFOAM is not installed in WSL2 distribution '{distribution}' (no '{}'). \
+                 Install OpenFOAM v2406 in that distribution, then run again",
+                wsl2_bridge::DEFAULT_OPENFOAM_BASHRC
+            ),
+            RunFailure::OpenFoamProgramMissing {
+                distribution,
+                program,
+            } => write!(
+                f,
+                "{program} was not found in the OpenFOAM installation in WSL2 distribution \
+                 '{distribution}'. Reinstall the full OpenFOAM v2406 package in that \
+                 distribution, then run again"
             ),
             RunFailure::ProgramExited { program, code } => {
                 write!(f, "{program} exited with code {code}")
             }
             RunFailure::StartFailed(message) => write!(f, "{message}"),
         }
+    }
+}
+
+/// Turns the bridge wrapper's own exit codes into the failures they stand for; every other exit
+/// (127 included — the program's or bash's own) stays the program's exit code.
+pub fn classify_exit(failure: RunFailure, distribution: &str) -> RunFailure {
+    match failure {
+        RunFailure::ProgramExited { code, .. }
+            if code == wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE =>
+        {
+            RunFailure::OpenFoamNotInstalled {
+                distribution: distribution.to_string(),
+            }
+        }
+        RunFailure::ProgramExited { program, code }
+            if code == wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE =>
+        {
+            RunFailure::OpenFoamProgramMissing {
+                distribution: distribution.to_string(),
+                program,
+            }
+        }
+        other => other,
     }
 }
 
@@ -468,6 +506,7 @@ impl RunSession {
 
     /// Marks the run Failed with `failure` and returns the matching event.
     fn fail(&mut self, failure: RunFailure) -> RunEvent {
+        let failure = classify_exit(failure, &self.distribution);
         self.status = RunStatus::Failed;
         self.failure = Some(failure.clone());
         RunEvent::Failed(failure)

@@ -189,11 +189,13 @@ fn start_failure_banner(error: BackendError) -> ErrorBanner {
 fn failure_banner(failure: &RunFailure) -> ErrorBanner {
     match failure {
         RunFailure::Unreachable { .. } => ErrorBanner::solver_stopped_unexpectedly(),
-        RunFailure::ProgramExited { program, code }
-            if *code == run_control::session::COMMAND_NOT_FOUND =>
-        {
-            ErrorBanner::solver_not_found(program)
+        RunFailure::OpenFoamNotInstalled { distribution } => {
+            ErrorBanner::openfoam_not_installed(distribution)
         }
+        RunFailure::OpenFoamProgramMissing {
+            distribution,
+            program,
+        } => ErrorBanner::openfoam_program_missing(distribution, program),
         RunFailure::ProgramExited { program, code } => ErrorBanner::solver_crashed(program, *code),
         RunFailure::StartFailed(message) => ErrorBanner::new(
             format!("The solver process stopped unexpectedly: the next stage could not start ({message})"),
@@ -898,26 +900,86 @@ mod tests {
     use super::*;
     use stub_backend::StubBackend;
 
-    /// Exit 127 (command not found) means OpenFOAM is missing from the distribution: the banner
-    /// and the headless failure text say so and what to do, instead of a bare exit code. Any
-    /// other exit code is still a solver crash.
+    /// The bridge wrapper's own exits — no OpenFOAM environment (120), program missing from it
+    /// (121) — become named failures through a real `RunSession`, with an action the user can
+    /// take now (no Settings screen exists). A 127 from the program itself stays its exit code.
     #[test]
-    fn test_command_not_found_names_missing_openfoam() {
-        let exited = |code| RunFailure::ProgramExited {
-            program: "simpleFoam".to_string(),
-            code,
+    fn test_wrapper_exit_codes_name_missing_openfoam_and_127_stays_an_exit_code() {
+        let failure_for = |code: i32| {
+            let dir = std::env::temp_dir().join(format!(
+                "stokesfoam-wrapper-exit-{code}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let backend = StubBackend::new().with_exit_code(code);
+            let mut session =
+                run_control::session::RunSession::start("Ubuntu", &dir, Box::new(backend), 1)
+                    .unwrap();
+            let event = loop {
+                match session.poll() {
+                    run_control::session::RunEvent::Failed(f) => break f,
+                    run_control::session::RunEvent::Progress
+                    | run_control::session::RunEvent::NoChange => continue,
+                    other => panic!("exit {code}: unexpected {other:?}"),
+                }
+            };
+            let _ = std::fs::remove_dir_all(&dir);
+            event
         };
-        let missing = failure_banner(&exited(127)).display_text();
-        assert!(missing.contains("simpleFoam was not found"), "{missing}");
-        assert!(missing.contains("Install OpenFOAM"), "{missing}");
-        assert!(missing.contains("Settings > OpenFOAM"), "{missing}");
-        let crashed = failure_banner(&exited(1)).display_text();
-        assert!(crashed.contains("exited with code 1"), "{crashed}");
 
-        let headless = exited(127).to_string();
-        assert!(headless.contains("was not found"), "{headless}");
-        assert!(headless.contains("Install OpenFOAM"), "{headless}");
-        assert_eq!(exited(1).to_string(), "simpleFoam exited with code 1");
+        let not_installed = failure_for(wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE);
+        assert_eq!(
+            not_installed,
+            RunFailure::OpenFoamNotInstalled {
+                distribution: "Ubuntu".to_string()
+            }
+        );
+        let banner = failure_banner(&not_installed).display_text();
+        assert_eq!(
+            banner,
+            "Could not start the solver: OpenFOAM is not installed in WSL2 distribution \
+             'Ubuntu'. Install OpenFOAM v2406 in that distribution, then click Retry."
+        );
+        let headless = not_installed.to_string();
+        assert!(
+            headless.contains("not installed in WSL2 distribution 'Ubuntu'"),
+            "{headless}"
+        );
+        assert!(headless.contains("Install OpenFOAM v2406"), "{headless}");
+
+        let missing = failure_for(wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE);
+        assert_eq!(
+            missing,
+            RunFailure::OpenFoamProgramMissing {
+                distribution: "Ubuntu".to_string(),
+                program: "simpleFoam".to_string()
+            }
+        );
+        let banner = failure_banner(&missing).display_text();
+        assert!(banner.contains("simpleFoam was not found in the OpenFOAM installation"));
+        assert!(
+            banner.contains("Reinstall the full OpenFOAM v2406 package"),
+            "{banner}"
+        );
+
+        // 127 is the program's (or bash's) own — never guessed to mean "OpenFOAM missing".
+        let own = failure_for(127);
+        assert_eq!(
+            own,
+            RunFailure::ProgramExited {
+                program: "simpleFoam".to_string(),
+                code: 127
+            }
+        );
+        assert_eq!(own.to_string(), "simpleFoam exited with code 127");
+        assert!(failure_banner(&own)
+            .display_text()
+            .contains("exited with code 127"));
+
+        for failure in [not_installed, missing, own] {
+            let text = format!("{} {}", failure, failure_banner(&failure).display_text());
+            assert!(!text.contains("Settings"), "{text}");
+        }
     }
 
     fn lines(text: &str) -> Vec<String> {
