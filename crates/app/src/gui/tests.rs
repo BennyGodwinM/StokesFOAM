@@ -4158,3 +4158,588 @@ fn test_tor_04_pazj5rl_force_coefficient_plot_grows_per_iteration_and_ends_on_la
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Epic QS1WSmb — Results Depth (S-05 derived fields and Force Breakdown) -----------------
+
+use crate::screens::post_processing::{
+    fixtures::ForcesLayout, DerivedField, FIELD_SELECTOR_LABEL, FORCE_BREAKDOWN_TITLE,
+    FORCE_TABLE_HEADERS,
+};
+
+/// The fixture forces output: (pressure, viscous) force and moment for each wall patch —
+/// distinct and non-zero in every component.
+type PartPair = ([f64; 3], [f64; 3]);
+const WING_FORCE: PartPair = ([12.5, -3.25, 0.875], [0.0625, 0.0125, -0.003125]);
+const WING_MOMENT: PartPair = ([1.75, -2.5, 0.3125], [0.0075, -0.00125, 0.0005]);
+const FUSELAGE_FORCE: PartPair = ([4.125, 0.75, -1.5], [0.03125, -0.0025, 0.00625]);
+const FUSELAGE_MOMENT: PartPair = ([-0.625, 3.375, 0.1875], [-0.0015, 0.004, 0.00075]);
+
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// A converged run with the wall patches "wing" (3 faces) and "fuselage" (2 faces): the
+/// 5 x 2 x 1 grid solved by simpleFoam (kinematic p), its forces output in the given layouts,
+/// and its `system/controlDict` function objects written by Case Setup's own Solve (the real
+/// S-03 path: wing and fuselage assigned the Wall role).
+fn s05_force_case(
+    label: &str,
+    wing_layout: ForcesLayout,
+    fuselage_layout: ForcesLayout,
+) -> (PathBuf, PathBuf, StokesFoamApp, egui::Context) {
+    use case_writer::wizard_state::PatchRole;
+    let (dir, case_dir, mut app, ctx) = s05_app(label);
+    fixtures::write_grid_case(
+        &case_dir,
+        "simpleFoam",
+        fixtures::KINEMATIC,
+        fixtures::linear_p,
+        fixtures::linear_u,
+    );
+    fixtures::split_wall_patch(&case_dir, &[("wing", 3), ("fuselage", 2)]);
+    fixtures::write_forces_output(&case_dir, "wing", wing_layout, WING_FORCE, WING_MOMENT);
+    fixtures::write_forces_output(
+        &case_dir,
+        "fuselage",
+        fuselage_layout,
+        FUSELAGE_FORCE,
+        FUSELAGE_MOMENT,
+    );
+
+    app.mesh.override_recorded = true; // the Case Setup tab is unlocked
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[
+                MeshPatch {
+                    name: "wing".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "fuselage".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "domain".to_string(),
+                    patch_type: Some("patch".to_string()),
+                },
+            ],
+        );
+        let w = &mut app.case_setup.wizard;
+        w.patch_roles[0].role = Some(PatchRole::Wall);
+        w.patch_roles[1].role = Some(PatchRole::Wall);
+        w.patch_roles[2].role = Some(PatchRole::Freestream);
+        w.inlet_velocity_text = "25".to_string();
+        w.turbulence_intensity_text = "5".to_string();
+        w.turbulence_length_scale_text = "0.01".to_string();
+        w.reference_length_text = "0.3".to_string();
+        w.reference_area_text = "0.12".to_string();
+        app.case_setup.step_index = 3;
+    });
+    app.active_tab = 2;
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    (dir, case_dir, app, ctx)
+}
+
+/// The `name { … }` function-object block of `control` (its body text).
+fn function_object_block<'a>(control: &'a str, name: &str) -> &'a str {
+    let block = &control[control
+        .find(&format!("    {name}\n"))
+        .unwrap_or_else(|| panic!("{name} not in {control}"))..];
+    &block[..block.find("\n    }\n").unwrap()]
+}
+
+/// The Force Breakdown grid as painted: (patch, quantity, part) → its three component texts,
+/// every cell located by its column header's x position and its row's y position.
+fn painted_force_rows(
+    output: &egui::FullOutput,
+) -> std::collections::BTreeMap<(String, String, String), [String; 3]> {
+    let all = texts(output);
+    let header_y = rect_of(output, FORCE_TABLE_HEADERS[3]).center().y;
+    let columns: Vec<f32> = FORCE_TABLE_HEADERS
+        .iter()
+        .map(|h| {
+            let rect = all
+                .iter()
+                .find(|(t, r)| t == h && (r.center().y - header_y).abs() < 2.0)
+                .unwrap_or_else(|| panic!("header {h:?} not painted"))
+                .1;
+            assert!(
+                rect.max.x <= TALL_WINDOW.x,
+                "{h} is outside the window: {rect:?}"
+            );
+            rect.min.x
+        })
+        .collect();
+    let mut by_row: std::collections::BTreeMap<i64, [Option<String>; 6]> = Default::default();
+    for (text, rect) in &all {
+        if rect.center().y <= header_y + 2.0 {
+            continue;
+        }
+        if let Some(col) = columns.iter().position(|x| (rect.min.x - x).abs() < 1.0) {
+            let row = by_row
+                .entry((rect.center().y * 2.0).round() as i64)
+                .or_default();
+            row[col] = Some(text.clone());
+        }
+    }
+    by_row
+        .into_values()
+        .filter(|cells| cells.iter().all(Option::is_some))
+        .map(|cells| {
+            let [a, b, c, x, y, z] = cells.map(Option::unwrap);
+            ((a, b, c), [x, y, z])
+        })
+        .collect()
+}
+
+fn assert_cell_matches(key: &(String, String, String), got: &[String; 3], expected: [f64; 3]) {
+    for (i, (text, want)) in got.iter().zip(expected).enumerate() {
+        let value: f64 = text
+            .parse()
+            .unwrap_or_else(|_| panic!("{key:?}[{i}] = {text:?} is not a number"));
+        let rel = (value - want).abs() / want.abs().max(1e-300);
+        assert!(
+            rel <= 1e-4,
+            "{key:?} component {i}: shown {text}, forces output {want} (relative {rel:e})"
+        );
+    }
+}
+
+/// TOR-05-2qbyXRx — Given a converged run with the wall patches "wing" and "fuselage", open
+/// in Post-Processing (S-05), When the user opens the Force Breakdown table, Then the table
+/// lists "wing", "fuselage", and "Total", each with pressure, viscous, and total force
+/// components and moments about the project moment centre, And each value equals the matching
+/// value in the case's forces output within 0.01 percent. Run for both on-disk layouts (each
+/// patch in the other one too): OpenFOAM 11's nested `forces.dat` and ESI v2406's flat
+/// `force.dat` + `moment.dat`.
+#[test]
+fn test_tor_05_2qbyxrx_force_breakdown_lists_every_patch_and_total_matching_forces_output() {
+    let units_note = "Kinematic values (per unit density): the forces function object uses \
+         rhoInf = 1 with the case's kinematic pressure, so force is in m⁴/s² and moment in \
+         m⁵/s². Multiply by the fluid density in kg/m³ for N and N·m.";
+    for (n, (wing_layout, fuselage_layout)) in [
+        (ForcesLayout::Nested, ForcesLayout::Flat),
+        (ForcesLayout::Flat, ForcesLayout::Nested),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Given: Case Setup wrote the forces function objects about the project moment
+        // centre, and the run's forces output is on disk.
+        let (dir, case_dir, mut app, ctx) =
+            s05_force_case(&format!("s05-forces-{n}"), wing_layout, fuselage_layout);
+        let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+        let [cx, cy, cz] = case_writer::dict_writer::MOMENT_CENTRE;
+        let cofr = format!("CofR            ({cx} {cy} {cz});");
+        for block in ["wing_forces", "fuselage_forces", "forceCoeffs1"] {
+            let body = function_object_block(&control, block);
+            assert!(body.contains(&cofr), "{block} lacks {cofr}: {body}");
+        }
+        for patch in ["wing", "fuselage"] {
+            let body = function_object_block(&control, &format!("{patch}_forces"));
+            assert!(body.contains(&format!("patches         ({patch});")));
+        }
+
+        // When: the user opens S-05, then opens the Force Breakdown by its caption.
+        let output = open_s05(&ctx, &mut app, &[FORCE_BREAKDOWN_TITLE]);
+        assert!(
+            !painted(&output, FORCE_TABLE_HEADERS[3]),
+            "the table is closed until opened"
+        );
+        click_text_at(&ctx, &mut app, TALL_WINDOW, &output, FORCE_BREAKDOWN_TITLE);
+        let output = settled_with(
+            &ctx,
+            &mut app,
+            TALL_WINDOW,
+            &[FORCE_TABLE_HEADERS[5], "Total"],
+        );
+
+        // Then: the moment centre and units are stated …
+        let centre_line = format!(
+            "Moments about the project moment centre ({cx}, {cy}, {cz}) m (CofR of the forces \
+             function objects in system/controlDict)."
+        );
+        assert!(painted(&output, &centre_line), "{:?}", text_list(&output));
+        assert!(painted(&output, units_note), "{:?}", text_list(&output));
+
+        // … and every cell — 3 rows x force/moment x pressure/viscous/total x xyz — equals
+        // the forces output within 0.01 percent, Total = wing + fuselage.
+        let rows = painted_force_rows(&output);
+        let total = (
+            (
+                add3(WING_FORCE.0, FUSELAGE_FORCE.0),
+                add3(WING_FORCE.1, FUSELAGE_FORCE.1),
+            ),
+            (
+                add3(WING_MOMENT.0, FUSELAGE_MOMENT.0),
+                add3(WING_MOMENT.1, FUSELAGE_MOMENT.1),
+            ),
+        );
+        let mut expected = Vec::new();
+        for (patch, (force, moment)) in [
+            ("wing", (WING_FORCE, WING_MOMENT)),
+            ("fuselage", (FUSELAGE_FORCE, FUSELAGE_MOMENT)),
+            ("Total", total),
+        ] {
+            for (quantity, (p, v)) in [("Force (m⁴/s²)", force), ("Moment (m⁵/s²)", moment)] {
+                for (part, value) in [("Pressure", p), ("Viscous", v), ("Total", add3(p, v))] {
+                    expected.push((
+                        (patch.to_string(), quantity.to_string(), part.to_string()),
+                        value,
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            rows.len(),
+            18,
+            "exactly 3 patches x 2 quantities x 3 parts: {rows:?}"
+        );
+        for (key, value) in &expected {
+            let got = rows
+                .get(key)
+                .unwrap_or_else(|| panic!("row {key:?} not painted: {rows:?}"));
+            assert_cell_matches(key, got, *value);
+        }
+        // The rows are listed wing, fuselage, then Total (patches in name order, then Total).
+        let first_y = |patch: &str| rect_of(&output, patch).center().y;
+        assert!(first_y("fuselage") < first_y("wing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// UX Baseline "Screen states" on the Force Breakdown: a case with no wall patch shows the
+/// explicit empty text; a wall patch with no forces output shows a named error with the next
+/// action and a Reload Results button.
+#[test]
+fn test_s05_force_breakdown_empty_and_error_states_are_explicit() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-forces-states");
+    fixtures::write_grid_case(
+        &case_dir,
+        "simpleFoam",
+        fixtures::KINEMATIC,
+        fixtures::linear_p,
+        fixtures::linear_u,
+    );
+    // The grid's "walls" patch has no forces output.
+    let output = open_s05(&ctx, &mut app, &[FORCE_BREAKDOWN_TITLE]);
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, FORCE_BREAKDOWN_TITLE);
+    let error = "No forces output found for patch 'walls': expected \
+         postProcessing/walls_forces/<time>/forces.dat (OpenFOAM 11) or force.dat + \
+         moment.dat (OpenFOAM v2406). Re-write the case in Case Setup (click Solve on its \
+         Review step), re-run it on Run & Monitor, then click Reload Results.";
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[error]);
+    let reloads = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == crate::screens::post_processing::RELOAD_LABEL)
+        .count();
+    assert_eq!(
+        reloads, 2,
+        "Reload Results in the actions and in the error state"
+    );
+
+    // No wall patch at all: the explicit empty text after Reload Results.
+    let boundary = case_dir.join("constant/polyMesh/boundary");
+    let text = std::fs::read_to_string(&boundary).unwrap();
+    std::fs::write(&boundary, text.replace("type wall;", "type patch;")).unwrap();
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[error]);
+    let reload = texts(&output)
+        .into_iter()
+        .rfind(|(t, _)| t == crate::screens::post_processing::RELOAD_LABEL)
+        .unwrap()
+        .1;
+    click_pos(&ctx, &mut app, TALL_WINDOW, reload.center());
+    app.post_processing.wait_for_load();
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &[crate::screens::post_processing::FORCE_EMPTY_TEXT],
+    );
+    assert!(!painted(&output, error));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UX Baseline "Layout floor": at the 1024 x 768 minimum window, the opened Force Breakdown's
+/// every column header and every value column is on screen, unclipped.
+#[test]
+fn test_s05_force_breakdown_columns_reachable_at_minimum_window() {
+    let (dir, _case_dir, mut app, ctx) = s05_force_case(
+        "s05-forces-layout",
+        ForcesLayout::Nested,
+        ForcesLayout::Nested,
+    );
+    open_s05(&ctx, &mut app, &[FORCE_BREAKDOWN_TITLE]);
+    let over_body = egui::pos2(MIN_WINDOW.x - 40.0, MIN_WINDOW.y / 2.0);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -60.0),
+        modifiers: egui::Modifiers::NONE,
+    };
+    let on_screen = |rect: egui::Rect| {
+        rect.min.y > 0.0 && rect.max.y < MIN_WINDOW.y - 4.0 && rect.max.x <= MIN_WINDOW.x
+    };
+    let mut opened = false;
+    let mut found = None;
+    for _ in 0..200 {
+        let output = frame_at(
+            &ctx,
+            &mut app,
+            MIN_WINDOW,
+            vec![egui::Event::PointerMoved(over_body)],
+        );
+        let all = texts(&output);
+        if !opened {
+            if let Some((_, rect)) = all
+                .iter()
+                .find(|(t, r)| t == FORCE_BREAKDOWN_TITLE && on_screen(*r))
+            {
+                click_pos(&ctx, &mut app, MIN_WINDOW, rect.center());
+                opened = true;
+                continue;
+            }
+        } else {
+            let headers: Vec<egui::Rect> = FORCE_TABLE_HEADERS
+                .iter()
+                .filter_map(|h| all.iter().find(|(t, _)| t == h).map(|(_, r)| *r))
+                .collect();
+            if headers.len() == FORCE_TABLE_HEADERS.len() && headers.iter().all(|r| on_screen(*r)) {
+                found = Some(settled_with(
+                    &ctx,
+                    &mut app,
+                    MIN_WINDOW,
+                    &FORCE_TABLE_HEADERS,
+                ));
+                break;
+            }
+        }
+        frame_at(&ctx, &mut app, MIN_WINDOW, vec![wheel.clone()]);
+    }
+    let output = found.expect("the Force Breakdown's headers never scrolled into view");
+    let z_header = rect_of(&output, FORCE_TABLE_HEADERS[5]);
+    for header in FORCE_TABLE_HEADERS {
+        let rect = rect_of(&output, header);
+        assert!(
+            rect.max.x <= MIN_WINDOW.x && rect.max.y <= MIN_WINDOW.y,
+            "{header} clipped at 1024x768: {rect:?}"
+        );
+    }
+    // The first data row's z value sits under its header, inside the window.
+    let first_row_z = texts(&output)
+        .into_iter()
+        .filter(|(_, r)| (r.min.x - z_header.min.x).abs() < 1.0 && r.min.y > z_header.max.y)
+        .min_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y))
+        .expect("a value under the z-component header");
+    assert!(first_row_z.1.max.x <= MIN_WINDOW.x, "{first_row_z:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Progress feedback / Responsiveness budget: after the background load, redrawing S-05 —
+/// with the Force Breakdown open and a derived field read at a picked point — reads no file
+/// and recomputes nothing: the case folder is deleted and 30 more frames still show identical
+/// text, the loader ran exactly once, and the view cache was never rebuilt. Counters only, no
+/// timing.
+#[test]
+fn test_s05_frames_after_load_do_no_file_io_or_recomputation() {
+    let (dir, case_dir, mut app, ctx) =
+        s05_force_case("s05-no-io", ForcesLayout::Nested, ForcesLayout::Flat);
+    let loads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&loads);
+    app.post_processing.loader = Arc::new(move |dir, cancel| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        case_loader::load_case(dir, cancel)
+    });
+    let output = open_s05(
+        &ctx,
+        &mut app,
+        &[FORCE_BREAKDOWN_TITLE, ADD_CUT_PLANE_LABEL],
+    );
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, FORCE_BREAKDOWN_TITLE);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, ADD_CUT_PLANE_LABEL);
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, PICK_CENTRE_LABEL);
+    let before = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &[FORCE_TABLE_HEADERS[5], "Total pressure"],
+    );
+    let shown_before = text_list(&before);
+    assert!(
+        shown_before
+            .iter()
+            .any(|t| t.starts_with("Total pressure = ")),
+        "{shown_before:?}"
+    );
+    let refreshes = app.post_processing.view_refreshes;
+
+    std::fs::remove_dir_all(&case_dir).unwrap();
+    for i in 0..30 {
+        let pos = egui::pos2(10.0 + i as f32, 300.0);
+        let output = frame_at(
+            &ctx,
+            &mut app,
+            TALL_WINDOW,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        assert_eq!(text_list(&output), shown_before, "frame {i} changed");
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), 1, "loaded exactly once");
+    assert_eq!(
+        app.post_processing.view_refreshes, refreshes,
+        "no frame rebuilt the derived/summary view"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-05-qfryvEN's reference: `U = (-k y, k x, 0)` (rigid rotation) and uniform kinematic
+/// `p0` on the 10-cell grid, wall "walls" at y = 0.
+const ROTATION_K: f64 = 2.0;
+const ROTATION_P0: f64 = 10.0;
+
+/// The number after `"{label} = "` in the painted readout, and the whole readout line.
+fn readout_value(output: &egui::FullOutput, label: &str) -> (f64, String) {
+    let prefix = format!("{label} = ");
+    let line = text_list(output)
+        .into_iter()
+        .find(|t| t.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} readout in {:?}", text_list(output)));
+    let value = line[prefix.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|_| panic!("{line:?} has no number"));
+    (value, line)
+}
+
+/// Opens the field selector and picks `label` from its rendered list.
+fn select_derived_field(ctx: &egui::Context, app: &mut StokesFoamApp, label: &str) {
+    let output = frame_at(ctx, app, TALL_WINDOW, vec![]);
+    let field_label = rect_of(&output, FIELD_SELECTOR_LABEL);
+    // The combo's button is the text left of its "Field" label, on the same row.
+    let current = app.post_processing.selected_field.label();
+    let button = texts(&output)
+        .into_iter()
+        .find(|(t, r)| t == current && (r.center().y - field_label.center().y).abs() < 4.0)
+        .expect("the field selector's button")
+        .1;
+    click_pos(ctx, app, TALL_WINDOW, button.center());
+    let open = settled_with(ctx, app, TALL_WINDOW, &[label]);
+    let entry = texts(&open)
+        .into_iter()
+        .find(|(t, r)| t == label && r.min.y > button.max.y)
+        .unwrap_or_else(|| panic!("{label} is not listed"))
+        .1;
+    click_pos(ctx, app, TALL_WINDOW, entry.center());
+    assert_eq!(app.post_processing.selected_field.label(), label);
+}
+
+/// TOR-05-qfryvEN — Given a converged 10-cell reference case with a known analytic velocity
+/// and pressure field, open in Post-Processing (S-05), When the user opens the field selector,
+/// Then "Total pressure", "Vorticity", "Q-criterion", "Wall shear stress", and "y+" are listed
+/// (read from the rendered drop-down), And each of those fields, when displayed — selected,
+/// then read by clicking each cell centre on the cut plane in the viewport — equals the
+/// analytic value in every cell (or wall face) within 0.1 percent.
+#[test]
+fn test_tor_05_qfryven_field_selector_lists_derived_fields_matching_analytic_values() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-derived");
+    fixtures::write_grid_case(
+        &case_dir,
+        "simpleFoam",
+        fixtures::KINEMATIC,
+        |_| ROTATION_P0,
+        |c| [-ROTATION_K * c[1], ROTATION_K * c[0], 0.0],
+    );
+    let output = open_s05(&ctx, &mut app, &[FIELD_SELECTOR_LABEL, ADD_CUT_PLANE_LABEL]);
+
+    // When the user opens the field selector: exactly these five, in this order.
+    let field_label = rect_of(&output, FIELD_SELECTOR_LABEL);
+    let button = texts(&output)
+        .into_iter()
+        .find(|(t, r)| t == "Total pressure" && (r.center().y - field_label.center().y).abs() < 4.0)
+        .expect("the field selector's button")
+        .1;
+    click_pos(&ctx, &mut app, TALL_WINDOW, button.center());
+    let open = settled_with(&ctx, &mut app, TALL_WINDOW, &["y+"]);
+    let all_labels: Vec<&str> = DerivedField::ALL.iter().map(|f| f.label()).collect();
+    let mut listed: Vec<(String, egui::Rect)> = texts(&open)
+        .into_iter()
+        .filter(|(t, r)| all_labels.contains(&t.as_str()) && r.min.y > button.max.y)
+        .collect();
+    listed.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+    let listed: Vec<String> = listed.into_iter().map(|(t, _)| t).collect();
+    assert_eq!(
+        listed,
+        vec![
+            "Total pressure",
+            "Vorticity",
+            "Q-criterion",
+            "Wall shear stress",
+            "y+"
+        ]
+    );
+    // Close it again (Escape).
+    frame_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[ADD_CUT_PLANE_LABEL]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, ADD_CUT_PLANE_LABEL);
+    assert!(painted(&output, "Cut plane: z = 0.5 m"));
+    let nu = fixtures::NU;
+    let k = ROTATION_K;
+    type Analytic<'a> = Box<dyn Fn([f64; 3]) -> f64 + 'a>;
+    let checks: [(&str, Analytic, &str); 5] = [
+        (
+            "Total pressure",
+            Box::new(|c: [f64; 3]| ROTATION_P0 + 0.5 * k * k * (c[0] * c[0] + c[1] * c[1])),
+            "m²/s²",
+        ),
+        ("Vorticity", Box::new(|_| 2.0 * k), "1/s"),
+        ("Q-criterion", Box::new(|_| k * k), "1/s²"),
+        ("Wall shear stress", Box::new(|_| nu * k), "m²/s²"),
+        ("y+", Box::new(|_| 0.5 * (nu * k).sqrt() / nu), ""),
+    ];
+    for (label, analytic, unit) in &checks {
+        select_derived_field(&ctx, &mut app, label);
+        let wall_based = matches!(*label, "Wall shear stress" | "y+");
+        let centres = fixtures::cell_centres();
+        for (cell, centre) in centres.iter().enumerate() {
+            // Wall fields: every wall face (one under each bottom-row cell).
+            if wall_based && centre[1] > 1.0 {
+                continue;
+            }
+            let rect = app.post_processing.viewport_rect.expect("viewport drawn");
+            let target = centre.map(|v| v as f32);
+            let pos = app
+                .post_viewport
+                .world_to_screen(target, rect)
+                .expect("in front of the camera");
+            let output = click_pos(&ctx, &mut app, TALL_WINDOW, pos);
+            let (value, line) = readout_value(&output, label);
+            let expected = analytic(*centre);
+            assert!(
+                (value - expected).abs() / expected.abs() < 0.001,
+                "{label} at cell {cell}: shown {value}, analytic {expected} ({line})"
+            );
+            if !unit.is_empty() {
+                assert!(line.contains(&format!(" {unit} ")), "{line}");
+            }
+            if wall_based {
+                assert!(
+                    line.contains(&format!("at wall face {cell} of patch 'walls'")),
+                    "the readout names the wall face nearest the pick: {line}"
+                );
+            } else {
+                assert!(line.contains(&format!("in cell {cell} ")), "{line}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

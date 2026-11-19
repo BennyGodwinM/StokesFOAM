@@ -1635,6 +1635,9 @@ impl StokesFoamApp {
                 if action.export_report {
                     self.export_post_processing_report();
                 }
+                if action.reload {
+                    self.post_processing.retry(now);
+                }
             }
         }
     }

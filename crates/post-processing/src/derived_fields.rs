@@ -6,134 +6,344 @@
 //! value at every face, including boundary faces with no stored boundary-condition type here),
 //! each gradient component is a directional divided difference along the dominant axis of each
 //! `cell_neighbours` link: a central difference when both a "+axis" and "-axis" neighbour exist,
-//! a one-sided difference when only one does, and zero when neither does. A one-sided divided
-//! difference of a truly affine (linear) field is exact regardless of step size — unlike a
-//! flux-balance reconstruction, it needs no boundary face value at all — so this is exact for
-//! the locally-affine reference fields this epic's TOR is verified against, and a reasonable
+//! and a one-sided difference when only one does. A one-sided divided difference of a truly
+//! affine (linear) field is exact regardless of step size — unlike a flux-balance
+//! reconstruction, it needs no boundary face value at all — so this is exact for the
+//! locally-affine reference fields this epic's TOR is verified against, and a reasonable
 //! approximation for the smoothly-varying fields real post-processing displays, on the
 //! structured/near-structured hex meshes this MVP's `snappyHexMesh` produces.
+//!
+//! **No silent zero gradients:** an axis along which the mesh has no neighbour link anywhere
+//! (`resolved_axes` — a one-cell-thick 2D/1D case, whose `empty` direction OpenFOAM itself
+//! never differentiates) has a zero gradient by definition. A cell with no neighbour along an
+//! axis the mesh *does* resolve, or an out-of-range index, is a `GradientError` — never a
+//! guessed zero.
+//!
+//! **Computed once per load:** `compute_derived_fields` evaluates every derived field for every
+//! cell and wall face in O(cells + links), on the background case loader's thread
+//! (`case_loader::load_case`), so the screen only ever displays stored values (UX Baseline
+//! "Responsiveness budget": UI frame time under 50 ms).
 
+use crate::field_reader::ResultFields;
 use crate::poly_mesh::{PolyMesh, WallFace};
 use crate::PostProcessingError;
+
+/// The unit label `field_reader::unit_label` gives kinematic pressure (`[0 2 -2 0 0 0 0]`).
+pub const KINEMATIC_PRESSURE_UNIT: &str = "m²/s²";
 
 /// TOR-05-qfryvEN: total (kinematic) pressure — static kinematic pressure plus dynamic head.
 pub fn total_pressure(p: f64, u: [f64; 3]) -> f64 {
     p + 0.5 * (u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
 }
 
-/// The divided-difference gradient of one scalar field at `cell`, using only `cell_neighbours`
-/// connectivity (no face values) — see this module's Key Decision.
-pub fn scalar_gradient(
-    cell: usize,
-    cell_centers: &[[f64; 3]],
-    cell_neighbours: &[Vec<usize>],
-    values: &[f64],
-) -> [f64; 3] {
-    // Defensive against a malformed mesh on disk (an out-of-range index in `owner`/`neighbour`,
-    // or a cell with no recorded center/value): never panic, just contribute nothing.
-    let Some(center) = cell_centers.get(cell).copied() else {
-        return [0.0; 3];
-    };
-    let Some(&value) = values.get(cell) else {
-        return [0.0; 3];
-    };
-    let neighbours = cell_neighbours.get(cell).map(Vec::as_slice).unwrap_or(&[]);
-    let mut grad = [0.0_f64; 3];
-    for axis in 0..3 {
-        let mut pos: Option<(f64, f64)> = None;
-        let mut neg: Option<(f64, f64)> = None;
-        for &n in neighbours {
-            let (Some(&neighbour_center), Some(&neighbour_value)) =
-                (cell_centers.get(n), values.get(n))
-            else {
-                continue;
-            };
-            let d = [
-                neighbour_center[0] - center[0],
-                neighbour_center[1] - center[1],
-                neighbour_center[2] - center[2],
-            ];
-            let Some(dominant) = (0..3).max_by(|&a, &b| d[a].abs().total_cmp(&d[b].abs())) else {
-                continue;
-            };
-            if dominant != axis {
-                continue;
+/// Why a gradient could not be formed at a cell — reported, never replaced by zero.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GradientError {
+    /// The cell index has no centre or no value.
+    CellOutOfRange { cell: usize },
+    /// A recorded neighbour of `cell` has no centre or no value.
+    NeighbourOutOfRange { cell: usize, neighbour: usize },
+    /// The mesh resolves `axis`, but `cell` has no neighbour along it.
+    NoNeighbourAlongAxis { cell: usize, axis: usize },
+}
+
+impl std::fmt::Display for GradientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GradientError::CellOutOfRange { cell } => {
+                write!(
+                    f,
+                    "cell {cell} has no centre or value in the loaded mesh/fields"
+                )
             }
-            if d[axis] > 0.0 {
-                pos = Some((d[axis], neighbour_value));
-            } else if d[axis] < 0.0 {
-                neg = Some((d[axis], neighbour_value));
+            GradientError::NeighbourOutOfRange { cell, neighbour } => write!(
+                f,
+                "cell {cell} lists neighbour {neighbour}, which is not in the loaded mesh/fields"
+            ),
+            GradientError::NoNeighbourAlongAxis { cell, axis } => write!(
+                f,
+                "cell {cell} has no neighbour along {} although the mesh is resolved along it",
+                ["x", "y", "z"][*axis]
+            ),
+        }
+    }
+}
+
+fn dominant_axis(d: [f64; 3]) -> Option<usize> {
+    (0..3).max_by(|&a, &b| d[a].abs().total_cmp(&d[b].abs()))
+}
+
+/// Which axes the mesh resolves: `true` when at least one neighbour link anywhere in the mesh
+/// is dominant along that axis. An unresolved axis is a one-cell-thick (2D/1D) direction.
+pub fn resolved_axes(poly_mesh: &PolyMesh) -> [bool; 3] {
+    let mut resolved = [false; 3];
+    for (cell, neighbours) in poly_mesh.cell_neighbours.iter().enumerate() {
+        let Some(c) = poly_mesh.cell_centers.get(cell) else {
+            continue;
+        };
+        for &n in neighbours {
+            let Some(nc) = poly_mesh.cell_centers.get(n) else {
+                continue;
+            };
+            if let Some(axis) = dominant_axis([nc[0] - c[0], nc[1] - c[1], nc[2] - c[2]]) {
+                resolved[axis] = true;
             }
         }
-        grad[axis] = match (pos, neg) {
+    }
+    resolved
+}
+
+/// The divided-difference gradient at `cell` of the field `value_of` (cell index → value),
+/// using only `cell_neighbours` connectivity — see this module's Key Decision. `value_of`
+/// reads straight from the caller's storage, so no per-cell copy of the field is made.
+fn gradient_with(
+    cell: usize,
+    poly_mesh: &PolyMesh,
+    resolved: [bool; 3],
+    value_of: impl Fn(usize) -> Option<f64>,
+) -> Result<[f64; 3], GradientError> {
+    let center = *poly_mesh
+        .cell_centers
+        .get(cell)
+        .ok_or(GradientError::CellOutOfRange { cell })?;
+    let value = value_of(cell).ok_or(GradientError::CellOutOfRange { cell })?;
+    let neighbours = poly_mesh
+        .cell_neighbours
+        .get(cell)
+        .ok_or(GradientError::CellOutOfRange { cell })?;
+    let mut pos: [Option<(f64, f64)>; 3] = [None; 3];
+    let mut neg: [Option<(f64, f64)>; 3] = [None; 3];
+    for &n in neighbours {
+        let (Some(&neighbour_center), Some(neighbour_value)) =
+            (poly_mesh.cell_centers.get(n), value_of(n))
+        else {
+            return Err(GradientError::NeighbourOutOfRange { cell, neighbour: n });
+        };
+        let d = [
+            neighbour_center[0] - center[0],
+            neighbour_center[1] - center[1],
+            neighbour_center[2] - center[2],
+        ];
+        let Some(axis) = dominant_axis(d) else {
+            continue;
+        };
+        if d[axis] > 0.0 {
+            pos[axis] = Some((d[axis], neighbour_value));
+        } else if d[axis] < 0.0 {
+            neg[axis] = Some((d[axis], neighbour_value));
+        }
+    }
+    let mut grad = [0.0_f64; 3];
+    for (axis, slot) in grad.iter_mut().enumerate() {
+        *slot = match (pos[axis], neg[axis]) {
             (Some((dp, vp)), Some((dn, vn))) => (vp - vn) / (dp - dn),
             (Some((dp, vp)), None) => (vp - value) / dp,
             (None, Some((dn, vn))) => (vn - value) / dn,
-            (None, None) => 0.0,
+            (None, None) if !resolved[axis] => 0.0,
+            (None, None) => return Err(GradientError::NoNeighbourAlongAxis { cell, axis }),
         };
     }
-    grad
+    Ok(grad)
+}
+
+/// The divided-difference gradient of one scalar field at `cell` (see `gradient_with`).
+pub fn scalar_gradient(
+    cell: usize,
+    poly_mesh: &PolyMesh,
+    resolved: [bool; 3],
+    values: &[f64],
+) -> Result<[f64; 3], GradientError> {
+    gradient_with(cell, poly_mesh, resolved, |i| values.get(i).copied())
+}
+
+fn reconstruct_with(
+    point: [f64; 3],
+    cell: usize,
+    poly_mesh: &PolyMesh,
+    resolved: [bool; 3],
+    value_of: impl Fn(usize) -> Option<f64>,
+) -> Result<f64, GradientError> {
+    let centre = *poly_mesh
+        .cell_centers
+        .get(cell)
+        .ok_or(GradientError::CellOutOfRange { cell })?;
+    let value = value_of(cell).ok_or(GradientError::CellOutOfRange { cell })?;
+    let grad = gradient_with(cell, poly_mesh, resolved, value_of)?;
+    Ok(value
+        + grad[0] * (point[0] - centre[0])
+        + grad[1] * (point[1] - centre[1])
+        + grad[2] * (point[2] - centre[2]))
 }
 
 /// TOR-05-z7SkUGs: a scalar field's value at an arbitrary `point`, reconstructed linearly from
 /// `cell` (the caller passes the cell whose centre is nearest the point — on the hex meshes
 /// this MVP produces, the cell containing it): `phi(x) = phi_c + grad(phi)_c . (x - x_c)`,
 /// with this module's divided-difference gradient. Exact for an affine field, and the standard
-/// second-order cell-centred reconstruction otherwise. `None` if `cell` is out of range.
+/// second-order cell-centred reconstruction otherwise.
 pub fn reconstruct_scalar_at(
     point: [f64; 3],
     cell: usize,
     poly_mesh: &PolyMesh,
+    resolved: [bool; 3],
     values: &[f64],
-) -> Option<f64> {
-    let centre = *poly_mesh.cell_centers.get(cell)?;
-    let value = *values.get(cell)?;
-    let grad = scalar_gradient(
-        cell,
-        &poly_mesh.cell_centers,
-        &poly_mesh.cell_neighbours,
-        values,
-    );
-    Some(
-        value
-            + grad[0] * (point[0] - centre[0])
-            + grad[1] * (point[1] - centre[1])
-            + grad[2] * (point[2] - centre[2]),
-    )
+) -> Result<f64, GradientError> {
+    reconstruct_with(point, cell, poly_mesh, resolved, |i| values.get(i).copied())
 }
 
-/// `reconstruct_scalar_at`, component by component, for a vector field.
+/// `reconstruct_scalar_at`, component by component, for a vector field (read in place).
 pub fn reconstruct_vector_at(
     point: [f64; 3],
     cell: usize,
     poly_mesh: &PolyMesh,
+    resolved: [bool; 3],
     values: &[[f64; 3]],
-) -> Option<[f64; 3]> {
+) -> Result<[f64; 3], GradientError> {
     let mut out = [0.0; 3];
     for (i, slot) in out.iter_mut().enumerate() {
-        let component: Vec<f64> = values.iter().map(|v| v[i]).collect();
-        *slot = reconstruct_scalar_at(point, cell, poly_mesh, &component)?;
+        *slot = reconstruct_with(point, cell, poly_mesh, resolved, |c| {
+            values.get(c).map(|v| v[i])
+        })?;
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The velocity-gradient (Jacobian) tensor at `cell`: `jacobian[i][j]` is `d(U_i)/d(x_j)`.
+/// Reads each component in place — no copy of the velocity field per cell.
 pub fn velocity_jacobian(
     cell: usize,
     poly_mesh: &PolyMesh,
+    resolved: [bool; 3],
     velocities: &[[f64; 3]],
-) -> [[f64; 3]; 3] {
+) -> Result<[[f64; 3]; 3], GradientError> {
     let mut jacobian = [[0.0_f64; 3]; 3];
     for (i, component) in jacobian.iter_mut().enumerate() {
-        let scalar: Vec<f64> = velocities.iter().map(|u| u[i]).collect();
-        *component = scalar_gradient(
-            cell,
-            &poly_mesh.cell_centers,
-            &poly_mesh.cell_neighbours,
-            &scalar,
-        );
+        *component = gradient_with(cell, poly_mesh, resolved, |c| {
+            velocities.get(c).map(|v| v[i])
+        })?;
     }
-    jacobian
+    Ok(jacobian)
+}
+
+/// TOR-05-qfryvEN: one wall face's derived values, with where the face is — so a readout can
+/// name the wall face nearest a picked point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallFaceSample {
+    pub patch: String,
+    /// The face's 0-based position within its patch.
+    pub index_in_patch: usize,
+    pub centre: [f64; 3],
+    /// Kinematic wall shear stress `tau_w / rho`, m²/s².
+    pub tau_w: f64,
+    /// Dimensionless.
+    pub y_plus: f64,
+}
+
+/// TOR-05-qfryvEN: every derived field, evaluated once per load. Each is either its values or
+/// a message naming why it is unavailable and what to do — never a silent default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DerivedFields {
+    /// Kinematic total pressure per cell, m²/s².
+    pub total_pressure: Result<Vec<f64>, String>,
+    /// Vorticity magnitude per cell, 1/s.
+    pub vorticity: Result<Vec<f64>, String>,
+    /// Q-criterion per cell, 1/s².
+    pub q_criterion: Result<Vec<f64>, String>,
+    /// Wall shear stress and y+ per wall face, every wall patch in name order.
+    pub wall: Result<Vec<WallFaceSample>, String>,
+}
+
+/// The next action shown with any "nu unavailable" message.
+pub const NU_UNAVAILABLE: &str = "unavailable: no valid kinematic viscosity (nu > 0) was found \
+     in constant/transportProperties or constant/physicalProperties. Add `nu [0 2 -1 0 0 0 0] \
+     <value>;` to constant/transportProperties (OpenFOAM v2406) or \
+     constant/physicalProperties (OpenFOAM 11), then click Reload Results.";
+
+/// TOR-05-qfryvEN: computes every derived field from the loaded mesh and raw fields in one
+/// pass each — O(cells + neighbour links) for the cell fields, O(wall faces) for the wall
+/// fields. Runs on the case loader's background thread.
+pub fn compute_derived_fields(
+    poly_mesh: &PolyMesh,
+    fields: &ResultFields,
+    nu: Option<f64>,
+) -> DerivedFields {
+    let n = poly_mesh.cell_centers.len();
+    let u = fields.vector_values("U", n).ok_or_else(|| {
+        "unavailable: the final time directory has no per-cell vector field U. Re-run the \
+         solver to completion, then click Reload Results."
+            .to_string()
+    });
+    let total_pressure = u.clone().and_then(|u| {
+        let unit = fields.unit("p");
+        if unit != KINEMATIC_PRESSURE_UNIT {
+            return Err(format!(
+                "unavailable: p is in {unit}, not kinematic pressure ({KINEMATIC_PRESSURE_UNIT}); \
+                 total pressure p + ½|U|² is defined here for incompressible (kinematic) \
+                 solvers only, and this case has no density field to convert it. Open a case \
+                 solved with an incompressible solver such as simpleFoam."
+            ));
+        }
+        let p = fields.scalar_values("p", n).ok_or_else(|| {
+            "unavailable: the final time directory has no per-cell scalar field p. Re-run the \
+             solver to completion, then click Reload Results."
+                .to_string()
+        })?;
+        Ok(p.iter()
+            .zip(&u)
+            .map(|(p, u)| total_pressure(*p, *u))
+            .collect())
+    });
+    let resolved = resolved_axes(poly_mesh);
+    let jacobians: Result<Vec<[[f64; 3]; 3]>, String> = u.clone().and_then(|u| {
+        (0..n)
+            .map(|cell| velocity_jacobian(cell, poly_mesh, resolved, &u))
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                format!(
+                    "unavailable: the velocity gradient could not be formed ({e}). Re-mesh the \
+                     case on the Mesh tab, re-run it, then click Reload Results."
+                )
+            })
+    });
+    let vorticity = jacobians
+        .clone()
+        .map(|js| js.into_iter().map(vorticity_magnitude).collect());
+    let q_criterion = jacobians.map(|js| js.into_iter().map(q_criterion).collect());
+    let wall = u.and_then(|u| {
+        let nu = nu.ok_or_else(|| NU_UNAVAILABLE.to_string())?;
+        let mut samples = Vec::new();
+        for (patch, faces) in &poly_mesh.wall_faces {
+            for (index_in_patch, wf) in faces.iter().enumerate() {
+                let u_cell = *u.get(wf.owner_cell).ok_or_else(|| {
+                    format!(
+                        "unavailable: wall face {index_in_patch} of patch '{patch}' names owner \
+                         cell {}, which is not in the mesh. Re-mesh the case on the Mesh tab, \
+                         then click Reload Results.",
+                        wf.owner_cell
+                    )
+                })?;
+                let sample = wall_shear_and_y_plus(u_cell, wf, nu).map_err(|e| {
+                    format!(
+                        "unavailable at wall face {index_in_patch} of patch '{patch}': {e}. \
+                         Re-mesh the case on the Mesh tab, then click Reload Results."
+                    )
+                })?;
+                samples.push(WallFaceSample {
+                    patch: patch.clone(),
+                    index_in_patch,
+                    centre: wf.centre,
+                    tau_w: sample.tau_w,
+                    y_plus: sample.y_plus,
+                });
+            }
+        }
+        Ok(samples)
+    });
+    DerivedFields {
+        total_pressure,
+        vorticity,
+        q_criterion,
+        wall,
+    }
 }
 
 /// `curl(U) = (dw/dy - dv/dz, du/dz - dw/dx, dv/dx - du/dy)`, as a magnitude.
@@ -222,7 +432,22 @@ pub struct WallShearSample {
     pub y_plus: f64,
 }
 
-pub fn wall_shear_and_y_plus(u_cell: [f64; 3], wall_face: &WallFace, nu: f64) -> WallShearSample {
+/// Refuses (rather than clamps) a non-positive wall distance or `nu`: either would otherwise
+/// turn into an unbounded or meaningless value presented as a measurement.
+pub fn wall_shear_and_y_plus(
+    u_cell: [f64; 3],
+    wall_face: &WallFace,
+    nu: f64,
+) -> Result<WallShearSample, String> {
+    if !(wall_face.distance > 0.0 && wall_face.distance.is_finite()) {
+        return Err(format!(
+            "the owner cell centre is {} m from the wall face (must be > 0)",
+            wall_face.distance
+        ));
+    }
+    if !(nu > 0.0 && nu.is_finite()) {
+        return Err(format!("nu = {nu} m²/s is not a positive viscosity"));
+    }
     let n = wall_face.normal;
     let un = u_cell[0] * n[0] + u_cell[1] * n[1] + u_cell[2] * n[2];
     let tangential = [
@@ -234,11 +459,11 @@ pub fn wall_shear_and_y_plus(u_cell: [f64; 3], wall_face: &WallFace, nu: f64) ->
         + tangential[1] * tangential[1]
         + tangential[2] * tangential[2])
         .sqrt();
-    let distance = wall_face.distance.max(f64::EPSILON);
-    let tau_w = nu * mag / distance;
-    let u_tau = tau_w.max(0.0).sqrt();
+    let tau_w = nu * mag / wall_face.distance;
+    // `mag >= 0`, so `tau_w >= 0` and its square root is real.
+    let u_tau = tau_w.sqrt();
     let y_plus = wall_face.distance * u_tau / nu;
-    WallShearSample { tau_w, y_plus }
+    Ok(WallShearSample { tau_w, y_plus })
 }
 
 #[cfg(test)]
@@ -296,8 +521,9 @@ mod tests {
         let k = 2.0;
         let (poly_mesh, velocities) = rotation_grid_fixture(k);
         let expected = 2.0 * k; // curl of rigid rotation (0,0,2k).
+        let resolved = resolved_axes(&poly_mesh);
         for cell in 0..poly_mesh.cell_centers.len() {
-            let jacobian = velocity_jacobian(cell, &poly_mesh, &velocities);
+            let jacobian = velocity_jacobian(cell, &poly_mesh, resolved, &velocities).unwrap();
             let got = vorticity_magnitude(jacobian);
             assert!(
                 (got - expected).abs() / expected < 0.001,
@@ -311,14 +537,62 @@ mod tests {
         let k = 2.0;
         let (poly_mesh, velocities) = rotation_grid_fixture(k);
         let expected = k * k; // pure rotation: Q = k^2 (zero strain).
+        let resolved = resolved_axes(&poly_mesh);
         for cell in 0..poly_mesh.cell_centers.len() {
-            let jacobian = velocity_jacobian(cell, &poly_mesh, &velocities);
+            let jacobian = velocity_jacobian(cell, &poly_mesh, resolved, &velocities).unwrap();
             let got = q_criterion(jacobian);
             assert!(
                 (got - expected).abs() / expected < 0.001,
                 "cell {cell}: got {got}, expected {expected}"
             );
         }
+    }
+
+    /// The 5x2 grid is one cell thick in z: z is unresolved (zero gradient by definition), x
+    /// and y are resolved.
+    #[test]
+    fn test_resolved_axes_marks_the_one_cell_thick_direction_unresolved() {
+        let (poly_mesh, _) = rotation_grid_fixture(1.0);
+        assert_eq!(resolved_axes(&poly_mesh), [true, true, false]);
+    }
+
+    /// No silent zero gradient: a cell with no neighbour along an axis the mesh resolves, or a
+    /// neighbour index outside the mesh, is an error naming the cell — not a zero.
+    #[test]
+    fn test_gradient_is_an_error_not_zero_when_a_resolved_axis_has_no_neighbour() {
+        let (mut poly_mesh, velocities) = rotation_grid_fixture(1.0);
+        // Cell 0 loses both its neighbours: x and y are still resolved elsewhere in the mesh.
+        for list in poly_mesh.cell_neighbours.iter_mut() {
+            list.retain(|&n| n != 0);
+        }
+        poly_mesh.cell_neighbours[0].clear();
+        let resolved = resolved_axes(&poly_mesh);
+        assert_eq!(
+            velocity_jacobian(0, &poly_mesh, resolved, &velocities),
+            Err(GradientError::NoNeighbourAlongAxis { cell: 0, axis: 0 })
+        );
+
+        let (mut poly_mesh, velocities) = rotation_grid_fixture(1.0);
+        poly_mesh.cell_neighbours[0].push(99);
+        assert_eq!(
+            velocity_jacobian(0, &poly_mesh, [true, true, false], &velocities),
+            Err(GradientError::NeighbourOutOfRange {
+                cell: 0,
+                neighbour: 99
+            })
+        );
+    }
+
+    /// A zero wall distance is refused, never clamped to a tiny positive number.
+    #[test]
+    fn test_wall_shear_refuses_a_zero_wall_distance() {
+        let wall_face = WallFace {
+            owner_cell: 0,
+            normal: [0.0, -1.0, 0.0],
+            distance: 0.0,
+            centre: [0.0; 3],
+        };
+        assert!(wall_shear_and_y_plus([1.0, 0.0, 0.0], &wall_face, 0.01).is_err());
     }
 
     #[test]
@@ -392,8 +666,9 @@ mod tests {
             owner_cell: 0,
             normal: [0.0, -1.0, 0.0], // outward from the domain, pointing to -y
             distance,
+            centre: [1.5, 0.0, 0.5],
         };
-        let sample = wall_shear_and_y_plus(u_cell, &wall_face, nu);
+        let sample = wall_shear_and_y_plus(u_cell, &wall_face, nu).unwrap();
 
         let expected_tau_w = nu * k;
         assert!((sample.tau_w - expected_tau_w).abs() / expected_tau_w < 0.001);

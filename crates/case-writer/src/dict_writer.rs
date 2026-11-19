@@ -130,9 +130,11 @@ pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldE
 
     // TOR-05-2qbyXRx: a `forces` function object per wall patch, so the Force Breakdown table
     // has a source. Appends to the `system/controlDict` `meshing::case_writer` already wrote;
-    // never rewrites it. No TOR or control yet exposes a custom moment centre, so it defaults
-    // to the origin (this epic's Key Decisions). A patch whose function object an earlier write
-    // (Retry, re-Solve) already added is skipped, so re-writing never duplicates it.
+    // never rewrites it. Moments are about the project moment centre `MOMENT_CENTRE` — the
+    // same single value `forceCoeffs1` uses and the Review step declares; Post-Processing reads
+    // it back from this file (`forces_reader::read_forces_settings`) for the table header. A
+    // patch whose function object an earlier write (Retry, re-Solve) already added is skipped,
+    // so re-writing never duplicates it.
     let wall_patches: Vec<String> = state
         .patch_roles
         .iter()
@@ -159,9 +161,10 @@ pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldE
     Ok(())
 }
 
-/// The moment centre both the per-patch `forces` and the `forceCoeffs` function objects use:
-/// the origin of the geometry's coordinates (declared on the Review step; no control makes it
-/// user-configurable yet).
+/// The project moment centre (m) — the one source of truth both the per-patch `forces` and the
+/// `forceCoeffs` function objects are written with, and the value the Case Setup Review step
+/// declares: the origin of the geometry's coordinates (no control makes it user-configurable
+/// yet). It persists in the written `system/controlDict` (`CofR`), which Post-Processing reads.
 pub const MOMENT_CENTRE: [f64; 3] = [0.0, 0.0, 0.0];
 /// TOR-04-PAzJ5Rl: the force-coefficient axes, from the case's own conventions — drag along the
 /// inflow direction (+x, see the module doc), lift along +y normal to it, pitching moment about

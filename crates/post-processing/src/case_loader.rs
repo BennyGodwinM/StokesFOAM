@@ -21,6 +21,12 @@ pub struct LoadedCase {
     pub nu: Option<f64>,
     /// The `application` entry of `system/controlDict`, or the problem reading it.
     pub solver: Result<String, String>,
+    /// TOR-05-qfryvEN: every derived field, computed here on the loader's thread — once per
+    /// load, never per frame.
+    pub derived: crate::derived_fields::DerivedFields,
+    /// TOR-05-2qbyXRx: the Force Breakdown, read here once per load (and again on Retry /
+    /// Reload Results), never per frame.
+    pub forces: crate::forces_reader::ForceBreakdownState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,8 +130,19 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
         .map_err(|_| CaseLoadError::Incomplete)?;
 
     check(cancel)?;
+    let nu = crate::derived_fields::read_case_kinematic_viscosity(case_dir);
+    let derived = crate::derived_fields::compute_derived_fields(&poly_mesh, &fields, nu);
+
+    check(cancel)?;
+    let wall_patches: Vec<String> = poly_mesh.wall_faces.keys().cloned().collect();
+    let forces =
+        crate::forces_reader::read_force_breakdown(case_dir, &wall_patches, fields.unit("p"));
+
+    check(cancel)?;
     Ok(LoadedCase {
-        nu: crate::derived_fields::read_case_kinematic_viscosity(case_dir),
+        nu,
+        derived,
+        forces,
         solver: read_solver_application(case_dir),
         poly_mesh,
         fields,

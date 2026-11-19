@@ -111,12 +111,14 @@ pub fn parse_owner_or_neighbour(text: &str) -> Result<Vec<usize>, PostProcessing
 /// A wall-boundary face, carried for the derived wall-shear-stress and y+ fields
 /// (TOR-05-qfryvEN). `normal` is a unit outward normal computed from the face's own vertices
 /// (Newell's method); `distance` is the owner cell center's distance from the face along that
-/// normal.
+/// normal. `centre` is the face's vertex-average centre, so a readout can name the wall face
+/// nearest a picked point.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WallFace {
     pub owner_cell: usize,
     pub normal: [f64; 3],
     pub distance: f64,
+    pub centre: [f64; 3],
 }
 
 /// One boundary face (every face past the internal ones — `faces[neighbour.len()..]`), kept
@@ -367,6 +369,7 @@ pub fn build_wall_faces(
                 owner_cell,
                 normal,
                 distance,
+                centre: fc,
             });
         }
         wall_faces.insert(patch.name.clone(), entries);

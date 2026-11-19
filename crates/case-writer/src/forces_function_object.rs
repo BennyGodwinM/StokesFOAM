@@ -8,8 +8,8 @@
 use std::path::Path;
 
 /// The `<patch>_forces` function-object block bodies, one per wall patch, moments about
-/// `moment_centre` (the project's moment centre — a fixed `(0 0 0)` default today; no TOR or
-/// control yet makes it user-configurable, see this epic's Key Decisions). No surrounding
+/// `moment_centre` (the project moment centre, `dict_writer::MOMENT_CENTRE` — the same value
+/// `forceCoeffs1` uses and the Review step declares). No surrounding
 /// `functions { }` of its own — the caller inserts this into the shared block via
 /// `functions_block::insert_or_append_functions_entry`.
 pub fn forces_function_object_text(wall_patches: &[String], moment_centre: [f64; 3]) -> String {
