@@ -131,7 +131,8 @@ fn test_restores_size_position_clamped() {
 /// plain `MenuItem` that happens to be named "Undo" would not satisfy this.
 #[test]
 fn test_standard_menus_and_roles() {
-    let menu = build_native_menu().menu;
+    let _menu_lock = lock_native_menu();
+    let menu = build_native_menu_unlocked().menu;
     let items = menu.items();
     let names: Vec<String> = items
         .iter()
@@ -167,7 +168,8 @@ fn test_standard_menus_and_roles() {
 /// The accelerator *performing* Undo is exercised in `test_accelerator_performs_undo`.
 #[test]
 fn test_menu_items_display_accelerators() {
-    let menu = build_native_menu().menu;
+    let _menu_lock = lock_native_menu();
+    let menu = build_native_menu_unlocked().menu;
     let edit = menu
         .items()
         .iter()
@@ -198,6 +200,14 @@ fn unique_dir(label: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Holds the native-menu lock for a whole test that builds and inspects a menu, so menus
+/// built by other tests' app constructions never interleave with the inspection.
+fn lock_native_menu() -> std::sync::MutexGuard<'static, ()> {
+    super::NATIVE_MENU_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 /// A fresh launch with nothing persisted.
@@ -783,7 +793,8 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
 
     // A non-trivial case: geometry, patches, mesh outcome, filled case setup, settings.
     let mut state = crate::project_state::tests::non_trivial_state();
-    state.run.num_cores = Some(1);
+    // Mesh and run share one project core count (apply_state keeps them equal).
+    state.run.num_cores = state.mesh.num_cores;
     app.with_undo_snapshot(|app| app.apply_state(&state));
     // Change history, through the real Override path.
     app.mesh.override_justification = "Skewness accepted for a preliminary study".to_string();
@@ -1019,7 +1030,8 @@ fn test_delete_unlocked_run_confirms_with_safe_default_and_escape_cancels() {
 /// File > Open Project… exists with its Ctrl+O accelerator, and Ctrl+O is what the app reads.
 #[test]
 fn test_file_menu_has_open_project_with_ctrl_o() {
-    let native = build_native_menu();
+    let _menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
     let file = native
         .menu
         .items()
@@ -2384,7 +2396,8 @@ fn test_loading_state_offers_cancel_after_10_s_and_cancel_stops_the_run() {
 /// accelerators displayed, and the keys themselves start and stop the solver.
 #[test]
 fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
-    let native = build_native_menu();
+    let menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
     let run_menu = native
         .menu
         .items()
@@ -2406,6 +2419,8 @@ fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     assert_eq!(RUN_ACCELERATOR, (None, Code::F5));
     assert_eq!(STOP_ACCELERATOR, (Some(Modifiers::SHIFT), Code::F5));
 
+    // Building the app builds its own menu under the same (non-re-entrant) lock.
+    drop(menu_lock);
     let (dir, _, _, mut app, ctx) = s04_app("s04-f5");
     let backend = StubBackend::new().with_keeps_running();
     let alive = backend.running_flag();
@@ -3037,7 +3052,8 @@ fn test_tor_05_7bqk6wh_report_write_failure_shows_banner() {
 /// File > Export Report… exists with its Ctrl+E accelerator, and Ctrl+E is what the app reads.
 #[test]
 fn test_file_menu_has_export_report_with_ctrl_e() {
-    let native = build_native_menu();
+    let _menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
     let file = native
         .menu
         .items()
@@ -3439,6 +3455,59 @@ fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_indepen
         "reported {reported_mm} mm vs independent {independent_mm} mm ({:.3}%)",
         relative * 100.0
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wrap through the real S-01 panel clears the patches named on the old surface (their face
+/// indices refer to triangles that no longer exist), shows what happened and the next step, and
+/// Undo brings back the unwrapped surface together with its patches as one step.
+#[test]
+fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
+    let dir = unique_dir("s01-wrap-patches");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Wrap Patches",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("two_parts.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.with_undo_snapshot(|app| {
+        app.geometry.import_from_path(&stl);
+        app.geometry.select_face(0, false);
+        app.geometry.name_selected_as_patch("wing");
+    });
+    let original = app.geometry.imported_mesh.clone().unwrap();
+    let named = app.geometry.patches.clone();
+    assert_eq!(named.patches.len(), 1);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+
+    let output = frames_until_visible(&ctx, &mut app, &["Wrap Surface"]);
+    click(&ctx, &mut app, &output, "Wrap Surface");
+    type_into_field(&ctx, &mut app, wrap_resolution_field_id(), "2");
+    let output = frames_until_visible(&ctx, &mut app, &["Confirm"]);
+    click(&ctx, &mut app, &output, "Confirm");
+    let output = frames_until(&ctx, &mut app, "the wrap finishing", |app| {
+        app.geometry.pending_wrap.is_none()
+    });
+
+    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert!(app.geometry.patches.patches.is_empty());
+    assert!(
+        painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES),
+        "{:?}",
+        text_list(&output)
+    );
+
+    app.do_undo();
+    assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert_eq!(app.geometry.patches, named);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

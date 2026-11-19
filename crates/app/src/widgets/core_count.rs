@@ -9,6 +9,24 @@ pub const MAX_CORES: u32 = 256;
 /// The inline error for a core-count entry that is not a whole number in range.
 pub const CORE_COUNT_ERROR: &str = "Enter a whole number of cores from 1 to 256.";
 
+/// This machine's physical core count, as the app detects it.
+#[cfg(not(test))]
+pub fn detected_physical_cores() -> Result<u32, String> {
+    wsl2_bridge::physical_core_count()
+}
+
+/// Unit tests must not depend on the machine they run on (a CI runner's core count differs
+/// from a workstation's), so they all see one fixed count; tests about detection inject their
+/// own through `StokesFoamApp::set_detected_physical_cores` / `CoreCountField::from_detection`.
+#[cfg(test)]
+pub fn detected_physical_cores() -> Result<u32, String> {
+    Ok(TEST_PHYSICAL_CORES)
+}
+
+/// The physical core count every unit test sees (a 2-core machine: default 1 core).
+#[cfg(test)]
+pub const TEST_PHYSICAL_CORES: u32 = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreCountField {
     /// The valid core count, or `None` while the field is empty or invalid.
@@ -38,7 +56,7 @@ impl CoreCountField {
 
     /// The default for this machine (`wsl2_bridge::physical_core_count`).
     pub fn detect() -> Self {
-        Self::from_detection(wsl2_bridge::physical_core_count())
+        Self::from_detection(detected_physical_cores())
     }
 
     /// A field holding exactly `n` cores.

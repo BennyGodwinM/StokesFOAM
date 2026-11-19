@@ -339,24 +339,67 @@ pub fn point_to_mesh_distance(p: [f32; 3], mesh: &TriangleMesh) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// Dense sample points of `mesh`'s surface: on every triangle, a barycentric lattice with `n`
-/// subdivisions per edge (`n` chosen so neighbouring samples are at most `spacing` apart), which
-/// includes the triangle's vertices and evenly spaced points along its edges.
-pub fn surface_samples(mesh: &TriangleMesh, spacing: f64) -> Vec<V3> {
-    let mut out = Vec::new();
-    for tri in &mesh.triangles {
-        let [a, b, c] = tri.map(|i| to64(mesh.vertices[i as usize]));
+/// The sample points of one triangle `abc`: a barycentric lattice with `n` subdivisions per edge
+/// (`n` chosen so neighbouring samples are at most `spacing` apart), which includes the
+/// triangle's vertices and evenly spaced points along its edges. Generated lazily, one point at
+/// a time, so sampling a surface never holds more than one point per worker in memory however
+/// fine the spacing (a fine wrap of a large part can need hundreds of millions of samples).
+#[derive(Clone, Debug)]
+pub struct TriangleSamples {
+    a: V3,
+    ab: V3,
+    ac: V3,
+    n: usize,
+    i: usize,
+    j: usize,
+}
+
+impl TriangleSamples {
+    pub fn new(a: V3, b: V3, c: V3, spacing: f64) -> Self {
         let longest = norm(sub(b, a)).max(norm(sub(c, b))).max(norm(sub(a, c)));
         let n = ((longest / spacing).ceil() as usize).max(1);
-        for i in 0..=n {
-            for j in 0..=(n - i) {
-                let u = i as f64 / n as f64;
-                let v = j as f64 / n as f64;
-                out.push(add(a, add(scale(sub(b, a), u), scale(sub(c, a), v))));
-            }
+        Self {
+            a,
+            ab: sub(b, a),
+            ac: sub(c, a),
+            n,
+            i: 0,
+            j: 0,
         }
     }
-    out
+
+    /// How many points this triangle yields in total: `(n + 1)(n + 2) / 2`.
+    pub fn total(&self) -> u128 {
+        let n = self.n as u128;
+        (n + 1) * (n + 2) / 2
+    }
+}
+
+impl Iterator for TriangleSamples {
+    type Item = V3;
+
+    fn next(&mut self) -> Option<V3> {
+        if self.i > self.n {
+            return None;
+        }
+        let u = self.i as f64 / self.n as f64;
+        let v = self.j as f64 / self.n as f64;
+        let p = add(self.a, add(scale(self.ab, u), scale(self.ac, v)));
+        self.j += 1;
+        if self.j > self.n - self.i {
+            self.i += 1;
+            self.j = 0;
+        }
+        Some(p)
+    }
+}
+
+/// The samples of every triangle of `mesh` (see `TriangleSamples`), streamed — never collected.
+pub fn surface_samples(mesh: &TriangleMesh, spacing: f64) -> impl Iterator<Item = V3> + '_ {
+    mesh.triangles.iter().flat_map(move |tri| {
+        let [a, b, c] = tri.map(|i| to64(mesh.vertices[i as usize]));
+        TriangleSamples::new(a, b, c, spacing)
+    })
 }
 
 fn worker_count() -> usize {
@@ -366,41 +409,50 @@ fn worker_count() -> usize {
         .clamp(1, 16)
 }
 
-/// The largest `index.distance` over `points`, split across threads. `None` when cancelled.
+/// The largest `index.distance` over the samples of `mesh` at `spacing`, with the triangles
+/// split across threads and each triangle's samples generated on the fly (memory stays bounded
+/// whatever the sample count). `None` when cancelled.
 fn max_distance(
-    points: &[V3],
+    mesh: &TriangleMesh,
+    spacing: f64,
     index: &TriangleIndex,
     control: &WrapControl,
     progress: (u32, u32),
 ) -> Option<f64> {
-    if points.is_empty() {
+    if mesh.triangles.is_empty() {
         return Some(0.0);
     }
     let workers = worker_count();
-    let chunk = points.len().div_ceil(workers);
+    let chunk = mesh.triangles.len().div_ceil(workers);
     let done = AtomicU32::new(0);
-    let total = points.len() as f64;
+    let total = mesh.triangles.len() as f64;
     let result = std::thread::scope(|scope| {
-        let handles: Vec<_> = points
+        let handles: Vec<_> = mesh
+            .triangles
             .chunks(chunk)
             .map(|part| {
                 let done = &done;
                 scope.spawn(move || {
                     let mut best = 0.0_f64;
-                    for (n, p) in part.iter().enumerate() {
-                        if n % 256 == 0 {
-                            if control.cancelled.load(Ordering::Relaxed) {
+                    for tri in part {
+                        if control.cancelled.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let [a, b, c] = tri.map(|i| to64(mesh.vertices[i as usize]));
+                        for (n, p) in TriangleSamples::new(a, b, c, spacing).enumerate() {
+                            // One triangle can hold millions of samples: stay cancellable.
+                            if n % 4096 == 4095 && control.cancelled.load(Ordering::Relaxed) {
                                 return None;
                             }
-                            let finished = done.fetch_add(256, Ordering::Relaxed) as f64;
-                            let fraction = (finished / total).min(1.0);
-                            let permille =
-                                progress.0 + ((progress.1 - progress.0) as f64 * fraction) as u32;
-                            control
-                                .progress_permille
-                                .fetch_max(permille, Ordering::Relaxed);
+                            best = best.max(index.distance(p));
                         }
-                        best = best.max(index.distance(*p));
+                        let finished = done.fetch_add(1, Ordering::Relaxed) as f64 + 1.0;
+                        let fraction = (finished / total).min(1.0);
+                        let permille =
+                            progress.0 + ((progress.1 - progress.0) as f64 * fraction) as u32;
+                        control
+                            .progress_permille
+                            .fetch_max(permille, Ordering::Relaxed);
                     }
                     Some(best)
                 })
@@ -429,11 +481,9 @@ pub fn measure_deviation(
     };
     let original_index = TriangleIndex::new(original, origin_of(original), resolution);
     let wrapped_index = TriangleIndex::new(wrapped, origin_of(wrapped), resolution);
-    let wrapped_samples = surface_samples(wrapped, spacing);
-    let wrapped_to_original = max_distance(&wrapped_samples, &original_index, control, (700, 850))
+    let wrapped_to_original = max_distance(wrapped, spacing, &original_index, control, (700, 850))
         .ok_or(WrapError::Cancelled)?;
-    let original_samples = surface_samples(original, spacing);
-    let original_to_wrapped = max_distance(&original_samples, &wrapped_index, control, (850, 990))
+    let original_to_wrapped = max_distance(original, spacing, &wrapped_index, control, (850, 990))
         .ok_or(WrapError::Cancelled)?;
     Ok((wrapped_to_original, original_to_wrapped))
 }
@@ -831,5 +881,27 @@ mod tests {
             [0.0, 1.0, 0.0],
         );
         assert!((d - 1.0).abs() < 1e-9, "expected distance ~1.0, got {d}");
+    }
+
+    /// Deviation sampling is streamed, never collected: a triangle needing ~5e11 samples (a
+    /// 1 m face sampled every 1 µm — terabytes if materialised) yields its first points at once,
+    /// and the lattice is the documented one (vertices included, exact count).
+    #[test]
+    fn test_deviation_samples_are_streamed_with_bounded_memory() {
+        let huge = TriangleSamples::new([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1e-6);
+        assert!(huge.total() > 400_000_000_000, "{}", huge.total());
+        let first: Vec<V3> = huge.take(3).collect();
+        assert_eq!(first[0], [0.0, 0.0, 0.0]);
+        assert_eq!(first.len(), 3);
+
+        let small = TriangleSamples::new([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.25);
+        let total = small.total();
+        let points: Vec<V3> = small.collect();
+        assert_eq!(points.len() as u128, total);
+        // Longest edge √2, spacing 0.25: n = ceil(5.66) = 6, so (6 + 1)(6 + 2) / 2 points.
+        assert_eq!(points.len(), 28);
+        for corner in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            assert!(points.contains(&corner), "{corner:?}");
+        }
     }
 }

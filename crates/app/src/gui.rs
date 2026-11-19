@@ -64,6 +64,19 @@ struct NativeMenu {
 /// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Undo are
 /// OS-handled and never need routing.
 fn build_native_menu() -> NativeMenu {
+    // Unit tests build and inspect native menus on parallel threads; the Win32 menu calls
+    // behind `muda` are not safe to interleave, so tests serialize every build and every
+    // inspection on one lock (see `tests::native_menu`).
+    #[cfg(test)]
+    let _guard = NATIVE_MENU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    build_native_menu_unlocked()
+}
+
+/// Serializes native-menu construction and inspection in unit tests.
+#[cfg(test)]
+pub(crate) static NATIVE_MENU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn build_native_menu_unlocked() -> NativeMenu {
     let menu = Menu::new();
 
     let file_menu = Submenu::new("File", true);
@@ -440,7 +453,7 @@ impl StokesFoamApp {
             report_save_dialog: Box::new(save_report_dialog),
         };
         // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
-        app.set_detected_physical_cores(wsl2_bridge::physical_core_count());
+        app.set_detected_physical_cores(crate::widgets::core_count::detected_physical_cores());
         app.last_fingerprint = app.fingerprint();
 
         if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
@@ -529,12 +542,35 @@ impl StokesFoamApp {
             case_setup: &mut self.case_setup,
             run: &mut self.run_monitoring,
         });
+        // One project core count: the restored value is the one both screens and the project show.
+        self.project_cores = self.mesh.cores.clone();
+        self.run_monitoring.cores = self.mesh.cores.clone();
     }
 
     /// TOR-08-DCa18VD: the live state every screen currently shows, as a single comparable,
     /// restorable snapshot.
     fn current_project_state(&self) -> ProjectState {
-        ProjectState::capture(self.screens())
+        let mut state = ProjectState::capture(self.screens());
+        // TOR-02-beIdTso / TOR-04-RGQuJRC: there is one project core count. An edit to either
+        // screen's field reaches the other only at the next frame's `sync_project_core_count`,
+        // so a snapshot taken in between (autosave, undo, save) resolves it the same way here
+        // rather than recording two different counts.
+        let shared = self.shared_core_count();
+        state.mesh.num_cores = shared;
+        state.run.num_cores = shared;
+        state
+    }
+
+    /// The value `sync_project_core_count` will give both screens: whichever screen's field
+    /// differs from the project count is the one the user just changed.
+    fn shared_core_count(&self) -> Option<u32> {
+        if self.mesh.cores != self.project_cores {
+            self.mesh.cores.value
+        } else if self.run_monitoring.cores != self.project_cores {
+            self.run_monitoring.cores.value
+        } else {
+            self.project_cores.value
+        }
     }
 
     fn fingerprint(&self) -> u64 {
@@ -573,6 +609,7 @@ impl StokesFoamApp {
     /// A frame with no edit costs one fingerprint, never a clone of the project.
     fn with_undo_snapshot(&mut self, render: impl FnOnce(&mut Self)) {
         render(self);
+        self.sync_project_core_count();
         let fingerprint = self.fingerprint();
         if fingerprint == self.last_fingerprint {
             return;
@@ -601,6 +638,7 @@ impl StokesFoamApp {
     }
 
     fn do_undo(&mut self) {
+        self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(previous) = self.undo.undo(current) {
             self.apply_state(&previous);
@@ -612,6 +650,7 @@ impl StokesFoamApp {
     }
 
     fn do_redo(&mut self) {
+        self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(next) = self.undo.redo(current) {
             self.apply_state(&next);

@@ -608,6 +608,12 @@ impl GeometryWorkspace {
     pub const WRAP_CANCELLED: &'static str =
         "Wrap cancelled — the geometry is unchanged. Click Wrap Surface to try again.";
 
+    /// Shown after a wrap that replaced a surface carrying named patches: their face indices
+    /// referred to the old triangles, so keeping them would put names on unrelated faces.
+    pub const WRAP_CLEARED_PATCHES: &'static str =
+        "Wrapping replaced the surface, so its patch names were cleared. Name the patches again \
+         before meshing (Edit > Undo restores the unwrapped surface and its patches).";
+
     fn finish_wrap(&mut self, result: Result<(TriangleMesh, WrapReport), WrapError>, units: Units) {
         match result {
             Ok((wrapped, report)) => {
@@ -616,8 +622,16 @@ impl GeometryWorkspace {
                 self.imported_mesh = Some(wrapped);
                 self.mesh_revision += 1;
                 self.wrap_dialog_open = false;
-                self.wrap_problem = None;
                 self.selected_faces.clear();
+                // The new triangles share no indices with the old ones: patch face lists are
+                // void. (The wrap is applied inside a frame's undo snapshot, so Undo restores
+                // the old surface together with its patches.)
+                self.wrap_problem = if self.patches.patches.is_empty() {
+                    None
+                } else {
+                    self.patches = PatchSet::default();
+                    Some(Self::WRAP_CLEARED_PATCHES.to_string())
+                };
             }
             Err(WrapError::NonPositiveResolution) => {
                 self.wrap_resolution_error = Some(Self::WRAP_RESOLUTION_ERROR.to_string());
@@ -1625,6 +1639,36 @@ endsolid cube
             .unwrap()
             .starts_with("Wrapped surface: 0 open-edge loops · largest deviation "));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A wrap replaces every triangle, so patch face indices no longer mean anything: the
+    /// patches are cleared and the panel says so and what to do next — names are never left
+    /// on unrelated faces of the wrapped surface. A wrap of an unnamed surface says nothing.
+    #[test]
+    fn test_wrap_clears_patches_and_says_to_rename_them() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = with_project(Units::Millimeters);
+        screen.import_from_path(&path);
+        screen.select_face(0, false);
+        screen.name_selected_as_patch("wing");
+        assert_eq!(screen.patches.patches.len(), 1);
+
+        screen.wrap_resolution_mm = "2".to_string();
+        assert!(screen.submit_wrap());
+        screen.wait_for_wrap();
+        assert!(screen.wrap_report.is_some(), "the wrap succeeded");
+        assert!(screen.patches.patches.is_empty(), "stale patches cleared");
+        assert_eq!(
+            screen.wrap_problem.as_deref(),
+            Some(GeometryWorkspace::WRAP_CLEARED_PATCHES)
+        );
+        assert!(GeometryWorkspace::WRAP_CLEARED_PATCHES.contains("Name the patches again"));
+
+        // Wrapping again with no patches named: no notice.
+        assert!(screen.submit_wrap());
+        screen.wait_for_wrap();
+        assert_eq!(screen.wrap_problem, None);
         let _ = std::fs::remove_file(&path);
     }
 
