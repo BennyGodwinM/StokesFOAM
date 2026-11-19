@@ -54,6 +54,32 @@ impl ErrorBanner {
         )
     }
 
+    /// The bridge found no OpenFOAM environment in the distribution: OpenFOAM is not installed
+    /// there — named as that, not as a solver crash whose log would explain nothing. (There is
+    /// no Settings screen to choose another installation yet, so the action is the install.)
+    pub fn openfoam_not_installed(distribution: &str) -> Self {
+        Self::new(
+            format!(
+                "Could not start the solver: OpenFOAM is not installed in WSL2 distribution \
+                 '{distribution}'."
+            ),
+            "Install OpenFOAM v2406 in that distribution, then click Retry.",
+            "Retry",
+        )
+    }
+
+    /// The OpenFOAM environment loaded but `program` is not part of it: an incomplete install.
+    pub fn openfoam_program_missing(distribution: &str, program: &str) -> Self {
+        Self::new(
+            format!(
+                "Could not start the solver: {program} was not found in the OpenFOAM \
+                 installation in WSL2 distribution '{distribution}'."
+            ),
+            "Reinstall the full OpenFOAM v2406 package in that distribution, then click Retry.",
+            "Retry",
+        )
+    }
+
     /// The single-sentence form shown on screen: problem, then the next action.
     pub fn display_text(&self) -> String {
         format!("{} {}", self.problem, self.next_action)

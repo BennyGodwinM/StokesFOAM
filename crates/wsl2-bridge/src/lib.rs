@@ -187,6 +187,12 @@ impl std::fmt::Display for WslPathError {
 /// (`/mnt/c/Users/me/case`). Pure string work — no file-system access — so it is unit tested
 /// directly. Network (UNC) paths, relative paths, and drive-relative paths are rejected with a
 /// named error rather than guessed at.
+///
+/// Known limitation: a network share mapped to a drive letter (`Z:\...`) looks like a local
+/// drive here and passes, but WSL2 does not automount mapped network drives, so the program
+/// started inside WSL then fails to find `/mnt/z/...` (its own error is shown). Telling the two
+/// apart needs the Windows drive-type API, which this pure function does not call; projects
+/// belong on a local drive.
 pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathError> {
     let raw = path.to_string_lossy().into_owned();
     let mut s = raw.as_str();
@@ -243,8 +249,18 @@ pub fn wsl_to_windows_path(wsl_path: &str) -> Option<std::path::PathBuf> {
 /// Settings > OpenFOAM installation picker exists — the same gap as the hardcoded "Ubuntu"
 /// distribution. OpenFOAM 11 users pass `/opt/openfoam11/etc/bashrc` via
 /// `Wsl2Bridge::with_openfoam_bashrc`. A missing file is never silently skipped: the wrapper
-/// script below exits 127 with a message naming the file and the fix.
+/// script below exits `OPENFOAM_ENV_MISSING_EXIT_CODE` with a message naming the file and the fix.
 pub const DEFAULT_OPENFOAM_BASHRC: &str = "/usr/lib/openfoam/openfoam2406/etc/bashrc";
+
+/// The wrapper's own exit code when the OpenFOAM environment file does not exist in the
+/// distribution (OpenFOAM is not installed there). Distinct from 127, which bash and any program
+/// or user script may also return, so it names this cause and nothing else.
+pub const OPENFOAM_ENV_MISSING_EXIT_CODE: i32 = 120;
+
+/// The wrapper's own exit code when, after the environment loaded, the requested OpenFOAM program
+/// is not on the `PATH` (an incomplete installation). Checked before `exec`, so a 127 from the
+/// program itself (e.g. a command an `Allrun` script cannot find) is never mistaken for it.
+pub const OPENFOAM_PROGRAM_MISSING_EXIT_CODE: i32 = 121;
 
 /// The fixed script `bash -c` runs to load the OpenFOAM environment and then exec the requested
 /// program. It never contains user data: the environment file, program, and every argument
@@ -257,7 +273,7 @@ pub const DEFAULT_OPENFOAM_BASHRC: &str = "/usr/lib/openfoam/openfoam2406/etc/ba
 /// `exec` keeps the process id, so `<pid>` is the Linux id of the OpenFOAM program itself (or of
 /// `mpirun`, which forwards SIGTERM to its ranks) — what `Wsl2Bridge::cancel` signals, because
 /// killing `wsl.exe` alone leaves the Linux process running.
-pub const OPENFOAM_ENV_SCRIPT: &str = r#"__sf_env="$1"; shift; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution. Open Settings > OpenFOAM to choose the OpenFOAM installation." >&2; exit 127; fi; . "$__sf_env"; printf '%s %s\n' __STOKESFOAM_PID__ "$$" >&2; exec "${__sf_argv[@]}""#;
+pub const OPENFOAM_ENV_SCRIPT: &str = r#"__sf_env="$1"; shift; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution. Install OpenFOAM v2406 in this distribution, then run again." >&2; exit 120; fi; . "$__sf_env"; if ! command -v -- "${__sf_argv[0]}" >/dev/null 2>&1; then printf '%s\n' "OpenFOAM program '${__sf_argv[0]}' was not found after loading '$__sf_env'. Reinstall the full OpenFOAM v2406 package in this distribution, then run again." >&2; exit 121; fi; printf '%s %s\n' __STOKESFOAM_PID__ "$$" >&2; exec "${__sf_argv[@]}""#;
 
 /// The marker `OPENFOAM_ENV_SCRIPT` prints, followed by the Linux process id, before `exec`.
 pub const PID_MARKER: &str = "__STOKESFOAM_PID__";
@@ -618,6 +634,18 @@ mod tests {
         // is exec'd verbatim.
         assert!(OPENFOAM_ENV_SCRIPT.contains("set --;"));
         assert!(OPENFOAM_ENV_SCRIPT.contains(r#"exec "${__sf_argv[@]}""#));
+        // Its own failures use dedicated exit codes (never 127, which the program itself or bash
+        // may return) and name an action that exists — there is no Settings screen yet.
+        assert!(OPENFOAM_ENV_SCRIPT.contains(&format!("exit {OPENFOAM_ENV_MISSING_EXIT_CODE};")));
+        assert!(
+            OPENFOAM_ENV_SCRIPT.contains(&format!("exit {OPENFOAM_PROGRAM_MISSING_EXIT_CODE};"))
+        );
+        assert!(!OPENFOAM_ENV_SCRIPT.contains("exit 127"));
+        assert!(!OPENFOAM_ENV_SCRIPT.contains("Settings"));
+        let check = OPENFOAM_ENV_SCRIPT
+            .find("command -v")
+            .expect("program checked");
+        assert!(check < OPENFOAM_ENV_SCRIPT.find("exec ").unwrap());
     }
 
     /// TOR-04-J9U9MFT: Stop signals the Linux solver process itself — `kill -TERM -- <pid>`

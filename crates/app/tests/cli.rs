@@ -25,6 +25,10 @@ fn test_invalid_flag_exit_code() {
         .code(2)
         .stderr(predicate::str::contains(
             "Try 'stokesfoam --help' for usage.",
+        ))
+        // TOR-01-3Vko3rn: the problem is named, not only the usage hint.
+        .stderr(predicate::str::contains(
+            "Error: unknown option '--bogus-flag'.",
         ));
 }
 
@@ -284,6 +288,54 @@ fn test_run_script_records_each_case_in_the_projects_run_history() {
             assert!(case_dir.join("run.log").is_file());
         }
         assert!(record.started_at.ends_with('Z'));
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// TOR-04-QSCqMYm — When the Tool is Run with exactly 'run-script sweep.toml --headless' (a path
+/// relative to the working directory, the scenario's own command), Then a variant directory
+/// exists per combination, And every case path handed to the backend is a full path: the run
+/// translates it to its WSL path (which refuses a relative one — "not a full path on a local
+/// drive"), so the cases run, and the Run History records each case at an absolute path.
+#[test]
+fn test_tor_04_qscqmym_relative_sweep_path_hands_backend_absolute_case_paths() {
+    let (folder, _sweep_path) = sweep_folder("qscqmym-relative", 3, 1);
+    let output = Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .current_dir(&folder)
+        .args(["run-script", "sweep.toml", "--headless", "--stub-backend"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("not a full path"), "{stderr}");
+    // case-0001 is the stub's fixed unreachable distribution; the rest must actually run.
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        vec![
+            "case-0001: failed",
+            "case-0002: completed",
+            "case-0003: completed"
+        ],
+        "{stderr}"
+    );
+
+    let history = run_control::history::RunHistory::load(
+        &folder.join("project").join("Wing Study.runs.json"),
+    )
+    .unwrap();
+    assert_eq!(history.records.len(), 3);
+    for (i, record) in history.records.iter().enumerate() {
+        let case_dir = record.case_dir.as_deref().expect("case dir recorded");
+        assert!(case_dir.is_absolute(), "{}", case_dir.display());
+        assert_eq!(
+            case_dir,
+            folder
+                .join("sweep-variants")
+                .join(format!("case-{:04}", i + 1))
+        );
+        assert!(case_dir.is_dir());
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
