@@ -616,6 +616,13 @@ impl eframe::App for StokesFoamApp {
                         app.dock_state = dock_state;
                         return;
                     }
+                    if active_tab == 5 {
+                        // History & Trust owns its own single vertical scroll area
+                        // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
+                        // vertical `ScrollArea` would nest two and break its layout.
+                        app.render_history_trust(ui);
+                        return;
+                    }
                     // Layout floor: every other tab's body scrolls instead of clipping at the
                     // 1024x768 minimum window size.
                     egui::ScrollArea::vertical()
@@ -629,8 +636,6 @@ impl eframe::App for StokesFoamApp {
                                 app.render_run_monitoring(ui);
                             } else if active_tab == 4 {
                                 app.render_post_processing(ui, wgpu_render_state.as_ref());
-                            } else if active_tab == 5 {
-                                app.render_history_trust(ui);
                             } else {
                                 ui.label("This workflow area is built by a later epic.");
                             }
