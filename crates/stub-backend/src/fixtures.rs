@@ -18,6 +18,15 @@ pub const CHECKMESH_PASS: &str = include_str!("../fixtures/checkMesh-pass.txt");
 /// lines naming the sets `checkMesh` writes for them.
 pub const CHECKMESH_FAIL_3: &str = include_str!("../fixtures/checkMesh-fail-3.txt");
 
+/// TOR-02-beIdTso / TOR-02-u3UOhXx: a parallel `snappyHexMesh -parallel -overwrite` run as
+/// OpenFOAM v2406 prints it: the banner with its own `nProcs : 4` line, the castellation and
+/// snap phases, and layer addition on the wall patches `wing` and `fuselage` ending in the
+/// `snappyLayerDriver::printLayerInfo` summary table (`patch faces layers overall thickness`,
+/// `[m] [%]`; OpenFOAM 11 prints the same table). The stub substitutes the real `-np` count
+/// into the `nProcs` line (`StubBackend::with_golden_snappy_log`).
+pub const SNAPPY_PARALLEL_LAYERS: &str =
+    include_str!("../fixtures/snappyHexMesh-parallel-layers.txt");
+
 /// Splits fixture text into the output lines a backend's `poll_output` returns.
 pub fn lines(text: &str) -> Vec<String> {
     text.lines().map(str::to_string).collect()

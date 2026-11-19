@@ -80,6 +80,11 @@ pub enum RunEvent {
 enum Stage {
     Decomposing,
     Solving,
+    /// TOR-04-vLvHbD1: a monitored quantity converged; `stopAt writeNow;` was written into the
+    /// case's `controlDict` at `requested_at`, and the solver is finishing its final write.
+    FinalWrite {
+        requested_at: std::time::Instant,
+    },
     Reconstructing,
 }
 
@@ -104,6 +109,16 @@ pub struct RunSession {
     pub convergence_criterion: Option<ConvergenceCriterion>,
     /// The name of the criterion that triggered a monitored-quantity convergence, once one has.
     pub converged_criterion_name: Option<String>,
+    /// TOR-04-vLvHbD1: how long the solver gets to finish its final write after `stopAt
+    /// writeNow;` before it is stopped instead (`FINAL_WRITE_TIMEOUT` by default).
+    pub final_write_timeout: std::time::Duration,
+    /// TOR-04-vLvHbD1: set when the converged run could not stop with its own final write (the
+    /// request could not be written, or the solver did not finish in time) — what happened
+    /// instead and what it means for resuming.
+    pub final_write_note: Option<String>,
+    /// The `controlDict` `stopAt` line as it was before `stopAt writeNow;` replaced it (`None`
+    /// when there was none), restored once the solver has stopped.
+    original_stop_at: Option<Option<String>>,
 }
 
 /// TOR-04-J9U9MFT: makes `case_dir/system/controlDict` restart from the last written time
@@ -145,6 +160,68 @@ pub fn ensure_resumable(case_dir: &Path) -> Result<(), String> {
         })?;
     }
     Ok(())
+}
+
+/// TOR-04-vLvHbD1: how long a converged run's solver gets to finish the final write it was asked
+/// for (`stopAt writeNow;`) before it is stopped instead. The solver acts on the request at its
+/// next time step, so this covers one slow iteration plus writing every field.
+pub const FINAL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn is_stop_at_line(line: &str) -> bool {
+    line.strip_prefix("stopAt")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace()))
+}
+
+/// TOR-04-vLvHbD1: sets `case_dir/system/controlDict`'s top-level `stopAt` to `value` (adding
+/// the entry if there is none) and returns the line it replaced (`None` if it was added).
+pub fn set_stop_at(case_dir: &Path, value: Option<&str>) -> Result<Option<String>, String> {
+    let path = case_dir.join("system/controlDict");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("system/controlDict could not be read ({e})"))?;
+    let mut original = None;
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.split_inclusive('\n') {
+        if original.is_none() && is_stop_at_line(line) {
+            original = Some(line.trim_end_matches(['\r', '\n']).to_string());
+            if let Some(value) = value {
+                out.push_str(&format!("stopAt          {value};\n"));
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    if original.is_none() {
+        if let Some(value) = value {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("stopAt          {value};\n"));
+        }
+    }
+    std::fs::write(&path, out)
+        .map_err(|e| format!("system/controlDict could not be written ({e})"))?;
+    Ok(original)
+}
+
+/// Restores the `stopAt` line `set_stop_at` replaced (or removes the one it added).
+fn restore_stop_at_line(case_dir: &Path, original: Option<String>) -> Result<(), String> {
+    let path = case_dir.join("system/controlDict");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("system/controlDict could not be read ({e})"))?;
+    let mut out = String::with_capacity(text.len());
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        if !done && is_stop_at_line(line) {
+            done = true;
+            if let Some(original) = &original {
+                out.push_str(original);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    std::fs::write(&path, out).map_err(|e| format!("system/controlDict could not be written ({e})"))
 }
 
 impl RunSession {
@@ -215,6 +292,9 @@ impl RunSession {
             failure: None,
             convergence_criterion: None,
             converged_criterion_name: None,
+            final_write_timeout: FINAL_WRITE_TIMEOUT,
+            final_write_note: None,
+            original_stop_at: None,
         })
     }
 
@@ -248,17 +328,112 @@ impl RunSession {
             .iter()
             .map(|s| criterion.quantity.value(s))
             .collect();
-        if convergence::is_converged(&values, &criterion) {
-            // TOR-04-vLvHbD1: "stop it with a final write" — `cancel` stops the process, and the
-            // case's `controlDict` (`writeControl timeStep; writeInterval 1;`, written by
-            // `meshing::case_writer`) already checkpoints every iteration to disk, so the run
-            // stays resumable from its last written time directory.
-            let _ = self.backend.cancel();
-            self.status = RunStatus::Converged;
-            self.converged_criterion_name = Some(criterion.quantity.label().to_string());
-            true
+        if !convergence::is_converged(&values, &criterion) {
+            return false;
+        }
+        // TOR-04-vLvHbD1: "stop it with a final write" — ask the solver itself to write the
+        // current time and stop (`stopAt writeNow;`; OpenFOAM re-reads a modified controlDict
+        // at the next time step), then wait for it in `Stage::FinalWrite`.
+        self.converged_criterion_name = Some(criterion.quantity.label().to_string());
+        match set_stop_at(&self.case_dir, Some("writeNow")) {
+            Ok(original) => {
+                self.original_stop_at = Some(original);
+                self.log_text.push_str(&format!(
+                    "StokesFOAM: {} converged; requested a final write (stopAt writeNow)\n",
+                    criterion.quantity.label()
+                ));
+                self.stage = Stage::FinalWrite {
+                    requested_at: std::time::Instant::now(),
+                };
+            }
+            Err(e) => {
+                // The request could not be made: stop the process instead, and say so.
+                let _ = self.backend.cancel();
+                self.final_write_note = Some(format!(
+                    "The final write could not be requested ({e}), so the solver was stopped \
+                     instead; it resumes from its last written time directory."
+                ));
+                let _ = ensure_resumable(&self.case_dir);
+                self.status = RunStatus::Converged;
+            }
+        }
+        true
+    }
+
+    /// TOR-04-vLvHbD1: waits (bounded by `final_write_timeout`) for the solver to finish the
+    /// final write it was asked for, then restores `controlDict`'s `stopAt` and makes the case
+    /// resume from the time directory just written; a parallel run then reconstructs it at the
+    /// case root. Past the timeout the solver is stopped instead, and the note says so.
+    fn poll_final_write(&mut self, requested_at: std::time::Instant) -> RunEvent {
+        let lines = self.backend.poll_output();
+        for line in &lines {
+            self.log_text.push_str(line);
+            self.log_text.push('\n');
+        }
+        let finished = self.accumulator.feed(&lines);
+        self.samples.extend(finished);
+        self.poll_force_coeffs();
+        let exited = match self.backend.try_wait() {
+            Some(Ok(0)) => true,
+            Some(Ok(code)) => {
+                self.restore_stop_at();
+                return self.fail(RunFailure::ProgramExited {
+                    program: "simpleFoam".to_string(),
+                    code,
+                });
+            }
+            Some(Err(_)) => {
+                self.restore_stop_at();
+                return self.unreachable();
+            }
+            None if requested_at.elapsed() >= self.final_write_timeout => {
+                let _ = self.backend.cancel();
+                self.final_write_note = Some(format!(
+                    "The solver did not finish its final write within {} s, so it was stopped; \
+                     it resumes from its last written time directory.",
+                    self.final_write_timeout.as_secs()
+                ));
+                false
+            }
+            None => return RunEvent::NoChange,
+        };
+        if exited {
+            if let Some(last) = self.accumulator.finish() {
+                self.samples.push(last);
+            }
+        }
+        self.restore_stop_at();
+        if let Err(e) = ensure_resumable(&self.case_dir) {
+            self.final_write_note = Some(e);
+        }
+        if self.num_cores > 1 {
+            let case_dir_arg = self.case_dir_arg.clone();
+            match self.backend.start(
+                &self.distribution,
+                "reconstructPar",
+                &["-case".to_string(), case_dir_arg],
+            ) {
+                Ok(()) => {
+                    self.stage = Stage::Reconstructing;
+                    RunEvent::Progress
+                }
+                Err(e) => self.fail(RunFailure::from_start_error(e)),
+            }
         } else {
-            false
+            self.status = RunStatus::Converged;
+            RunEvent::Converged
+        }
+    }
+
+    /// Puts `controlDict`'s `stopAt` back as it was before the final-write request.
+    fn restore_stop_at(&mut self) {
+        if let Some(original) = self.original_stop_at.take() {
+            if let Err(e) = restore_stop_at_line(&self.case_dir, original) {
+                self.final_write_note = Some(format!(
+                    "system/controlDict still says 'stopAt writeNow;' ({e}). Set stopAt back to \
+                     endTime in system/controlDict before resuming."
+                ));
+            }
         }
     }
 
@@ -277,6 +452,7 @@ impl RunSession {
             Stage::Decomposing => self.poll_decomposing(),
             Stage::Reconstructing => self.poll_reconstructing(),
             Stage::Solving => self.poll_solving(),
+            Stage::FinalWrite { requested_at } => self.poll_final_write(requested_at),
         }
     }
 
@@ -372,7 +548,11 @@ impl RunSession {
         progressed |= self.poll_force_coeffs();
 
         if self.check_monitored_convergence() {
-            return RunEvent::Converged;
+            return if self.status == RunStatus::Converged {
+                RunEvent::Converged
+            } else {
+                RunEvent::Progress
+            };
         }
 
         match self.backend.try_wait() {
@@ -422,7 +602,8 @@ impl RunSession {
         if self.status != RunStatus::Running {
             return; // already finalized by check_monitored_convergence
         }
-        if self.samples.last().is_some_and(is_converged) {
+        if self.converged_criterion_name.is_some() || self.samples.last().is_some_and(is_converged)
+        {
             self.status = RunStatus::Converged;
         } else {
             self.status = RunStatus::Finished;
@@ -437,6 +618,7 @@ impl RunSession {
     pub fn cancel(&mut self) -> Result<(), String> {
         let cancel_result = self.backend.cancel();
         self.status = RunStatus::Stopped;
+        self.restore_stop_at();
         cancel_result.map_err(|e| {
             let detail = match e {
                 BackendError::Unreachable { distribution } => {
@@ -785,39 +967,157 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-04-vLvHbD1: the exact scenario the TOR names — a Cd convergence criterion of 0.1%
-    /// over the last 100 iterations fires (and names "Cd") even while residuals are still above
-    /// their own convergence criterion, stopping the backend.
-    #[test]
-    fn test_monitored_quantity_convergence_stops_run_and_names_criterion() {
-        let dir = unique_dir("monitored-convergence");
+    /// A case directory with a real-shaped `controlDict` and 100 forceCoeffs rows whose Cd
+    /// spread over the last 100 is 0.05% of the mean (under a 0.1% tolerance).
+    fn converging_case(label: &str) -> PathBuf {
+        let dir = unique_dir(label);
         let post = dir.join("postProcessing/forceCoeffs1/0");
         std::fs::create_dir_all(&post).unwrap();
-
-        // 99 rows with an unconverged residual-equivalent state (irrelevant here — no residual
-        // lines are fed at all, so the residual-based criterion can never fire), then one more
-        // row whose Cd keeps the trailing-100 spread under 0.1% of the mean.
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "application     simpleFoam;\nstartFrom       startTime;\nstopAt          endTime;\n\
+             endTime         1000;\nwriteControl    timeStep;\nwriteInterval   50;\n",
+        )
+        .unwrap();
         let mut text = String::from("# Time Cm Cd Cl\n");
         for t in 1..=100 {
             let cd = if t == 100 { 1.0005 } else { 1.0 };
             text.push_str(&format!("{t} 0.0 {cd} 0.0\n"));
         }
         std::fs::write(post.join("forceCoeffs.dat"), text).unwrap();
+        dir
+    }
 
-        let backend = StubBackend::new().with_delay_polls(1_000_000); // never exits on its own
-        let mut session =
-            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
-        session.convergence_criterion = Some(ConvergenceCriterion {
+    fn cd_criterion() -> ConvergenceCriterion {
+        ConvergenceCriterion {
             quantity: crate::force_coeffs::MonitoredQuantity::Cd,
             tolerance_percent: 0.1,
             window: 100,
-        });
+        }
+    }
 
-        let event = session.poll();
-        assert_eq!(event, RunEvent::Converged);
+    /// TOR-04-vLvHbD1: a Cd criterion of 0.1% over 100 iterations, met while residuals are
+    /// still unconverged, asks the solver for a final write (`stopAt writeNow;` in controlDict)
+    /// instead of killing it; the solver writes its final time directory and exits; controlDict
+    /// gets its original `stopAt` back plus `startFrom latestTime;`, and the run is Converged on
+    /// "Cd" — resumable from the time directory just written.
+    #[test]
+    fn test_monitored_convergence_stops_with_final_write_and_names_criterion() {
+        let dir = converging_case("monitored-convergence");
+        let backend = StubBackend::new()
+            .with_output_per_poll(vec![lines(
+                "Time = 100\nsmoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.1, No Iterations 3",
+            )])
+            .with_write_now_final_time("101");
+        let running = backend.running_flag();
+        let mut session =
+            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
+        session.convergence_criterion = Some(cd_criterion());
+
+        assert_eq!(session.poll(), RunEvent::Progress, "final write requested");
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("stopAt          writeNow;\n"), "{control}");
+        assert_eq!(session.status, RunStatus::Running, "still writing");
+        assert!(
+            running.load(std::sync::atomic::Ordering::SeqCst),
+            "not killed"
+        );
+
+        assert_eq!(session.poll(), RunEvent::Converged);
         assert_eq!(session.status, RunStatus::Converged);
         assert_eq!(session.converged_criterion_name.as_deref(), Some("Cd"));
+        assert!(dir.join("101/U").is_file(), "final time directory written");
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("stopAt          endTime;\n"), "{control}");
+        assert!(!control.contains("writeNow"));
+        assert!(control.contains("startFrom       latestTime;\n"));
+        assert_eq!(session.final_write_note, None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-vLvHbD1 / TOR-04-RGQuJRC: in a parallel run the final write lands in each
+    /// processor directory and `reconstructPar` then rebuilds it at the case root before the run
+    /// is marked Converged.
+    #[test]
+    fn test_parallel_monitored_convergence_reconstructs_final_write() {
+        let dir = converging_case("monitored-parallel");
+        let backend = StubBackend::new()
+            .with_write_now_final_time("101")
+            .with_simulated_decomposition(2, "101");
+        let observations = backend.observations();
+        let mut session =
+            RunSession::start("Ubuntu", &dir, Box::new(backend), 2).expect("should start");
+        session.convergence_criterion = Some(cd_criterion());
+
+        let mut events = Vec::new();
+        for _ in 0..6 {
+            let event = session.poll();
+            events.push(event.clone());
+            if event == RunEvent::Converged {
+                break;
+            }
+        }
+        assert_eq!(events.last(), Some(&RunEvent::Converged), "{events:?}");
+        for i in 0..2 {
+            assert!(dir.join(format!("processor{i}/101/U")).is_file());
+        }
+        assert!(dir.join("101").is_dir(), "reconstructed at the case root");
+        let programs: Vec<String> = observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.program.clone())
+            .collect();
+        assert_eq!(programs, ["decomposePar", "simpleFoam", "reconstructPar"]);
+        assert_eq!(session.converged_criterion_name.as_deref(), Some("Cd"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-vLvHbD1: a solver that never finishes the requested final write is stopped once
+    /// the (here zero) timeout passes — still Converged on Cd, with a note saying it was stopped
+    /// rather than written, and controlDict restored and resumable.
+    #[test]
+    fn test_final_write_timeout_falls_back_to_stop_and_says_so() {
+        let dir = converging_case("monitored-timeout");
+        let backend = StubBackend::new().with_keeps_running();
+        let running = backend.running_flag();
+        let mut session =
+            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
+        session.convergence_criterion = Some(cd_criterion());
+        session.final_write_timeout = std::time::Duration::ZERO;
+
+        assert_eq!(session.poll(), RunEvent::Progress);
+        assert_eq!(session.poll(), RunEvent::Converged);
+        assert!(
+            !running.load(std::sync::atomic::Ordering::SeqCst),
+            "stopped"
+        );
+        let note = session.final_write_note.clone().expect("says so");
+        assert!(note.contains("did not finish its final write"), "{note}");
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("stopAt          endTime;\n"));
+        assert!(control.contains("startFrom       latestTime;\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `set_stop_at` replaces only the `stopAt` line and reports what it replaced.
+    #[test]
+    fn test_set_stop_at_replaces_and_restores_only_that_line() {
+        let dir = unique_dir("stop-at");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        let original = "startFrom       startTime;\nstopAt          endTime;\nendTime 10;\n";
+        std::fs::write(dir.join("system/controlDict"), original).unwrap();
+        let replaced = set_stop_at(&dir, Some("writeNow")).unwrap();
+        assert_eq!(replaced.as_deref(), Some("stopAt          endTime;"));
+        restore_stop_at_line(&dir, replaced).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("system/controlDict")).unwrap(),
+            original
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,8 +50,9 @@ pub struct MeshState {
     /// The material point the last mesh run checked.
     #[serde(default)]
     pub material_point: [f32; 3],
-    /// TOR-02-beIdTso: the meshing core count. `None` only in files saved before it was
-    /// recorded — the live default is then left as it is.
+    /// TOR-02-beIdTso: the project core count (shared with `RunSettingsState::num_cores`). `None`
+    /// in files saved before it was recorded, or while no count is set (detection failed and none
+    /// was entered) — the live value is then left as it is.
     #[serde(default)]
     pub num_cores: Option<u32>,
 }
@@ -288,7 +289,7 @@ impl ProjectState {
                 override_recorded: mesh.override_recorded,
                 mesh_settings: mesh.mesh_settings,
                 material_point: mesh.material_point,
-                num_cores: Some(mesh.num_cores),
+                num_cores: mesh.cores.value,
             },
             case_setup: CaseSetupState {
                 wizard: case_setup.wizard.clone(),
@@ -297,7 +298,7 @@ impl ProjectState {
                 chord_m: case_setup.chord_m,
             },
             run: RunSettingsState {
-                num_cores: Some(run.num_cores),
+                num_cores: run.cores.value,
             },
             history_files: geometry
                 .project
@@ -340,7 +341,7 @@ impl ProjectState {
         mesh.mesh_settings = self.mesh.mesh_settings;
         mesh.material_point = self.mesh.material_point;
         if let Some(n) = self.mesh.num_cores {
-            mesh.num_cores = n;
+            mesh.cores.set(n);
         }
         if mesh.state != MeshScreenState::Loading {
             let succeeded = mesh
@@ -368,7 +369,7 @@ impl ProjectState {
         };
 
         if let Some(n) = self.run.num_cores {
-            run.num_cores = n;
+            run.cores.set(n);
         }
     }
 }
@@ -395,12 +396,12 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         override_recorded: bool,
         mesh_settings: &'a MeshSettings,
         mesh_material_point: [f32; 3],
-        mesh_num_cores: u32,
+        mesh_num_cores: Option<u32>,
         wizard: &'a WizardState,
         step_index: usize,
         solved: bool,
         chord_m: Option<f64>,
-        run_num_cores: u32,
+        run_num_cores: Option<u32>,
     }
 
     struct HashWriter(std::collections::hash_map::DefaultHasher);
@@ -439,12 +440,12 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         override_recorded: mesh.override_recorded,
         mesh_settings: &mesh.mesh_settings,
         mesh_material_point: mesh.material_point,
-        mesh_num_cores: mesh.num_cores,
+        mesh_num_cores: mesh.cores.value,
         wizard: &case_setup.wizard,
         step_index: case_setup.step_index,
         solved: case_setup.solved,
         chord_m: case_setup.chord_m,
-        run_num_cores: run.num_cores,
+        run_num_cores: run.cores.value,
     };
     let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
     // Serializing plain data into a hasher cannot fail.
@@ -534,12 +535,19 @@ pub(crate) mod tests {
                         failed_cells_problem: None,
                     }],
                     layer_coverage: vec![],
+                    snappy_processes: Some(3),
                     cancelled: false,
                 }),
                 override_recorded: false,
                 mesh_settings: MeshSettings {
                     surface_level_min: 2,
                     surface_level_max: 4,
+                    layers: meshing::case_writer::LayerSettings {
+                        n_surface_layers: 5,
+                        expansion_ratio: 1.1,
+                        final_layer_thickness: 0.4,
+                        min_thickness: 0.2,
+                    },
                 },
                 material_point: [0.25, 0.5, 0.0],
                 num_cores: Some(3),
@@ -631,7 +639,7 @@ pub(crate) mod tests {
         geometry.set_shared_mesh(Some(Arc::new(TriangleMesh::default())));
         let c = fp(&geometry, &mesh);
         assert_ne!(b, c);
-        mesh.num_cores += 1;
+        mesh.cores.set(mesh.cores.value.unwrap_or(1) + 1);
         assert_ne!(c, fp(&geometry, &mesh));
     }
 

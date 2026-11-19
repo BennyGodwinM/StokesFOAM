@@ -5,6 +5,7 @@
 //! TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-g5MAzhl / TOR-04-62vW5Nx /
 //! TOR-04-5XAwmFI.
 
+use crate::widgets::core_count::CoreCountField;
 use crate::widgets::error_banner::ErrorBanner;
 use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
@@ -29,6 +30,10 @@ pub const CANCEL_AFTER: Duration = crate::screens::mesh_workspace::CANCEL_AFTER;
 pub const EMPTY_STATE_TEXT: &str = "No run started yet.";
 /// TOR-04-62vW5Nx / TOR-04-alxx3vv: the button that starts the solver.
 pub const RUN_BUTTON: &str = "Run";
+/// TOR-04-PAzJ5Rl / UX Baseline "Screen states": the force-coefficient plot before any
+/// forceCoeffs output has been read.
+pub const FORCE_COEFFS_EMPTY_TEXT: &str =
+    "No force-coefficient data yet — Cl, Cd and Cm are plotted as the solver writes them.";
 /// TOR-04-J9U9MFT: the button that stops a running solver.
 pub const STOP_BUTTON: &str = "Stop";
 /// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
@@ -73,6 +78,11 @@ pub enum ConvergenceField {
     Window,
 }
 
+/// TOR-04-RGQuJRC: the run settings' core-count field id.
+pub fn run_core_count_field_id() -> egui::Id {
+    egui::Id::new("run_core_count_field")
+}
+
 /// The convergence-criterion fields' stable ids (focus moves to the first invalid one).
 pub fn convergence_field_id(field: ConvergenceField) -> egui::Id {
     egui::Id::new(("run_convergence_field", field as u8))
@@ -91,8 +101,9 @@ pub struct RunMonitoring {
     /// merged back in before a save.
     deleted_ids: HashSet<String>,
     /// TOR-04-RGQuJRC: the run settings' core-count field — defaults to physical cores minus
-    /// one, the same default `MeshWorkspace` uses (TOR-02-beIdTso).
-    pub num_cores: u32,
+    /// one; the same project core count the Mesh Workspace uses (TOR-02-beIdTso; `gui.rs`
+    /// keeps the two in step).
+    pub cores: CoreCountField,
     /// TOR-04-vLvHbD1: the monitored-quantity convergence criterion the user has configured, if
     /// any — applied to the session on `begin_run`.
     pub convergence_criterion: Option<ConvergenceCriterion>,
@@ -130,7 +141,7 @@ impl Default for RunMonitoring {
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             history_path: std::env::temp_dir().join("stokesfoam.runs.json"),
             deleted_ids: HashSet::new(),
-            num_cores: wsl2_bridge::detected_default_core_count(),
+            cores: CoreCountField::detect(),
             convergence_criterion: None,
             convergence_quantity: MonitoredQuantity::Cd,
             convergence_tolerance_percent: "0.1".to_string(),
@@ -205,13 +216,18 @@ impl RunMonitoring {
             self.history = loaded;
         }
         self.run_message = None;
+        let Some(num_cores) = self.cores.value else {
+            self.session = None;
+            self.error = Some(ErrorBanner::new(
+                "Could not start the solver: the run settings have no core count.",
+                "Enter a core count from 1 to 256 in \"Core count\", then click Retry.",
+                "Retry",
+            ));
+            self.state = ScreenState::Error;
+            return;
+        };
 
-        match RunSession::start(
-            DEFAULT_DISTRIBUTION,
-            case_dir,
-            make_backend(),
-            self.num_cores,
-        ) {
+        match RunSession::start(DEFAULT_DISTRIBUTION, case_dir, make_backend(), num_cores) {
             Ok(mut session) => {
                 session.convergence_criterion = self.convergence_criterion;
                 let id = next_run_id();
@@ -423,6 +439,10 @@ impl RunMonitoring {
         let iteration = self.samples().last().map(|s| s.iteration);
         match (self.run_status(), iteration) {
             (None, _) => EMPTY_STATE_TEXT.to_string(),
+            (Some(RunStatus::Running), _) if self.converged_criterion_name().is_some() => format!(
+                "Status: {} converged — writing the final time step",
+                self.converged_criterion_name().unwrap_or_default()
+            ),
             (Some(RunStatus::Running), Some(i)) => format!("Iteration {i} · Status: Running"),
             (Some(RunStatus::Running), None) => "Status: Running".to_string(),
             (Some(RunStatus::Converged), _) => match self.converged_criterion_name() {
@@ -467,11 +487,7 @@ impl RunMonitoring {
     pub fn render_run_settings(&mut self, ui: &mut egui::Ui) -> RunSettingsAction {
         let mut action = RunSettingsAction::default();
         ui.label("Run settings");
-        ui.horizontal(|ui| {
-            let label = ui.label("Core count");
-            ui.add(egui::DragValue::new(&mut self.num_cores).range(1..=256))
-                .labelled_by(label.id);
-        });
+        self.cores.ui(ui, "Core count", run_core_count_field_id());
 
         ui.checkbox(&mut self.convergence_enabled, "Stop on monitored quantity");
         if self.convergence_enabled {
@@ -546,6 +562,13 @@ impl RunMonitoring {
             }
         }
         ui.label(self.status_text());
+        if let Some(note) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.final_write_note.clone())
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, note);
+        }
         match self.run_status() {
             Some(RunStatus::Running) => {
                 if ui.button(STOP_BUTTON).clicked() {
@@ -583,6 +606,9 @@ impl RunMonitoring {
 
         let force_coeffs = self.force_coeff_samples();
         ui.label("Force coefficients");
+        if force_coeffs.is_empty() {
+            ui.label(FORCE_COEFFS_EMPTY_TEXT);
+        }
         egui_plot::Plot::new("force_coeffs_plot")
             .height(220.0)
             .y_axis_label("Coefficient")
@@ -912,7 +938,7 @@ mod tests {
         // Single-process: this test is about history recording, not TOR-04-RGQuJRC's parallel
         // core count.
         let mut screen = RunMonitoring {
-            num_cores: 1,
+            cores: CoreCountField::fixed(1),
             ..RunMonitoring::default()
         };
         let dir = unique_dir("converged");
@@ -958,7 +984,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     #[test]
     fn test_stop_marks_run_stopped_and_preserves_case_directory() {
         let mut screen = RunMonitoring {
-            num_cores: 1,
+            cores: CoreCountField::fixed(1),
             ..RunMonitoring::default()
         };
         let dir = unique_dir("stop");
@@ -1050,12 +1076,37 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     /// physical cores, the core-count field defaults to 7.
     #[test]
     fn test_default_core_count_field_is_physical_cores_minus_one() {
-        assert_eq!(wsl2_bridge::default_core_count_from(8), 7);
         let screen = RunMonitoring {
-            num_cores: wsl2_bridge::default_core_count_from(8),
+            cores: CoreCountField::from_detection(Ok(8)),
             ..RunMonitoring::default()
         };
-        assert_eq!(screen.num_cores, 7);
+        assert_eq!(screen.cores.value, Some(7));
+        assert_eq!(screen.cores.text, "7");
+    }
+
+    /// TOR-04-RGQuJRC: no detected core count means no run — refused with the fix named, and no
+    /// solver process is started.
+    #[test]
+    fn test_run_refused_without_core_count() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::from_detection(Err("test".to_string())),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("no-cores");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new();
+        let started = backend.observations();
+        screen.begin_run(&dir, dir.join("h.runs.json"), "t".to_string(), || {
+            Box::new(backend)
+        });
+        assert_eq!(screen.state, ScreenState::Error);
+        assert!(screen
+            .error
+            .unwrap()
+            .display_text()
+            .contains("Enter a core count"));
+        assert!(started.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TOR-04-RGQuJRC: a core count above 1 decomposes the case before the solver starts, and
@@ -1063,7 +1114,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     #[test]
     fn test_begin_run_with_core_count_decomposes_and_reconstructs() {
         let mut screen = RunMonitoring {
-            num_cores: 4,
+            cores: CoreCountField::fixed(4),
             ..RunMonitoring::default()
         };
         let dir = unique_dir("parallel");
@@ -1097,7 +1148,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     #[test]
     fn test_monitored_convergence_marks_converged_with_criterion_name() {
         let mut screen = RunMonitoring {
-            num_cores: 1,
+            cores: CoreCountField::fixed(1),
             ..RunMonitoring::default()
         };
         screen.convergence_enabled = true;
@@ -1137,7 +1188,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     #[test]
     fn test_force_coeffs_last_sample_matches_last_file_row_at_run_end() {
         let mut screen = RunMonitoring {
-            num_cores: 1,
+            cores: CoreCountField::fixed(1),
             ..RunMonitoring::default()
         };
         let dir = unique_dir("force-coeffs-ui");

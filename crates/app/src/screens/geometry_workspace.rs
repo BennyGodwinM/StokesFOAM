@@ -11,7 +11,7 @@ use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
 use geometry::repair::RepairReport;
 use geometry::stl::StlError;
-use geometry::wrap::WrapReport;
+use geometry::wrap::{WrapControl, WrapError, WrapReport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -178,7 +178,13 @@ pub struct GeometryWorkspace {
     /// requests focus and clears this the frame it is rendered (mirrors
     /// `new_project_focus_name_field`).
     pub wrap_focus_resolution_field: bool,
-    pub wrap_report: Option<WrapReport>,
+    /// The last completed wrap's report, in the mesh's own length unit, with the project unit
+    /// it was measured in (what `wrap_report_text` converts to millimetres for display).
+    pub wrap_report: Option<(WrapReport, Units)>,
+    /// The in-flight background wrap, polled each frame (UX Baseline "Progress feedback").
+    pub pending_wrap: Option<PendingWrap>,
+    /// Why the last wrap could not run or finish (problem + next action), shown in the panel.
+    pub wrap_problem: Option<String>,
     /// Bumped every time `imported_mesh` is replaced or modified — the cheap stand-in for
     /// comparing the whole mesh that `gui.rs`'s per-frame edit detection uses.
     pub mesh_revision: u64,
@@ -232,6 +238,8 @@ impl Default for GeometryWorkspace {
             wrap_resolution_error: None,
             wrap_focus_resolution_field: false,
             wrap_report: None,
+            pending_wrap: None,
+            wrap_problem: None,
             mesh_revision: 0,
             recover_focus: ModalFocus::default(),
             recover_button_ids: None,
@@ -252,6 +260,27 @@ pub fn new_project_open_button_id() -> egui::Id {
 
 pub fn recover_button_id() -> egui::Id {
     egui::Id::new("stokesfoam.recover.recover_button")
+}
+
+/// TOR-01-gjbVCHn: a wrap running on a background thread — its result channel, the shared
+/// progress/cancel control, and the project unit its resolution was converted with.
+pub struct PendingWrap {
+    pub rx: mpsc::Receiver<Result<(TriangleMesh, WrapReport), WrapError>>,
+    pub control: Arc<WrapControl>,
+    pub started_at: std::time::Instant,
+    pub units: Units,
+}
+
+/// TOR-01-gjbVCHn: a wrap resolution typed in millimetres, converted to the mesh's own length
+/// unit (the project unit — STL coordinates carry none of their own). A 2 mm wrap of a project
+/// in metres is 0.002 mesh units, never 2.
+pub fn wrap_resolution_in_mesh_units(resolution_mm: f64, units: Units) -> f64 {
+    (resolution_mm * 1e-3) / units.to_meters(1.0)
+}
+
+/// TOR-01-gjbVCHn: a length in the mesh's own unit (the project unit), in millimetres.
+pub fn mesh_length_in_mm(length: f64, units: Units) -> f64 {
+    units.to_meters(length) * 1e3
 }
 
 /// TOR-01-15Ha9W0: the stable id focus moves to on a rejected wrap resolution.
@@ -486,40 +515,140 @@ impl GeometryWorkspace {
     /// TOR-01-15Ha9W0: the exact validation error text shown next to the wrap-resolution field.
     pub const WRAP_RESOLUTION_ERROR: &'static str = "Enter a wrap resolution greater than 0 mm.";
 
-    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: parses the wrap-resolution field and, if valid, replaces
-    /// the imported mesh with its wrapped surface, recording the deviation report. On an
-    /// invalid (zero/negative/unparseable) resolution, sets the field's validation error and
-    /// moves focus to it — the geometry is left completely unchanged (this never mutates
-    /// `self.imported_mesh` on the error path). A no-op when nothing has been imported.
+    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: parses the wrap-resolution field (millimetres) and, if
+    /// valid, starts wrapping the imported mesh on a background thread at that resolution
+    /// converted to the project unit (`begin_wrap`). On an invalid (zero/negative/unparseable)
+    /// resolution, sets the field's validation error and moves focus to it — the geometry is
+    /// left completely unchanged and no wrap runs. Returns whether a wrap started.
     pub fn submit_wrap(&mut self) -> bool {
-        let Some(mesh) = &self.imported_mesh else {
+        if self.imported_mesh.is_none() || self.pending_wrap.is_some() {
             return false;
-        };
-        let resolution_mm: f64 = match self.wrap_resolution_mm.trim().parse() {
-            Ok(v) => v,
-            Err(_) => {
+        }
+        let resolution_mm = match self.wrap_resolution_mm.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => v,
+            _ => {
                 self.wrap_resolution_error = Some(Self::WRAP_RESOLUTION_ERROR.to_string());
                 self.wrap_focus_resolution_field = true;
                 return false;
             }
         };
-        match geometry::wrap::wrap_surface(mesh, resolution_mm) {
+        self.wrap_resolution_error = None;
+        let Some(units) = self.length_units() else {
+            self.wrap_problem = Some(
+                "Cannot wrap: the project has no length unit yet, so a resolution in mm cannot \
+                 be applied to the geometry. Create a project (File > New Project) first."
+                    .to_string(),
+            );
+            return false;
+        };
+        self.begin_wrap(wrap_resolution_in_mesh_units(resolution_mm, units), units);
+        true
+    }
+
+    /// Starts the wrap on a background thread (it clones the mesh, so the geometry on screen
+    /// stays untouched until `poll_wrap` swaps the result in).
+    fn begin_wrap(&mut self, resolution: f64, units: Units) {
+        let Some(mesh) = self.imported_mesh.clone() else {
+            return;
+        };
+        let control = Arc::new(WrapControl::default());
+        let thread_control = Arc::clone(&control);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                geometry::wrap::wrap_surface_with_control(&mesh, resolution, &thread_control);
+            let _ = tx.send(result);
+        });
+        self.wrap_problem = None;
+        self.pending_wrap = Some(PendingWrap {
+            rx,
+            control,
+            started_at: std::time::Instant::now(),
+            units,
+        });
+    }
+
+    /// Applies the background wrap's result once it has arrived. Returns `true` once done
+    /// (including when nothing is pending), `false` while still running.
+    pub fn poll_wrap(&mut self) -> bool {
+        let Some(pending) = &self.pending_wrap else {
+            return true;
+        };
+        let result = match pending.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err(WrapError::Cancelled),
+        };
+        let units = pending.units;
+        self.pending_wrap = None;
+        self.finish_wrap(result, units);
+        true
+    }
+
+    /// Blocks until the in-flight wrap (if any) finishes and applies it — the GUI path's result,
+    /// for headless use and tests.
+    pub fn wait_for_wrap(&mut self) {
+        if let Some(pending) = self.pending_wrap.take() {
+            let units = pending.units;
+            let result = pending.rx.recv().unwrap_or(Err(WrapError::Cancelled));
+            self.finish_wrap(result, units);
+        }
+    }
+
+    /// Stops the in-flight wrap: the background thread sees the flag at its next unit of work
+    /// and exits; the geometry is left as it was.
+    pub fn cancel_wrap(&mut self) {
+        if let Some(pending) = self.pending_wrap.take() {
+            pending.control.cancelled.store(true, Ordering::Relaxed);
+            self.wrap_problem = Some(Self::WRAP_CANCELLED.to_string());
+        }
+    }
+
+    /// Shown after a cancelled wrap.
+    pub const WRAP_CANCELLED: &'static str =
+        "Wrap cancelled — the geometry is unchanged. Click Wrap Surface to try again.";
+
+    fn finish_wrap(&mut self, result: Result<(TriangleMesh, WrapReport), WrapError>, units: Units) {
+        match result {
             Ok((wrapped, report)) => {
                 self.watertight_loop_count = report.remaining_open_loops;
-                self.wrap_report = Some(report);
+                self.wrap_report = Some((report, units));
                 self.imported_mesh = Some(wrapped);
                 self.mesh_revision += 1;
-                self.wrap_resolution_error = None;
                 self.wrap_dialog_open = false;
+                self.wrap_problem = None;
                 self.selected_faces.clear();
-                true
             }
-            Err(geometry::wrap::WrapError::NonPositiveResolution) => {
+            Err(WrapError::NonPositiveResolution) => {
                 self.wrap_resolution_error = Some(Self::WRAP_RESOLUTION_ERROR.to_string());
                 self.wrap_focus_resolution_field = true;
-                false
+            }
+            Err(WrapError::Cancelled) => {
+                self.wrap_problem = Some(Self::WRAP_CANCELLED.to_string());
+            }
+            Err(e @ WrapError::TooFine { .. }) => {
+                self.wrap_problem = Some(format!(
+                    "Cannot wrap: {e}. Enter a coarser wrap resolution and confirm again."
+                ));
+            }
+            Err(WrapError::EmptyMesh) => {
+                self.wrap_problem = Some(
+                    "Cannot wrap: the geometry has no triangles. Import an STL file first."
+                        .to_string(),
+                );
             }
         }
+    }
+
+    /// TOR-01-gjbVCHn: the wrap report line as the panel shows it — the largest deviation
+    /// converted from the mesh unit to millimetres.
+    pub fn wrap_report_text(&self) -> Option<String> {
+        let (report, units) = self.wrap_report.as_ref()?;
+        Some(format!(
+            "Wrapped surface: {} open-edge loops · largest deviation {:.4} mm",
+            report.remaining_open_loops,
+            mesh_length_in_mm(report.largest_deviation, *units)
+        ))
     }
 
     /// TOR-01-38BVSPM: a plain click selects `face` alone; with `add`, it is added to the
@@ -823,17 +952,33 @@ impl GeometryWorkspace {
         if self.imported_mesh.is_none() {
             return;
         }
-        if !self.wrap_dialog_open {
+        if self.pending_wrap.is_some() && !self.poll_wrap() {
+            // UX Baseline "Progress feedback": visible progress at once, Cancel always offered.
+            if let Some(pending) = &self.pending_wrap {
+                ui.label(format!(
+                    "Wrapping surface… {}%",
+                    pending.control.progress_percent()
+                ));
+                ui.spinner();
+            }
+            if ui.button("Cancel wrap").clicked() {
+                self.cancel_wrap();
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        } else if !self.wrap_dialog_open {
             if ui.button("Wrap Surface").clicked() {
                 self.wrap_dialog_open = true;
                 self.wrap_resolution_error = None;
             }
         } else {
-            ui.label("Wrap resolution (mm)");
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.wrap_resolution_mm)
-                    .id(wrap_resolution_field_id()),
-            );
+            let label = ui.label("Wrap resolution (mm)");
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.wrap_resolution_mm)
+                        .id(wrap_resolution_field_id()),
+                )
+                .labelled_by(label.id);
             if self.wrap_focus_resolution_field {
                 field.request_focus();
                 self.wrap_focus_resolution_field = false;
@@ -851,11 +996,11 @@ impl GeometryWorkspace {
                 }
             });
         }
-        if let Some(report) = &self.wrap_report {
-            ui.label(format!(
-                "Wrapped surface: {} open-edge loops · largest deviation {:.3} mm",
-                report.remaining_open_loops, report.largest_deviation
-            ));
+        if let Some(problem) = &self.wrap_problem {
+            ui.colored_label(ui.visuals().error_fg_color, problem);
+        }
+        if let Some(text) = self.wrap_report_text() {
+            ui.label(text);
         }
     }
 
@@ -1431,26 +1576,93 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
-    /// TOR-01-gjbVCHn: wrapping an imported mesh with open-edge loops at a 2mm resolution
-    /// produces a watertight surface whose deviation is reported and bounded by the resolution.
+    fn with_project(units: Units) -> GeometryWorkspace {
+        GeometryWorkspace {
+            project: Some(project::Project {
+                name: "Wrap".to_string(),
+                units,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// TOR-01-gjbVCHn: the resolution typed in mm reaches the wrap in the project unit — a
+    /// metre project wraps at 0.002 mesh units, never 2.
     #[test]
-    fn test_wrap_closes_imported_mesh_and_reports_deviation() {
+    fn test_wrap_resolution_converted_from_mm_to_project_unit() {
+        assert!((wrap_resolution_in_mesh_units(2.0, Units::Millimeters) - 2.0).abs() < 1e-12);
+        assert!((wrap_resolution_in_mesh_units(2.0, Units::Meters) - 0.002).abs() < 1e-15);
+        assert!((wrap_resolution_in_mesh_units(25.4, Units::Inches) - 1.0).abs() < 1e-12);
+        assert!((mesh_length_in_mm(0.002, Units::Meters) - 2.0).abs() < 1e-12);
+    }
+
+    /// TOR-01-gjbVCHn: in a millimetre project, a 2 mm wrap runs off the UI thread and, once
+    /// applied, leaves a watertight surface and a report line in mm.
+    #[test]
+    fn test_wrap_runs_in_background_and_reports_in_mm() {
         let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
-        let mut screen = GeometryWorkspace::default();
+        let mut screen = with_project(Units::Millimeters);
         screen.import_from_path(&path);
         assert_eq!(screen.watertight_loop_count, 1);
 
         screen.wrap_dialog_open = true;
         screen.wrap_resolution_mm = "2".to_string();
-        let submitted = screen.submit_wrap();
+        assert!(screen.submit_wrap());
+        assert!(
+            screen.pending_wrap.is_some(),
+            "the wrap runs in the background"
+        );
+        screen.wait_for_wrap();
 
-        assert!(submitted);
         assert_eq!(screen.watertight_loop_count, 0);
         assert!(!screen.wrap_dialog_open);
-        let report = screen.wrap_report.expect("should have a wrap report");
+        let (report, units) = screen.wrap_report.expect("should have a wrap report");
+        assert_eq!(units, Units::Millimeters);
         assert_eq!(report.remaining_open_loops, 0);
         assert!(report.largest_deviation <= 2.0);
+        assert!(screen
+            .wrap_report_text()
+            .unwrap()
+            .starts_with("Wrapped surface: 0 open-edge loops · largest deviation "));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The same 1-unit cube in a metre project is a 1 m cube: wrapping it at 2 mm would need
+    /// far more voxels than the limit, so the wrap is refused with the fix named — it is never
+    /// silently run at 2 m.
+    #[test]
+    fn test_wrap_in_metre_project_uses_metre_scale_and_refuses_too_fine() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = with_project(Units::Meters);
+        screen.import_from_path(&path);
+        let before = screen.imported_mesh.clone();
+        screen.wrap_dialog_open = true;
+        screen.wrap_resolution_mm = "2".to_string();
+        assert!(screen.submit_wrap());
+        screen.wait_for_wrap();
+        let problem = screen.wrap_problem.clone().expect("refused");
+        assert!(
+            problem.contains("Enter a coarser wrap resolution"),
+            "{problem}"
+        );
+        assert_eq!(screen.imported_mesh, before);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Without a project there is no length unit to apply a mm resolution in — refused, named.
+    #[test]
+    fn test_wrap_without_project_unit_is_refused() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        screen.wrap_resolution_mm = "2".to_string();
+        assert!(!screen.submit_wrap());
+        assert!(screen
+            .wrap_problem
+            .as_deref()
+            .unwrap()
+            .contains("New Project"));
         let _ = std::fs::remove_file(&path);
     }
 

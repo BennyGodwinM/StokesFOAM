@@ -1,2 +1,3 @@
+pub mod core_count;
 pub mod error_banner;
 pub mod modal;

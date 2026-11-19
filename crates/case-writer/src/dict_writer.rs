@@ -143,11 +143,61 @@ pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldE
     crate::forces_function_object::append_forces_function_objects(
         case_dir,
         &wall_patches,
-        [0.0, 0.0, 0.0],
+        MOMENT_CENTRE,
     )
     .map_err(|e| io_error("system/controlDict", e))?;
 
+    // TOR-04-PAzJ5Rl: live Cl/Cd/Cm on every Wall patch, from the validated wizard inputs —
+    // magUInf is the inlet speed, lRef/Aref the reference fields (both validated above via
+    // `all_errors`). A re-write replaces the earlier `forceCoeffs1`, so it always carries the
+    // current values.
+    if let Some(config) = force_coeffs_config(state, &inputs) {
+        append_force_coeffs_function_object(case_dir, &config)
+            .map_err(|e| io_error("system/controlDict", e))?;
+    }
+
     Ok(())
+}
+
+/// The moment centre both the per-patch `forces` and the `forceCoeffs` function objects use:
+/// the origin of the geometry's coordinates (declared on the Review step; no control makes it
+/// user-configurable yet).
+pub const MOMENT_CENTRE: [f64; 3] = [0.0, 0.0, 0.0];
+/// TOR-04-PAzJ5Rl: the force-coefficient axes, from the case's own conventions — drag along the
+/// inflow direction (+x, see the module doc), lift along +y normal to it, pitching moment about
+/// +z (declared on the Review step).
+pub const DRAG_DIR: [f64; 3] = [1.0, 0.0, 0.0];
+pub const LIFT_DIR: [f64; 3] = [0.0, 1.0, 0.0];
+pub const PITCH_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
+/// TOR-04-PAzJ5Rl: `rhoInf` for the incompressible solver. Its kinematic pressure makes the
+/// forces scale with `rhoInf` exactly as the coefficients' dynamic pressure `0.5 rhoInf U^2` does,
+/// so Cl/Cd/Cm are independent of the value; 1 keeps the written forces kinematic (m^4/s^2).
+pub const KINEMATIC_RHO_INF: f64 = 1.0;
+
+/// TOR-04-PAzJ5Rl: the `forceCoeffs1` configuration for `state` — every Wall-role patch, magUInf
+/// from the inlet velocity, lRef/Aref from the reference fields — or `None` with no Wall patch.
+pub fn force_coeffs_config(
+    state: &WizardState,
+    inputs: &PhysicalInputs,
+) -> Option<ForceCoeffsConfig> {
+    let (l_ref, a_ref) = state.force_coefficient_references().ok()??;
+    let patches: Vec<String> = state
+        .patch_roles
+        .iter()
+        .filter(|p| p.constraint_type().is_none() && p.role == Some(PatchRole::Wall))
+        .map(|p| p.patch_name.clone())
+        .collect();
+    Some(ForceCoeffsConfig {
+        patches,
+        lift_dir: LIFT_DIR,
+        drag_dir: DRAG_DIR,
+        pitch_axis: PITCH_AXIS,
+        mag_u_inf: inputs.inlet_velocity_mps,
+        rho_inf: KINEMATIC_RHO_INF,
+        l_ref,
+        a_ref,
+        cof_r: MOMENT_CENTRE,
+    })
 }
 
 fn io_error(relative: &str, e: std::io::Error) -> Vec<FieldError> {
@@ -432,6 +482,7 @@ pub fn append_force_coeffs_function_object(
 
     let control_dict_path = case_dir.join("system/controlDict");
     let existing = std::fs::read_to_string(&control_dict_path)?;
+    let existing = crate::functions_block::remove_functions_entry(&existing, "forceCoeffs1");
     let new_text = crate::functions_block::insert_or_append_functions_entry(existing, &entry);
     std::fs::write(&control_dict_path, new_text)
 }
@@ -467,6 +518,8 @@ mod tests {
             turbulence_intensity_text: "5".to_string(),
             turbulence_length_scale_text: "0.01".to_string(),
             kinematic_viscosity_text: "1.5e-5".to_string(),
+            reference_length_text: "0.5".to_string(),
+            reference_area_text: "0.25".to_string(),
             ..WizardState::default()
         };
         let patches: Vec<MeshPatch> = MESH
@@ -762,6 +815,56 @@ mod tests {
         );
         assert!(!empty.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-PAzJ5Rl: the case write path itself adds `forceCoeffs1` over every Wall patch,
+    /// with magUInf from the validated inlet velocity and lRef/Aref from the reference fields; a
+    /// re-write with a new inlet velocity replaces it (one entry, the new value).
+    #[test]
+    fn test_write_case_adds_force_coeffs_from_wizard_inputs_and_rewrites_it() {
+        let dir = meshed_case_dir("force-coeffs-write");
+        let mut state = valid_state();
+        write_case(&dir, &state).unwrap();
+        let control = read(&dir, "system/controlDict");
+        let block = &control[control.find("    forceCoeffs1\n").expect("forceCoeffs1")..];
+        let block = &block[..block.find("\n    }\n").unwrap()];
+        for line in [
+            "type            forceCoeffs;",
+            "patches         (walls);",
+            "magUInf         20;",
+            "lRef            0.5;",
+            "Aref            0.25;",
+            "liftDir         (0 1 0);",
+            "dragDir         (1 0 0);",
+            "pitchAxis       (0 0 1);",
+            "CofR            (0 0 0);",
+            "writeInterval   1;",
+        ] {
+            assert!(block.contains(line), "{line} missing from {block}");
+        }
+
+        state.inlet_velocity_text = "35".to_string();
+        write_case(&dir, &state).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert_eq!(control.matches("forceCoeffs1").count(), 1, "{control}");
+        assert!(control.contains("magUInf         35;"));
+        assert!(!control.contains("magUInf         20;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-PAzJ5Rl: with a Wall patch, a missing reference area blocks the write (no silent
+    /// default) and names the field.
+    #[test]
+    fn test_missing_reference_area_blocks_write() {
+        let dir = meshed_case_dir("no-aref");
+        let mut state = valid_state();
+        state.reference_area_text.clear();
+        let errors = write_case(&dir, &state).unwrap_err();
+        assert!(errors.iter().any(|e| e.location
+            == ErrorLocation::Field(crate::wizard_state::FieldId::ReferenceArea)
+            && e.message == "Reference area is required. Enter a value in m^2."));
+        assert!(!dir.join("0").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

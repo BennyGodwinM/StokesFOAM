@@ -50,15 +50,93 @@ pub fn default_core_count_from(available_cores: u32) -> u32 {
     available_cores.saturating_sub(1).max(1)
 }
 
-/// The real default core count for this machine. `std::thread::available_parallelism()` reports
-/// the number of *logical* cores the OS schedules onto, not physical ones — on a machine without
-/// SMT/hyperthreading these are the same; where they differ, this is an accepted, documented
-/// approximation (there is no portable physical-core query in `std`).
-pub fn detected_default_core_count() -> u32 {
-    let logical = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(2);
-    default_core_count_from(logical)
+/// TOR-04-RGQuJRC: this machine's number of *physical* processor cores (not logical/SMT
+/// threads), from Windows' `GetLogicalProcessorInformationEx(RelationProcessorCore)`, which
+/// returns one record per physical core. An `Err` names why it could not be determined — the
+/// caller shows it and asks for a core count rather than guessing one.
+#[cfg(windows)]
+pub fn physical_core_count() -> Result<u32, String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship: i32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const RELATION_PROCESSOR_CORE: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let mut len: u32 = 0;
+    // SAFETY: a null buffer with a zero length is the documented way to ask for the size.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len)
+    };
+    // SAFETY: no preconditions.
+    let last_error = unsafe { GetLastError() };
+    if ok != 0 || last_error != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+        return Err(format!(
+            "Windows did not report the processor layout (error {last_error})"
+        ));
+    }
+    // u64 storage keeps the records 8-byte aligned, as the API's structures require.
+    let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `buffer` holds at least `len` writable bytes, and `len` says so.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            buffer.as_mut_ptr().cast::<u8>(),
+            &mut len,
+        )
+    };
+    if ok == 0 {
+        // SAFETY: no preconditions.
+        let error = unsafe { GetLastError() };
+        return Err(format!(
+            "Windows did not report the processor layout (error {error})"
+        ));
+    }
+    let bytes: Vec<u8> = buffer.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes = &bytes[..(len as usize).min(bytes.len())];
+    count_processor_core_records(bytes)
+}
+
+/// Non-Windows builds (tests on other hosts) have no physical-core query.
+#[cfg(not(windows))]
+pub fn physical_core_count() -> Result<u32, String> {
+    Err("physical core detection is only implemented on Windows".to_string())
+}
+
+/// Counts the `RelationProcessorCore` records in a `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX`
+/// buffer: each record starts with its `Relationship` (u32) and its total `Size` (u32).
+pub fn count_processor_core_records(bytes: &[u8]) -> Result<u32, String> {
+    let mut offset = 0usize;
+    let mut cores = 0u32;
+    while offset + 8 <= bytes.len() {
+        let field = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let relationship = field(offset);
+        let size = field(offset + 4) as usize;
+        if size < 8 {
+            return Err("Windows returned a malformed processor record".to_string());
+        }
+        if relationship == 0 {
+            cores += 1;
+        }
+        offset += size;
+    }
+    if cores == 0 {
+        return Err("Windows reported no processor cores".to_string());
+    }
+    Ok(cores)
+}
+
+/// TOR-04-RGQuJRC: the default core count for this machine (physical cores − 1), or why it
+/// could not be determined.
+pub fn detected_default_core_count() -> Result<u32, String> {
+    physical_core_count().map(default_core_count_from)
 }
 
 /// Defense in depth for a case path that reaches `wsl.exe` as an argument: even though every
@@ -571,5 +649,40 @@ mod tests {
         assert_eq!(default_core_count_from(8), 7);
         assert_eq!(default_core_count_from(1), 1, "never goes below 1");
         assert_eq!(default_core_count_from(0), 1, "never goes below 1");
+    }
+
+    /// TOR-04-RGQuJRC: only `RelationProcessorCore` (0) records are counted, each record is
+    /// skipped by its own `Size`, and a malformed or empty buffer is an error, never a guess.
+    #[test]
+    fn test_count_processor_core_records() {
+        fn record(relationship: u32, size: u32) -> Vec<u8> {
+            let mut r = relationship.to_le_bytes().to_vec();
+            r.extend(size.to_le_bytes());
+            r.resize(size as usize, 0);
+            r
+        }
+        let mut buffer = Vec::new();
+        for _ in 0..8 {
+            buffer.extend(record(0, 48));
+        }
+        buffer.extend(record(2, 80)); // a cache record — not a core
+        assert_eq!(count_processor_core_records(&buffer), Ok(8));
+        assert!(count_processor_core_records(&record(2, 80)).is_err());
+        let mut malformed = 0u32.to_le_bytes().to_vec();
+        malformed.extend(4u32.to_le_bytes()); // a Size smaller than its own header
+        assert!(count_processor_core_records(&malformed).is_err());
+    }
+
+    /// TOR-04-RGQuJRC: on this Windows machine the physical core count is detected and is at
+    /// most the logical count.
+    #[cfg(windows)]
+    #[test]
+    fn test_physical_core_count_is_detected_and_at_most_logical() {
+        let physical = physical_core_count().expect("Windows reports its cores");
+        let logical = std::thread::available_parallelism().unwrap().get() as u32;
+        assert!(
+            physical >= 1 && physical <= logical,
+            "{physical} vs {logical}"
+        );
     }
 }

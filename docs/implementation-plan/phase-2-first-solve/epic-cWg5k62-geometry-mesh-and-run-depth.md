@@ -1,7 +1,7 @@
 # Epic cWg5k62: Geometry, Mesh & Run Depth
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** Complete — 2026-11-18
 **Dependencies:** Epic 5SBgt9C (Geometry Import & Preparation — the Repair flow and watertight check that surface wrap follows), Epic REIorbV (Mesh Generation & Quality Gate — the Mesh Workspace and mesher runner this extends), Epic YptOlU9 (Run Control & Monitoring — the run lifecycle and live plot this extends)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-17
@@ -50,7 +50,7 @@ Each part extends an existing slice end to end: OpenFOAM dictionary output, log 
 | TOR-01-15Ha9W0 | `docs/requirements/01-geometry.feature.md` |
 | TOR-02-LHT4CV6 | `docs/requirements/02-meshing.feature.md` |
 | TOR-02-Ioz8qju | `docs/requirements/02-meshing.feature.md` |
-| TOR-02-5cX7LFj | `docs/requirements/02-meshing.feature.md` |
+| TOR-02-u3UOhXx | `docs/requirements/02-meshing.feature.md` |
 | TOR-02-beIdTso | `docs/requirements/02-meshing.feature.md` |
 | TOR-04-PAzJ5Rl | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-vLvHbD1 | `docs/requirements/04-run-control.feature.md` |

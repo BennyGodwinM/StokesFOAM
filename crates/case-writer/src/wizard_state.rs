@@ -147,6 +147,10 @@ pub enum FieldId {
     TurbulenceIntensity,
     TurbulenceLengthScale,
     KinematicViscosity,
+    /// TOR-04-PAzJ5Rl: the force coefficients' reference length `lRef`, m.
+    ReferenceLength,
+    /// TOR-04-PAzJ5Rl: the force coefficients' reference area `Aref`, m^2.
+    ReferenceArea,
     DivScheme,
     GradScheme,
     LaplacianScheme,
@@ -222,6 +226,14 @@ pub struct WizardState {
     pub turbulence_length_scale_text: String,
     /// Raw text as typed, m^2/s.
     pub kinematic_viscosity_text: String,
+    /// TOR-04-PAzJ5Rl: raw text as typed, m — the force coefficients' `lRef` (required when a
+    /// patch has the Wall role; prefilled with the chord as a declared default).
+    #[serde(default)]
+    pub reference_length_text: String,
+    /// TOR-04-PAzJ5Rl: raw text as typed, m^2 — the force coefficients' `Aref` (required when
+    /// a patch has the Wall role; no default).
+    #[serde(default)]
+    pub reference_area_text: String,
     pub schemes: SchemeDefaults,
 }
 
@@ -306,12 +318,23 @@ impl WizardState {
             .map(|c| default_text(LENGTH_SCALE_CHORD_FRACTION * c))
     }
 
+    /// TOR-04-PAzJ5Rl: the prefilled reference-length text — the chord itself (the geometry's
+    /// bounding-box X-extent in metres), the standard `lRef` for a lifting surface; `None` with
+    /// no usable chord.
+    pub fn reference_length_default_text(chord_m: Option<f64>) -> Option<String> {
+        chord_m
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .map(default_text)
+    }
+
     /// TOR-03-IKDRVS2: prefills the declared, visible defaults for viscosity and (when the
     /// chord is known) the turbulence length scale. Never inlet velocity or intensity.
     pub fn prefill_declared_defaults(&mut self, chord_m: Option<f64>) {
         self.kinematic_viscosity_text = Self::kinematic_viscosity_default_text();
         self.turbulence_length_scale_text =
             Self::length_scale_default_text(chord_m).unwrap_or_default();
+        self.reference_length_text =
+            Self::reference_length_default_text(chord_m).unwrap_or_default();
     }
 
     /// Seeds one `PatchAssignment` (role unset) per boundary patch of the mesh.
@@ -370,9 +393,54 @@ impl WizardState {
         errors
     }
 
-    /// TOR-03-tJKl1WO: the Boundary Conditions step's errors, in on-screen field order.
+    /// TOR-03-tJKl1WO / TOR-04-PAzJ5Rl: the Boundary Conditions step's errors, in on-screen
+    /// field order — the physical inputs, then (with a Wall patch) the force-coefficient
+    /// reference values.
     pub fn boundary_condition_errors(&self) -> Vec<FieldError> {
-        self.physical_inputs().err().unwrap_or_default()
+        let mut errors = self.physical_inputs().err().unwrap_or_default();
+        errors.extend(
+            self.force_coefficient_references()
+                .err()
+                .unwrap_or_default(),
+        );
+        errors
+    }
+
+    /// TOR-04-PAzJ5Rl: whether any non-constraint patch has the Wall role — the patches the
+    /// `forceCoeffs` function object integrates over.
+    pub fn has_wall_patch(&self) -> bool {
+        self.patch_roles
+            .iter()
+            .any(|p| p.constraint_type().is_none() && p.role == Some(PatchRole::Wall))
+    }
+
+    /// TOR-04-PAzJ5Rl: the validated force-coefficient reference length `lRef` (m) and area
+    /// `Aref` (m^2) — `Ok(None)` when no patch is a Wall (no forceCoeffs is written then);
+    /// both required and strictly positive otherwise, never defaulted silently.
+    pub fn force_coefficient_references(&self) -> Result<Option<(f64, f64)>, Vec<FieldError>> {
+        if !self.has_wall_patch() {
+            return Ok(None);
+        }
+        let length = parse_positive(
+            &self.reference_length_text,
+            FieldId::ReferenceLength,
+            "Reference length",
+            "m",
+            "0.5",
+            None,
+        );
+        let area = parse_positive(
+            &self.reference_area_text,
+            FieldId::ReferenceArea,
+            "Reference area",
+            "m^2",
+            "0.25",
+            None,
+        );
+        match (length, area) {
+            (Ok(l), Ok(a)) => Ok(Some((l, a))),
+            (l, a) => Err([l.err(), a.err()].into_iter().flatten().collect()),
+        }
     }
 
     /// The Numerics step's errors.
@@ -464,7 +532,7 @@ impl WizardState {
 
 /// The change-history name of each user-editable, non-patch wizard field, in on-screen order.
 /// These are the `field` of every recorded edit and what a replayed case is applied back by.
-pub const HISTORY_FIELDS: [(FieldId, &str); 7] = [
+pub const HISTORY_FIELDS: [(FieldId, &str); 9] = [
     (FieldId::InletVelocity, "Inlet velocity (m/s)"),
     (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
     (
@@ -472,6 +540,8 @@ pub const HISTORY_FIELDS: [(FieldId, &str); 7] = [
         "Turbulence length scale (m)",
     ),
     (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
+    (FieldId::ReferenceLength, "Reference length (m)"),
+    (FieldId::ReferenceArea, "Reference area (m^2)"),
     (FieldId::DivScheme, "Divergence scheme"),
     (FieldId::GradScheme, "Gradient scheme"),
     (FieldId::LaplacianScheme, "Laplacian scheme"),
@@ -527,14 +597,14 @@ impl WizardState {
                 )
             })
             .collect();
-        for (id, name) in &HISTORY_FIELDS[..4] {
+        for (id, name) in &HISTORY_FIELDS[..6] {
             values.push((name.to_string(), self.text_of(*id).to_string()));
         }
         values.push((
             TURBULENCE_MODEL_FIELD.to_string(),
             self.schemes.turbulence_model.name().to_string(),
         ));
-        for (id, name) in &HISTORY_FIELDS[4..] {
+        for (id, name) in &HISTORY_FIELDS[6..] {
             values.push((name.to_string(), self.text_of(*id).to_string()));
         }
         values
@@ -593,6 +663,8 @@ impl WizardState {
             FieldId::TurbulenceIntensity => &self.turbulence_intensity_text,
             FieldId::TurbulenceLengthScale => &self.turbulence_length_scale_text,
             FieldId::KinematicViscosity => &self.kinematic_viscosity_text,
+            FieldId::ReferenceLength => &self.reference_length_text,
+            FieldId::ReferenceArea => &self.reference_area_text,
             FieldId::DivScheme => &self.schemes.div_scheme,
             FieldId::GradScheme => &self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &self.schemes.laplacian_scheme,
@@ -605,6 +677,8 @@ impl WizardState {
             FieldId::TurbulenceIntensity => &mut self.turbulence_intensity_text,
             FieldId::TurbulenceLengthScale => &mut self.turbulence_length_scale_text,
             FieldId::KinematicViscosity => &mut self.kinematic_viscosity_text,
+            FieldId::ReferenceLength => &mut self.reference_length_text,
+            FieldId::ReferenceArea => &mut self.reference_area_text,
             FieldId::DivScheme => &mut self.schemes.div_scheme,
             FieldId::GradScheme => &mut self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &mut self.schemes.laplacian_scheme,

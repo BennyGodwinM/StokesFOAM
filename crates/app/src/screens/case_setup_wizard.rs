@@ -569,6 +569,34 @@ impl CaseSetupWizard {
             }
         }
 
+        // TOR-04-PAzJ5Rl: the force coefficients' reference values, needed once a patch is a
+        // Wall (the forceCoeffs function object integrates over the Wall patches).
+        if self.wizard.has_wall_patch() {
+            ui.label("Force coefficients (Wall patches)");
+            for (id, label) in [
+                (FieldId::ReferenceLength, "Reference length (m)"),
+                (FieldId::ReferenceArea, "Reference area (m^2)"),
+            ] {
+                let location = ErrorLocation::Field(id);
+                let focus = self.take_focus(&errors, &location);
+                let typed = !self.text_of(id).trim().is_empty();
+                let error = self
+                    .visible_error(&errors, &location, typed)
+                    .map(str::to_string);
+                self.commit_requested |= text_field(
+                    ui,
+                    label,
+                    self.text_of_mut(id),
+                    field_id(id),
+                    error.as_deref(),
+                    focus,
+                );
+                if let Some(hint) = self.default_hint(id) {
+                    ui.weak(hint);
+                }
+            }
+        }
+
         let label = ui.label("Turbulence model");
         let model = &mut self.wizard.schemes.turbulence_model;
         let mut selected = false;
@@ -622,6 +650,11 @@ impl CaseSetupWizard {
             {
                 Some("Default: air at 20 °C".to_string())
             }
+            FieldId::ReferenceLength => {
+                let chord = self.chord_m?;
+                (Some(text.to_string()) == WizardState::reference_length_default_text(Some(chord)))
+                    .then(|| "Default: the chord (geometry X-extent)".to_string())
+            }
             FieldId::TurbulenceLengthScale => {
                 let chord = self.chord_m?;
                 (Some(text.to_string()) == WizardState::length_scale_default_text(Some(chord)))
@@ -643,6 +676,8 @@ impl CaseSetupWizard {
             FieldId::TurbulenceIntensity => &w.turbulence_intensity_text,
             FieldId::TurbulenceLengthScale => &w.turbulence_length_scale_text,
             FieldId::KinematicViscosity => &w.kinematic_viscosity_text,
+            FieldId::ReferenceLength => &w.reference_length_text,
+            FieldId::ReferenceArea => &w.reference_area_text,
             FieldId::DivScheme => &w.schemes.div_scheme,
             FieldId::GradScheme => &w.schemes.grad_scheme,
             FieldId::LaplacianScheme => &w.schemes.laplacian_scheme,
@@ -656,6 +691,8 @@ impl CaseSetupWizard {
             FieldId::TurbulenceIntensity => &mut w.turbulence_intensity_text,
             FieldId::TurbulenceLengthScale => &mut w.turbulence_length_scale_text,
             FieldId::KinematicViscosity => &mut w.kinematic_viscosity_text,
+            FieldId::ReferenceLength => &mut w.reference_length_text,
+            FieldId::ReferenceArea => &mut w.reference_area_text,
             FieldId::DivScheme => &mut w.schemes.div_scheme,
             FieldId::GradScheme => &mut w.schemes.grad_scheme,
             FieldId::LaplacianScheme => &mut w.schemes.laplacian_scheme,
@@ -691,6 +728,23 @@ impl CaseSetupWizard {
             "Turbulence model: {}",
             self.wizard.schemes.turbulence_model.name()
         ));
+        // TOR-04-PAzJ5Rl: what the forceCoeffs function object will use, declared in full.
+        if self.wizard.has_wall_patch() {
+            let text = |id| {
+                let t = self.text_of(id).trim();
+                if t.is_empty() {
+                    "—".to_string()
+                } else {
+                    t.to_string()
+                }
+            };
+            ui.label(format!(
+                "Force coefficients: lRef {} m, Aref {} m^2, magUInf = inlet velocity; drag +x, \
+                 lift +y, pitch axis +z, moment centre (0, 0, 0)",
+                text(FieldId::ReferenceLength),
+                text(FieldId::ReferenceArea)
+            ));
+        }
 
         let errors = self.wizard.all_errors();
         let all_valid = errors.is_empty();
@@ -814,6 +868,7 @@ mod tests {
             },
             &[],
             &PatchSet::default(),
+            [-0.5, 0.5, 0.0],
             &meshing::case_writer::MeshSettings::default(),
         )
         .expect("meshing case files");

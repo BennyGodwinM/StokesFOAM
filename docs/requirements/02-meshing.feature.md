@@ -81,11 +81,11 @@ Scenario: [TOR-02-Ioz8qju] The Mesh Workspace shall calculate the first boundary
     Then the first-layer thickness field should show a value within 1 percent of 7.69e-6 m
     And the calculator should state that it uses the flat-plate skin-friction estimate Cf = 0.026 Re^(-1/7)
 
-Scenario: [TOR-02-5cX7LFj] The Mesh Workspace shall report, for each wall patch, the percentage of faces with full boundary-layer coverage, equal to the snappyHexMesh layer report
+Scenario: [TOR-02-u3UOhXx] The Mesh Workspace shall report, for each wall patch, the achieved boundary-layer thickness as a percentage of the requested thickness, equal to the snappyHexMesh layer report
     Given a mesh generated with layer addition enabled on the wall patches "wing" and "fuselage"
     When mesh generation completes
-    Then the Mesh Workspace (S-02) should show a Layer Coverage row for "wing" and for "fuselage" with the percentage of faces that received the full number of layers
-    And each percentage should equal the value for that patch in the snappyHexMesh layer-addition log
+    Then the Mesh Workspace (S-02) should show a Layer Coverage row for "wing" and for "fuselage" with the average number of layers and the achieved overall layer thickness as a percentage of the requested thickness
+    And each value should equal the value for that patch in the snappyHexMesh layer-addition log
 
 
 # --------------------------------------------------------------------------------------------------

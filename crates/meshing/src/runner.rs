@@ -1,7 +1,7 @@
 //! Drives `blockMesh`, then `decomposePar` → `snappyHexMesh -parallel` → `reconstructParMesh`,
 //! then `checkMesh` in sequence over the `Backend` trait, reporting progress and the failing
 //! stage, and honoring cancellation. TOR-02-yyvFKQN / TOR-02-eWkXWt8 / TOR-02-8ZWRzWX /
-//! TOR-02-beIdTso / TOR-02-5cX7LFj.
+//! TOR-02-beIdTso / TOR-02-u3UOhXx.
 //!
 //! The case folder is passed to every program as its WSL2 path (`/mnt/<drive>/...`, see
 //! `wsl2_bridge::windows_to_wsl_path`), always as its own argument — never inside a shell
@@ -73,6 +73,23 @@ pub fn log_from_stage(log_text: &str, stage: MeshStage) -> &str {
         .unwrap_or(log_text)
 }
 
+/// Only `stage`'s own part of the combined log: from its `=== <program> ===` marker up to the
+/// next stage's marker. Empty when the stage never ran.
+pub fn stage_log(log_text: &str, stage: MeshStage) -> &str {
+    let marker = format!("=== {} ===", stage.program());
+    let Some(start) = log_text.find(&marker) else {
+        return "";
+    };
+    let rest = &log_text[start + marker.len()..];
+    let end = rest.find("\n=== ").map(|i| i + 1).unwrap_or(rest.len());
+    &log_text[start..start + marker.len() + end]
+}
+
+/// TOR-02-beIdTso: the `nProcs` snappyHexMesh's own banner printed, if it ran.
+fn snappy_processes(log_text: &str) -> Option<u32> {
+    layer_coverage::parse_nprocs(stage_log(log_text, MeshStage::SnappyHexMesh))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MeshRunOutcome {
     /// `None` on success (every stage exited 0 and the quality report was read). `Some(stage)`
@@ -88,9 +105,13 @@ pub struct MeshRunOutcome {
     /// Parsed from `checkMesh`'s output, with each failed check's `failed_cells` read from the
     /// set checkMesh wrote for it — empty if `checkMesh` never ran or its report was unreadable.
     pub checks: Vec<QualityCheck>,
-    /// TOR-02-5cX7LFj: parsed from the layer-addition log — empty if layer addition never ran or
+    /// TOR-02-u3UOhXx: parsed from the layer-addition log — empty if layer addition never ran or
     /// produced no named rows.
     pub layer_coverage: Vec<LayerCoverage>,
+    /// TOR-02-beIdTso: the process count snappyHexMesh's own banner reported (`nProcs : N`) —
+    /// read from its log, not assumed from the count it was asked to run on.
+    #[serde(default)]
+    pub snappy_processes: Option<u32>,
     pub cancelled: bool,
 }
 
@@ -101,13 +122,18 @@ impl MeshRunOutcome {
         log_text: String,
         checks: Vec<QualityCheck>,
     ) -> Self {
-        let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
+        let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
+            &log_text,
+            MeshStage::SnappyHexMesh,
+        ));
+        let snappy_processes = snappy_processes(&log_text);
         Self {
             stage_failed: Some(stage),
             failure_cause: Some(cause),
             log_text,
             checks,
             layer_coverage,
+            snappy_processes,
             cancelled: false,
         }
     }
@@ -284,13 +310,18 @@ pub fn run_mesh_sequence_with_progress(
         let exit_code = loop {
             if cancelled.load(Ordering::Relaxed) {
                 let _ = backend.cancel();
-                let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
+                let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
+                    &log_text,
+                    MeshStage::SnappyHexMesh,
+                ));
+                let snappy_processes = snappy_processes(&log_text);
                 return MeshRunOutcome {
                     stage_failed: None,
                     failure_cause: None,
                     log_text,
                     checks,
                     layer_coverage,
+                    snappy_processes,
                     cancelled: true,
                 };
             }
@@ -329,13 +360,16 @@ pub fn run_mesh_sequence_with_progress(
         }
     }
 
-    let layer_coverage = layer_coverage::parse_layer_addition_log(&log_text);
+    let layer_coverage =
+        layer_coverage::parse_layer_addition_log(stage_log(&log_text, MeshStage::SnappyHexMesh));
+    let snappy_processes = snappy_processes(&log_text);
     MeshRunOutcome {
         stage_failed: None,
         failure_cause: None,
         log_text,
         checks,
         layer_coverage,
+        snappy_processes,
         cancelled: false,
     }
 }
@@ -578,48 +612,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-02-beIdTso: the case is decomposed into exactly `num_cores` processor directories
-    /// before `snappyHexMesh` starts, the log names the process count, and the mesh is
-    /// reconstructed at the case root before `checkMesh` (and so before the Mesh Check table is
-    /// populated).
+    /// TOR-02-beIdTso: with a core count of 4, the case is decomposed into exactly 4 processor
+    /// directories before `snappyHexMesh` starts (observed at its start), snappyHexMesh is
+    /// launched as `mpirun -np 4 snappyHexMesh -parallel`, its own log banner reports `nProcs :
+    /// 4`, and the mesh exists at the case root (`constant/polyMesh`) when `checkMesh` — whose
+    /// output fills the Mesh Check table — starts.
     #[test]
-    fn test_parallel_mesh_decomposes_runs_parallel_and_reconstructs() {
+    fn test_tor_02_beidtso_parallel_mesh_decomposes_runs_on_4_and_reconstructs_first() {
         let dir = unique_case_dir("parallel");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut backend = StubBackend::new()
+        let backend = StubBackend::new()
             .with_exit_code(0)
-            .with_simulated_decomposition(4, "constant/polyMesh");
+            .with_simulated_decomposition(4, "constant/polyMesh")
+            .with_golden_snappy_log();
+        let observations = backend.observations();
+        let mut backend = backend;
 
         let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 4, &AtomicBool::new(false));
 
         assert_eq!(outcome.stage_failed, None);
-        for i in 0..4 {
-            assert!(
-                dir.join(format!("processor{i}")).exists(),
-                "processor{i} should exist before snappyHexMesh started"
-            );
-        }
-        assert!(dir.join("constant/polyMesh").exists());
-        assert!(outcome
-            .log_text
-            .contains("Running snappyHexMesh in parallel on 4 processes"));
-
-        // decomposePar ran before snappyHexMesh, which ran before reconstructParMesh, which ran
-        // before checkMesh.
-        let programs: Vec<&str> = backend
-            .programs_started
-            .iter()
-            .map(|(p, _)| p.as_str())
-            .collect();
+        let observed = observations.lock().unwrap().clone();
+        let programs: Vec<&str> = observed.iter().map(|o| o.program.as_str()).collect();
         assert_eq!(
             programs,
             vec![
                 "blockMesh",
                 "decomposePar",
-                "mpirun",
+                "snappyHexMesh",
                 "reconstructParMesh",
                 "checkMesh"
             ]
+        );
+        let snappy = &observed[2];
+        assert_eq!(snappy.processor_dirs, 4, "decomposed before snappyHexMesh");
+        assert_eq!(snappy.launched, "mpirun");
+        assert_eq!(
+            &snappy.args[..4],
+            ["-np", "4", "snappyHexMesh", "-parallel"]
+        );
+        assert_eq!(
+            outcome.snappy_processes,
+            Some(4),
+            "snappyHexMesh's own nProcs"
+        );
+        assert!(stage_log(&outcome.log_text, MeshStage::SnappyHexMesh).contains("\nnProcs : 4\n"));
+        assert!(
+            observed[4].case_root_poly_mesh,
+            "reconstructed before checkMesh"
         );
 
         let decompose_dict = std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
@@ -628,27 +667,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-02-5cX7LFj: a layer-addition log naming two patches produces matching Layer Coverage
-    /// rows in the outcome.
+    /// TOR-02-u3UOhXx: the golden real-format snappyHexMesh log's layer summary table becomes
+    /// one Layer Coverage row per wall patch with the table's own percentage.
     #[test]
-    fn test_layer_coverage_rows_are_parsed_from_the_log() {
+    fn test_layer_coverage_rows_are_parsed_from_the_real_snappy_log() {
         let dir = unique_case_dir("layers");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut backend = StubBackend::new().with_exit_code(0).with_output(vec![
-            "Layer addition".to_string(),
-            "wing: 97.3% of faces have full layer coverage".to_string(),
-            "fuselage: 88.1% of faces have full layer coverage".to_string(),
-        ]);
+        let mut backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_golden_snappy_log();
 
-        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 1, &AtomicBool::new(false));
+        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 2, &AtomicBool::new(false));
 
         assert_eq!(outcome.stage_failed, None);
-        assert_eq!(outcome.layer_coverage.len(), 2);
-        assert_eq!(outcome.layer_coverage[0].patch, "wing");
-        assert_eq!(outcome.layer_coverage[0].percent, 97.3);
-        assert_eq!(outcome.layer_coverage[1].patch, "fuselage");
-        assert_eq!(outcome.layer_coverage[1].percent, 88.1);
+        let rows: Vec<(&str, f64)> = outcome
+            .layer_coverage
+            .iter()
+            .map(|r| (r.patch.as_str(), r.percent))
+            .collect();
+        assert_eq!(rows, vec![("wing", 96.3), ("fuselage", 88.9)]);
+        assert_eq!(outcome.snappy_processes, Some(2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `stage_log` keeps exactly one stage's lines.
+    #[test]
+    fn test_stage_log_is_bounded_by_the_next_marker() {
+        let log =
+            "=== blockMesh ===\na\n=== snappyHexMesh ===\nb\nnProcs : 3\n=== checkMesh ===\nc\n";
+        assert_eq!(
+            stage_log(log, MeshStage::SnappyHexMesh),
+            "=== snappyHexMesh ===\nb\nnProcs : 3\n"
+        );
+        assert_eq!(stage_log(log, MeshStage::ReconstructParMesh), "");
     }
 }

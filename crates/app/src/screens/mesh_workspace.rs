@@ -3,6 +3,7 @@
 //! (Epic REIorbV). Mirrors `GeometryWorkspace`'s background-thread-plus-channel pattern for its
 //! own Loading state.
 
+use crate::widgets::core_count::CoreCountField;
 use crate::widgets::error_banner::ErrorBanner;
 use geometry::domain::{DomainBox, MaterialPointProblem, RefinementBox};
 use geometry::mesh::TriangleMesh;
@@ -34,6 +35,29 @@ pub const DEFAULT_DISTRIBUTION: &str = "Ubuntu";
 /// The justification field's stable id (focus target on a rejected submit).
 pub fn override_justification_field_id() -> egui::Id {
     egui::Id::new("mesh_override_justification_field")
+}
+
+/// TOR-02-u3UOhXx / UX Baseline "Screen states": the Layer Coverage section when the last
+/// run's snappyHexMesh log has no layer-addition summary.
+pub const LAYER_COVERAGE_EMPTY_TEXT: &str =
+    "No layer-addition summary in the snappyHexMesh log — no boundary layers were reported.";
+
+/// TOR-02-Ioz8qju: the y-plus calculator's fields, in order: (label, name in messages, unit).
+pub const YPLUS_FIELDS: [(&str, &str, &str); 5] = [
+    ("Freestream speed (m/s)", "freestream speed", "m/s"),
+    ("Reference length (m)", "reference length", "m"),
+    ("Density (kg/m^3)", "density", "kg/m^3"),
+    (
+        "Kinematic viscosity (m^2/s)",
+        "kinematic viscosity",
+        "m^2/s",
+    ),
+    ("Target y-plus", "target y-plus", "(dimensionless)"),
+];
+
+/// The y-plus calculator field `i`'s stable id (focus target on a rejected Calculate).
+pub fn yplus_field_id(i: usize) -> egui::Id {
+    egui::Id::new(("yplus_field", i))
 }
 
 /// The Override dialog's window title — also its `egui::Window` id source.
@@ -115,8 +139,9 @@ pub struct MeshWorkspace {
     /// placement for real geometry, so a real project is expected to set this explicitly.
     pub material_point: [f32; 3],
     /// TOR-02-beIdTso: the project's parallel core count — defaults to physical cores minus
-    /// one, shared with Run & Monitoring's own default (TOR-04-RGQuJRC).
-    pub num_cores: u32,
+    /// one, and is the same project value Run & Monitoring uses (TOR-04-RGQuJRC; `gui.rs`
+    /// keeps the two screens' fields in step).
+    pub cores: CoreCountField,
 
     /// TOR-02-Ioz8qju: the y-plus calculator's input fields (kept as text so an in-progress or
     /// invalid edit doesn't get silently coerced) and its last result.
@@ -126,6 +151,10 @@ pub struct MeshWorkspace {
     pub yplus_viscosity: String,
     pub yplus_target_y_plus: String,
     pub yplus_result: Option<Result<f64, String>>,
+    /// UX Baseline "Forms": the invalid field (index into `YPLUS_FIELDS`) and its message.
+    pub yplus_error: Option<(usize, String)>,
+    /// The field that takes focus next frame after a rejected Calculate.
+    pub yplus_focus: Option<usize>,
 }
 
 impl Default for MeshWorkspace {
@@ -158,13 +187,15 @@ impl Default for MeshWorkspace {
             log_problem: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             material_point: [0.0, 0.0, 0.0],
-            num_cores: wsl2_bridge::detected_default_core_count(),
+            cores: CoreCountField::detect(),
             yplus_freestream_speed: String::new(),
             yplus_reference_length: String::new(),
             yplus_density: String::new(),
             yplus_viscosity: String::new(),
             yplus_target_y_plus: String::new(),
             yplus_result: None,
+            yplus_error: None,
+            yplus_focus: None,
         }
     }
 }
@@ -187,6 +218,15 @@ impl MeshWorkspace {
             self.state = ScreenState::Error;
             return;
         }
+        let Some(num_cores) = self.cores.value else {
+            self.error = Some(ErrorBanner::new(
+                "Cannot mesh: the project has no core count.",
+                "Enter a core count from 1 to 256 in \"Parallel core count\", then click Mesh.",
+                "OK",
+            ));
+            self.state = ScreenState::Error;
+            return;
+        };
 
         if let Err(e) = meshing::case_writer::write_case(
             &self.case_dir,
@@ -194,6 +234,7 @@ impl MeshWorkspace {
             domain,
             refinement_boxes,
             patches,
+            self.material_point,
             &self.mesh_settings,
         ) {
             self.error = Some(ErrorBanner::new(
@@ -220,7 +261,6 @@ impl MeshWorkspace {
         let current_stage = Arc::clone(&self.current_stage);
         let case_dir = self.case_dir.clone();
 
-        let num_cores = self.num_cores;
         let (tx, rx) = mpsc::channel();
         self.mesh_thread = Some(std::thread::spawn(move || {
             let mut backend = make_backend();
@@ -386,7 +426,7 @@ impl MeshWorkspace {
             .unwrap_or(&[])
     }
 
-    /// TOR-02-5cX7LFj: the last run's per-patch layer coverage rows.
+    /// TOR-02-u3UOhXx: the last run's per-patch layer coverage rows.
     pub fn layer_coverage(&self) -> &[LayerCoverage] {
         self.last_outcome
             .as_ref()
@@ -439,24 +479,50 @@ impl MeshWorkspace {
     /// TOR-02-Ioz8qju: parses the calculator's text fields and computes the first-layer
     /// thickness, storing either the value or an error message naming the problem — never
     /// silently defaulting a missing/invalid field.
+    /// UX Baseline "Forms": the first invalid field's error is shown next to that field
+    /// (`yplus_error`) and focus moves to it on the next frame.
     pub fn calculate_yplus(&mut self) {
-        let parse = |s: &str, field: &str| -> Result<f64, String> {
-            s.trim()
-                .parse::<f64>()
-                .map_err(|_| format!("Enter a valid number for {field}."))
-        };
-        let result = (|| -> Result<f64, String> {
-            let inputs = YPlusInputs {
-                freestream_speed_mps: parse(&self.yplus_freestream_speed, "freestream speed")?,
-                reference_length_m: parse(&self.yplus_reference_length, "reference length")?,
-                density_kg_m3: parse(&self.yplus_density, "density")?,
-                kinematic_viscosity_m2s: parse(&self.yplus_viscosity, "kinematic viscosity")?,
-                target_y_plus: parse(&self.yplus_target_y_plus, "target y-plus")?,
+        let texts = [
+            &self.yplus_freestream_speed,
+            &self.yplus_reference_length,
+            &self.yplus_density,
+            &self.yplus_viscosity,
+            &self.yplus_target_y_plus,
+        ];
+        let mut values = [0.0_f64; 5];
+        for (i, (text, (_, name, unit))) in texts.iter().zip(YPLUS_FIELDS).enumerate() {
+            let value = match text.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() => v,
+                _ => {
+                    let message = format!("Enter a number for {name}, in {unit}.");
+                    self.fail_yplus(i, message);
+                    return;
+                }
             };
+            if value <= 0.0 {
+                self.fail_yplus(i, format!("Enter a {name} greater than 0 {unit}."));
+                return;
+            }
+            values[i] = value;
+        }
+        let inputs = YPlusInputs {
+            freestream_speed_mps: values[0],
+            reference_length_m: values[1],
+            density_kg_m3: values[2],
+            kinematic_viscosity_m2s: values[3],
+            target_y_plus: values[4],
+        };
+        self.yplus_error = None;
+        self.yplus_result = Some(
             yplus::first_layer_thickness_m(&inputs)
-                .map_err(|_| "Every value must be greater than 0.".to_string())
-        })();
-        self.yplus_result = Some(result);
+                .map_err(|_| "Every value must be greater than 0.".to_string()),
+        );
+    }
+
+    fn fail_yplus(&mut self, field: usize, message: String) {
+        self.yplus_result = Some(Err(message.clone()));
+        self.yplus_error = Some((field, message));
+        self.yplus_focus = Some(field);
     }
 
     /// TOR-02-Yo3vqyT: selects (or, on a repeat click, clears) the check whose row was clicked,
@@ -623,28 +689,97 @@ impl MeshWorkspace {
 
     /// TOR-02-beIdTso: the project's parallel core count, used by both meshing and solving.
     pub fn render_core_count_field(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let label = ui.label("Parallel core count");
-            ui.add(egui::DragValue::new(&mut self.num_cores).range(1..=256))
-                .labelled_by(label.id);
+        self.cores.ui(
+            ui,
+            "Parallel core count",
+            egui::Id::new("mesh_core_count_field"),
+        );
+    }
+
+    /// TOR-02-u3UOhXx: the boundary-layer settings written for every wall patch — visible,
+    /// labelled, range-limited fields (no hidden default), with the declared defaults noted.
+    pub fn render_layer_settings(&mut self, ui: &mut egui::Ui) {
+        let layers = &mut self.mesh_settings.layers;
+        let defaults = meshing::case_writer::LayerSettings::default();
+        ui.label("Boundary layers (every wall patch)");
+        egui::Grid::new("layer_settings_grid").show(ui, |ui| {
+            let label = ui.label("Layers per wall patch");
+            ui.add(
+                egui::DragValue::new(&mut layers.n_surface_layers)
+                    .range(1..=meshing::case_writer::MAX_SURFACE_LAYERS),
+            )
+            .labelled_by(label.id);
+            ui.end_row();
+            let label = ui.label("Expansion ratio");
+            ui.add(
+                egui::DragValue::new(&mut layers.expansion_ratio)
+                    .range(1.0..=meshing::case_writer::MAX_EXPANSION_RATIO)
+                    .speed(0.01),
+            )
+            .labelled_by(label.id);
+            ui.end_row();
+            let label = ui.label("Final layer thickness (relative to cell)");
+            ui.add(
+                egui::DragValue::new(&mut layers.final_layer_thickness)
+                    .range(0.01..=1.0)
+                    .speed(0.01),
+            )
+            .labelled_by(label.id);
+            ui.end_row();
+            let label = ui.label("Minimum thickness (relative to cell)");
+            let max_min = layers.final_layer_thickness;
+            ui.add(
+                egui::DragValue::new(&mut layers.min_thickness)
+                    .range(0.001..=max_min)
+                    .speed(0.005),
+            )
+            .labelled_by(label.id);
+            ui.end_row();
         });
+        ui.weak(format!(
+            "Default: {} layers, expansion {}, final layer {}, minimum {} (OpenFOAM motorBike \
+             tutorial values).",
+            defaults.n_surface_layers,
+            defaults.expansion_ratio,
+            defaults.final_layer_thickness,
+            defaults.min_thickness
+        ));
     }
 
     /// TOR-02-Ioz8qju: the y-plus first-layer-thickness calculator panel, with the Cf formula it
-    /// uses stated alongside the result.
+    /// uses stated alongside the result. UX Baseline "Forms": every field is labelled, and an
+    /// invalid field's error is shown next to it and takes focus.
     pub fn render_yplus_calculator(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         ui.label("y-plus calculator");
+        let focus = self.yplus_focus.take();
+        let error = self.yplus_error.clone();
         egui::Grid::new("yplus_calculator_grid").show(ui, |ui| {
-            for (label, value) in [
-                ("Freestream speed (m/s)", &mut self.yplus_freestream_speed),
-                ("Reference length (m)", &mut self.yplus_reference_length),
-                ("Density (kg/m^3)", &mut self.yplus_density),
-                ("Kinematic viscosity (m^2/s)", &mut self.yplus_viscosity),
-                ("Target y-plus", &mut self.yplus_target_y_plus),
-            ] {
-                let label = ui.label(label);
-                ui.text_edit_singleline(value).labelled_by(label.id);
+            for (i, value) in [
+                &mut self.yplus_freestream_speed,
+                &mut self.yplus_reference_length,
+                &mut self.yplus_density,
+                &mut self.yplus_viscosity,
+                &mut self.yplus_target_y_plus,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let label = ui.label(YPLUS_FIELDS[i].0);
+                let response = ui
+                    .add(egui::TextEdit::singleline(value).id(yplus_field_id(i)))
+                    .labelled_by(label.id);
+                if focus == Some(i) {
+                    response.request_focus();
+                }
+                match &error {
+                    Some((field, message)) if *field == i => {
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                    }
+                    _ => {
+                        ui.label("");
+                    }
+                }
                 ui.end_row();
             }
         });
@@ -656,10 +791,10 @@ impl MeshWorkspace {
             Some(Ok(value)) => {
                 ui.label(format!("First-layer thickness: {value:.3e} m"));
             }
-            Some(Err(message)) => {
+            Some(Err(message)) if self.yplus_error.is_none() => {
                 ui.colored_label(ui.visuals().error_fg_color, message);
             }
-            None => {}
+            _ => {}
         }
     }
 
@@ -768,22 +903,33 @@ impl MeshWorkspace {
             ui.colored_label(ui.visuals().error_fg_color, problem);
         }
 
+        // TOR-02-u3UOhXx: one row per wall patch from snappyHexMesh's layer-addition summary,
+        // the percentage exactly as the log printed it; an explicit empty state otherwise.
         let layer_coverage = self.layer_coverage().to_vec();
-        if !layer_coverage.is_empty() {
-            ui.separator();
-            ui.label("Layer Coverage");
+        ui.separator();
+        ui.label("Layer Coverage");
+        if layer_coverage.is_empty() {
+            ui.label(LAYER_COVERAGE_EMPTY_TEXT);
+        } else {
             egui::Grid::new("layer_coverage_table")
                 .striped(false)
                 .show(ui, |ui| {
                     ui.label("Patch");
-                    ui.label("Full-coverage faces");
+                    ui.label("Faces");
+                    ui.label("Average layers");
+                    ui.label("Layer thickness (% of requested)");
                     ui.end_row();
                     for row in &layer_coverage {
                         ui.label(&row.patch);
-                        ui.label(format!("{:.1}%", row.percent));
+                        ui.label(row.faces.to_string());
+                        ui.label(row.average_layers.to_string());
+                        ui.label(format!("{}%", row.percent));
                         ui.end_row();
                     }
                 });
+        }
+        if let Some(n) = self.last_outcome.as_ref().and_then(|o| o.snappy_processes) {
+            ui.label(format!("snappyHexMesh log: nProcs {n}"));
         }
 
         if let Some(fix) = &self.suggested_fix {
@@ -953,6 +1099,7 @@ impl MeshWorkspace {
                     action.start_mesh = true;
                 }
                 self.render_core_count_field(ui);
+                self.render_layer_settings(ui);
             }
             ScreenState::Loading => {
                 if !self.poll_mesh() {
@@ -974,11 +1121,18 @@ impl MeshWorkspace {
                         self.state = ScreenState::Empty;
                     }
                 }
+                // Re-mesh uses these settings, so they stay editable here.
+                self.render_core_count_field(ui);
+                self.render_layer_settings(ui);
             }
             ScreenState::Populated => {
                 if self.render_populated_state(ui).apply_fix {
                     action.start_mesh = true;
                 }
+                ui.add_enabled_ui(!self.modal_open(), |ui| {
+                    self.render_core_count_field(ui);
+                    self.render_layer_settings(ui);
+                });
             }
         }
         action
@@ -2015,7 +2169,7 @@ mod tests {
         assert!(workspace.yplus_result.unwrap().is_err());
     }
 
-    /// TOR-02-5cX7LFj: a run whose outcome carries layer-coverage rows exposes them unchanged.
+    /// TOR-02-u3UOhXx: a run whose outcome carries layer-coverage rows exposes them unchanged.
     #[test]
     fn test_layer_coverage_exposes_last_outcome_rows() {
         let workspace = MeshWorkspace {
@@ -2024,10 +2178,12 @@ mod tests {
                     LayerCoverage {
                         patch: "wing".to_string(),
                         percent: 97.3,
+                        ..Default::default()
                     },
                     LayerCoverage {
                         patch: "fuselage".to_string(),
                         percent: 88.1,
+                        ..Default::default()
                     },
                 ],
                 ..MeshRunOutcome::default()

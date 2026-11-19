@@ -1,4 +1,5 @@
 pub mod domain;
+pub mod fixtures;
 pub mod mesh;
 pub mod patch;
 pub mod repair;
