@@ -667,6 +667,9 @@ pub(crate) mod tests {
             "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (20 20 20) simpleGrading (1 1 1)\n);\n",
         )
         .unwrap();
+        // A real case always has one; stopping a solve (RunSession::cancel) rewrites its
+        // startFrom so the run can be resumed.
+        std::fs::write(case_dir.join("system/controlDict"), "endTime 1000;\n").unwrap();
         std::fs::write(case_dir.join("constant/polyMesh/owner"), "2\n(\n0\n1\n)\n").unwrap();
     }
 

@@ -530,8 +530,13 @@ pub fn run_study(
         };
         while session.status == RunStatus::Running {
             if cancelled.load(Ordering::Relaxed) {
-                session.cancel();
-                return fail(study, i, "the study was cancelled".to_string(), on_update);
+                // A solver that could not be stopped cleanly is still named in the failure, so
+                // the user knows to end it by hand before running anything else on the case.
+                let why = match session.cancel() {
+                    Ok(()) => "the study was cancelled".to_string(),
+                    Err(e) => format!("the study was cancelled, but {e}"),
+                };
+                return fail(study, i, why, on_update);
             }
             session.poll();
             // Wait between polls, as the meshing runner does, rather than spinning a core for
@@ -815,6 +820,70 @@ pub(crate) mod tests {
             study.cases.iter().all(|c| c.status == CaseStatus::Done),
             "{:?}",
             study.cases
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A solver that keeps running and cannot be stopped cleanly.
+    struct UnstoppableSolver(StubBackend);
+
+    impl Backend for UnstoppableSolver {
+        fn start(
+            &mut self,
+            distribution: &str,
+            program: &str,
+            args: &[String],
+        ) -> Result<(), BackendError> {
+            self.0.start(distribution, program, args)
+        }
+        fn poll_output(&mut self) -> Vec<String> {
+            self.0.poll_output()
+        }
+        fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
+            self.0.try_wait()
+        }
+        fn cancel(&mut self) -> Result<(), BackendError> {
+            Err(BackendError::ProcessError(
+                "the process did not exit".to_string(),
+            ))
+        }
+    }
+
+    /// Cancelling a study mid-solve stops the run; when the solver cannot be stopped cleanly,
+    /// the study's failure says so (with the next action) instead of dropping the error.
+    #[test]
+    fn test_cancel_during_solve_names_a_solver_that_could_not_be_stopped() {
+        let root = unique_dir("cancel-unstoppable");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let dirs = prepare_study(
+            &base,
+            &root.join("convergence-study-1"),
+            RefinementRatio::Two,
+        )
+        .unwrap();
+        let mut study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        let cancelled = AtomicBool::new(false);
+        let factory = || -> Box<dyn Backend + Send> {
+            Box::new(UnstoppableSolver(StubBackend::new().with_keeps_running()))
+        };
+        run_study(&mut study, "Ubuntu", 1, &factory, &cancelled, &mut |s| {
+            if s.cases[0].status == CaseStatus::Solving {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        });
+        let failure = study.failure.clone().unwrap_or_default();
+        assert!(failure.contains("the study was cancelled"), "{failure}");
+        assert!(
+            failure.contains("the solver could not be stopped cleanly"),
+            "{failure}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
