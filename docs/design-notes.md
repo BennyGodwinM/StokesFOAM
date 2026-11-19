@@ -570,7 +570,8 @@ change, or resolving a dependency conflict, appends a new entry (`kind: "suppres
 `"dependency_resolution"`) that *marks* an earlier one rather than editing it in place. Whether
 change #N is currently suppressed (`is_suppressed`) and what it currently references
 (`effective_patch_referenced`) are both derived by replaying the log, not read from a mutable
-field on the original entry.
+field on the original entry. "Restore this change" follows the same rule: it appends a
+`"restoration"` entry rather than clearing the suppression flag.
 
 **Rationale:** The pre-existing `change_log.rs` test (`test_append_entry_is_additive`, moved into
 this crate) already asserts "a true append, never an overwrite" as a trust property of the log —
@@ -658,7 +659,7 @@ geometrically, not just by failed-check name.
 
 **Decision:** The Mesh Workspace's modal Override dialog disables the background and filters Tab through
 `StokesFoamApp::raw_input_hook` (which delegates to `MeshWorkspace::filter_modal_input`), so focus cannot leave
-the dialog. The History & Trust dependency-conflict dialog is not covered by this filter yet (see Known Issues). Every tab body renders inside a vertical `ScrollArea`, so a 1024×768 window never clips a
+the dialog. The History & Trust suppress and dependency-conflict dialogs are filtered the same way (Epic notBBDU). Every tab body renders inside a vertical `ScrollArea`, so a 1024×768 window never clips a
 control. Error text uses a dedicated `error` theme token that clears 4.5:1 against `fill` and `paper` in both themes.
 
 **Rationale:** A focus trap inside `egui`'s per-widget focus logic does not stop Tab from escaping a modal, so the
@@ -785,6 +786,46 @@ case writable (decision 31).
 
 ---
 
+## 62. Case Edits Are Recorded on Completion, Not per Keystroke
+
+**Decision:** The Case Setup Wizard records an edit when it completes: focus loss or Enter in a text field,
+a selection change, Reset, step navigation, or leaving the tab. Undo and redo record their own edits. Project
+load and crash recovery only re-baseline the queue and never append history. `flush_case_history` writes the
+queued edits in one atomic `append_entries`; if the write fails, the edits are re-queued and written ahead of
+the next committed edit rather than dropped.
+
+**Rationale:** TOR-06-euXu5ZG needs every edit with its old and new value, but a per-keystroke entry would
+flood the log with intermediate text and make "old value" meaningless for a field the user is still typing
+in. Recording on completion gives one entry per deliberate change. Re-queueing on failure keeps the
+"never silently lost" promise without making the UI thread wait on a retry loop.
+
+## 63. Suppression Replays Every Other Live Edit; Rows Stay Oldest-First
+
+**Decision:** `ChangeLog::rebuild_full` rebuilds the case from the whole log minus the suppressed change(s).
+Each field starts from its first recorded `old_value`, and live edits then apply last-write-wins. The result
+is all-or-nothing: rebuilt values are checked, appended to disk, and only then applied to the live wizard and
+project, which rewrites the dictionaries if the case was already written. The diff shown to the user lists
+exactly the fields whose values changed (before → after). Table rows stay oldest-first so each row's position
+matches its "#".
+
+**Rationale:** Starting from the first `old_value` returns a field to its pre-history value when the suppressed
+change was its only edit, which is what "as if that change had never been made" requires. Last-write-wins
+keeps later edits to the same field in effect. Writing to disk before applying in memory means a failed write
+leaves the live case unchanged. The earlier version computed the rebuild but never applied it, which the notBBDU
+wrapup found and fixed (TOR-06-iTPXv3J).
+
+## 64. Only Field Edits Are Suppressible; Override and Meta Entries Show a Dash
+
+**Decision:** Only entries of kind `field_edit` (with a field and a new value) can be suppressed. Mesh-quality
+override entries (`mesh_quality_override`), suppression, restoration, and dependency-resolution entries show "—"
+in the Suppress column, and `rebuild_full` skips them. `ChangeEntry::is_suppressible` is the single test for this.
+
+**Rationale:** An override is a gate decision (it unlocks Case Setup), not a case-field edit, so replaying the
+log without it changes no case value. Suppressing a meta entry would have no defined replay effect. Keeping
+the rows visible, but not actionable, preserves the audit trail.
+
+---
+
 ## Known Issues and Deferred Work
 
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
@@ -821,9 +862,11 @@ case writable (decision 31).
   covers non-orthogonality failing at a sharp feature (decision 50). It does not analyze any other
   failure pattern, and the sharp-feature test is a dihedral-angle threshold (30°), not a full feature
   extraction.
-- **The History & Trust dependency-conflict dialog does not trap focus yet:** the Tab filter in
-  `raw_input_hook` (decision 51) covers only the Mesh Workspace Override dialog. The conflict dialog
-  is an `egui::Window` that mirrors that pattern visually, but Tab can leave it.
+- **Dependency matching is by patch name, so it can over-block:** an older role edit for the same patch
+  counts as a dependency of a newer one, so a suppression can be blocked by a change that does not
+  really depend on it. It never misses a real dependency (decision 45).
+- **The S-06 wireframe's "last edit … ago" header meta is not implemented, and the Change History table
+  is oldest-first** where the wireframe is newest-first (rows keep their "#" position, decision 63).
 - **The surface wrap is brute-force and synchronous:** `geometry::wrap::wrap_surface` tests every grid
   corner against every original triangle, and `submit_wrap` calls it on the UI thread. That is fine at
   this epic's test sizes, but a large or dense import would freeze the window and needs a spatial index
