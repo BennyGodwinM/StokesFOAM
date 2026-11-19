@@ -903,6 +903,7 @@ fn run_screen_with_one_run(
         source: run_control::history::RunSource::Interactive,
         log_path: None,
         locked: false,
+        case_dir: None,
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -1915,5 +1916,732 @@ fn test_mesh_override_row_offers_no_suppress() {
         ]
     );
     assert!(!text_list(&output).contains(&SUPPRESS_BUTTON.to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Epic YptOlU9: Run & Monitoring (S-04) ----------------------------------------------
+
+use crate::screens::run_monitoring::{
+    EMPTY_STATE_TEXT as S04_EMPTY_TEXT, RESUME_BUTTON, RUN_BUTTON, STOP_BUTTON,
+};
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
+use stub_backend::StubBackend;
+
+/// One solver iteration's output exactly as `simpleFoam` prints it, ending with OpenFOAM's
+/// end-of-iteration `ExecutionTime` line. `u`/`p` are the iteration's Final residuals.
+fn iteration_lines(i: u32, u: f64, p: f64) -> Vec<String> {
+    vec![
+        format!("Time = {i}"),
+        format!(
+            "smoothSolver:  Solving for Ux, Initial residual = {u}, Final residual = {u}, No Iterations 2"
+        ),
+        format!(
+            "smoothSolver:  Solving for Uy, Initial residual = {u}, Final residual = {u}, No Iterations 2"
+        ),
+        format!(
+            "GAMG:  Solving for p, Initial residual = {p}, Final residual = {p}, No Iterations 5"
+        ),
+        format!("ExecutionTime = {i}.5 s  ClockTime = {i} s"),
+    ]
+}
+
+/// Queues stub backends for the app's solver runs (each Run/Retry/Resume takes the next one)
+/// and returns how many have been taken so far.
+fn queue_stub_backends(app: &mut StokesFoamApp, backends: Vec<StubBackend>) -> Arc<AtomicUsize> {
+    let queue = Arc::new(Mutex::new(VecDeque::from(backends)));
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&taken);
+    app.solver_backend = Box::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let backend = queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a solver run started with no stub backend queued for it");
+        Box::new(backend)
+    });
+    taken
+}
+
+/// Records every log path the app asks the OS to open, instead of opening Notepad.
+fn record_opened_logs(app: &mut StokesFoamApp) -> Arc<Mutex<Vec<PathBuf>>> {
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&opened);
+    app.log_opener = Box::new(move |path| {
+        sink.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    });
+    opened
+}
+
+/// Given a validated case ready to solve: a project whose Case Setup is solved (the Run &
+/// Monitor tab is enabled), its case written (`system/controlDict` present), single-core, with
+/// Run & Monitoring (S-04) showing.
+fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui::Context) {
+    let dir = unique_dir(label);
+    let name = "Run Study";
+    let case_dir = dir.join("case");
+    std::fs::create_dir_all(case_dir.join("system")).unwrap();
+    std::fs::write(
+        case_dir.join("system/controlDict"),
+        "application     simpleFoam;\nstartFrom       startTime;\nstopAt          endTime;\n\
+         endTime         1000;\nwriteControl    timeStep;\nwriteInterval   1;\n",
+    )
+    .unwrap();
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.case_setup.solved = true;
+    app.mesh.case_dir = case_dir.clone();
+    app.run_monitoring.num_cores = 1;
+    app.active_tab = 3;
+    (dir, name, case_dir, app, egui::Context::default())
+}
+
+/// Presses and releases the pointer on `label` over three frames; the click lands in the
+/// release frame. Returns that frame (nothing further has run).
+fn press_and_release(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    last: &egui::FullOutput,
+    label: &str,
+) -> egui::FullOutput {
+    let pos = rect_of(last, label).center();
+    frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    frame(ctx, app, vec![pointer(pos, true)]);
+    frame(ctx, app, vec![pointer(pos, false)])
+}
+
+fn painted(output: &egui::FullOutput, text: &str) -> bool {
+    text_list(output).iter().any(|t| t == text)
+}
+
+/// Every plotted line (an `egui_plot` line is one path shape) and its point count.
+fn path_point_counts(output: &egui::FullOutput) -> Vec<usize> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<usize>) {
+        match shape {
+            egui::Shape::Path(p) => out.push(p.points.len()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn repaint_delay(output: &egui::FullOutput) -> Duration {
+    output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+}
+
+/// TOR-04-62vW5Nx — Given a case with no run started yet, When the user opens Run &
+/// Monitoring (S-04), Then it displays "No run started yet.", And a "Run" button is visible
+/// (and is a working button: clicking it starts the solver).
+#[test]
+fn test_tor_04_62vw5nx_empty_state_shows_exact_text_and_a_run_button() {
+    let (dir, _, _, mut app, ctx) = s04_app("s04-empty");
+    let output = frames_until_visible(&ctx, &mut app, &[S04_EMPTY_TEXT, RUN_BUTTON]);
+    assert_eq!(S04_EMPTY_TEXT, "No run started yet.");
+    assert!(painted(&output, "No run started yet."));
+    assert!(painted(&output, "Run"));
+    assert!(
+        painted(&output, "No runs recorded yet."),
+        "Run History shows on Empty"
+    );
+    assert_eq!(app.run_monitoring.state, RunScreenState::Empty);
+
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(
+        taken.load(Ordering::SeqCst),
+        1,
+        "the Run button started the solver"
+    );
+    assert_eq!(app.run_monitoring.state, RunScreenState::Loading);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-alxx3vv — Given a validated case ready to solve, When the user clicks "Run" on Run &
+/// Monitoring (S-04), Then the residual plot adds a new point within 1 second of each solver
+/// iteration: every frame polls the solver (and asks to be repainted within 100 ms while it
+/// runs), and the frame that receives an iteration's output plots that iteration.
+#[test]
+fn test_tor_04_alxx3vv_run_adds_one_residual_point_per_iteration() {
+    let (dir, _, _, mut app, ctx) = s04_app("s04-run");
+    let backend = StubBackend::new()
+        .with_output_per_poll(vec![
+            iteration_lines(1, 0.5, 0.6),
+            iteration_lines(2, 0.2, 0.3),
+            iteration_lines(3, 0.1, 0.2),
+        ])
+        .with_keeps_running();
+    let taken = queue_stub_backends(&mut app, vec![backend]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+
+    // When the user clicks "Run".
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+    assert!(app.run_monitoring.samples().is_empty());
+
+    // Then each iteration's output is plotted by the very frame that receives it.
+    for i in 1..=3u32 {
+        let output = frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.run_monitoring.samples().len(),
+            i as usize,
+            "iteration {i}"
+        );
+        assert_eq!(app.run_monitoring.samples().last().unwrap().iteration, i);
+        assert_eq!(app.run_monitoring.state, RunScreenState::Populated);
+        assert!(
+            painted(&output, &format!("Iteration {i} · Status: Running")),
+            "{:?}",
+            text_list(&output)
+        );
+        if i >= 2 {
+            // Ux, Uy and p each plotted as one line of exactly `i` points.
+            let lines_of_i = path_point_counts(&output)
+                .into_iter()
+                .filter(|n| *n == i as usize)
+                .count();
+            assert!(lines_of_i >= 3, "three residual lines of {i} points");
+        }
+        assert!(
+            repaint_delay(&output) <= Duration::from_millis(100),
+            "the next poll is at most 100 ms away"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Item 1: the active run keeps being polled while another tab is showing.
+#[test]
+fn test_active_run_is_polled_while_another_tab_shows() {
+    let (dir, _, _, mut app, ctx) = s04_app("s04-background");
+    let backend = StubBackend::new()
+        .with_output_per_poll(vec![
+            iteration_lines(1, 0.5, 0.6),
+            iteration_lines(2, 0.2, 0.3),
+        ])
+        .with_keeps_running();
+    queue_stub_backends(&mut app, vec![backend]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    app.active_tab = 0;
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.run_monitoring.samples().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-J9U9MFT — Given a solver running at iteration 500, When the user clicks "Stop",
+/// Then the solver process exits within 10 seconds, And the run is resumable from its last
+/// written time directory: `controlDict` restarts from `latestTime`, time directory 500 is
+/// still on disk, and Resume runs it again.
+#[test]
+fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
+    let (dir, name, case_dir, mut app, ctx) = s04_app("s04-stop");
+    let mut output_500: Vec<String> = Vec::new();
+    for i in 1..=500 {
+        output_500.extend(iteration_lines(i, 0.01, 0.02));
+    }
+    let time_dirs: Vec<(String, String)> = (1..=5)
+        .map(|k| (format!("{}/U", k * 100), "time directory data".to_string()))
+        .collect();
+    let solver = StubBackend::new()
+        .with_output_per_poll(vec![output_500])
+        .with_program_files("simpleFoam", time_dirs)
+        .with_keeps_running();
+    let solver_alive = solver.running_flag();
+    let resumed = StubBackend::new().with_keeps_running();
+    let taken = queue_stub_backends(&mut app, vec![solver, resumed]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+
+    // Given a solver running at iteration 500.
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Iteration 500 · Status: Running", STOP_BUTTON],
+    );
+    assert!(solver_alive.load(Ordering::SeqCst));
+    assert!(
+        case_dir.join("500/U").is_file(),
+        "time directory 500 written"
+    );
+
+    // When the user clicks "Stop".
+    let clicked_at = Instant::now();
+    press_and_release(&ctx, &mut app, &output, STOP_BUTTON);
+    let output = frame(&ctx, &mut app, vec![]);
+
+    // Then the solver process has exited, well within 10 seconds.
+    assert!(
+        !solver_alive.load(Ordering::SeqCst),
+        "the solver process exited"
+    );
+    assert!(clicked_at.elapsed() < Duration::from_secs(10));
+    assert!(!app.run_monitoring.is_running());
+
+    // And the run is resumable from its last written time directory.
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    assert!(
+        control.contains("startFrom       latestTime;\n"),
+        "{control}"
+    );
+    assert!(!control.contains("startTime;"), "{control}");
+    assert!(
+        control.contains("endTime         1000;\n"),
+        "nothing else changed"
+    );
+    assert!(case_dir.join("500/U").is_file());
+    assert!(painted(
+        &output,
+        "Iteration 500 · Status: Stopped (resumable)"
+    ));
+    assert!(painted(&output, RESUME_BUTTON));
+    assert!(!painted(&output, STOP_BUTTON));
+    assert_eq!(
+        saved_runs(&dir, name).records[0].status,
+        run_control::history::RunStatusRecord::Stopped
+    );
+
+    // Resume starts the solver again on the same case.
+    press_and_release(&ctx, &mut app, &output, RESUME_BUTTON);
+    assert_eq!(taken.load(Ordering::SeqCst), 2);
+    assert!(app.run_monitoring.is_running());
+    assert_eq!(saved_runs(&dir, name).records.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-TOXhzlQ — Given a run whose residuals are decreasing toward the convergence
+/// criterion, When the criterion is met, Then S-04 marks the run "Converged", And
+/// Post-Processing (S-05) opens automatically — even when another tab is showing.
+#[test]
+fn test_tor_04_toxhzlq_converged_run_is_marked_and_opens_post_processing() {
+    let (dir, name, case_dir, mut app, ctx) = s04_app("s04-converge");
+    let backend = StubBackend::new()
+        .with_output_per_poll(vec![
+            iteration_lines(1, 0.5, 0.5),
+            iteration_lines(2, 0.01, 0.05),
+            iteration_lines(3, 0.00005, 0.0005),
+        ])
+        .with_exit_code(0);
+    queue_stub_backends(&mut app, vec![backend]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(painted(&output, "Iteration 1 · Status: Running"));
+    // The user wanders off to the Geometry tab while the residuals keep falling.
+    app.active_tab = 0;
+
+    let mut post_output = None;
+    for _ in 0..10 {
+        frame(&ctx, &mut app, vec![]);
+        if app.active_tab == 4 {
+            post_output = Some(frame(&ctx, &mut app, vec![]));
+            break;
+        }
+    }
+    let post_output = post_output.expect("Post-Processing never opened");
+    // And Post-Processing (S-05) opened automatically, on the converged case.
+    assert_eq!(app.active_tab, 4);
+    assert!(
+        painted(&post_output, "Post-Processing"),
+        "its heading is shown"
+    );
+    assert_eq!(app.post_processing.case_dir, case_dir);
+
+    // Then S-04 marks the run "Converged" (status line and Run History row).
+    click(&ctx, &mut app, &post_output, "Run & Monitor");
+    let output = frames_until_visible(&ctx, &mut app, &["Status: Converged", "Converged"]);
+    assert!(!text_list(&output)
+        .iter()
+        .any(|t| t.contains("Status: Running")));
+    assert_eq!(
+        saved_runs(&dir, name).records[0].status,
+        run_control::history::RunStatusRecord::Converged
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-g5MAzhl — Given the WSL2 distribution hosting the solver becomes unreachable
+/// mid-run, When the solver process stops, Then S-04 displays the exact named cause, And a
+/// "Retry" button is visible — which really runs the case again.
+#[test]
+fn test_tor_04_g5mazhl_mid_run_unreachable_shows_named_cause_and_retry_reruns() {
+    let (dir, name, _, mut app, ctx) = s04_app("s04-unreachable");
+    let lost = StubBackend::new()
+        .with_output_per_poll(vec![
+            iteration_lines(1, 0.5, 0.5),
+            iteration_lines(2, 0.2, 0.2),
+        ])
+        .with_unreachable_after_output();
+    let retried = StubBackend::new().with_keeps_running();
+    let taken = queue_stub_backends(&mut app, vec![lost, retried]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    // The run gets going (iterations plotted) before the distribution is lost.
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(painted(&output, "Iteration 1 · Status: Running"));
+
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "The solver process stopped unexpectedly: WSL2 distribution became unreachable.",
+            "Open Settings > OpenFOAM to check the distribution.",
+            "Retry",
+        ],
+    );
+    assert_eq!(
+        app.run_monitoring.error.as_ref().unwrap().display_text(),
+        "The solver process stopped unexpectedly: WSL2 distribution became unreachable. Open \
+         Settings > OpenFOAM to check the distribution."
+    );
+    assert_eq!(
+        saved_runs(&dir, name).records[0].status,
+        run_control::history::RunStatusRecord::Failed
+    );
+
+    // Retry starts a new run.
+    press_and_release(&ctx, &mut app, &output, "Retry");
+    assert_eq!(
+        taken.load(Ordering::SeqCst),
+        2,
+        "Retry started the solver again"
+    );
+    assert!(app.run_monitoring.is_running());
+    assert_eq!(app.run_monitoring.state, RunScreenState::Loading);
+    assert_eq!(saved_runs(&dir, name).records.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-g5MAzhl (other causes are named as themselves): a solver that crashes (non-zero
+/// exit) is not reported as a lost distribution — its banner names the exit and the log.
+#[test]
+fn test_solver_crash_mid_run_names_its_exit_code_and_the_log() {
+    let (dir, _, _, mut app, ctx) = s04_app("s04-crash");
+    let crashed = StubBackend::new()
+        .with_output_per_poll(vec![iteration_lines(1, 0.5, 0.5)])
+        .with_exit_code(139);
+    queue_stub_backends(&mut app, vec![crashed]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "The solver process stopped unexpectedly: simpleFoam exited with code 139.",
+            "Click this run's row in Run History to open its solver log and see why, then \
+             click Retry.",
+            "Retry",
+        ],
+    );
+    assert!(!text_list(&output)
+        .iter()
+        .any(|t| t.contains("WSL2 distribution became unreachable")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UX Baseline "Progress feedback": a start that takes longer than 10 s (WSL starting, no
+/// first iteration yet) offers Cancel — not before — and Cancel stops the solver.
+#[test]
+fn test_loading_state_offers_cancel_after_10_s_and_cancel_stops_the_run() {
+    let (dir, _, _, mut app, ctx) = s04_app("s04-cancel");
+    let slow = StubBackend::new().with_keeps_running();
+    let alive = slow.running_flag();
+    queue_stub_backends(&mut app, vec![slow]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    let output = frames_until_visible(&ctx, &mut app, &["Starting solver…"]);
+    assert!(!painted(&output, "Cancel"), "no Cancel before 10 s");
+
+    app.clock_offset = Duration::from_secs(11);
+    let output = frames_until_visible(&ctx, &mut app, &["Starting solver…", "Cancel"]);
+    press_and_release(&ctx, &mut app, &output, "Cancel");
+    assert!(!alive.load(Ordering::SeqCst), "Cancel stopped the solver");
+    assert!(!app.run_monitoring.is_running());
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(painted(&output, "Status: Stopped (resumable)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Desktop conventions: Run > Run (F5) and Run > Stop (Shift+F5) exist with their
+/// accelerators displayed, and the keys themselves start and stop the solver.
+#[test]
+fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
+    let native = build_native_menu();
+    let run_menu = native
+        .menu
+        .items()
+        .iter()
+        .find_map(|i| i.as_submenu().filter(|s| s.text() == "Run").cloned())
+        .expect("Run menu exists");
+    let items: Vec<(String, muda::MenuId)> = run_menu
+        .items()
+        .iter()
+        .filter_map(|i| i.as_menuitem().map(|m| (m.text(), m.id().clone())))
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            (RUN_MENU_TEXT.to_string(), native.run_id.clone()),
+            (STOP_MENU_TEXT.to_string(), native.stop_id.clone()),
+        ]
+    );
+    assert_eq!(RUN_ACCELERATOR, (None, Code::F5));
+    assert_eq!(STOP_ACCELERATOR, (Some(Modifiers::SHIFT), Code::F5));
+
+    let (dir, _, _, mut app, ctx) = s04_app("s04-f5");
+    let backend = StubBackend::new().with_keeps_running();
+    let alive = backend.running_flag();
+    let taken = queue_stub_backends(&mut app, vec![backend]);
+    app.active_tab = 0;
+    frame(&ctx, &mut app, vec![]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "F5 started the solver");
+    assert_eq!(app.active_tab, 3, "and showed Run & Monitoring");
+    assert!(alive.load(Ordering::SeqCst));
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::SHIFT)],
+    );
+    assert!(!alive.load(Ordering::SeqCst), "Shift+F5 stopped it");
+    assert!(!app.run_monitoring.is_running());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a real headless sweep (the `run-script --headless` code path: parse, generate the
+/// variants, run them, record them in the named project's Run History) of `cases` cases that
+/// all complete, against the stub backend.
+fn headless_sweep_into_project(dir: &Path, name: &str, cases: usize) {
+    let base = dir.join("base-case");
+    std::fs::create_dir_all(base.join("system")).unwrap();
+    std::fs::write(
+        base.join("system/controlDict"),
+        "startFrom latestTime;\nendTime 1000;\n",
+    )
+    .unwrap();
+    let mut text = format!(
+        "project = \"{name}.stokesfoam.json\"\nbase_case = \"base-case\"\nconcurrency = 2\n"
+    );
+    for i in 1..=cases {
+        text.push_str(&format!("\n[[combinations]]\nend_time = {}\n", i * 100));
+    }
+    let sweep_path = dir.join("sweep.toml");
+    std::fs::write(&sweep_path, text).unwrap();
+    let sweep = run_control::sweep::parse_sweep_file(&sweep_path).unwrap();
+    let variants =
+        run_control::sweep::generate_case_variants(&sweep, &dir.join("sweep-variants")).unwrap();
+    let report = run_control::sweep::run_sweep(
+        &variants,
+        sweep.concurrency,
+        "Ubuntu",
+        |_| {
+            Box::new(
+                StubBackend::new()
+                    .with_output(iteration_lines(1, 0.5, 0.5))
+                    .with_exit_code(0),
+            )
+        },
+        |_| {},
+    );
+    let mut cases = report.cases;
+    cases.sort_by_key(|c| c.index);
+    crate::cli::record_headless_history(&sweep, "sweep", "sweep.toml", &cases).unwrap();
+}
+
+/// TOR-04-5XAwmFI — Given 2 headless runs and 1 interactive run have completed, When the user
+/// opens the Run History table on S-04, Then all 3 runs are listed with their start time,
+/// status, and source (Interactive or Headless), And clicking a row opens that run's actual
+/// solver log.
+#[test]
+fn test_tor_04_5xawmfi_run_history_lists_headless_and_interactive_runs_and_opens_logs() {
+    let (dir, name, case_dir, mut app, ctx) = s04_app("s04-history");
+    let opened = record_opened_logs(&mut app);
+
+    // Given 1 interactive run (through the screen) ...
+    let backend = StubBackend::new()
+        .with_output_per_poll(vec![
+            iteration_lines(1, 0.5, 0.5),
+            iteration_lines(2, 0.3, 0.3),
+        ])
+        .with_exit_code(0);
+    queue_stub_backends(&mut app, vec![backend]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    frames_until_visible(&ctx, &mut app, &["Status: Finished (not converged)"]);
+    // ... and 2 headless runs (a real headless sweep naming this project) have completed,
+    // while the user is on another tab.
+    app.active_tab = 0;
+    frame(&ctx, &mut app, vec![]);
+    headless_sweep_into_project(&dir, name, 2);
+
+    // When the user opens the Run History table on S-04.
+    app.active_tab = 3;
+    let records = saved_runs(&dir, name).records;
+    assert_eq!(records.len(), 3);
+    let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    let output = frames_until_visible(&ctx, &mut app, &ids);
+
+    // Then all 3 runs are listed with their start time, status, and source.
+    let mut sources = Vec::new();
+    for record in &records {
+        let row = rect_of(&output, &record.id);
+        let cells = row_texts(&output, row);
+        assert!(cells.contains(&record.started_at), "{cells:?}");
+        assert!(record.started_at.ends_with('Z'));
+        assert!(
+            cells.contains(&"Finished (not converged)".to_string()),
+            "{cells:?}"
+        );
+        let source = if cells.contains(&"Interactive".to_string()) {
+            "Interactive"
+        } else {
+            assert!(cells.contains(&"Headless".to_string()), "{cells:?}");
+            "Headless"
+        };
+        sources.push(source);
+    }
+    sources.sort();
+    assert_eq!(sources, vec!["Headless", "Headless", "Interactive"]);
+
+    // And clicking a row opens that run's actual solver log — each from its own case folder.
+    let mut last = output;
+    for record in &records {
+        last = click(&ctx, &mut app, &last, &record.id);
+        let expected = match record.source {
+            run_control::history::RunSource::Interactive => {
+                assert_eq!(record.case_dir.as_deref(), Some(case_dir.as_path()));
+                case_dir.join(format!("{}.log", record.id))
+            }
+            run_control::history::RunSource::Headless(_) => {
+                let variant = record
+                    .case_dir
+                    .clone()
+                    .expect("headless runs record their case");
+                assert!(variant.starts_with(dir.join("sweep-variants")));
+                variant.join("run.log")
+            }
+        };
+        let opened_path = opened
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a log was opened");
+        assert_eq!(opened_path, expected.canonicalize().unwrap());
+        let log = std::fs::read_to_string(&opened_path).unwrap();
+        assert!(
+            log.contains("Time = 1"),
+            "the run's real solver output: {log}"
+        );
+    }
+    assert_eq!(opened.lock().unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-5XAwmFI (security hardening): a history record whose log path points outside its
+/// own case folder is refused with a named problem, and nothing is opened.
+#[test]
+fn test_run_history_refuses_a_log_outside_the_records_case_folder() {
+    let (dir, name, case_dir, mut app, ctx) = s04_app("s04-tampered");
+    let outside = dir.join("outside.log");
+    std::fs::write(&outside, "not a solver log").unwrap();
+    let mut history = run_control::history::RunHistory::default();
+    history.push(run_control::history::RunRecord {
+        id: "run-x".to_string(),
+        started_at: "2026-11-18T09:00:00Z".to_string(),
+        status: run_control::history::RunStatusRecord::Converged,
+        source: run_control::history::RunSource::Interactive,
+        log_path: Some(outside),
+        locked: false,
+        case_dir: Some(case_dir),
+    });
+    history
+        .save(&dir.join(run_history_file_name(name)))
+        .unwrap();
+    let opened = record_opened_logs(&mut app);
+    app.run_monitoring.reload_history().unwrap();
+    let output = frames_until_visible(&ctx, &mut app, &["run-x"]);
+    let output = click(&ctx, &mut app, &output, "run-x");
+    assert!(opened.lock().unwrap().is_empty());
+    assert!(painted(
+        &output,
+        "The solver log of run-x was not found in its case folder."
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UX Baseline "Layout floor": at the 1024x768 minimum window, S-04's Run History rows (with
+/// the run settings above them) are reachable by scrolling, every control on a row inside the
+/// window.
+#[test]
+fn test_s04_run_history_reachable_at_minimum_window() {
+    let (dir, name, _, mut app, ctx) = s04_app("s04-layout");
+    headless_sweep_into_project(&dir, name, 8);
+    app.run_monitoring.reload_history().unwrap();
+    app.run_monitoring.convergence_enabled = true;
+    let records = saved_runs(&dir, name).records;
+    let last_id = records.last().unwrap().id.clone();
+    let over_body = egui::pos2(MIN_WINDOW.x / 2.0, MIN_WINDOW.y / 2.0);
+    let mut found = None;
+    for _ in 0..80 {
+        let output = frame_at(
+            &ctx,
+            &mut app,
+            MIN_WINDOW,
+            vec![egui::Event::PointerMoved(over_body)],
+        );
+        let visible = texts(&output)
+            .into_iter()
+            .find(|(t, _)| *t == last_id)
+            .is_some_and(|(_, rect)| rect.max.y < MIN_WINDOW.y - 4.0 && rect.min.y > 100.0);
+        if visible {
+            found = Some(settled_with(
+                &ctx,
+                &mut app,
+                MIN_WINDOW,
+                &[last_id.as_str()],
+            ));
+            break;
+        }
+        frame_at(
+            &ctx,
+            &mut app,
+            MIN_WINDOW,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    let output = found.expect("the last Run History row never scrolled into view");
+    let row = rect_of(&output, &last_id);
+    let cells: Vec<(String, egui::Rect)> = texts(&output)
+        .into_iter()
+        .filter(|(_, r)| (r.center().y - row.center().y).abs() < 4.0)
+        .collect();
+    for label in ["Lock", "Re-run", "Delete", "Headless"] {
+        let (_, rect) = cells
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label:?} missing from the row: {cells:?}"));
+        assert!(
+            rect.max.x <= MIN_WINDOW.x && rect.max.y <= MIN_WINDOW.y,
+            "{label} clipped"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

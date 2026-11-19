@@ -42,6 +42,13 @@ impl ResidualAccumulator {
                     finished.push(sample);
                 }
                 self.current_iteration = Some(iteration);
+            } else if is_execution_time_line(line) {
+                // TOR-04-alxx3vv: OpenFOAM ends every iteration with `ExecutionTime = ...`, so the
+                // iteration is complete (and its plot point due) now — not one iteration later,
+                // when the next `Time =` line arrives.
+                if let Some(sample) = self.finalize() {
+                    finished.push(sample);
+                }
             } else if let Some((field, residual)) = parse_residual_line(line) {
                 self.current_fields.insert(field, residual);
             }
@@ -56,10 +63,15 @@ impl ResidualAccumulator {
     }
 
     fn finalize(&mut self) -> Option<ResidualSample> {
-        let iteration = self.current_iteration?;
+        let iteration = self.current_iteration.take()?;
         let fields = std::mem::take(&mut self.current_fields);
         Some(ResidualSample { iteration, fields })
     }
+}
+
+/// `ExecutionTime = 1.23 s  ClockTime = 2 s` — the last line OpenFOAM prints for an iteration.
+fn is_execution_time_line(line: &str) -> bool {
+    line.trim_start().starts_with("ExecutionTime = ")
 }
 
 fn parse_time_line(line: &str) -> Option<u32> {
@@ -82,13 +94,14 @@ fn parse_residual_line(line: &str) -> Option<(String, f64)> {
 /// sample and all under their own criterion — a sample before velocity has even been solved
 /// (e.g. only `p` seen so far) can never register as converged.
 pub fn is_converged(sample: &ResidualSample) -> bool {
-    let velocity_fields = ["Ux", "Uy", "Uz"];
-    let velocity_ok = velocity_fields.iter().all(|f| {
-        sample
-            .fields
-            .get(*f)
-            .is_some_and(|r| *r < VELOCITY_CRITERION)
-    });
+    // Every velocity component the solver actually solved for must meet the criterion — a 2D
+    // case has no `Uz` line at all (OpenFOAM skips the empty direction), which must not keep
+    // it from ever converging. At least one component must be present.
+    let velocity: Vec<f64> = ["Ux", "Uy", "Uz"]
+        .iter()
+        .filter_map(|f| sample.fields.get(*f).copied())
+        .collect();
+    let velocity_ok = !velocity.is_empty() && velocity.iter().all(|r| *r < VELOCITY_CRITERION);
     let pressure_ok = sample
         .fields
         .get("p")
@@ -102,6 +115,48 @@ mod tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(|l| l.to_string()).collect()
+    }
+
+    /// TOR-04-TOXhzlQ: a 2D case (no `Uz` solve line) converges once every velocity component
+    /// it solved for and `p` meet their criteria; a sample with no velocity at all never does.
+    #[test]
+    fn test_two_dimensional_case_converges_without_uz() {
+        let sample = |fields: &[(&str, f64)]| ResidualSample {
+            iteration: 1,
+            fields: fields.iter().map(|(f, r)| (f.to_string(), *r)).collect(),
+        };
+        assert!(is_converged(&sample(&[
+            ("Ux", 5e-5),
+            ("Uy", 5e-5),
+            ("p", 5e-4)
+        ])));
+        assert!(!is_converged(&sample(&[
+            ("Ux", 5e-5),
+            ("Uy", 2e-4),
+            ("p", 5e-4)
+        ])));
+        assert!(!is_converged(&sample(&[("p", 5e-4)])));
+    }
+
+    /// TOR-04-alxx3vv: an iteration's sample is complete at its own `ExecutionTime =` line —
+    /// the point is not held back until the next iteration starts — and is never reported twice.
+    #[test]
+    fn test_execution_time_line_completes_the_iteration() {
+        let mut acc = ResidualAccumulator::default();
+        let finished = acc.feed(&lines(
+            "Time = 1
+smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.01, No Iterations 3
+ExecutionTime = 0.12 s  ClockTime = 0 s",
+        ));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].iteration, 1);
+        assert_eq!(finished[0].fields.get("Ux"), Some(&0.01));
+        assert!(
+            acc.feed(&lines("Time = 2")).is_empty(),
+            "iteration 1 already reported"
+        );
+        assert_eq!(acc.finish().map(|s| s.iteration), Some(2));
+        assert_eq!(acc.finish(), None);
     }
 
     /// Groups residual lines by iteration (a `Time = N` line starts the next one) and extracts

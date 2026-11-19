@@ -4,6 +4,8 @@
 pub mod fixtures;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use wsl2_bridge::{Backend, BackendError};
 
 /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: configurable canned behavior so a fast test can prove the
@@ -45,6 +47,23 @@ pub struct StubBackend {
     /// root. This is what lets a fast test assert on-disk decomposition/reconstruction state
     /// without installing OpenFOAM.
     simulate_decomposition: Option<(u32, String)>,
+    /// What happens once the configured output/delay is used up: exit with the configured
+    /// code (the default), keep running until cancelled, or lose the distribution.
+    after_output: AfterOutput,
+    /// The distribution the current run was started in.
+    distribution: String,
+    /// TOR-04-J9U9MFT: `true` from a successful `start` until the run is observed to have
+    /// exited (`try_wait` returns `Some`) or is cancelled — the stand-in for "the solver process
+    /// is alive", shared so a test can watch it after the backend is boxed into a session.
+    running: Arc<AtomicBool>,
+}
+
+/// What a stub run does once its configured output (or delay) is used up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterOutput {
+    Exit,
+    KeepRunning,
+    BecomeUnreachable,
 }
 
 impl StubBackend {
@@ -64,7 +83,30 @@ impl StubBackend {
             cancelled: false,
             programs_started: Vec::new(),
             simulate_decomposition: None,
+            after_output: AfterOutput::Exit,
+            distribution: String::new(),
+            running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// TOR-04-J9U9MFT: once the configured output is used up the run keeps going ("still
+    /// iterating") until it is cancelled, instead of exiting.
+    pub fn with_keeps_running(mut self) -> Self {
+        self.after_output = AfterOutput::KeepRunning;
+        self
+    }
+
+    /// TOR-04-g5MAzhl: once the configured output is used up, the distribution hosting the run
+    /// becomes unreachable — `try_wait` reports `BackendError::Unreachable`, exactly what
+    /// `Wsl2Bridge::try_wait` reports when `wsl.exe` itself fails mid-run.
+    pub fn with_unreachable_after_output(mut self) -> Self {
+        self.after_output = AfterOutput::BecomeUnreachable;
+        self
+    }
+
+    /// TOR-04-J9U9MFT: whether the current run's (simulated) solver process is alive.
+    pub fn running_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running)
     }
 
     pub fn forced_unreachable(distribution: impl Into<String>) -> Self {
@@ -195,7 +237,7 @@ impl Backend for StubBackend {
                 distribution: forced.clone(),
             });
         }
-        let _ = distribution;
+        self.distribution = distribution.to_string();
         let effective = effective_program(program, args);
         let case_dir = case_dir_from_args(args);
         if let Some((core_count, marker)) = &self.simulate_decomposition {
@@ -240,6 +282,7 @@ impl Backend for StubBackend {
         };
         self.polls_so_far = 0;
         self.cancelled = false;
+        self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -261,21 +304,31 @@ impl Backend for StubBackend {
         if self.cancelled {
             return Some(Ok(-1));
         }
-        if let Some(batches) = &self.output_per_poll {
-            if !batches.is_empty() {
-                return None;
+        let still_producing = match &self.output_per_poll {
+            Some(batches) => !batches.is_empty(),
+            None if self.polls_so_far < self.delay_polls => {
+                self.polls_so_far += 1;
+                true
             }
-            return Some(Ok(self.current_exit_code));
-        }
-        if self.polls_so_far < self.delay_polls {
-            self.polls_so_far += 1;
+            None => false,
+        };
+        if still_producing {
             return None;
         }
-        Some(Ok(self.current_exit_code))
+        let result = match self.after_output {
+            AfterOutput::KeepRunning => return None,
+            AfterOutput::Exit => Ok(self.current_exit_code),
+            AfterOutput::BecomeUnreachable => Err(BackendError::Unreachable {
+                distribution: self.distribution.clone(),
+            }),
+        };
+        self.running.store(false, Ordering::SeqCst);
+        Some(result)
     }
 
     fn cancel(&mut self) -> Result<(), BackendError> {
         self.cancelled = true;
+        self.running.store(false, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -333,6 +386,36 @@ mod tests {
         backend.cancel().unwrap();
         assert_eq!(backend.try_wait(), Some(Ok(-1)));
         assert_eq!(backend.poll_output(), Vec::<String>::new());
+    }
+
+    /// TOR-04-J9U9MFT / TOR-04-g5MAzhl: a run can keep going after its output until cancelled
+    /// (its running flag drops on cancel), or lose its distribution once its output is used up.
+    #[test]
+    fn test_keeps_running_until_cancelled_and_unreachable_after_output() {
+        let mut backend = StubBackend::new()
+            .with_output_per_poll(vec![vec!["Time = 1".to_string()]])
+            .with_keeps_running();
+        let running = backend.running_flag();
+        backend.start("Ubuntu", "simpleFoam", &[]).unwrap();
+        assert!(running.load(Ordering::SeqCst));
+        assert_eq!(backend.poll_output(), vec!["Time = 1".to_string()]);
+        assert_eq!(backend.try_wait(), None, "still iterating after its output");
+        backend.cancel().unwrap();
+        assert!(!running.load(Ordering::SeqCst));
+        assert_eq!(backend.try_wait(), Some(Ok(-1)));
+
+        let mut backend = StubBackend::new()
+            .with_output_per_poll(vec![vec!["Time = 1".to_string()]])
+            .with_unreachable_after_output();
+        backend.start("Ubuntu", "simpleFoam", &[]).unwrap();
+        assert_eq!(backend.try_wait(), None);
+        backend.poll_output();
+        assert_eq!(
+            backend.try_wait(),
+            Some(Err(BackendError::Unreachable {
+                distribution: "Ubuntu".to_string()
+            }))
+        );
     }
 
     /// TOR-02-8ZWRzWX: a per-program exit code applies to exactly that program — including when

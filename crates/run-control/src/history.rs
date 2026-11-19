@@ -35,6 +35,36 @@ pub struct RunRecord {
     /// histories written before locking existed read as unlocked.
     #[serde(default)]
     pub locked: bool,
+    /// TOR-04-5XAwmFI: the case directory this run solved — an interactive run's case, or a
+    /// headless sweep's own case variant. Its log is opened only from inside this directory.
+    /// Histories written before this field existed read as `None`.
+    #[serde(default)]
+    pub case_dir: Option<PathBuf>,
+}
+
+impl RunStatusRecord {
+    /// The human text the Run History table shows for this status.
+    pub fn label(&self) -> &'static str {
+        match self {
+            RunStatusRecord::Running => "Running",
+            RunStatusRecord::Converged => "Converged",
+            RunStatusRecord::Finished => "Finished (not converged)",
+            RunStatusRecord::Failed => "Failed",
+            RunStatusRecord::Stopped => "Stopped",
+        }
+    }
+}
+
+/// TOR-04-5XAwmFI: the one Run History file of project `name` in `project_dir` —
+/// `<project_dir>/<name>.runs.json`. The GUI and a headless sweep naming the same project both
+/// read and write exactly this file, so interactive and headless runs share one table.
+pub fn history_file_for_project(project_dir: &Path, name: &str) -> PathBuf {
+    project_dir.join(history_file_name(name))
+}
+
+/// `<name>.runs.json` — the Run History file name for project `name`.
+pub fn history_file_name(name: &str) -> String {
+    format!("{name}.runs.json")
 }
 
 impl RunRecord {
@@ -121,6 +151,7 @@ mod tests {
             source: RunSource::Interactive,
             log_path: Some(PathBuf::from("case/run-1.log")),
             locked: false,
+            case_dir: None,
         });
         history.push(RunRecord {
             id: "run-2".to_string(),
@@ -129,6 +160,7 @@ mod tests {
             source: RunSource::Headless("sweep.toml".to_string()),
             log_path: Some(PathBuf::from("case/run-2.log")),
             locked: false,
+            case_dir: None,
         });
         history.push(RunRecord {
             id: "run-3".to_string(),
@@ -137,6 +169,7 @@ mod tests {
             source: RunSource::Headless("sweep.toml".to_string()),
             log_path: Some(PathBuf::from("case/run-3.log")),
             locked: false,
+            case_dir: None,
         });
 
         assert_eq!(history.records.len(), 3);
@@ -160,6 +193,7 @@ mod tests {
             source: RunSource::Interactive,
             log_path: None,
             locked: true,
+            case_dir: None,
         });
         history.update_status(
             "run-1",
@@ -187,6 +221,7 @@ mod tests {
             source: RunSource::Interactive,
             log_path: None,
             locked: false,
+            case_dir: None,
         });
         assert!(history.set_locked("run-1", true));
         assert_eq!(

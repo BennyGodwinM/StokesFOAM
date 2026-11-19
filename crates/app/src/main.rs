@@ -4,6 +4,13 @@ use app::{gui, logging};
 fn main() {
     let cli: Cli = cli::parse();
 
+    // `stokesfoam --headless <script>` (CLAUDE.md "Local Environment") is the same run as
+    // `stokesfoam run-script <script> --headless`.
+    if let Some(script) = &cli.headless {
+        logging::init();
+        std::process::exit(cli::run_script(script, false));
+    }
+
     match cli.command {
         Some(Command::SelfCheckLogging) => {
             logging::init();
@@ -13,12 +20,12 @@ fn main() {
             tracing::error!("self-check: error level");
             std::process::exit(EXIT_SUCCESS);
         }
-        Some(Command::RunScript {
-            file,
-            headless: _,
-            stub_backend,
-        }) => {
+        Some(command @ Command::RunScript { .. }) => {
             logging::init();
+            let stub_backend = command.uses_stub_backend();
+            let Command::RunScript { file, .. } = command else {
+                unreachable!("matched RunScript above");
+            };
             std::process::exit(cli::run_script(&file, stub_backend));
         }
         None => {

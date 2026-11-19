@@ -91,6 +91,76 @@ pub fn read_force_coeffs_samples(path: &Path) -> Option<Vec<ForceCoeffSample>> {
     ))
 }
 
+/// TOR-04-PAzJ5Rl: an incremental tail of the forceCoeffs output file. Each `poll` reads only
+/// the bytes appended since the last one (from a saved offset), parses only complete lines, and
+/// keeps a trailing partial line for next time — so a long run's file is never re-read in full
+/// on the UI thread. Until the file exists, the `postProcessing` tree is searched on the first
+/// poll and then only every `SEARCH_EVERY_POLLS` polls, not on every frame.
+#[derive(Debug, Default)]
+pub struct ForceCoeffsTail {
+    path: Option<PathBuf>,
+    offset: u64,
+    partial: String,
+    polls_since_search: u32,
+}
+
+impl ForceCoeffsTail {
+    pub const SEARCH_EVERY_POLLS: u32 = 20;
+
+    /// New samples appended since the last call (empty when nothing new arrived). If the file
+    /// shrank (rewritten from scratch), `Reset` is returned with every sample in it.
+    pub fn poll(&mut self, case_dir: &Path) -> TailUpdate {
+        use std::io::{Read, Seek, SeekFrom};
+        if self.path.is_none() {
+            if self.polls_since_search > 0 && self.polls_since_search < Self::SEARCH_EVERY_POLLS {
+                self.polls_since_search += 1;
+                return TailUpdate::Appended(Vec::new());
+            }
+            self.polls_since_search = 1;
+            self.path = find_force_coeffs_file(case_dir);
+        }
+        let Some(path) = self.path.clone() else {
+            return TailUpdate::Appended(Vec::new());
+        };
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return TailUpdate::Appended(Vec::new());
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let reset = len < self.offset;
+        if reset {
+            self.offset = 0;
+            self.partial.clear();
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return TailUpdate::Appended(Vec::new());
+        }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            return TailUpdate::Appended(Vec::new());
+        }
+        self.offset += bytes.len() as u64;
+        self.partial.push_str(&String::from_utf8_lossy(&bytes));
+        // Only whole lines are parsed: the solver may be mid-way through writing the last one.
+        let complete_len = self.partial.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let complete: String = self.partial.drain(..complete_len).collect();
+        let samples = parse_force_coeffs_text(&complete, ForceCoeffsFileFormat::detect(&path));
+        if reset {
+            TailUpdate::Reset(samples)
+        } else {
+            TailUpdate::Appended(samples)
+        }
+    }
+}
+
+/// What one `ForceCoeffsTail::poll` found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TailUpdate {
+    /// Samples appended after the ones already seen.
+    Appended(Vec<ForceCoeffSample>),
+    /// The file was rewritten: these are all of its samples, replacing every earlier one.
+    Reset(Vec<ForceCoeffSample>),
+}
+
 /// Finds the forceCoeffs function object's output file under `case_dir/postProcessing`. Real
 /// OpenFOAM nests it under `postProcessing/<functionObjectName>/<startTime>/<file>`; this walks
 /// for a file named either `coefficient.dat` (ESI OpenFOAM v2406) or `forceCoeffs.dat`
@@ -271,5 +341,48 @@ mod tests {
         assert_eq!(MonitoredQuantity::Cl.value(&sample), 1.0);
         assert_eq!(MonitoredQuantity::Cd.value(&sample), 2.0);
         assert_eq!(MonitoredQuantity::Cm.value(&sample), 3.0);
+    }
+
+    /// TOR-04-PAzJ5Rl: the tail reads only appended bytes, holds a half-written last line back
+    /// until it is complete, and restarts cleanly when the file is rewritten shorter.
+    #[test]
+    fn test_tail_reads_only_appended_complete_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-force-coeffs-tail-{}",
+            std::process::id()
+        ));
+        let post = dir.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&post).unwrap();
+        let file = post.join("forceCoeffs.dat");
+        std::fs::write(&file, "# Time Cm Cd Cl\n1 0.01 0.02 0.03\n2 0.0").unwrap();
+
+        let mut tail = ForceCoeffsTail::default();
+        let TailUpdate::Appended(first) = tail.poll(&dir) else {
+            panic!("expected appended samples");
+        };
+        assert_eq!(first.len(), 1, "the half-written row 2 is held back");
+        assert_eq!(first[0].iteration, 1);
+
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"12 0.019 0.031\n").unwrap();
+        drop(f);
+        let TailUpdate::Appended(second) = tail.poll(&dir) else {
+            panic!("expected appended samples");
+        };
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].iteration, 2);
+        assert_eq!(second[0].cd, 0.019);
+        assert_eq!(tail.poll(&dir), TailUpdate::Appended(Vec::new()));
+
+        std::fs::write(&file, "# Time Cm Cd Cl\n1 0.5 0.6 0.7\n").unwrap();
+        let TailUpdate::Reset(all) = tail.poll(&dir) else {
+            panic!("a shorter file is a rewrite");
+        };
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].cd, 0.6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
