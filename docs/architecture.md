@@ -141,15 +141,19 @@ The `wsl2_bridge::Backend` trait is the shared interface both the real WSL2 brid
 (`crates/wsl2-bridge`, type `Wsl2Bridge`) and the stub backend (`crates/stub-backend`, type
 `StubBackend`) implement: `start(distribution, program, args)` starts a process; `poll_output()`
 drains output lines received since the last call; `try_wait()` returns `None` while still
-running or `Some(Ok(exit_code))`/`Some(Err(_))` once it exits; `cancel()` kills it.
+running or `Some(Ok(exit_code))`/`Some(Err(_))` once it exits; `cancel()` stops the run. The real
+`cancel()` kills the Linux process first: the wrapper script reports the Linux PID, and `cancel`
+runs `wsl.exe -d <distribution> --exec kill -TERM -- <pid>` (argv only; the PID is a number) and then
+kills the `wsl.exe` child. Killing `wsl.exe` alone would leave the solver running.
 
 The real bridge starts `wsl.exe -d <distribution> --exec bash -c <fixed script> stokesfoam-openfoam
 <bashrc> <program> <args…>` (built by `wsl2_bridge::openfoam_exec_argv`). `--exec` starts `bash`
 directly without a Windows-side shell, the script is a fixed string that sources the OpenFOAM
 `bashrc` and then `exec`s the program, and every user-supplied value (case path, arguments) is a
 separate positional argument. The mesh runner translates the case directory from Windows to WSL form
-with `wsl2_bridge::windows_to_wsl_path` before it reaches the argument list; the run-control path does
-not call it yet (see Known Issues in `docs/design-notes.md`). Stdout and stderr are read
+with `wsl2_bridge::windows_to_wsl_path` before it reaches the argument list; the run-control path
+translates its case directory the same way (`RunSession` start), so `simpleFoam` never receives a raw
+Windows path. Stdout and stderr are read
 on a background thread into a shared buffer `poll_output` drains. The stub (`StubBackend`) is
 builder-configured (`with_output`, `with_exit_code`, `with_program_exit_code`,
 `with_program_output`, `with_program_files`, `with_delay_polls`, `with_output_per_poll`,
@@ -183,7 +187,7 @@ per-stage log, so the failing stage is named and "View log" opens at that stage'
 | `stokesfoam --version` | Prints `stokesfoam v<semver>` to stdout | 0 |
 | `stokesfoam --help` | Prints usage to stdout | 0 |
 | `stokesfoam` (no subcommand) | Launches the GUI | — |
-| `stokesfoam run-script <file> [--headless]` | Validates the sweep file, generates one case variant per combination, runs them under the concurrency limit, prints one result line per case to stdout (diagnostics to stderr). The `--headless` flag is accepted; the sweep runs with or without it | 0 whenever the sweep ran (regardless of each case's outcome); 2 if the sweep file is missing or invalid |
+| `stokesfoam run-script <file> [--headless]` | Validates the sweep file, generates one case variant per combination, runs them under the concurrency limit, prints one result line per case to stdout (diagnostics to stderr). Top-level `stokesfoam --headless <script>` is shorthand for `run-script <script> --headless`; the sweep behaves the same with or without the flag | 0 whenever the sweep ran (regardless of each case's outcome); 2 if the sweep file is missing or invalid (including an unknown sweep parameter or a `project` that is not a project file) |
 | `stokesfoam self-check-logging` (hidden) | Emits one line per log level, used by tests | 0 |
 | `stokesfoam run-script … --stub-backend` (hidden) | Drives the stub backend instead of WSL2, used by CLI tests | as above |
 | Invalid flag or argument | Usage hint to stderr | 2 |
@@ -270,6 +274,15 @@ iteration on disk as the final write. `run_control::sweep::run_sweep`'s worker p
 `RunSession` per case, so the headless path and the interactive path share the exact same
 convergence/failure logic — a case run headlessly and one run from the GUI are told apart only by
 `RunRecord::source` in the shared `RunHistory`, not by any different code path.
+The `forceCoeffs` tail is read incrementally (`ForceCoeffsTail`), so each poll parses only newly appended
+lines. A 2D case can converge too (no `Uz` is required). Sweep workers wait on their `RunSession` with a
+20 ms poll sleep (`SWEEP_POLL_INTERVAL`), not a busy loop. A sweep's `base_case` is resolved relative to
+the sweep file's folder. Its `end_time`, `delta_t`, `write_interval`, and `kinematic_viscosity` values are
+written into each variant's `system/controlDict` and `constant/transportProperties` (or
+`constant/physicalProperties` for OpenFOAM 11); any other parameter name is refused with exit 2. Each sweep
+case is recorded in the named project's one Run History file, `<project>.runs.json` (the file the GUI reads).
+Each record holds its own start time, `case_dir`, and plain-text status, and its log is opened only from
+inside that record's case folder. The sweep file must name `project`.
 `crates/app/src/cli.rs::run_script` gains a hidden `--stub-backend` test-only flag (mirroring the
 existing hidden `self-check-logging` subcommand) so `assert_cmd` can exercise the full headless path
 with no WSL2/OpenFOAM installation.
@@ -433,14 +446,20 @@ writing anything.
 The Run & Monitoring screen (S-04) owns one `Option<run_control::session::RunSession>` and a
 `run_control::history::RunHistory`. Clicking "Run" (Empty state) calls `RunMonitoring::begin_run`,
 which starts the session against the real `Wsl2Bridge` and writes a `Running` `RunRecord` to
-`<project_name>.runs.json` immediately; a failed start (e.g. an unreachable WSL2 distribution) shows
-`ErrorBanner::solver_stopped_unexpectedly()` directly. A core-count field (default physical cores − 1)
-selects the serial or decompose/parallel-solve/reconstruct path. Every frame while a run is in flight,
-`StokesFoamApp::render_run_monitoring` calls `RunMonitoring::poll`, which delegates to `RunSession::poll`
-— no background thread. The Populated state renders one `egui_plot::Line` per residual field and a Cl/Cd/Cm
-plot tailed from the `forceCoeffs` output, a convergence-criterion editor (quantity, tolerance, window) that
-marks the run "Converged — <criterion>", a status line, a Stop button, and a Run History `egui::Grid` whose
-row click opens that run's log file. Reaching convergence (either criterion) switches
+`<project_name>.runs.json` immediately. A start-time failure to find the WSL2 distribution shows the
+"Could not start the solver: WSL2 distribution '…' was not found" banner. Only a distribution lost mid-run
+(a failed wait, or `wsl.exe` exiting -1) shows `ErrorBanner::solver_stopped_unexpectedly()` ("became
+unreachable"). A solver that exits non-zero shows `ErrorBanner::solver_crashed`, which cites the exit code
+and the log. Retry calls `start_solver_run` again. A core-count field (default physical cores − 1)
+selects the serial or decompose/parallel-solve/reconstruct path. While a run is active,
+`StokesFoamApp::render_run_monitoring` calls `RunMonitoring::poll` every frame on every tab, which delegates
+to `RunSession::poll` — no background thread. The status text is derived from the run's status. The Populated
+state renders one `egui_plot::Line` per residual field and a Cl/Cd/Cm plot tailed from the `forceCoeffs`
+output, a convergence-criterion editor (quantity, tolerance, window) that marks the run
+"Converged — <criterion>", a status line, and Stop/Resume controls. Stop leaves the run
+"Stopped (resumable)" with a Resume button: `RunSession::cancel` calls `ensure_resumable`, which sets
+`startFrom latestTime;` in `controlDict` so Resume continues from the last written time. The Run menu maps
+Run to F5 and Stop to Shift+F5. A Run History `egui::Grid` lists the runs; a row click opens that run's log file. Reaching convergence (either criterion) switches
 `StokesFoamApp::active_tab` to Post-Processing and calls `PostProcessing::open` directly.
 
 The Post-Processing screen (S-05) reads straight from disk, never from `RunSession`/`RunHistory` or any

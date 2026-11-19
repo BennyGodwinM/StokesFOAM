@@ -35,12 +35,21 @@ use std::time::Instant;
 const OPEN_PROJECT_MENU_TEXT: &str = "Open Project…";
 const OPEN_PROJECT_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyO);
 
+/// Desktop conventions: Run > Run (F5) and Run > Stop (Shift+F5) — the standard Windows
+/// start/stop-debugging keys, for starting and stopping the solver.
+const RUN_MENU_TEXT: &str = "Run";
+const STOP_MENU_TEXT: &str = "Stop";
+const RUN_ACCELERATOR: (Option<Modifiers>, Code) = (None, Code::F5);
+const STOP_ACCELERATOR: (Option<Modifiers>, Code) = (Some(Modifiers::SHIFT), Code::F5);
+
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
 /// `update()` routes via `muda::MenuEvent`.
 struct NativeMenu {
     menu: Menu,
     about_id: muda::MenuId,
     open_project_id: muda::MenuId,
+    run_id: muda::MenuId,
+    stop_id: muda::MenuId,
 }
 
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
@@ -72,6 +81,20 @@ fn build_native_menu() -> NativeMenu {
 
     let view_menu = Submenu::new("View", true);
 
+    let run_menu = Submenu::new("Run", true);
+    let run_item = MenuItem::new(
+        RUN_MENU_TEXT,
+        true,
+        Some(Accelerator::new(RUN_ACCELERATOR.0, RUN_ACCELERATOR.1)),
+    );
+    let stop_item = MenuItem::new(
+        STOP_MENU_TEXT,
+        true,
+        Some(Accelerator::new(STOP_ACCELERATOR.0, STOP_ACCELERATOR.1)),
+    );
+    let _ = run_menu.append(&run_item);
+    let _ = run_menu.append(&stop_item);
+
     let window_menu = Submenu::new("Window", true);
     let _ = window_menu.append(&PredefinedMenuItem::minimize(Some("Minimize")));
 
@@ -82,6 +105,7 @@ fn build_native_menu() -> NativeMenu {
     let _ = menu.append(&file_menu);
     let _ = menu.append(&edit_menu);
     let _ = menu.append(&view_menu);
+    let _ = menu.append(&run_menu);
     let _ = menu.append(&window_menu);
     let _ = menu.append(&help_menu);
 
@@ -89,6 +113,8 @@ fn build_native_menu() -> NativeMenu {
         menu,
         about_id: about_item.id().clone(),
         open_project_id: open_project_item.id().clone(),
+        run_id: run_item.id().clone(),
+        stop_id: stop_item.id().clone(),
     }
 }
 
@@ -97,6 +123,32 @@ fn build_native_menu() -> NativeMenu {
 /// egui's input, the same way Ctrl+Z is.
 fn open_project_shortcut_pressed(input: &egui::InputState) -> bool {
     input.key_pressed(egui::Key::O) && input.modifiers.command && !input.modifiers.shift
+}
+
+/// Desktop conventions: F5 starts the solver (Run > Run), read from egui's input like Ctrl+O.
+fn run_shortcut_pressed(input: &egui::InputState) -> bool {
+    f5_pressed_with(input, egui::Modifiers::NONE)
+}
+
+/// Desktop conventions: Shift+F5 stops the solver (Run > Stop).
+fn stop_shortcut_pressed(input: &egui::InputState) -> bool {
+    f5_pressed_with(input, egui::Modifiers::SHIFT)
+}
+
+/// Whether F5 was pressed this frame with exactly `modifiers` held (read from the key event
+/// itself, so F5 and Shift+F5 are never confused).
+fn f5_pressed_with(input: &egui::InputState, modifiers: egui::Modifiers) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::F5,
+                pressed: true,
+                modifiers: m,
+                ..
+            } if m.matches_exact(modifiers)
+        )
+    })
 }
 
 const WORKFLOW_TABS: [&str; 6] = [
@@ -182,6 +234,36 @@ struct StokesFoamApp {
     /// Set once from `PersistedState` on startup; applied to the real viewport on the first
     /// frame, then cleared.
     pending_restore: Option<PersistedState>,
+    /// Makes the backend each solver run is driven through — the real WSL2 bridge; tests
+    /// substitute the stub backend here and drive the very same screen code.
+    solver_backend: SolverBackendFactory,
+    /// Opens a run's solver log in the OS text viewer (Notepad); tests record the path instead.
+    log_opener: LogOpener,
+    /// Added to `Instant::now()` for every elapsed-time decision (S-04's Cancel-after-10-s);
+    /// zero in the app, advanced by tests instead of sleeping.
+    clock_offset: std::time::Duration,
+}
+
+type SolverBackendFactory = Box<dyn Fn() -> Box<dyn wsl2_bridge::Backend + Send>>;
+type LogOpener = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
+
+/// Opens `path` in Notepad (Windows' always-present text viewer).
+fn open_in_notepad(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("notepad")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening a log needs Windows",
+        ))
+    }
 }
 
 /// TOR-01-vMMxqON (docking half): the model tree / 3D viewport / properties / log panel
@@ -306,6 +388,9 @@ impl StokesFoamApp {
             window_size: persisted.window_size,
             maximized: persisted.maximized,
             pending_restore: None,
+            solver_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
+            log_opener: Box::new(open_in_notepad),
+            clock_offset: std::time::Duration::ZERO,
         };
         app.last_fingerprint = app.fingerprint();
 
@@ -718,18 +803,24 @@ impl StokesFoamApp {
                 self.show_about = true;
             } else if event.id == self.native_menu.open_project_id && !modal_open {
                 self.open_existing_project();
+            } else if event.id == self.native_menu.run_id && !modal_open {
+                self.run_command();
+            } else if event.id == self.native_menu.stop_id && !modal_open {
+                self.stop_command();
             }
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
 
         if !modal_open {
-            let (undo, redo, open) = ctx.input(|i| {
+            let (undo, redo, open, run, stop) = ctx.input(|i| {
                 let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
                 (
                     z && !i.modifiers.shift,
                     z && i.modifiers.shift,
                     open_project_shortcut_pressed(i),
+                    run_shortcut_pressed(i),
+                    stop_shortcut_pressed(i),
                 )
             });
             if undo {
@@ -741,10 +832,21 @@ impl StokesFoamApp {
             if open {
                 self.open_existing_project();
             }
+            if run {
+                self.run_command();
+            }
+            if stop {
+                self.stop_command();
+            }
         }
 
         self.report_write_failures();
         self.maybe_autosave_at(Instant::now());
+
+        // TOR-04-alxx3vv / TOR-04-TOXhzlQ: the active run is polled every frame whichever tab
+        // is showing, so its plot, history record, and convergence never wait on S-04 being
+        // open — and a convergence opens Post-Processing from wherever the user is.
+        self.poll_active_run(ctx);
 
         // Keyboard & focus: a modal dialog disables every other control so Tab can only move
         // between the dialog's own controls.
@@ -818,6 +920,19 @@ impl StokesFoamApp {
             // since it was last shown is listed.
             if active_tab == 5 {
                 self.history_trust_opened = false;
+            }
+            // TOR-04-5XAwmFI: opening Run & Monitoring re-reads the project's Run History, so
+            // headless runs recorded since it was last shown are listed.
+            if active_tab == 3 {
+                if let Err(problem) = self.run_monitoring.reload_history() {
+                    tracing::error!("run history could not be reloaded");
+                    self.run_monitoring.show_history_problem(ErrorBanner::new(
+                        format!("The Run History could not be read: {problem}."),
+                        "Close other programs using the project folder, then open Run & \
+                         Monitor again.",
+                        "Dismiss",
+                    ));
+                }
             }
             self.previous_tab = Some(active_tab);
             // Written before the History & Trust log is re-read below.
@@ -922,6 +1037,49 @@ fn log_path_within_case_dir(
         Some(canonical_log)
     } else {
         None
+    }
+}
+
+/// TOR-04-5XAwmFI: the solver log a Run History row opens — `record.log_path`, accepted only if
+/// it is a `.log` file inside the record's own case directory (a headless run's case variant,
+/// or an interactive run's case; `fallback_case_dir` only for records written before runs
+/// recorded their case) and that directory really is an OpenFOAM case (has
+/// `system/controlDict`). The history file is on disk and so tamperable; anything else is
+/// refused with the problem and the next action.
+fn resolve_run_log(
+    record: &run_control::history::RunRecord,
+    fallback_case_dir: &Path,
+) -> Result<PathBuf, ErrorBanner> {
+    let refuse = |problem: String| {
+        Err(ErrorBanner::new(
+            problem,
+            "Run the case again to write a new log.",
+            "Dismiss",
+        ))
+    };
+    let Some(log_path) = &record.log_path else {
+        return Err(ErrorBanner::new(
+            format!("{} has no solver log yet.", record.id),
+            "Its log is written when the run ends; open it again once the run has finished.",
+            "Dismiss",
+        ));
+    };
+    let case_dir = record.case_dir.as_deref().unwrap_or(fallback_case_dir);
+    let is_log = log_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("log"));
+    if !is_log || !case_dir.join("system/controlDict").is_file() {
+        return refuse(format!(
+            "The solver log of {} is not a log inside its own case folder.",
+            record.id
+        ));
+    }
+    match log_path_within_case_dir(log_path, case_dir) {
+        Some(path) => Ok(path),
+        None => refuse(format!(
+            "The solver log of {} was not found in its case folder.",
+            record.id
+        )),
     }
 }
 
@@ -1150,7 +1308,6 @@ impl StokesFoamApp {
     /// Populated states, with the Run History (and its Lock/Re-run/Delete controls) on the
     /// Empty and Populated states. The tab itself is gated behind `self.case_setup.solved`.
     fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
-        let mut converged = false;
         let mut history_action = None;
         match self.run_monitoring.state {
             RunScreenState::Empty => {
@@ -1159,37 +1316,39 @@ impl StokesFoamApp {
                 }
                 let settings_action = self.run_monitoring.render_run_settings(ui);
                 if settings_action.apply_convergence_clicked {
-                    let _ = self.run_monitoring.apply_convergence_criterion();
+                    self.run_monitoring.submit_convergence_criterion();
                 }
                 history_action = Some(self.run_monitoring.render_run_history(ui));
             }
             RunScreenState::Loading => {
-                RunMonitoring::render_loading_state(ui);
-                if self.run_monitoring.poll() == RunMonitoringEvent::Converged {
-                    converged = true;
+                let elapsed = self
+                    .run_monitoring
+                    .run_started_at
+                    .map(|t| self.now().saturating_duration_since(t))
+                    .unwrap_or_default();
+                if RunMonitoring::render_loading_state(ui, elapsed) {
+                    self.run_monitoring.stop();
                 }
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
             }
             RunScreenState::Error => {
                 if let Some(banner) = self.run_monitoring.error.clone() {
+                    // TOR-04-g5MAzhl: Retry really runs the case again.
                     if banner.ui(ui).clicked() {
-                        self.run_monitoring.state = RunScreenState::Empty;
                         self.run_monitoring.error = None;
+                        self.start_solver_run();
                     }
                 }
+                history_action = Some(self.run_monitoring.render_run_history(ui));
             }
             RunScreenState::Populated => {
-                if self.run_monitoring.poll() == RunMonitoringEvent::Converged {
-                    converged = true;
-                }
                 let action = self.run_monitoring.render_populated_state(ui);
                 if action.stop_clicked {
                     self.run_monitoring.stop();
                 }
+                if action.run_clicked {
+                    self.start_solver_run();
+                }
                 history_action = Some(self.run_monitoring.render_run_history(ui));
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
         if let Some(action) = history_action {
@@ -1209,13 +1368,49 @@ impl StokesFoamApp {
                 }
             }
         }
-        // TOR-04-TOXhzlQ / TOR-05-QgkX7gX: "Post-Processing (S-05) should open automatically" —
-        // switch the workflow-bar tab and load the fields that are already there to show.
-        if converged {
-            let case_dir = self.mesh.case_dir.clone();
-            let (_, case_name) = self.project_dir_and_name();
-            self.post_processing.open(&case_dir, &case_name);
-            self.active_tab = 4;
+    }
+
+    /// The clock every elapsed-time decision uses (`clock_offset` lets tests advance it).
+    fn now(&self) -> Instant {
+        Instant::now() + self.clock_offset
+    }
+
+    /// TOR-04-alxx3vv / TOR-04-TOXhzlQ: polls the in-flight run once (called every frame,
+    /// whichever tab is showing) and keeps frames coming while it runs. On convergence,
+    /// Post-Processing (S-05) opens automatically.
+    fn poll_active_run(&mut self, ctx: &egui::Context) {
+        if !self.run_monitoring.is_running() {
+            return;
+        }
+        if self.run_monitoring.poll() == RunMonitoringEvent::Converged {
+            self.open_post_processing_after_convergence();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    /// TOR-04-TOXhzlQ / TOR-05-QgkX7gX: "Post-Processing (S-05) should open automatically" —
+    /// switch the workflow-bar tab and load the fields of the case that just converged.
+    fn open_post_processing_after_convergence(&mut self) {
+        let case_dir = self.run_monitoring.case_dir.clone();
+        let (_, case_name) = self.project_dir_and_name();
+        self.post_processing.open(&case_dir, &case_name);
+        self.active_tab = 4;
+    }
+
+    /// Desktop conventions: Run > Run / F5 — starts the solver on Run & Monitoring, if the case
+    /// is ready to solve (the tab is enabled) and no run is already in flight.
+    fn run_command(&mut self) {
+        if !self.tab_enabled(3) || self.run_monitoring.is_running() {
+            return;
+        }
+        self.active_tab = 3;
+        self.start_solver_run();
+    }
+
+    /// Desktop conventions: Run > Stop / Shift+F5 — stops the in-flight run.
+    fn stop_command(&mut self) {
+        if self.run_monitoring.is_running() {
+            self.run_monitoring.stop();
         }
     }
 
@@ -1346,37 +1541,39 @@ impl StokesFoamApp {
         }
     }
 
-    /// Starts the solver against the real WSL2 bridge, in the case directory Case Setup already
-    /// wrote, recording the run under the current project's own Run History file.
+    /// Starts the solver (through `solver_backend` — the real WSL2 bridge in the app) in the
+    /// case directory Case Setup already wrote, recording the run under the current project's
+    /// own Run History file. Also how Retry and Resume run the case again: a stopped case's
+    /// `controlDict` already says `startFrom latestTime;`.
     fn start_solver_run(&mut self) {
         let case_dir = self.mesh.case_dir.clone();
         let (dir, name) = self.project_dir_and_name();
         let history_path = dir.join(run_history_file_name(&name));
         let started_at = change_history::now_rfc3339();
+        let backend = (self.solver_backend)();
         self.run_monitoring
-            .begin_run(&case_dir, history_path, started_at, || {
-                Box::new(wsl2_bridge::Wsl2Bridge::new())
-            });
+            .begin_run(&case_dir, history_path, started_at, move || backend);
     }
 
-    /// TOR-04-5XAwmFI: opens a Run History row's actual solver log, mirroring
-    /// `open_mesh_log`'s write-then-`notepad`-open pattern (the log is already written to disk
-    /// by `RunMonitoring::finish_run`; this just opens it).
+    /// TOR-04-5XAwmFI: opens a Run History row's actual solver log in the OS text viewer — the
+    /// log path the record itself names, checked against that record's own case directory
+    /// (`resolve_run_log`). A log that cannot be opened is reported with the next action.
     fn open_run_log(&mut self, index: usize) {
-        let Some(record) = self.run_monitoring.history.records.get(index) else {
+        let Some(record) = self.run_monitoring.history.records.get(index).cloned() else {
             return;
         };
-        let Some(log_path) = &record.log_path else {
-            return;
-        };
-        let Some(canonical_log) = log_path_within_case_dir(log_path, &self.run_monitoring.case_dir)
-        else {
-            return;
-        };
-        #[cfg(windows)]
-        let _ = std::process::Command::new("notepad")
-            .arg(&canonical_log)
-            .spawn();
+        let result = resolve_run_log(&record, &self.run_monitoring.case_dir).and_then(|path| {
+            (self.log_opener)(&path).map_err(|e| {
+                ErrorBanner::new(
+                    format!("Could not open the solver log of {} ({e}).", record.id),
+                    format!("Open {} in a text editor.", path.display()),
+                    "Dismiss",
+                )
+            })
+        });
+        if let Err(banner) = result {
+            self.run_monitoring.show_history_problem(banner);
+        }
     }
 
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current

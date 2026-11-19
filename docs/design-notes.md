@@ -3,8 +3,10 @@
 > **Note:** Refreshed 2026-11-18 after Epic KbcEj8T (Numerical Trust) completed, on top of Epics
 > QS1WSmb (Results Depth — Derived Fields & Force Breakdown) and cWg5k62 (Geometry, Mesh & Run
 > Depth), and after Epic OD4mavv's wrapup made the case writer a complete steady RANS case (decisions
-> 31–33, 59–61). Earlier epics: REIorbV (Mesh Generation), notBBDU (Change History), jNF7Dy7,
-> YptOlU9, l44GpCB, 5SBgt9C, and mVeMcNZ. Decisions are drawn from the CLAUDE.md baseline, session
+> 31–33, 59–61). Epic YptOlU9's wrapup corrections are reflected in decisions 16, 35, and 36 and the
+> Known Issues list (sweep parameters applied, case path translated, failure classification, one
+> per-project Run History file). Earlier epics: REIorbV (Mesh Generation), notBBDU (Change History),
+> jNF7Dy7, l44GpCB, 5SBgt9C, and mVeMcNZ. Decisions are drawn from the CLAUDE.md baseline, session
 > handoffs, and the as-built source. Decisions 47–58 record the as-built meshing, parallel-run, and
 > results-depth corrections; decisions 75–91 were added with Epic KbcEj8T's refresh (75–83 restate
 > the cWg5k62/QS1WSmb choices from that refresh, 84–91 are KbcEj8T's own; numbers 65–74 are left to the
@@ -179,7 +181,8 @@ implements the sweep (decision 37) and its stdout/exit-code behavior.
 **Rationale:** The two TORs that name this command (TOR-01-wCJb3Tc, TOR-01-3Vko3rn) were written
 against a command that did not exist until the Run Control epic. Waived by the owner on
 2026-11-12 with that successor recorded in the tracing sidecar; the successor is now built. The
-`--headless` flag is accepted, but the sweep runs with or without it (`crates/app/src/cli.rs`).
+top-level `stokesfoam --headless <script>` is shorthand for `run-script <script> --headless`
+(`crates/app/src/cli.rs`), and the sweep behaves the same with or without the flag.
 
 ## 17. STL Import, Watertight Check, and Repair Implemented Natively in Rust
 
@@ -449,18 +452,21 @@ driven directly from `StokesFoamApp::render_run_monitoring`, once per frame, wit
 second thread on top would only add synchronization for no benefit; this is simpler than Mesh
 Generation's pattern, not a smaller version of it.
 
-## 35. "WSL2 Becomes Unreachable Mid-Run" Is Tested as a Start-Time Failure, Like REIorbV's Analogous Stage Failure
+## 35. Failures Are Classified by Where They Happen: Start, Lost Distribution, or Solver Exit
 
-**Decision:** TOR-04-g5MAzhl's Given ("the WSL2 distribution... becomes unreachable mid-run") is
-tested via `StubBackend::forced_unreachable`, i.e. the backend's `start()` call itself returning
-`BackendError::Unreachable` — the same mapping Epic REIorbV used for
-`test_unreachable_backend_reports_blockmesh_as_failed_stage`.
+**Decision:** `run_control::session::RunFailure` has four cases, and each gets its own banner:
+- A start-time `BackendError::Unreachable` (the distribution is missing when the run starts) becomes
+  `RunFailure::Unreachable` and shows "Could not start the solver: WSL2 distribution '…' was not found",
+  with the next action (Settings > OpenFOAM).
+- A distribution lost mid-run (a failed `try_wait`, or `wsl.exe` exiting -1) is the only path that shows
+  "The solver process stopped unexpectedly: WSL2 distribution became unreachable" (`solver_stopped_unexpectedly`).
+- A solver that exits non-zero is `RunFailure::ProgramExited`, shown as `ErrorBanner::solver_crashed`,
+  which cites the exit code and the log.
+- A non-distribution start error (`BackendError::ProcessError`) is `RunFailure::StartFailed`.
 
-**Rationale:** The `Backend` trait has no way to signal "went unreachable after already running"
-distinct from a start-time failure (only `ProcessError` exists for an in-flight wait failure).
-Adding that distinction to the trait is out of this epic's scope — no TOR requires it, and the
-existing mapping was already established and accepted by a prior epic for the identical
-ambiguity.
+**Rationale:** A solver crash must not read as a WSL2 problem, so each failure names what happened and the
+next action (error-message standard). The lost-distribution case stays distinct from a start-time failure
+because only a mid-run loss means the solver process itself was stopped by the environment.
 
 ## 36. Headless Sweep Scripts List Combinations Explicitly, Not a Cartesian-Product Grid
 
@@ -471,8 +477,12 @@ array-of-tables row per case — not smaller parameter lists crossed into a grid
 combinations" — 20 rows, not 20 derived from crossing smaller lists. This also sidesteps ever
 needing to decide how a cartesian grid's dimensions pair positionally with "exactly one case
 fails" test scenarios (TOR-04-UKZ58Gn). A case variant is a copy of `base_case` plus a
-`sweep_params.json` recording that row's values — no OpenFOAM dict is rewritten per combination,
-since no anchor TOR needs per-parameter dict injection.
+`sweep_params.json` recording that row's values. The four supported parameters are applied to the variant's
+dictionaries: `end_time` to `system/controlDict` `endTime`, `delta_t` to `deltaT`, `write_interval` to
+`writeInterval`, and `kinematic_viscosity` to `nu` in `constant/transportProperties` (or
+`constant/physicalProperties` for OpenFOAM 11). Any other name, or a non-numeric value, is refused with exit 2
+and a message that lists the allowed names. The explicit list keeps the sweep to parameters the user can name
+and check, not arbitrary dictionary injection.
 
 ## 37. Sweep Exit Code Reflects Invocation Validity Only, Never a Case's Own Outcome
 
@@ -1063,9 +1073,6 @@ the screen would break the navigation rule (decision 14).
   corner against every original triangle, and `submit_wrap` calls it on the UI thread. That is fine at
   this epic's test sizes, but a large or dense import would freeze the window and needs a spatial index
   and a background thread before real use.
-- **run-control does not translate the case path:** the mesh runner calls `windows_to_wsl_path`, but
-  `run-control` still passes the case directory as a raw Windows path to `simpleFoam`. A real WSL2 solve
-  started from the Run & Monitoring screen is therefore unverified until that call is added.
 - **Parallel meshing and solving are verified against the stub only:** `decomposePar`,
   `snappyHexMesh -parallel`, `reconstructParMesh`, and the Decomposing/Solving/Reconstructing stages are
   exercised with simulated processor directories (`StubBackend::with_simulated_decomposition`). Their real
@@ -1095,13 +1102,11 @@ the screen would break the navigation rule (decision 14).
   to survive a relaunch. `RunHistory` itself does survive relaunch (it is its own file,
   `<name>.runs.json`, loaded fresh in `begin_run`), but the currently-selected screen state does
   not.
-- **Interactive and headless runs share the Run History *mechanism*, not automatically one
-  file:** an interactive run's history lives at the open project's `<project_name>.runs.json`; a
-  headless sweep's lives beside its base case
-  (`<base_case_parent>/<base_case_name>.runs.json`). They appear together in the GUI only once
-  both files happen to resolve to the same path (e.g. a headless sweep run against a case inside
-  an open project's own folder) — Epic YptOlU9's anchors require one shared *type* and format,
-  not a single global history file.
+- **Headless sweeps need a `project` and write into that project's file:** a sweep file must name its
+  `project`, and its cases are recorded in that project's `<project_name>.runs.json` (the same file the
+  GUI reads, via `history_file_for_project`). A sweep whose project cannot be found is refused with exit 2
+  rather than written somewhere else. Each record keeps its own case folder, and a run's log is opened only
+  from inside that case folder.
 - **The cut plane's screen position doesn't track the 3D camera:** `PostProcessing::draw_viewport_overlay`
   draws a fixed horizontal strip across the viewport rect regardless of camera orbit/zoom, and
   the picked-point marker is drawn at the screen position that was actually clicked rather than

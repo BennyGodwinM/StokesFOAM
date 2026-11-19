@@ -1,6 +1,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// TOR-01-SXtfmvw: The tool shall report its name and semantic version to standard output
 /// when invoked with --version, exiting with code 0.
@@ -64,10 +65,52 @@ fn unique_temp_dir(label: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "stokesfoam-cli-test-{label}-{}-{n}",
         std::process::id()
-    ))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// A sweep folder holding a base case (`wing-case/`, with the dictionaries the sweep
+/// parameters target), an existing project folder, and `sweep.toml` naming both by relative
+/// path, with one `end_time = <10 * i>` combination per case. Returns (folder, sweep path).
+fn sweep_folder(label: &str, cases: usize, concurrency: usize) -> (PathBuf, PathBuf) {
+    let folder = unique_temp_dir(label);
+    let base_case = folder.join("wing-case");
+    std::fs::create_dir_all(base_case.join("system")).unwrap();
+    std::fs::write(
+        base_case.join("system/controlDict"),
+        "application     simpleFoam;\nstartFrom       latestTime;\nendTime         1000;\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(folder.join("project")).unwrap();
+    let sweep_path = folder.join("sweep.toml");
+    let mut file = std::fs::File::create(&sweep_path).unwrap();
+    write!(
+        file,
+        "project = \"project/Wing Study.stokesfoam.json\"\nbase_case = \"wing-case\"\n\
+         concurrency = {concurrency}\n"
+    )
+    .unwrap();
+    for i in 1..=cases {
+        write!(file, "\n[[combinations]]\nend_time = {}\n", i * 10).unwrap();
+    }
+    (folder, sweep_path)
+}
+
+fn run_stub_sweep(sweep_path: &Path) -> std::process::Output {
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .args([
+            "run-script",
+            sweep_path.to_str().unwrap(),
+            "--headless",
+            "--stub-backend",
+        ])
+        .output()
+        .unwrap()
 }
 
 /// TOR-04-S1KOUGW (missing-script Given/Then) / TOR-01-3Vko3rn: a missing sweep file exits
@@ -83,69 +126,178 @@ fn test_run_script_missing_file_exit_code_and_message() {
         .stderr(predicate::str::contains("Check the path and try again."));
 }
 
-/// TOR-04-S1KOUGW (ran-to-completion Given/Then) / TOR-04-QSCqMYm / TOR-04-UKZ58Gn /
-/// TOR-01-wCJb3Tc: a sweep run against the hidden stub backend exits 0 and stdout carries only
-/// one result line per case (its diagnostics go to stderr, not stdout).
+/// TOR-04-QSCqMYm — Given a sweep script naming a base case and 20 parameter combinations,
+/// When the Tool is Run with 'run-script sweep.toml --headless', Then 20 case variant
+/// directories exist on disk, one per combination — each carrying its own combination's
+/// `endTime`.
 #[test]
-fn test_run_script_stub_backend_exits_zero_with_one_result_line_per_case_on_stdout_only() {
-    let base_case = unique_temp_dir("base-case");
-    std::fs::create_dir_all(&base_case).unwrap();
-    std::fs::write(base_case.join("controlDict"), b"stub case file").unwrap();
+fn test_tor_04_qscqmym_run_script_creates_one_variant_directory_per_combination() {
+    let (folder, sweep_path) = sweep_folder("qscqmym", 20, 2);
 
-    let sweep_path = unique_temp_dir("sweep").with_extension("toml");
-    let mut file = std::fs::File::create(&sweep_path).unwrap();
-    write!(
-        file,
-        "base_case = {:?}\nconcurrency = 2\n",
-        base_case.to_string_lossy()
-    )
-    .unwrap();
-    for i in 0..5 {
-        write!(file, "\n[[combinations]]\ninlet_velocity = {}.0\n", i + 1).unwrap();
-    }
-    drop(file);
+    let output = run_stub_sweep(&sweep_path);
+    assert_eq!(output.status.code(), Some(0));
 
-    let assert = Command::cargo_bin("stokesfoam")
+    let variants_dir = folder.join("sweep-variants");
+    let mut dirs: Vec<String> = std::fs::read_dir(&variants_dir)
         .unwrap()
-        .args([
-            "run-script",
-            sweep_path.to_str().unwrap(),
-            "--headless",
-            "--stub-backend",
-        ])
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    dirs.sort();
+    let expected: Vec<String> = (1..=20).map(|i| format!("case-{i:04}")).collect();
+    assert_eq!(dirs, expected);
+    for i in 1..=20 {
+        let control = std::fs::read_to_string(
+            variants_dir
+                .join(format!("case-{i:04}"))
+                .join("system/controlDict"),
+        )
+        .unwrap();
+        assert!(
+            control.contains(&format!("endTime         {};\n", i * 10)),
+            "case-{i:04} must carry its own end_time: {control}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// TOR-04-QSCqMYm (validation): a combination naming a parameter with no known dictionary
+/// target is an invalid invocation — exit 2, the parameter named, and no variant generated.
+#[test]
+fn test_run_script_unknown_parameter_exits_2_with_named_error() {
+    let (folder, sweep_path) = sweep_folder("unknown-param", 1, 1);
+    let mut text = std::fs::read_to_string(&sweep_path).unwrap();
+    text.push_str("inlet_velocity = 3.0\n");
+    std::fs::write(&sweep_path, text).unwrap();
+
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .args(["run-script", sweep_path.to_str().unwrap(), "--headless"])
         .assert()
-        .success();
-    let output = assert.get_output();
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "Error: sweep file is invalid: combination 1 sets unknown parameter \
+             'inlet_velocity'. Use only end_time, delta_t, write_interval, kinematic_viscosity, \
+             then try again.",
+        ));
+    assert!(!folder.join("sweep-variants").exists());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// TOR-04-S1KOUGW (ran-to-completion Given/Then): every case ran to completion (one could not
+/// reach its distribution, none converged) — the exit code is 0.
+#[test]
+fn test_tor_04_s1kougw_sweep_that_ran_exits_zero() {
+    let (folder, sweep_path) = sweep_folder("s1kougw", 5, 2);
+    let output = run_stub_sweep(&sweep_path);
+    assert_eq!(output.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// TOR-01-wCJb3Tc — Given the args 'run-script sweep.toml --headless', When the Tool is Run,
+/// Then stdout contains only the run results (one `case-NNNN: completed|failed` line per case,
+/// nothing else), And stderr contains the progress and diagnostic lines.
+#[test]
+fn test_tor_01_wcjb3tc_stdout_has_only_results_and_stderr_has_progress() {
+    let (folder, sweep_path) = sweep_folder("wcjb3tc", 5, 2);
+    let output = run_stub_sweep(&sweep_path);
+    assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    let stdout_lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    // stdout: exactly the five result lines, in case order, and nothing else.
     assert_eq!(
-        stdout_lines.len(),
-        5,
-        "stdout should carry exactly one result line per case: {stdout}"
+        stdout.lines().collect::<Vec<_>>(),
+        vec![
+            "case-0001: failed",
+            "case-0002: completed",
+            "case-0003: completed",
+            "case-0004: completed",
+            "case-0005: completed",
+        ],
+        "stdout: {stdout}"
     );
+    let result_line = predicate::str::is_match(r"^case-\d{4}: (completed|failed)$").unwrap();
+    assert!(stdout.lines().all(|l| result_line.eval(l)));
+
+    // stderr: the startup log line, the sweep's start, every case's progress, the failure's
+    // cause, and the summary — and none of that on stdout.
+    let stderr_lines: Vec<&str> = stderr.lines().collect();
+    let has = |line: &str| stderr_lines.contains(&line);
     assert!(
-        stdout_lines.iter().any(|l| l.contains("failed")),
-        "the deterministic stub fails case-0001: {stdout}"
+        stderr.contains("StokesFOAM v") && stderr.contains("starting"),
+        "{stderr}"
     );
-    assert!(!stderr.is_empty(), "diagnostics should go to stderr");
+    assert!(has("Starting sweep: 5 case(s), concurrency 2."), "{stderr}");
+    for i in 1..=5 {
+        assert!(has(&format!("case-{i:04}: started")), "{stderr}");
+    }
+    assert!(
+        has("case-0001: failed (WSL2 distribution 'Ubuntu' could not be reached)"),
+        "{stderr}"
+    );
+    for i in 2..=5 {
+        assert!(
+            has(&format!("case-{i:04}: completed (not converged)")),
+            "{stderr}"
+        );
+    }
+    assert!(
+        has("Sweep finished: 4 completed, 0 converged, 1 failed, of 5 total."),
+        "{stderr}"
+    );
+    for line in stdout.lines() {
+        assert!(
+            !stderr_lines.contains(&line),
+            "{line:?} must only be on stdout"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
 
-    // TOR-04-5XAwmFI: headless runs land in the Run History shared with interactive runs.
-    let history_path = base_case.parent().unwrap().join(format!(
-        "{}.runs.json",
-        base_case.file_name().unwrap().to_str().unwrap()
-    ));
-    let history_json = std::fs::read_to_string(&history_path)
-        .unwrap_or_else(|e| panic!("expected a run history file at {history_path:?}: {e}"));
-    assert!(history_json.contains("Headless"));
-    assert!(history_json.contains("sweep"));
-    let _ = std::fs::remove_file(&history_path);
+/// TOR-04-5XAwmFI (headless half): a sweep's cases land in the named project's own Run
+/// History file — the very file the GUI reads — each with its own case directory, log, start
+/// time, and the Headless source.
+#[test]
+fn test_run_script_records_each_case_in_the_projects_run_history() {
+    let (folder, sweep_path) = sweep_folder("history", 3, 1);
+    let output = run_stub_sweep(&sweep_path);
+    assert_eq!(output.status.code(), Some(0));
 
-    let _ = std::fs::remove_dir_all(&base_case);
-    let _ = std::fs::remove_file(&sweep_path);
-    let _ = std::fs::remove_dir_all(sweep_path.with_file_name(format!(
-        "{}-variants",
-        sweep_path.file_stem().unwrap().to_str().unwrap()
-    )));
+    let history_path = folder.join("project").join("Wing Study.runs.json");
+    let history = run_control::history::RunHistory::load(&history_path)
+        .unwrap_or_else(|e| panic!("expected the project's run history at {history_path:?}: {e}"));
+    assert_eq!(history.records.len(), 3);
+    for (i, record) in history.records.iter().enumerate() {
+        assert_eq!(
+            record.source,
+            run_control::history::RunSource::Headless("sweep.toml".to_string())
+        );
+        let case_dir = folder
+            .join("sweep-variants")
+            .join(format!("case-{:04}", i + 1));
+        assert_eq!(record.case_dir.as_deref(), Some(case_dir.as_path()));
+        if i > 0 {
+            assert_eq!(record.log_path, Some(case_dir.join("run.log")));
+            assert!(case_dir.join("run.log").is_file());
+        }
+        assert!(record.started_at.ends_with('Z'));
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// CLAUDE.md "Local Environment": `stokesfoam --headless <script>` is `run-script <script>
+/// --headless` — same validation, same exit codes, same error text.
+#[test]
+fn test_headless_flag_is_an_alias_of_run_script() {
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .args(["--headless", "missing.toml"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "sweep file not found. Check the path and try again.",
+        ));
 }

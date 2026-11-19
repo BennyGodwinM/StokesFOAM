@@ -1,21 +1,38 @@
 //! The Run & Monitoring screen (S-04) — starts/stops `simpleFoam` over the existing WSL2
 //! `Backend` trait via `run_control::session::RunSession`, with no extra background thread
-//! (`RunSession::poll` is driven once per UI frame; `Backend::poll_output`/`try_wait` are
-//! already non-blocking). TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-g5MAzhl /
-//! TOR-04-62vW5Nx / TOR-04-5XAwmFI.
+//! (`RunSession::poll` is driven once per UI frame — by `gui.rs` on every frame, whichever tab
+//! is showing; `Backend::poll_output`/`try_wait` are already non-blocking).
+//! TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-g5MAzhl / TOR-04-62vW5Nx /
+//! TOR-04-5XAwmFI.
 
 use crate::widgets::error_banner::ErrorBanner;
 use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
-use run_control::session::{RunEvent, RunSession};
+use run_control::session::{RunEvent, RunFailure, RunSession, RunStatus};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use wsl2_bridge::Backend;
+use std::time::Duration;
+use wsl2_bridge::{Backend, BackendError};
 
 /// Hardcoded until a Settings > OpenFOAM distribution picker exists — the same gap
 /// `MeshWorkspace::DEFAULT_DISTRIBUTION` already has.
 pub const DEFAULT_DISTRIBUTION: &str = "Ubuntu";
+
+/// UX Baseline "Progress feedback": the Loading state (WSL start, `decomposePar`, the first
+/// iteration) offers Cancel once it has lasted this long — the same bound the Mesh Workspace
+/// uses.
+pub const CANCEL_AFTER: Duration = crate::screens::mesh_workspace::CANCEL_AFTER;
+
+/// TOR-04-62vW5Nx: the Empty state's exact text.
+pub const EMPTY_STATE_TEXT: &str = "No run started yet.";
+/// TOR-04-62vW5Nx / TOR-04-alxx3vv: the button that starts the solver.
+pub const RUN_BUTTON: &str = "Run";
+/// TOR-04-J9U9MFT: the button that stops a running solver.
+pub const STOP_BUTTON: &str = "Stop";
+/// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
+pub const RESUME_BUTTON: &str = "Resume";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenState {
@@ -38,12 +55,27 @@ pub enum RunMonitoringEvent {
 #[derive(Clone, Debug, Default)]
 pub struct PopulatedAction {
     pub stop_clicked: bool,
+    /// TOR-04-J9U9MFT: Resume (after Stop) or Run (after a finished run) — start the solver
+    /// again from the case's latest time directory.
+    pub run_clicked: bool,
 }
 
 /// What a click on the run settings panel asked for.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunSettingsAction {
     pub apply_convergence_clicked: bool,
+}
+
+/// UX Baseline "Forms": which convergence-criterion field a validation error belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvergenceField {
+    Tolerance,
+    Window,
+}
+
+/// The convergence-criterion fields' stable ids (focus moves to the first invalid one).
+pub fn convergence_field_id(field: ConvergenceField) -> egui::Id {
+    egui::Id::new(("run_convergence_field", field as u8))
 }
 
 pub struct RunMonitoring {
@@ -55,6 +87,9 @@ pub struct RunMonitoring {
     current_run_id: Option<String>,
     pub case_dir: PathBuf,
     history_path: PathBuf,
+    /// Runs deleted from the table this session — never re-added when the history file is
+    /// merged back in before a save.
+    deleted_ids: HashSet<String>,
     /// TOR-04-RGQuJRC: the run settings' core-count field — defaults to physical cores minus
     /// one, the same default `MeshWorkspace` uses (TOR-02-beIdTso).
     pub num_cores: u32,
@@ -67,6 +102,12 @@ pub struct RunMonitoring {
     pub convergence_tolerance_percent: String,
     pub convergence_window: String,
     pub convergence_enabled: bool,
+    /// UX Baseline "Forms": the last Apply's validation error, shown next to its field.
+    pub convergence_error: Option<(ConvergenceField, String)>,
+    focus_convergence_field: Option<ConvergenceField>,
+    /// TOR-04-J9U9MFT: a Stop that could not leave the run cleanly resumable (problem + next
+    /// action), shown above the plots.
+    pub run_message: Option<ErrorBanner>,
     /// TOR-08-HqCeiax: why the last Run History action was refused (or a save failure) —
     /// problem + next action — and which action it was.
     pub history_message: Option<ErrorBanner>,
@@ -88,12 +129,16 @@ impl Default for RunMonitoring {
             current_run_id: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             history_path: std::env::temp_dir().join("stokesfoam.runs.json"),
+            deleted_ids: HashSet::new(),
             num_cores: wsl2_bridge::detected_default_core_count(),
             convergence_criterion: None,
             convergence_quantity: MonitoredQuantity::Cd,
             convergence_tolerance_percent: "0.1".to_string(),
             convergence_window: "100".to_string(),
             convergence_enabled: false,
+            convergence_error: None,
+            focus_convergence_field: None,
+            run_message: None,
             history_message: None,
             history_refused_action: None,
             delete_confirm: None,
@@ -110,6 +155,38 @@ fn next_run_id() -> String {
     format!("run-{n}-{}", std::process::id())
 }
 
+/// TOR-04-g5MAzhl: the banner for a run that could not start at all.
+fn start_failure_banner(error: BackendError) -> ErrorBanner {
+    match error {
+        BackendError::Unreachable { distribution } => ErrorBanner::new(
+            format!(
+                "Could not start the solver: WSL2 distribution '{distribution}' was not found."
+            ),
+            "Open Settings > OpenFOAM to choose a distribution, then click Retry.",
+            "Retry",
+        ),
+        BackendError::ProcessError(message) => ErrorBanner::new(
+            format!("Could not start the solver: {message}"),
+            "Click Retry once that is fixed.",
+            "Retry",
+        ),
+    }
+}
+
+/// TOR-04-g5MAzhl: the banner for a run that stopped unexpectedly — each cause named as itself.
+/// Only a lost distribution gets the "WSL2 distribution became unreachable" text.
+fn failure_banner(failure: &RunFailure) -> ErrorBanner {
+    match failure {
+        RunFailure::Unreachable { .. } => ErrorBanner::solver_stopped_unexpectedly(),
+        RunFailure::ProgramExited { program, code } => ErrorBanner::solver_crashed(program, *code),
+        RunFailure::StartFailed(message) => ErrorBanner::new(
+            format!("The solver process stopped unexpectedly: the next stage could not start ({message})"),
+            "Click Retry to run the case again.",
+            "Retry",
+        ),
+    }
+}
+
 impl RunMonitoring {
     /// TOR-04-alxx3vv / TOR-04-g5MAzhl: starts the solver; on success enters Loading (until the
     /// first residual sample arrives), on failure (e.g. an unreachable WSL2 distribution) shows
@@ -123,9 +200,11 @@ impl RunMonitoring {
     ) {
         self.case_dir = case_dir.to_path_buf();
         self.history_path = history_path;
+        // Pick up runs a headless sweep added to the same project's history file meanwhile.
         if let Ok(loaded) = RunHistory::load(&self.history_path) {
             self.history = loaded;
         }
+        self.run_message = None;
 
         match RunSession::start(
             DEFAULT_DISTRIBUTION,
@@ -144,6 +223,7 @@ impl RunMonitoring {
                     source: RunSource::Interactive,
                     log_path: None,
                     locked: false,
+                    case_dir: Some(case_dir.to_path_buf()),
                 });
                 self.save_history();
                 self.session = Some(session);
@@ -151,36 +231,49 @@ impl RunMonitoring {
                 self.run_started_at = Some(std::time::Instant::now());
                 self.state = ScreenState::Loading;
             }
-            Err(_) => {
-                self.error = Some(ErrorBanner::solver_stopped_unexpectedly());
+            Err(e) => {
+                tracing::error!("solver could not start");
+                self.session = None;
+                self.error = Some(start_failure_banner(e));
                 self.state = ScreenState::Error;
             }
         }
     }
 
     /// TOR-04-vLvHbD1: builds the convergence criterion from the editor's text fields, storing
-    /// either the parsed criterion or a validation error naming the problem — called when the
-    /// user applies the convergence-criterion editor.
-    pub fn apply_convergence_criterion(&mut self) -> Result<(), String> {
+    /// either the parsed criterion or a validation error naming the problem and its field.
+    pub fn apply_convergence_criterion(&mut self) -> Result<(), (ConvergenceField, String)> {
         if !self.convergence_enabled {
             self.convergence_criterion = None;
             return Ok(());
         }
-        let tolerance_percent: f64 = self
-            .convergence_tolerance_percent
-            .trim()
-            .parse()
-            .map_err(|_| "Enter a valid tolerance percentage.".to_string())?;
-        let window: usize = self
-            .convergence_window
-            .trim()
-            .parse()
-            .map_err(|_| "Enter a valid iteration window (a whole number).".to_string())?;
-        if tolerance_percent <= 0.0 {
-            return Err("Enter a tolerance percentage greater than 0.".to_string());
+        let tolerance_percent: f64 =
+            self.convergence_tolerance_percent
+                .trim()
+                .parse()
+                .map_err(|_| {
+                    (
+                        ConvergenceField::Tolerance,
+                        "Enter a valid tolerance percentage (a number such as 0.1).".to_string(),
+                    )
+                })?;
+        if !(tolerance_percent > 0.0 && tolerance_percent.is_finite()) {
+            return Err((
+                ConvergenceField::Tolerance,
+                "Enter a tolerance percentage greater than 0.".to_string(),
+            ));
         }
+        let window: usize = self.convergence_window.trim().parse().map_err(|_| {
+            (
+                ConvergenceField::Window,
+                "Enter a valid iteration window (a whole number such as 100).".to_string(),
+            )
+        })?;
         if window == 0 {
-            return Err("Enter an iteration window greater than 0.".to_string());
+            return Err((
+                ConvergenceField::Window,
+                "Enter an iteration window greater than 0.".to_string(),
+            ));
         }
         self.convergence_criterion = Some(ConvergenceCriterion {
             quantity: self.convergence_quantity,
@@ -188,6 +281,21 @@ impl RunMonitoring {
             window,
         });
         Ok(())
+    }
+
+    /// UX Baseline "Forms": Apply — on a validation error the message is shown next to its
+    /// field and focus moves to that field; on success any earlier error is cleared.
+    pub fn submit_convergence_criterion(&mut self) {
+        match self.apply_convergence_criterion() {
+            Ok(()) => {
+                self.convergence_error = None;
+                self.focus_convergence_field = None;
+            }
+            Err((field, message)) => {
+                self.convergence_error = Some((field, message));
+                self.focus_convergence_field = Some(field);
+            }
+        }
     }
 
     /// TOR-04-PAzJ5Rl: every Cl/Cd/Cm sample tailed so far.
@@ -206,7 +314,13 @@ impl RunMonitoring {
             .and_then(|s| s.converged_criterion_name.clone())
     }
 
-    /// Called once per frame while a run is in flight. Returns the event the caller must act on.
+    /// The current (or last) run's status, if a run has started this session.
+    pub fn run_status(&self) -> Option<RunStatus> {
+        self.session.as_ref().map(|s| s.status)
+    }
+
+    /// Called once per frame (whichever tab is showing) while a run is in flight. Returns the
+    /// event the caller must act on.
     pub fn poll(&mut self) -> RunMonitoringEvent {
         let Some(session) = &mut self.session else {
             return RunMonitoringEvent::None;
@@ -229,8 +343,9 @@ impl RunMonitoring {
                 self.finish_run(RunStatusRecord::Finished);
                 RunMonitoringEvent::None
             }
-            RunEvent::Failed(_) => {
-                self.error = Some(ErrorBanner::solver_stopped_unexpectedly());
+            RunEvent::Failed(failure) => {
+                tracing::error!("solver run failed: {failure}");
+                self.error = Some(failure_banner(&failure));
                 self.state = ScreenState::Error;
                 self.finish_run(RunStatusRecord::Failed);
                 RunMonitoringEvent::None
@@ -251,60 +366,116 @@ impl RunMonitoring {
             .map(|s| s.log_text().to_string())
             .unwrap_or_default();
         let log_path = self.case_dir.join(format!("{id}.log"));
-        let _ = std::fs::write(&log_path, &log_text);
-        self.history.update_status(&id, status, Some(log_path));
+        let log_path = match std::fs::write(&log_path, &log_text) {
+            Ok(()) => Some(log_path),
+            Err(e) => {
+                tracing::error!("solver log could not be written: {e}");
+                self.history_refused_action = None;
+                self.history_message = Some(ErrorBanner::new(
+                    format!("The solver log could not be written ({e})."),
+                    "Check the case folder is writable; the next run's log will be written there.",
+                    "Dismiss",
+                ));
+                None
+            }
+        };
+        self.history.update_status(&id, status, log_path);
         self.save_history();
     }
 
-    /// TOR-04-J9U9MFT: stops the in-flight run, leaving it resumable — nothing here touches the
-    /// case directory's time directories.
+    /// TOR-04-J9U9MFT: stops the in-flight run — the solver process ends, the time directories
+    /// it wrote stay, and the case is left to resume from the latest one (`startFrom
+    /// latestTime;`). The screen shows the stopped run with Resume. Anything that kept the
+    /// stop from being clean is shown with its next action.
     pub fn stop(&mut self) {
-        if let Some(session) = &mut self.session {
-            session.cancel();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.status != RunStatus::Running {
+            return;
         }
+        if let Err(problem) = session.cancel() {
+            tracing::error!("run could not be stopped cleanly");
+            self.run_message = Some(ErrorBanner::new(
+                format!("The run was stopped, but {problem}"),
+                "Fix that, then click Resume.",
+                "Dismiss",
+            ));
+        }
+        self.state = ScreenState::Populated;
         self.finish_run(RunStatusRecord::Stopped);
     }
 
-    /// Whether a solver run is in flight — its Run History record still says Running.
+    /// Whether a solver run is in flight.
     pub fn is_running(&self) -> bool {
-        self.current_run_id
-            .as_ref()
-            .and_then(|id| self.history.records.iter().find(|r| &r.id == id))
-            .is_some_and(|r| r.status == RunStatusRecord::Running)
+        self.run_status() == Some(RunStatus::Running)
     }
 
     pub fn samples(&self) -> &[run_control::residual::ResidualSample] {
         self.session.as_ref().map(|s| s.samples()).unwrap_or(&[])
+    }
+
+    /// TOR-04-TOXhzlQ / TOR-04-J9U9MFT: the status line, derived from the run's own status.
+    pub fn status_text(&self) -> String {
+        let iteration = self.samples().last().map(|s| s.iteration);
+        match (self.run_status(), iteration) {
+            (None, _) => EMPTY_STATE_TEXT.to_string(),
+            (Some(RunStatus::Running), Some(i)) => format!("Iteration {i} · Status: Running"),
+            (Some(RunStatus::Running), None) => "Status: Running".to_string(),
+            (Some(RunStatus::Converged), _) => match self.converged_criterion_name() {
+                Some(name) => format!("Status: Converged — {name}"),
+                None => "Status: Converged".to_string(),
+            },
+            (Some(RunStatus::Finished), _) => "Status: Finished (not converged)".to_string(),
+            (Some(RunStatus::Stopped), Some(i)) => {
+                format!("Iteration {i} · Status: Stopped (resumable)")
+            }
+            (Some(RunStatus::Stopped), None) => "Status: Stopped (resumable)".to_string(),
+            (Some(RunStatus::Failed), _) => "Status: Failed".to_string(),
+        }
     }
 }
 
 impl RunMonitoring {
     /// TOR-04-62vW5Nx: the Empty state's text and its one action.
     pub fn render_empty_state(ui: &mut egui::Ui) -> egui::Response {
-        ui.label("No run started yet.");
-        ui.button("Run")
+        ui.label(EMPTY_STATE_TEXT);
+        ui.button(RUN_BUTTON)
     }
 
-    pub fn render_loading_state(ui: &mut egui::Ui) {
+    /// UX Baseline "Progress feedback": the progress indicator is shown at once; Cancel (which
+    /// stops the run) appears once the start has taken `CANCEL_AFTER`. Returns whether Cancel
+    /// was clicked. `elapsed` comes from the caller's (injectable) clock.
+    pub fn render_loading_state(ui: &mut egui::Ui, elapsed: Duration) -> bool {
         ui.label("Starting solver…");
         ui.spinner();
+        if elapsed >= CANCEL_AFTER {
+            ui.button("Cancel").clicked()
+        } else {
+            false
+        }
     }
 
     /// TOR-04-RGQuJRC / TOR-04-vLvHbD1: the run settings panel — the core-count field
     /// (defaulting to physical cores minus one) and the monitored-quantity convergence-criterion
-    /// editor (quantity, tolerance, window).
+    /// editor (quantity, tolerance, window). UX Baseline "Forms": every field is labelled
+    /// programmatically, and Apply's validation error is shown next to its field, which takes
+    /// focus.
     pub fn render_run_settings(&mut self, ui: &mut egui::Ui) -> RunSettingsAction {
         let mut action = RunSettingsAction::default();
         ui.label("Run settings");
         ui.horizontal(|ui| {
-            ui.label("Core count");
-            ui.add(egui::DragValue::new(&mut self.num_cores).range(1..=256));
+            let label = ui.label("Core count");
+            ui.add(egui::DragValue::new(&mut self.num_cores).range(1..=256))
+                .labelled_by(label.id);
         });
 
         ui.checkbox(&mut self.convergence_enabled, "Stop on monitored quantity");
         if self.convergence_enabled {
+            let focus = self.focus_convergence_field.take();
+            let error = self.convergence_error.clone();
             egui::Grid::new("convergence_criterion_grid").show(ui, |ui| {
-                ui.label("Quantity");
+                let label = ui.label("Quantity");
                 egui::ComboBox::from_id_source("convergence_quantity")
                     .selected_text(self.convergence_quantity.label())
                     .show_ui(ui, |ui| {
@@ -315,14 +486,38 @@ impl RunMonitoring {
                         ] {
                             ui.selectable_value(&mut self.convergence_quantity, q, q.label());
                         }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                ui.end_row();
+                for (field, text, caption) in [
+                    (
+                        ConvergenceField::Tolerance,
+                        &mut self.convergence_tolerance_percent,
+                        "Tolerance (%)",
+                    ),
+                    (
+                        ConvergenceField::Window,
+                        &mut self.convergence_window,
+                        "Window (iterations)",
+                    ),
+                ] {
+                    let label = ui.label(caption);
+                    ui.horizontal(|ui| {
+                        let response = ui
+                            .add(egui::TextEdit::singleline(text).id(convergence_field_id(field)))
+                            .labelled_by(label.id);
+                        if focus == Some(field) {
+                            response.request_focus();
+                        }
+                        if let Some((error_field, message)) = &error {
+                            if *error_field == field {
+                                ui.colored_label(ui.visuals().error_fg_color, message);
+                            }
+                        }
                     });
-                ui.end_row();
-                ui.label("Tolerance (%)");
-                ui.text_edit_singleline(&mut self.convergence_tolerance_percent);
-                ui.end_row();
-                ui.label("Window (iterations)");
-                ui.text_edit_singleline(&mut self.convergence_window);
-                ui.end_row();
+                    ui.end_row();
+                }
             });
             if ui.button("Apply").clicked() {
                 action.apply_convergence_clicked = true;
@@ -331,32 +526,49 @@ impl RunMonitoring {
         action
     }
 
-    /// TOR-04-alxx3vv / TOR-04-5XAwmFI / TOR-04-PAzJ5Rl / TOR-04-vLvHbD1: the live residual
-    /// plot, the Cl/Cd/Cm force-coefficient plot, status line (naming the monitored-quantity
-    /// convergence criterion once one has fired), Stop control, and Run History table.
-    pub fn render_populated_state(&self, ui: &mut egui::Ui) -> PopulatedAction {
+    /// TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-PAzJ5Rl / TOR-04-vLvHbD1: the
+    /// status line (from the run's own status), the live residual plot, the Cl/Cd/Cm
+    /// force-coefficient plot, and the run control — Stop while running, Resume once stopped,
+    /// Run once a run has ended.
+    pub fn render_populated_state(&mut self, ui: &mut egui::Ui) -> PopulatedAction {
         let mut action = PopulatedAction::default();
 
-        let samples = self.samples();
-        let status_text = match (self.converged_criterion_name(), samples.last()) {
-            (Some(name), _) => format!("Converged — {name}"),
-            (None, Some(last)) => format!("Iteration {} · Status: Running", last.iteration),
-            (None, None) => "Status: Running".to_string(),
-        };
-        ui.label(status_text);
+        if let Some(banner) = self.run_message.clone() {
+            if ui
+                .push_id("run_message", |ui| banner.ui(ui))
+                .inner
+                .clicked()
+            {
+                self.run_message = None;
+            }
+        }
+        ui.label(self.status_text());
+        match self.run_status() {
+            Some(RunStatus::Running) => {
+                if ui.button(STOP_BUTTON).clicked() {
+                    action.stop_clicked = true;
+                }
+            }
+            Some(RunStatus::Stopped) => {
+                if ui.button(RESUME_BUTTON).clicked() {
+                    action.run_clicked = true;
+                }
+            }
+            _ => {
+                if ui.button(RUN_BUTTON).clicked() {
+                    action.run_clicked = true;
+                }
+            }
+        }
 
+        let samples = self.samples();
         egui_plot::Plot::new("residual_plot")
             .height(220.0)
             .y_axis_label("Residual")
             .x_axis_label("Iteration")
             .show(ui, |plot_ui| {
-                let mut field_names: Vec<&String> = samples
-                    .iter()
-                    .flat_map(|s| s.fields.keys())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                field_names.sort();
+                let field_names: std::collections::BTreeSet<&String> =
+                    samples.iter().flat_map(|s| s.fields.keys()).collect();
                 for field in field_names {
                     let points: egui_plot::PlotPoints = samples
                         .iter()
@@ -390,15 +602,13 @@ impl RunMonitoring {
                 }
             });
 
-        if ui.button("Stop").clicked() {
-            action.stop_clicked = true;
-        }
-
         action
     }
 
-    /// TOR-04-5XAwmFI / TOR-08-HqCeiax: the Run History table, shown on the Empty and
-    /// Populated states. Each row has "Lock"/"Unlock", "Re-run" and "Delete" controls; a locked
+    /// TOR-04-5XAwmFI / TOR-08-HqCeiax: the Run History table, shown on every state but
+    /// Loading. Each row shows when the run started, its status, and its source (Interactive
+    /// or Headless — a headless row's sweep script is its tooltip); clicking the row's id opens
+    /// its solver log. Each row has "Lock"/"Unlock", "Re-run" and "Delete" controls; a locked
     /// run's Re-run and Delete are refused with the reason "this run is locked", and an
     /// unlocked run's Delete asks for confirmation first (`render_delete_confirm`).
     pub fn render_run_history(&mut self, ui: &mut egui::Ui) -> HistoryAction {
@@ -409,7 +619,11 @@ impl RunMonitoring {
             if let Some(refused) = &self.history_refused_action {
                 ui.colored_label(ui.visuals().error_fg_color, refused);
             }
-            if banner.ui(ui).clicked() {
+            if ui
+                .push_id("history_message", |ui| banner.ui(ui))
+                .inner
+                .clicked()
+            {
                 self.history_message = None;
                 self.history_refused_action = None;
             }
@@ -422,21 +636,29 @@ impl RunMonitoring {
         egui::Grid::new("run_history_table")
             .striped(false)
             .show(ui, |ui| {
-                for heading in ["Run", "Started", "Status", "Source", "", "", ""] {
+                for heading in ["Run ID", "Started", "Status", "Source", "", "", ""] {
                     ui.label(heading);
                 }
                 ui.end_row();
                 for (i, record) in self.history.records.iter().enumerate() {
-                    if ui.selectable_label(false, &record.id).clicked() {
+                    if ui
+                        .selectable_label(false, &record.id)
+                        .on_hover_text("Open this run's solver log")
+                        .clicked()
+                    {
                         clicked = Some((i, RowControl::OpenLog));
                     }
                     ui.label(&record.started_at);
-                    ui.label(format!("{:?}", record.status));
-                    let source = match &record.source {
-                        RunSource::Interactive => "Interactive".to_string(),
-                        RunSource::Headless(script) => format!("Headless ({script})"),
-                    };
-                    ui.label(source);
+                    ui.label(record.status.label());
+                    match &record.source {
+                        RunSource::Interactive => {
+                            ui.label("Interactive");
+                        }
+                        RunSource::Headless(script) => {
+                            ui.label("Headless")
+                                .on_hover_text(format!("Sweep: {script}"));
+                        }
+                    }
                     let lock_label = if record.locked { "Unlock" } else { "Lock" };
                     if ui
                         .push_id(("run_lock", i), |ui| ui.button(lock_label))
@@ -501,12 +723,27 @@ impl RunMonitoring {
         ));
     }
 
-    /// Persists the Run History, showing a banner (problem + next action) if it can't be.
+    /// Shows a Run History problem (problem + next action) above the table.
+    pub fn show_history_problem(&mut self, banner: ErrorBanner) {
+        self.history_refused_action = None;
+        self.history_message = Some(banner);
+    }
+
+    /// Persists the Run History, showing a banner (problem + next action) if it can't be. Runs
+    /// a headless sweep appended to the same file since it was last read are merged back in
+    /// first, so saving never drops them.
     fn save_history(&mut self) {
+        if let Ok(on_disk) = RunHistory::load(&self.history_path) {
+            for record in on_disk.records {
+                let known = self.history.records.iter().any(|r| r.id == record.id);
+                if !known && !self.deleted_ids.contains(&record.id) {
+                    self.history.records.push(record);
+                }
+            }
+        }
         if let Err(e) = self.history.save(&self.history_path) {
             tracing::error!("run history: could not be saved: {e}");
-            self.history_refused_action = None;
-            self.history_message = Some(ErrorBanner::new(
+            self.show_history_problem(ErrorBanner::new(
                 format!("The run history could not be saved: {e}."),
                 "Check the project folder is writable, then try again.",
                 "Dismiss",
@@ -519,6 +756,7 @@ impl RunMonitoring {
     pub fn load_history(&mut self, history_path: PathBuf) -> Result<(), String> {
         self.history_path = history_path;
         self.history = RunHistory::default();
+        self.deleted_ids.clear();
         match RunHistory::load(&self.history_path) {
             Ok(history) => {
                 self.history = history;
@@ -527,6 +765,20 @@ impl RunMonitoring {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("the run history could not be read ({e})")),
         }
+    }
+
+    /// TOR-04-5XAwmFI: re-reads the Run History file when the screen is opened, so runs a
+    /// headless sweep recorded since are listed. Skipped while a run is in flight (its record
+    /// is being updated in memory).
+    pub fn reload_history(&mut self) -> Result<(), String> {
+        if self.is_running() {
+            return Ok(());
+        }
+        let deleted = std::mem::take(&mut self.deleted_ids);
+        let result = self.load_history(self.history_path.clone());
+        self.history.records.retain(|r| !deleted.contains(&r.id));
+        self.deleted_ids = deleted;
+        result
     }
 
     /// Keyboard & focus: the Delete confirmation is modal.
@@ -577,7 +829,10 @@ impl RunMonitoring {
         } else if delete.clicked() {
             self.delete_confirm = None;
             match self.history.delete(&id) {
-                Ok(()) => self.save_history(),
+                Ok(()) => {
+                    self.deleted_ids.insert(id);
+                    self.save_history();
+                }
                 Err(reason) => self.refuse("Delete", &id, reason),
             }
         }
@@ -622,23 +877,11 @@ mod tests {
         ))
     }
 
-    /// TOR-04-62vW5Nx: the Empty state shows the exact prompt and a Run button.
+    /// A distribution that cannot be reached when the run *starts* is named as a start failure
+    /// (problem + next action, with Retry) — the mid-run "became unreachable" text of
+    /// TOR-04-g5MAzhl is for a run that was already going (see the app-level test).
     #[test]
-    fn test_empty_state_shows_prompt_and_run_button() {
-        let ctx = egui::Context::default();
-        ctx.begin_frame(egui::RawInput::default());
-        let mut clicked = false;
-        egui::CentralPanel::default().show(&ctx, |ui| {
-            let response = RunMonitoring::render_empty_state(ui);
-            clicked = response.clicked();
-        });
-        let _ = ctx.end_frame();
-        assert!(!clicked);
-    }
-
-    /// TOR-04-g5MAzhl: an unreachable WSL2 distribution shows the named error with Retry.
-    #[test]
-    fn test_unreachable_backend_shows_named_error_with_retry() {
+    fn test_unreachable_backend_at_start_shows_named_error_with_retry() {
         let mut screen = RunMonitoring::default();
         let dir = unique_dir("unreachable");
         let history_path = dir.join("test.runs.json");
@@ -653,8 +896,8 @@ mod tests {
         let banner = screen.error.expect("error banner should be set");
         assert_eq!(
             banner.display_text(),
-            "The solver process stopped unexpectedly: WSL2 distribution became unreachable. \
-             Open Settings > OpenFOAM to check the distribution."
+            "Could not start the solver: WSL2 distribution 'Ubuntu' was not found. Open \
+             Settings > OpenFOAM to choose a distribution, then click Retry."
         );
         assert_eq!(banner.action_label, "Retry");
     }
@@ -711,9 +954,14 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     /// contents.
     #[test]
     fn test_stop_marks_run_stopped_and_preserves_case_directory() {
-        let mut screen = RunMonitoring::default();
+        let mut screen = RunMonitoring {
+            num_cores: 1,
+            ..RunMonitoring::default()
+        };
         let dir = unique_dir("stop");
         std::fs::create_dir_all(dir.join("500")).unwrap();
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
         std::fs::write(dir.join("500/U"), b"time directory data").unwrap();
         let history_path = dir.join("test.runs.json");
 
@@ -728,9 +976,71 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
 
         screen.stop();
         assert_eq!(screen.history.records[0].status, RunStatusRecord::Stopped);
+        assert_eq!(screen.state, ScreenState::Populated);
+        assert!(screen.run_message.is_none());
         assert!(dir.join("500/U").exists());
+        assert_eq!(screen.status_text(), "Status: Stopped (resumable)");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UX Baseline "Forms": Apply with an invalid window names the problem next to the Window
+    /// field (not the Tolerance one) and moves focus there.
+    #[test]
+    fn test_invalid_convergence_window_is_shown_next_to_its_field_with_focus() {
+        let mut screen = RunMonitoring {
+            convergence_enabled: true,
+            convergence_window: "ten".to_string(),
+            ..RunMonitoring::default()
+        };
+        screen.submit_convergence_criterion();
+        assert_eq!(
+            screen.convergence_error,
+            Some((
+                ConvergenceField::Window,
+                "Enter a valid iteration window (a whole number such as 100).".to_string()
+            ))
+        );
+
+        let ctx = egui::Context::default();
+        let mut painted = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    screen.render_run_settings(ui);
+                });
+            });
+            painted = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                })
+                .collect();
+        }
+        let y_of = |text: &str| {
+            painted
+                .iter()
+                .find(|(t, _)| t == text)
+                .unwrap_or_else(|| panic!("{text:?} not painted: {painted:?}"))
+                .1
+        };
+        let error_y = y_of("Enter a valid iteration window (a whole number such as 100).");
+        assert!(
+            (error_y - y_of("Window (iterations)")).abs() < 4.0,
+            "beside its field"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(convergence_field_id(ConvergenceField::Window))
+        );
+
+        // Fixed and applied again: the error is gone and the criterion is set.
+        screen.convergence_window = "100".to_string();
+        screen.submit_convergence_criterion();
+        assert!(screen.convergence_error.is_none());
+        assert_eq!(screen.convergence_criterion.map(|c| c.window), Some(100));
     }
 
     /// TOR-04-RGQuJRC: the literal example the TOR names — on a machine the test tells it has 8

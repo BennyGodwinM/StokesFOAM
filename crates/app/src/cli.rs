@@ -2,16 +2,21 @@ use clap::Parser;
 
 /// StokesFOAM — a Windows-native OpenFOAM GUI with a headless automation mode.
 ///
-/// Running with no subcommand launches the GUI.
+/// Running with no subcommand launches the GUI. `--headless <SCRIPT>` is shorthand for
+/// `run-script <SCRIPT> --headless`.
 #[derive(Parser, Debug)]
 #[command(
     name = "stokesfoam",
     version = concat!("v", env!("CARGO_PKG_VERSION")),
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
+    /// Run a sweep script with no GUI — the same as `run-script <SCRIPT> --headless`.
+    #[arg(long, value_name = "SCRIPT")]
+    pub headless: Option<String>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -26,7 +31,8 @@ pub enum Command {
         headless: bool,
         /// Drive a fixed, deterministic stub backend instead of the real WSL2 bridge — used
         /// only by this epic's own CLI tests, which have no WSL2/OpenFOAM installation to run
-        /// against.
+        /// against. Debug builds only: a release build has no such flag.
+        #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         stub_backend: bool,
     },
@@ -36,17 +42,63 @@ pub enum Command {
     SelfCheckLogging,
 }
 
+impl Command {
+    /// Whether a `run-script` invocation asked for the (debug-only) stub backend.
+    pub fn uses_stub_backend(&self) -> bool {
+        match self {
+            #[cfg(debug_assertions)]
+            Command::RunScript { stub_backend, .. } => *stub_backend,
+            _ => false,
+        }
+    }
+}
+
 /// Exit codes per TOR-01-WdZJz4m: 0 success, 1 operational failure, 2 invalid invocation.
 pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_OPERATIONAL_FAILURE: i32 = 1;
 pub const EXIT_INVALID_INVOCATION: i32 = 2;
 
+/// TOR-01-wCJb3Tc: the one stdout line a case produces — `<case>: completed` or
+/// `<case>: failed`, nothing else. Every diagnostic and progress line goes to stderr.
+pub fn result_line(case: &run_control::sweep::CaseOutcome) -> String {
+    format!(
+        "{}: {}",
+        case_name(&case.dir),
+        if case.failed { "failed" } else { "completed" }
+    )
+}
+
+fn case_name(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("case")
+        .to_string()
+}
+
+/// TOR-01-wCJb3Tc: the stderr progress line for one sweep event.
+pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
+    use run_control::sweep::SweepProgress;
+    match event {
+        SweepProgress::Started { dir, .. } => format!("{}: started", case_name(dir)),
+        SweepProgress::Finished(outcome) => match (&outcome.failure, outcome.failed) {
+            (Some(why), true) => format!("{}: failed ({why})", case_name(&outcome.dir)),
+            (None, true) => format!("{}: failed", case_name(&outcome.dir)),
+            (_, false) if outcome.converged => {
+                format!("{}: completed (converged)", case_name(&outcome.dir))
+            }
+            (_, false) => format!("{}: completed (not converged)", case_name(&outcome.dir)),
+        },
+    }
+}
+
 /// TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn:
-/// validates the sweep script, generates one case variant per combination, runs them respecting
-/// the configured concurrency limit (one failure never stops the rest), prints exactly one
-/// result line per case to stdout (nothing else — diagnostics/progress go to stderr), and
-/// returns the exit code: 0 whenever the sweep ran (whatever each case's own outcome), non-zero
-/// only for an invocation/setup error (the sweep file itself missing or invalid).
+/// validates the sweep script, generates one case variant per combination (each with its own
+/// parameter values written into its dictionaries), runs them respecting the configured
+/// concurrency limit (one failure never stops the rest), prints exactly one result line per case
+/// to stdout (`result_line` — nothing else; progress and diagnostics go to stderr), records
+/// every case in the named project's Run History, and returns the exit code: 0 whenever the
+/// sweep ran (whatever each case's own outcome), 2 for an invalid invocation (the sweep file
+/// missing or invalid), 1 for a setup failure (the case variants could not be made).
 pub fn run_script(file: &str, stub_backend: bool) -> i32 {
     let sweep_path = std::path::Path::new(file);
     let sweep = match run_control::sweep::parse_sweep_file(sweep_path) {
@@ -63,107 +115,128 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
         sweep.concurrency
     );
 
+    let sweep_stem = sweep_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sweep")
+        .to_string();
     let variants_dir = sweep_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
-        .join(format!(
-            "{}-variants",
-            sweep_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("sweep")
-        ));
+        .join(format!("{sweep_stem}-variants"));
     let variants = match run_control::sweep::generate_case_variants(&sweep, &variants_dir) {
         Ok(variants) => variants,
         Err(e) => {
-            eprintln!(
-                "Error: could not generate case variants: {e}. Check the base case path and try again."
-            );
+            eprintln!("Error: {e}");
             return EXIT_OPERATIONAL_FAILURE;
         }
     };
 
     let distribution = "Ubuntu";
+    let on_progress =
+        |event: run_control::sweep::SweepProgress| eprintln!("{}", progress_line(&event));
     let report = if stub_backend {
-        run_control::sweep::run_sweep(&variants, sweep.concurrency, distribution, |index| {
-            if index == 0 {
-                Box::new(stub_backend::StubBackend::forced_unreachable("Ubuntu"))
-            } else {
-                Box::new(stub_backend::StubBackend::new().with_exit_code(0))
-            }
-        })
+        // The fixed, deterministic stub sweep the CLI tests run against: the first case's
+        // distribution is unreachable, every other case runs to completion.
+        run_control::sweep::run_sweep(
+            &variants,
+            sweep.concurrency,
+            distribution,
+            |index| {
+                if index == 0 {
+                    Box::new(stub_backend::StubBackend::forced_unreachable("Ubuntu"))
+                } else {
+                    Box::new(stub_backend::StubBackend::new().with_exit_code(0))
+                }
+            },
+            on_progress,
+        )
     } else {
-        run_control::sweep::run_sweep(&variants, sweep.concurrency, distribution, |_index| {
-            Box::new(wsl2_bridge::Wsl2Bridge::new())
-        })
+        run_control::sweep::run_sweep(
+            &variants,
+            sweep.concurrency,
+            distribution,
+            |_index| Box::new(wsl2_bridge::Wsl2Bridge::new()),
+            on_progress,
+        )
     };
 
     let mut cases = report.cases.clone();
     cases.sort_by_key(|c| c.index);
     for case in &cases {
-        let name = case
-            .dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("case");
-        if case.failed {
-            println!("{name}: failed");
-        } else {
-            println!("{name}: completed");
-        }
+        println!("{}", result_line(case));
     }
     eprintln!(
         "Sweep finished: {} completed, {} converged, {} failed, of {} total.",
         report.completed, report.converged, report.failed, report.total
     );
 
-    record_headless_history(&sweep.base_case, file, &cases);
+    if let Err(e) = record_headless_history(&sweep, &sweep_stem, &script_name(sweep_path), &cases) {
+        // The sweep itself ran (exit 0 stands); only its history entry could not be saved.
+        eprintln!(
+            "Warning: the sweep's runs could not be added to the project's Run History ({e}). \
+             Check the project folder is writable; the case logs are in each case folder."
+        );
+    }
 
     EXIT_SUCCESS
 }
 
-/// TOR-04-5XAwmFI: a headless sweep's cases land in the same `RunHistory` mechanism an
-/// interactive run uses, so they appear in the Run & Monitoring screen's Run History table once
-/// opened against the same case location — stored beside the sweep's base case, since headless
-/// mode has no GUI "project" of its own.
-fn record_headless_history(
-    base_case: &std::path::Path,
+/// The sweep file's own name (e.g. `sweep.toml`), as the Run History shows it.
+fn script_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// An RFC 3339 (UTC) timestamp for a `SystemTime`, in the same format the GUI records.
+fn rfc3339(time: std::time::SystemTime) -> String {
+    change_history::rfc3339_from_system_time(time)
+}
+
+/// TOR-04-5XAwmFI: a headless sweep's cases land in the named project's own Run History file
+/// (`run_control::history::history_file_for_project` — exactly the file the GUI reads), each
+/// with its own start time, case directory, and log, marked Headless.
+pub fn record_headless_history(
+    sweep: &run_control::sweep::SweepFile,
+    sweep_stem: &str,
     script_name: &str,
     cases: &[run_control::sweep::CaseOutcome],
-) {
-    let Some(base_case_name) = base_case.file_name().and_then(|n| n.to_str()) else {
-        return;
+) -> std::io::Result<()> {
+    use run_control::history::{
+        history_file_for_project, RunHistory, RunRecord, RunSource, RunStatusRecord,
     };
-    let history_path = base_case
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(format!("{base_case_name}.runs.json"));
-
-    let mut history = run_control::history::RunHistory::load(&history_path).unwrap_or_default();
-    let started_at = change_history::now_rfc3339();
+    let history_path = history_file_for_project(&sweep.project_dir, &sweep.project_name);
+    let mut history = match RunHistory::load(&history_path) {
+        Ok(history) => history,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RunHistory::default(),
+        Err(e) => return Err(e),
+    };
     for case in cases {
-        let id = case
-            .dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("case")
-            .to_string();
-        history.push(run_control::history::RunRecord {
-            id,
-            started_at: started_at.clone(),
+        let started_at = rfc3339(case.started_at);
+        let started_secs = case
+            .started_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        history.push(RunRecord {
+            // Unique across repeated sweeps of the same script.
+            id: format!("{sweep_stem}-{}-{started_secs}", case_name(&case.dir)),
+            started_at,
             status: if case.failed {
-                run_control::history::RunStatusRecord::Failed
+                RunStatusRecord::Failed
             } else if case.converged {
-                run_control::history::RunStatusRecord::Converged
+                RunStatusRecord::Converged
             } else {
-                run_control::history::RunStatusRecord::Finished
+                RunStatusRecord::Finished
             },
-            source: run_control::history::RunSource::Headless(script_name.to_string()),
+            source: RunSource::Headless(script_name.to_string()),
             log_path: case.log_path.clone(),
             locked: false,
+            case_dir: Some(case.dir.clone()),
         });
     }
-    let _ = history.save(&history_path);
+    history.save(&history_path)
 }
 
 /// Parses argv, handling `--version`/`--help` via clap's own exit (stdout, code 0), and

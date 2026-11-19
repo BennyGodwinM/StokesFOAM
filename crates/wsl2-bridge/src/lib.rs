@@ -174,7 +174,45 @@ pub const DEFAULT_OPENFOAM_BASHRC: &str = "/usr/lib/openfoam/openfoam2406/etc/ba
 /// The positional parameters are cleared (`set --`) before `.` sources the environment file,
 /// because OpenFOAM's `etc/bashrc` interprets any arguments it is sourced with as settings
 /// overrides.
-pub const OPENFOAM_ENV_SCRIPT: &str = r#"__sf_env="$1"; shift; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution. Open Settings > OpenFOAM to choose the OpenFOAM installation." >&2; exit 127; fi; . "$__sf_env"; exec "${__sf_argv[@]}""#;
+///
+/// TOR-04-J9U9MFT: just before `exec`, the script prints `__STOKESFOAM_PID__ <pid>` to stderr.
+/// `exec` keeps the process id, so `<pid>` is the Linux id of the OpenFOAM program itself (or of
+/// `mpirun`, which forwards SIGTERM to its ranks) — what `Wsl2Bridge::cancel` signals, because
+/// killing `wsl.exe` alone leaves the Linux process running.
+pub const OPENFOAM_ENV_SCRIPT: &str = r#"__sf_env="$1"; shift; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution. Open Settings > OpenFOAM to choose the OpenFOAM installation." >&2; exit 127; fi; . "$__sf_env"; printf '%s %s\n' __STOKESFOAM_PID__ "$$" >&2; exec "${__sf_argv[@]}""#;
+
+/// The marker `OPENFOAM_ENV_SCRIPT` prints, followed by the Linux process id, before `exec`.
+pub const PID_MARKER: &str = "__STOKESFOAM_PID__";
+
+/// `wsl.exe`'s own exit code when it could not run anything in the distribution at all (no
+/// such distribution, the WSL service stopped, the VM shut down) — `0xFFFFFFFF`, which
+/// `ExitStatus::code` reports as -1. A program that ran and failed exits with its own code.
+pub const WSL_UNREACHABLE_EXIT_CODE: i32 = -1;
+
+/// The Linux process id in a `PID_MARKER` line, or `None` for any other line. Only a plain
+/// decimal number above 1 is accepted, so nothing else can ever reach `kill_process_argv`.
+pub fn parse_pid_marker(line: &str) -> Option<u32> {
+    let rest = line.trim().strip_prefix(PID_MARKER)?.strip_prefix(' ')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok().filter(|pid| *pid > 1)
+}
+
+/// TOR-04-J9U9MFT: the exact argv (after `wsl.exe`) that sends SIGTERM to Linux process `pid`
+/// in `distribution`: `-d <distribution> --exec kill -TERM -- <pid>`. The id is a number, so
+/// the argument list carries no user text; `--exec` runs `kill` directly with no shell.
+pub fn kill_process_argv(distribution: &str, pid: u32) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "kill".to_string(),
+        "-TERM".to_string(),
+        "--".to_string(),
+        pid.to_string(),
+    ]
+}
 
 /// `$0` for the wrapper script (bash uses it in its own error messages).
 pub const OPENFOAM_ENV_SCRIPT_NAME: &str = "stokesfoam-openfoam";
@@ -211,6 +249,11 @@ pub struct Wsl2Bridge {
     child: Option<Child>,
     output: Arc<Mutex<VecDeque<String>>>,
     openfoam_bashrc: String,
+    /// The distribution the current process runs in (for `cancel`'s kill and `try_wait`'s
+    /// unreachable error).
+    distribution: String,
+    /// The Linux id of the current program, once the wrapper script has reported it.
+    linux_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl Wsl2Bridge {
@@ -219,6 +262,8 @@ impl Wsl2Bridge {
             child: None,
             output: Arc::new(Mutex::new(VecDeque::new())),
             openfoam_bashrc: DEFAULT_OPENFOAM_BASHRC.to_string(),
+            distribution: String::new(),
+            linux_pid: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -250,9 +295,20 @@ impl Backend for Wsl2Bridge {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                // No `wsl.exe` at all: WSL is not installed or not on PATH.
+                BackendError::Unreachable {
+                    distribution: distribution.to_string(),
+                }
+            } else {
+                BackendError::ProcessError(e.to_string())
+            }
+        })?;
+        self.distribution = distribution.to_string();
+        // A fresh cell per process: a late reader thread of the previous program can never
+        // report its id as this one's.
+        self.linux_pid = Arc::new(Mutex::new(None));
 
         // Reading stdout/stderr on their own threads into a shared buffer is what lets
         // `poll_output` be non-blocking — without it, the UI thread would stall waiting on the
@@ -271,9 +327,15 @@ impl Backend for Wsl2Bridge {
         .flatten()
         {
             let output = Arc::clone(&self.output);
+            let linux_pid = Arc::clone(&self.linux_pid);
             std::thread::spawn(move || {
                 let reader = BufReader::new(pipe_reader);
                 for line in reader.lines().map_while(Result::ok) {
+                    // The wrapper's pid line is plumbing, not solver output.
+                    if let Some(pid) = parse_pid_marker(&line) {
+                        *linux_pid.lock().unwrap() = Some(pid);
+                        continue;
+                    }
                     output.lock().unwrap().push_back(line);
                 }
             });
@@ -291,19 +353,53 @@ impl Backend for Wsl2Bridge {
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
         let child = self.child.as_mut()?;
         match child.try_wait() {
+            // TOR-04-g5MAzhl: `wsl.exe` itself failing (not the program it ran) means the
+            // distribution could no longer be reached.
+            Ok(Some(status)) if status.code() == Some(WSL_UNREACHABLE_EXIT_CODE) => {
+                Some(Err(BackendError::Unreachable {
+                    distribution: self.distribution.clone(),
+                }))
+            }
             Ok(Some(status)) => Some(Ok(status.code().unwrap_or(-1))),
             Ok(None) => None,
             Err(e) => Some(Err(BackendError::ProcessError(e.to_string()))),
         }
     }
 
+    /// TOR-04-J9U9MFT: killing `wsl.exe` alone leaves the Linux program running inside the
+    /// distribution, so the program itself is sent SIGTERM first (by the id the wrapper script
+    /// reported — see `OPENFOAM_ENV_SCRIPT`), through its own `wsl.exe --exec kill` argument
+    /// list. That kill is reaped on a background thread so the UI thread never waits on it.
     fn cancel(&mut self) -> Result<(), BackendError> {
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
-        child
+        let pid = *self.linux_pid.lock().unwrap();
+        let mut kill_error = None;
+        if let Some(pid) = pid {
+            let mut kill = Command::new("wsl.exe");
+            for a in kill_process_argv(&self.distribution, pid) {
+                kill.arg(a);
+            }
+            kill.stdout(Stdio::null()).stderr(Stdio::null());
+            match kill.spawn() {
+                Ok(mut kill_child) => {
+                    std::thread::spawn(move || {
+                        let _ = kill_child.wait();
+                    });
+                }
+                Err(e) => kill_error = Some(e.to_string()),
+            }
+        }
+        let wsl_result = child
             .kill()
-            .map_err(|e| BackendError::ProcessError(e.to_string()))
+            .map_err(|e| BackendError::ProcessError(e.to_string()));
+        match kill_error {
+            Some(e) => Err(BackendError::ProcessError(format!(
+                "could not signal the solver inside the WSL2 distribution: {e}"
+            ))),
+            None => wsl_result,
+        }
     }
 }
 
@@ -436,10 +532,37 @@ mod tests {
                 "user value {user_value:?} must not be inside the script"
             );
         }
+        // TOR-04-J9U9MFT: the script reports its own pid (which `exec` keeps) right before
+        // exec, as a fixed literal marker.
+        assert!(OPENFOAM_ENV_SCRIPT
+            .contains(r#"printf '%s %s\n' __STOKESFOAM_PID__ "$$" >&2; exec "${__sf_argv[@]}""#));
         // The environment is sourced with cleared positional parameters, then the saved argv
         // is exec'd verbatim.
         assert!(OPENFOAM_ENV_SCRIPT.contains("set --;"));
         assert!(OPENFOAM_ENV_SCRIPT.contains(r#"exec "${__sf_argv[@]}""#));
+    }
+
+    /// TOR-04-J9U9MFT: Stop signals the Linux solver process itself — `kill -TERM -- <pid>`
+    /// inside the named distribution, as an argument list with no shell.
+    #[test]
+    fn test_kill_process_argv_signals_the_linux_pid_without_a_shell() {
+        assert_eq!(
+            kill_process_argv("Ubuntu", 4242),
+            vec!["-d", "Ubuntu", "--exec", "kill", "-TERM", "--", "4242"]
+        );
+    }
+
+    /// TOR-04-J9U9MFT: only a plain decimal pid on a marker line is accepted — anything else
+    /// (solver output, a crafted line) never becomes a kill target.
+    #[test]
+    fn test_parse_pid_marker_accepts_only_a_plain_pid() {
+        assert_eq!(parse_pid_marker("__STOKESFOAM_PID__ 4242"), Some(4242));
+        assert_eq!(parse_pid_marker("  __STOKESFOAM_PID__ 17\r"), Some(17));
+        assert_eq!(parse_pid_marker("__STOKESFOAM_PID__ -1"), None);
+        assert_eq!(parse_pid_marker("__STOKESFOAM_PID__ 1"), None, "never init");
+        assert_eq!(parse_pid_marker("__STOKESFOAM_PID__ 12; rm -rf ~"), None);
+        assert_eq!(parse_pid_marker("__STOKESFOAM_PID__"), None);
+        assert_eq!(parse_pid_marker("Time = 1"), None);
     }
 
     /// TOR-04-RGQuJRC: the literal example the TOR names — 8 physical cores defaults to 7.

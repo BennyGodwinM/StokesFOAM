@@ -42,6 +42,18 @@ impl ErrorBanner {
         )
     }
 
+    /// TOR-04-g5MAzhl: a solver that ran and exited non-zero (a crash, a divergence, a bad
+    /// dictionary) is named as exactly that — never as a lost WSL2 distribution — and points
+    /// at the run's own solver log for the reason.
+    pub fn solver_crashed(program: &str, code: i32) -> Self {
+        Self::new(
+            format!("The solver process stopped unexpectedly: {program} exited with code {code}."),
+            "Click this run's row in Run History to open its solver log and see why, then click \
+             Retry.",
+            "Retry",
+        )
+    }
+
     /// The single-sentence form shown on screen: problem, then the next action.
     pub fn display_text(&self) -> String {
         format!("{} {}", self.problem, self.next_action)

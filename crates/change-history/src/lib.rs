@@ -128,7 +128,12 @@ impl ChangeEntry {
 /// civil-from-days algorithm (Howard Hinnant's `chrono`-style `civil_from_days`), which is
 /// correct for any date this application will ever log.
 pub fn now_rfc3339() -> String {
-    let secs = std::time::SystemTime::now()
+    rfc3339_from_system_time(std::time::SystemTime::now())
+}
+
+/// `time` as an RFC 3339 (UTC) timestamp, in the same format as `now_rfc3339`.
+pub fn rfc3339_from_system_time(time: std::time::SystemTime) -> String {
+    let secs = time
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();

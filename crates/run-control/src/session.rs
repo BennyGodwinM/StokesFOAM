@@ -6,9 +6,13 @@
 //! `simpleFoam -parallel` (via `mpirun`) → `reconstructPar`, each its own polled stage — so a
 //! `num_cores` of 1 is the exact single-process path this module always had, with no new stage
 //! machinery in its way.
+//!
+//! The case folder reaches every program as its WSL2 path (`/mnt/<drive>/...`, via
+//! `wsl2_bridge::windows_to_wsl_path`), always as its own argument — never a raw Windows path,
+//! and never inside a shell string.
 
 use crate::convergence::{self, ConvergenceCriterion};
-use crate::force_coeffs::{self, ForceCoeffSample};
+use crate::force_coeffs::{ForceCoeffSample, ForceCoeffsTail, TailUpdate};
 use crate::residual::{is_converged, ResidualAccumulator, ResidualSample};
 use std::path::{Path, PathBuf};
 use wsl2_bridge::{Backend, BackendError};
@@ -24,13 +28,49 @@ pub enum RunStatus {
     Stopped,
 }
 
+/// TOR-04-g5MAzhl: why a run stopped unexpectedly — each cause is shown under its own name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunFailure {
+    /// The WSL2 distribution hosting the run could no longer be reached (`wsl.exe` itself
+    /// failed, or waiting on it failed) — not the solver's own doing.
+    Unreachable { distribution: String },
+    /// An OpenFOAM program ran and exited with a non-zero code (a solver crash, a divergence,
+    /// a bad dictionary) — its log says why.
+    ProgramExited { program: String, code: i32 },
+    /// A later stage could not even be started (problem text from the backend).
+    StartFailed(String),
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunFailure::Unreachable { distribution } => {
+                write!(f, "WSL2 distribution '{distribution}' became unreachable")
+            }
+            RunFailure::ProgramExited { program, code } => {
+                write!(f, "{program} exited with code {code}")
+            }
+            RunFailure::StartFailed(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl RunFailure {
+    fn from_start_error(error: BackendError) -> Self {
+        match error {
+            BackendError::Unreachable { distribution } => RunFailure::Unreachable { distribution },
+            BackendError::ProcessError(message) => RunFailure::StartFailed(message),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RunEvent {
     /// New residual samples arrived; nothing else changed.
     Progress,
     Converged,
     FinishedNotConverged,
-    Failed(String),
+    Failed(RunFailure),
     NoChange,
 }
 
@@ -54,13 +94,57 @@ pub struct RunSession {
     accumulator: ResidualAccumulator,
     samples: Vec<ResidualSample>,
     force_coeff_samples: Vec<ForceCoeffSample>,
+    force_coeffs_tail: ForceCoeffsTail,
     log_text: String,
     pub status: RunStatus,
+    /// TOR-04-g5MAzhl: why the run failed, once it has.
+    pub failure: Option<RunFailure>,
     /// TOR-04-vLvHbD1: the monitored-quantity convergence criterion, if the user set one. Set
     /// directly after `start()` returns, before the first `poll()`.
     pub convergence_criterion: Option<ConvergenceCriterion>,
     /// The name of the criterion that triggered a monitored-quantity convergence, once one has.
     pub converged_criterion_name: Option<String>,
+}
+
+/// TOR-04-J9U9MFT: makes `case_dir/system/controlDict` restart from the last written time
+/// directory — its top-level `startFrom` entry becomes `latestTime` (added if missing). Nothing
+/// else in the file changes. A case with no `controlDict` cannot be resumed and says so.
+pub fn ensure_resumable(case_dir: &Path) -> Result<(), String> {
+    let path = case_dir.join("system/controlDict");
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "the case's system/controlDict could not be read ({e}), so the run cannot be \
+             resumed. Write the case again from Case Setup, then click Run."
+        )
+    })?;
+    let mut found = false;
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.split_inclusive('\n') {
+        let is_start_from = line
+            .strip_prefix("startFrom")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace()));
+        if is_start_from {
+            found = true;
+            out.push_str("startFrom       latestTime;\n");
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !found {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("startFrom       latestTime;\n");
+    }
+    if out != text {
+        std::fs::write(&path, out).map_err(|e| {
+            format!(
+                "the case's system/controlDict could not be updated to resume ({e}). Check \
+                 the project folder is writable, then click Resume."
+            )
+        })?;
+    }
+    Ok(())
 }
 
 impl RunSession {
@@ -80,17 +164,25 @@ impl RunSession {
         let num_cores = num_cores.max(1);
         // Defense in depth (shared with `meshing::runner` via `wsl2_bridge`): a case path
         // carrying shell metacharacters is refused before anything starts.
-        let case_dir_arg = case_dir.to_string_lossy().into_owned();
-        if wsl2_bridge::contains_shell_metacharacters(&case_dir_arg) {
+        let raw = case_dir.to_string_lossy();
+        if wsl2_bridge::contains_shell_metacharacters(&raw) {
             return Err(BackendError::ProcessError(format!(
-                "case path '{case_dir_arg}' contains characters that are not safe to pass to the \
-                 WSL2 distribution; rename the project folder and try again."
+                "case path '{raw}' contains characters that are not safe to pass to the WSL2 \
+                 distribution; rename the project folder and try again."
             )));
         }
+        // The solver runs inside WSL2, which sees the case at its `/mnt/<drive>/...` path.
+        let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
+            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
 
         let stage = if num_cores > 1 {
             case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores).map_err(
-                |e| BackendError::ProcessError(format!("could not write decomposeParDict: {e}")),
+                |e| {
+                    BackendError::ProcessError(format!(
+                        "could not write system/decomposeParDict ({e}). Check the project \
+                         folder is writable, then try again."
+                    ))
+                },
             )?;
             backend.start(
                 distribution,
@@ -117,29 +209,30 @@ impl RunSession {
             accumulator: ResidualAccumulator::default(),
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
+            force_coeffs_tail: ForceCoeffsTail::default(),
             log_text: String::new(),
             status: RunStatus::Running,
+            failure: None,
             convergence_criterion: None,
             converged_criterion_name: None,
         })
     }
 
-    /// Re-reads the forceCoeffs output file (if any) and returns `true` if a new sample arrived
-    /// since the last check. TOR-04-PAzJ5Rl: this is the whole "tail" — the file is small enough
-    /// that re-reading it in full each poll is simpler than a byte-offset tail, and is still well
-    /// under the TOR's 1-second-per-iteration bound.
+    /// Reads whatever the forceCoeffs output file gained since the last poll (an incremental
+    /// tail from a saved byte offset — see `ForceCoeffsTail`) and returns `true` if a new
+    /// sample arrived. TOR-04-PAzJ5Rl.
     fn poll_force_coeffs(&mut self) -> bool {
-        let Some(path) = force_coeffs::find_force_coeffs_file(&self.case_dir) else {
-            return false;
-        };
-        let Some(samples) = force_coeffs::read_force_coeffs_samples(&path) else {
-            return false;
-        };
-        if samples.len() != self.force_coeff_samples.len() {
-            self.force_coeff_samples = samples;
-            return true;
+        match self.force_coeffs_tail.poll(&self.case_dir) {
+            TailUpdate::Appended(samples) => {
+                let arrived = !samples.is_empty();
+                self.force_coeff_samples.extend(samples);
+                arrived
+            }
+            TailUpdate::Reset(samples) => {
+                self.force_coeff_samples = samples;
+                true
+            }
         }
-        false
     }
 
     /// TOR-04-vLvHbD1: checks the monitored-quantity convergence criterion, if one is set, and
@@ -156,12 +249,10 @@ impl RunSession {
             .map(|s| criterion.quantity.value(s))
             .collect();
         if convergence::is_converged(&values, &criterion) {
-            // TOR-04-vLvHbD1: "stop it with a final write" — `cancel` sends the process a kill,
-            // but the case's `controlDict` (`writeControl timeStep; writeInterval 1;`, written
-            // by `meshing::case_writer`) already checkpoints every iteration to disk, so no
-            // explicit extra "final write" step is needed for the run to stay resumable from its
-            // last written time directory — the same property `cancel`'s own doc comment below
-            // already relies on for TOR-04-J9U9MFT.
+            // TOR-04-vLvHbD1: "stop it with a final write" — `cancel` stops the process, and the
+            // case's `controlDict` (`writeControl timeStep; writeInterval 1;`, written by
+            // `meshing::case_writer`) already checkpoints every iteration to disk, so the run
+            // stays resumable from its last written time directory.
             let _ = self.backend.cancel();
             self.status = RunStatus::Converged;
             self.converged_criterion_name = Some(criterion.quantity.label().to_string());
@@ -189,11 +280,30 @@ impl RunSession {
         }
     }
 
-    fn poll_decomposing(&mut self) -> RunEvent {
+    /// Marks the run Failed with `failure` and returns the matching event.
+    fn fail(&mut self, failure: RunFailure) -> RunEvent {
+        self.status = RunStatus::Failed;
+        self.failure = Some(failure.clone());
+        RunEvent::Failed(failure)
+    }
+
+    /// TOR-04-g5MAzhl: waiting on the process failing (or `wsl.exe` itself failing, which the
+    /// bridge reports as `Unreachable`) means the distribution was lost — never the solver's
+    /// own exit.
+    fn unreachable(&mut self) -> RunEvent {
+        let distribution = self.distribution.clone();
+        self.fail(RunFailure::Unreachable { distribution })
+    }
+
+    fn drain_output_into_log(&mut self) {
         for line in self.backend.poll_output() {
             self.log_text.push_str(&line);
             self.log_text.push('\n');
         }
+    }
+
+    fn poll_decomposing(&mut self) -> RunEvent {
+        self.drain_output_into_log();
         match self.backend.try_wait() {
             Some(Ok(0)) => {
                 let case_dir_arg = self.case_dir_arg.clone();
@@ -218,29 +328,20 @@ impl RunSession {
                         self.stage = Stage::Solving;
                         RunEvent::Progress
                     }
-                    Err(e) => {
-                        self.status = RunStatus::Failed;
-                        RunEvent::Failed(format!("{e:?}"))
-                    }
+                    Err(e) => self.fail(RunFailure::from_start_error(e)),
                 }
             }
-            Some(Ok(code)) => {
-                self.status = RunStatus::Failed;
-                RunEvent::Failed(format!("decomposePar exited with code {code}"))
-            }
-            Some(Err(e)) => {
-                self.status = RunStatus::Failed;
-                RunEvent::Failed(format!("{e:?}"))
-            }
+            Some(Ok(code)) => self.fail(RunFailure::ProgramExited {
+                program: "decomposePar".to_string(),
+                code,
+            }),
+            Some(Err(_)) => self.unreachable(),
             None => RunEvent::NoChange,
         }
     }
 
     fn poll_reconstructing(&mut self) -> RunEvent {
-        for line in self.backend.poll_output() {
-            self.log_text.push_str(&line);
-            self.log_text.push('\n');
-        }
+        self.drain_output_into_log();
         match self.backend.try_wait() {
             Some(Ok(0)) => {
                 self.finish_after_solve();
@@ -249,14 +350,11 @@ impl RunSession {
                     _ => RunEvent::FinishedNotConverged,
                 }
             }
-            Some(Ok(code)) => {
-                self.status = RunStatus::Failed;
-                RunEvent::Failed(format!("reconstructPar exited with code {code}"))
-            }
-            Some(Err(e)) => {
-                self.status = RunStatus::Failed;
-                RunEvent::Failed(format!("{e:?}"))
-            }
+            Some(Ok(code)) => self.fail(RunFailure::ProgramExited {
+                program: "reconstructPar".to_string(),
+                code,
+            }),
+            Some(Err(_)) => self.unreachable(),
             None => RunEvent::NoChange,
         }
     }
@@ -283,8 +381,10 @@ impl RunSession {
                     self.samples.push(last);
                 }
                 if code != 0 {
-                    self.status = RunStatus::Failed;
-                    return RunEvent::Failed(format!("solver exited with code {code}"));
+                    return self.fail(RunFailure::ProgramExited {
+                        program: "simpleFoam".to_string(),
+                        code,
+                    });
                 }
                 if self.num_cores > 1 {
                     let case_dir_arg = self.case_dir_arg.clone();
@@ -298,10 +398,7 @@ impl RunSession {
                             self.stage = Stage::Reconstructing;
                             RunEvent::Progress
                         }
-                        Err(e) => {
-                            self.status = RunStatus::Failed;
-                            RunEvent::Failed(format!("{e:?}"))
-                        }
+                        Err(e) => self.fail(RunFailure::from_start_error(e)),
                     }
                 } else {
                     self.finish_after_solve();
@@ -311,10 +408,7 @@ impl RunSession {
                     }
                 }
             }
-            Some(Err(e)) => {
-                self.status = RunStatus::Failed;
-                RunEvent::Failed(format!("{e:?}"))
-            }
+            Some(Err(_)) => self.unreachable(),
             None if progressed => RunEvent::Progress,
             None => RunEvent::NoChange,
         }
@@ -335,12 +429,32 @@ impl RunSession {
         }
     }
 
-    /// TOR-04-J9U9MFT: stops the backend process. Touches nothing in the case directory — the
-    /// time directories `simpleFoam` already wrote stay on disk, so a later `startFrom
-    /// latestTime` (already written by `meshing::case_writer`) resumes from them.
-    pub fn cancel(&mut self) {
-        let _ = self.backend.cancel();
+    /// TOR-04-J9U9MFT: stops the solver process (on the real backend, the Linux process inside
+    /// the distribution — see `Wsl2Bridge::cancel`) and leaves the case resumable: the time
+    /// directories already written stay on disk, and `system/controlDict` is made to start
+    /// from `latestTime` (`ensure_resumable`). The run is Stopped either way; an `Err` names
+    /// what could not be done and the next action.
+    pub fn cancel(&mut self) -> Result<(), String> {
+        let cancel_result = self.backend.cancel();
         self.status = RunStatus::Stopped;
+        cancel_result.map_err(|e| {
+            let detail = match e {
+                BackendError::Unreachable { distribution } => {
+                    format!("WSL2 distribution '{distribution}' could not be reached")
+                }
+                BackendError::ProcessError(message) => message,
+            };
+            format!(
+                "the solver could not be stopped cleanly ({detail}). Run 'wsl --shutdown' in \
+                 a terminal to end it, then click Resume."
+            )
+        })?;
+        ensure_resumable(&self.case_dir)
+    }
+
+    /// The case directory this run solves.
+    pub fn case_dir(&self) -> &Path {
+        &self.case_dir
     }
 
     pub fn samples(&self) -> &[ResidualSample] {
@@ -379,13 +493,8 @@ mod tests {
                 Vec::new(), // trailing empty batch so the 3rd poll above doesn't also see the exit
             ])
             .with_exit_code(0);
-        let mut session = RunSession::start(
-            "Ubuntu",
-            std::path::Path::new("/tmp/case"),
-            Box::new(backend),
-            1,
-        )
-        .expect("stub backend should start");
+        let mut session = RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1)
+            .expect("stub backend should start");
 
         let e1 = session.poll();
         assert_eq!(e1, RunEvent::Progress);
@@ -400,29 +509,103 @@ mod tests {
         assert_eq!(session.samples().len(), 2, "Time=3 finalized iteration 2");
     }
 
-    /// TOR-04-J9U9MFT: cancelling calls the backend's cancel and marks the run Stopped
-    /// immediately, without touching the case directory.
+    /// TOR-04-J9U9MFT: cancelling stops the backend process and marks the run Stopped, keeps
+    /// the written time directories, and makes `controlDict` restart from `latestTime` (only its
+    /// `startFrom` line changes).
     #[test]
-    fn test_cancel_stops_backend_without_touching_case_directory_contents() {
-        let dir = std::env::temp_dir().join(format!(
-            "stokesfoam-run-control-test-{}",
-            std::process::id()
-        ));
+    fn test_cancel_stops_process_keeps_time_dirs_and_makes_case_resumable() {
+        let dir = unique_dir("cancel");
         std::fs::create_dir_all(dir.join("100")).unwrap();
+        std::fs::create_dir_all(dir.join("system")).unwrap();
         std::fs::write(dir.join("100/U"), b"fake time directory").unwrap();
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "application     simpleFoam;\nstartFrom       startTime;\nendTime         1000;\n",
+        )
+        .unwrap();
 
-        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        let backend = StubBackend::new().with_keeps_running();
+        let running = backend.running_flag();
         let mut session = RunSession::start("Ubuntu", &dir, Box::new(backend), 1)
             .expect("stub backend should start");
+        assert!(running.load(std::sync::atomic::Ordering::SeqCst));
 
-        session.cancel();
+        assert_eq!(session.cancel(), Ok(()));
         assert_eq!(session.status, RunStatus::Stopped);
+        assert!(!running.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
             dir.join("100/U").exists(),
             "cancel must not touch the case directory's time directories"
         );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("system/controlDict")).unwrap(),
+            "application     simpleFoam;\nstartFrom       latestTime;\nendTime         1000;\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-J9U9MFT: a case with no `controlDict` cannot be made resumable, and says so with
+    /// the next action rather than silently claiming success.
+    #[test]
+    fn test_ensure_resumable_names_a_missing_control_dict() {
+        let dir = unique_dir("no-control-dict");
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = ensure_resumable(&dir).unwrap_err();
+        assert!(
+            err.contains("system/controlDict could not be read"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Write the case again from Case Setup"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 10 (security baseline / WSL2 paths): the solver gets the case's `/mnt/<drive>/...`
+    /// WSL2 path as its own `-case` argument — never the raw Windows path.
+    #[test]
+    fn test_start_passes_the_wsl_path_of_the_case() {
+        let dir = unique_dir("wsl-path");
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
+        let backend = StubBackend::new().with_keeps_running();
+        let session = RunSession::start("Ubuntu", &dir, Box::new(backend), 1).unwrap();
+        assert_eq!(session.case_dir_arg, expected);
+        assert!(expected.starts_with("/mnt/"));
+        assert!(!expected.contains('\\'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-g5MAzhl: losing the distribution mid-run is reported as `Unreachable`, while a
+    /// solver that ran and exited non-zero is reported as its own named crash.
+    #[test]
+    fn test_mid_run_unreachable_and_solver_crash_are_distinct_failures() {
+        let backend = StubBackend::new()
+            .with_output_per_poll(vec![lines("Time = 1")])
+            .with_unreachable_after_output();
+        let mut session =
+            RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1).unwrap();
+        assert_eq!(
+            session.poll(),
+            RunEvent::Failed(RunFailure::Unreachable {
+                distribution: "Ubuntu".to_string()
+            })
+        );
+
+        let backend = StubBackend::new()
+            .with_output_per_poll(vec![lines("Time = 1")])
+            .with_exit_code(139);
+        let mut session =
+            RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1).unwrap();
+        assert_eq!(
+            session.poll(),
+            RunEvent::Failed(RunFailure::ProgramExited {
+                program: "simpleFoam".to_string(),
+                code: 139
+            })
+        );
     }
 
     /// TOR-04-TOXhzlQ: once residuals cross the written `fvSolution` criteria on a successful
@@ -438,13 +621,8 @@ smoothSolver:  Solving for Uz, Initial residual = 0.5, Final residual = 0.00005,
 GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterations 5",
             )])
             .with_exit_code(0);
-        let mut session = RunSession::start(
-            "Ubuntu",
-            std::path::Path::new("/tmp/case"),
-            Box::new(backend),
-            1,
-        )
-        .expect("stub backend should start");
+        let mut session = RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1)
+            .expect("stub backend should start");
 
         // The single batch both delivers the converging residuals and empties the backend's
         // queue, so this one `poll` call both parses them and detects the exit.
@@ -458,12 +636,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     #[test]
     fn test_unreachable_backend_fails_to_start() {
         let backend = StubBackend::forced_unreachable("Ubuntu");
-        let result = RunSession::start(
-            "Ubuntu",
-            std::path::Path::new("/tmp/case"),
-            Box::new(backend),
-            1,
-        );
+        let result = RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1);
         assert_eq!(
             result.err(),
             Some(BackendError::Unreachable {
@@ -635,7 +808,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let mut session =
             RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
         session.convergence_criterion = Some(ConvergenceCriterion {
-            quantity: force_coeffs::MonitoredQuantity::Cd,
+            quantity: crate::force_coeffs::MonitoredQuantity::Cd,
             tolerance_percent: 0.1,
             window: 100,
         });

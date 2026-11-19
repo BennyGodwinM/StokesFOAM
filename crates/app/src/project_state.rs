@@ -90,7 +90,7 @@ impl HistoryFiles {
 
 /// `<name>.runs.json` — the Run History file for project `name`.
 pub fn run_history_file_name(name: &str) -> String {
-    format!("{name}.runs.json")
+    run_control::history::history_file_name(name)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

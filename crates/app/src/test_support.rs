@@ -64,6 +64,12 @@ mod tests {
             assert!(switches.fault);
             assert_eq!(switches.latency_ms, 250);
         }
+        // Release builds ignore the switches entirely.
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(!switches.fault);
+            assert_eq!(switches.latency_ms, 0);
+        }
         std::env::remove_var("STOKESFOAM_TEST_FAULT");
         std::env::remove_var("STOKESFOAM_TEST_LATENCY_MS");
     }

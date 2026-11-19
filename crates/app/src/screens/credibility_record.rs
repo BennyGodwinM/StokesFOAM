@@ -316,6 +316,7 @@ pub(crate) mod tests {
             source: RunSource::Interactive,
             log_path: None,
             locked: false,
+            case_dir: None,
         }
     }
 
