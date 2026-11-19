@@ -236,6 +236,29 @@ fn contains_shell_metacharacters(s: &str) -> bool {
     s.contains([';', '&', '|', '$', '`', '"', '\'', '<', '>', '\n'])
 }
 
+/// The three case directories a study in `study_dir` uses, coarse → fine. Known before any
+/// file is copied, so a study can be queued (and shown) while its meshes are still being
+/// prepared on a background thread.
+pub fn planned_case_dirs(study_dir: &Path) -> [PathBuf; 3] {
+    [
+        study_dir.join("mesh-0"),
+        study_dir.join("mesh-1"),
+        study_dir.join("mesh-2"),
+    ]
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "the study was cancelled")
+}
+
+fn check(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        Err(cancelled_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// TOR-07-NFsnsuB: copies `original_case` into `study_dir/mesh-0` (as-is, keeping its mesh)
 /// and into `study_dir/mesh-1` / `mesh-2` with `system/blockMeshDict` refined by `ratio` and
 /// `ratio²` and without `constant/polyMesh`, so the two copies must be meshed again. Solver
@@ -245,6 +268,19 @@ pub fn prepare_study(
     study_dir: &Path,
     ratio: RefinementRatio,
 ) -> io::Result<[PathBuf; 3]> {
+    prepare_study_cancellable(original_case, study_dir, ratio, &AtomicBool::new(false))
+}
+
+/// `prepare_study`, checking `cancelled` before every file it copies — copying a large mesh
+/// can take a long time, and the UX Baseline requires anything over 10 s to be cancellable.
+/// A cancel returns an `Interrupted` error ("the study was cancelled").
+pub fn prepare_study_cancellable(
+    original_case: &Path,
+    study_dir: &Path,
+    ratio: RefinementRatio,
+    cancelled: &AtomicBool,
+) -> io::Result<[PathBuf; 3]> {
+    check(cancelled)?;
     if contains_shell_metacharacters(&study_dir.to_string_lossy()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -266,14 +302,10 @@ pub fn prepare_study(
         .collect::<io::Result<_>>()?;
 
     std::fs::create_dir_all(study_dir)?;
-    let dirs = [
-        study_dir.join("mesh-0"),
-        study_dir.join("mesh-1"),
-        study_dir.join("mesh-2"),
-    ];
-    copy_case(original_case, &dirs[0], true)?;
+    let dirs = planned_case_dirs(study_dir);
+    copy_case(original_case, &dirs[0], true, cancelled)?;
     for (dir, text) in dirs[1..].iter().zip(refined) {
-        copy_case(original_case, dir, false)?;
+        copy_case(original_case, dir, false, cancelled)?;
         std::fs::write(dir.join("system").join("blockMeshDict"), text)?;
     }
     Ok(dirs)
@@ -286,9 +318,10 @@ fn is_solver_output_dir(name: &str) -> bool {
         || name.parse::<f64>().map(|t| t != 0.0).unwrap_or(false)
 }
 
-fn copy_case(src: &Path, dst: &Path, keep_mesh: bool) -> io::Result<()> {
+fn copy_case(src: &Path, dst: &Path, keep_mesh: bool, cancelled: &AtomicBool) -> io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
+        check(cancelled)?;
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -297,9 +330,9 @@ fn copy_case(src: &Path, dst: &Path, keep_mesh: bool) -> io::Result<()> {
                 continue;
             }
             if name == "constant" {
-                copy_constant(&entry.path(), &dst.join("constant"), keep_mesh)?;
+                copy_constant(&entry.path(), &dst.join("constant"), keep_mesh, cancelled)?;
             } else {
-                copy_dir_all(&entry.path(), &dst.join(&*name))?;
+                copy_dir_all(&entry.path(), &dst.join(&*name), cancelled)?;
             }
         } else {
             std::fs::copy(entry.path(), dst.join(&*name))?;
@@ -308,16 +341,22 @@ fn copy_case(src: &Path, dst: &Path, keep_mesh: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_constant(src: &Path, dst: &Path, keep_mesh: bool) -> io::Result<()> {
+fn copy_constant(
+    src: &Path,
+    dst: &Path,
+    keep_mesh: bool,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
+        check(cancelled)?;
         let entry = entry?;
         let name = entry.file_name();
         if entry.file_type()?.is_dir() {
             if !keep_mesh && name == "polyMesh" {
                 continue;
             }
-            copy_dir_all(&entry.path(), &dst.join(&name))?;
+            copy_dir_all(&entry.path(), &dst.join(&name), cancelled)?;
         } else {
             std::fs::copy(entry.path(), dst.join(&name))?;
         }
@@ -325,13 +364,14 @@ fn copy_constant(src: &Path, dst: &Path, keep_mesh: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_dir_all(src: &Path, dst: &Path, cancelled: &AtomicBool) -> io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
+        check(cancelled)?;
         let entry = entry?;
         let path = dst.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            copy_dir_all(&entry.path(), &path)?;
+            copy_dir_all(&entry.path(), &path, cancelled)?;
         } else {
             std::fs::copy(entry.path(), path)?;
         }
@@ -347,11 +387,20 @@ pub fn read_cell_count(case_dir: &Path) -> Result<usize, String> {
         .map_err(|_| "has no mesh (constant/polyMesh/owner)".to_string())?;
     let owner = post_processing::poly_mesh::parse_owner_or_neighbour(&text)
         .map_err(|_| "has an unreadable mesh owner file".to_string())?;
-    owner
+    let max = *owner
         .iter()
         .max()
-        .map(|m| m + 1)
-        .ok_or_else(|| "has an empty mesh".to_string())
+        .ok_or_else(|| "has an empty mesh".to_string())?;
+    // Every cell owns at least one face, so a valid mesh never has more cells than faces. A
+    // larger index means a corrupt (or hostile) owner file — rejected rather than trusted,
+    // which also rules out `max + 1` overflowing.
+    if max >= owner.len() {
+        return Err(format!(
+            "has a corrupt mesh owner file (cell index {max} with only {} faces)",
+            owner.len()
+        ));
+    }
+    Ok(max + 1)
 }
 
 fn read_final_values(case_dir: &Path) -> Result<ForceValues, String> {
@@ -846,6 +895,47 @@ pub(crate) mod tests {
         assert!(matches!(study.cases[0].status, CaseStatus::Failed(_)));
         assert_eq!(study.cases[1].status, CaseStatus::Queued);
         assert!(study.results.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// UX Baseline (operations over 10 s are cancellable): a cancel stops the copy with a
+    /// named `Interrupted` error and copies no mesh files, and the planned directories match
+    /// the ones a full preparation produces.
+    #[test]
+    fn test_prepare_study_cancelled_stops_copy_with_named_error() {
+        let root = unique_dir("prep-cancel");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let study_dir = root.join("convergence-study-1");
+
+        let err = prepare_study_cancellable(
+            &base,
+            &study_dir,
+            RefinementRatio::Two,
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(err.to_string(), "the study was cancelled");
+        assert!(!study_dir.join("mesh-0/constant/polyMesh/owner").exists());
+
+        let dirs = prepare_study(&base, &study_dir, RefinementRatio::Two).unwrap();
+        assert_eq!(dirs, planned_case_dirs(&study_dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A corrupt owner file naming a cell index beyond the face count (here `usize::MAX`,
+    /// whose `+ 1` would overflow) is a named error, never a cell count.
+    #[test]
+    fn test_read_cell_count_rejects_out_of_range_owner_index() {
+        let root = unique_dir("owner-corrupt");
+        let dir = root.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("owner"), format!("2\n(\n0\n{}\n)\n", usize::MAX)).unwrap();
+        let err = read_cell_count(&root).unwrap_err();
+        assert!(err.contains("corrupt mesh owner file"), "{err}");
+        write_owner(&root, 5);
+        assert_eq!(read_cell_count(&root), Ok(5));
         let _ = std::fs::remove_dir_all(&root);
     }
 

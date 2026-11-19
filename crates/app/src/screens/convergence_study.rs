@@ -6,8 +6,8 @@
 use crate::screens::run_monitoring::DEFAULT_DISTRIBUTION;
 use crate::widgets::error_banner::ErrorBanner;
 use numerical_trust::study::{
-    prepare_study, run_study, CaseStatus, ConvergenceStudy, OutputQuantity, QuantityResult,
-    RefinementRatio, StudyStore,
+    planned_case_dirs, prepare_study_cancellable, run_study, CaseStatus, ConvergenceStudy,
+    OutputQuantity, QuantityResult, RefinementRatio, StudyStore,
 };
 use numerical_trust::verdict::validate_tolerance;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,12 @@ pub enum StudyPanelState {
 
 /// The Empty state's exact text.
 pub const EMPTY_TEXT: &str = "No convergence study yet for this case.";
+
+/// The Loading state's text while the three case copies are being made.
+pub const PREPARING_TEXT: &str = "Preparing meshes — copying the case for the three-mesh study…";
+
+/// Starts the failure text of a study whose case copies could not be made.
+const PREPARE_FAILURE_PREFIX: &str = "could not prepare the meshes";
 
 /// The stable id scope of the "New Convergence Study…" button (Keyboard & focus baseline).
 pub fn open_button_id() -> egui::Id {
@@ -121,6 +127,12 @@ pub struct ConvergenceStudyPanel {
     /// The study shown in the card — the latest one for this case.
     pub current: Option<ConvergenceStudy>,
     running: Option<RunningStudy>,
+    /// `true` from "Start study" until the background thread reports the three case copies
+    /// are ready — copying a large mesh can take a while, so it never runs on the UI thread.
+    pub preparing: bool,
+    /// The study file could not be written (at study start or end). Shown above the region in
+    /// every state, since the study itself may still be running fine.
+    pub save_error: Option<ErrorBanner>,
     /// The "New Convergence Study…" button's id, captured each frame; focus returns to it when
     /// the form closes.
     open_button: Option<egui::Id>,
@@ -140,6 +152,8 @@ impl Default for ConvergenceStudyPanel {
             form: None,
             current: None,
             running: None,
+            preparing: false,
+            save_error: None,
             open_button: None,
             backend_factory: Arc::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             num_cores: wsl2_bridge::detected_default_core_count(),
@@ -203,9 +217,10 @@ impl ConvergenceStudyPanel {
         self.form = Some(StudyForm::default());
     }
 
-    /// TOR-07-NFsnsuB: validates the form, then generates the two refined case copies, queues
-    /// all three runs, saves the study, and starts working through the queue on a background
-    /// thread. Returns `true` if a study started.
+    /// TOR-07-NFsnsuB: validates the form, queues all three runs, saves the study, and starts
+    /// a background thread that generates the two refined case copies and then works through
+    /// the queue. Returns `true` if a study started. The copy runs off the UI thread (it can be
+    /// slow for a large mesh), so the region enters Loading at once and Cancel works during it.
     pub fn submit_form(&mut self) -> bool {
         let Some(form) = self.form.as_mut() else {
             return false;
@@ -222,30 +237,40 @@ impl ConvergenceStudyPanel {
             .parent()
             .unwrap_or(&self.base_case)
             .join(format!("convergence-study-{id}"));
-        let dirs = match prepare_study(&self.base_case, &study_dir, ratio) {
-            Ok(dirs) => dirs,
-            Err(e) => {
-                self.start_error = Some(ErrorBanner::new(
-                    format!("Could not start the convergence study: {e}."),
-                    "Generate the mesh on the Mesh tab first, then start a new study.",
-                    "Dismiss",
-                ));
-                return false;
-            }
-        };
-        let study = ConvergenceStudy::new(id, &self.base_case, dirs, ratio, quantities, tolerance);
+        let study = ConvergenceStudy::new(
+            id,
+            &self.base_case,
+            planned_case_dirs(&study_dir),
+            ratio,
+            quantities,
+            tolerance,
+        );
         self.store.upsert(study.clone());
-        let _ = self.store.save(&self.project_dir, &self.project_name);
+        self.save_store("started");
         self.current = Some(study.clone());
         self.start_error = None;
+        self.preparing = true;
 
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
         let factory = Arc::clone(&self.backend_factory);
         let num_cores = self.num_cores;
+        let base_case = self.base_case.clone();
         std::thread::spawn(move || {
             let mut study = study;
+            if let Err(e) = prepare_study_cancellable(&base_case, &study_dir, ratio, &thread_cancel)
+            {
+                study.failure = Some(if e.kind() == std::io::ErrorKind::Interrupted {
+                    e.to_string()
+                } else {
+                    format!("{PREPARE_FAILURE_PREFIX}: {e}")
+                });
+                let _ = tx.send(study);
+                return;
+            }
+            // The copies are ready: tells the panel to leave "Preparing meshes…".
+            let _ = tx.send(study.clone());
             let make_backend = move || factory();
             run_study(
                 &mut study,
@@ -271,6 +296,8 @@ impl ConvergenceStudyPanel {
         loop {
             match running.rx.try_recv() {
                 Ok(study) => {
+                    // Any message means preparation is over (copied, failed, or cancelled).
+                    self.preparing = false;
                     finished = !study.is_running();
                     self.current = Some(study);
                 }
@@ -283,17 +310,39 @@ impl ConvergenceStudyPanel {
         }
         if finished {
             self.running = None;
+            self.preparing = false;
             if let Some(study) = self.current.clone() {
                 self.store.upsert(study);
-                if let Err(e) = self.store.save(&self.project_dir, &self.project_name) {
-                    self.start_error = Some(ErrorBanner::new(
-                        format!("The convergence study finished but could not be saved: {e}."),
-                        "Check the project folder is writable.",
-                        "Dismiss",
-                    ));
-                }
+                self.save_store("finished");
             }
         }
+    }
+
+    /// Saves the study file; a failure is shown as a named banner, never ignored. `when` is
+    /// "started" or "finished".
+    fn save_store(&mut self, when: &str) {
+        match self.store.save(&self.project_dir, &self.project_name) {
+            Ok(()) => self.save_error = None,
+            Err(e) => {
+                self.save_error = Some(ErrorBanner::new(
+                    format!("The convergence study {when} but could not be saved: {e}."),
+                    "Check the project folder is writable; the study's results are kept on \
+                     screen until you leave this case.",
+                    "Dismiss",
+                ));
+            }
+        }
+    }
+
+    /// The Loading state's text: preparation first, then per-mesh progress.
+    pub fn loading_text(&self) -> String {
+        if self.preparing {
+            return PREPARING_TEXT.to_string();
+        }
+        self.current
+            .as_ref()
+            .map(Self::progress_text)
+            .unwrap_or_else(|| PREPARING_TEXT.to_string())
     }
 
     /// Stops the running study at its next check (UX Baseline: an operation longer than 10 s
@@ -360,10 +409,15 @@ impl ConvergenceStudyPanel {
             return Some(b);
         }
         let failure = self.current.as_ref()?.failure.clone()?;
+        let next_action = if failure.starts_with(PREPARE_FAILURE_PREFIX) {
+            "Generate the mesh on the Mesh tab first, then start a new study."
+        } else {
+            "Check the case has force coefficients enabled in Case Setup and meshes on the \
+             Mesh tab, then start a new study."
+        };
         Some(ErrorBanner::new(
             format!("Convergence study failed: {failure}."),
-            "Check the case has force coefficients enabled in Case Setup and meshes on the \
-             Mesh tab, then start a new study.",
+            next_action,
             "New Convergence Study…",
         ))
     }
@@ -388,16 +442,23 @@ impl ConvergenceStudyPanel {
             }
         });
 
+        if let Some(banner) = self.save_error.clone() {
+            if banner.ui(ui).clicked() {
+                self.save_error = None;
+            }
+        }
+
         match self.state() {
             StudyPanelState::Empty => {
                 ui.label(EMPTY_TEXT);
             }
             StudyPanelState::Loading => {
+                let text = self.loading_text();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(text);
+                });
                 if let Some(study) = &self.current {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(Self::progress_text(study));
-                    });
                     Self::render_case_table(ui, study);
                 }
                 if ui.button("Cancel study").clicked() {
@@ -670,10 +731,19 @@ pub(crate) mod tests {
         assert_eq!(panel.form.as_ref().unwrap().ratio, RefinementRatio::Sqrt2);
         assert!(panel.submit_form());
 
+        // The region is in Loading straight away — the copies are made on the study thread.
+        assert_eq!(panel.state(), StudyPanelState::Loading);
+        assert_eq!(panel.loading_text(), PREPARING_TEXT);
         let study = panel.current.clone().unwrap();
         assert_eq!(study.ratio, RefinementRatio::Sqrt2);
         assert_eq!(study.cases.len(), 3, "original plus two");
         assert!(study.cases.iter().all(|c| c.status == CaseStatus::Queued));
+
+        wait_until(|| {
+            panel.poll();
+            !panel.preparing
+        });
+        let study = panel.current.clone().unwrap();
         let block = |i: usize| {
             std::fs::read_to_string(study.cases[i].dir.join("system/blockMeshDict")).unwrap()
         };
@@ -830,8 +900,99 @@ pub(crate) mod tests {
         let mut panel = ConvergenceStudyPanel::default();
         panel.open(&root, "proj", &root.join("case"));
         panel.open_form();
-        assert!(!panel.submit_form());
+        assert!(panel.submit_form());
+        wait_until(|| {
+            panel.poll();
+            !panel.is_running()
+        });
         assert_eq!(panel.state(), StudyPanelState::Error);
+        let banner = panel.error_banner().unwrap();
+        assert!(
+            banner.problem.contains("could not prepare the meshes")
+                && banner.problem.contains("system/blockMeshDict"),
+            "{}",
+            banner.problem
+        );
+        assert_eq!(
+            banner.next_action,
+            "Generate the mesh on the Mesh tab first, then start a new study."
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Polls `done` every 10 ms for up to 10 s.
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Progress feedback baseline: Cancel works while the case is still being copied — the
+    /// study ends as cancelled, never left running.
+    #[test]
+    fn test_cancel_during_preparation_ends_study_as_cancelled() {
+        let root = unique_dir("prep-cancel");
+        let base = root.join("case");
+        write_case(&base);
+        let mut panel = ConvergenceStudyPanel {
+            backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            num_cores: 1,
+            ..Default::default()
+        };
+        panel.open(&root, "proj", &base);
+        panel.open_form();
+        assert!(panel.submit_form());
+        assert!(panel.preparing);
+        panel.cancel();
+        wait_until(|| {
+            panel.poll();
+            !panel.is_running()
+        });
+        assert!(!panel.preparing);
+        assert_eq!(
+            panel.current.as_ref().unwrap().failure.as_deref(),
+            Some("the study was cancelled")
+        );
+        assert_eq!(panel.state(), StudyPanelState::Error);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A study file that cannot be written is reported as a named banner (problem plus next
+    /// action), never ignored — and the study itself still starts.
+    #[test]
+    fn test_save_failure_at_study_start_shows_named_banner() {
+        let root = unique_dir("save-fail");
+        let base = root.join("case");
+        write_case(&base);
+        // The "project folder" is a regular file, so nothing can be written inside it.
+        let not_a_dir = root.join("project-is-a-file");
+        std::fs::write(&not_a_dir, "x").unwrap();
+        let mut panel = ConvergenceStudyPanel {
+            backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            num_cores: 1,
+            ..Default::default()
+        };
+        panel.open(&root, "proj", &base);
+        panel.project_dir = not_a_dir;
+        panel.open_form();
+        assert!(panel.submit_form());
+        let banner = panel.save_error.clone().expect("a save-failure banner");
+        assert!(
+            banner
+                .problem
+                .starts_with("The convergence study started but could not be saved"),
+            "{}",
+            banner.problem
+        );
+        assert!(banner.next_action.contains("project folder is writable"));
+        assert_eq!(panel.state(), StudyPanelState::Loading);
+        panel.cancel();
+        wait_until(|| {
+            panel.poll();
+            !panel.is_running()
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 
