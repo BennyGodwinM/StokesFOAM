@@ -904,6 +904,7 @@ fn run_screen_with_one_run(
         log_path: None,
         locked: false,
         case_dir: None,
+        final_iteration: None,
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -2567,6 +2568,7 @@ fn test_run_history_refuses_a_log_outside_the_records_case_folder() {
         log_path: Some(outside),
         locked: false,
         case_dir: Some(case_dir),
+        final_iteration: None,
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -2643,5 +2645,556 @@ fn test_s04_run_history_reachable_at_minimum_window() {
             "{label} clipped"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Post-Processing (S-05) -----------------------------------------------------------------
+
+use crate::screens::post_processing::{
+    fixtures, format_number, ADD_CUT_PLANE_LABEL, CANCEL_LABEL, EMPTY_TEXT, EXPORT_REPORT_LABEL,
+    GO_TO_RUN_LINK, LOADING_TEXT, PICK_CENTRE_LABEL, RETRY_LABEL,
+};
+use post_processing::case_loader::{self, CaseLoadError};
+
+const S05_PROJECT: &str = "Post Study";
+const S05_TAB: &str = "Post-Processing";
+
+/// A project whose case folder is `<dir>/case` (Case Setup solved, so Run & Monitor is
+/// enabled), showing the Geometry tab — Post-Processing not yet opened.
+fn s05_app(label: &str) -> (PathBuf, PathBuf, StokesFoamApp, egui::Context) {
+    let dir = unique_dir(label);
+    let case_dir = dir.join("case");
+    std::fs::create_dir_all(&case_dir).unwrap();
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, S05_PROJECT);
+    app.case_setup.solved = true;
+    app.mesh.case_dir = case_dir.clone();
+    app.active_tab = 0;
+    (dir, case_dir, app, egui::Context::default())
+}
+
+/// The S-05 reference case: the 5 x 2 x 1 grid solved by `rhoSimpleFoam` (p in Pa), with the
+/// affine fields `fixtures::linear_p` / `fixtures::linear_u`.
+fn write_reference_case(case_dir: &Path) {
+    fixtures::write_grid_case(
+        case_dir,
+        "rhoSimpleFoam",
+        fixtures::PASCALS,
+        fixtures::linear_p,
+        fixtures::linear_u,
+    );
+}
+
+/// Records a run of `case_dir` in the project's Run History, as Run & Monitoring does.
+fn record_run(
+    app: &mut StokesFoamApp,
+    case_dir: &Path,
+    status: run_control::history::RunStatusRecord,
+    final_iteration: Option<u32>,
+) {
+    let n = app.run_monitoring.history.records.len();
+    app.run_monitoring
+        .history
+        .push(run_control::history::RunRecord {
+            id: format!("run-{n}"),
+            started_at: "2026-11-18T09:00:00Z".to_string(),
+            status,
+            source: run_control::history::RunSource::Interactive,
+            log_path: None,
+            locked: false,
+            case_dir: Some(case_dir.to_path_buf()),
+            final_iteration,
+        });
+}
+
+/// Clicks the on-screen text `label` in a frame of `size`.
+fn click_text_at(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    size: egui::Vec2,
+    last: &egui::FullOutput,
+    label: &str,
+) -> egui::FullOutput {
+    let pos = rect_of(last, label).center();
+    click_pos(ctx, app, size, pos)
+}
+
+/// The user clicks the "Post-Processing" tab in the workflow bar, then waits for the fields
+/// to finish loading (the spinner), and the screen settles showing `wanted`.
+fn open_s05(ctx: &egui::Context, app: &mut StokesFoamApp, wanted: &[&str]) -> egui::FullOutput {
+    let output = settled_with(ctx, app, TALL_WINDOW, &[S05_TAB]);
+    click_text_at(ctx, app, TALL_WINDOW, &output, S05_TAB);
+    assert_eq!(app.active_tab, 4);
+    app.post_processing.wait_for_load();
+    settled_with(ctx, app, TALL_WINDOW, wanted)
+}
+
+/// The |U| summary line of the reference case, from its analytic cell values.
+fn reference_u_summary() -> String {
+    let mags: Vec<f64> = fixtures::cell_centres()
+        .into_iter()
+        .map(|c| {
+            let u = fixtures::linear_u(c);
+            (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()
+        })
+        .collect();
+    let min = mags.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = mags.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mean = mags.iter().sum::<f64>() / mags.len() as f64;
+    format!(
+        "|U|: min {} · max {} · mean {} m/s",
+        format_number(min),
+        format_number(max),
+        format_number(mean)
+    )
+}
+
+const REFERENCE_P_SUMMARY: &str = "p: min 100.25 · max 101.35 · mean 100.8 Pa";
+/// The reference case's exact values at (2.25, 1.25, 0.5): p = 100 + 0.2x + 0.3y and
+/// U = (1 + 0.1x, 2 - 0.1y, 0).
+const REFERENCE_READOUT: &str =
+    "Point (2.25, 1.25, 0.50) · p = 100.825 Pa · U = (1.225, 1.875, 0) m/s";
+const READOUT_TARGET: [f32; 3] = [2.25, 1.25, 0.5];
+
+/// The user clicks "Add Cut Plane", then clicks the viewport exactly where `target` (a point
+/// on the plane) is drawn through the viewport's own camera. Returns the frame after.
+fn add_cut_plane_and_click(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    last: &egui::FullOutput,
+    target: [f32; 3],
+) -> egui::FullOutput {
+    let output = click_text_at(ctx, app, TALL_WINDOW, last, ADD_CUT_PLANE_LABEL);
+    assert!(
+        painted(&output, "Cut plane: z = 0.5 m"),
+        "{:?}",
+        text_list(&output)
+    );
+    let rect = app
+        .post_processing
+        .viewport_rect
+        .expect("the viewport is drawn");
+    let pos = app
+        .post_viewport
+        .world_to_screen(target, rect)
+        .expect("the target is in front of the camera");
+    assert!(
+        rect.contains(pos),
+        "the target point is drawn inside the viewport"
+    );
+    click_pos(ctx, app, TALL_WINDOW, pos)
+}
+
+/// TOR-05-jOrfkkV — Given a completed OpenFOAM case run from a plain WSL terminal, not
+/// through the application (hand-written OpenFOAM files, no Run History record, no app
+/// metadata), When the user opens that case's project in Post-Processing (S-05), Then the
+/// final time directory's fields are readable and displayed: every field's min / max / mean
+/// with its units, and the case's mesh in the viewport coloured by the pressure field.
+#[test]
+fn test_tor_05_jorfkkv_external_case_fields_are_displayed_on_mesh_and_summary() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-external");
+    write_reference_case(&case_dir);
+    assert!(app.run_monitoring.history.records.is_empty());
+
+    let u_summary = reference_u_summary();
+    let output = open_s05(
+        &ctx,
+        &mut app,
+        &[
+            "Fields at time 1000 (final time directory)",
+            REFERENCE_P_SUMMARY,
+            &u_summary,
+        ],
+    );
+    assert_eq!(
+        app.post_processing.state,
+        PostProcessingScreenState::Populated
+    );
+    for text in [
+        "Run outside StokesFOAM (not in this project's Run History) · final time 1000",
+        "Colour: p from 100.25 (low) to 101.35 (high) Pa",
+        "Case: Post Study, rhoSimpleFoam, 10 cells.",
+    ] {
+        assert!(
+            painted(&output, text),
+            "{text:?} in {:?}",
+            text_list(&output)
+        );
+    }
+    // The case's own boundary surface is in the viewport (each quad face as two triangles),
+    // coloured by p: the lowest-p cell's faces at the low end of the colour map, the
+    // highest's at the high end.
+    assert_eq!(
+        app.post_viewport.triangle_count(),
+        fixtures::BOUNDARY_FACES * 2
+    );
+    let colours: Vec<[f32; 3]> = (0..app.post_viewport.triangle_count())
+        .filter_map(|i| app.post_viewport.triangle_color(i))
+        .collect();
+    assert!(colours.contains(&theme::colormap(0.0)));
+    assert!(colours.contains(&theme::colormap(1.0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-05-z7SkUGs — Given a converged run open in Post-Processing (S-05), When the user clicks
+/// "Add Cut Plane" then clicks a point on it in the 3D viewport, Then the point readout
+/// displays the field values at that exact point (the affine reference fields' analytic
+/// values there, in their units).
+#[test]
+fn test_tor_05_z7skugs_add_cut_plane_then_click_viewport_reads_exact_value() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-pick");
+    write_reference_case(&case_dir);
+    record_run(
+        &mut app,
+        &case_dir,
+        run_control::history::RunStatusRecord::Converged,
+        Some(1204),
+    );
+    let output = open_s05(&ctx, &mut app, &[ADD_CUT_PLANE_LABEL]);
+    assert!(painted(&output, "Run 1 · Converged at iteration 1,204"));
+
+    add_cut_plane_and_click(&ctx, &mut app, &output, READOUT_TARGET);
+    let picked = app
+        .post_processing
+        .picked_point
+        .expect("a point was picked");
+    for i in 0..3 {
+        assert!(
+            (picked[i] - READOUT_TARGET[i] as f64).abs() < 1e-3,
+            "{picked:?}"
+        );
+    }
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[REFERENCE_READOUT]);
+    assert!(painted(&output, REFERENCE_READOUT));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-05-z7SkUGs, Keyboard & focus: with the keyboard alone (Tab to "Pick at Plane Centre",
+/// Enter) the point readout shows the values at the plane's centre.
+#[test]
+fn test_tor_05_z7skugs_keyboard_picks_the_plane_centre() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-keyboard-pick");
+    write_reference_case(&case_dir);
+    record_run(
+        &mut app,
+        &case_dir,
+        run_control::history::RunStatusRecord::Converged,
+        Some(10),
+    );
+    let output = open_s05(&ctx, &mut app, &[ADD_CUT_PLANE_LABEL]);
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, ADD_CUT_PLANE_LABEL);
+
+    let focused_pick = |output: &egui::FullOutput| {
+        output.platform_output.events.iter().any(|e| {
+            matches!(e, egui::output::OutputEvent::FocusGained(info)
+                if info.label.as_deref() == Some(PICK_CENTRE_LABEL))
+        })
+    };
+    let mut reached = false;
+    for _ in 0..60 {
+        let output = frame_at(
+            &ctx,
+            &mut app,
+            TALL_WINDOW,
+            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        if focused_pick(&output) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches {PICK_CENTRE_LABEL:?}");
+    frame_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    assert_eq!(app.post_processing.picked_point, Some([2.5, 1.0, 0.5]));
+    let readout = "Point (2.50, 1.00, 0.50) · p = 100.8 Pa · U = (1.25, 1.9, 0) m/s";
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[readout]);
+    assert!(painted(&output, readout));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-05-7Bqk6Wh — Given a converged run with at least one cut plane, When the user clicks
+/// "Export Report…", Then a report file is produced containing the case name, mesh cell count,
+/// and the displayed field values (plus the run metadata). Before a point is picked the report
+/// says so rather than inventing one; File > Export Report… (Ctrl+E) does the same.
+#[test]
+fn test_tor_05_7bqk6wh_export_report_writes_case_values_and_metadata() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-export");
+    write_reference_case(&case_dir);
+    record_run(
+        &mut app,
+        &case_dir,
+        run_control::history::RunStatusRecord::Converged,
+        Some(1204),
+    );
+    let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_path: Arc<Mutex<PathBuf>> = Arc::new(Mutex::new(dir.join("report-1.txt")));
+    let (asked_sink, path_source) = (Arc::clone(&asked), Arc::clone(&next_path));
+    app.report_save_dialog = Box::new(move |name| {
+        asked_sink.lock().unwrap().push(name.to_string());
+        Some(path_source.lock().unwrap().clone())
+    });
+    let output = open_s05(&ctx, &mut app, &[ADD_CUT_PLANE_LABEL]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, ADD_CUT_PLANE_LABEL);
+
+    // Export with the cut plane but no point picked yet.
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, EXPORT_REPORT_LABEL);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        vec!["Post Study-report.txt".to_string()]
+    );
+    let first = std::fs::read_to_string(dir.join("report-1.txt")).expect("the report exists");
+    assert!(first.contains("Point readout: no point picked on the cut plane.\n"));
+    assert!(!first.contains("Point ("), "no fabricated point");
+    let written = format!("Report written to {}.", dir.join("report-1.txt").display());
+    assert!(painted(&output, &written), "{:?}", text_list(&output));
+
+    // Pick a point, then export again.
+    add_cut_plane_and_click(&ctx, &mut app, &output, READOUT_TARGET);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[REFERENCE_READOUT]);
+    *next_path.lock().unwrap() = dir.join("report-2.txt");
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, EXPORT_REPORT_LABEL);
+    let report = std::fs::read_to_string(dir.join("report-2.txt")).expect("the report exists");
+    for line in [
+        "Case: Post Study, rhoSimpleFoam, 10 cells.".to_string(),
+        "Run 1 · Converged at iteration 1,204".to_string(),
+        "Final time directory: 1000".to_string(),
+        "Residuals converged.".to_string(),
+        "Cut plane: z = 0.5 m".to_string(),
+        format!("  {REFERENCE_P_SUMMARY}"),
+        format!("  {}", reference_u_summary()),
+        REFERENCE_READOUT.to_string(),
+    ] {
+        assert!(
+            report.lines().any(|l| l == line),
+            "{line:?} missing from:\n{report}"
+        );
+    }
+
+    // File > Export Report…'s accelerator, Ctrl+E, exports the same report.
+    *next_path.lock().unwrap() = dir.join("report-3.txt");
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, TALL_WINDOW)),
+        events: vec![key(egui::Key::E, egui::Modifiers::COMMAND)],
+        modifiers: egui::Modifiers::COMMAND,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("report-3.txt")).unwrap(),
+        report
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-05-7Bqk6Wh: a report that cannot be written is shown with the problem and the next
+/// action (and logged), never silently dropped.
+#[test]
+fn test_tor_05_7bqk6wh_report_write_failure_shows_banner() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-export-fail");
+    write_reference_case(&case_dir);
+    record_run(
+        &mut app,
+        &case_dir,
+        run_control::history::RunStatusRecord::Converged,
+        Some(7),
+    );
+    let unwritable = dir.join("no-such-folder").join("report.txt");
+    let target = unwritable.clone();
+    app.report_save_dialog = Box::new(move |_| Some(target.clone()));
+    let output = open_s05(&ctx, &mut app, &[ADD_CUT_PLANE_LABEL]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, ADD_CUT_PLANE_LABEL);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, EXPORT_REPORT_LABEL);
+
+    assert!(!unwritable.exists());
+    let texts = text_list(&output);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Could not write the report (")),
+        "{texts:?}"
+    );
+    assert!(painted(
+        &output,
+        "Choose a folder you can write to, then click Export Report… again."
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File > Export Report… exists with its Ctrl+E accelerator, and Ctrl+E is what the app reads.
+#[test]
+fn test_file_menu_has_export_report_with_ctrl_e() {
+    let native = build_native_menu();
+    let file = native
+        .menu
+        .items()
+        .iter()
+        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
+        .expect("File menu exists");
+    assert!(file.items().iter().any(|i| {
+        i.as_menuitem().is_some_and(|m| {
+            m.text() == EXPORT_REPORT_MENU_TEXT && m.id() == &native.export_report_id
+        })
+    }));
+    assert_eq!(EXPORT_REPORT_ACCELERATOR, (Modifiers::CONTROL, Code::KeyE));
+    let ctx = egui::Context::default();
+    let mut seen = false;
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![key(egui::Key::E, egui::Modifiers::COMMAND)],
+            modifiers: egui::Modifiers::COMMAND,
+            ..Default::default()
+        },
+        |ctx| seen = ctx.input(export_report_shortcut_pressed),
+    );
+    assert!(seen);
+}
+
+/// TOR-05-QgkX7gX — Given no run has converged yet (none at all; or the latest run still
+/// running, failed, or stopped — even with complete fields already on disk), When the user
+/// opens Post-Processing (S-05), Then it displays "No converged run to inspect yet.", And a
+/// link to Run & Monitoring (S-04) is visible — and takes the user there.
+#[test]
+fn test_tor_05_qgkx7gx_empty_state_until_a_run_converges_links_to_run_monitor() {
+    use run_control::history::RunStatusRecord;
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-empty");
+    std::fs::create_dir_all(case_dir.join("0")).unwrap();
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[S05_TAB]);
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, S05_TAB);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[EMPTY_TEXT, GO_TO_RUN_LINK]);
+    assert_eq!(EMPTY_TEXT, "No converged run to inspect yet.");
+    assert!(painted(&output, "No converged run to inspect yet."));
+    assert!(painted(&output, "Go to Run & Monitor"));
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, GO_TO_RUN_LINK);
+    assert_eq!(app.active_tab, 3, "the link opens Run & Monitoring");
+
+    // A run in progress (fields already on disk) or one that ended without converging.
+    write_reference_case(&case_dir);
+    for status in [
+        RunStatusRecord::Running,
+        RunStatusRecord::Failed,
+        RunStatusRecord::Stopped,
+    ] {
+        record_run(&mut app, &case_dir, status, Some(3));
+        app.active_tab = 0;
+        let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[S05_TAB]);
+        click_text_at(&ctx, &mut app, TALL_WINDOW, &output, S05_TAB);
+        let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[EMPTY_TEXT, GO_TO_RUN_LINK]);
+        assert_eq!(
+            app.post_processing.state,
+            PostProcessingScreenState::Empty,
+            "{status:?}"
+        );
+        assert!(painted(&output, EMPTY_TEXT));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-05-NdYX1ws — Given a run whose final time directory is still being written (p written,
+/// U not yet), When the user opens Post-Processing (S-05) for that run, Then it displays the
+/// named error, And a "Retry" button is visible — which, once the write finishes, loads it.
+#[test]
+fn test_tor_05_ndyx1ws_half_written_time_directory_shows_error_and_retry_loads() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-incomplete");
+    write_reference_case(&case_dir);
+    std::fs::remove_file(case_dir.join("1000").join("U")).unwrap();
+    record_run(
+        &mut app,
+        &case_dir,
+        run_control::history::RunStatusRecord::Converged,
+        Some(1000),
+    );
+    let output = open_s05(&ctx, &mut app, &[RETRY_LABEL]);
+    assert!(painted(
+        &output,
+        "Could not read the result fields: the time directory is incomplete."
+    ));
+    assert!(painted(
+        &output,
+        "Wait for the run to finish writing, then retry."
+    ));
+
+    write_reference_case(&case_dir); // the solver finishes writing U.
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, RETRY_LABEL);
+    app.post_processing.wait_for_load();
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[REFERENCE_P_SUMMARY]);
+    assert_eq!(
+        app.post_processing.state,
+        PostProcessingScreenState::Populated
+    );
+    assert!(painted(&output, REFERENCE_P_SUMMARY));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UX Baseline "Screen states" / "Progress feedback" on S-05: the fields load off the UI
+/// thread, so the Loading state ("Loading fields…" with a spinner and elapsed time) shows from
+/// the first frame and frames keep coming; after 10 s (injected clock) Cancel appears, and
+/// Cancel stops the load and offers Retry, which loads the case.
+#[test]
+fn test_s05_loading_state_shows_progress_and_cancel_after_10_s() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-loading");
+    write_reference_case(&case_dir);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let cancel_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&cancel_seen);
+    app.post_processing.loader = Arc::new(move |dir, cancel| loop {
+        if cancel.load(Ordering::SeqCst) {
+            seen.store(true, Ordering::SeqCst);
+            return Err(CaseLoadError::Cancelled);
+        }
+        if release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_millis(5))
+            .is_ok()
+        {
+            return case_loader::load_case(dir, cancel);
+        }
+    });
+
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[S05_TAB]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, S05_TAB);
+    assert_eq!(
+        app.post_processing.state,
+        PostProcessingScreenState::Loading
+    );
+    assert!(painted(&output, LOADING_TEXT));
+    assert!(painted(&output, "Elapsed: 0 s"));
+    assert!(!painted(&output, CANCEL_LABEL), "no Cancel before 10 s");
+    assert!(repaint_delay(&output) <= Duration::from_millis(100));
+
+    app.clock_offset += Duration::from_secs(11);
+    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    assert!(painted(&output, "Elapsed: 11 s"));
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, CANCEL_LABEL);
+    assert_eq!(app.post_processing.state, PostProcessingScreenState::Error);
+    assert!(painted(&output, "Loading the result fields was cancelled."));
+    assert!(painted(&output, RETRY_LABEL));
+    for _ in 0..2000 {
+        if cancel_seen.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        cancel_seen.load(Ordering::SeqCst),
+        "the loader thread was told to stop"
+    );
+
+    release_tx.send(()).unwrap();
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, RETRY_LABEL);
+    app.post_processing.wait_for_load();
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[REFERENCE_P_SUMMARY]);
+    assert_eq!(
+        app.post_processing.state,
+        PostProcessingScreenState::Populated
+    );
+    assert!(painted(&output, REFERENCE_P_SUMMARY));
     let _ = std::fs::remove_dir_all(&dir);
 }

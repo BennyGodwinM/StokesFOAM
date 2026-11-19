@@ -1,17 +1,48 @@
 //! The Post-Processing screen (S-05) — reads a converged run's result fields straight from
 //! disk (never from any in-app run metadata, so a case solved from a plain WSL terminal reads
-//! identically to one solved through the GUI), lets the user add a cut plane and read a field
-//! value at a picked point, and exports a short report. TOR-05-jOrfkkV / TOR-05-z7SkUGs /
-//! TOR-05-7Bqk6Wh / TOR-05-QgkX7gX / TOR-05-NdYX1ws. Also the field selector's five derived
-//! fields and the Force Breakdown table: TOR-05-qfryvEN / TOR-05-2qbyXRx.
+//! identically to one solved through the GUI), shows them on the case's own mesh and as a
+//! per-field summary, lets the user add a cut plane and read the field values at a picked
+//! point, and exports a report. TOR-05-jOrfkkV / TOR-05-z7SkUGs / TOR-05-7Bqk6Wh /
+//! TOR-05-QgkX7gX / TOR-05-NdYX1ws. Also the field selector's five derived fields and the
+//! Force Breakdown table: TOR-05-qfryvEN / TOR-05-2qbyXRx.
+//!
+//! The case is loaded on a background thread (`post_processing::case_loader`), so the screen
+//! shows a real Loading state with a spinner from its first frame and offers Cancel once the
+//! load has taken 10 seconds (UX Baseline "Screen states" / "Progress feedback").
 
+use crate::theme;
+use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::ErrorBanner;
+use geometry::mesh::TriangleMesh;
+use post_processing::case_loader::{self, CaseLoadError, LoadedCase};
 use post_processing::cut_plane::{self, CutPlane};
 use post_processing::derived_fields;
-use post_processing::field_reader::{self, FieldValue, ResultFields};
+use post_processing::field_reader::ResultFields;
 use post_processing::forces_reader::{self, PatchForces};
-use post_processing::poly_mesh::{self, PolyMesh};
+use post_processing::poly_mesh::PolyMesh;
+use post_processing::report::{self, ReportContent};
+use run_control::history::{RunHistory, RunStatusRecord};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+/// TOR-05-QgkX7gX: the Empty state's text and its link to Run & Monitoring (S-04).
+pub const EMPTY_TEXT: &str = "No converged run to inspect yet.";
+pub const GO_TO_RUN_LINK: &str = "Go to Run & Monitor";
+pub const LOADING_TEXT: &str = "Loading fields…";
+pub const CANCEL_LABEL: &str = "Cancel";
+pub const RETRY_LABEL: &str = "Retry";
+pub const ADD_CUT_PLANE_LABEL: &str = "Add Cut Plane";
+pub const EXPORT_REPORT_LABEL: &str = "Export Report…";
+/// Keyboard & focus: the keyboard alternative to clicking a point in the viewport.
+pub const PICK_CENTRE_LABEL: &str = "Pick at Plane Centre";
+pub const PICK_HINT: &str = "Click a point in the viewport to read a field value there.";
+/// How the point readout's values are obtained (TOR-05-z7SkUGs "at that exact point").
+pub const SAMPLING_NOTE: &str = "Point values are reconstructed linearly at the point from the \
+     cell whose centre is nearest it: the cell value plus its gradient times the offset.";
+/// UX Baseline "Progress feedback": a load lasting this long offers Cancel.
+pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
 
 /// TOR-05-qfryvEN: the five derived fields the field selector lists, on top of the raw fields
 /// jNF7Dy7 already reads.
@@ -58,6 +89,68 @@ pub enum ScreenState {
     Populated,
 }
 
+/// TOR-05-QgkX7gX: what the project's Run History says about this case's latest run — the
+/// converged-run signal S-05's Empty state is based on (shared with Run & Monitoring's
+/// history, Epic YptOlU9), never a guess from the folder alone.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunSignal {
+    /// No run of this case is recorded — e.g. it was solved from a plain WSL terminal
+    /// (TOR-05-jOrfkkV). Its results on disk are then the only evidence, and are opened.
+    NoRecord,
+    /// The latest recorded run of this case: its 1-based row in the Run History table, its
+    /// status, and the iteration it ended at.
+    Latest {
+        position: usize,
+        status: RunStatusRecord,
+        final_iteration: Option<u32>,
+    },
+}
+
+impl RunSignal {
+    /// The latest record in `history` that solved `case_dir` (a record written before case
+    /// directories were recorded counts as this project's case).
+    pub fn from_history(history: &RunHistory, case_dir: &Path) -> Self {
+        history
+            .records
+            .iter()
+            .enumerate()
+            .rfind(|(_, r)| r.case_dir.as_deref().is_none_or(|d| d == case_dir))
+            .map(|(i, r)| RunSignal::Latest {
+                position: i + 1,
+                status: r.status,
+                final_iteration: r.final_iteration,
+            })
+            .unwrap_or(RunSignal::NoRecord)
+    }
+
+    fn converged(&self) -> bool {
+        matches!(
+            self,
+            RunSignal::Latest {
+                status: RunStatusRecord::Converged,
+                ..
+            }
+        )
+    }
+}
+
+/// Loads one case — `case_loader::load_case` in the app; tests substitute a loader they hold
+/// open to exercise the Loading state and Cancel.
+pub type CaseLoader =
+    Arc<dyn Fn(&Path, &AtomicBool) -> Result<LoadedCase, CaseLoadError> + Send + Sync>;
+
+struct LoadJob {
+    rx: mpsc::Receiver<Result<LoadedCase, CaseLoadError>>,
+    cancel: Arc<AtomicBool>,
+    started_at: Instant,
+}
+
+/// What the Populated state's controls asked the app to do this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PopulatedAction {
+    pub export_report: bool,
+}
+
 pub struct PostProcessing {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -65,17 +158,39 @@ pub struct PostProcessing {
     pub case_name: String,
     pub poly_mesh: Option<PolyMesh>,
     pub fields: Option<ResultFields>,
+    /// The final time directory's name, e.g. `"1000"`.
+    pub time_name: String,
+    /// The `application` entry of `system/controlDict`, or the problem reading it.
+    pub solver: Result<String, String>,
+    /// The run this screen was opened for.
+    pub run: RunSignal,
+    /// The (case, run signal) the Empty/open decision was last made for — re-decided only
+    /// when either changes or the tab is entered, so the Empty state never re-reads the case
+    /// folder every frame.
+    decided_for: Option<(PathBuf, RunSignal)>,
     pub cut_plane: Option<CutPlane>,
     pub picked_point: Option<[f64; 3]>,
-    picked_screen_pos: Option<egui::Pos2>,
+    /// Why the last click picked nothing (e.g. it missed the cut plane).
+    pub pick_message: Option<String>,
     /// TOR-05-qfryvEN: the field selector's current choice.
     pub selected_field: DerivedField,
+    /// The raw field the viewport's mesh surface is coloured by.
+    pub color_field: String,
     /// The case's kinematic viscosity — `constant/transportProperties` (OpenFOAM v2406) or
     /// `constant/physicalProperties` (OpenFOAM 11), see
     /// `derived_fields::read_case_kinematic_viscosity`. `None` when neither file is readable or
     /// parses to a positive value; wall shear stress and y+ then show a named unavailable
     /// message (`selected_field_value_text`), never a silent default.
     pub nu: Option<f64>,
+    /// The viewport needs the (re)coloured mesh surface (`take_mesh_update`).
+    mesh_dirty: bool,
+    /// Where the viewport was drawn on the last frame.
+    pub viewport_rect: Option<egui::Rect>,
+    /// TOR-05-7Bqk6Wh: the last export's outcome — a success line, or a failure banner.
+    pub report_status: Option<String>,
+    pub report_banner: Option<ErrorBanner>,
+    job: Option<LoadJob>,
+    pub loader: CaseLoader,
 }
 
 impl Default for PostProcessing {
@@ -83,160 +198,673 @@ impl Default for PostProcessing {
         Self {
             state: ScreenState::Empty,
             error: None,
-            case_dir: std::env::temp_dir().join("stokesfoam-case"),
+            case_dir: PathBuf::new(),
             case_name: String::new(),
             poly_mesh: None,
             fields: None,
+            time_name: String::new(),
+            solver: Err("no case is open".to_string()),
+            run: RunSignal::NoRecord,
+            decided_for: None,
             cut_plane: None,
             picked_point: None,
-            picked_screen_pos: None,
+            pick_message: None,
             selected_field: DerivedField::TotalPressure,
+            color_field: "p".to_string(),
             nu: None,
+            mesh_dirty: false,
+            viewport_rect: None,
+            report_status: None,
+            report_banner: None,
+            job: None,
+            loader: Arc::new(case_loader::load_case),
         }
     }
 }
 
-fn incomplete_error_banner() -> ErrorBanner {
-    ErrorBanner::new(
-        "Could not read the result fields: the time directory is incomplete.",
-        "Wait for the run to finish writing, then retry.",
-        "Retry",
+/// TOR-05-NdYX1ws: each way a case can fail to load, named with its own fix.
+pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
+    let (problem, next_action) = match error {
+        CaseLoadError::Incomplete => (
+            "Could not read the result fields: the time directory is incomplete.",
+            "Wait for the run to finish writing, then retry.",
+        ),
+        CaseLoadError::NoResults => (
+            "Could not read the result fields: the case has no result time directory (only \
+             the initial conditions in 0).",
+            "Run the solver on Run & Monitor, then retry.",
+        ),
+        CaseLoadError::DecomposedOnly => (
+            "Could not read the result fields: the results are only in the processor* \
+             directories of a parallel run.",
+            "Run reconstructPar in the case folder, then retry.",
+        ),
+        CaseLoadError::MeshMissing => (
+            "Could not read the mesh: the case has no constant/polyMesh.",
+            "Mesh the case on the Mesh tab, then retry.",
+        ),
+        CaseLoadError::MeshUnreadable => (
+            "Could not read the mesh: constant/polyMesh is damaged or inconsistent.",
+            "Re-run the mesher for this case, then retry.",
+        ),
+        CaseLoadError::Cancelled => (
+            "Loading the result fields was cancelled.",
+            "Click Retry to load them again.",
+        ),
+    };
+    ErrorBanner::new(problem, next_action, RETRY_LABEL)
+}
+
+/// A value for display: at most 3 decimals, trailing zeros trimmed (`-142.3`, `100.825`, `0`).
+pub fn format_number(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    };
+    if s == "-0" {
+        "0".to_string()
+    } else {
+        s
+    }
+}
+
+fn with_unit(value: String, unit: &str) -> String {
+    if unit.is_empty() {
+        value
+    } else {
+        format!("{value} {unit}")
+    }
+}
+
+fn format_vector(v: [f64; 3]) -> String {
+    format!(
+        "({}, {}, {})",
+        format_number(v[0]),
+        format_number(v[1]),
+        format_number(v[2])
     )
 }
 
-/// Whether any time directory beyond `0` exists — a practical, file-system-only proxy for "a
-/// run has happened here" that doesn't depend on any in-app run metadata (TOR-05-jOrfkkV).
-fn has_any_run(case_dir: &Path) -> bool {
-    field_reader::find_latest_time_dir(case_dir)
-        .and_then(|dir| dir.file_name().map(|n| n.to_os_string()))
-        .and_then(|n| n.to_str().map(|s| s.to_string()))
-        .and_then(|s| s.parse::<f64>().ok())
-        .is_some_and(|t| t > 0.0)
+fn format_vec3(v: [f64; 3]) -> String {
+    format!("({:.3}, {:.3}, {:.3})", v[0], v[1], v[2])
 }
 
+/// The order fields are listed in: pressure first, then velocity, then turbulence.
+const DISPLAY_ORDER: [&str; 4] = ["p", "U", "k", "epsilon"];
+
 impl PostProcessing {
-    /// TOR-05-QgkX7gX / TOR-05-jOrfkkV: called every time the tab renders. Shows the Empty
-    /// state with no disk access at all until some time directory beyond `0` exists; from then
-    /// on, a real `open` attempt is made (and only re-attempted when `case_dir` changes —
-    /// `open` itself, used by Retry, always re-reads).
-    pub fn maybe_open(&mut self, case_dir: &Path, case_name: &str) {
-        if self.case_dir == case_dir && self.state != ScreenState::Empty {
+    /// TOR-05-QgkX7gX / TOR-05-jOrfkkV: called every frame the tab renders. Decides between
+    /// the Empty state and opening the case — only when the case, or its latest run's record,
+    /// changed, or the user just entered the tab (`entered`) — so the Empty state costs no
+    /// disk access per frame. A converged latest run opens; any other latest run (running,
+    /// failed, stopped, finished unconverged) is Empty; with no record at all, results on
+    /// disk (a run from outside the application) open.
+    pub fn sync(
+        &mut self,
+        case_dir: &Path,
+        case_name: &str,
+        signal: RunSignal,
+        entered: bool,
+        now: Instant,
+    ) {
+        let decided = self
+            .decided_for
+            .as_ref()
+            .is_some_and(|(dir, s)| dir == case_dir && *s == signal);
+        if decided && !(entered && self.state == ScreenState::Empty) {
             return;
         }
-        if !has_any_run(case_dir) {
-            self.case_dir = case_dir.to_path_buf();
-            self.case_name = case_name.to_string();
+        let should_open = match &signal {
+            RunSignal::Latest { .. } => signal.converged(),
+            RunSignal::NoRecord => case_loader::has_results_on_disk(case_dir),
+        };
+        if should_open {
+            self.open(case_dir, case_name, signal, now);
+        } else {
+            self.cancel_job();
+            self.clear_case(case_dir, case_name, signal.clone());
+            self.decided_for = Some((case_dir.to_path_buf(), signal));
             self.state = ScreenState::Empty;
-            return;
         }
-        self.open(case_dir, case_name);
     }
 
-    /// TOR-05-jOrfkkV / TOR-05-NdYX1ws: always re-reads from disk — used by the Run &
-    /// Monitoring convergence trigger and by Retry.
-    pub fn open(&mut self, case_dir: &Path, case_name: &str) {
+    fn clear_case(&mut self, case_dir: &Path, case_name: &str, signal: RunSignal) {
         self.case_dir = case_dir.to_path_buf();
         self.case_name = case_name.to_string();
+        self.run = signal;
+        self.poly_mesh = None;
+        self.fields = None;
+        self.time_name.clear();
+        self.solver = Err("no case is open".to_string());
+        self.nu = None;
         self.cut_plane = None;
         self.picked_point = None;
-        self.picked_screen_pos = None;
+        self.pick_message = None;
+        self.report_status = None;
+        self.report_banner = None;
+        self.error = None;
+    }
 
-        let Some(time_dir) = field_reader::find_latest_time_dir(case_dir) else {
-            self.error = Some(incomplete_error_banner());
-            self.state = ScreenState::Error;
+    fn cancel_job(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// TOR-05-jOrfkkV / TOR-05-NdYX1ws: (re)loads the case on a background thread — used by
+    /// the Run & Monitoring convergence trigger, by `sync`, and by Retry. The screen is in
+    /// Loading from this call until `poll` receives the result.
+    pub fn open(&mut self, case_dir: &Path, case_name: &str, signal: RunSignal, now: Instant) {
+        self.cancel_job();
+        self.clear_case(case_dir, case_name, signal.clone());
+        self.decided_for = Some((case_dir.to_path_buf(), signal));
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let loader = Arc::clone(&self.loader);
+        let thread_cancel = Arc::clone(&cancel);
+        let dir = case_dir.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("post-processing-load".to_string())
+            .spawn(move || {
+                let _ = tx.send(loader(&dir, &thread_cancel));
+            });
+        match spawned {
+            Ok(_) => {
+                self.job = Some(LoadJob {
+                    rx,
+                    cancel,
+                    started_at: now,
+                });
+                self.state = ScreenState::Loading;
+            }
+            Err(e) => {
+                tracing::error!("post-processing: could not start the loader thread: {e}");
+                self.error = Some(ErrorBanner::new(
+                    "Could not start loading the result fields: the system refused a new \
+                     thread.",
+                    "Close other programs, then click Retry.",
+                    RETRY_LABEL,
+                ));
+                self.state = ScreenState::Error;
+            }
+        }
+    }
+
+    /// Retry: loads the same case again.
+    pub fn retry(&mut self, now: Instant) {
+        let (dir, name, run) = (
+            self.case_dir.clone(),
+            self.case_name.clone(),
+            self.run.clone(),
+        );
+        self.open(&dir, &name, run, now);
+    }
+
+    /// Called every frame: applies the background load's result once it arrives.
+    pub fn poll(&mut self) {
+        let Some(job) = &self.job else {
             return;
         };
-        let fields = match field_reader::read_result_fields(&time_dir) {
-            Ok(fields) => fields,
-            Err(_) => {
-                self.error = Some(incomplete_error_banner());
-                self.state = ScreenState::Error;
-                return;
+        match job.rx.try_recv() {
+            Ok(result) => {
+                self.job = None;
+                self.apply(result);
             }
-        };
-        let poly_mesh = match poly_mesh::load_poly_mesh(case_dir) {
-            Ok(poly_mesh) => poly_mesh,
-            Err(_) => {
-                self.error = Some(incomplete_error_banner());
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.job = None;
+                tracing::error!("post-processing: the loader thread stopped without a result");
+                self.error = Some(ErrorBanner::new(
+                    "Could not read the result fields: the loader stopped unexpectedly.",
+                    "Click Retry to load them again.",
+                    RETRY_LABEL,
+                ));
                 self.state = ScreenState::Error;
-                return;
             }
-        };
-
-        self.nu = derived_fields::read_case_kinematic_viscosity(case_dir);
-
-        self.fields = Some(fields);
-        self.poly_mesh = Some(poly_mesh);
-        self.error = None;
-        self.state = ScreenState::Populated;
+        }
     }
 
-    fn velocities_per_cell(&self) -> Option<Vec<[f64; 3]>> {
-        let fields = self.fields.as_ref()?;
-        let u = fields.fields.get("U")?;
-        let n = self.cell_count();
-        Some(
-            (0..n)
-                .map(|i| match u.value_at(i) {
-                    Some(FieldValue::Vector(v)) => v,
-                    _ => [0.0; 3],
-                })
-                .collect(),
-        )
+    /// Tests: blocks until the background load delivers, then applies it — the frame-level
+    /// equivalent of the user waiting for the spinner to finish.
+    #[cfg(test)]
+    pub(crate) fn wait_for_load(&mut self) {
+        if let Some(job) = self.job.take() {
+            let result = job
+                .rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the case loader never delivered");
+            self.apply(result);
+        }
     }
 
-    fn pressures_per_cell(&self) -> Option<Vec<f64>> {
+    /// UX Baseline "Progress feedback": Cancel on a load that has run 10 s or more.
+    pub fn cancel_loading(&mut self) {
+        if self.job.is_none() {
+            return;
+        }
+        self.cancel_job();
+        tracing::info!("post-processing: loading cancelled by the user");
+        self.error = Some(load_error_banner(CaseLoadError::Cancelled));
+        self.state = ScreenState::Error;
+    }
+
+    /// How long the current load has been running at `now`.
+    pub fn loading_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.job
+            .as_ref()
+            .map(|j| now.saturating_duration_since(j.started_at))
+    }
+
+    fn apply(&mut self, result: Result<LoadedCase, CaseLoadError>) {
+        match result {
+            Ok(loaded) => {
+                tracing::info!(
+                    "post-processing: loaded {} cells, final time {}",
+                    loaded.poly_mesh.cell_centers.len(),
+                    loaded.time_name
+                );
+                self.poly_mesh = Some(loaded.poly_mesh);
+                self.fields = Some(loaded.fields);
+                self.time_name = loaded.time_name;
+                self.nu = loaded.nu;
+                self.solver = loaded.solver;
+                if !self.field_names().contains(&self.color_field) {
+                    self.color_field = "p".to_string();
+                }
+                self.mesh_dirty = true;
+                self.error = None;
+                self.state = ScreenState::Populated;
+            }
+            Err(e) => {
+                tracing::warn!("post-processing: case could not be loaded: {e:?}");
+                self.error = Some(load_error_banner(e));
+                self.state = ScreenState::Error;
+            }
+        }
+    }
+
+    pub fn cell_count(&self) -> usize {
+        self.poly_mesh
+            .as_ref()
+            .map(|m| m.cell_centers.len())
+            .unwrap_or(0)
+    }
+
+    /// The loaded raw fields, in display order.
+    pub fn field_names(&self) -> Vec<String> {
+        let Some(fields) = &self.fields else {
+            return Vec::new();
+        };
+        DISPLAY_ORDER
+            .iter()
+            .filter(|n| fields.fields.contains_key(**n))
+            .map(|n| n.to_string())
+            .collect()
+    }
+
+    fn is_vector_field(&self, name: &str) -> bool {
+        self.fields
+            .as_ref()
+            .and_then(|f| f.vector_values(name, self.cell_count()))
+            .is_some()
+    }
+
+    /// A field's per-cell scalar (or, for a vector field, magnitude) values.
+    fn cell_magnitudes(&self, name: &str) -> Option<Vec<f64>> {
         let fields = self.fields.as_ref()?;
-        let p = fields.fields.get("p")?;
         let n = self.cell_count();
-        Some(
-            (0..n)
-                .map(|i| match p.value_at(i) {
-                    Some(FieldValue::Scalar(v)) => v,
-                    _ => 0.0,
-                })
-                .collect(),
-        )
+        if let Some(values) = fields.scalar_values(name, n) {
+            return Some(values);
+        }
+        fields.vector_values(name, n).map(|vs| {
+            vs.iter()
+                .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                .collect()
+        })
+    }
+
+    fn display_name(&self, name: &str) -> String {
+        if self.is_vector_field(name) {
+            format!("|{name}|")
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn unit_of(&self, name: &str) -> String {
+        self.fields
+            .as_ref()
+            .map(|f| f.unit(name).to_string())
+            .unwrap_or_default()
+    }
+
+    /// TOR-05-jOrfkkV: one line per field of the final time directory — its minimum, maximum,
+    /// and unweighted mean over the cells, with the field's own units (vector fields by
+    /// magnitude), e.g. `p: min 100.25 · max 101.35 · mean 100.8 Pa`.
+    pub fn field_summary_lines(&self) -> Vec<String> {
+        self.field_names()
+            .iter()
+            .filter_map(|name| {
+                let values = self.cell_magnitudes(name)?;
+                if values.is_empty() {
+                    return None;
+                }
+                let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+                let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mean = values.iter().sum::<f64>() / values.len() as f64;
+                Some(with_unit(
+                    format!(
+                        "{}: min {} · max {} · mean {}",
+                        self.display_name(name),
+                        format_number(min),
+                        format_number(max),
+                        format_number(mean)
+                    ),
+                    &self.unit_of(name),
+                ))
+            })
+            .collect()
+    }
+
+    /// TOR-05-jOrfkkV: the case's boundary surface (each polygonal boundary face fanned into
+    /// triangles) and one colour per triangle — its owner cell's `color_field` value on the
+    /// theme colour map, scaled between that field's minimum and maximum.
+    pub fn boundary_surface(&self) -> Option<(TriangleMesh, Vec<[f32; 3]>)> {
+        let mesh = self.poly_mesh.as_ref()?;
+        let values = self.cell_magnitudes(&self.color_field)?;
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let span = max - min;
+        let vertices = mesh
+            .points
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let mut triangles = Vec::new();
+        let mut colors = Vec::new();
+        for face in &mesh.boundary_faces {
+            let value = *values.get(face.owner_cell)?;
+            let t = if span > 0.0 {
+                ((value - min) / span) as f32
+            } else {
+                0.5
+            };
+            let color = theme::colormap(t);
+            for k in 1..face.vertices.len().saturating_sub(1) {
+                triangles.push([
+                    face.vertices[0] as u32,
+                    face.vertices[k] as u32,
+                    face.vertices[k + 1] as u32,
+                ]);
+                colors.push(color);
+            }
+        }
+        Some((
+            TriangleMesh {
+                vertices,
+                triangles,
+            },
+            colors,
+        ))
+    }
+
+    /// The coloured surface, once after each load or colour-field change — the caller hands
+    /// it to the viewport (`MeshViewport::set_colored_mesh`).
+    pub fn take_mesh_update(&mut self) -> Option<(TriangleMesh, Vec<[f32; 3]>)> {
+        if !self.mesh_dirty {
+            return None;
+        }
+        self.mesh_dirty = false;
+        self.boundary_surface()
+    }
+
+    /// The viewport legend: which field colours the surface, over which range.
+    pub fn color_legend(&self) -> Option<String> {
+        let values = self.cell_magnitudes(&self.color_field)?;
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        Some(with_unit(
+            format!(
+                "Colour: {} from {} (low) to {} (high)",
+                self.display_name(&self.color_field),
+                format_number(min),
+                format_number(max)
+            ),
+            &self.unit_of(&self.color_field),
+        ))
+    }
+
+    /// The bounding box of the mesh's points.
+    fn mesh_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+        cut_plane::bounds(&self.poly_mesh.as_ref()?.points)
+    }
+
+    /// TOR-05-z7SkUGs: a plane normal to z through the mesh's own bounding-box centre.
+    pub fn add_cut_plane(&mut self) {
+        let Some((min, max)) = self.mesh_bounds() else {
+            return;
+        };
+        self.cut_plane = Some(cut_plane::default_cut_plane([
+            (min[0] + max[0]) / 2.0,
+            (min[1] + max[1]) / 2.0,
+            (min[2] + max[2]) / 2.0,
+        ]));
+        self.picked_point = None;
+        self.pick_message = None;
+    }
+
+    /// The cut plane's description, e.g. `z = 0.5 m` (OpenFOAM meshes are in metres).
+    pub fn cut_plane_text(&self) -> Option<String> {
+        self.cut_plane
+            .map(|p| format!("{} = {} m", p.axis.name(), format_number(p.offset)))
+    }
+
+    /// TOR-05-z7SkUGs: picks where a world-space ray (from `MeshViewport::screen_to_ray`)
+    /// crosses the cut plane, if it crosses it inside the mesh's bounds.
+    pub fn pick_on_ray(&mut self, origin: [f32; 3], direction: [f32; 3]) {
+        let (Some(plane), Some(bounds)) = (self.cut_plane, self.mesh_bounds()) else {
+            return;
+        };
+        let origin = origin.map(f64::from);
+        let direction = direction.map(f64::from);
+        let extent = (0..3)
+            .map(|i| bounds.1[i] - bounds.0[i])
+            .fold(0.0_f64, f64::max);
+        match cut_plane::ray_plane_intersection(origin, direction, plane)
+            .filter(|p| cut_plane::within_bounds(*p, bounds, extent * 1e-6))
+        {
+            Some(point) => {
+                self.picked_point = Some(point);
+                self.pick_message = None;
+            }
+            None => {
+                self.picked_point = None;
+                self.pick_message = Some(
+                    "That click missed the cut plane. Click inside the outlined plane, or use \
+                     Pick at Plane Centre."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    /// Keyboard & focus: picks the cut plane's centre (the "Pick at Plane Centre" button, and
+    /// Enter/Space on the focused viewport).
+    pub fn pick_plane_centre(&mut self) {
+        let (Some(plane), Some(bounds)) = (self.cut_plane, self.mesh_bounds()) else {
+            self.pick_message = Some("Add a cut plane first, then pick a point on it.".to_string());
+            return;
+        };
+        self.picked_point = Some(cut_plane::plane_centre(plane, bounds));
+        self.pick_message = None;
+    }
+
+    /// TOR-05-z7SkUGs: every raw field's value at the picked point, reconstructed linearly
+    /// from the nearest-centred cell (`SAMPLING_NOTE`), as (name, display text with units).
+    pub fn picked_field_values(&self) -> Vec<(String, String)> {
+        let (Some(point), Some(fields), Some(mesh)) =
+            (self.picked_point, &self.fields, &self.poly_mesh)
+        else {
+            return Vec::new();
+        };
+        let Some(cell) = cut_plane::nearest_cell(point, &mesh.cell_centers) else {
+            return Vec::new();
+        };
+        let n = self.cell_count();
+        self.field_names()
+            .into_iter()
+            .map(|name| {
+                let unit = fields.unit(&name).to_string();
+                let text = if let Some(values) = fields.scalar_values(&name, n) {
+                    derived_fields::reconstruct_scalar_at(point, cell, mesh, &values)
+                        .map(format_number)
+                } else {
+                    fields.vector_values(&name, n).and_then(|values| {
+                        derived_fields::reconstruct_vector_at(point, cell, mesh, &values)
+                            .map(format_vector)
+                    })
+                };
+                let text = match text {
+                    Some(t) => with_unit(t, &unit),
+                    None => "unavailable".to_string(),
+                };
+                (name, text)
+            })
+            .collect()
+    }
+
+    /// TOR-05-z7SkUGs: the point readout line, e.g.
+    /// `Point (1.20, 0.00, 0.35) · p = -142.3 Pa · U = (18.1, 0.2, -0.4) m/s`.
+    pub fn point_readout(&self) -> Option<String> {
+        let point = self.picked_point?;
+        let mut line = format!("Point ({:.2}, {:.2}, {:.2})", point[0], point[1], point[2]);
+        for (name, value) in self.picked_field_values() {
+            line.push_str(&format!(" · {name} = {value}"));
+        }
+        Some(line)
+    }
+
+    /// The wireframe's run line: `Run 21 · Converged at iteration 1,204`.
+    pub fn run_line(&self) -> String {
+        match &self.run {
+            RunSignal::Latest {
+                position,
+                status: RunStatusRecord::Converged,
+                final_iteration: Some(iteration),
+            } => format!(
+                "Run {position} · Converged at iteration {}",
+                report::format_thousands(*iteration as usize)
+            ),
+            RunSignal::Latest {
+                position, status, ..
+            } => format!("Run {position} · {}", status.label()),
+            RunSignal::NoRecord => format!(
+                "Run outside StokesFOAM (not in this project's Run History) · final time {}",
+                self.time_name
+            ),
+        }
+    }
+
+    /// The Report Preview's first line, with the solver from `system/controlDict`.
+    pub fn case_line(&self) -> String {
+        match &self.solver {
+            Ok(solver) => report::case_line(&self.case_name, solver, self.cell_count()),
+            Err(problem) => format!(
+                "Case: {}, solver unknown ({problem}), {} cells.",
+                self.case_name,
+                report::format_thousands(self.cell_count())
+            ),
+        }
+    }
+
+    /// TOR-05-7Bqk6Wh: everything on screen, as report content. A case whose solver cannot
+    /// be read from `system/controlDict` is refused with the fix, never reported as a guess.
+    pub fn report_content(&self) -> Result<ReportContent, ErrorBanner> {
+        let solver = self.solver.clone().map_err(|problem| {
+            ErrorBanner::new(
+                format!("Could not export the report: the solver is unknown ({problem})."),
+                "Add an application entry to the case's system/controlDict, then click Export \
+                 Report… again.",
+                "Dismiss",
+            )
+        })?;
+        Ok(ReportContent {
+            case_name: self.case_name.clone(),
+            solver,
+            cell_count: self.cell_count(),
+            run_line: self.run_line(),
+            final_time: self.time_name.clone(),
+            converged: self.run.converged(),
+            cut_plane: self.cut_plane_text(),
+            field_summary: self.field_summary_lines(),
+            point_readout: self.point_readout(),
+        })
+    }
+
+    /// TOR-05-7Bqk6Wh: writes the report to `path`. The outcome is shown on screen (a success
+    /// line, or a banner naming the problem and the next action) and logged without the path.
+    pub fn export_report_to(&mut self, path: &Path) -> Result<(), ErrorBanner> {
+        let result = self.report_content().and_then(|content| {
+            report::write_report(path, &report::generate_report_text(&content)).map_err(|e| {
+                tracing::error!("post-processing: report could not be written: {e}");
+                ErrorBanner::new(
+                    format!("Could not write the report ({e})."),
+                    "Choose a folder you can write to, then click Export Report… again.",
+                    "Dismiss",
+                )
+            })
+        });
+        match &result {
+            Ok(()) => {
+                tracing::info!("post-processing: report written");
+                self.report_banner = None;
+                self.report_status = Some(format!("Report written to {}.", path.display()));
+            }
+            Err(banner) => {
+                self.report_status = None;
+                self.report_banner = Some(banner.clone());
+            }
+        }
+        result
     }
 
     /// TOR-05-qfryvEN: the cell-based derived fields' per-cell value, in cell order. `None` for
     /// the wall-based fields (`is_wall_based`) or when a required raw field is missing.
     pub fn derived_cell_values(&self, field: DerivedField) -> Option<Vec<f64>> {
         let poly_mesh = self.poly_mesh.as_ref()?;
+        let fields = self.fields.as_ref()?;
+        let n = poly_mesh.cell_centers.len();
+        let u = fields.vector_values("U", n)?;
         match field {
             DerivedField::TotalPressure => {
-                let p = self.pressures_per_cell()?;
-                let u = self.velocities_per_cell()?;
+                let p = fields.scalar_values("p", n)?;
                 Some(
-                    (0..poly_mesh.cell_centers.len())
+                    (0..n)
                         .map(|i| derived_fields::total_pressure(p[i], u[i]))
                         .collect(),
                 )
             }
-            DerivedField::Vorticity => {
-                let u = self.velocities_per_cell()?;
-                Some(
-                    (0..poly_mesh.cell_centers.len())
-                        .map(|i| {
-                            derived_fields::vorticity_magnitude(derived_fields::velocity_jacobian(
-                                i, poly_mesh, &u,
-                            ))
-                        })
-                        .collect(),
-                )
-            }
-            DerivedField::QCriterion => {
-                let u = self.velocities_per_cell()?;
-                Some(
-                    (0..poly_mesh.cell_centers.len())
-                        .map(|i| {
-                            derived_fields::q_criterion(derived_fields::velocity_jacobian(
-                                i, poly_mesh, &u,
-                            ))
-                        })
-                        .collect(),
-                )
-            }
+            DerivedField::Vorticity => Some(
+                (0..n)
+                    .map(|i| {
+                        derived_fields::vorticity_magnitude(derived_fields::velocity_jacobian(
+                            i, poly_mesh, &u,
+                        ))
+                    })
+                    .collect(),
+            ),
+            DerivedField::QCriterion => Some(
+                (0..n)
+                    .map(|i| {
+                        derived_fields::q_criterion(derived_fields::velocity_jacobian(
+                            i, poly_mesh, &u,
+                        ))
+                    })
+                    .collect(),
+            ),
             DerivedField::WallShearStress | DerivedField::YPlus => None,
         }
     }
@@ -250,25 +878,25 @@ impl PostProcessing {
         }
         let poly_mesh = self.poly_mesh.as_ref()?;
         let nu = self.nu?;
-        let u = self.velocities_per_cell()?;
-        Some(
-            poly_mesh
-                .wall_faces
-                .values()
-                .flatten()
-                // A malformed mesh on disk could name an out-of-range owner cell; skip rather
-                // than panic.
-                .filter_map(|wf| {
-                    let u_cell = *u.get(wf.owner_cell)?;
-                    let sample = derived_fields::wall_shear_and_y_plus(u_cell, wf, nu);
-                    Some(match field {
-                        DerivedField::WallShearStress => sample.tau_w,
-                        DerivedField::YPlus => sample.y_plus,
-                        _ => unreachable!(),
-                    })
+        let u = self
+            .fields
+            .as_ref()?
+            .vector_values("U", poly_mesh.cell_centers.len())?;
+        poly_mesh
+            .wall_faces
+            .values()
+            .flatten()
+            .map(|wf| {
+                // The loader validated every owner index against the cell count; an
+                // out-of-range one is still refused rather than skipped.
+                let u_cell = *u.get(wf.owner_cell)?;
+                let sample = derived_fields::wall_shear_and_y_plus(u_cell, wf, nu);
+                Some(match field {
+                    DerivedField::WallShearStress => sample.tau_w,
+                    _ => sample.y_plus,
                 })
-                .collect(),
-        )
+            })
+            .collect()
     }
 
     /// The currently-selected field's value at the picked point's nearest cell (cell-based
@@ -317,108 +945,27 @@ impl PostProcessing {
             &wall_patches,
         ))
     }
-
-    /// TOR-05-z7SkUGs: a plane through the mesh's own bounding-box center.
-    pub fn add_cut_plane(&mut self) {
-        let Some(poly_mesh) = &self.poly_mesh else {
-            return;
-        };
-        self.cut_plane = Some(cut_plane::default_cut_plane(bbox_center(
-            &poly_mesh.cell_centers,
-        )));
-    }
-
-    /// TOR-05-z7SkUGs: turns an already-computed world-space ray (from
-    /// `MeshViewport::screen_to_ray`) into a picked point on the cut plane, if one exists.
-    pub fn handle_click(&mut self, screen_pos: egui::Pos2, origin: [f32; 3], direction: [f32; 3]) {
-        let Some(plane) = self.cut_plane else {
-            return;
-        };
-        let origin = [origin[0] as f64, origin[1] as f64, origin[2] as f64];
-        let direction = [
-            direction[0] as f64,
-            direction[1] as f64,
-            direction[2] as f64,
-        ];
-        self.picked_point = cut_plane::ray_plane_intersection(origin, direction, plane);
-        if self.picked_point.is_some() {
-            self.picked_screen_pos = Some(screen_pos);
-        }
-    }
-
-    /// The field values at the currently-picked point's nearest cell, as display strings.
-    pub fn picked_field_values(&self) -> Vec<(String, String)> {
-        let (Some(point), Some(fields), Some(poly_mesh)) =
-            (self.picked_point, &self.fields, &self.poly_mesh)
-        else {
-            return Vec::new();
-        };
-        let Some(cell) = cut_plane::nearest_cell(point, &poly_mesh.cell_centers) else {
-            return Vec::new();
-        };
-        fields
-            .fields
-            .iter()
-            .filter_map(|(name, data)| {
-                data.value_at(cell)
-                    .map(|v| (name.clone(), format_field_value(v)))
-            })
-            .collect()
-    }
-
-    pub fn cell_count(&self) -> usize {
-        self.poly_mesh
-            .as_ref()
-            .map(|m| m.cell_centers.len())
-            .unwrap_or(0)
-    }
-}
-
-pub fn format_field_value(value: FieldValue) -> String {
-    match value {
-        FieldValue::Scalar(v) => format!("{v:.1}"),
-        FieldValue::Vector(v) => format!("({:.1}, {:.1}, {:.1})", v[0], v[1], v[2]),
-    }
-}
-
-fn format_vec3(v: [f64; 3]) -> String {
-    format!("({:.3}, {:.3}, {:.3})", v[0], v[1], v[2])
-}
-
-fn bbox_center(points: &[[f64; 3]]) -> [f64; 3] {
-    let Some(first) = points.first() else {
-        return [0.0; 3];
-    };
-    let mut min = *first;
-    let mut max = *first;
-    for p in points {
-        for i in 0..3 {
-            if p[i] < min[i] {
-                min[i] = p[i];
-            }
-            if p[i] > max[i] {
-                max[i] = p[i];
-            }
-        }
-    }
-    [
-        (min[0] + max[0]) / 2.0,
-        (min[1] + max[1]) / 2.0,
-        (min[2] + max[2]) / 2.0,
-    ]
 }
 
 impl PostProcessing {
     /// TOR-05-QgkX7gX: the Empty state's exact text and link. Returns whether the link was
     /// clicked (the caller switches to Run & Monitor).
     pub fn render_empty_state(ui: &mut egui::Ui) -> bool {
-        ui.label("No converged run to inspect yet.");
-        ui.link("Go to Run & Monitor").clicked()
+        ui.label(EMPTY_TEXT);
+        ui.link(GO_TO_RUN_LINK).clicked()
     }
 
-    pub fn render_loading_state(ui: &mut egui::Ui) {
-        ui.label("Loading fields…");
-        ui.spinner();
+    /// UX Baseline "Screen states" / "Progress feedback": the Loading state — its text and a
+    /// spinner from the first frame, the elapsed time, and Cancel once the load has run 10 s.
+    /// Returns whether Cancel was clicked.
+    pub fn render_loading_state(&self, ui: &mut egui::Ui, now: Instant) -> bool {
+        let elapsed = self.loading_elapsed(now).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(LOADING_TEXT);
+        });
+        ui.label(format!("Elapsed: {} s", elapsed.as_secs()));
+        elapsed >= CANCEL_AFTER && ui.button(CANCEL_LABEL).clicked()
     }
 
     /// Returns whether the error banner's action ("Retry") was clicked.
@@ -429,26 +976,145 @@ impl PostProcessing {
         }
     }
 
-    /// Draws the cut-plane strip and the picked-point marker as a 2D overlay on the viewport's
-    /// own `rect` — no change to `MeshViewport`'s `wgpu` pipeline (see this epic's Key
-    /// Decisions).
-    pub fn draw_viewport_overlay(&self, ui: &egui::Ui, rect: egui::Rect) {
-        if self.cut_plane.is_some() {
-            let strip = egui::Rect::from_min_size(
-                rect.left_top() + egui::vec2(0.0, rect.height() * 0.25),
-                egui::vec2(rect.width(), rect.height() * 0.5),
-            );
-            ui.painter().rect_filled(
-                strip,
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(80, 160, 220, 60),
+    /// TOR-05-z7SkUGs: draws the cut plane (its in-mesh rectangle, projected through the
+    /// viewport's own camera) and the picked-point marker over the viewport, in theme tokens.
+    pub fn draw_viewport_overlay(&self, ui: &egui::Ui, viewport: &MeshViewport, rect: egui::Rect) {
+        let tokens = theme::tokens_for(ui.visuals());
+        let painter = ui.painter_at(rect);
+        let to_screen =
+            |p: [f64; 3]| viewport.world_to_screen([p[0] as f32, p[1] as f32, p[2] as f32], rect);
+        if let (Some(plane), Some(bounds)) = (self.cut_plane, self.mesh_bounds()) {
+            let corners: Option<Vec<egui::Pos2>> = cut_plane::plane_corners(plane, bounds)
+                .into_iter()
+                .map(to_screen)
+                .collect();
+            if let Some(corners) = corners {
+                let (r, g, b) = tokens.cut_plane;
+                painter.add(egui::Shape::convex_polygon(
+                    corners,
+                    egui::Color32::from_rgba_unmultiplied(r, g, b, 48),
+                    egui::Stroke::new(2.0_f32, theme::color32(tokens.cut_plane)),
+                ));
+            }
+        }
+        if let Some(pos) = self.picked_point.and_then(to_screen) {
+            painter.circle(
+                pos,
+                5.0,
+                theme::color32(tokens.pick_marker),
+                egui::Stroke::new(2.0_f32, theme::color32(tokens.viewport_bg)),
             );
         }
-        if self.picked_point.is_some() {
-            let pos = self.picked_screen_pos.unwrap_or(rect.center());
-            ui.painter()
-                .circle_filled(pos, 5.0, egui::Color32::from_rgb(230, 200, 40));
+    }
+
+    /// TOR-05-jOrfkkV / TOR-05-z7SkUGs / TOR-05-7Bqk6Wh: the Populated state — actions, run
+    /// line, the coloured mesh with its cut plane and pick, the point readout, the field
+    /// summary, the report preview, the derived-field selector, and the Force Breakdown.
+    pub fn render_populated(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport: &mut MeshViewport,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) -> PopulatedAction {
+        let mut action = PopulatedAction::default();
+        ui.horizontal(|ui| {
+            if ui.button(ADD_CUT_PLANE_LABEL).clicked() {
+                self.add_cut_plane();
+            }
+            if ui
+                .button(EXPORT_REPORT_LABEL)
+                .on_hover_text("Ctrl+E")
+                .clicked()
+            {
+                action.export_report = true;
+            }
+            // Always enabled: a disabled button would break Tab traversal in egui 0.28
+            // (see the workflow bar); without a cut plane it says what to do instead.
+            if ui.button(PICK_CENTRE_LABEL).clicked() {
+                self.pick_plane_centre();
+            }
+        });
+        ui.label(self.run_line());
+        if let Some(status) = &self.report_status {
+            ui.label(status);
         }
+        if let Some(banner) = self.report_banner.clone() {
+            if ui
+                .push_id("report_banner", |ui| banner.ui(ui))
+                .inner
+                .clicked()
+            {
+                self.report_banner = None;
+            }
+        }
+
+        let names = self.field_names();
+        let mut color_field = self.color_field.clone();
+        egui::ComboBox::from_label("Colour by")
+            .selected_text(self.display_name(&color_field))
+            .show_ui(ui, |ui| {
+                for name in &names {
+                    ui.selectable_value(&mut color_field, name.clone(), self.display_name(name));
+                }
+            });
+        if color_field != self.color_field {
+            self.color_field = color_field;
+            self.mesh_dirty = true;
+        }
+
+        let response = viewport.ui_with_response(ui, render_state);
+        let rect = response.rect;
+        self.viewport_rect = Some(rect);
+        if response.clicked() && self.cut_plane.is_some() {
+            match response.interact_pointer_pos() {
+                Some(pos) => {
+                    let (origin, direction) = viewport.screen_to_ray(pos, rect);
+                    self.pick_on_ray(origin, direction);
+                }
+                // Keyboard activation (Enter/Space on the focused viewport) has no pointer.
+                None => self.pick_plane_centre(),
+            }
+        }
+        self.draw_viewport_overlay(ui, viewport, rect);
+        if let Some(legend) = self.color_legend() {
+            ui.label(legend);
+        }
+        if let Some(text) = self.cut_plane_text() {
+            ui.label(format!("Cut plane: {text}"));
+        }
+
+        ui.label(PICK_HINT);
+        if let Some(message) = &self.pick_message {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        if let Some(line) = self.point_readout() {
+            ui.label(line);
+            ui.label(SAMPLING_NOTE);
+        }
+
+        ui.separator();
+        ui.label(
+            egui::RichText::new(format!(
+                "Fields at time {} (final time directory)",
+                self.time_name
+            ))
+            .strong(),
+        );
+        for line in self.field_summary_lines() {
+            ui.label(line);
+        }
+
+        ui.separator();
+        ui.label(egui::RichText::new("Report Preview").strong());
+        ui.label(self.case_line());
+        if self.run.converged() {
+            ui.label("Residuals converged.");
+        }
+
+        ui.separator();
+        self.render_field_selector(ui);
+        self.render_force_breakdown(ui);
+        action
     }
 
     /// TOR-05-qfryvEN: the field selector — lists the five derived fields and shows the
@@ -501,39 +1167,307 @@ impl PostProcessing {
                 }
             });
     }
+}
 
-    /// TOR-05-z7SkUGs: the point readout line; TOR-05-7Bqk6Wh's preview text.
-    pub fn render_readout_and_preview(&self, ui: &mut egui::Ui) {
-        ui.label("Click a point in the viewport to read a field value there.");
-        if let Some(point) = self.picked_point {
-            let values = self.picked_field_values();
-            let mut line = format!("Point ({:.2}, {:.2}, {:.2})", point[0], point[1], point[2]);
-            for (name, value) in &values {
-                line.push_str(&format!(" · {name} = {value}"));
-            }
-            ui.label(line);
+/// Hand-written OpenFOAM case fixtures — the same files a case solved from a plain WSL
+/// terminal leaves behind (FoamFile headers, `dimensions`, `boundaryField`), with no
+/// application metadata. Shared by this screen's tests and the app-level S-05 tests.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use std::path::Path;
+
+    pub const NX: usize = 5;
+    pub const NY: usize = 2;
+    pub const NZ: usize = 1;
+    pub const NU: f64 = 0.01;
+    /// Kinematic pressure (incompressible solvers such as simpleFoam).
+    pub const KINEMATIC: &str = "[0 2 -2 0 0 0 0]";
+    /// Static pressure in pascals (compressible solvers such as rhoSimpleFoam).
+    pub const PASCALS: &str = "[1 -1 -2 0 0 0 0]";
+
+    fn vertex_index(i: usize, j: usize, k: usize) -> usize {
+        i + j * (NX + 1) + k * (NX + 1) * (NY + 1)
+    }
+
+    fn cell_index(i: usize, j: usize, k: usize) -> usize {
+        i + j * NX + k * NX * NY
+    }
+
+    fn header(class: &str, object: &str) -> String {
+        format!(
+            "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       {class};\n    object      {object};\n}}\n// * * * * * * * //\n\n"
+        )
+    }
+
+    fn write_foam_list(path: &Path, class: &str, items: &[String]) {
+        let object = path.file_name().unwrap().to_string_lossy().to_string();
+        let mut text = header(class, &object);
+        text.push_str(&format!("{}\n(\n", items.len()));
+        for item in items {
+            text.push_str(item);
+            text.push('\n');
         }
-        ui.separator();
-        ui.label(format!(
-            "Case: {}, simpleFoam, {} cells.",
-            self.case_name,
-            self.cell_count()
-        ));
+        text.push_str(")\n");
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Every cell centre of the grid, in cell order.
+    pub fn cell_centres() -> Vec<[f64; 3]> {
+        let mut out = Vec::new();
+        for k in 0..NZ {
+            for j in 0..NY {
+                for i in 0..NX {
+                    out.push([i as f64 + 0.5, j as f64 + 0.5, k as f64 + 0.5]);
+                }
+            }
+        }
+        out
+    }
+
+    /// How many boundary faces the grid has (each drawn as two triangles).
+    pub const BOUNDARY_FACES: usize = 2 * (NY * NZ + NX * NZ + NX * NY);
+
+    /// Writes a complete solved case into `case_dir`: an `NX` x `NY` x `NZ` grid of unit hex
+    /// cells (`constant/polyMesh` with a boundary whose `walls` patch at y = 0 is the only
+    /// `type wall;` patch), `system/controlDict` naming `application`, `nu` in
+    /// `constant/transportProperties`, the initial-conditions directory `0`, and the final
+    /// time directory `1000` holding `p` (with `p_dims`) and `U` evaluated at every cell
+    /// centre.
+    pub fn write_grid_case(
+        case_dir: &Path,
+        application: &str,
+        p_dims: &str,
+        p_of: impl Fn([f64; 3]) -> f64,
+        u_of: impl Fn([f64; 3]) -> [f64; 3],
+    ) {
+        let point_count = (NX + 1) * (NY + 1) * (NZ + 1);
+        let mut points = vec![[0.0_f64; 3]; point_count];
+        for k in 0..=NZ {
+            for j in 0..=NY {
+                for i in 0..=NX {
+                    points[vertex_index(i, j, k)] = [i as f64, j as f64, k as f64];
+                }
+            }
+        }
+        let mut faces: Vec<Vec<usize>> = Vec::new();
+        let mut owner: Vec<usize> = Vec::new();
+        let mut neighbour: Vec<usize> = Vec::new();
+        for k in 0..NZ {
+            for j in 0..NY {
+                for i in 1..NX {
+                    faces.push(vec![
+                        vertex_index(i, j, k),
+                        vertex_index(i, j + 1, k),
+                        vertex_index(i, j + 1, k + 1),
+                        vertex_index(i, j, k + 1),
+                    ]);
+                    owner.push(cell_index(i - 1, j, k));
+                    neighbour.push(cell_index(i, j, k));
+                }
+            }
+        }
+        for k in 0..NZ {
+            for j in 1..NY {
+                for i in 0..NX {
+                    faces.push(vec![
+                        vertex_index(i, j, k),
+                        vertex_index(i + 1, j, k),
+                        vertex_index(i + 1, j, k + 1),
+                        vertex_index(i, j, k + 1),
+                    ]);
+                    owner.push(cell_index(i, j - 1, k));
+                    neighbour.push(cell_index(i, j, k));
+                }
+            }
+        }
+        let mut patches = Vec::new();
+        let start = faces.len();
+        for k in 0..NZ {
+            for j in 0..NY {
+                faces.push(vec![
+                    vertex_index(0, j, k),
+                    vertex_index(0, j, k + 1),
+                    vertex_index(0, j + 1, k + 1),
+                    vertex_index(0, j + 1, k),
+                ]);
+                owner.push(cell_index(0, j, k));
+            }
+        }
+        patches.push(("inlet", "patch", start, faces.len() - start));
+        let start = faces.len();
+        for k in 0..NZ {
+            for j in 0..NY {
+                faces.push(vec![
+                    vertex_index(NX, j, k),
+                    vertex_index(NX, j + 1, k),
+                    vertex_index(NX, j + 1, k + 1),
+                    vertex_index(NX, j, k + 1),
+                ]);
+                owner.push(cell_index(NX - 1, j, k));
+            }
+        }
+        patches.push(("outlet", "patch", start, faces.len() - start));
+        let start = faces.len();
+        for k in 0..NZ {
+            for i in 0..NX {
+                faces.push(vec![
+                    vertex_index(i, 0, k),
+                    vertex_index(i + 1, 0, k),
+                    vertex_index(i + 1, 0, k + 1),
+                    vertex_index(i, 0, k + 1),
+                ]);
+                owner.push(cell_index(i, 0, k));
+            }
+        }
+        patches.push(("walls", "wall", start, faces.len() - start));
+        let start = faces.len();
+        for k in 0..NZ {
+            for i in 0..NX {
+                faces.push(vec![
+                    vertex_index(i, NY, k),
+                    vertex_index(i, NY, k + 1),
+                    vertex_index(i + 1, NY, k + 1),
+                    vertex_index(i + 1, NY, k),
+                ]);
+                owner.push(cell_index(i, NY - 1, k));
+            }
+        }
+        patches.push(("top", "patch", start, faces.len() - start));
+        let start = faces.len();
+        for &(k, owner_k) in &[(0, 0), (NZ, NZ - 1)] {
+            for j in 0..NY {
+                for i in 0..NX {
+                    faces.push(vec![
+                        vertex_index(i, j, k),
+                        vertex_index(i + 1, j, k),
+                        vertex_index(i + 1, j + 1, k),
+                        vertex_index(i, j + 1, k),
+                    ]);
+                    owner.push(cell_index(i, j, owner_k));
+                }
+            }
+        }
+        patches.push(("frontAndBack", "empty", start, faces.len() - start));
+
+        let dir = case_dir.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let point_lines: Vec<String> = points
+            .iter()
+            .map(|p| format!("({} {} {})", p[0], p[1], p[2]))
+            .collect();
+        write_foam_list(&dir.join("points"), "vectorField", &point_lines);
+        let face_lines: Vec<String> = faces
+            .iter()
+            .map(|f| {
+                let ids: Vec<String> = f.iter().map(|i| i.to_string()).collect();
+                format!("{}({})", f.len(), ids.join(" "))
+            })
+            .collect();
+        write_foam_list(&dir.join("faces"), "faceList", &face_lines);
+        let owner_lines: Vec<String> = owner.iter().map(|o| o.to_string()).collect();
+        write_foam_list(&dir.join("owner"), "labelList", &owner_lines);
+        let neighbour_lines: Vec<String> = neighbour.iter().map(|n| n.to_string()).collect();
+        write_foam_list(&dir.join("neighbour"), "labelList", &neighbour_lines);
+        let mut boundary = header("polyBoundaryMesh", "boundary");
+        boundary.push_str(&format!("{}\n(\n", patches.len()));
+        for (name, patch_type, start_face, n_faces) in &patches {
+            boundary.push_str(&format!(
+                "    {name}\n    {{\n        type {patch_type};\n        nFaces {n_faces};\n        startFace {start_face};\n    }}\n"
+            ));
+        }
+        boundary.push_str(")\n");
+        std::fs::write(dir.join("boundary"), boundary).unwrap();
+
+        std::fs::write(
+            case_dir.join("constant/transportProperties"),
+            format!(
+                "{}transportModel  Newtonian;\nnu              [0 2 -1 0 0 0 0] {NU};\n",
+                header("dictionary", "transportProperties")
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(case_dir.join("system")).unwrap();
+        std::fs::write(
+            case_dir.join("system/controlDict"),
+            format!(
+                "{}application     {application};\nstartFrom       latestTime;\nendTime         1000;\n",
+                header("dictionary", "controlDict")
+            ),
+        )
+        .unwrap();
+
+        let centres = cell_centres();
+        for (time, final_values) in [("0", false), ("1000", true)] {
+            let time_dir = case_dir.join(time);
+            std::fs::create_dir_all(&time_dir).unwrap();
+            let mut p_text = header("volScalarField", "p");
+            p_text.push_str(&format!("dimensions      {p_dims};\n\n"));
+            let mut u_text = header("volVectorField", "U");
+            u_text.push_str("dimensions      [0 1 -1 0 0 0 0];\n\n");
+            if final_values {
+                p_text.push_str(&format!(
+                    "internalField   nonuniform List<scalar>\n{}\n(\n",
+                    centres.len()
+                ));
+                u_text.push_str(&format!(
+                    "internalField   nonuniform List<vector>\n{}\n(\n",
+                    centres.len()
+                ));
+                for c in &centres {
+                    p_text.push_str(&format!("{}\n", p_of(*c)));
+                    let u = u_of(*c);
+                    u_text.push_str(&format!("({} {} {})\n", u[0], u[1], u[2]));
+                }
+                p_text.push_str(")\n;\n");
+                u_text.push_str(")\n;\n");
+            } else {
+                p_text.push_str("internalField   uniform 0;\n");
+                u_text.push_str("internalField   uniform (0 0 0);\n");
+            }
+            p_text.push_str(
+                "\nboundaryField\n{\n    walls\n    {\n        type zeroGradient;\n    }\n}\n",
+            );
+            u_text
+                .push_str("\nboundaryField\n{\n    walls\n    {\n        type noSlip;\n    }\n}\n");
+            std::fs::write(time_dir.join("p"), p_text).unwrap();
+            std::fs::write(time_dir.join("U"), u_text).unwrap();
+        }
+    }
+
+    /// The linear reference fields the point-readout tests use: affine in x and y, so the
+    /// linear reconstruction at any point is exact.
+    pub fn linear_p(c: [f64; 3]) -> f64 {
+        100.0 + 0.2 * c[0] + 0.3 * c[1]
+    }
+
+    pub fn linear_u(c: [f64; 3]) -> [f64; 3] {
+        [1.0 + 0.1 * c[0], 2.0 - 0.1 * c[1], 0.0]
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{self, linear_p, linear_u, KINEMATIC, PASCALS};
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     fn unique_dir(label: &str) -> PathBuf {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "stokesfoam-post-processing-screen-test-{label}-{}-{n}",
             std::process::id()
-        ))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    impl PostProcessing {
+        /// Opens `case_dir` as a run from outside the application and waits for the load.
+        fn open_now(&mut self, case_dir: &Path, case_name: &str) {
+            self.open(case_dir, case_name, RunSignal::NoRecord, Instant::now());
+            self.wait_for_load();
+        }
     }
 
     fn write_poly_mesh(case_dir: &Path) {
@@ -553,31 +1487,63 @@ mod tests {
         std::fs::create_dir_all(time_dir).unwrap();
         std::fs::write(
             time_dir.join("p"),
-            "internalField nonuniform List<scalar>\n1\n(\n-142.3\n)\n;",
+            "dimensions [1 -1 -2 0 0 0 0];\ninternalField nonuniform List<scalar>\n1\n(\n-142.3\n)\n;",
         )
         .unwrap();
         std::fs::write(
             time_dir.join("U"),
-            "internalField nonuniform List<vector>\n1\n(\n(18.1 0.2 -0.4)\n)\n;",
+            "dimensions [0 1 -1 0 0 0 0];\ninternalField nonuniform List<vector>\n1\n(\n(18.1 0.2 -0.4)\n)\n;",
         )
         .unwrap();
     }
 
-    /// TOR-05-QgkX7gX: before any run exists, the screen stays Empty with no disk access.
+    fn converged_record(case_dir: &Path, status: RunStatusRecord) -> RunHistory {
+        let mut history = RunHistory::default();
+        history.push(run_control::history::RunRecord {
+            id: "run-1".to_string(),
+            started_at: "2026-11-18T09:00:00Z".to_string(),
+            status,
+            source: run_control::history::RunSource::Interactive,
+            log_path: None,
+            locked: false,
+            case_dir: Some(case_dir.to_path_buf()),
+            final_iteration: Some(1204),
+        });
+        history
+    }
+
+    /// TOR-05-QgkX7gX: no record and nothing past `0` on disk is Empty; a record whose latest
+    /// run is still running (or failed) is Empty even with complete fields on disk; a
+    /// converged record opens.
     #[test]
-    fn test_maybe_open_stays_empty_with_no_run_on_disk() {
+    fn test_sync_is_empty_until_the_latest_run_has_converged() {
         let case_dir = unique_dir("no-run");
         std::fs::create_dir_all(case_dir.join("0")).unwrap();
-
         let mut screen = PostProcessing::default();
-        screen.maybe_open(&case_dir, "demo");
+        screen.sync(&case_dir, "demo", RunSignal::NoRecord, true, Instant::now());
         assert_eq!(screen.state, ScreenState::Empty);
+
+        fixtures::write_grid_case(&case_dir, "simpleFoam", KINEMATIC, linear_p, linear_u);
+        for status in [RunStatusRecord::Running, RunStatusRecord::Failed] {
+            let signal = RunSignal::from_history(&converged_record(&case_dir, status), &case_dir);
+            screen.sync(&case_dir, "demo", signal, true, Instant::now());
+            assert_eq!(screen.state, ScreenState::Empty, "{status:?}");
+        }
+        let signal = RunSignal::from_history(
+            &converged_record(&case_dir, RunStatusRecord::Converged),
+            &case_dir,
+        );
+        screen.sync(&case_dir, "demo", signal, false, Instant::now());
+        assert_eq!(screen.state, ScreenState::Loading);
+        screen.wait_for_load();
+        assert_eq!(screen.state, ScreenState::Populated);
+        assert_eq!(screen.run_line(), "Run 1 · Converged at iteration 1,204");
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
-    /// TOR-05-jOrfkkV: a case built entirely outside the application (no app metadata) opens
-    /// and its fields are readable.
+    /// TOR-05-jOrfkkV: a case built entirely outside the application (no app metadata) opens,
+    /// its fields are summarised with their own units, and its boundary surface is coloured.
     #[test]
     fn test_open_reads_an_externally_built_case() {
         let case_dir = unique_dir("external");
@@ -585,76 +1551,95 @@ mod tests {
         write_fields(&case_dir.join("1000"));
 
         let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "plane.stl");
+        screen.open_now(&case_dir, "plane.stl");
         assert_eq!(screen.state, ScreenState::Populated);
         assert_eq!(screen.cell_count(), 1);
-
-        let _ = std::fs::remove_dir_all(&case_dir);
-    }
-
-    /// TOR-05-z7SkUGs: adding a cut plane then handling a click that lands on it produces a
-    /// point readout with the field values at that point's nearest cell.
-    #[test]
-    fn test_add_cut_plane_and_click_reads_field_value_at_point() {
-        let case_dir = unique_dir("pick");
-        write_poly_mesh(&case_dir);
-        write_fields(&case_dir.join("1000"));
-
-        let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "plane.stl");
-        screen.add_cut_plane();
-        assert!(screen.cut_plane.is_some());
-
-        let plane = screen.cut_plane.unwrap();
-        // A ray straight along the plane's own axis from well outside the mesh always hits it.
-        let axis_index = match plane.axis {
-            cut_plane::Axis::X => 0,
-            cut_plane::Axis::Y => 1,
-            cut_plane::Axis::Z => 2,
-        };
-        let mut origin = [0.0_f32; 3];
-        origin[axis_index] = -100.0;
-        let mut direction = [0.0_f32; 3];
-        direction[axis_index] = 1.0;
-
-        screen.handle_click(egui::pos2(0.0, 0.0), origin, direction);
-        assert!(screen.picked_point.is_some());
-
-        let values = screen.picked_field_values();
-        assert!(values
-            .iter()
-            .any(|(name, value)| name == "p" && value == "-142.3"));
-        assert!(values
-            .iter()
-            .any(|(name, value)| name == "U" && value == "(18.1, 0.2, -0.4)"));
-
-        let _ = std::fs::remove_dir_all(&case_dir);
-    }
-
-    /// TOR-05-7Bqk6Wh: the generated report contains the case name, cell count, and the
-    /// displayed field values once a point has been picked.
-    #[test]
-    fn test_export_report_contains_case_values_and_metadata() {
-        let case_dir = unique_dir("report");
-        write_poly_mesh(&case_dir);
-        write_fields(&case_dir.join("1000"));
-
-        let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "plane.stl");
-        screen.add_cut_plane();
-        screen.handle_click(egui::pos2(0.0, 0.0), [0.0, 0.0, -100.0], [0.0, 0.0, 1.0]);
-
-        let point = screen.picked_point.expect("a point should be picked");
-        let values = screen.picked_field_values();
-        let text = post_processing::report::generate_report_text(
-            &screen.case_name,
-            "simpleFoam",
-            screen.cell_count(),
-            point,
-            &values,
+        assert_eq!(
+            screen.field_summary_lines(),
+            vec![
+                "p: min -142.3 · max -142.3 · mean -142.3 Pa".to_string(),
+                format!(
+                    "|U|: min {0} · max {0} · mean {0} m/s",
+                    format_number((18.1f64 * 18.1 + 0.2 * 0.2 + 0.4 * 0.4).sqrt())
+                ),
+            ]
         );
-        assert!(text.contains("Case: plane.stl, simpleFoam, 1 cells."));
-        assert!(text.contains("p = -142.3"));
+        let (mesh, colors) = screen.take_mesh_update().expect("a surface to draw");
+        assert_eq!(mesh.triangles.len(), 2);
+        assert_eq!(colors.len(), 2);
+        assert!(screen.take_mesh_update().is_none(), "handed over once");
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-z7SkUGs (unit): a ray through a known point of the cut plane reads the affine
+    /// reference fields' exact values there, in the fields' own units.
+    #[test]
+    fn test_pick_on_ray_reads_the_exact_value_at_the_point() {
+        let case_dir = unique_dir("pick");
+        fixtures::write_grid_case(&case_dir, "simpleFoam", KINEMATIC, linear_p, linear_u);
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "grid");
+        screen.add_cut_plane();
+        assert_eq!(screen.cut_plane_text().as_deref(), Some("z = 0.5 m"));
+
+        screen.pick_on_ray([2.25, 1.25, 10.0], [0.0, 0.0, -1.0]);
+        assert_eq!(
+            screen.point_readout().as_deref(),
+            Some("Point (2.25, 1.25, 0.50) · p = 100.825 m²/s² · U = (1.225, 1.875, 0) m/s")
+        );
+
+        // A ray missing the plane's in-mesh rectangle picks nothing and says so.
+        screen.pick_on_ray([20.0, 1.25, 10.0], [0.0, 0.0, -1.0]);
+        assert_eq!(screen.picked_point, None);
+        assert!(screen.pick_message.is_some());
+
+        // Keyboard alternative: the plane centre.
+        screen.pick_plane_centre();
+        assert_eq!(screen.picked_point, Some([2.5, 1.0, 0.5]));
+
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-7Bqk6Wh (unit): the report holds the case values and metadata; without a picked
+    /// point it says so; a missing solver name is refused with the fix.
+    #[test]
+    fn test_export_report_to_writes_values_and_metadata() {
+        let case_dir = unique_dir("report");
+        fixtures::write_grid_case(&case_dir, "rhoSimpleFoam", PASCALS, linear_p, linear_u);
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "grid");
+        screen.add_cut_plane();
+
+        let path = case_dir.join("report.txt");
+        screen.export_report_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("Case: grid, rhoSimpleFoam, 10 cells.\n"),
+            "{text}"
+        );
+        assert!(text.contains("Cut plane: z = 0.5 m\n"), "{text}");
+        assert!(
+            text.contains("  p: min 100.25 · max 101.35 · mean 100.8 Pa\n"),
+            "{text}"
+        );
+        assert!(text.contains("Point readout: no point picked on the cut plane.\n"));
+        assert!(!text.contains("Point ("), "no fabricated origin");
+
+        std::fs::write(
+            case_dir.join("system/controlDict"),
+            "startFrom latestTime;\n",
+        )
+        .unwrap();
+        screen.retry(Instant::now());
+        screen.wait_for_load();
+        let banner = screen.export_report_to(&path).unwrap_err();
+        assert_eq!(
+            banner.problem,
+            "Could not export the report: the solver is unknown (system/controlDict has no \
+             application entry)."
+        );
+        assert_eq!(screen.report_banner, Some(banner));
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }
@@ -674,7 +1659,7 @@ mod tests {
         .unwrap(); // truncated: never closes the list.
 
         let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "plane.stl");
+        screen.open_now(&case_dir, "plane.stl");
         assert_eq!(screen.state, ScreenState::Error);
         let banner = screen.error.clone().expect("error banner should be set");
         assert_eq!(
@@ -686,247 +1671,101 @@ mod tests {
 
         // Retry: fix the file, re-open the same case_dir, now succeeds.
         write_fields(&time_dir);
-        screen.open(&case_dir, "plane.stl");
+        screen.retry(Instant::now());
+        screen.wait_for_load();
         assert_eq!(screen.state, ScreenState::Populated);
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
-    /// TOR-05-qfryvEN's 10-cell reference fixture: a 5x2x1 grid of unit cells (10 cells) with
-    /// the known analytic field `U = (-k*y, k*x, 0)` (a uniform rigid-body rotation) and a
-    /// uniform kinematic pressure `p0`. Writes real `constant/polyMesh/{points,faces,owner,
-    /// neighbour,boundary}` and a real time directory — the same files a real OpenFOAM case
-    /// would have — so the derived fields are exercised end to end, not just at the unit level
-    /// `derived_fields.rs` already covers.
-    mod rotation_fixture {
-        use super::*;
+    /// TOR-05-NdYX1ws caveat: `p` written but `U` not yet is incomplete, not Populated.
+    #[test]
+    fn test_time_directory_with_p_but_no_u_is_incomplete() {
+        let case_dir = unique_dir("p-only");
+        write_poly_mesh(&case_dir);
+        write_fields(&case_dir.join("1000"));
+        std::fs::remove_file(case_dir.join("1000/U")).unwrap();
 
-        const NX: usize = 5;
-        const NY: usize = 2;
-        const NZ: usize = 1;
-        pub const K: f64 = 2.0;
-        pub const NU: f64 = 0.01;
-        pub const P0: f64 = 10.0;
-
-        fn vertex_index(i: usize, j: usize, k: usize) -> usize {
-            i + j * (NX + 1) + k * (NX + 1) * (NY + 1)
-        }
-
-        fn cell_index(i: usize, j: usize, k: usize) -> usize {
-            i + j * NX + k * NX * NY
-        }
-
-        fn write_foam_list(path: &Path, items: &[String]) {
-            let mut text = String::from("FoamFile\n{\n}\n\n");
-            text.push_str(&format!("{}\n(\n", items.len()));
-            for item in items {
-                text.push_str(item);
-                text.push('\n');
-            }
-            text.push_str(")\n");
-            std::fs::write(path, text).unwrap();
-        }
-
-        /// Builds and writes the full fixture into `case_dir`, returning the owner-cell index
-        /// of each wall face in face order (the "walls" patch, at `y=0`), for test assertions.
-        pub fn write_fixture(case_dir: &Path) {
-            let point_count = (NX + 1) * (NY + 1) * (NZ + 1);
-            let mut points = vec![[0.0_f64; 3]; point_count];
-            for k in 0..=NZ {
-                for j in 0..=NY {
-                    for i in 0..=NX {
-                        points[vertex_index(i, j, k)] = [i as f64, j as f64, k as f64];
-                    }
-                }
-            }
-
-            let mut faces: Vec<Vec<usize>> = Vec::new();
-            let mut owner: Vec<usize> = Vec::new();
-            let mut neighbour: Vec<usize> = Vec::new();
-
-            // Internal x-faces (between cell (i-1,j,k) and (i,j,k)).
-            for k in 0..NZ {
-                for j in 0..NY {
-                    for i in 1..NX {
-                        faces.push(vec![
-                            vertex_index(i, j, k),
-                            vertex_index(i, j + 1, k),
-                            vertex_index(i, j + 1, k + 1),
-                            vertex_index(i, j, k + 1),
-                        ]);
-                        owner.push(cell_index(i - 1, j, k));
-                        neighbour.push(cell_index(i, j, k));
-                    }
-                }
-            }
-            // Internal y-faces (between cell (i,j-1,k) and (i,j,k)).
-            for k in 0..NZ {
-                for j in 1..NY {
-                    for i in 0..NX {
-                        faces.push(vec![
-                            vertex_index(i, j, k),
-                            vertex_index(i + 1, j, k),
-                            vertex_index(i + 1, j, k + 1),
-                            vertex_index(i, j, k + 1),
-                        ]);
-                        owner.push(cell_index(i, j - 1, k));
-                        neighbour.push(cell_index(i, j, k));
-                    }
-                }
-            }
-            // Boundary faces, grouped by patch: inlet (x=0), outlet (x=NX), walls (y=0, the
-            // only `type wall;` patch), top (y=NY), frontAndBack (z=0 and z=NZ).
-            let mut patch_ranges = Vec::new();
-
-            let start = faces.len();
-            for k in 0..NZ {
-                for j in 0..NY {
-                    faces.push(vec![
-                        vertex_index(0, j, k),
-                        vertex_index(0, j, k + 1),
-                        vertex_index(0, j + 1, k + 1),
-                        vertex_index(0, j + 1, k),
-                    ]);
-                    owner.push(cell_index(0, j, k));
-                }
-            }
-            patch_ranges.push(("inlet", "patch", start, faces.len() - start));
-
-            let start = faces.len();
-            for k in 0..NZ {
-                for j in 0..NY {
-                    faces.push(vec![
-                        vertex_index(NX, j, k),
-                        vertex_index(NX, j + 1, k),
-                        vertex_index(NX, j + 1, k + 1),
-                        vertex_index(NX, j, k + 1),
-                    ]);
-                    owner.push(cell_index(NX - 1, j, k));
-                }
-            }
-            patch_ranges.push(("outlet", "patch", start, faces.len() - start));
-
-            let start = faces.len();
-            for k in 0..NZ {
-                for i in 0..NX {
-                    faces.push(vec![
-                        vertex_index(i, 0, k),
-                        vertex_index(i + 1, 0, k),
-                        vertex_index(i + 1, 0, k + 1),
-                        vertex_index(i, 0, k + 1),
-                    ]);
-                    owner.push(cell_index(i, 0, k));
-                }
-            }
-            patch_ranges.push(("walls", "wall", start, faces.len() - start));
-
-            let start = faces.len();
-            for k in 0..NZ {
-                for i in 0..NX {
-                    faces.push(vec![
-                        vertex_index(i, NY, k),
-                        vertex_index(i, NY, k + 1),
-                        vertex_index(i + 1, NY, k + 1),
-                        vertex_index(i + 1, NY, k),
-                    ]);
-                    owner.push(cell_index(i, NY - 1, k));
-                }
-            }
-            patch_ranges.push(("top", "patch", start, faces.len() - start));
-
-            let start = faces.len();
-            for &(k, owner_k) in &[(0, 0), (NZ, NZ - 1)] {
-                for j in 0..NY {
-                    for i in 0..NX {
-                        faces.push(vec![
-                            vertex_index(i, j, k),
-                            vertex_index(i + 1, j, k),
-                            vertex_index(i + 1, j + 1, k),
-                            vertex_index(i, j + 1, k),
-                        ]);
-                        owner.push(cell_index(i, j, owner_k));
-                    }
-                }
-            }
-            patch_ranges.push(("frontAndBack", "patch", start, faces.len() - start));
-
-            let dir = case_dir.join("constant").join("polyMesh");
-            std::fs::create_dir_all(&dir).unwrap();
-
-            let point_lines: Vec<String> = points
-                .iter()
-                .map(|p| format!("({} {} {})", p[0], p[1], p[2]))
-                .collect();
-            write_foam_list(&dir.join("points"), &point_lines);
-
-            let face_lines: Vec<String> = faces
-                .iter()
-                .map(|f| {
-                    format!(
-                        "{}({})",
-                        f.len(),
-                        f.iter()
-                            .map(|i| i.to_string())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    )
-                })
-                .collect();
-            write_foam_list(&dir.join("faces"), &face_lines);
-
-            let owner_lines: Vec<String> = owner.iter().map(|o| o.to_string()).collect();
-            write_foam_list(&dir.join("owner"), &owner_lines);
-
-            let neighbour_lines: Vec<String> = neighbour.iter().map(|n| n.to_string()).collect();
-            write_foam_list(&dir.join("neighbour"), &neighbour_lines);
-
-            let mut boundary_text = String::from("FoamFile\n{\n}\n\n");
-            boundary_text.push_str(&format!("{}\n(\n", patch_ranges.len()));
-            for (name, patch_type, start_face, n_faces) in &patch_ranges {
-                boundary_text.push_str(&format!(
-                    "    {name}\n    {{\n        type {patch_type};\n        nFaces {n_faces};\n        startFace {start_face};\n    }}\n"
-                ));
-            }
-            boundary_text.push_str(")\n");
-            std::fs::write(dir.join("boundary"), boundary_text).unwrap();
-
-            // Analytic field: U = (-k*y, k*x, 0), p = p0 (uniform kinematic pressure). This
-            // loop's nesting (k outer, j middle, i innermost) enumerates cells in exactly
-            // `cell_index`'s order, so `u_lines[n]` is cell `n`'s velocity.
-            let cell_count = NX * NY * NZ;
-            let mut u_lines = Vec::with_capacity(cell_count);
-            for _k in 0..NZ {
-                for j in 0..NY {
-                    for i in 0..NX {
-                        let x = i as f64 + 0.5;
-                        let y = j as f64 + 0.5;
-                        u_lines.push(format!("({} {} 0)", -K * y, K * x));
-                    }
-                }
-            }
-            let time_dir = case_dir.join("1000");
-            std::fs::create_dir_all(&time_dir).unwrap();
-            let mut u_text = String::from("internalField nonuniform List<vector>\n");
-            u_text.push_str(&format!("{cell_count}\n(\n"));
-            for line in &u_lines {
-                u_text.push_str(line);
-                u_text.push('\n');
-            }
-            u_text.push_str(")\n;\n");
-            std::fs::write(time_dir.join("U"), u_text).unwrap();
-            std::fs::write(time_dir.join("p"), format!("internalField uniform {P0};\n")).unwrap();
-
-            std::fs::create_dir_all(case_dir.join("constant")).unwrap();
-            std::fs::write(
-                case_dir.join("constant/transportProperties"),
-                format!("nu              [0 2 -1 0 0 0 0] {NU};\n"),
-            )
-            .unwrap();
-        }
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "plane.stl");
+        assert_eq!(screen.state, ScreenState::Error);
+        assert_eq!(
+            screen.error.as_ref().unwrap().problem,
+            "Could not read the result fields: the time directory is incomplete."
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 
-    fn unique_case_dir(label: &str) -> PathBuf {
-        unique_dir(label)
+    /// A missing mesh, a damaged mesh, and a decomposed-only run each get their own message
+    /// and fix — not "the time directory is incomplete".
+    #[test]
+    fn test_mesh_and_decomposed_failures_are_named_accurately() {
+        let case_dir = unique_dir("named-failures");
+        write_fields(&case_dir.join("1000"));
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "plane.stl");
+        assert_eq!(
+            screen.error.as_ref().unwrap().display_text(),
+            "Could not read the mesh: the case has no constant/polyMesh. Mesh the case on the \
+             Mesh tab, then retry."
+        );
+
+        write_poly_mesh(&case_dir);
+        std::fs::write(case_dir.join("constant/polyMesh/owner"), "1\n(\n").unwrap();
+        screen.retry(Instant::now());
+        screen.wait_for_load();
+        assert_eq!(
+            screen.error.as_ref().unwrap().display_text(),
+            "Could not read the mesh: constant/polyMesh is damaged or inconsistent. Re-run the \
+             mesher for this case, then retry."
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
+
+        let case_dir = unique_dir("decomposed");
+        write_fields(&case_dir.join("processor0").join("1000"));
+        write_fields(&case_dir.join("processor1").join("1000"));
+        screen.sync(
+            &case_dir,
+            "plane.stl",
+            RunSignal::NoRecord,
+            true,
+            Instant::now(),
+        );
+        screen.wait_for_load();
+        assert_eq!(
+            screen.error.as_ref().unwrap().display_text(),
+            "Could not read the result fields: the results are only in the processor* \
+             directories of a parallel run. Run reconstructPar in the case folder, then retry."
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    #[test]
+    fn test_format_number_trims_and_rounds() {
+        assert_eq!(format_number(-142.3), "-142.3");
+        assert_eq!(format_number(100.825_000_1), "100.825");
+        assert_eq!(format_number(2.0), "2");
+        assert_eq!(format_number(-0.0001), "0");
+    }
+
+    mod rotation_fixture {
+        use super::*;
+        pub const K: f64 = 2.0;
+        pub const NU: f64 = fixtures::NU;
+        pub const P0: f64 = 10.0;
+
+        /// TOR-05-qfryvEN's 10-cell reference fixture: the 5x2x1 grid with the known analytic
+        /// field `U = (-k*y, k*x, 0)` (a uniform rigid-body rotation) and a uniform kinematic
+        /// pressure `p0`.
+        pub fn write_fixture(case_dir: &Path) {
+            fixtures::write_grid_case(
+                case_dir,
+                "simpleFoam",
+                KINEMATIC,
+                |_| P0,
+                |c| [-K * c[1], K * c[0], 0.0],
+            );
+        }
     }
 
     /// TOR-05-qfryvEN: "Total pressure", "Vorticity", "Q-criterion", "Wall shear stress", and
@@ -936,11 +1775,11 @@ mod tests {
     fn test_derived_fields_match_analytic_reference_fixture_within_tolerance() {
         use rotation_fixture::{K, NU, P0};
 
-        let case_dir = unique_case_dir("derived-fields");
+        let case_dir = unique_dir("derived-fields");
         rotation_fixture::write_fixture(&case_dir);
 
         let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "reference");
+        screen.open_now(&case_dir, "reference");
         assert_eq!(screen.state, ScreenState::Populated);
         assert_eq!(screen.cell_count(), 10);
         assert_eq!(screen.nu, Some(NU));
@@ -1032,7 +1871,7 @@ mod tests {
     /// matching the hand-written forces output within 0.01 percent (exact here).
     #[test]
     fn test_force_breakdown_lists_every_wall_patch_and_a_total_row() {
-        let case_dir = unique_case_dir("force-breakdown");
+        let case_dir = unique_dir("force-breakdown");
         write_poly_mesh(&case_dir); // from the existing single-cell fixture, no boundary file.
         write_fields(&case_dir.join("1000"));
 
@@ -1050,7 +1889,7 @@ mod tests {
         std::fs::write(dir.join("boundary"), boundary_text).unwrap();
 
         let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "plane.stl");
+        screen.open_now(&case_dir, "plane.stl");
         assert_eq!(screen.state, ScreenState::Populated);
 
         let mut wall_patches = screen.wall_patch_names();
@@ -1095,12 +1934,12 @@ mod tests {
     /// fields show a named "unavailable" message rather than silently disappearing.
     #[test]
     fn test_selected_field_value_text_names_wall_field_unavailable_without_nu() {
-        let case_dir = unique_case_dir("no-nu");
+        let case_dir = unique_dir("no-nu");
         rotation_fixture::write_fixture(&case_dir);
         std::fs::remove_file(case_dir.join("constant/transportProperties")).unwrap();
 
         let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "reference");
+        screen.open_now(&case_dir, "reference");
         assert_eq!(screen.nu, None);
 
         screen.selected_field = DerivedField::WallShearStress;
@@ -1115,7 +1954,7 @@ mod tests {
     /// and the wall-based fields work.
     #[test]
     fn test_open_reads_nu_from_physical_properties_when_transport_properties_is_absent() {
-        let case_dir = unique_case_dir("physical-properties");
+        let case_dir = unique_dir("physical-properties");
         rotation_fixture::write_fixture(&case_dir);
         std::fs::remove_file(case_dir.join("constant/transportProperties")).unwrap();
         std::fs::write(
@@ -1128,7 +1967,7 @@ mod tests {
         .unwrap();
 
         let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "reference");
+        screen.open_now(&case_dir, "reference");
         assert_eq!(screen.nu, Some(rotation_fixture::NU));
 
         let _ = std::fs::remove_dir_all(&case_dir);
@@ -1138,7 +1977,7 @@ mod tests {
     /// surfaces a named message through the screen, not a silently empty table.
     #[test]
     fn test_force_breakdown_names_the_patch_with_no_forces_output() {
-        let case_dir = unique_case_dir("force-breakdown-missing");
+        let case_dir = unique_dir("force-breakdown-missing");
         write_poly_mesh(&case_dir);
         write_fields(&case_dir.join("1000"));
         let dir = case_dir.join("constant").join("polyMesh");
@@ -1149,7 +1988,7 @@ mod tests {
         .unwrap();
 
         let mut screen = PostProcessing::default();
-        screen.open(&case_dir, "plane.stl");
+        screen.open_now(&case_dir, "plane.stl");
         // No postProcessing/walls_forces output written at all.
 
         let message = screen

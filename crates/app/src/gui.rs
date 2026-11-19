@@ -15,7 +15,9 @@ use crate::screens::geometry_workspace::{
 };
 use crate::screens::history_trust::{HistoryTrust, ScreenState as HistoryScreenState};
 use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
-use crate::screens::post_processing::{PostProcessing, ScreenState as PostProcessingScreenState};
+use crate::screens::post_processing::{
+    PostProcessing, RunSignal, ScreenState as PostProcessingScreenState,
+};
 use crate::screens::run_monitoring::{
     RunMonitoring, RunMonitoringEvent, ScreenState as RunScreenState,
 };
@@ -35,6 +37,11 @@ use std::time::Instant;
 const OPEN_PROJECT_MENU_TEXT: &str = "Open Project…";
 const OPEN_PROJECT_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyO);
 
+/// Desktop conventions / TOR-05-7Bqk6Wh: File > Export Report… (Ctrl+E) — the same action as
+/// Post-Processing's "Export Report…" button.
+const EXPORT_REPORT_MENU_TEXT: &str = "Export Report…";
+const EXPORT_REPORT_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyE);
+
 /// Desktop conventions: Run > Run (F5) and Run > Stop (Shift+F5) — the standard Windows
 /// start/stop-debugging keys, for starting and stopping the solver.
 const RUN_MENU_TEXT: &str = "Run";
@@ -48,6 +55,7 @@ struct NativeMenu {
     menu: Menu,
     about_id: muda::MenuId,
     open_project_id: muda::MenuId,
+    export_report_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
 }
@@ -66,6 +74,13 @@ fn build_native_menu() -> NativeMenu {
         Some(Accelerator::new(Some(modifiers), code)),
     );
     let _ = file_menu.append(&open_project_item);
+    let (modifiers, code) = EXPORT_REPORT_ACCELERATOR;
+    let export_report_item = MenuItem::new(
+        EXPORT_REPORT_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(modifiers), code)),
+    );
+    let _ = file_menu.append(&export_report_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
     let _ = file_menu.append(&PredefinedMenuItem::close_window(Some("Close")));
     let _ = file_menu.append(&PredefinedMenuItem::quit(Some("Quit")));
@@ -113,6 +128,7 @@ fn build_native_menu() -> NativeMenu {
         menu,
         about_id: about_item.id().clone(),
         open_project_id: open_project_item.id().clone(),
+        export_report_id: export_report_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
     }
@@ -123,6 +139,12 @@ fn build_native_menu() -> NativeMenu {
 /// egui's input, the same way Ctrl+Z is.
 fn open_project_shortcut_pressed(input: &egui::InputState) -> bool {
     input.key_pressed(egui::Key::O) && input.modifiers.command && !input.modifiers.shift
+}
+
+/// Desktop conventions: Ctrl+E exports the Post-Processing report (File > Export Report…),
+/// read from egui's input like Ctrl+O.
+fn export_report_shortcut_pressed(input: &egui::InputState) -> bool {
+    input.key_pressed(egui::Key::E) && input.modifiers.command && !input.modifiers.shift
 }
 
 /// Desktop conventions: F5 starts the solver (Run > Run), read from egui's input like Ctrl+O.
@@ -242,10 +264,17 @@ struct StokesFoamApp {
     /// Added to `Instant::now()` for every elapsed-time decision (S-04's Cancel-after-10-s);
     /// zero in the app, advanced by tests instead of sleeping.
     clock_offset: std::time::Duration,
+    /// `true` for the frame the Post-Processing tab is entered — S-05 then re-checks the case
+    /// folder for results from a run made outside the application.
+    post_processing_entered: bool,
+    /// Asks where to save the Post-Processing report (a native Save dialog in the app; tests
+    /// return a path directly). Gets the suggested file name.
+    report_save_dialog: ReportPathPicker,
 }
 
 type SolverBackendFactory = Box<dyn Fn() -> Box<dyn wsl2_bridge::Backend + Send>>;
 type LogOpener = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
+type ReportPathPicker = Box<dyn FnMut(&str) -> Option<PathBuf>>;
 
 /// Opens `path` in Notepad (Windows' always-present text viewer).
 fn open_in_notepad(path: &Path) -> std::io::Result<()> {
@@ -264,6 +293,15 @@ fn open_in_notepad(path: &Path) -> std::io::Result<()> {
             "opening a log needs Windows",
         ))
     }
+}
+
+/// TOR-05-7Bqk6Wh / Desktop conventions: the native Save dialog for the report, filtered to
+/// text files.
+fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_file_name(default_name)
+        .add_filter("Text report", &["txt"])
+        .save_file()
 }
 
 /// TOR-01-vMMxqON (docking half): the model tree / 3D viewport / properties / log panel
@@ -391,6 +429,8 @@ impl StokesFoamApp {
             solver_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             log_opener: Box::new(open_in_notepad),
             clock_offset: std::time::Duration::ZERO,
+            post_processing_entered: false,
+            report_save_dialog: Box::new(save_report_dialog),
         };
         app.last_fingerprint = app.fingerprint();
 
@@ -802,6 +842,8 @@ impl StokesFoamApp {
                 self.show_about = true;
             } else if event.id == self.native_menu.open_project_id && !modal_open {
                 self.open_existing_project();
+            } else if event.id == self.native_menu.export_report_id && !modal_open {
+                self.export_report_command();
             } else if event.id == self.native_menu.run_id && !modal_open {
                 self.run_command();
             } else if event.id == self.native_menu.stop_id && !modal_open {
@@ -812,12 +854,13 @@ impl StokesFoamApp {
         apply_reduced_motion(ctx, self.reduced_motion);
 
         if !modal_open {
-            let (undo, redo, open, run, stop) = ctx.input(|i| {
+            let (undo, redo, open, export, run, stop) = ctx.input(|i| {
                 let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
                 (
                     z && !i.modifiers.shift,
                     z && i.modifiers.shift,
                     open_project_shortcut_pressed(i),
+                    export_report_shortcut_pressed(i),
                     run_shortcut_pressed(i),
                     stop_shortcut_pressed(i),
                 )
@@ -830,6 +873,9 @@ impl StokesFoamApp {
             }
             if open {
                 self.open_existing_project();
+            }
+            if export {
+                self.export_report_command();
             }
             if run {
                 self.run_command();
@@ -861,12 +907,16 @@ impl StokesFoamApp {
                     ui.separator();
                     for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
                         let selected = self.active_tab == i;
-                        let enabled = self.tab_enabled(i);
-                        if ui
-                            .add_enabled(enabled, egui::SelectableLabel::new(selected, *tab))
-                            .clicked()
-                            && enabled
-                        {
+                        // Keyboard & focus: a disabled tab is drawn as a plain (disabled)
+                        // label, which takes no keyboard focus — egui 0.28 lets a disabled
+                        // focusable widget take Tab focus and then drops it, which would send
+                        // Tab back to the first tab and make every control after it
+                        // unreachable by keyboard.
+                        if !self.tab_enabled(i) {
+                            ui.add_enabled(false, egui::Label::new(*tab));
+                            continue;
+                        }
+                        if ui.add(egui::SelectableLabel::new(selected, *tab)).clicked() {
                             self.active_tab = i;
                         }
                     }
@@ -919,6 +969,10 @@ impl StokesFoamApp {
             // since it was last shown is listed.
             if active_tab == 5 {
                 self.history_trust_opened = false;
+            }
+            // TOR-05-jOrfkkV: entering Post-Processing re-checks the case folder for results.
+            if active_tab == 4 {
+                self.post_processing_entered = true;
             }
             // TOR-04-5XAwmFI: opening Run & Monitoring re-reads the project's Run History, so
             // headless runs recorded since it was last shown are listed.
@@ -1386,7 +1440,10 @@ impl StokesFoamApp {
     fn open_post_processing_after_convergence(&mut self) {
         let case_dir = self.run_monitoring.case_dir.clone();
         let (_, case_name) = self.project_dir_and_name();
-        self.post_processing.open(&case_dir, &case_name);
+        let signal = RunSignal::from_history(&self.run_monitoring.history, &case_dir);
+        let now = self.now();
+        self.post_processing
+            .open(&case_dir, &case_name, signal, now);
         self.active_tab = 4;
     }
 
@@ -1440,15 +1497,22 @@ impl StokesFoamApp {
     }
 
     /// TOR-05-jOrfkkV / TOR-05-z7SkUGs / TOR-05-7Bqk6Wh / TOR-05-QgkX7gX / TOR-05-NdYX1ws: the
-    /// Post-Processing screen's Empty/Loading/Error/Populated states.
+    /// Post-Processing screen's Empty/Loading/Error/Populated states. Whether there is a
+    /// converged run to show comes from the project's Run History (the run line and the
+    /// Empty state), or — for a case with no recorded run — from its results on disk.
     fn render_post_processing(
         &mut self,
         ui: &mut egui::Ui,
         render_state: Option<&egui_wgpu::RenderState>,
     ) {
+        let now = self.now();
         let case_dir = self.mesh.case_dir.clone();
         let (_, case_name) = self.project_dir_and_name();
-        self.post_processing.maybe_open(&case_dir, &case_name);
+        let signal = RunSignal::from_history(&self.run_monitoring.history, &case_dir);
+        let entered = std::mem::take(&mut self.post_processing_entered);
+        self.post_processing
+            .sync(&case_dir, &case_name, signal, entered, now);
+        self.post_processing.poll();
 
         match self.post_processing.state {
             PostProcessingScreenState::Empty => {
@@ -1457,59 +1521,58 @@ impl StokesFoamApp {
                 }
             }
             PostProcessingScreenState::Loading => {
-                PostProcessing::render_loading_state(ui);
+                // Progress feedback: keep frames coming so the result (or Cancel, at 10 s)
+                // appears without waiting for input.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+                if self.post_processing.render_loading_state(ui, now) {
+                    self.post_processing.cancel_loading();
+                }
             }
             PostProcessingScreenState::Error => {
                 if self.post_processing.render_error_state(ui) {
-                    let case_dir = self.post_processing.case_dir.clone();
-                    let case_name = self.post_processing.case_name.clone();
-                    self.post_processing.open(&case_dir, &case_name);
+                    self.post_processing.retry(now);
                 }
             }
             PostProcessingScreenState::Populated => {
-                ui.horizontal(|ui| {
-                    if ui.button("Add Cut Plane").clicked() {
-                        self.post_processing.add_cut_plane();
-                    }
-                    if ui.button("Export Report…").clicked() {
-                        self.export_post_processing_report();
-                    }
-                });
-                let response = self.post_viewport.ui_with_response(ui, render_state);
-                let rect = response.rect;
-                if response.clicked() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let (origin, direction) = self.post_viewport.screen_to_ray(pos, rect);
-                        self.post_processing.handle_click(pos, origin, direction);
-                    }
+                if let Some((mesh, colors)) = self.post_processing.take_mesh_update() {
+                    self.post_viewport.set_colored_mesh(&mesh, &colors);
                 }
-                self.post_processing.draw_viewport_overlay(ui, rect);
-                self.post_processing.render_readout_and_preview(ui);
-                self.post_processing.render_field_selector(ui);
-                self.post_processing.render_force_breakdown(ui);
+                let action = self.post_processing.render_populated(
+                    ui,
+                    &mut self.post_viewport,
+                    render_state,
+                );
+                if action.export_report {
+                    self.export_post_processing_report();
+                }
             }
         }
     }
 
-    /// TOR-05-7Bqk6Wh: writes the report to a native Save dialog's chosen path (Desktop
-    /// conventions: native Windows file dialogs for Export).
+    /// File > Export Report… / Ctrl+E: exports from Post-Processing when it shows a case, and
+    /// otherwise says why nothing was exported and what to do.
+    fn export_report_command(&mut self) {
+        if self.post_processing.state == PostProcessingScreenState::Populated {
+            self.active_tab = 4;
+            self.export_post_processing_report();
+        } else {
+            self.project_banner = Some(ErrorBanner::new(
+                "Nothing to export yet: Post-Processing has no converged run open.",
+                "Open Post-Processing once a run has converged, then choose File > Export \
+                 Report… again.",
+                "Dismiss",
+            ));
+        }
+    }
+
+    /// TOR-05-7Bqk6Wh: asks where to save (a native Save dialog — Desktop conventions) and
+    /// writes the report there; the screen shows the outcome.
     fn export_post_processing_report(&mut self) {
-        let point = self.post_processing.picked_point.unwrap_or([0.0; 3]);
-        let field_values = self.post_processing.picked_field_values();
-        let text = post_processing::report::generate_report_text(
-            &self.post_processing.case_name,
-            "simpleFoam",
-            self.post_processing.cell_count(),
-            point,
-            &field_values,
-        );
         let default_name = format!("{}-report.txt", self.post_processing.case_name);
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter("Text", &["txt"])
-            .save_file()
-        {
-            let _ = post_processing::report::write_report(&path, &text);
+        if let Some(path) = (self.report_save_dialog)(&default_name) {
+            // The outcome (success line or failure banner) is kept on the screen itself.
+            let _ = self.post_processing.export_report_to(&path);
         }
     }
 

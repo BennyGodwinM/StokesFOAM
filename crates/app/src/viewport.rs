@@ -18,7 +18,7 @@ use wgpu::util::DeviceExt;
 pub(crate) struct Vertex {
     pub(crate) position: [f32; 3],
     pub(crate) normal: [f32; 3],
-    pub(crate) highlighted: f32,
+    pub(crate) color: [f32; 3],
 }
 
 #[repr(C)]
@@ -36,13 +36,13 @@ struct CameraUniform {
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) highlighted: f32,
+    @location(2) color: vec3<f32>,
 };
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) normal: vec3<f32>,
-    @location(1) highlighted: f32,
+    @location(1) color: vec3<f32>,
 };
 
 @vertex
@@ -50,7 +50,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.clip_position = camera.view_proj * vec4<f32>(in.position, 1.0);
     out.normal = in.normal;
-    out.highlighted = in.highlighted;
+    out.color = in.color;
     return out;
 }
 
@@ -58,15 +58,14 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let light_dir = normalize(vec3<f32>(0.4, 0.8, 0.5));
     let brightness = max(dot(normalize(in.normal), light_dir), 0.15);
-    let base_color = select(vec3<f32>(0.55, 0.58, 0.62), vec3<f32>(0.85, 0.25, 0.2), in.highlighted > 0.5);
-    return vec4<f32>(base_color * brightness, 1.0);
+    return vec4<f32>(in.color * brightness, 1.0);
 }
 "#;
 
 struct GpuResources {
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
-    vertex_count: u32,
+    /// Each viewport's own vertex buffer and vertex count, keyed by its id.
+    vertex_buffers: std::collections::HashMap<u64, (wgpu::Buffer, u32)>,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -131,7 +130,7 @@ impl GpuResources {
                 wgpu::VertexAttribute {
                     offset: 24,
                     shader_location: 2,
-                    format: wgpu::VertexFormat::Float32,
+                    format: wgpu::VertexFormat::Float32x3,
                 },
             ],
         };
@@ -170,22 +169,17 @@ impl GpuResources {
             multiview: None,
         });
 
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mesh_viewport_vertex_buffer"),
-            size: 0,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         Self {
             pipeline,
-            vertex_buffer,
-            vertex_count: 0,
+            vertex_buffers: std::collections::HashMap::new(),
             uniform_buffer,
             bind_group,
         }
     }
 }
+
+/// The camera's vertical field of view.
+const FOV_Y_RADIANS: f32 = std::f32::consts::FRAC_PI_4;
 
 /// The orbit camera's state: yaw/pitch around a fixed pivot (the mesh's center), and distance.
 #[derive(Clone, Copy, Debug)]
@@ -231,55 +225,123 @@ impl OrbitCamera {
         pivot + offset
     }
 
+    fn view(&self) -> glam::Mat4 {
+        glam::Mat4::look_at_rh(self.eye(), glam::Vec3::from(self.pivot), glam::Vec3::Y)
+    }
+
     fn view_proj(&self, aspect: f32) -> glam::Mat4 {
-        let pivot = glam::Vec3::from(self.pivot);
-        let view = glam::Mat4::look_at_rh(self.eye(), pivot, glam::Vec3::Y);
-        let proj =
-            glam::Mat4::perspective_rh(45.0_f32.to_radians(), aspect.max(0.01), 0.01, 1000.0);
-        proj * view
+        let proj = glam::Mat4::perspective_rh(FOV_Y_RADIANS, aspect.max(0.01), 0.01, 1000.0);
+        proj * self.view()
     }
 
     /// TOR-05-z7SkUGs: unprojects a screen-space position (in `rect`'s own coordinates) into a
-    /// world-space ray, via the inverse of the same `view_proj` matrix the renderer uses —
-    /// Post-Processing intersects this ray with its analytic cut plane, never with mesh
-    /// triangles directly.
+    /// world-space ray through the same camera (field of view, aspect, view) the renderer uses
+    /// — Post-Processing intersects this ray with its analytic cut plane, never with mesh
+    /// triangles directly. Computed from the view-space direction rather than by inverting the
+    /// full projection, whose 0.01..1000 depth range would cost `f32` precision.
     pub fn screen_to_ray(&self, screen_pos: egui::Pos2, rect: egui::Rect) -> ([f32; 3], [f32; 3]) {
-        let aspect = rect.width() / rect.height().max(1.0);
-        let inv_view_proj = self.view_proj(aspect).inverse();
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
         let ndc_x = ((screen_pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((screen_pos.y - rect.top()) / rect.height().max(1.0)) * 2.0;
-        let near = inv_view_proj.project_point3(glam::Vec3::new(ndc_x, ndc_y, -1.0));
-        let far = inv_view_proj.project_point3(glam::Vec3::new(ndc_x, ndc_y, 1.0));
-        let direction = (far - near).normalize();
+        let t = (FOV_Y_RADIANS / 2.0).tan();
+        let direction_view = glam::Vec3::new(ndc_x * t * aspect, ndc_y * t, -1.0);
+        let direction = self
+            .view()
+            .inverse()
+            .transform_vector3(direction_view)
+            .normalize();
         (self.eye().into(), direction.into())
+    }
+
+    /// TOR-05-z7SkUGs: the inverse of `screen_to_ray` — where world `point` appears in `rect`
+    /// through the same camera the renderer uses. `None` when the point is behind the camera.
+    pub fn world_to_screen(&self, point: [f32; 3], rect: egui::Rect) -> Option<egui::Pos2> {
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        let v = self.view().transform_point3(glam::Vec3::from(point));
+        if v.z >= 0.0 {
+            return None;
+        }
+        let t = (FOV_Y_RADIANS / 2.0).tan();
+        let ndc_x = (v.x / -v.z) / (t * aspect);
+        let ndc_y = (v.y / -v.z) / t;
+        Some(egui::pos2(
+            rect.left() + (ndc_x + 1.0) / 2.0 * rect.width(),
+            rect.top() + (1.0 - ndc_y) / 2.0 * rect.height(),
+        ))
     }
 }
 
 /// A minimal 3D mesh view. `set_mesh`/`set_highlighted_cells` are cheap to call every frame;
 /// the GPU-side vertex buffer is only rebuilt when the mesh or the highlight set actually
-/// changes, tracked via `dirty`.
+/// changes, tracked via `dirty`. Each viewport keeps its own GPU vertex buffer (keyed by `id`),
+/// so the Mesh Workspace's and Post-Processing's viewports never draw each other's mesh.
 pub struct MeshViewport {
+    id: u64,
     camera: OrbitCamera,
     vertex_data: Vec<Vertex>,
     dirty: bool,
 }
 
+static NEXT_VIEWPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The viewport's on-screen height.
+pub const VIEWPORT_HEIGHT: f32 = 280.0;
+
 impl MeshViewport {
     pub fn new() -> Self {
         Self {
+            id: NEXT_VIEWPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             camera: OrbitCamera::default(),
             vertex_data: Vec::new(),
-            dirty: false,
+            dirty: true,
         }
     }
 
-    pub fn set_mesh(&mut self, mesh: &TriangleMesh) {
-        self.vertex_data = build_vertex_data_with_overlay(mesh, None);
+    /// Points the orbit camera at the centre of `mesh` from a distance that frames it.
+    fn fit_camera(&mut self, mesh: &TriangleMesh) {
         let bbox = mesh.bounding_box();
         self.camera.pivot = bbox.center();
         let extent = bbox.extent(0).max(bbox.extent(1)).max(bbox.extent(2));
         self.camera.distance = (extent * 2.0).max(1.0);
+    }
+
+    pub fn set_mesh(&mut self, mesh: &TriangleMesh) {
+        self.vertex_data = build_vertex_data_with_overlay(mesh, None);
+        self.fit_camera(mesh);
         self.dirty = true;
+    }
+
+    /// TOR-05-jOrfkkV: draws `mesh` with one colour per triangle (`triangle_colors`, linear
+    /// 0-1 RGB — S-05 passes the selected field mapped through `theme::colormap`) and fits the
+    /// camera to it. A triangle with no colour given is drawn in the plain surface colour.
+    pub fn set_colored_mesh(&mut self, mesh: &TriangleMesh, triangle_colors: &[[f32; 3]]) {
+        let surface = crate::theme::rgb_f32(crate::theme::DARK.mesh_surface);
+        let mut out = Vec::with_capacity(mesh.triangles.len() * 3);
+        for (i, tri) in mesh.triangles.iter().enumerate() {
+            let [a, b, c] = tri.map(|idx| mesh.vertices[idx as usize]);
+            let normal = flat_normal(a, b, c);
+            let color = triangle_colors.get(i).copied().unwrap_or(surface);
+            for v in [a, b, c] {
+                out.push(Vertex {
+                    position: v,
+                    normal,
+                    color,
+                });
+            }
+        }
+        self.vertex_data = out;
+        self.fit_camera(mesh);
+        self.dirty = true;
+    }
+
+    /// How many triangles the viewport currently draws.
+    pub fn triangle_count(&self) -> usize {
+        self.vertex_data.len() / 3
+    }
+
+    /// The colour of drawn triangle `index`, if it exists.
+    pub fn triangle_color(&self, index: usize) -> Option<[f32; 3]> {
+        self.vertex_data.get(index * 3).map(|v| v.color)
     }
 
     /// TOR-02-Yo3vqyT: draws `mesh` normally plus `highlight` (the faces of exactly the cells
@@ -294,6 +356,12 @@ impl MeshViewport {
     /// a click into a world-space ray without needing access to the camera itself.
     pub fn screen_to_ray(&self, screen_pos: egui::Pos2, rect: egui::Rect) -> ([f32; 3], [f32; 3]) {
         self.camera.screen_to_ray(screen_pos, rect)
+    }
+
+    /// TOR-05-z7SkUGs: where a world point appears in `rect` through the same camera the mesh
+    /// is drawn with — Post-Processing draws the cut plane and the picked point here.
+    pub fn world_to_screen(&self, point: [f32; 3], rect: egui::Rect) -> Option<egui::Pos2> {
+        self.camera.world_to_screen(point, rect)
     }
 
     /// Allocates the viewport's screen space, updates the camera from drag/scroll input, and
@@ -312,7 +380,7 @@ impl MeshViewport {
         ui: &mut egui::Ui,
         render_state: Option<&egui_wgpu::RenderState>,
     ) -> egui::Response {
-        let desired_size = egui::vec2(ui.available_width(), 280.0);
+        let desired_size = egui::vec2(ui.available_width(), VIEWPORT_HEIGHT);
         let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
 
         if response.dragged() {
@@ -323,15 +391,16 @@ impl MeshViewport {
             self.camera.zoom(scroll);
         }
 
+        let tokens = crate::theme::tokens_for(ui.visuals());
+        ui.painter()
+            .rect_filled(rect, 0.0, crate::theme::color32(tokens.viewport_bg));
         let Some(render_state) = render_state else {
-            ui.painter()
-                .rect_filled(rect, 0.0, egui::Color32::from_gray(40));
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "3D viewport (no GPU render state)",
                 egui::FontId::default(),
-                egui::Color32::from_gray(180),
+                crate::theme::color32(tokens.viewport_text),
             );
             return response;
         };
@@ -346,6 +415,7 @@ impl MeshViewport {
         };
 
         let callback = MeshPaintCallback {
+            viewport_id: self.id,
             view_proj,
             vertex_data,
             target_format: render_state.target_format,
@@ -358,9 +428,10 @@ impl MeshViewport {
 
 /// The per-frame data the paint callback needs. `prepare`/`paint` take `&self` (the trait is
 /// `Send + Sync`), so GPU resources that must persist across frames (the pipeline, buffers) live
-/// in `CallbackResources` instead, keyed by `GpuResources`'s type — inserted once, updated every
-/// frame `vertex_data` is `Some`.
+/// in `CallbackResources` instead, keyed by `GpuResources`'s type — inserted once; a
+/// viewport's own vertex buffer is replaced every frame its `vertex_data` is `Some`.
 struct MeshPaintCallback {
+    viewport_id: u64,
     view_proj: [[f32; 4]; 4],
     vertex_data: Option<Vec<Vertex>>,
     target_format: wgpu::TextureFormat,
@@ -378,7 +449,9 @@ impl egui_wgpu::CallbackTrait for MeshPaintCallback {
         if !callback_resources.contains::<GpuResources>() {
             callback_resources.insert(GpuResources::new(device, self.target_format));
         }
-        let resources: &mut GpuResources = callback_resources.get_mut().unwrap();
+        let Some(resources) = callback_resources.get_mut::<GpuResources>() else {
+            return Vec::new();
+        };
         queue.write_buffer(
             &resources.uniform_buffer,
             0,
@@ -387,13 +460,14 @@ impl egui_wgpu::CallbackTrait for MeshPaintCallback {
             }),
         );
         if let Some(data) = &self.vertex_data {
-            resources.vertex_buffer =
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mesh_viewport_vertex_buffer"),
-                    contents: bytemuck::cast_slice(data),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-            resources.vertex_count = data.len() as u32;
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh_viewport_vertex_buffer"),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            resources
+                .vertex_buffers
+                .insert(self.viewport_id, (buffer, data.len() as u32));
         }
         Vec::new()
     }
@@ -404,11 +478,19 @@ impl egui_wgpu::CallbackTrait for MeshPaintCallback {
         render_pass: &mut wgpu::RenderPass<'a>,
         callback_resources: &'a egui_wgpu::CallbackResources,
     ) {
-        let resources: &GpuResources = callback_resources.get().unwrap();
+        let Some(resources) = callback_resources.get::<GpuResources>() else {
+            return;
+        };
+        let Some((buffer, count)) = resources.vertex_buffers.get(&self.viewport_id) else {
+            return;
+        };
+        if *count == 0 {
+            return;
+        }
         render_pass.set_pipeline(&resources.pipeline);
         render_pass.set_bind_group(0, &resources.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, resources.vertex_buffer.slice(..));
-        render_pass.draw(0..resources.vertex_count, 0..1);
+        render_pass.set_vertex_buffer(0, buffer.slice(..));
+        render_pass.draw(0..*count, 0..1);
     }
 }
 
@@ -419,15 +501,18 @@ impl Default for MeshViewport {
 }
 
 /// Builds a flat (non-indexed, 3 verts per triangle) vertex buffer with a per-triangle flat
-/// normal: every triangle of `mesh` unflagged, then every triangle of `overlay` (if any) with
-/// its highlight flag set.
+/// normal: every triangle of `mesh` in the plain surface colour, then every triangle of
+/// `overlay` (if any) in the highlight colour (theme tokens `mesh_surface`/`mesh_highlight`,
+/// identical in both themes since the viewport canvas is).
 pub(crate) fn build_vertex_data_with_overlay(
     mesh: &TriangleMesh,
     overlay: Option<&TriangleMesh>,
 ) -> Vec<Vertex> {
+    let surface = crate::theme::rgb_f32(crate::theme::DARK.mesh_surface);
+    let highlight = crate::theme::rgb_f32(crate::theme::DARK.mesh_highlight);
     let overlay_len = overlay.map_or(0, |o| o.triangles.len());
     let mut out = Vec::with_capacity((mesh.triangles.len() + overlay_len) * 3);
-    for (source, flag) in [(Some(mesh), 0.0), (overlay, 1.0)] {
+    for (source, color) in [(Some(mesh), surface), (overlay, highlight)] {
         let Some(source) = source else { continue };
         for tri in &source.triangles {
             let [a, b, c] = tri.map(|idx| source.vertices[idx as usize]);
@@ -436,7 +521,7 @@ pub(crate) fn build_vertex_data_with_overlay(
                 out.push(Vertex {
                     position: v,
                     normal,
-                    highlighted: flag,
+                    color,
                 });
             }
         }
@@ -526,13 +611,60 @@ mod tests {
             vertices: vec![[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]],
             triangles: vec![[0, 1, 2]],
         };
+        let surface = crate::theme::rgb_f32(crate::theme::DARK.mesh_surface);
+        let highlight = crate::theme::rgb_f32(crate::theme::DARK.mesh_highlight);
         let data = build_vertex_data_with_overlay(&mesh, Some(&overlay));
         assert_eq!(data.len(), 12);
-        assert!(data[0..9].iter().all(|v| v.highlighted == 0.0));
-        assert!(data[9..12].iter().all(|v| v.highlighted == 1.0));
+        assert!(data[0..9].iter().all(|v| v.color == surface));
+        assert!(data[9..12].iter().all(|v| v.color == highlight));
         assert_eq!(data[9].position, [5.0, 0.0, 0.0]);
 
         let plain = build_vertex_data_with_overlay(&mesh, None);
-        assert!(plain.iter().all(|v| v.highlighted == 0.0));
+        assert!(plain.iter().all(|v| v.color == surface));
+    }
+
+    /// TOR-05-z7SkUGs: `world_to_screen` and `screen_to_ray` are inverses — the ray through a
+    /// projected point passes through that point.
+    #[test]
+    fn test_world_to_screen_round_trips_through_screen_to_ray() {
+        let camera = OrbitCamera {
+            yaw: 0.6,
+            pitch: 0.5,
+            distance: 10.0,
+            pivot: [2.5, 1.0, 0.5],
+        };
+        let rect = egui::Rect::from_min_size(egui::pos2(30.0, 200.0), egui::vec2(900.0, 280.0));
+        let point = glam::Vec3::new(3.25, 1.5, 0.5);
+        let screen = camera.world_to_screen(point.into(), rect).unwrap();
+        assert!(rect.contains(screen));
+        let (origin, direction) = camera.screen_to_ray(screen, rect);
+        let to_point = point - glam::Vec3::from(origin);
+        let along = to_point.dot(glam::Vec3::from(direction));
+        let closest = glam::Vec3::from(origin) + glam::Vec3::from(direction) * along;
+        assert!((closest - point).length() < 1e-3);
+    }
+
+    /// Each triangle takes its own colour; a missing colour falls back to the plain surface
+    /// token (drawn, not hidden), and the camera is fitted.
+    #[test]
+    fn test_set_colored_mesh_colours_each_triangle() {
+        let mesh = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let mut viewport = MeshViewport::new();
+        viewport.set_colored_mesh(&mesh, &[[1.0, 0.0, 0.0]]);
+        assert_eq!(viewport.triangle_count(), 2);
+        assert_eq!(viewport.triangle_color(0), Some([1.0, 0.0, 0.0]));
+        assert_eq!(
+            viewport.triangle_color(1),
+            Some(crate::theme::rgb_f32(crate::theme::DARK.mesh_surface))
+        );
+        assert_eq!(viewport.camera.pivot, [0.5, 0.5, 0.5]);
     }
 }

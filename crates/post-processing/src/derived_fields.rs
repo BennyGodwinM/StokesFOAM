@@ -23,7 +23,7 @@ pub fn total_pressure(p: f64, u: [f64; 3]) -> f64 {
 
 /// The divided-difference gradient of one scalar field at `cell`, using only `cell_neighbours`
 /// connectivity (no face values) — see this module's Key Decision.
-fn scalar_gradient(
+pub fn scalar_gradient(
     cell: usize,
     cell_centers: &[[f64; 3]],
     cell_neighbours: &[Vec<usize>],
@@ -73,6 +73,48 @@ fn scalar_gradient(
         };
     }
     grad
+}
+
+/// TOR-05-z7SkUGs: a scalar field's value at an arbitrary `point`, reconstructed linearly from
+/// `cell` (the caller passes the cell whose centre is nearest the point — on the hex meshes
+/// this MVP produces, the cell containing it): `phi(x) = phi_c + grad(phi)_c . (x - x_c)`,
+/// with this module's divided-difference gradient. Exact for an affine field, and the standard
+/// second-order cell-centred reconstruction otherwise. `None` if `cell` is out of range.
+pub fn reconstruct_scalar_at(
+    point: [f64; 3],
+    cell: usize,
+    poly_mesh: &PolyMesh,
+    values: &[f64],
+) -> Option<f64> {
+    let centre = *poly_mesh.cell_centers.get(cell)?;
+    let value = *values.get(cell)?;
+    let grad = scalar_gradient(
+        cell,
+        &poly_mesh.cell_centers,
+        &poly_mesh.cell_neighbours,
+        values,
+    );
+    Some(
+        value
+            + grad[0] * (point[0] - centre[0])
+            + grad[1] * (point[1] - centre[1])
+            + grad[2] * (point[2] - centre[2]),
+    )
+}
+
+/// `reconstruct_scalar_at`, component by component, for a vector field.
+pub fn reconstruct_vector_at(
+    point: [f64; 3],
+    cell: usize,
+    poly_mesh: &PolyMesh,
+    values: &[[f64; 3]],
+) -> Option<[f64; 3]> {
+    let mut out = [0.0; 3];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let component: Vec<f64> = values.iter().map(|v| v[i]).collect();
+        *slot = reconstruct_scalar_at(point, cell, poly_mesh, &component)?;
+    }
+    Some(out)
 }
 
 /// The velocity-gradient (Jacobian) tensor at `cell`: `jacobian[i][j]` is `d(U_i)/d(x_j)`.
@@ -240,6 +282,7 @@ mod tests {
             cell_centers: cell_centers.clone(),
             cell_neighbours,
             wall_faces: Default::default(),
+            ..Default::default()
         };
         let velocities: Vec<[f64; 3]> = cell_centers
             .iter()

@@ -1,0 +1,245 @@
+//! Loads everything Post-Processing (S-05) shows for one case, straight from the case folder
+//! — the final time directory's fields, the polyMesh, `nu`, and the solver named in
+//! `system/controlDict` — so a case solved from a plain WSL terminal reads exactly like one
+//! solved through the application (TOR-05-jOrfkkV). Designed to run on a background thread
+//! (UX Baseline "Progress feedback"): it checks a cancel flag between files, and every way a
+//! case can fail to load is a distinct `CaseLoadError` so the screen can name the actual
+//! problem and its fix (TOR-05-NdYX1ws).
+
+use crate::field_reader::{self, ResultFields};
+use crate::poly_mesh::{self, strip_comments, PolyMesh};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedCase {
+    pub poly_mesh: PolyMesh,
+    pub fields: ResultFields,
+    /// The final time directory's own name, e.g. `"1000"`.
+    pub time_name: String,
+    /// See `derived_fields::read_case_kinematic_viscosity`.
+    pub nu: Option<f64>,
+    /// The `application` entry of `system/controlDict`, or the problem reading it.
+    pub solver: Result<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseLoadError {
+    /// No time directory past `0` exists (and no decomposed results either).
+    NoResults,
+    /// Results exist only inside `processor*` directories — a decomposed parallel run that
+    /// was never reconstructed.
+    DecomposedOnly,
+    /// `constant/polyMesh` is absent.
+    MeshMissing,
+    /// `constant/polyMesh` exists but is damaged or inconsistent.
+    MeshUnreadable,
+    /// TOR-05-NdYX1ws: the final time directory is missing `U`/`p`, or a field file is
+    /// truncated, mistyped, or shorter than the mesh — it is still being written.
+    Incomplete,
+    /// The user cancelled the load.
+    Cancelled,
+}
+
+fn has_processor_dirs(case_dir: &Path) -> bool {
+    std::fs::read_dir(case_dir)
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                e.file_type().is_ok_and(|t| t.is_dir())
+                    && e.file_name().to_string_lossy().starts_with("processor")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Whether the case folder holds any solver results at all — a time directory past `0`, or
+/// `processor*` directories — the only evidence of a run made outside the application
+/// (TOR-05-jOrfkkV).
+pub fn has_results_on_disk(case_dir: &Path) -> bool {
+    final_result_time_dir(case_dir).is_some() || has_processor_dirs(case_dir)
+}
+
+/// The final time directory past `0`, as (`path`, `name`) — `None` when only `0` (the
+/// initial conditions) or nothing exists.
+pub fn final_result_time_dir(case_dir: &Path) -> Option<(std::path::PathBuf, String)> {
+    let dir = field_reader::find_latest_time_dir(case_dir)?;
+    let name = dir.file_name()?.to_string_lossy().to_string();
+    let time: f64 = name.parse().ok()?;
+    (time > 0.0).then_some((dir, name))
+}
+
+/// Reads `application <name>;` from `system/controlDict`.
+pub fn read_solver_application(case_dir: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(case_dir.join("system").join("controlDict"))
+        .map_err(|_| "system/controlDict could not be read".to_string())?;
+    strip_comments(&text)
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("application")?;
+            if !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let name = rest.trim().trim_end_matches(';').trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .ok_or_else(|| "system/controlDict has no application entry".to_string())
+}
+
+fn check(cancel: &AtomicBool) -> Result<(), CaseLoadError> {
+    if cancel.load(Ordering::SeqCst) {
+        Err(CaseLoadError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Loads `case_dir` for Post-Processing. Returns `Cancelled` as soon as `cancel` is seen set.
+pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, CaseLoadError> {
+    check(cancel)?;
+    let Some((time_dir, time_name)) = final_result_time_dir(case_dir) else {
+        return Err(if has_processor_dirs(case_dir) {
+            CaseLoadError::DecomposedOnly
+        } else {
+            CaseLoadError::NoResults
+        });
+    };
+
+    check(cancel)?;
+    let mesh_dir = case_dir.join("constant").join("polyMesh");
+    if !mesh_dir.join("faces").is_file() {
+        return Err(if has_processor_dirs(case_dir) {
+            CaseLoadError::DecomposedOnly
+        } else {
+            CaseLoadError::MeshMissing
+        });
+    }
+    let poly_mesh =
+        poly_mesh::load_poly_mesh(case_dir).map_err(|_| CaseLoadError::MeshUnreadable)?;
+
+    check(cancel)?;
+    let fields =
+        field_reader::read_result_fields(&time_dir).map_err(|_| CaseLoadError::Incomplete)?;
+    fields
+        .validate_against_cell_count(poly_mesh.cell_centers.len())
+        .map_err(|_| CaseLoadError::Incomplete)?;
+
+    check(cancel)?;
+    Ok(LoadedCase {
+        nu: crate::derived_fields::read_case_kinematic_viscosity(case_dir),
+        solver: read_solver_application(case_dir),
+        poly_mesh,
+        fields,
+        time_name,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU32;
+
+    fn unique_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-loader-test-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn write_one_cell_mesh(case_dir: &Path, first_point: &str) {
+        let dir = case_dir.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("points"),
+            format!("8\n(\n{first_point}\n(1 0 0)\n(1 1 0)\n(0 1 0)\n(0 0 1)\n(1 0 1)\n(1 1 1)\n(0 1 1)\n)\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("faces"), "1\n(\n4(0 1 2 3)\n)\n").unwrap();
+        std::fs::write(dir.join("owner"), "1\n(\n0\n)\n").unwrap();
+        std::fs::write(dir.join("neighbour"), "0\n(\n)\n").unwrap();
+    }
+
+    fn write_fields(time_dir: &Path) {
+        std::fs::create_dir_all(time_dir).unwrap();
+        std::fs::write(time_dir.join("p"), "internalField uniform 1;\n").unwrap();
+        std::fs::write(time_dir.join("U"), "internalField uniform (1 0 0);\n").unwrap();
+    }
+
+    fn load(case_dir: &Path) -> Result<LoadedCase, CaseLoadError> {
+        load_case(case_dir, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn test_each_failure_is_named_distinctly() {
+        // Only the initial conditions: no results.
+        let case_dir = unique_dir("no-results");
+        write_one_cell_mesh(&case_dir, "(0 0 0)");
+        write_fields(&case_dir.join("0"));
+        assert_eq!(load(&case_dir), Err(CaseLoadError::NoResults));
+
+        // Results only inside processor* directories.
+        write_fields(&case_dir.join("processor0").join("1000"));
+        assert_eq!(load(&case_dir), Err(CaseLoadError::DecomposedOnly));
+        let _ = std::fs::remove_dir_all(&case_dir);
+
+        // A time directory but no mesh at all.
+        let case_dir = unique_dir("no-mesh");
+        write_fields(&case_dir.join("1000"));
+        assert_eq!(load(&case_dir), Err(CaseLoadError::MeshMissing));
+
+        // A mesh with a NaN coordinate is damaged, not loaded.
+        write_one_cell_mesh(&case_dir, "(nan 0 0)");
+        assert_eq!(load(&case_dir), Err(CaseLoadError::MeshUnreadable));
+
+        // A good mesh, but U not yet written: incomplete.
+        write_one_cell_mesh(&case_dir, "(0 0 0)");
+        std::fs::remove_file(case_dir.join("1000").join("U")).unwrap();
+        assert_eq!(load(&case_dir), Err(CaseLoadError::Incomplete));
+
+        // Complete.
+        write_fields(&case_dir.join("1000"));
+        let loaded = load(&case_dir).unwrap();
+        assert_eq!(loaded.time_name, "1000");
+        assert_eq!(loaded.poly_mesh.boundary_faces.len(), 1);
+        assert_eq!(
+            loaded.solver,
+            Err("system/controlDict could not be read".to_string())
+        );
+
+        // A cancelled load stops.
+        assert_eq!(
+            load_case(&case_dir, &AtomicBool::new(true)),
+            Err(CaseLoadError::Cancelled)
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    #[test]
+    fn test_solver_is_read_from_control_dict_application() {
+        let case_dir = unique_dir("solver");
+        std::fs::create_dir_all(case_dir.join("system")).unwrap();
+        std::fs::write(
+            case_dir.join("system/controlDict"),
+            "// comment application wrong;\napplicationClass x;\napplication     pimpleFoam;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_solver_application(&case_dir),
+            Ok("pimpleFoam".to_string())
+        );
+        std::fs::write(
+            case_dir.join("system/controlDict"),
+            "startFrom latestTime;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_solver_application(&case_dir),
+            Err("system/controlDict has no application entry".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+}
