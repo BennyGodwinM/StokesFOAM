@@ -460,6 +460,223 @@ impl WizardState {
     }
 }
 
+// ---- Change-history field names (Epic notBBDU, TOR-06-euXu5ZG / TOR-06-iTPXv3J) ------------
+
+/// The change-history name of each user-editable, non-patch wizard field, in on-screen order.
+/// These are the `field` of every recorded edit and what a replayed case is applied back by.
+pub const HISTORY_FIELDS: [(FieldId, &str); 7] = [
+    (FieldId::InletVelocity, "Inlet velocity (m/s)"),
+    (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
+    (
+        FieldId::TurbulenceLengthScale,
+        "Turbulence length scale (m)",
+    ),
+    (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
+    (FieldId::DivScheme, "Divergence scheme"),
+    (FieldId::GradScheme, "Gradient scheme"),
+    (FieldId::LaplacianScheme, "Laplacian scheme"),
+];
+
+/// The change-history name of the turbulence-model selection.
+pub const TURBULENCE_MODEL_FIELD: &str = "Turbulence model";
+
+/// How an unassigned patch role is written in the change history.
+pub const UNASSIGNED_ROLE: &str = "Unassigned";
+
+/// The change-history name of one patch's role field.
+pub fn patch_role_field(patch_name: &str) -> String {
+    format!("Patch role ({patch_name})")
+}
+
+/// The inflow boundary-condition values: their validity depends on the patch that receives
+/// them (the Inlet/Freestream-role patch), so their recorded edits reference that patch.
+pub fn depends_on_inflow_patch(field: &str) -> bool {
+    HISTORY_FIELDS[..3].iter().any(|(_, name)| *name == field)
+}
+
+impl PatchRole {
+    /// The role whose `label()` is `label`.
+    pub fn from_label(label: &str) -> Option<PatchRole> {
+        PatchRole::ALL.into_iter().find(|r| r.label() == label)
+    }
+}
+
+impl TurbulenceModel {
+    /// The model whose OpenFOAM `name()` is `name`.
+    pub fn from_name(name: &str) -> Option<TurbulenceModel> {
+        TurbulenceModel::ALL.into_iter().find(|m| m.name() == name)
+    }
+}
+
+impl WizardState {
+    /// Every user-editable field as (change-history field name, value), in on-screen order:
+    /// each non-constraint patch's role, the inflow/fluid values (raw text as typed), the
+    /// turbulence model, and the three schemes.
+    pub fn history_field_values(&self) -> Vec<(String, String)> {
+        let mut values: Vec<(String, String)> = self
+            .patch_roles
+            .iter()
+            .filter(|p| p.constraint_type().is_none())
+            .map(|p| {
+                (
+                    patch_role_field(&p.patch_name),
+                    p.role
+                        .map(|r| r.label())
+                        .unwrap_or(UNASSIGNED_ROLE)
+                        .to_string(),
+                )
+            })
+            .collect();
+        for (id, name) in &HISTORY_FIELDS[..4] {
+            values.push((name.to_string(), self.text_of(*id).to_string()));
+        }
+        values.push((
+            TURBULENCE_MODEL_FIELD.to_string(),
+            self.schemes.turbulence_model.name().to_string(),
+        ));
+        for (id, name) in &HISTORY_FIELDS[4..] {
+            values.push((name.to_string(), self.text_of(*id).to_string()));
+        }
+        values
+    }
+
+    /// The patch an inflow value is applied to: the first patch whose role is Inlet or
+    /// Freestream, if any.
+    pub fn inflow_patch(&self) -> Option<&str> {
+        self.patch_roles
+            .iter()
+            .find(|p| matches!(p.role, Some(PatchRole::Inlet | PatchRole::Freestream)))
+            .map(|p| p.patch_name.as_str())
+    }
+
+    /// Sets one field by its change-history name (the inverse of `history_field_values`).
+    /// `Ok(true)` once applied; `Ok(false)` when `field` is not a wizard field (an edit some
+    /// other screen owns); `Err` naming the problem when it is a wizard field but `value`
+    /// cannot be applied (an unknown role/model, or a patch this mesh does not have) — never
+    /// silently skipped or defaulted.
+    pub fn apply_history_field(&mut self, field: &str, value: &str) -> Result<bool, String> {
+        if let Some((id, _)) = HISTORY_FIELDS.iter().find(|(_, name)| *name == field) {
+            *self.text_of_mut(*id) = value.to_string();
+            return Ok(true);
+        }
+        if field == TURBULENCE_MODEL_FIELD {
+            self.schemes.turbulence_model = TurbulenceModel::from_name(value)
+                .ok_or_else(|| format!("'{value}' is not a turbulence model this wizard offers"))?;
+            return Ok(true);
+        }
+        if let Some(patch) = field
+            .strip_prefix("Patch role (")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            let role = if value == UNASSIGNED_ROLE {
+                None
+            } else {
+                Some(
+                    PatchRole::from_label(value)
+                        .ok_or_else(|| format!("'{value}' is not a patch role"))?,
+                )
+            };
+            let assignment = self
+                .patch_roles
+                .iter_mut()
+                .find(|p| p.patch_name == patch)
+                .ok_or_else(|| format!("the mesh has no patch '{patch}'"))?;
+            assignment.role = role;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn text_of(&self, id: FieldId) -> &str {
+        match id {
+            FieldId::InletVelocity => &self.inlet_velocity_text,
+            FieldId::TurbulenceIntensity => &self.turbulence_intensity_text,
+            FieldId::TurbulenceLengthScale => &self.turbulence_length_scale_text,
+            FieldId::KinematicViscosity => &self.kinematic_viscosity_text,
+            FieldId::DivScheme => &self.schemes.div_scheme,
+            FieldId::GradScheme => &self.schemes.grad_scheme,
+            FieldId::LaplacianScheme => &self.schemes.laplacian_scheme,
+        }
+    }
+
+    fn text_of_mut(&mut self, id: FieldId) -> &mut String {
+        match id {
+            FieldId::InletVelocity => &mut self.inlet_velocity_text,
+            FieldId::TurbulenceIntensity => &mut self.turbulence_intensity_text,
+            FieldId::TurbulenceLengthScale => &mut self.turbulence_length_scale_text,
+            FieldId::KinematicViscosity => &mut self.kinematic_viscosity_text,
+            FieldId::DivScheme => &mut self.schemes.div_scheme,
+            FieldId::GradScheme => &mut self.schemes.grad_scheme,
+            FieldId::LaplacianScheme => &mut self.schemes.laplacian_scheme,
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_field_tests {
+    use super::*;
+
+    /// Every value `history_field_values` reports applies back onto a fresh copy exactly.
+    #[test]
+    fn test_history_field_values_round_trip_through_apply() {
+        let mut state = WizardState::default();
+        state.seed_patch_roles(&[
+            MeshPatch {
+                name: "inlet".into(),
+                patch_type: Some("patch".into()),
+            },
+            MeshPatch {
+                name: "frontAndBack".into(),
+                patch_type: Some("empty".into()),
+            },
+        ]);
+        state.patch_roles[0].role = Some(PatchRole::Inlet);
+        state.inlet_velocity_text = "20".into();
+        state.schemes.turbulence_model = TurbulenceModel::KOmegaSst;
+        state.schemes.div_scheme = "Gauss linearUpwind grad(U)".into();
+
+        let values = state.history_field_values();
+        assert!(values.contains(&("Patch role (inlet)".to_string(), "Inlet".to_string())));
+        assert!(
+            !values.iter().any(|(f, _)| f == "Patch role (frontAndBack)"),
+            "a constraint patch has no editable role"
+        );
+        let mut copy = WizardState::default();
+        copy.seed_patch_roles(&[
+            MeshPatch {
+                name: "inlet".into(),
+                patch_type: Some("patch".into()),
+            },
+            MeshPatch {
+                name: "frontAndBack".into(),
+                patch_type: Some("empty".into()),
+            },
+        ]);
+        for (field, value) in &values {
+            assert_eq!(copy.apply_history_field(field, value), Ok(true), "{field}");
+        }
+        assert_eq!(copy, state);
+        assert_eq!(state.inflow_patch(), Some("inlet"));
+    }
+
+    /// Unknown values for a wizard field are explicit errors; another screen's field is not
+    /// the wizard's to apply.
+    #[test]
+    fn test_apply_history_field_rejects_unknown_values() {
+        let mut state = WizardState::default();
+        assert!(state
+            .apply_history_field(TURBULENCE_MODEL_FIELD, "laminar")
+            .is_err());
+        assert_eq!(
+            state.apply_history_field("Patch role (wing)", "Inlet"),
+            Err("the mesh has no patch 'wing'".to_string())
+        );
+        assert_eq!(state.apply_history_field("Core count", "4"), Ok(false));
+        assert!(depends_on_inflow_patch("Inlet velocity (m/s)"));
+        assert!(!depends_on_inflow_patch("Kinematic viscosity (m^2/s)"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

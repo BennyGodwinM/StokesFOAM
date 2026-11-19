@@ -5,11 +5,17 @@
 //! Every field keeps the raw text the user typed (never silently erased or defaulted); its
 //! validation error is shown in text next to it naming the problem and the fix, and a blocked
 //! "Next" moves focus to the first invalid field (UX Baseline "Forms").
+//!
+//! Epic notBBDU (TOR-06-euXu5ZG): every committed field edit — a text field losing focus
+//! (including Enter), a role/model selection, "Reset to defaults", Back/Next/Solve — is
+//! recorded as a change-history entry (field, old value, new value, timestamp), never once per
+//! keystroke. `gui.rs` drains them into the project's `.history.jsonl` each frame.
 
 use case_writer::wizard_state::{
-    ErrorLocation, FieldError, FieldId, MeshPatch, PatchRole, SchemeDefaults, SolverFamily,
-    TurbulenceModel, WizardState,
+    depends_on_inflow_patch, ErrorLocation, FieldError, FieldId, MeshPatch, PatchRole,
+    SchemeDefaults, SolverFamily, TurbulenceModel, WizardState, UNASSIGNED_ROLE,
 };
+use change_history::{ChangeEntry, FieldChange};
 use geometry::patch::PatchSet;
 use std::path::Path;
 
@@ -79,6 +85,29 @@ pub struct CaseSetupWizard {
     /// The geometry chord in metres when the wizard started (TOR-03-IKDRVS2 length-scale
     /// default); `None` when no geometry/project unit was available.
     pub chord_m: Option<f64>,
+    /// TOR-06-euXu5ZG: every field's value as of the last committed edit — what the next
+    /// commit diffs against. `None` until the wizard has started (or after a load, until the
+    /// next frame re-baselines it).
+    committed_values: Option<Vec<(String, String)>>,
+    /// Set by an edit-completion event this frame (lost focus, a selection, a button).
+    commit_requested: bool,
+    /// Committed edits not yet appended to the project's change history (drained by `gui.rs`).
+    pending_history: Vec<ChangeEntry>,
+    /// Committed edits whose write to the change history failed; written ahead of the next.
+    unsaved_history: Vec<ChangeEntry>,
+}
+
+/// What applying a History & Trust rebuild did to the written case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaseRebuild {
+    /// The case had not been written yet; the wizard now holds the rebuilt values.
+    WizardUpdated,
+    /// The case had been written; its dictionaries were rewritten with the rebuilt values.
+    CaseRewritten,
+    /// The case had been written, but the rebuilt values do not validate: the wizard holds
+    /// them and must be completed again before the case can be written (the message names the
+    /// first problem).
+    NeedsSetup(String),
 }
 
 /// The egui id of a wizard text field.
@@ -135,6 +164,8 @@ pub fn mesh_patches(case_dir: &Path, geometry: &PatchSet) -> Result<Vec<MeshPatc
 }
 
 /// A labelled single-line text field with its validation error (if any) directly beneath it.
+/// Returns `true` when the edit was completed this frame (the field lost focus — which Enter
+/// also does on a single-line field).
 fn text_field(
     ui: &mut egui::Ui,
     label: &str,
@@ -142,7 +173,7 @@ fn text_field(
     id: egui::Id,
     error: Option<&str>,
     focus: bool,
-) {
+) -> bool {
     let label = ui.label(label);
     let response = ui
         .add(egui::TextEdit::singleline(text).id(id))
@@ -153,6 +184,7 @@ fn text_field(
     if let Some(error) = error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
+    response.lost_focus()
 }
 
 impl CaseSetupWizard {
@@ -200,7 +232,14 @@ impl CaseSetupWizard {
                     ui.label("Case written — no manual dictionary edit required.");
                     return;
                 }
-                if self.render_populated_state(ui) {
+                if self.committed_values.is_none() {
+                    self.rebaseline_history();
+                }
+                let solve = self.render_populated_state(ui);
+                if self.commit_requested || solve {
+                    self.commit_edits();
+                }
+                if solve {
                     match case_writer::dict_writer::write_case(case_dir, &self.wizard) {
                         Ok(()) => {
                             tracing::info!("case setup: case written");
@@ -266,6 +305,133 @@ impl CaseSetupWizard {
         self.needs_focus = false;
         self.solved = false;
         self.state = ScreenState::Populated;
+        // The seeded roles and declared defaults are the starting point, not user edits.
+        self.rebaseline_history();
+    }
+
+    /// Takes the current values as the committed baseline without recording anything — after
+    /// the wizard starts, a project load/recovery, or a History & Trust rebuild (which records
+    /// its own suppression/restoration entry).
+    pub fn rebaseline_history(&mut self) {
+        self.committed_values = Some(self.wizard.history_field_values());
+        self.commit_requested = false;
+    }
+
+    /// TOR-06-euXu5ZG: records one field-edit entry (field, old, new, timestamp) per field whose
+    /// value differs from the last committed baseline, in on-screen order, then re-baselines.
+    /// A patch-role edit defines that patch (`patch_created`); an inflow value edit references
+    /// the patch it is applied to (`patch_referenced`), so suppressing the role assignment it
+    /// depends on is detected (TOR-06-XJQfbcf). Called on edit completion, never per keystroke.
+    pub fn commit_edits(&mut self) {
+        self.commit_requested = false;
+        let current = self.wizard.history_field_values();
+        let Some(baseline) = self.committed_values.replace(current.clone()) else {
+            return;
+        };
+        let inflow_patch = self.wizard.inflow_patch().map(str::to_string);
+        for (field, new_value) in current {
+            let old_value = match baseline.iter().find(|(f, _)| *f == field) {
+                Some((_, old)) => old.clone(),
+                // A patch the baseline did not have starts unassigned (how rows are seeded).
+                None if field.starts_with("Patch role (") => UNASSIGNED_ROLE.to_string(),
+                None => String::new(),
+            };
+            if old_value == new_value {
+                continue;
+            }
+            let mut entry = ChangeEntry::field_edit(field.clone(), old_value, new_value);
+            if let Some(patch) = field
+                .strip_prefix("Patch role (")
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
+                entry.patch_created = Some(patch.to_string());
+            } else if depends_on_inflow_patch(&field) {
+                entry.patch_referenced = inflow_patch.clone();
+            }
+            self.pending_history.push(entry);
+        }
+    }
+
+    /// The committed edits not yet written to the change history, oldest first — empty until
+    /// a new edit is committed (so edits whose write failed are retried with the next edit,
+    /// not on every frame).
+    pub fn take_pending_history(&mut self) -> Vec<ChangeEntry> {
+        if self.pending_history.is_empty() {
+            return Vec::new();
+        }
+        let mut entries = std::mem::take(&mut self.unsaved_history);
+        entries.append(&mut self.pending_history);
+        entries
+    }
+
+    /// Puts edits whose write failed back, ahead of whatever is committed next.
+    pub fn requeue_pending_history(&mut self, entries: Vec<ChangeEntry>) {
+        self.unsaved_history = entries;
+    }
+
+    /// TOR-06-iTPXv3J: the wizard state a History & Trust rebuild would produce — every changed
+    /// field set to its rebuilt value — without changing anything. All-or-nothing: any
+    /// Case Setup field that cannot take its value is an error naming it. A field no Case Setup
+    /// control owns is not this screen's to rebuild and is left out (logged).
+    pub fn rebuilt_wizard(&self, changes: &[FieldChange]) -> Result<WizardState, String> {
+        let mut wizard = self.wizard.clone();
+        for change in changes {
+            let Some(value) = &change.after else {
+                if wizard.apply_history_field(&change.field, "")? {
+                    return Err(format!(
+                        "{} would have no recorded value after the rebuild",
+                        change.field
+                    ));
+                }
+                continue;
+            };
+            match wizard.apply_history_field(&change.field, value) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    "change history: '{}' is not a Case Setup field; nothing to rebuild for it",
+                    change.field
+                ),
+                Err(problem) => return Err(format!("{}: {problem}", change.field)),
+            }
+        }
+        Ok(wizard)
+    }
+
+    /// TOR-06-iTPXv3J: applies a rebuilt wizard state (from `rebuilt_wizard`) to the live case
+    /// setup without recording it as new field edits (the suppression/restoration entry is the
+    /// record). If the case had already been written, its dictionaries are rewritten from the
+    /// rebuilt values so the next run uses them; if those values no longer validate, the case
+    /// is marked unwritten and the wizard reopens on its first step, so the user completes it
+    /// again instead of running a case that disagrees with its history.
+    pub fn apply_rebuilt_wizard(&mut self, wizard: WizardState, case_dir: &Path) -> CaseRebuild {
+        self.wizard = wizard;
+        self.rebaseline_history();
+        if !self.solved {
+            return CaseRebuild::WizardUpdated;
+        }
+        if let Some(first) = self.wizard.all_errors().into_iter().next() {
+            self.solved = false;
+            self.step_index = 0;
+            self.show_step_errors = false;
+            return CaseRebuild::NeedsSetup(first.message);
+        }
+        match case_writer::dict_writer::write_case(case_dir, &self.wizard) {
+            Ok(()) => {
+                tracing::info!("case setup: case rewritten from the rebuilt change history");
+                CaseRebuild::CaseRewritten
+            }
+            Err(errors) => {
+                self.solved = false;
+                self.step_index = 0;
+                CaseRebuild::NeedsSetup(
+                    errors
+                        .into_iter()
+                        .next()
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "the case could not be written".to_string()),
+                )
+            }
+        }
     }
 
     fn render_step_meta(&self, ui: &mut egui::Ui) {
@@ -334,15 +500,23 @@ impl CaseSetupWizard {
                     ui.label(format!("{constraint} (set by the mesh)"));
                 } else {
                     let assignment = &mut self.wizard.patch_roles[index];
+                    let mut selected = false;
                     let response = egui::ComboBox::from_id_source(("patch_role", name))
                         .selected_text(assignment.role.map(|r| r.label()).unwrap_or("—"))
                         .show_ui(ui, |ui| {
                             for role in PatchRole::ALL {
-                                ui.selectable_value(&mut assignment.role, Some(role), role.label());
+                                selected |= ui
+                                    .selectable_value(
+                                        &mut assignment.role,
+                                        Some(role),
+                                        role.label(),
+                                    )
+                                    .changed();
                             }
                         })
                         .response
                         .labelled_by(name_label.id);
+                    self.commit_requested |= selected;
                     ids.push((name.clone(), response.id));
                     if self.take_focus(&errors, &location) {
                         response.request_focus();
@@ -381,7 +555,7 @@ impl CaseSetupWizard {
             let error = self
                 .visible_error(&errors, &location, typed)
                 .map(str::to_string);
-            text_field(
+            self.commit_requested |= text_field(
                 ui,
                 label,
                 self.text_of_mut(id),
@@ -397,15 +571,19 @@ impl CaseSetupWizard {
 
         let label = ui.label("Turbulence model");
         let model = &mut self.wizard.schemes.turbulence_model;
+        let mut selected = false;
         egui::ComboBox::from_id_source("case_setup_turbulence_model")
             .selected_text(model.name())
             .show_ui(ui, |ui| {
                 for candidate in TurbulenceModel::ALL {
-                    ui.selectable_value(model, candidate, candidate.name());
+                    selected |= ui
+                        .selectable_value(model, candidate, candidate.name())
+                        .changed();
                 }
             })
             .response
             .labelled_by(label.id);
+        self.commit_requested |= selected;
     }
 
     fn render_numerics_step(&mut self, ui: &mut egui::Ui) {
@@ -420,7 +598,7 @@ impl CaseSetupWizard {
             let error = self
                 .visible_error(&errors, &location, true)
                 .map(str::to_string);
-            text_field(
+            self.commit_requested |= text_field(
                 ui,
                 label,
                 self.text_of_mut(id),
@@ -431,6 +609,7 @@ impl CaseSetupWizard {
         }
         if ui.button("Reset to defaults").clicked() {
             self.wizard.schemes = SchemeDefaults::default();
+            self.commit_requested = true;
         }
     }
 
@@ -562,6 +741,7 @@ impl CaseSetupWizard {
     }
 
     fn go_back(&mut self) {
+        self.commit_requested = true;
         self.step_index -= 1;
         self.show_step_errors = false;
     }
@@ -573,6 +753,7 @@ impl CaseSetupWizard {
     /// first one. Nothing is written. Other earlier-step problems are caught by the Review
     /// step's disabled "Solve" (TOR-03-sQ3UyPe).
     fn try_advance(&mut self) {
+        self.commit_requested = true;
         let first_checked = match self.current_step() {
             WizardStep::BoundaryConditions => 0,
             _ => self.step_index,
@@ -1294,5 +1475,67 @@ mod tests {
         h.click_text("Retry");
         assert_eq!(h.wizard.state, ScreenState::Populated);
         assert!(!dir.exists(), "nothing written");
+    }
+
+    // ---- TOR-06-euXu5ZG: recording committed edits ---------------------------------------
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// TOR-06-euXu5ZG (the wizard's half): choosing a patch role records one field edit that
+    /// defines the patch; typing into a field records nothing per keystroke, and pressing Enter
+    /// records exactly one edit (field, old value, new value, timestamp) that references the
+    /// inflow patch it is applied to (the dependency TOR-06-XJQfbcf detects).
+    #[test]
+    fn test_tor_06_euxu5zg_wizard_records_committed_edits_not_keystrokes() {
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("inlet", "patch")]),
+        );
+        let mut h = Harness::new(wizard, unique_dir("record"));
+        assert!(
+            h.wizard.take_pending_history().is_empty(),
+            "start is no edit"
+        );
+
+        h.click_text("—");
+        h.click_text("Inlet");
+        let role = h.wizard.take_pending_history();
+        assert_eq!(role.len(), 1);
+        assert_eq!(role[0].field.as_deref(), Some("Patch role (inlet)"));
+        assert_eq!(role[0].old_value.as_deref(), Some("Unassigned"));
+        assert_eq!(role[0].new_value.as_deref(), Some("Inlet"));
+        assert_eq!(role[0].patch_created.as_deref(), Some("inlet"));
+
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+        h.type_into(inlet_velocity_field_id(), "2");
+        h.frame(vec![egui::Event::Text("0".to_string())]);
+        h.settle();
+        assert_eq!(h.wizard.wizard.inlet_velocity_text, "20");
+        assert!(
+            h.wizard.take_pending_history().is_empty(),
+            "nothing is recorded while the field is still being edited"
+        );
+
+        h.frame(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        h.settle();
+        let edits = h.wizard.take_pending_history();
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].kind, "field_edit");
+        assert_eq!(edits[0].field.as_deref(), Some("Inlet velocity (m/s)"));
+        assert_eq!(edits[0].old_value.as_deref(), Some(""));
+        assert_eq!(edits[0].new_value.as_deref(), Some("20"));
+        assert_eq!(edits[0].patch_referenced.as_deref(), Some("inlet"));
+        assert_eq!(edits[0].timestamp.len(), "2026-01-01T00:00:00Z".len());
+        assert!(h.focused().is_none(), "Enter completed the edit");
     }
 }

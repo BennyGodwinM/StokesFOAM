@@ -201,7 +201,7 @@ Eleven workspace crates (`Cargo.toml` members):
 | Crate | Contents |
 | --- | --- |
 | `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes, `run_script` — the headless sweep entry point), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring, `raw_input_hook` modal focus filter, one `ScrollArea` per tab body), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning the screens), `theme.rs` (tokens, including `error`), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport with `OrbitCamera::screen_to_ray` and highlighted-cell overlay), `screens/geometry_workspace.rs` (S-01 state and rendering, wrap panel, material-point editor), `screens/mesh_workspace.rs` (S-02 state and rendering, y+ calculator, Layer Coverage, core count, modal override dialog), `screens/case_setup_wizard.rs` (S-03), `screens/run_monitoring.rs` (S-04, Cl/Cd/Cm plot, convergence criterion editor, core count), `screens/post_processing.rs` (S-05, derived-field selector, Force Breakdown table), `screens/history_trust.rs` (S-06 region owner: the Change History region from Epic notBBDU, then the convergence and credibility regions, all in one vertical scroll area), `screens/convergence_study.rs` (S-06 Mesh Convergence / GCI Study region and form — Epic KbcEj8T), `screens/credibility_record.rs` (S-06 Credibility Record card and Attach to Report — Epic KbcEj8T), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
-| `crates/change-history` (lib, pure Rust, no `app` dependency) | `ChangeEntry` (field/old value/new value/timestamp, plus `patch_created`/`patch_referenced` for dependency detection, `suppresses`/`resolves` for the two meta-entry kinds), `ChangeLog` (`load`/`record`/`rebuild_full`/`suppress`/`resolve_and_suppress`/`dependents_of`/`effective_patch_referenced`/`persist_from`), `diff`, `append_entry`/`now_rfc3339` |
+| `crates/change-history` (lib, pure Rust, no `app` dependency) | `ChangeEntry` (field/old value/new value/timestamp, plus `patch_created`/`patch_referenced` for dependency detection, `suppresses`/`resolves` for the two meta-entry kinds), `ChangeLog` (`load`/`record`/`entry`/`entries`/`truncate`/`is_suppressible`/`is_suppressed`/`rebuild_full`/`suppress`/`resolve_and_suppress`/`restore`/`dependents_of`/`effective_patch_referenced`/`persist_from`), `SuppressOutcome`/`DependencyConflict`, `diff`, `append_entry`/`append_entries` (all-or-nothing batch), `history_path`, `now_rfc3339` |
 | `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `wrap.rs` (voxel-grid watertight surface wrap, `wrap_surface`, `point_to_mesh_distance`, `WrapReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`, `world_bounds`, `point_in_mesh` ray-cast parity, `point_in_box`, `check_material_point`) — state types are serde-serializable for `ProjectState` |
 | `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL — `controlDict`'s `endTime` is 1000, not 1, since the `simpleFoam` run reads it and `residualControl` stops it early on convergence), `runner.rs` (`run_mesh_sequence`/`run_mesh_sequence_with_progress`, `MeshStage` including `DecomposePar`/`ReconstructParMesh`, `MeshRunOutcome`, `FailureCause`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output` — reads real checkMesh output; zero parsed checks or an unreadable value is an error, never a pass; `parse_label_list` for `-writeSets` sets), `poly_topology.rs` (`PolyTopology::load` — polyMesh plus checkMesh sets → failed cells/faces, `failed_cells_for_check`), `suggested_fix.rs` (`suggest_fix`, `SuggestedFix` carrying a feature-refinement level change, `sharp_feature_edges`), `yplus.rs` (`YPlusInputs`, `first_layer_thickness_m`, `CF_FORMULA_STATEMENT`), `layer_coverage.rs` (`LayerCoverage`, `parse_layer_addition_log`) — `MeshRunOutcome`/`QualityCheck`/`MeshStage` are serde-serializable |
 | `crates/case-writer` (lib, pure Rust, depends on `geometry`) | `wizard_state.rs` (`SolverFamily`, `PatchRole` = Inlet/Outlet/Wall/Freestream, `PatchAssignment`, `TurbulenceModel` = kEpsilon (default) or kOmegaSST, `SchemeDefaults`, `PhysicalInputs`, declared viscosity/length-scale defaults, `WizardState`, `FieldError`), `dict_writer.rs` (`write_case` — validates first via `WizardState::all_errors`, writes the complete RANS file set listed in §3 only on success; inflow k/epsilon/omega from intensity and length scale with C_mu = 0.09; `decompose_par_dict_text`/`write_decompose_par_dict`; `ForceCoeffsConfig`/`append_force_coeffs_function_object`), `forces_function_object.rs` (`forces_function_object_text`, `append_forces_function_objects` — one block per Wall-role patch, appended to `controlDict`), `functions_block.rs` (the shared `functions {}` block merge used by both writers, so two additions never become two sibling blocks) |
@@ -296,15 +296,32 @@ render pipeline. `MeshWorkspace` and `PostProcessing` each get their own `MeshVi
 `viewport` and `post_viewport` fields).
 
 **Change history & rollback (Epic notBBDU).** `crates/change-history`'s `ChangeLog` is an in-memory
-view over the `<name>.history.jsonl` file. The log is append-only end to end: suppressing a change,
-or resolving a dependency conflict, never rewrites an earlier entry — each is recorded as a new entry
-(`kind: "suppression"` / `"dependency_resolution"`) that *marks* an earlier one, so "is change #N
-suppressed" and "what does change #N currently reference" are derived by replaying the log
-(`is_suppressed`, `effective_patch_referenced`), never stored as mutable flags. A dependency exists
-when a live change's effective `patch_referenced` matches another change's `patch_created`. The History
-& Trust screen (S-06) owns the Change History table and the dependency-conflict `AlertDialog` region;
-the same screen also hosts the mesh-convergence/GCI and credibility-record regions (Epic KbcEj8T,
-described below).
+view over the `<name>.history.jsonl` file. Recording: the Case Setup Wizard's `commit_edits()` queues each
+completed edit (focus loss/Enter, selection change, Reset, step navigation, leaving the tab — never per
+keystroke) as a field-edit entry, with wizard fields mapped to history fields by
+`case-writer`'s `history_field_values`/`apply_history_field`. `gui.rs`'s `flush_case_history` writes the
+queue with one atomic `append_entries`; on failure the entries are re-queued and an error banner names
+the next action. Dependencies are matched by patch: a role edit creates a patch
+(`field_edit_creating_patch`), and BC value edits reference the inflow patch
+(`field_edit_referencing_patch`).
+
+The log is append-only end to end: suppressing a change, resolving a dependency conflict, or restoring a
+suppressed change never rewrites an earlier entry — each appends a new entry (`kind: "suppression"`,
+`"dependency_resolution"`, or `"restoration"`) that *marks* an earlier one, so "is change #N suppressed"
+and "what does change #N currently reference" are derived by replaying the log (`is_suppressed`,
+`effective_patch_referenced`), never stored as mutable flags. A dependency exists when a live change's
+effective `patch_referenced` matches another change's `patch_created`.
+
+Suppression rebuilds the case: `rebuild_full` replays every live edit except the suppressed one (each
+field starts from its first `old_value`; live edits apply last-write-wins). `HistoryTrust` applies the
+rebuilt values to the live Case Setup wizard and the project, rewrites the dictionaries if the case was
+already written, and renders a diff region listing each field as before → after. "Restore this change"
+un-suppresses by appending a `restoration` entry and applies at once.
+
+The History & Trust screen (S-06) owns the Change History table and its two modal dialogs (suppress
+confirm, dependency conflict), which use the shared `widgets::modal` helper. History reloads on each tab
+entry. Mesh-quality override rows do not offer Suppress. The mesh-convergence/GCI and credibility-record
+regions (Epic KbcEj8T) render below it, described below.
 
 **Numerical trust (Epic KbcEj8T).** A Grid Convergence Index study runs three cases through one
 queue: the original plus two refinements at √2 or 2. `prepare_study` copies the case into
@@ -348,8 +365,9 @@ the applied visuals, not the raw token values.
   vertical `ScrollArea`, so a 1024x768 window never clips a control.
 - **Modal dialogs:** the Mesh Workspace's Override dialog disables the background and filters Tab through
   `StokesFoamApp::raw_input_hook` (delegating to `MeshWorkspace::filter_modal_input`) so focus cannot
-  leave the dialog. Focus returns to the invoking control on close. The History & Trust
-  dependency-conflict dialog does not yet use this filter.
+  leave the dialog. Focus returns to the invoking control on close. `raw_input_hook` also delegates to
+  `HistoryTrust::filter_modal_input`, so the History & Trust suppress-confirm and dependency-conflict
+  dialogs trap Tab the same way (Cancel is the default and Escape cancels).
 - **Native menu:** File, Edit, View, Window, Help, built from `muda` predefined items with standard
   roles. Help holds the in-app About item.
 - **Window state:** size, position, and maximized state are tracked from `egui`'s viewport each

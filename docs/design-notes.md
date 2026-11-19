@@ -6,8 +6,9 @@
 > 31–33, 59–61). Earlier epics: REIorbV (Mesh Generation), notBBDU (Change History), jNF7Dy7,
 > YptOlU9, l44GpCB, 5SBgt9C, and mVeMcNZ. Decisions are drawn from the CLAUDE.md baseline, session
 > handoffs, and the as-built source. Decisions 47–58 record the as-built meshing, parallel-run, and
-> results-depth corrections; decisions 62–78 were added with Epic KbcEj8T's refresh (62–70 restate
-> the cWg5k62/QS1WSmb choices from that refresh, 71–78 are KbcEj8T's own). Run
+> results-depth corrections; decisions 75–91 were added with Epic KbcEj8T's refresh (75–83 restate
+> the cWg5k62/QS1WSmb choices from that refresh, 84–91 are KbcEj8T's own; numbers 65–74 are left to the
+> later wrapup decisions). Run
 > `/peak-workflow:refresh-docs` after completing further epics to consolidate new decisions.
 
 ---
@@ -573,7 +574,8 @@ change, or resolving a dependency conflict, appends a new entry (`kind: "suppres
 `"dependency_resolution"`) that *marks* an earlier one rather than editing it in place. Whether
 change #N is currently suppressed (`is_suppressed`) and what it currently references
 (`effective_patch_referenced`) are both derived by replaying the log, not read from a mutable
-field on the original entry.
+field on the original entry. "Restore this change" follows the same rule: it appends a
+`"restoration"` entry rather than clearing the suppression flag.
 
 **Rationale:** The pre-existing `change_log.rs` test (`test_append_entry_is_additive`, moved into
 this crate) already asserts "a true append, never an overwrite" as a trust property of the log —
@@ -661,7 +663,7 @@ geometrically, not just by failed-check name.
 
 **Decision:** The Mesh Workspace's modal Override dialog disables the background and filters Tab through
 `StokesFoamApp::raw_input_hook` (which delegates to `MeshWorkspace::filter_modal_input`), so focus cannot leave
-the dialog. The History & Trust dependency-conflict dialog is not covered by this filter yet (see Known Issues). Every tab body renders inside a vertical `ScrollArea`, so a 1024×768 window never clips a
+the dialog. The History & Trust suppress and dependency-conflict dialogs are filtered the same way (Epic notBBDU). Every tab body renders inside a vertical `ScrollArea`, so a 1024×768 window never clips a
 control. Error text uses a dedicated `error` theme token that clears 4.5:1 against `fill` and `paper` in both themes.
 
 **Rationale:** A focus trap inside `egui`'s per-widget focus logic does not stop Tab from escaping a modal, so the
@@ -786,7 +788,45 @@ are written from their mesh type and need no role.
 out of OD4mavv's scope. The role model is the minimum that makes every patch of a real blockMesh/snappyHexMesh
 case writable (decision 31).
 
-## 62. Surface Wrap Is a Voxel Grid, Watertight by Construction
+## 62. Case Edits Are Recorded on Completion, Not per Keystroke
+
+**Decision:** The Case Setup Wizard records an edit when it completes: focus loss or Enter in a text field,
+a selection change, Reset, step navigation, or leaving the tab. Undo and redo record their own edits. Project
+load and crash recovery only re-baseline the queue and never append history. `flush_case_history` writes the
+queued edits in one atomic `append_entries`; if the write fails, the edits are re-queued and written ahead of
+the next committed edit rather than dropped.
+
+**Rationale:** TOR-06-euXu5ZG needs every edit with its old and new value, but a per-keystroke entry would
+flood the log with intermediate text and make "old value" meaningless for a field the user is still typing
+in. Recording on completion gives one entry per deliberate change. Re-queueing on failure keeps the
+"never silently lost" promise without making the UI thread wait on a retry loop.
+
+## 63. Suppression Replays Every Other Live Edit; Rows Stay Oldest-First
+
+**Decision:** `ChangeLog::rebuild_full` rebuilds the case from the whole log minus the suppressed change(s).
+Each field starts from its first recorded `old_value`, and live edits then apply last-write-wins. The result
+is all-or-nothing: rebuilt values are checked, appended to disk, and only then applied to the live wizard and
+project, which rewrites the dictionaries if the case was already written. The diff shown to the user lists
+exactly the fields whose values changed (before → after). Table rows stay oldest-first so each row's position
+matches its "#".
+
+**Rationale:** Starting from the first `old_value` returns a field to its pre-history value when the suppressed
+change was its only edit, which is what "as if that change had never been made" requires. Last-write-wins
+keeps later edits to the same field in effect. Writing to disk before applying in memory means a failed write
+leaves the live case unchanged. The earlier version computed the rebuild but never applied it, which the notBBDU
+wrapup found and fixed (TOR-06-iTPXv3J).
+
+## 64. Only Field Edits Are Suppressible; Override and Meta Entries Show a Dash
+
+**Decision:** Only entries of kind `field_edit` (with a field and a new value) can be suppressed. Mesh-quality
+override entries (`mesh_quality_override`), suppression, restoration, and dependency-resolution entries show "—"
+in the Suppress column, and `rebuild_full` skips them. `ChangeEntry::is_suppressible` is the single test for this.
+
+**Rationale:** An override is a gate decision (it unlocks Case Setup), not a case-field edit, so replaying the
+log without it changes no case value. Suppressing a meta entry would have no defined replay effect. Keeping
+the rows visible, but not actionable, preserves the audit trail.
+
+## 75. Surface Wrap Is a Voxel Grid, Watertight by Construction
 
 **Decision:** When `Repair` cannot close a surface, the Geometry Workspace's Wrap Surface panel
 replaces it with a voxel-grid wrap at the user's resolution. A grid cell is occupied only when all
@@ -799,7 +839,7 @@ closed (zero open-edge loops) for any occupancy pattern. The bound is provable, 
 not. TOR-01-gjbVCHn and TOR-01-15Ha9W0 require the bound, not a tight fit. The construction is brute
 force, so very dense imports would need a spatial index (see Known Issues) (`crates/geometry/src/wrap.rs`).
 
-## 63. The Parallel Path Is Added Beside the Serial Path, Not in Place of It
+## 76. The Parallel Path Is Added Beside the Serial Path, Not in Place of It
 
 **Decision:** `num_cores` of 1 never enters a decompose or reconstruct step, in either
 `meshing::runner::run_mesh_sequence` or `run_control::session::RunSession`. Only `num_cores > 1`
@@ -810,7 +850,7 @@ stages.
 unchanged means no tested behavior moved, and the parallel change is purely additive
 (`crates/meshing/src/runner.rs`, `crates/run-control/src/session.rs`).
 
-## 64. Monitored-Quantity Convergence Is Independent of the Residual Criterion
+## 77. Monitored-Quantity Convergence Is Independent of the Residual Criterion
 
 **Decision:** A run is Converged when a chosen quantity (Cl, Cd, or Cm) has a spread under
 `tolerance_percent` of its mean across the last `window` samples. This evaluator is separate from
@@ -821,7 +861,7 @@ checkpoint step is added.
 `writeInterval 1` already writes a time directory every iteration, so a stopped run can be resumed
 from its last write without new code (`crates/run-control/src/convergence.rs`).
 
-## 65. One Shared `functions {}` Block in `controlDict`
+## 78. One Shared `functions {}` Block in `controlDict`
 
 **Decision:** Every writer that adds a function object to `system/controlDict` (the per-patch
 `forces` objects, the `forceCoeffs` object) merges into one existing `functions {}` block. It finds
@@ -833,7 +873,7 @@ share them.
 read. Merging makes the two writers' order irrelevant (`crates/case-writer/src/functions_block.rs`,
 `dict_writer.rs`).
 
-## 66. Force Output Is Read in Whichever Layout the Installed OpenFOAM Writes
+## 79. Force Output Is Read in Whichever Layout the Installed OpenFOAM Writes
 
 **Decision:** The two OpenFOAM targets name and lay out function-object output differently. OpenFOAM
 11 writes `postProcessing/<name>/<time>/forces.dat` in nested parentheses, and `forceCoeffs.dat` with
@@ -846,7 +886,7 @@ both expected paths.
 real run in this project. A silent empty table would look like zero force
 (`crates/post-processing/src/forces_reader.rs`, `crates/run-control/src/force_coeffs.rs`).
 
-## 67. Velocity Gradients Use Directional Divided Differences, Not Green-Gauss
+## 80. Velocity Gradients Use Directional Divided Differences, Not Green-Gauss
 
 **Decision:** Each gradient component is a divided difference along the dominant axis of each
 `cell_neighbours` link. It is central when both neighbours exist and one-sided when only one does.
@@ -858,7 +898,7 @@ field is exact at any step size, so it reconstructs the reference fixture exactl
 approximation for the smooth fields that post-processing shows
 (`crates/post-processing/src/derived_fields.rs`).
 
-## 68. Wall Shear and y+ Need a Valid Kinematic Viscosity, or the UI Says So
+## 81. Wall Shear and y+ Need a Valid Kinematic Viscosity, or the UI Says So
 
 **Decision:** `nu` is read from `constant/transportProperties` (v2406) or
 `constant/physicalProperties` (OpenFOAM 11). A non-positive value is rejected. If neither file gives
@@ -870,7 +910,7 @@ missing field.
 Numerical Rules). A missing viscosity would otherwise produce plausible-looking but wrong
 wall quantities (`crates/post-processing/src/derived_fields.rs`).
 
-## 69. Mesh Consistency Is Checked at Load
+## 82. Mesh Consistency Is Checked at Load
 
 **Decision:** `load_poly_mesh` checks that the owner and faces counts match, that every face vertex
 index is in range, and that every patch's `startFace..startFace+nFaces` lies inside `faces`, using
@@ -881,7 +921,7 @@ wall-face helpers return errors instead of skipping out-of-range indices.
 Retry. It must never produce a silently wrong or partial derived field, which is the same failure
 mode TOR-05-NdYX1ws covers (`crates/post-processing/src/poly_mesh.rs`).
 
-## 70. Wall Patches Are Read From the Mesh Boundary File, Not App State
+## 83. Wall Patches Are Read From the Mesh Boundary File, Not App State
 
 **Decision:** A wall patch is any `constant/polyMesh/boundary` entry with `type wall;`. This is
 independent of `case-writer`'s own Wall role.
@@ -889,7 +929,7 @@ independent of `case-writer`'s own Wall role.
 **Rationale:** Consistent with decisions 40 and 43. A case built entirely outside the application
 still gets correct wall-based fields and a Force Breakdown (TOR-05-jOrfkkV, TOR-05-2qbyXRx).
 
-## 71. The GCI Follows Celik et al. (2008) With Measured Cell Counts
+## 84. The GCI Follows Celik et al. (2008) With Measured Cell Counts
 
 **Decision:** The representative cell size is `h = N^(-1/d)` for `N` cells, taken from the measured
 counts in `constant/polyMesh/owner`. The refinement ratios `r21` and `r32` come from those measured
@@ -902,7 +942,7 @@ within 1 % (MSH-39), and against a manufactured 2:1 solution to 1e-9. Named `Gci
 silent defaults for a zero difference, a zero fine value, a non-finite input, a ratio not greater
 than 1, or a non-converging iteration (`crates/numerical-trust/src/gci.rs`).
 
-## 72. All Three Runs Share One Queue, and a GCI Waits for All Three
+## 85. All Three Runs Share One Queue, and a GCI Waits for All Three
 
 **Decision:** The original case is solved again in `mesh-0` rather than reusing an earlier run, so
 all three results share solver settings and run conditions. A GCI is shown only after all three cases
@@ -913,7 +953,7 @@ credibility record.
 **Rationale:** A GCI computed from runs with different settings or a partly failed study would
 overstate confidence (`crates/numerical-trust/src/study.rs`).
 
-## 73. Refined Meshes Are Made by Scaling the Background Mesh
+## 86. Refined Meshes Are Made by Scaling the Background Mesh
 
 **Decision:** `prepare_study` copies the case to `convergence-study-<id>/mesh-0..2`. It multiplies the
 blockMesh background cell counts by `r` and `r²`, and omits `polyMesh`, `postProcessing`, processor
@@ -925,7 +965,7 @@ again.
 refinement settings. Copying solver output would make a study depend on earlier runs
 (`crates/numerical-trust/src/study.rs`, `prepare_study`).
 
-## 74. The Asymptotic-Range Check Is Shown With Its Band
+## 87. The Asymptotic-Range Check Is Shown With Its Band
 
 **Decision:** The asymptotic-range check tests whether `GCI_32 / (r21^p · GCI_21)` lies within ±10 %
 of 1 (`ASYMPTOTIC_BAND`). The band is displayed beside the result.
@@ -933,14 +973,14 @@ of 1 (`ASYMPTOTIC_BAND`). The band is displayed beside the result.
 **Rationale:** A bare "Pass" with no stated threshold cannot be checked by a reviewer. Showing the
 band keeps the verdict explainable (`crates/numerical-trust/src/verdict.rs`, TOR-07-oj6yD5f).
 
-## 75. Starting a Study Writes No Change-History Entry
+## 88. Starting a Study Writes No Change-History Entry
 
 **Decision:** Creating a convergence study does not append a `ChangeLog` entry.
 
 **Rationale:** A study does not edit the case. A "Suppress this change" action on it would have no
 meaning, and no TOR requires the entry (`crates/numerical-trust/src/study.rs`).
 
-## 76. Credibility Bases Are Chosen per Run, and Tolerances Come Only From the Specification
+## 89. Credibility Bases Are Chosen per Run, and Tolerances Come Only From the Specification
 
 **Decision:** Each run has its own saved basis choices in `<project>.credibility.json`. Mesh
 convergence comes from the latest completed study for the case. Iterative convergence comes from the
@@ -953,7 +993,7 @@ lists all four items, and any missing one reads "Not Done".
 invented. Catalogue cases with no stated tolerance are left out
 (`crates/numerical-trust/src/credibility.rs`, `reference_library.rs`).
 
-## 77. Attach to Report Passes Plain Lines, Not a Crate Dependency
+## 90. Attach to Report Passes Plain Lines, Not a Crate Dependency
 
 **Decision:** The credibility card hands its report lines to the app, which stores them on the
 Post-Processing screen. `post_processing::report::append_credibility_section` takes plain strings.
@@ -963,7 +1003,7 @@ The confirmation toast is a timed text line (4 s).
 `numerical-trust` without a cycle. The app had no toast widget yet, so a timed text line was used
 (`crates/post-processing/src/report.rs`, `crates/app/src/screens/credibility_record.rs`).
 
-## 78. S-06 Scrolls as One Body, and Its Region Titles Are Not Headings
+## 91. S-06 Scrolls as One Body, and Its Region Titles Are Not Headings
 
 **Decision:** The History & Trust body, containing the Change History, convergence, and credibility
 regions, renders in one vertical `ScrollArea`. Region titles are strong labels, not headings, so the
@@ -975,11 +1015,13 @@ the screen would break the navigation rule (decision 14).
 
 ---
 
+---
+
 ## Known Issues and Deferred Work
 
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
   winding, so non-planar or concave holes may close with inconsistent normals. Surfaces that repair
-  cannot close can be replaced by the voxel wrap instead (decisions 52 and 62).
+  cannot close can be replaced by the voxel wrap instead (decisions 52 and 75).
 - **Box-select is 2D only:** patch naming's box-select still runs on the Geometry Workspace's 2D
   top-down preview. A real 3D viewport now exists (Mesh Workspace's `MeshViewport`, Epic
   REIorbV) — moving box-select onto it is still unbuilt, not blocked on a missing viewport
@@ -1012,9 +1054,11 @@ the screen would break the navigation rule (decision 14).
   covers non-orthogonality failing at a sharp feature (decision 50). It does not analyze any other
   failure pattern, and the sharp-feature test is a dihedral-angle threshold (30°), not a full feature
   extraction.
-- **The History & Trust dependency-conflict dialog does not trap focus yet:** the Tab filter in
-  `raw_input_hook` (decision 51) covers only the Mesh Workspace Override dialog. The conflict dialog
-  is an `egui::Window` that mirrors that pattern visually, but Tab can leave it.
+- **Dependency matching is by patch name, so it can over-block:** an older role edit for the same patch
+  counts as a dependency of a newer one, so a suppression can be blocked by a change that does not
+  really depend on it. It never misses a real dependency (decision 45).
+- **The S-06 wireframe's "last edit … ago" header meta is not implemented, and the Change History table
+  is oldest-first** where the wireframe is newest-first (rows keep their "#" position, decision 63).
 - **The surface wrap is brute-force and synchronous:** `geometry::wrap::wrap_surface` tests every grid
   corner against every original triangle, and `submit_wrap` calls it on the UI thread. That is fine at
   this epic's test sizes, but a large or dense import would freeze the window and needs a spatial index
@@ -1085,7 +1129,7 @@ the screen would break the navigation rule (decision 14).
   been checked against a real run.
 - **ESI v2406 `coefficient.dat` layout is from the published documentation:** it has not been
   confirmed against a real v2406 run. The same applies to the `force.dat`/`moment.dat` layout
-  (decision 66).
+  (decision 79).
 - **2D cases are not supported by the GCI study:** `numerical-trust::study` hard-codes `dimension: 3`,
   and `rescale_block_mesh_cells` also refines the one-cell empty direction. A 2D case such as
   pitzDaily would get wrong refinement ratios and a two-cell-thick refined mesh. The fix needs a

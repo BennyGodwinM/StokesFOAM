@@ -137,9 +137,12 @@ struct StokesFoamApp {
     run_monitoring: RunMonitoring,
     post_processing: PostProcessing,
     history_trust: HistoryTrust,
-    /// `true` once `history_trust.open()` has run for the current project — opened lazily the
-    /// first time the History & Trust tab is shown, rather than on every frame.
+    /// `true` once `history_trust.open()` has run since the History & Trust tab was last
+    /// entered (or the project changed) — the log is re-read every time the tab is entered, so
+    /// edits made on other screens since then appear, but not on every frame.
     history_trust_opened: bool,
+    /// The workflow tab rendered on the previous frame (detects entering History & Trust).
+    previous_tab: Option<usize>,
     viewport: MeshViewport,
     post_viewport: MeshViewport,
     show_about: bool,
@@ -279,6 +282,7 @@ impl StokesFoamApp {
             post_processing: PostProcessing::default(),
             history_trust: HistoryTrust::default(),
             history_trust_opened: false,
+            previous_tab: None,
             viewport: MeshViewport::new(),
             post_viewport: MeshViewport::new(),
             show_about: false,
@@ -466,6 +470,8 @@ impl StokesFoamApp {
         let current = self.current_project_state();
         if let Some(previous) = self.undo.undo(current) {
             self.apply_state(&previous);
+            // An undone Case Setup value is still an edit to the case: recorded like any other.
+            self.case_setup.commit_edits();
             self.resync_snapshot();
             self.save_project_file(previous);
         }
@@ -475,8 +481,36 @@ impl StokesFoamApp {
         let current = self.current_project_state();
         if let Some(next) = self.undo.redo(current) {
             self.apply_state(&next);
+            self.case_setup.commit_edits();
             self.resync_snapshot();
             self.save_project_file(next);
+        }
+    }
+
+    /// TOR-06-euXu5ZG: appends the Case Setup's committed field edits to the project's change
+    /// history (one all-or-nothing append). A failed write is logged and shown with the next
+    /// action; the edits stay queued and are written ahead of the next committed edit, never
+    /// dropped.
+    fn flush_case_history(&mut self) {
+        let entries = self.case_setup.take_pending_history();
+        if entries.is_empty() {
+            return;
+        }
+        let (dir, name) = self.project_dir_and_name();
+        match change_history::append_entries(&dir, &name, &entries) {
+            Ok(()) => {
+                tracing::info!("change history: {} field edit(s) recorded", entries.len());
+            }
+            Err(e) => {
+                tracing::error!("change history: field edits could not be recorded: {e}");
+                self.project_banner = Some(ErrorBanner::new(
+                    format!("The change history could not be saved ({e})."),
+                    "Check the project folder is writable and the disk is not full; the edits \
+                     will be saved with your next change.",
+                    "Dismiss",
+                ));
+                self.case_setup.requeue_pending_history(entries);
+            }
         }
     }
 
@@ -552,6 +586,8 @@ impl StokesFoamApp {
             ));
         }
         self.apply_state(&state);
+        // A loaded state is the starting point for change recording, not an edit.
+        self.case_setup.rebaseline_history();
         self.open_project(dir.to_path_buf(), name.to_string());
         self.undo = project_store::undo::UndoStack::new();
         self.resync_snapshot();
@@ -632,6 +668,8 @@ impl StokesFoamApp {
         self.mesh.modal_open()
             || self.geometry.recover_dialog_open
             || self.run_monitoring.modal_open()
+            || self.history_trust.modal_open()
+            || self.history_trust.convergence.modal_open()
     }
 
     fn window_title(&self) -> String {
@@ -770,6 +808,21 @@ impl StokesFoamApp {
         // TOR-08-DCa18VD: a single generic hook catches every mutating action on every screen
         // without per-action special-casing — see `with_undo_snapshot`.
         let active_tab = self.active_tab;
+        if self.previous_tab != Some(active_tab) {
+            // Leaving Case Setup completes whatever field was still being edited there (its
+            // widget is no longer drawn, so it can never report losing focus).
+            if self.previous_tab == Some(2) {
+                self.case_setup.commit_edits();
+            }
+            // TOR-06-euXu5ZG: entering History & Trust re-reads the log, so every edit made
+            // since it was last shown is listed.
+            if active_tab == 5 {
+                self.history_trust_opened = false;
+            }
+            self.previous_tab = Some(active_tab);
+            // Written before the History & Trust log is re-read below.
+            self.flush_case_history();
+        }
         self.with_undo_snapshot(|app| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 // Keyboard & focus: while a modal dialog is open, nothing behind it can take
@@ -815,7 +868,12 @@ impl StokesFoamApp {
                 app.mesh.render_override_dialog(ctx, &dir, &name);
             }
             app.run_monitoring.render_delete_confirm(ctx);
+            if active_tab == 5 {
+                app.history_trust
+                    .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
+            }
         });
+        self.flush_case_history();
 
         // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
         self.geometry.render_recover_modal(ctx);
@@ -955,6 +1013,8 @@ impl eframe::App for StokesFoamApp {
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
+        self.history_trust.filter_modal_input(raw_input);
+        self.history_trust.convergence.filter_modal_input(raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1161,15 +1221,23 @@ impl StokesFoamApp {
 
     /// TOR-06-euXu5ZG / TOR-06-4WlJ8AX / TOR-06-iTPXv3J / TOR-06-XJQfbcf / TOR-06-yOALijI /
     /// TOR-06-gIrS165: the History & Trust screen's Loading/Empty/Error/Populated states —
-    /// opened lazily the first time the tab is shown, then re-dispatched on its own state.
+    /// re-read each time the tab is entered, then re-dispatched on its own state. A
+    /// suppression/restoration applies its rebuilt values to the live Case Setup (and so to
+    /// the project file and the case written next).
     fn render_history_trust(&mut self, ui: &mut egui::Ui) {
         if !self.history_trust_opened {
             let (dir, name) = self.project_dir_and_name();
             self.history_trust.open(&dir, &name);
             // Epic KbcEj8T: the study meshes on as many cores as the Mesh Workspace is set to.
             self.history_trust.convergence.num_cores = self.mesh.num_cores;
-            let case_dir = self.mesh.case_dir.clone();
-            self.history_trust.open_trust_regions(&case_dir);
+            // The trust regions are re-read on tab entry too, but never under a study still
+            // running in the background — its live progress is in memory, not yet on disk.
+            if !self.history_trust.convergence.is_running()
+                && !self.history_trust.convergence.preparing
+            {
+                let case_dir = self.mesh.case_dir.clone();
+                self.history_trust.open_trust_regions(&case_dir);
+            }
             self.history_trust_opened = true;
         }
         // Layout floor: the change log has no height limit and the trust regions sit below
@@ -1202,7 +1270,11 @@ impl StokesFoamApp {
                 }
             }
             HistoryScreenState::Populated => {
-                self.history_trust.render_populated_state(ui);
+                self.history_trust.render_populated_state(
+                    ui,
+                    &mut self.case_setup,
+                    &self.mesh.case_dir,
+                );
             }
         }
     }
@@ -1453,6 +1525,7 @@ impl StokesFoamApp {
                     Some(state) => {
                         tracing::info!("project recovered");
                         self.apply_state(&state);
+                        self.case_setup.rebaseline_history();
                         self.open_project(dir, name);
                         self.undo = project_store::undo::UndoStack::new();
                         self.resync_snapshot();

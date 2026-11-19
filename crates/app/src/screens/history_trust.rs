@@ -5,12 +5,22 @@
 //! `convergence_study` and `credibility_record` and render below it via
 //! `render_trust_regions`. TOR-06-euXu5ZG / TOR-06-4WlJ8AX / TOR-06-iTPXv3J / TOR-06-XJQfbcf /
 //! TOR-06-yOALijI / TOR-06-gIrS165.
+//!
+//! Rows are listed oldest first — change #1 at the top — so "in order" (TOR-06-euXu5ZG) reads
+//! top to bottom and a row's position matches its "#". Suppressing a change rebuilds the case
+//! by replaying every other change, applies the rebuilt values to the live Case Setup (and so
+//! the project file and the next written case), and shows the resulting diff. A suppressed
+//! change can be brought back with "Restore this change" (UX Baseline "Undo"); both are new,
+//! appended history entries.
 
+use crate::screens::case_setup_wizard::{CaseRebuild, CaseSetupWizard};
 use crate::screens::convergence_study::ConvergenceStudyPanel;
 use crate::screens::credibility_record::CredibilityPanel;
 use crate::widgets::error_banner::ErrorBanner;
-use change_history::{ChangeLog, DependencyConflict};
-use std::path::PathBuf;
+use crate::widgets::modal::{self, ModalFocus};
+use change_history::{ChangeEntry, ChangeLog, DependencyConflict, SuppressOutcome};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenState {
@@ -23,6 +33,48 @@ pub enum ScreenState {
 /// The exact text TOR-06-4WlJ8AX and the S-06 wireframe name for the Empty state.
 pub const EMPTY_STATE_TEXT: &str = "No changes recorded yet for this case.";
 
+/// The row action that opens the suppress flow (TOR-06-iTPXv3J / TOR-06-XJQfbcf).
+pub const SUPPRESS_BUTTON: &str = "Suppress this change";
+/// The row action that undoes a suppression.
+pub const RESTORE_BUTTON: &str = "Restore this change";
+/// TOR-06-yOALijI: the conflict dialog's resolving action.
+pub const RESOLVE_BUTTON: &str = "Resolve and Suppress";
+
+/// What a rebuild did, as shown in the diff region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebuildAction {
+    Suppressed,
+    Restored,
+}
+
+/// The last suppression/restoration: the rebuilt case's diff and what happened to the case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RebuildReport {
+    pub action: RebuildAction,
+    pub outcome: SuppressOutcome,
+    /// Dependents whose reference was cleared by "Resolve and Suppress" (TOR-06-yOALijI).
+    pub resolved: Vec<u64>,
+    pub case: CaseRebuild,
+}
+
+/// A value as shown in the table/diff: an empty text field reads "(empty)", not a blank cell.
+fn shown_value(value: Option<&str>) -> String {
+    match value {
+        None => "—".to_string(),
+        Some("") => "(empty)".to_string(),
+        Some(v) => v.to_string(),
+    }
+}
+
+/// The Time column's text: the RFC 3339 UTC timestamp as "YYYY-MM-DD HH:MM:SS" (the column
+/// header says UTC); anything else is shown as stored, never hidden.
+pub fn shown_time(timestamp: &str) -> String {
+    match timestamp.strip_suffix('Z') {
+        Some(t) if t.len() == 19 && t.as_bytes()[10] == b'T' => t.replacen('T', " ", 1),
+        _ => timestamp.to_string(),
+    }
+}
+
 pub struct HistoryTrust {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -32,16 +84,26 @@ pub struct HistoryTrust {
     /// The named dependency conflict from a blocked suppression, if the dialog is open
     /// (TOR-06-XJQfbcf).
     pub conflict_dialog: Option<DependencyConflict>,
-    /// `true` until the dialog has requested its initial focus on "Cancel" (the safe default)
-    /// for the frame it opened.
-    conflict_needs_initial_focus: bool,
     /// The change pending a plain suppress confirmation (no named dependency) — CLAUDE.md's
     /// Destructive actions baseline names "suppress a change" explicitly, so this applies only
     /// after the user confirms, never on the first click.
     pub confirm_suppress_dialog: Option<u64>,
-    confirm_suppress_needs_initial_focus: bool,
-    /// Set when a suppression/resolution succeeded in memory but writing the new entries to
-    /// disk failed — the in-memory log is rolled back to match, so this is the only trace left.
+    /// `true` until an opened dialog has put focus on "Cancel" (the safe default).
+    dialog_needs_initial_focus: bool,
+    /// Keyboard & focus: Tab/Shift+Tab cycle inside the open dialog only.
+    modal_focus: ModalFocus,
+    /// The (Cancel, confirm) button ids of the open dialog, as last rendered.
+    pub dialog_button_ids: Option<(egui::Id, egui::Id)>,
+    /// Each row's action button ("Suppress this change" / "Restore this change"), as last
+    /// rendered — where focus returns when a dialog closes.
+    row_action_ids: BTreeMap<u64, egui::Id>,
+    /// The row whose action button gets focus back once the dialog that it opened has closed.
+    focus_return_row: Option<u64>,
+    /// TOR-06-iTPXv3J: the last suppression/restoration's diff, shown above the table.
+    pub last_rebuild: Option<RebuildReport>,
+    scroll_to_rebuild: bool,
+    /// Set when a suppression/restoration could not be applied or saved — the in-memory log is
+    /// rolled back to match the disk, so this is the only trace left.
     pub persist_error: Option<ErrorBanner>,
     /// Epic KbcEj8T: the Mesh Convergence / GCI Study region.
     pub convergence: ConvergenceStudyPanel,
@@ -58,9 +120,14 @@ impl Default for HistoryTrust {
             project_dir: std::env::temp_dir().join("stokesfoam-case"),
             project_name: "untitled".to_string(),
             conflict_dialog: None,
-            conflict_needs_initial_focus: false,
             confirm_suppress_dialog: None,
-            confirm_suppress_needs_initial_focus: false,
+            dialog_needs_initial_focus: false,
+            modal_focus: ModalFocus::default(),
+            dialog_button_ids: None,
+            row_action_ids: BTreeMap::new(),
+            focus_return_row: None,
+            last_rebuild: None,
+            scroll_to_rebuild: false,
             persist_error: None,
             convergence: ConvergenceStudyPanel::default(),
             credibility: CredibilityPanel::default(),
@@ -74,12 +141,13 @@ impl HistoryTrust {
     /// workspaces' long-running external processes) — `ScreenState::Loading` exists so the
     /// screen still composes the wireframe's Loading region, but this call resolves straight
     /// through it to Empty/Populated/Error within the same frame.
-    pub fn open(&mut self, project_dir: &std::path::Path, project_name: &str) {
+    pub fn open(&mut self, project_dir: &Path, project_name: &str) {
         self.state = ScreenState::Loading;
         self.project_dir = project_dir.to_path_buf();
         self.project_name = project_name.to_string();
         self.conflict_dialog = None;
         self.confirm_suppress_dialog = None;
+        self.dialog_button_ids = None;
         self.persist_error = None;
         match ChangeLog::load(&self.project_dir, &self.project_name) {
             Ok(log) => {
@@ -91,9 +159,14 @@ impl HistoryTrust {
                     ScreenState::Populated
                 };
             }
-            Err(_) => {
+            Err(e) => {
+                // The cause names a line number or an OS error — never the file's path.
+                tracing::error!("change history could not be loaded: {e}");
                 self.error = Some(ErrorBanner::new(
-                    "Could not load the change history: the history log could not be read.",
+                    format!(
+                        "Could not load the change history: the history log could not be read \
+                         ({e})."
+                    ),
                     "Open the project folder to check for a lock file.",
                     "Retry",
                 ));
@@ -104,6 +177,23 @@ impl HistoryTrust {
 
     pub fn log(&self) -> &ChangeLog {
         &self.log
+    }
+
+    /// The action button rendered on change `id`'s row, if any.
+    pub fn row_action_id(&self, id: u64) -> Option<egui::Id> {
+        self.row_action_ids.get(&id).copied()
+    }
+
+    /// Keyboard & focus: either dialog is modal.
+    pub fn modal_open(&self) -> bool {
+        self.conflict_dialog.is_some() || self.confirm_suppress_dialog.is_some()
+    }
+
+    /// Call before the frame runs (`eframe::App::raw_input_hook`).
+    pub fn filter_modal_input(&mut self, raw_input: &mut egui::RawInput) {
+        if self.modal_open() {
+            self.modal_focus.filter_input(raw_input);
+        }
     }
 
     /// Layout floor baseline: the scroll area the screen body (change log, then the trust
@@ -151,144 +241,267 @@ impl HistoryTrust {
         ui.label(EMPTY_STATE_TEXT);
     }
 
+    /// TOR-06-iTPXv3J: the diff region — which fields changed as a result of the last
+    /// suppression/restoration, and what happened to the written case.
+    fn render_rebuild_report(&mut self, ui: &mut egui::Ui) {
+        let Some(report) = self.last_rebuild.clone() else {
+            return;
+        };
+        let id = report.outcome.suppressed_id;
+        let verb = match report.action {
+            RebuildAction::Suppressed => "suppressed",
+            RebuildAction::Restored => "restored",
+        };
+        let title = ui.strong(format!("Change #{id} {verb} — case rebuilt"));
+        if std::mem::take(&mut self.scroll_to_rebuild) {
+            title.scroll_to_me(Some(egui::Align::TOP));
+        }
+        for dependent in &report.resolved {
+            ui.label(format!(
+                "Change #{dependent} no longer depends on change #{id}."
+            ));
+        }
+        if report.outcome.changes.is_empty() {
+            ui.label("No field changed as a result.");
+        } else {
+            ui.label("Fields changed as a result:");
+            egui::Grid::new("history_trust_rebuild_diff")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label("Field");
+                    ui.label("Before → After");
+                    ui.end_row();
+                    for change in &report.outcome.changes {
+                        ui.label(&change.field);
+                        ui.label(format!(
+                            "{} → {}",
+                            shown_value(change.before.as_deref()),
+                            shown_value(change.after.as_deref())
+                        ));
+                        ui.end_row();
+                    }
+                });
+        }
+        match &report.case {
+            CaseRebuild::WizardUpdated => {
+                ui.label("Case Setup now holds the rebuilt values.");
+            }
+            CaseRebuild::CaseRewritten => {
+                ui.label("The case dictionaries were rewritten with the rebuilt values.");
+            }
+            CaseRebuild::NeedsSetup(problem) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("The rebuilt case is not valid yet: {problem}"),
+                );
+                ui.label("Open Case Setup to fix it, then click Solve to write the case.");
+            }
+        }
+        ui.separator();
+    }
+
     /// TOR-06-euXu5ZG / TOR-06-iTPXv3J / TOR-06-XJQfbcf / TOR-06-yOALijI / TOR-06-gIrS165: the
-    /// Change History table and its "Suppress this change" action; opens the dependency
-    /// conflict dialog when a suppression is blocked, or a plain confirm dialog otherwise
-    /// (CLAUDE.md's Destructive actions baseline — suppressing a change is irreversible from
-    /// the log's own point of view, even though the resulting case state can still be undone).
-    pub fn render_populated_state(&mut self, ui: &mut egui::Ui) {
+    /// Change History table, oldest first, with each suppressible edit's "Suppress this
+    /// change" (or, once suppressed, "Restore this change") action. Suppress opens the
+    /// dependency-conflict dialog when another change depends on it, or a plain confirm dialog
+    /// otherwise (CLAUDE.md's Destructive actions baseline); both are drawn by
+    /// `render_dialogs`. Restore applies at once — it is itself the undo of a suppression, and
+    /// suppressing again undoes it.
+    pub fn render_populated_state(
+        &mut self,
+        ui: &mut egui::Ui,
+        case_setup: &mut CaseSetupWizard,
+        case_dir: &Path,
+    ) {
         if let Some(banner) = self.persist_error.clone() {
-            if banner.ui(ui).clicked() {
+            if ui
+                .push_id("history_persist_error", |ui| banner.ui(ui))
+                .inner
+                .clicked()
+            {
                 self.persist_error = None;
             }
         }
+        self.render_rebuild_report(ui);
 
         ui.label(format!("{} changes recorded", self.log.len()));
 
+        let mut suppress_clicked: Option<u64> = None;
+        let mut restore_clicked: Option<u64> = None;
+        let mut row_action_ids = BTreeMap::new();
         egui::Grid::new("history_trust_change_table")
             .striped(true)
             .show(ui, |ui| {
                 ui.label("#");
                 ui.label("Field");
                 ui.label("Old → New");
-                ui.label("Time");
+                ui.label("Time (UTC)");
                 ui.label("Actions");
                 ui.end_row();
 
-                let mut suppress_clicked: Option<u64> = None;
                 for (idx, entry) in self.log.entries().iter().enumerate() {
                     let id = idx as u64 + 1;
-                    let suppressed = self.log.is_suppressed(id);
                     ui.label(id.to_string());
-                    ui.label(entry.field.as_deref().unwrap_or(entry.kind.as_str()));
+                    ui.label(row_field_text(entry));
                     ui.label(format!(
                         "{} → {}",
-                        entry.old_value.as_deref().unwrap_or("—"),
-                        entry.new_value.as_deref().unwrap_or("—")
+                        shown_value(entry.old_value.as_deref()),
+                        shown_value(entry.new_value.as_deref())
                     ));
-                    ui.label(&entry.timestamp);
-                    let is_actionable_kind =
-                        entry.kind != "suppression" && entry.kind != "dependency_resolution";
-                    if is_actionable_kind && !suppressed {
-                        if ui.button("Suppress this change").clicked() {
-                            suppress_clicked = Some(id);
-                        }
-                    } else if suppressed {
-                        ui.label("Suppressed");
+                    ui.label(shown_time(&entry.timestamp))
+                        .on_hover_text(format!("{} (UTC)", entry.timestamp));
+                    if !entry.is_suppressible() {
+                        // A mesh-quality override or a suppression/restoration record: there
+                        // is no field value to leave out of the replay.
+                        ui.label("—")
+                            .on_hover_text("Only field edits can be suppressed.");
                     } else {
-                        ui.label("—");
+                        let suppressed = self.log.is_suppressed(id);
+                        let response = ui
+                            .horizontal(|ui| {
+                                if suppressed {
+                                    ui.label("Suppressed");
+                                    ui.button(RESTORE_BUTTON)
+                                } else {
+                                    ui.button(SUPPRESS_BUTTON)
+                                }
+                            })
+                            .inner;
+                        row_action_ids.insert(id, response.id);
+                        if self.focus_return_row == Some(id) && ui.is_enabled() {
+                            response.request_focus();
+                            self.focus_return_row = None;
+                        }
+                        if response.clicked() {
+                            if suppressed {
+                                restore_clicked = Some(id);
+                            } else {
+                                suppress_clicked = Some(id);
+                            }
+                        }
                     }
                     ui.end_row();
                 }
-
-                if let Some(id) = suppress_clicked {
-                    self.request_suppress(id);
-                }
             });
+        self.row_action_ids = row_action_ids;
 
-        if self.conflict_dialog.is_some() {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.conflict_dialog = None;
-            }
-            self.render_conflict_dialog(ui);
+        if let Some(id) = suppress_clicked {
+            self.request_suppress(id);
         }
-
-        if self.confirm_suppress_dialog.is_some() {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.confirm_suppress_dialog = None;
-            }
-            self.render_confirm_suppress_dialog(ui);
+        if let Some(id) = restore_clicked {
+            self.apply_restore(id, case_setup, case_dir);
         }
     }
 
-    fn render_conflict_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(conflict) = self.conflict_dialog.clone() else {
+    /// The modal suppress-confirm and dependency-conflict dialogs (UX Baseline "Keyboard &
+    /// focus" + "Destructive actions"): dimmed click-absorbing backdrop, Tab trapped inside,
+    /// "Cancel" focused on open and triggered by Escape, focus back on the row's action button
+    /// on close. Call once per frame after the screen body.
+    pub fn render_dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        case_setup: &mut CaseSetupWizard,
+        case_dir: &Path,
+    ) {
+        let Some(id) = self
+            .conflict_dialog
+            .as_ref()
+            .map(|c| c.suppressed_id)
+            .or(self.confirm_suppress_dialog)
+        else {
+            self.dialog_button_ids = None;
             return;
         };
-        let dependents = conflict
-            .dependent_ids
-            .iter()
-            .map(|id| format!("#{id}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        egui::Window::new(format!(
-            "Change {} depends on change #{}",
-            dependents, conflict.suppressed_id
-        ))
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
-            ui.label(format!(
-                "Suppressing change #{} would break change {}, which depends on it. \
-                 Resolve this before suppressing.",
-                conflict.suppressed_id, dependents
-            ));
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_dialogs(id);
+            return;
+        }
+        modal::backdrop(ctx, "history_trust_dialog_backdrop");
+        let (title, body, confirm_label) = match &self.conflict_dialog {
+            Some(conflict) => (
+                conflict_title(conflict),
+                self.conflict_body(conflict),
+                RESOLVE_BUTTON,
+            ),
+            None => (
+                format!("Suppress change #{id}?"),
+                format!(
+                    "This rebuilds the case as if change #{id} ({}) had never been made. The \
+                     suppression is recorded as a new change-history entry; \"{RESTORE_BUTTON}\" \
+                     on its row brings it back.",
+                    self.describe(id)
+                ),
+                "Suppress",
+            ),
+        };
+        let mut buttons = None;
+        modal::dialog_window(&title).show(ctx, |ui| {
+            ui.label(body);
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
-                if self.conflict_needs_initial_focus {
-                    cancel.request_focus();
-                    self.conflict_needs_initial_focus = false;
-                }
-                if cancel.clicked() {
-                    self.conflict_dialog = None;
-                }
-                if ui.button("Resolve and Suppress").clicked() {
-                    self.confirm_resolve_and_suppress(conflict.suppressed_id);
-                }
+                let confirm = ui.button(confirm_label);
+                buttons = Some((cancel, confirm));
             });
         });
-    }
-
-    /// CLAUDE.md's Destructive actions baseline: the safe option (Cancel) is the default and
-    /// is triggered by Escape, mirroring `render_conflict_dialog` and the Mesh Workspace's
-    /// override dialog.
-    fn render_confirm_suppress_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.confirm_suppress_dialog else {
+        let Some((cancel, confirm)) = buttons else {
             return;
         };
-        egui::Window::new(format!("Suppress change #{id}?"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
-                ui.label(
-                    "This rebuilds the case as if this change had never been made. The \
-                     suppression itself is recorded in the change history and can be undone.",
-                );
-                ui.horizontal(|ui| {
-                    let cancel = ui.button("Cancel");
-                    if self.confirm_suppress_needs_initial_focus {
-                        cancel.request_focus();
-                        self.confirm_suppress_needs_initial_focus = false;
-                    }
-                    if cancel.clicked() {
-                        self.confirm_suppress_dialog = None;
-                    }
-                    if ui.button("Suppress").clicked() {
-                        self.confirm_suppress_dialog = None;
-                        self.apply_suppress(id);
-                    }
-                });
-            });
+        if std::mem::take(&mut self.dialog_needs_initial_focus) {
+            cancel.request_focus();
+        }
+        self.modal_focus.cycle(ctx, &[cancel.id, confirm.id]);
+        self.dialog_button_ids = Some((cancel.id, confirm.id));
+        if cancel.clicked() {
+            self.close_dialogs(id);
+        } else if confirm.clicked() {
+            let resolving = self.conflict_dialog.is_some();
+            self.close_dialogs(id);
+            if resolving {
+                self.confirm_resolve_and_suppress(id, case_setup, case_dir);
+            } else {
+                self.apply_suppress(id, case_setup, case_dir);
+            }
+        }
+    }
+
+    fn close_dialogs(&mut self, id: u64) {
+        self.conflict_dialog = None;
+        self.confirm_suppress_dialog = None;
+        self.dialog_button_ids = None;
+        self.focus_return_row = Some(id);
+    }
+
+    /// "Inlet velocity (m/s): 10 → 20" for change `id`.
+    fn describe(&self, id: u64) -> String {
+        self.log.entry(id).map(describe_entry).unwrap_or_default()
+    }
+
+    /// TOR-06-XJQfbcf: names each dependent change, what it is, and the patch it shares with
+    /// the change being suppressed (S-06 wireframe's conflict body).
+    fn conflict_body(&self, conflict: &DependencyConflict) -> String {
+        let id = conflict.suppressed_id;
+        let patch = self
+            .log
+            .entry(id)
+            .and_then(|e| e.patch_created.clone())
+            .unwrap_or_default();
+        let mut lines: Vec<String> = conflict
+            .dependent_ids
+            .iter()
+            .map(|dependent| {
+                format!(
+                    "Change #{dependent} ({}) applies to patch \"{patch}\", whose role was set \
+                     by change #{id} ({}).",
+                    self.describe(*dependent),
+                    self.describe(id)
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "\"{RESOLVE_BUTTON}\" clears that dependency on change #{id}, then suppresses it. \
+             Resolve this before suppressing."
+        ));
+        lines.join("\n")
     }
 
     /// TOR-06-XJQfbcf: names the dependency and blocks suppression immediately. Otherwise opens
@@ -298,63 +511,180 @@ impl HistoryTrust {
         let dependents = self.log.dependents_of(id);
         if dependents.is_empty() {
             self.confirm_suppress_dialog = Some(id);
-            self.confirm_suppress_needs_initial_focus = true;
         } else {
             self.conflict_dialog = Some(DependencyConflict {
                 suppressed_id: id,
                 dependent_ids: dependents,
             });
-            self.conflict_needs_initial_focus = true;
         }
+        self.dialog_needs_initial_focus = true;
     }
 
-    /// TOR-06-iTPXv3J / TOR-06-gIrS165: suppresses `id` once the user has confirmed, and
-    /// persists the new entry. If a dependent appeared between the confirm dialog opening and
-    /// this click (a race this UI cannot otherwise hit, but the engine itself still guards),
-    /// opens the conflict dialog instead of suppressing. If persisting fails, the in-memory
-    /// suppression is rolled back and the failure is shown with the next action to take.
-    fn apply_suppress(&mut self, id: u64) {
-        self.confirm_suppress_dialog = None;
+    /// TOR-06-iTPXv3J / TOR-06-gIrS165: suppresses `id` once the user has confirmed. If a
+    /// dependent appeared since the dialog opened (the engine still guards), the conflict
+    /// dialog opens instead.
+    fn apply_suppress(&mut self, id: u64, case_setup: &mut CaseSetupWizard, case_dir: &Path) {
         let start = self.log.len();
         match self.log.suppress(id) {
-            Ok(_outcome) => self.persist_or_rollback(start),
+            Ok(outcome) => self.finish_rebuild(
+                start,
+                RebuildAction::Suppressed,
+                outcome,
+                Vec::new(),
+                case_setup,
+                case_dir,
+            ),
             Err(conflict) => {
                 self.conflict_dialog = Some(conflict);
-                self.conflict_needs_initial_focus = true;
+                self.dialog_needs_initial_focus = true;
             }
         }
     }
 
     /// TOR-06-yOALijI: applies the suppression after the user resolves the named conflict.
-    fn confirm_resolve_and_suppress(&mut self, id: u64) {
-        self.conflict_dialog = None;
+    fn confirm_resolve_and_suppress(
+        &mut self,
+        id: u64,
+        case_setup: &mut CaseSetupWizard,
+        case_dir: &Path,
+    ) {
         let start = self.log.len();
-        self.log.resolve_and_suppress(id);
-        self.persist_or_rollback(start);
+        let resolved = self.log.dependents_of(id);
+        let outcome = self.log.resolve_and_suppress(id);
+        self.finish_rebuild(
+            start,
+            RebuildAction::Suppressed,
+            outcome,
+            resolved,
+            case_setup,
+            case_dir,
+        );
     }
 
-    /// Persists every entry appended since `start`; on failure, rolls the in-memory log back
-    /// to `start` (so a failed write is never shown as if it had succeeded) and shows the
-    /// problem and the next action (CLAUDE.md's Error message standard).
-    fn persist_or_rollback(&mut self, start: usize) {
+    /// UX Baseline "Undo": brings a suppressed change back.
+    fn apply_restore(&mut self, id: u64, case_setup: &mut CaseSetupWizard, case_dir: &Path) {
+        let start = self.log.len();
+        if let Some(outcome) = self.log.restore(id) {
+            self.finish_rebuild(
+                start,
+                RebuildAction::Restored,
+                outcome,
+                Vec::new(),
+                case_setup,
+                case_dir,
+            );
+        }
+    }
+
+    /// All-or-nothing: checks the rebuilt values apply to Case Setup, persists every new log
+    /// entry in one append, and only then applies them to the live case. Any failure rolls the
+    /// in-memory log back to `start` (so the screen never shows an effect that was not saved
+    /// or applied) and names the problem and the next action (CLAUDE.md error standard).
+    fn finish_rebuild(
+        &mut self,
+        start: usize,
+        action: RebuildAction,
+        outcome: SuppressOutcome,
+        resolved: Vec<u64>,
+        case_setup: &mut CaseSetupWizard,
+        case_dir: &Path,
+    ) {
+        let id = outcome.suppressed_id;
+        let (verb, done) = match action {
+            RebuildAction::Suppressed => ("suppress", "suppressed"),
+            RebuildAction::Restored => ("restore", "restored"),
+        };
+        let wizard = match case_setup.rebuilt_wizard(&outcome.changes) {
+            Ok(wizard) => wizard,
+            Err(problem) => {
+                self.log.truncate(start);
+                tracing::error!("change history: could not {verb} change #{id}: {problem}");
+                self.persist_error = Some(ErrorBanner::new(
+                    format!("Could not {verb} change #{id}: the case cannot take the rebuilt values ({problem})."),
+                    "Check that the mesh still has the patches the change history names on \
+                     Case Setup, then try again.",
+                    "Dismiss",
+                ));
+                return;
+            }
+        };
         if let Err(e) = self
             .log
             .persist_from(&self.project_dir, &self.project_name, start)
         {
             self.log.truncate(start);
+            tracing::error!(
+                "change history: could not save the change history for change #{id}: {e}"
+            );
             self.persist_error = Some(ErrorBanner::new(
-                format!("Could not save the suppression to disk: {e}."),
+                format!(
+                    "Could not save the change history to disk ({e}). Change #{id} was not {done}."
+                ),
                 "Check the project folder is writable and try again.",
                 "Dismiss",
             ));
+            return;
         }
+        let case = case_setup.apply_rebuilt_wizard(wizard, case_dir);
+        tracing::info!(
+            "change history: change #{id} {done}; {} field(s) changed; {} dependent(s) resolved",
+            outcome.changes.len(),
+            resolved.len()
+        );
+        self.persist_error = None;
+        self.state = ScreenState::Populated;
+        self.last_rebuild = Some(RebuildReport {
+            action,
+            outcome,
+            resolved,
+            case,
+        });
+        self.scroll_to_rebuild = true;
     }
+}
+
+/// "Change #41 depends on change #37" (or "Changes #41, #45 depend on change #37").
+fn conflict_title(conflict: &DependencyConflict) -> String {
+    let dependents = conflict
+        .dependent_ids
+        .iter()
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if conflict.dependent_ids.len() == 1 {
+        format!(
+            "Change {dependents} depends on change #{}",
+            conflict.suppressed_id
+        )
+    } else {
+        format!(
+            "Changes {dependents} depend on change #{}",
+            conflict.suppressed_id
+        )
+    }
+}
+
+/// The Field column: the edited field, or what a non-field entry records.
+fn row_field_text(entry: &ChangeEntry) -> String {
+    if entry.is_meta() || entry.field.is_none() {
+        entry.description.clone()
+    } else {
+        entry.field.clone().unwrap_or_default()
+    }
+}
+
+fn describe_entry(entry: &ChangeEntry) -> String {
+    format!(
+        "{}: {} → {}",
+        row_field_text(entry),
+        shown_value(entry.old_value.as_deref()),
+        shown_value(entry.new_value.as_deref())
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use change_history::ChangeEntry;
 
     fn unique_dir(label: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -366,62 +696,8 @@ mod tests {
         ))
     }
 
-    /// TOR-06-4WlJ8AX: opening a case with zero recorded changes enters Empty and shows the
-    /// exact text.
-    #[test]
-    fn test_tor_06_4wl_j8ax_zero_changes_enters_empty_with_exact_text() {
-        let dir = unique_dir("empty");
-        let mut screen = HistoryTrust::default();
-        screen.open(&dir, "demo");
-        assert_eq!(screen.state, ScreenState::Empty);
-
-        let ctx = egui::Context::default();
-        ctx.begin_frame(egui::RawInput::default());
-        let mut shown = String::new();
-        egui::CentralPanel::default().show(&ctx, |ui| {
-            HistoryTrust::render_empty_state(ui);
-            shown = EMPTY_STATE_TEXT.to_string();
-        });
-        let _ = ctx.end_frame();
-        assert_eq!(shown, "No changes recorded yet for this case.");
-    }
-
-    /// TOR-06-euXu5ZG: opening a case with 50 scripted edits lists all 50 in order with their
-    /// field, old value, new value, and timestamp.
-    #[test]
-    fn test_tor_06_eu_xu5zg_opening_lists_fifty_edits_in_order() {
-        let dir = unique_dir("fifty");
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 1..=50u32 {
-            change_history::append_entry(
-                &dir,
-                "demo",
-                &ChangeEntry::field_edit(
-                    format!("field_{i}"),
-                    format!("old_{i}"),
-                    format!("new_{i}"),
-                ),
-            )
-            .unwrap();
-        }
-
-        let mut screen = HistoryTrust::default();
-        screen.open(&dir, "demo");
-        assert_eq!(screen.state, ScreenState::Populated);
-        assert_eq!(screen.log().len(), 50);
-        for (idx, entry) in screen.log().entries().iter().enumerate() {
-            let i = idx + 1;
-            assert_eq!(entry.field, Some(format!("field_{i}")));
-            assert_eq!(entry.old_value, Some(format!("old_{i}")));
-            assert_eq!(entry.new_value, Some(format!("new_{i}")));
-            assert!(!entry.timestamp.is_empty());
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A malformed history file enters Error with the exact wireframe wording and a Retry
-    /// action.
+    /// A malformed history file enters Error with the wireframe wording, the cause (a line
+    /// number — never a path), the next action, and a Retry action.
     #[test]
     fn test_malformed_history_file_enters_error_with_named_problem_and_retry() {
         let dir = unique_dir("malformed");
@@ -432,266 +708,64 @@ mod tests {
         screen.open(&dir, "demo");
         assert_eq!(screen.state, ScreenState::Error);
         let banner = screen.error.clone().expect("error banner set");
+        assert!(
+            banner.problem.starts_with(
+                "Could not load the change history: the history log could not be read \
+                 (line 1 is not a valid change entry"
+            ),
+            "{}",
+            banner.problem
+        );
+        assert!(!banner.problem.contains(&dir.display().to_string()));
         assert_eq!(
-            banner.display_text(),
-            "Could not load the change history: the history log could not be read. \
-             Open the project folder to check for a lock file."
+            banner.next_action,
+            "Open the project folder to check for a lock file."
         );
         assert_eq!(banner.action_label, "Retry");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-06-iTPXv3J: suppressing change #37 of 50 (no dependency) rebuilds the case and
-    /// persists the suppression; the row disappears from the "Suppress this change" actions.
-    #[test]
-    fn test_tor_06_i_tp_xv3j_suppress_with_no_dependency_persists_and_updates_state() {
-        let dir = unique_dir("suppress");
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 1..=50u32 {
-            change_history::append_entry(
-                &dir,
-                "demo",
-                &ChangeEntry::field_edit(
-                    format!("field_{i}"),
-                    format!("old_{i}"),
-                    format!("new_{i}"),
-                ),
-            )
-            .unwrap();
-        }
-
-        let mut screen = HistoryTrust::default();
-        screen.open(&dir, "demo");
-        screen.request_suppress(37);
-        assert_eq!(
-            screen.confirm_suppress_dialog,
-            Some(37),
-            "no dependency — a plain confirm, not the conflict dialog"
-        );
-        screen.apply_suppress(37);
-
-        assert!(screen.conflict_dialog.is_none());
-        assert!(screen.confirm_suppress_dialog.is_none());
-        assert!(screen.log().is_suppressed(37));
-
-        // Reopening (as if the app were relaunched) still shows the suppression — it was
-        // persisted, not held only in memory.
-        let mut reopened = HistoryTrust::default();
-        reopened.open(&dir, "demo");
-        assert_eq!(reopened.log().len(), 51);
-        assert!(reopened.log().is_suppressed(37));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// TOR-06-XJQfbcf: change #41 referencing a patch created by change #37 blocks suppression
-    /// and opens the dialog naming #41.
-    #[test]
-    fn test_tor_06_xj_qfbcf_suppress_blocked_opens_dialog_naming_dependent() {
-        let dir = unique_dir("conflict");
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 1..=50u32 {
-            let entry = if i == 37 {
-                ChangeEntry::field_edit_creating_patch(
-                    "Inlet BC (wing)",
-                    "15 m/s",
-                    "20 m/s",
-                    "farfield",
-                )
-            } else if i == 41 {
-                ChangeEntry::field_edit_referencing_patch(
-                    "Outlet BC (farfield)",
-                    "0 Pa",
-                    "101325 Pa",
-                    "farfield",
-                )
-            } else {
-                ChangeEntry::field_edit(
-                    format!("field_{i}"),
-                    format!("old_{i}"),
-                    format!("new_{i}"),
-                )
-            };
-            change_history::append_entry(&dir, "demo", &entry).unwrap();
-        }
-
-        let mut screen = HistoryTrust::default();
-        screen.open(&dir, "demo");
-        screen.request_suppress(37);
-
-        assert!(
-            screen.confirm_suppress_dialog.is_none(),
-            "a named dependency skips the plain confirm entirely"
-        );
-        let conflict = screen
-            .conflict_dialog
-            .clone()
-            .expect("dialog should open naming the dependent");
-        assert_eq!(conflict.suppressed_id, 37);
-        assert_eq!(conflict.dependent_ids, vec![41]);
-        assert!(
-            !screen.log().is_suppressed(37),
-            "suppression must not proceed"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// TOR-06-yOALijI / TOR-06-gIrS165: "Resolve and Suppress" applies the suppression,
-    /// updates change #41 consistently, and the suppression itself is persisted as a new
-    /// change-history entry.
-    #[test]
-    fn test_tor_06_yo_al_ij_i_and_g_ir_s165_resolve_and_suppress_persists_consistently() {
-        let dir = unique_dir("resolve");
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 1..=50u32 {
-            let entry = if i == 37 {
-                ChangeEntry::field_edit_creating_patch(
-                    "Inlet BC (wing)",
-                    "15 m/s",
-                    "20 m/s",
-                    "farfield",
-                )
-            } else if i == 41 {
-                ChangeEntry::field_edit_referencing_patch(
-                    "Outlet BC (farfield)",
-                    "0 Pa",
-                    "101325 Pa",
-                    "farfield",
-                )
-            } else {
-                ChangeEntry::field_edit(
-                    format!("field_{i}"),
-                    format!("old_{i}"),
-                    format!("new_{i}"),
-                )
-            };
-            change_history::append_entry(&dir, "demo", &entry).unwrap();
-        }
-
-        let mut screen = HistoryTrust::default();
-        screen.open(&dir, "demo");
-        screen.request_suppress(37);
-        assert!(screen.conflict_dialog.is_some());
-
-        screen.confirm_resolve_and_suppress(37);
-
-        assert!(screen.conflict_dialog.is_none());
-        assert!(screen.log().is_suppressed(37));
-        assert_eq!(screen.log().effective_patch_referenced(41), None);
-
-        let new_entry = screen
-            .log()
-            .entries()
-            .iter()
-            .find(|e| e.kind == "suppression" && e.suppresses == Some(37))
-            .expect("suppression recorded as a new entry");
-        assert!(new_entry.description.contains("#37"));
-
-        let mut reopened = HistoryTrust::default();
-        reopened.open(&dir, "demo");
-        assert!(reopened.log().is_suppressed(37));
-        assert_eq!(reopened.log().effective_patch_referenced(41), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// CLAUDE.md's Destructive actions baseline: suppressing a dependency-free change opens a
-    /// confirm dialog rather than applying immediately, Escape cancels it (the safe default),
-    /// and nothing is suppressed until the user explicitly confirms.
-    #[test]
-    fn test_suppress_confirm_dialog_defaults_safe_and_escape_cancels() {
-        let dir = unique_dir("confirm-escape");
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 1..=5u32 {
-            change_history::append_entry(
-                &dir,
-                "demo",
-                &ChangeEntry::field_edit(
-                    format!("field_{i}"),
-                    format!("old_{i}"),
-                    format!("new_{i}"),
-                ),
-            )
-            .unwrap();
-        }
-
-        let mut screen = HistoryTrust::default();
-        screen.open(&dir, "demo");
-
-        let ctx = egui::Context::default();
-        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        ctx.begin_frame(egui::RawInput {
-            screen_rect: Some(screen_rect),
-            ..Default::default()
-        });
-        egui::CentralPanel::default().show(&ctx, |ui| {
-            screen.request_suppress(3);
-            screen.render_populated_state(ui);
-        });
-        let _ = ctx.end_frame();
-        assert_eq!(screen.confirm_suppress_dialog, Some(3));
-        assert!(!screen.log().is_suppressed(3), "not suppressed yet");
-
-        // Escape, on the next frame, cancels the dialog — nothing was ever applied.
-        ctx.begin_frame(egui::RawInput {
-            screen_rect: Some(screen_rect),
-            events: vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        });
-        egui::CentralPanel::default().show(&ctx, |ui| {
-            screen.render_populated_state(ui);
-        });
-        let _ = ctx.end_frame();
-
-        assert_eq!(screen.confirm_suppress_dialog, None, "Escape cancels");
-        assert!(!screen.log().is_suppressed(3));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A suppression whose disk write fails is rolled back in memory and shown as a named
-    /// problem with the next action — the screen never shows an effect that was never saved.
+    /// A suppression whose disk write fails is rolled back in memory, leaves the case setup
+    /// untouched, and is shown as a named problem with the next action.
     #[test]
     fn test_suppress_persist_failure_rolls_back_and_shows_named_error() {
-        // The project directory is never created, so `persist_from`'s `OpenOptions::create`
-        // fails with a real I/O error (no parent directory) instead of succeeding.
+        // The project directory is never created, so the append fails with a real I/O error.
         let dir = unique_dir("persist-failure");
         let mut screen = HistoryTrust::default();
-        for i in 1..=5u32 {
-            screen.log.record(ChangeEntry::field_edit(
-                format!("field_{i}"),
-                format!("old_{i}"),
-                format!("new_{i}"),
-            ));
-        }
+        screen
+            .log
+            .record(ChangeEntry::field_edit("Inlet velocity (m/s)", "", "20"));
         screen.project_dir = dir.clone();
         screen.project_name = "demo".to_string();
+        let mut case_setup = CaseSetupWizard::default();
+        case_setup.wizard.inlet_velocity_text = "20".to_string();
 
-        let before_len = screen.log().len();
-        screen.apply_suppress(3);
+        screen.apply_suppress(1, &mut case_setup, &dir);
 
-        assert!(
-            !screen.log().is_suppressed(3),
-            "the failed write must be rolled back, not left half-applied"
-        );
+        assert!(!screen.log().is_suppressed(1), "rolled back");
+        assert_eq!(screen.log().len(), 1);
         assert_eq!(
-            screen.log().len(),
-            before_len,
-            "log is back to its prior state"
+            case_setup.wizard.inlet_velocity_text, "20",
+            "case untouched"
         );
-        let banner = screen
-            .persist_error
-            .clone()
-            .expect("a named error, not a silent failure");
-        assert!(banner.problem.contains("Could not save the suppression"));
-        assert!(!banner.next_action.is_empty());
+        assert!(screen.last_rebuild.is_none());
+        let banner = screen.persist_error.clone().expect("a named error");
+        assert!(banner
+            .problem
+            .starts_with("Could not save the change history to disk ("));
+        assert!(banner.problem.ends_with("Change #1 was not suppressed."));
+        assert_eq!(
+            banner.next_action,
+            "Check the project folder is writable and try again."
+        );
+    }
+
+    /// The time column shows "YYYY-MM-DD HH:MM:SS" for an RFC 3339 UTC timestamp, and any other
+    /// stored text as-is.
+    #[test]
+    fn test_shown_time_formats_rfc3339_compactly() {
+        assert_eq!(shown_time("2026-11-18T14:02:07Z"), "2026-11-18 14:02:07");
+        assert_eq!(shown_time("yesterday"), "yesterday");
     }
 }

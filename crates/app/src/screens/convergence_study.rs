@@ -5,6 +5,7 @@
 
 use crate::screens::run_monitoring::DEFAULT_DISTRIBUTION;
 use crate::widgets::error_banner::ErrorBanner;
+use crate::widgets::modal::{self, ModalFocus};
 use numerical_trust::study::{
     planned_case_dirs, prepare_study_cancellable, run_study, CaseStatus, ConvergenceStudy,
     OutputQuantity, QuantityResult, RefinementRatio, StudyStore,
@@ -136,6 +137,9 @@ pub struct ConvergenceStudyPanel {
     /// The "New Convergence Study…" button's id, captured each frame; focus returns to it when
     /// the form closes.
     open_button: Option<egui::Id>,
+    /// Keyboard & focus: Tab/Shift+Tab cycle inside the open form only (shared
+    /// `widgets::modal` plumbing, as the History & Trust dialogs use).
+    modal_focus: ModalFocus,
     pub backend_factory: BackendFactory,
     pub num_cores: u32,
 }
@@ -155,6 +159,7 @@ impl Default for ConvergenceStudyPanel {
             preparing: false,
             save_error: None,
             open_button: None,
+            modal_focus: ModalFocus::default(),
             backend_factory: Arc::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             num_cores: wsl2_bridge::detected_default_core_count(),
         }
@@ -211,6 +216,18 @@ impl ConvergenceStudyPanel {
 
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Keyboard & focus: the "New Convergence Study" form is modal.
+    pub fn modal_open(&self) -> bool {
+        self.form.is_some()
+    }
+
+    /// Call before the frame runs (`eframe::App::raw_input_hook`).
+    pub fn filter_modal_input(&mut self, raw_input: &mut egui::RawInput) {
+        if self.modal_open() {
+            self.modal_focus.filter_input(raw_input);
+        }
     }
 
     pub fn open_form(&mut self) {
@@ -551,60 +568,68 @@ impl ConvergenceStudyPanel {
         let Some(form) = self.form.as_mut() else {
             return;
         };
-        egui::Window::new("New Convergence Study")
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
-                let ratio_label = ui.label("Refinement ratio");
-                ui.horizontal(|ui| {
-                    for ratio in RefinementRatio::ALL {
-                        ui.radio_value(&mut form.ratio, ratio, ratio.label())
-                            .labelled_by(ratio_label.id);
-                    }
-                });
-
-                let quantities_label = ui.label("Output quantities");
-                ui.horizontal(|ui| {
-                    for (i, q) in OutputQuantity::ALL.into_iter().enumerate() {
-                        let r = ui
-                            .checkbox(&mut form.quantities[i], q.label())
-                            .labelled_by(quantities_label.id);
-                        if i == 0 && form.pending_focus == Some(FormField::Quantities) {
-                            r.request_focus();
-                            form.pending_focus = None;
-                        }
-                    }
-                });
-                if let Some(err) = &form.quantities_error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
+        // The form's focusable controls in Tab order, for the modal focus cycle.
+        let mut order: Vec<egui::Id> = Vec::new();
+        modal::backdrop(ui.ctx(), "convergence_study_form_backdrop");
+        modal::dialog_window("New Convergence Study").show(ui.ctx(), |ui| {
+            let ratio_label = ui.label("Refinement ratio");
+            ui.horizontal(|ui| {
+                for ratio in RefinementRatio::ALL {
+                    let r = ui
+                        .radio_value(&mut form.ratio, ratio, ratio.label())
+                        .labelled_by(ratio_label.id);
+                    order.push(r.id);
                 }
-
-                let tolerance_label = ui.label("GCI tolerance (%)");
-                let tol = ui
-                    .text_edit_singleline(&mut form.tolerance_text)
-                    .labelled_by(tolerance_label.id);
-                if form.pending_focus == Some(FormField::Tolerance) {
-                    tol.request_focus();
-                    form.pending_focus = None;
-                }
-                if let Some(err) = &form.tolerance_error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                }
-
-                ui.horizontal(|ui| {
-                    let c = ui.button("Cancel");
-                    if form.needs_initial_focus {
-                        c.request_focus();
-                        form.needs_initial_focus = false;
-                    }
-                    if c.clicked() {
-                        cancel = true;
-                    }
-                    if ui.button("Start study").clicked() {
-                        submit = true;
-                    }
-                });
             });
+
+            let quantities_label = ui.label("Output quantities");
+            ui.horizontal(|ui| {
+                for (i, q) in OutputQuantity::ALL.into_iter().enumerate() {
+                    let r = ui
+                        .checkbox(&mut form.quantities[i], q.label())
+                        .labelled_by(quantities_label.id);
+                    order.push(r.id);
+                    if i == 0 && form.pending_focus == Some(FormField::Quantities) {
+                        r.request_focus();
+                        form.pending_focus = None;
+                    }
+                }
+            });
+            if let Some(err) = &form.quantities_error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            }
+
+            let tolerance_label = ui.label("GCI tolerance (%)");
+            let tol = ui
+                .text_edit_singleline(&mut form.tolerance_text)
+                .labelled_by(tolerance_label.id);
+            order.push(tol.id);
+            if form.pending_focus == Some(FormField::Tolerance) {
+                tol.request_focus();
+                form.pending_focus = None;
+            }
+            if let Some(err) = &form.tolerance_error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            }
+
+            ui.horizontal(|ui| {
+                let c = ui.button("Cancel");
+                order.push(c.id);
+                if form.needs_initial_focus {
+                    c.request_focus();
+                    form.needs_initial_focus = false;
+                }
+                if c.clicked() {
+                    cancel = true;
+                }
+                let start = ui.button("Start study");
+                order.push(start.id);
+                if start.clicked() {
+                    submit = true;
+                }
+            });
+        });
+        self.modal_focus.cycle(ui.ctx(), &order);
         if cancel {
             self.close_form(ui);
         } else if submit && self.submit_form() {
@@ -861,6 +886,44 @@ pub(crate) mod tests {
         assert!(form.validate().is_none());
         assert_eq!(form.pending_focus, Some(FormField::Tolerance));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// UX Baseline "Keyboard & focus": the "New Convergence Study" form is modal — Tab, taken
+    /// out of the raw input by `filter_modal_input` (as `gui.rs`'s `raw_input_hook` does),
+    /// cycles through the form's own controls and never reaches the region's
+    /// "New Convergence Study…" button behind it.
+    #[test]
+    fn test_form_is_modal_and_traps_tab() {
+        let mut panel = ConvergenceStudyPanel::default();
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![], |ui| panel.render(ui));
+        panel.open_form();
+        assert!(panel.modal_open());
+        frame(&ctx, vec![], |ui| panel.render(ui));
+        let behind = panel.open_button;
+        assert!(behind.is_some());
+        for _ in 0..20 {
+            let mut raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            panel.filter_modal_input(&mut raw);
+            assert!(
+                raw.events.is_empty(),
+                "Tab must not reach egui's own traversal"
+            );
+            frame(&ctx, raw.events, |ui| panel.render(ui));
+            let focused = ctx.memory(|m| m.focused());
+            assert!(focused.is_some());
+            assert_ne!(focused, behind, "focus left the modal form");
+        }
+        assert!(panel.form.is_some());
     }
 
     /// Destructive actions / keyboard baseline: the form opens with focus on the safe

@@ -1149,3 +1149,771 @@ fn test_import_opens_native_filtered_dialog() {
     assert!(extensions.contains(&"stl"));
     assert!(extensions.contains(&"step"));
 }
+
+// ---- Epic notBBDU: History & Trust (S-06) Change History ------------------------------
+
+use crate::screens::case_setup_wizard::field_id;
+use crate::screens::history_trust::{
+    shown_time, EMPTY_STATE_TEXT, RESOLVE_BUTTON, RESTORE_BUTTON, SUPPRESS_BUTTON,
+};
+use case_writer::wizard_state::{FieldId, MeshPatch, SolverFamily, WizardState};
+
+/// The UX Baseline layout floor: the minimum window size.
+const MIN_WINDOW: egui::Vec2 = egui::vec2(1024.0, 768.0);
+/// Tall enough that all 50 rows of a 50-change table are painted in one frame.
+const TALL_WINDOW: egui::Vec2 = egui::vec2(1280.0, 2600.0);
+
+/// One frame of the whole window at `size`, exactly as `update()` runs it.
+fn frame_at(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    size: egui::Vec2,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    ctx.run(input, |ctx| app.ui_frame(ctx, None))
+}
+
+/// Clicks `pos` (move, press, release) at `size` and returns the frame after.
+fn click_pos(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    size: egui::Vec2,
+    pos: egui::Pos2,
+) -> egui::FullOutput {
+    frame_at(ctx, app, size, vec![egui::Event::PointerMoved(pos)]);
+    frame_at(ctx, app, size, vec![pointer(pos, true)]);
+    frame_at(ctx, app, size, vec![pointer(pos, false)]);
+    frame_at(ctx, app, size, vec![])
+}
+
+/// Runs frames at `size` until every text in `wanted` is painted and the layout has stopped
+/// moving (same rects two frames running), returning that frame.
+fn settled_with(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    size: egui::Vec2,
+    wanted: &[&str],
+) -> egui::FullOutput {
+    let mut previous: Option<Vec<(String, egui::Rect)>> = None;
+    for _ in 0..60 {
+        let output = frame_at(ctx, app, size, vec![]);
+        let painted = texts(&output);
+        let all_there = wanted.iter().all(|w| painted.iter().any(|(p, _)| p == w));
+        if all_there && previous.as_ref() == Some(&painted) {
+            return output;
+        }
+        previous = Some(painted);
+    }
+    panic!("{wanted:?} never became visible and still");
+}
+
+/// The rect of the row label `#n` in the Change History table (the leftmost exact match).
+fn row_rect(output: &egui::FullOutput, n: u64) -> Option<egui::Rect> {
+    texts(output)
+        .into_iter()
+        .filter(|(t, _)| *t == n.to_string())
+        .map(|(_, r)| r)
+        .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+}
+
+/// Every painted text on the same row as `row` (vertical centres within 4 px), left to right.
+fn row_texts(output: &egui::FullOutput, row: egui::Rect) -> Vec<String> {
+    let mut on_row: Vec<(String, egui::Rect)> = texts(output)
+        .into_iter()
+        .filter(|(_, r)| (r.center().y - row.center().y).abs() < 4.0)
+        .collect();
+    on_row.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+    on_row.into_iter().map(|(t, _)| t).collect()
+}
+
+/// The rect of the button text `label` on change `n`'s row.
+fn row_button(output: &egui::FullOutput, n: u64, label: &str) -> egui::Rect {
+    let row = row_rect(output, n).unwrap_or_else(|| panic!("row #{n} is not on screen"));
+    texts(output)
+        .into_iter()
+        .find(|(t, r)| t == label && (r.center().y - row.center().y).abs() < 4.0)
+        .unwrap_or_else(|| panic!("no {label:?} on row #{n}: {:?}", row_texts(output, row)))
+        .1
+}
+
+/// Scrolls the History & Trust body with the mouse wheel (as a user would) until change `n`'s
+/// row is fully inside the window, then lets the scroll settle.
+fn scroll_to_row(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    size: egui::Vec2,
+    n: u64,
+) -> egui::FullOutput {
+    let over_body = egui::pos2(size.x / 2.0, size.y / 2.0);
+    for _ in 0..120 {
+        let output = frame_at(ctx, app, size, vec![egui::Event::PointerMoved(over_body)]);
+        if row_rect(&output, n).is_some_and(|r| r.min.y > 150.0 && r.max.y < size.y - 60.0) {
+            return settled_with(ctx, app, size, &[&n.to_string()]);
+        }
+        // The row is further down when it is painted near the bottom, or not painted while
+        // every painted row number is smaller.
+        let below = match row_rect(&output, n) {
+            Some(r) => r.min.y > 150.0,
+            None => texts(&output)
+                .into_iter()
+                .filter_map(|(t, _)| t.parse::<u64>().ok())
+                .all(|v| v < n),
+        };
+        let dy = if below { -60.0 } else { 60.0 };
+        frame_at(
+            ctx,
+            app,
+            size,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    panic!("row #{n} never scrolled into view");
+}
+
+/// A project with Case Setup started on a mesh with one `domain` patch (its role unassigned),
+/// the Case Setup tab showing its Boundary Conditions step.
+fn project_with_case_setup(label: &str) -> (PathBuf, &'static str, StokesFoamApp) {
+    let dir = unique_dir(label);
+    let name = "History Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+        app.case_setup.step_index = 1;
+    });
+    app.active_tab = 2;
+    (dir, name, app)
+}
+
+/// One committed Case Setup edit, through the same API the wizard calls when an edit
+/// completes (`CaseSetupWizard::commit_edits`), followed by the frame that writes it to the
+/// project's change history.
+fn committed_edit(ctx: &egui::Context, app: &mut StokesFoamApp, field: &str, value: &str) {
+    app.with_undo_snapshot(|app| {
+        assert_eq!(
+            app.case_setup.wizard.apply_history_field(field, value),
+            Ok(true),
+            "{field}"
+        );
+    });
+    app.case_setup.commit_edits();
+    frame(ctx, app, vec![]);
+}
+
+/// Opens History & Trust from the workflow bar at `size`.
+fn open_history_tab(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    size: egui::Vec2,
+) -> egui::FullOutput {
+    let output = frame_at(ctx, app, size, vec![]);
+    let tab = rect_of(&output, "History & Trust").center();
+    click_pos(ctx, app, size, tab)
+}
+
+/// Replays `entries` (the log as it was on disk) onto `base`, leaving out change `skip` — an
+/// independent replay of "the case as if change #skip had never been made".
+fn replay_without(
+    base: &WizardState,
+    entries: &[change_history::ChangeEntry],
+    skip: u64,
+) -> WizardState {
+    let mut wizard = base.clone();
+    for (index, entry) in entries.iter().enumerate() {
+        if index as u64 + 1 == skip {
+            continue;
+        }
+        if let (Some(field), Some(value)) = (&entry.field, &entry.new_value) {
+            wizard.apply_history_field(field, value).unwrap();
+        }
+    }
+    wizard
+}
+
+/// TOR-06-4WlJ8AX — Given a case with zero recorded changes, When the user opens History &
+/// Trust (S-06), Then it should display "No changes recorded yet for this case."
+#[test]
+fn test_tor_06_4wlj8ax_zero_changes_renders_exact_empty_text() {
+    let dir = unique_dir("history-empty");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Empty Study");
+    assert!(!change_history::history_path(&dir, "Empty Study").exists());
+    let ctx = egui::Context::default();
+
+    let output = open_history_tab(&ctx, &mut app, SCREEN);
+
+    assert!(
+        text_list(&output).contains(&"No changes recorded yet for this case.".to_string()),
+        "{:?}",
+        text_list(&output)
+    );
+    assert_eq!(EMPTY_STATE_TEXT, "No changes recorded yet for this case.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-06-euXu5ZG — Given 50 scripted edits have been made to a case (typed into Case Setup's
+/// fields and committed with Enter, as a user would), When the user opens the Change History
+/// table on History & Trust (S-06), Then it should list all 50 edits in order, And each row
+/// should show the field, old value, new value, and timestamp.
+#[test]
+fn test_tor_06_euxu5zg_fifty_wizard_edits_listed_in_order_with_field_old_new_time() {
+    let (dir, name, mut app) = project_with_case_setup("history-fifty");
+    let ctx = egui::Context::default();
+    let fields = [
+        (FieldId::InletVelocity, "Inlet velocity (m/s)"),
+        (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
+        (
+            FieldId::TurbulenceLengthScale,
+            "Turbulence length scale (m)",
+        ),
+        (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
+    ];
+    let mut expected = Vec::new();
+    let mut current: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    current.insert(fields[3].1, WizardState::kinematic_viscosity_default_text());
+    for i in 1..=50u32 {
+        let (id, field) = fields[(i as usize - 1) % fields.len()];
+        let value = format!("{i}.5");
+        frame(&ctx, &mut app, vec![]);
+        let pos = ctx
+            .read_response(field_id(id))
+            .expect("field")
+            .rect
+            .center();
+        click_pos(&ctx, &mut app, SCREEN, pos);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::A, egui::Modifiers::COMMAND)],
+        );
+        frame(&ctx, &mut app, vec![egui::Event::Text(value.clone())]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        frame(&ctx, &mut app, vec![]);
+        let old = current.insert(field, value.clone()).unwrap_or_default();
+        let old = if old.is_empty() {
+            "(empty)".to_string()
+        } else {
+            old
+        };
+        expected.push((field, format!("{old} → {value}")));
+    }
+
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    settled_with(&ctx, &mut app, TALL_WINDOW, &["50", "Time (UTC)"]);
+    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+
+    let on_disk = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(on_disk.len(), 50, "exactly one entry per committed edit");
+    let shown = text_list(&output);
+    assert!(shown.contains(&"50 changes recorded".to_string()));
+    let mut last_y = f32::MIN;
+    for (index, (field, old_new)) in expected.iter().enumerate() {
+        let n = index as u64 + 1;
+        let row = row_rect(&output, n).unwrap_or_else(|| panic!("row #{n} not painted"));
+        assert!(
+            row.center().y > last_y,
+            "row #{n} is listed after row #{}",
+            n - 1
+        );
+        last_y = row.center().y;
+        let time = shown_time(&on_disk.entries()[index].timestamp);
+        assert_eq!(time.len(), "2026-11-18 14:02:07".len(), "{time}");
+        assert_eq!(
+            row_texts(&output, row),
+            vec![
+                n.to_string(),
+                field.to_string(),
+                old_new.clone(),
+                time,
+                SUPPRESS_BUTTON.to_string()
+            ],
+            "row #{n}"
+        );
+    }
+    assert!(row_rect(&output, 51).is_none(), "no 51st row");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Given 50 committed Case Setup edits with no dependency on change #37: #37 is the only
+/// edit of the gradient scheme; the rest alternate between the inlet velocity and the
+/// viscosity (no patch has an inflow role, so nothing references a patch).
+fn fifty_changes_no_dependency_on_37(
+    label: &str,
+) -> (
+    PathBuf,
+    &'static str,
+    StokesFoamApp,
+    egui::Context,
+    WizardState,
+) {
+    let (dir, name, mut app) = project_with_case_setup(label);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let base = app.case_setup.wizard.clone();
+    for i in 1..=50u32 {
+        if i == 37 {
+            committed_edit(&ctx, &mut app, "Gradient scheme", "Gauss leastSquares");
+        } else if i % 2 == 0 {
+            committed_edit(&ctx, &mut app, "Inlet velocity (m/s)", &format!("{i}.5"));
+        } else {
+            committed_edit(
+                &ctx,
+                &mut app,
+                "Kinematic viscosity (m^2/s)",
+                &format!("{i}e-6"),
+            );
+        }
+    }
+    (dir, name, app, ctx, base)
+}
+
+/// TOR-06-iTPXv3J — Given 50 recorded changes with no dependency on change #37, When the user
+/// clicks "Suppress this change" on change #37 (and confirms), Then the case should be rebuilt
+/// as if change #37 had never been made, And the diff shown should list exactly the fields
+/// that changed as a result. Run at the 1024x768 layout floor: row #37 is below the fold and
+/// is reached by scrolling.
+#[test]
+fn test_tor_06_itpxv3j_suppress_37_rebuilds_case_and_shows_exact_diff_at_min_window() {
+    let (dir, name, mut app, ctx, base) = fifty_changes_no_dependency_on_37("history-suppress");
+    let on_disk = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(on_disk.len(), 50);
+    assert!(on_disk.dependents_of(37).is_empty());
+    let expected = replay_without(&base, on_disk.entries(), 37);
+    assert_ne!(expected, app.case_setup.wizard, "#37 matters to the case");
+
+    let output = open_history_tab(&ctx, &mut app, MIN_WINDOW);
+    assert!(
+        row_rect(&output, 37).is_none(),
+        "row #37 starts below the fold"
+    );
+    let output = scroll_to_row(&ctx, &mut app, MIN_WINDOW, 37);
+    let button = row_button(&output, 37, SUPPRESS_BUTTON);
+    click_pos(&ctx, &mut app, MIN_WINDOW, button.center());
+    let dialog = settled_with(
+        &ctx,
+        &mut app,
+        MIN_WINDOW,
+        &["Suppress change #37?", "Suppress"],
+    );
+    assert_eq!(
+        app.case_setup.wizard.schemes.grad_scheme, "Gauss leastSquares",
+        "nothing happens before the user confirms"
+    );
+    click_pos(
+        &ctx,
+        &mut app,
+        MIN_WINDOW,
+        rect_of(&dialog, "Suppress").center(),
+    );
+
+    assert_eq!(
+        app.case_setup.wizard, expected,
+        "the live case equals the replay of every change except #37"
+    );
+    assert_eq!(app.case_setup.wizard.schemes.grad_scheme, "Gauss linear");
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        MIN_WINDOW,
+        &[
+            "Change #37 suppressed — case rebuilt",
+            "Fields changed as a result:",
+        ],
+    );
+    let shown = texts(&output);
+    let top = rect_of(&output, "Fields changed as a result:").max.y;
+    let bottom = rect_of(&output, "Case Setup now holds the rebuilt values.")
+        .min
+        .y;
+    let diff: Vec<String> = shown
+        .iter()
+        .filter(|(_, r)| r.center().y > top && r.center().y < bottom)
+        .map(|(t, _)| t.clone())
+        .collect();
+    assert_eq!(
+        diff,
+        vec![
+            "Field".to_string(),
+            "Before → After".to_string(),
+            "Gradient scheme".to_string(),
+            "Gauss leastSquares → Gauss linear".to_string(),
+        ],
+        "exactly the one field that changed"
+    );
+    // The rebuilt values are the project's: saved with the next project write.
+    app.writer.flush();
+    let (saved, _) =
+        project_store::autosave::load_stamped::<ProjectState>(&project_path(&dir, name)).unwrap();
+    assert_eq!(saved.case_setup.wizard, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-06-gIrS165 — Given change #37 has just been suppressed, When the user reopens the
+/// Change History table, Then it should contain a new entry recording the suppression of
+/// change #37. Also UX Baseline "Undo": "Restore this change" brings #37 back, itself recorded.
+#[test]
+fn test_tor_06_girs165_reopened_table_shows_suppression_entry_and_restore_undoes_it() {
+    let (dir, name, mut app, ctx, _) = fifty_changes_no_dependency_on_37("history-record");
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        row_button(&output, 37, SUPPRESS_BUTTON).center(),
+    );
+    let dialog = settled_with(&ctx, &mut app, TALL_WINDOW, &["Suppress change #37?"]);
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        rect_of(&dialog, "Suppress").center(),
+    );
+
+    // Reopen: leave the tab and come back (the log is re-read from disk) …
+    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        rect_of(&output, "Geometry").center(),
+    );
+    assert_eq!(app.active_tab, 0);
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["51"]);
+    assert!(text_list(&output).contains(&"51 changes recorded".to_string()));
+    let row = row_rect(&output, 51).unwrap();
+    let cells = row_texts(&output, row);
+    assert_eq!(cells[1], "Suppression of change #37");
+    assert_eq!(cells[2], "Gradient scheme → suppressed");
+    assert_eq!(cells[4], "—", "the record itself is not suppressible");
+    assert_eq!(
+        row_texts(&output, row_rect(&output, 37).unwrap())[4..],
+        ["Suppressed".to_string(), RESTORE_BUTTON.to_string()]
+    );
+    // … and a fresh launch reads the same entry back from the project's history file.
+    let mut reopened = crate::screens::history_trust::HistoryTrust::default();
+    reopened.open(&dir, name);
+    assert_eq!(reopened.log().entries()[50].suppresses, Some(37));
+
+    // UX Baseline "Undo": Restore brings change #37 back, recorded as another new entry.
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        row_button(&output, 37, RESTORE_BUTTON).center(),
+    );
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &["Change #37 restored — case rebuilt"],
+    );
+    assert_eq!(
+        app.case_setup.wizard.schemes.grad_scheme,
+        "Gauss leastSquares"
+    );
+    assert!(text_list(&output).contains(&"Gauss linear → Gauss leastSquares".to_string()));
+    let cells = row_texts(&output, row_rect(&output, 52).unwrap());
+    assert_eq!(cells[1], "Restoration of change #37");
+    assert_eq!(
+        row_texts(&output, row_rect(&output, 37).unwrap())[4],
+        SUPPRESS_BUTTON
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Given change #41 references a patch created by change #37: #37 assigns the `domain`
+/// patch its Freestream role, and #41 sets the inlet velocity applied to that patch. Every
+/// other change edits a field that references no patch.
+fn change_41_depends_on_37(label: &str) -> (PathBuf, &'static str, StokesFoamApp, egui::Context) {
+    let (dir, name, mut app) = project_with_case_setup(label);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    for i in 1..=50u32 {
+        match i {
+            37 => committed_edit(&ctx, &mut app, "Patch role (domain)", "Freestream"),
+            41 => committed_edit(&ctx, &mut app, "Inlet velocity (m/s)", "20"),
+            _ if i % 2 == 0 => committed_edit(
+                &ctx,
+                &mut app,
+                "Kinematic viscosity (m^2/s)",
+                &format!("{i}e-6"),
+            ),
+            _ => committed_edit(
+                &ctx,
+                &mut app,
+                "Divergence scheme",
+                &format!("Gauss limitedLinear {i}"),
+            ),
+        }
+    }
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.entries()[36].patch_created.as_deref(), Some("domain"));
+    assert_eq!(
+        log.entries()[40].patch_referenced.as_deref(),
+        Some("domain")
+    );
+    (dir, name, app, ctx)
+}
+
+const CONFLICT_TITLE: &str = "Change #41 depends on change #37";
+const CONFLICT_BODY: &str = "Change #41 (Inlet velocity (m/s): (empty) → 20) applies to patch \
+    \"domain\", whose role was set by change #37 (Patch role (domain): Unassigned → \
+    Freestream).\n\"Resolve and Suppress\" clears that dependency on change #37, then \
+    suppresses it. Resolve this before suppressing.";
+
+/// TOR-06-XJQfbcf — Given change #41 references a patch created by change #37, When the user
+/// clicks "Suppress this change" on change #37, Then a dialog should name change #41 as
+/// depending on #37, And suppression should not proceed until the user resolves it. Also UX
+/// Baseline "Keyboard & focus" / "Destructive actions": the dialog is modal (Tab stays on its
+/// two buttons), Cancel has focus, Escape cancels, and focus returns to the row's button.
+#[test]
+fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
+    let (dir, name, mut app, ctx) = change_41_depends_on_37("history-conflict");
+    let roles_before = app.case_setup.wizard.clone();
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        row_button(&output, 37, SUPPRESS_BUTTON).center(),
+    );
+
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &[CONFLICT_TITLE, CONFLICT_BODY, "Cancel", RESOLVE_BUTTON],
+    );
+    assert!(app.any_modal_open());
+    // Suppression has not proceeded: nothing appended, #37 still offers Suppress, case as-is.
+    assert_eq!(
+        change_history::ChangeLog::load(&dir, name).unwrap().len(),
+        50
+    );
+    assert_eq!(
+        row_texts(&output, row_rect(&output, 37).unwrap())[4],
+        SUPPRESS_BUTTON
+    );
+    assert_eq!(app.case_setup.wizard, roles_before);
+
+    // Keyboard & focus: Cancel (the safe option) is focused; Tab cycles the two buttons only.
+    let (cancel, resolve) = app.history_trust.dialog_button_ids.unwrap();
+    let focused = |ctx: &egui::Context| ctx.memory(|m| m.focused());
+    assert_eq!(focused(&ctx), Some(cancel));
+    for expected in [resolve, cancel, resolve] {
+        frame_at(
+            &ctx,
+            &mut app,
+            TALL_WINDOW,
+            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+        assert_eq!(focused(&ctx), Some(expected), "Tab stays inside the dialog");
+    }
+    // A click on the table behind the dialog does nothing (the backdrop absorbs it).
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        row_button(&output, 12, SUPPRESS_BUTTON).center(),
+    );
+    assert!(app.history_trust.conflict_dialog.is_some());
+    assert_eq!(app.history_trust.confirm_suppress_dialog, None);
+
+    // Escape cancels (safe default) and focus returns to row #37's button.
+    frame_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    assert!(!app.any_modal_open());
+    assert!(!text_list(&output).contains(&CONFLICT_TITLE.to_string()));
+    assert_eq!(focused(&ctx), app.history_trust.row_action_id(37));
+    assert!(focused(&ctx).is_some());
+    assert_eq!(
+        change_history::ChangeLog::load(&dir, name).unwrap().len(),
+        50
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-06-yOALijI — Given the dependency-conflict dialog for change #37 is open, When the user
+/// clicks "Resolve and Suppress", Then change #37 should be suppressed, And change #41 should
+/// be updated consistently with the resolution (its reference to #37's patch is cleared and
+/// recorded) — shown on screen and persisted.
+#[test]
+fn test_tor_06_yoalij_i_resolve_and_suppress_suppresses_37_and_updates_41() {
+    let (dir, name, mut app, ctx) = change_41_depends_on_37("history-resolve");
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        row_button(&output, 37, SUPPRESS_BUTTON).center(),
+    );
+    let dialog = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &[CONFLICT_TITLE, RESOLVE_BUTTON],
+    );
+
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        rect_of(&dialog, RESOLVE_BUTTON).center(),
+    );
+
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &[
+            "Change #37 suppressed — case rebuilt",
+            "Change #41 no longer depends on change #37.",
+            "Patch role (domain)",
+            "Freestream → Unassigned",
+        ],
+    );
+    assert!(!app.any_modal_open());
+    assert_eq!(
+        app.case_setup.wizard.patch_roles[0].role, None,
+        "#37 undone"
+    );
+    assert_eq!(app.case_setup.wizard.inlet_velocity_text, "20", "#41 kept");
+    assert_eq!(
+        row_texts(&output, row_rect(&output, 37).unwrap())[4..],
+        ["Suppressed".to_string(), RESTORE_BUTTON.to_string()]
+    );
+    assert_eq!(
+        row_texts(&output, row_rect(&output, 51).unwrap())[1],
+        "Change #41 updated to resolve its dependency on change #37"
+    );
+    assert_eq!(
+        row_texts(&output, row_rect(&output, 52).unwrap())[1],
+        "Suppression of change #37"
+    );
+    let reloaded = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert!(reloaded.is_suppressed(37));
+    assert_eq!(reloaded.effective_patch_referenced(41), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UX Baseline "Destructive actions" + "Keyboard & focus" on the plain confirm: Cancel is
+/// focused, Escape cancels without suppressing, and focus returns to "Suppress this change".
+#[test]
+fn test_suppress_confirm_is_modal_cancel_default_escape_returns_focus() {
+    let (dir, name, mut app, ctx, _) = fifty_changes_no_dependency_on_37("history-confirm");
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    click_pos(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        row_button(&output, 37, SUPPRESS_BUTTON).center(),
+    );
+    let dialog = settled_with(&ctx, &mut app, TALL_WINDOW, &["Suppress change #37?"]);
+    assert!(text_list(&dialog).contains(
+        &"This rebuilds the case as if change #37 (Gradient scheme: Gauss linear → Gauss \
+          leastSquares) had never been made. The suppression is recorded as a new \
+          change-history entry; \"Restore this change\" on its row brings it back."
+            .to_string()
+    ));
+    let (cancel, confirm) = app.history_trust.dialog_button_ids.unwrap();
+    assert!(rect_of(&dialog, "Cancel").min.x < rect_of(&dialog, "Suppress").min.x);
+    let focused = |ctx: &egui::Context| ctx.memory(|m| m.focused());
+    assert_eq!(focused(&ctx), Some(cancel));
+    frame_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        vec![key(egui::Key::Tab, egui::Modifiers::SHIFT)],
+    );
+    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    assert_eq!(focused(&ctx), Some(confirm));
+
+    frame_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    assert!(!app.any_modal_open());
+    assert_eq!(focused(&ctx), app.history_trust.row_action_id(37));
+    assert_eq!(
+        app.case_setup.wizard.schemes.grad_scheme,
+        "Gauss leastSquares"
+    );
+    assert_eq!(
+        change_history::ChangeLog::load(&dir, name).unwrap().len(),
+        50
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mesh-quality override row has no field value to replay, so it offers no "Suppress this
+/// change" (finding: suppressing it would not affect the override).
+#[test]
+fn test_mesh_override_row_offers_no_suppress() {
+    let dir = unique_dir("history-override");
+    let name = "Override Study";
+    change_history::append_entry(
+        &dir,
+        name,
+        &change_history::ChangeEntry {
+            timestamp: "2026-11-18T09:41:00Z".to_string(),
+            kind: "mesh_quality_override".to_string(),
+            description: "Mesh quality gate overridden".to_string(),
+            justification: Some("coarse first pass".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    let ctx = egui::Context::default();
+    open_history_tab(&ctx, &mut app, SCREEN);
+    let output = frames_until_visible(&ctx, &mut app, &["1 changes recorded"]);
+    assert_eq!(
+        row_texts(&output, row_rect(&output, 1).unwrap()),
+        vec![
+            "1".to_string(),
+            "Mesh quality gate overridden".to_string(),
+            "— → —".to_string(),
+            "2026-11-18 09:41:00".to_string(),
+            "—".to_string(),
+        ]
+    );
+    assert!(!text_list(&output).contains(&SUPPRESS_BUTTON.to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

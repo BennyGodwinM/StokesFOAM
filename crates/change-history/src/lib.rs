@@ -8,17 +8,25 @@
 //! home for that format now — [`ChangeEntry`] is a strict superset (every new field is
 //! `#[serde(default)]`) so entries already on disk from before this epic still parse.
 //!
-//! The log is **append-only**: suppressing a change, or resolving a dependency conflict,
-//! never rewrites an earlier entry. Each is recorded as a new entry (`kind: "suppression"` /
-//! `"dependency_resolution"`) that *marks* an earlier change rather than editing it — so the
-//! on-disk log is always a true, tamper-evident append log, and "is this change currently
-//! suppressed" / "what does this change currently reference" are derived by replaying the log,
-//! not stored as mutable flags.
+//! The log is **append-only**: suppressing a change, restoring it, or resolving a dependency
+//! conflict never rewrites an earlier entry. Each is recorded as a new entry (`kind:
+//! "suppression"` / `"restoration"` / `"dependency_resolution"`) that *marks* an earlier change
+//! rather than editing it — so the on-disk log is always a true, tamper-evident append log,
+//! and "is this change currently suppressed" / "what does this change currently reference" are
+//! derived by replaying the log, not stored as mutable flags.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
+
+/// Entry kinds that record an action on the log itself rather than a value edit — never
+/// replayed into the case, never themselves suppressible.
+pub const META_KINDS: [&str; 3] = ["suppression", "dependency_resolution", "restoration"];
+
+/// The kind every field-level edit carries — the only kind that can be suppressed (a legacy
+/// `mesh_quality_override` entry, for one, has no field value to replay).
+pub const FIELD_EDIT_KIND: &str = "field_edit";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ChangeEntry {
@@ -27,19 +35,21 @@ pub struct ChangeEntry {
     pub description: String,
     #[serde(default)]
     pub justification: Option<String>,
-    /// The field this entry edits (e.g. "Inlet BC (wing)", "Core count"). `None` for an entry
-    /// that isn't a field-level edit (e.g. the walking-skeleton's `mesh_quality_override`).
+    /// The field this entry edits (e.g. "Inlet velocity (m/s)", "Patch role (inlet)"). `None`
+    /// for an entry that isn't a field-level edit (e.g. the walking-skeleton's
+    /// `mesh_quality_override`).
     #[serde(default)]
     pub field: Option<String>,
     #[serde(default)]
     pub old_value: Option<String>,
     #[serde(default)]
     pub new_value: Option<String>,
-    /// Set when this edit created a named patch — lets a later entry declare a dependency on
-    /// it via `patch_referenced`.
+    /// Set when this edit defines a named patch's boundary-condition kind (a patch-role
+    /// assignment) — lets a later entry declare a dependency on it via `patch_referenced`.
     #[serde(default)]
     pub patch_created: Option<String>,
-    /// Set when this edit reads/depends on a patch created by an earlier entry.
+    /// Set when this edit's validity depends on a patch an earlier entry defined (e.g. an
+    /// inflow value applied to the patch whose role is Inlet/Freestream).
     #[serde(default)]
     pub patch_referenced: Option<String>,
     /// Set only on a `"suppression"` entry: the 1-based ordinal of the change it suppresses.
@@ -50,6 +60,10 @@ pub struct ChangeEntry {
     /// `patch_referenced`, which is `None` when the resolution clears the reference).
     #[serde(default)]
     pub resolves: Option<u64>,
+    /// Set only on a `"restoration"` entry: the 1-based ordinal of the previously suppressed
+    /// change it brings back (the undo of a suppression, itself an appended entry).
+    #[serde(default)]
+    pub restores: Option<u64>,
 }
 
 impl ChangeEntry {
@@ -59,17 +73,19 @@ impl ChangeEntry {
         old_value: impl Into<String>,
         new_value: impl Into<String>,
     ) -> Self {
+        let field = field.into();
         Self {
             timestamp: now_rfc3339(),
-            kind: "field_edit".to_string(),
-            field: Some(field.into()),
+            kind: FIELD_EDIT_KIND.to_string(),
+            description: format!("{field} edited"),
+            field: Some(field),
             old_value: Some(old_value.into()),
             new_value: Some(new_value.into()),
             ..Default::default()
         }
     }
 
-    /// A field-level edit that also creates a named patch, so a later entry can depend on it.
+    /// A field-level edit that also defines a named patch, so a later entry can depend on it.
     pub fn field_edit_creating_patch(
         field: impl Into<String>,
         old_value: impl Into<String>,
@@ -82,7 +98,7 @@ impl ChangeEntry {
         }
     }
 
-    /// A field-level edit that references a patch an earlier entry created.
+    /// A field-level edit that references a patch an earlier entry defined.
     pub fn field_edit_referencing_patch(
         field: impl Into<String>,
         old_value: impl Into<String>,
@@ -93,6 +109,17 @@ impl ChangeEntry {
             patch_referenced: Some(patch_referenced.into()),
             ..Self::field_edit(field, old_value, new_value)
         }
+    }
+
+    /// `true` for an entry that records an action on the log (suppression, restoration,
+    /// dependency resolution) rather than a value edit.
+    pub fn is_meta(&self) -> bool {
+        META_KINDS.contains(&self.kind.as_str())
+    }
+
+    /// `true` for an entry that replaying can leave out: a field-level edit with a value.
+    pub fn is_suppressible(&self) -> bool {
+        self.kind == FIELD_EDIT_KIND && self.field.is_some() && self.new_value.is_some()
     }
 }
 
@@ -134,14 +161,45 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Appends one entry to `<project_dir>/<project_name>.history.jsonl` (true append — never an
 /// overwrite).
 pub fn append_entry(project_dir: &Path, project_name: &str, entry: &ChangeEntry) -> io::Result<()> {
-    let path = history_path(project_dir, project_name);
-    let json =
-        serde_json::to_string(entry).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    append_entries(project_dir, project_name, std::slice::from_ref(entry))
+}
+
+/// Appends `entries` to `<project_dir>/<project_name>.history.jsonl` all-or-nothing: every
+/// line is serialized first, then written with one `write_all` and flushed to disk; if that
+/// fails part-way, the file is truncated back to its previous length, so the log on disk never
+/// holds half of a multi-entry action (e.g. a dependency resolution without its suppression).
+pub fn append_entries(
+    project_dir: &Path,
+    project_name: &str,
+    entries: &[ChangeEntry],
+) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut buffer = String::new();
+    for entry in entries {
+        let json = serde_json::to_string(entry)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        buffer.push_str(&json);
+        buffer.push('\n');
+    }
     let mut file = std::fs::OpenOptions::new()
-        .append(true)
+        .write(true)
         .create(true)
-        .open(path)?;
-    writeln!(file, "{json}")
+        .truncate(false)
+        .open(history_path(project_dir, project_name))?;
+    let original_len = file.seek(SeekFrom::End(0))?;
+    let written = file
+        .write_all(buffer.as_bytes())
+        .and_then(|()| file.sync_data());
+    if let Err(e) = written {
+        // Roll back whatever part of the batch reached the file. The original write failure is
+        // what the caller reports either way.
+        let _ = file.set_len(original_len);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn history_path(project_dir: &Path, project_name: &str) -> std::path::PathBuf {
@@ -157,12 +215,24 @@ pub struct DependencyConflict {
     pub dependent_ids: Vec<u64>,
 }
 
-/// The result of a successful suppression: which fields changed in the case as a result
-/// (TOR-06-iTPXv3J's diff).
+/// One field whose value in the rebuilt case differs from before: `None` means the field has
+/// no value at all on that side (no recorded edit sets it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldChange {
+    pub field: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// The result of a successful suppression (or restoration): which fields changed in the
+/// rebuilt case as a result, with their before/after values (TOR-06-iTPXv3J's diff).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SuppressOutcome {
     pub suppressed_id: u64,
+    /// The changed field names, sorted.
     pub changed_fields: Vec<String>,
+    /// The same fields, in the same order, with their values before and after.
+    pub changes: Vec<FieldChange>,
 }
 
 /// The ordered change log — an in-memory view over the entries in a project's
@@ -178,7 +248,8 @@ impl ChangeLog {
     }
 
     /// Reads every line of `<project_dir>/<project_name>.history.jsonl`. A missing file is an
-    /// empty log, not an error (TOR-06-4WlJ8AX: "a case with zero recorded changes").
+    /// empty log, not an error (TOR-06-4WlJ8AX: "a case with zero recorded changes"). A line
+    /// that does not parse is an `InvalidData` error naming the line number (never a path).
     pub fn load(project_dir: &Path, project_name: &str) -> io::Result<Self> {
         let path = history_path(project_dir, project_name);
         let contents = match std::fs::read_to_string(&path) {
@@ -187,12 +258,16 @@ impl ChangeLog {
             Err(e) => return Err(e),
         };
         let mut entries = Vec::new();
-        for line in contents.lines() {
+        for (index, line) in contents.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            let entry: ChangeEntry = serde_json::from_str(line)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let entry: ChangeEntry = serde_json::from_str(line).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("line {} is not a valid change entry ({e})", index + 1),
+                )
+            })?;
             entries.push(entry);
         }
         Ok(Self { entries })
@@ -211,8 +286,8 @@ impl ChangeLog {
     }
 
     /// Drops every entry from `len` onward — used to roll back an in-memory `suppress`/
-    /// `resolve_and_suppress` when persisting its new entries to disk fails, so the screen's
-    /// log never shows an effect that was never actually saved.
+    /// `resolve_and_suppress`/`restore` when persisting its new entries to disk fails, so the
+    /// screen's log never shows an effect that was never actually saved.
     pub fn truncate(&mut self, len: usize) {
         self.entries.truncate(len);
     }
@@ -223,16 +298,28 @@ impl ChangeLog {
         self.entries.len() as u64
     }
 
-    fn entry(&self, id: u64) -> Option<&ChangeEntry> {
+    /// Change `id` (1-based), if it exists.
+    pub fn entry(&self, id: u64) -> Option<&ChangeEntry> {
         id.checked_sub(1).and_then(|i| self.entries.get(i as usize))
     }
 
-    /// Whether change `id` is currently suppressed — derived from a later `"suppression"`
-    /// entry naming it, never a stored flag.
+    /// Whether change `id` exists and is an edit that can be suppressed.
+    pub fn is_suppressible(&self, id: u64) -> bool {
+        self.entry(id).is_some_and(ChangeEntry::is_suppressible)
+    }
+
+    /// Whether change `id` is currently suppressed — derived from the latest `"suppression"`
+    /// or `"restoration"` entry naming it, never a stored flag.
     pub fn is_suppressed(&self, id: u64) -> bool {
         self.entries
             .iter()
-            .any(|e| e.kind == "suppression" && e.suppresses == Some(id))
+            .rev()
+            .find_map(|e| match e.kind.as_str() {
+                "suppression" if e.suppresses == Some(id) => Some(true),
+                "restoration" if e.restores == Some(id) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// The patch `id` currently references — the latest `"dependency_resolution"` entry for it
@@ -249,7 +336,7 @@ impl ChangeLog {
     }
 
     /// Every live (non-suppressed) change whose effective reference points at the patch `id`
-    /// created (TOR-06-XJQfbcf).
+    /// defined (TOR-06-XJQfbcf).
     pub fn dependents_of(&self, id: u64) -> Vec<u64> {
         let Some(created) = self.entry(id).and_then(|e| e.patch_created.clone()) else {
             return Vec::new();
@@ -262,16 +349,22 @@ impl ChangeLog {
             .collect()
     }
 
-    /// Replays every live (non-suppressed, non-meta) entry in order, last-writer-wins per
-    /// field — the case's current field values.
+    /// The case's current field values: every field starts from the value it had before its
+    /// first recorded edit (that edit's `old_value`), then every live (non-suppressed,
+    /// non-meta) edit is replayed in order, last-writer-wins. Suppressing a change therefore
+    /// rebuilds the case exactly as if that change had never been made — including returning a
+    /// field to its original value when the suppressed change was its only edit.
     pub fn rebuild_full(&self) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
+        for entry in self.entries.iter().filter(|e| e.is_suppressible()) {
+            if let (Some(field), Some(old_value)) = (&entry.field, &entry.old_value) {
+                map.entry(field.clone())
+                    .or_insert_with(|| old_value.clone());
+            }
+        }
         for (idx, entry) in self.entries.iter().enumerate() {
             let id = idx as u64 + 1;
-            if entry.kind == "suppression" || entry.kind == "dependency_resolution" {
-                continue;
-            }
-            if self.is_suppressed(id) {
+            if !entry.is_suppressible() || self.is_suppressed(id) {
                 continue;
             }
             if let (Some(field), Some(new_value)) = (&entry.field, &entry.new_value) {
@@ -292,7 +385,8 @@ impl ChangeLog {
                 dependent_ids: dependents,
             });
         }
-        Ok(self.force_suppress(id))
+        let before = self.rebuild_full();
+        Ok(self.push_suppression_entry(id, &before))
     }
 
     /// Applies a suppression after the user has resolved the named dependency conflict:
@@ -312,11 +406,6 @@ impl ChangeLog {
                 ..Default::default()
             });
         }
-        self.push_suppression_entry(id, &before)
-    }
-
-    fn force_suppress(&mut self, id: u64) -> SuppressOutcome {
-        let before = self.rebuild_full();
         self.push_suppression_entry(id, &before)
     }
 
@@ -341,32 +430,65 @@ impl ChangeLog {
             new_value: Some("suppressed".to_string()),
             ..Default::default()
         });
-        let after = self.rebuild_full();
-        SuppressOutcome {
-            suppressed_id: id,
-            changed_fields: diff(before, &after),
-        }
+        outcome(id, before, &self.rebuild_full())
     }
 
-    /// Appends every entry from index `start` onward to disk (true append — used after
-    /// `suppress`/`resolve_and_suppress` push new entries that must be persisted).
+    /// Brings a suppressed change back (the undo of a suppression): appends a `"restoration"`
+    /// entry naming it and returns the diff of the rebuilt case. `None` when `id` is not
+    /// currently suppressed — nothing is appended then.
+    pub fn restore(&mut self, id: u64) -> Option<SuppressOutcome> {
+        if !self.is_suppressed(id) {
+            return None;
+        }
+        let before = self.rebuild_full();
+        let original_field = self
+            .entry(id)
+            .and_then(|e| e.field.clone())
+            .unwrap_or_else(|| format!("change #{id}"));
+        self.entries.push(ChangeEntry {
+            timestamp: now_rfc3339(),
+            kind: "restoration".to_string(),
+            description: format!("Restoration of change #{id}"),
+            restores: Some(id),
+            field: Some(format!("change #{id}")),
+            old_value: Some(original_field),
+            new_value: Some("restored".to_string()),
+            ..Default::default()
+        });
+        Some(outcome(id, &before, &self.rebuild_full()))
+    }
+
+    /// Appends every entry from index `start` onward to disk all-or-nothing (see
+    /// [`append_entries`]) — used after `suppress`/`resolve_and_suppress`/`restore` push new
+    /// entries that must be persisted.
     pub fn persist_from(
         &self,
         project_dir: &Path,
         project_name: &str,
         start: usize,
     ) -> io::Result<()> {
-        let path = history_path(project_dir, project_name);
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)?;
-        for entry in &self.entries[start..] {
-            let json = serde_json::to_string(entry)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            writeln!(file, "{json}")?;
-        }
-        Ok(())
+        append_entries(project_dir, project_name, &self.entries[start..])
+    }
+}
+
+fn outcome(
+    id: u64,
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> SuppressOutcome {
+    let changed_fields = diff(before, after);
+    let changes = changed_fields
+        .iter()
+        .map(|field| FieldChange {
+            field: field.clone(),
+            before: before.get(field).cloned(),
+            after: after.get(field).cloned(),
+        })
+        .collect();
+    SuppressOutcome {
+        suppressed_id: id,
+        changed_fields,
+        changes,
     }
 }
 
@@ -501,8 +623,119 @@ mod tests {
         assert_eq!(outcome.suppressed_id, 37);
         assert_eq!(outcome.changed_fields, vec!["field_37".to_string()]);
         assert!(log.is_suppressed(37));
+        assert_eq!(
+            outcome.changes,
+            vec![FieldChange {
+                field: "field_37".to_string(),
+                before: Some("new_37".to_string()),
+                after: Some("old_37".to_string()),
+            }]
+        );
         let rebuilt = log.rebuild_full();
-        assert_eq!(rebuilt.get("field_37"), None, "as if #37 never happened");
+        assert_eq!(
+            rebuilt.get("field_37").map(String::as_str),
+            Some("old_37"),
+            "as if #37 never happened: the field keeps its pre-edit value"
+        );
+    }
+
+    /// A field edited by an earlier and a later change keeps the later value when the earlier
+    /// one is suppressed (last-writer-wins replay), and suppressing the later one falls back to
+    /// the earlier one's value — never to a default.
+    #[test]
+    fn test_rebuild_replays_last_writer_wins_around_a_suppressed_change() {
+        let mut log = ChangeLog::new();
+        log.record(ChangeEntry::field_edit("U", "", "10"));
+        log.record(ChangeEntry::field_edit("U", "10", "20"));
+        log.record(ChangeEntry::field_edit("U", "20", "30"));
+        let outcome = log.suppress(2).unwrap();
+        assert!(outcome.changes.is_empty(), "#3 still sets U to 30");
+        let outcome = log.suppress(3).unwrap();
+        assert_eq!(outcome.changed_fields, vec!["U".to_string()]);
+        assert_eq!(log.rebuild_full().get("U").map(String::as_str), Some("10"));
+    }
+
+    /// Restoring a suppressed change is itself an appended entry and brings the value back;
+    /// a change that is not suppressed cannot be restored.
+    #[test]
+    fn test_restore_unsuppresses_with_new_entry_and_diff() {
+        let mut log = fifty_entries_no_dependency();
+        assert_eq!(log.restore(37), None, "nothing to restore yet");
+        log.suppress(37).unwrap();
+        let len = log.len();
+        let outcome = log.restore(37).expect("restorable");
+        assert_eq!(log.len(), len + 1);
+        assert!(!log.is_suppressed(37));
+        assert_eq!(log.entries().last().unwrap().kind, "restoration");
+        assert_eq!(log.entries().last().unwrap().restores, Some(37));
+        assert_eq!(
+            outcome.changes,
+            vec![FieldChange {
+                field: "field_37".to_string(),
+                before: Some("old_37".to_string()),
+                after: Some("new_37".to_string()),
+            }]
+        );
+        // Suppressing again after a restore works.
+        log.suppress(37).unwrap();
+        assert!(log.is_suppressed(37));
+    }
+
+    /// Only field edits are suppressible; a legacy mesh-quality override and meta entries are
+    /// not.
+    #[test]
+    fn test_only_field_edits_are_suppressible() {
+        let mut log = ChangeLog::new();
+        log.record(ChangeEntry {
+            timestamp: now_rfc3339(),
+            kind: "mesh_quality_override".to_string(),
+            description: "Mesh quality gate overridden".to_string(),
+            ..Default::default()
+        });
+        log.record(ChangeEntry::field_edit("U", "1", "2"));
+        log.suppress(2).unwrap();
+        assert!(!log.is_suppressible(1));
+        assert!(log.is_suppressible(2));
+        assert!(!log.is_suppressible(3), "the suppression entry itself");
+    }
+
+    /// A line that fails to parse is reported with its line number.
+    #[test]
+    fn test_load_error_names_the_line() {
+        let dir = unique_dir("bad-line");
+        std::fs::create_dir_all(&dir).unwrap();
+        append_entry(&dir, "demo", &ChangeEntry::field_edit("U", "1", "2")).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(history_path(&dir, "demo"))
+            .unwrap()
+            .write_all(b"not json\n")
+            .unwrap();
+        let error = ChangeLog::load(&dir, "demo").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error
+            .to_string()
+            .starts_with("line 2 is not a valid change entry"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A multi-entry append that cannot be written leaves the file exactly as it was.
+    #[test]
+    fn test_append_entries_failure_leaves_file_untouched() {
+        let dir = unique_dir("append-fail");
+        // No directory: the open fails before anything is written.
+        let entries = vec![
+            ChangeEntry::field_edit("U", "1", "2"),
+            ChangeEntry::field_edit("p", "0", "1"),
+        ];
+        assert!(append_entries(&dir, "demo", &entries).is_err());
+        assert!(!history_path(&dir, "demo").exists());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        append_entries(&dir, "demo", &entries).unwrap();
+        let reloaded = ChangeLog::load(&dir, "demo").unwrap();
+        assert_eq!(reloaded.entries(), &entries[..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TOR-06-XJQfbcf: change #41 references a patch created by change #37 — suppressing #37
