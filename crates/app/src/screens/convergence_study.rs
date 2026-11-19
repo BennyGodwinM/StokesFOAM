@@ -141,7 +141,9 @@ pub struct ConvergenceStudyPanel {
     /// `widgets::modal` plumbing, as the History & Trust dialogs use).
     modal_focus: ModalFocus,
     pub backend_factory: BackendFactory,
-    pub num_cores: u32,
+    /// The project's core count (the Mesh Workspace's "Parallel core count"), or `None` when
+    /// it is unknown — a study is then refused with the fix, never run on a guessed count.
+    pub num_cores: Option<u32>,
 }
 
 impl Default for ConvergenceStudyPanel {
@@ -161,7 +163,7 @@ impl Default for ConvergenceStudyPanel {
             open_button: None,
             modal_focus: ModalFocus::default(),
             backend_factory: Arc::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
-            num_cores: wsl2_bridge::detected_default_core_count(),
+            num_cores: wsl2_bridge::detected_default_core_count().ok(),
         }
     }
 }
@@ -247,6 +249,15 @@ impl ConvergenceStudyPanel {
         };
         let ratio = form.ratio;
         self.form = None;
+        let Some(num_cores) = self.num_cores else {
+            self.start_error = Some(ErrorBanner::new(
+                "Cannot start the convergence study: the project has no core count.",
+                "Enter a core count from 1 to 256 in the Mesh Workspace's \"Parallel core \
+                 count\", then start the study again.",
+                "OK",
+            ));
+            return false;
+        };
 
         let id = self.store.next_id();
         let study_dir = self
@@ -272,7 +283,6 @@ impl ConvergenceStudyPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
         let factory = Arc::clone(&self.backend_factory);
-        let num_cores = self.num_cores;
         let base_case = self.base_case.clone();
         std::thread::spawn(move || {
             let mut study = study;
@@ -749,7 +759,7 @@ pub(crate) mod tests {
         let mut panel = ConvergenceStudyPanel {
             // A solver that never finishes, so the queue is observed before it advances.
             backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
-            num_cores: 1,
+            num_cores: Some(1),
             ..Default::default()
         };
         panel.open(&root, "proj", &base);
@@ -929,6 +939,32 @@ pub(crate) mod tests {
         assert!(panel.form.is_some());
     }
 
+    /// cWg5k62 core-count rule: with no project core count (detection failed and none
+    /// entered), a study is refused with the problem and the fix — never run on a guessed count.
+    #[test]
+    fn test_study_without_core_count_is_refused_with_the_fix() {
+        let root = unique_dir("no-cores");
+        let base = root.join("case");
+        write_case(&base);
+        let mut panel = ConvergenceStudyPanel {
+            num_cores: None,
+            ..Default::default()
+        };
+        panel.open(&root, "proj", &base);
+        panel.open_form();
+        assert!(!panel.submit_form());
+        assert!(!panel.is_running() && !panel.preparing);
+        assert!(panel.current.is_none());
+        let banner = panel.start_error.clone().expect("a named error");
+        assert!(
+            banner.problem.contains("no core count"),
+            "{}",
+            banner.problem
+        );
+        assert_eq!(panel.state(), StudyPanelState::Error);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Destructive actions / keyboard baseline: the form opens with focus on the safe
     /// "Cancel", and Escape closes it without starting anything.
     #[test]
@@ -1004,7 +1040,7 @@ pub(crate) mod tests {
         write_case(&base);
         let mut panel = ConvergenceStudyPanel {
             backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
-            num_cores: 1,
+            num_cores: Some(1),
             ..Default::default()
         };
         panel.open(&root, "proj", &base);
@@ -1037,7 +1073,7 @@ pub(crate) mod tests {
         std::fs::write(&not_a_dir, "x").unwrap();
         let mut panel = ConvergenceStudyPanel {
             backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
-            num_cores: 1,
+            num_cores: Some(1),
             ..Default::default()
         };
         panel.open(&root, "proj", &base);

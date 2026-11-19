@@ -194,7 +194,7 @@
       }
     },
     {
-      "id": "TOR-02-5cX7LFj",
+      "id": "TOR-02-u3UOhXx",
       "traces_to": {
         "vision": [
           {
@@ -210,7 +210,8 @@
           }
         ],
         "claude_md": []
-      }
+      },
+      "rationale": "Supersedes TOR-02-5cX7LFj (CR-Si9rL7G): snappyHexMesh's layer report gives per-patch average layers and achieved thickness as a percentage of the requested thickness, not a percentage of faces with the full layer count."
     },
     {
       "id": "TOR-02-beIdTso",

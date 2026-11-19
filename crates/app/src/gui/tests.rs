@@ -131,7 +131,8 @@ fn test_restores_size_position_clamped() {
 /// plain `MenuItem` that happens to be named "Undo" would not satisfy this.
 #[test]
 fn test_standard_menus_and_roles() {
-    let menu = build_native_menu().menu;
+    let _menu_lock = lock_native_menu();
+    let menu = build_native_menu_unlocked().menu;
     let items = menu.items();
     let names: Vec<String> = items
         .iter()
@@ -167,7 +168,8 @@ fn test_standard_menus_and_roles() {
 /// The accelerator *performing* Undo is exercised in `test_accelerator_performs_undo`.
 #[test]
 fn test_menu_items_display_accelerators() {
-    let menu = build_native_menu().menu;
+    let _menu_lock = lock_native_menu();
+    let menu = build_native_menu_unlocked().menu;
     let edit = menu
         .items()
         .iter()
@@ -200,6 +202,14 @@ fn unique_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// Holds the native-menu lock for a whole test that builds and inspects a menu, so menus
+/// built by other tests' app constructions never interleave with the inspection.
+fn lock_native_menu() -> std::sync::MutexGuard<'static, ()> {
+    super::NATIVE_MENU_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
 /// A fresh launch with nothing persisted.
 fn test_app() -> StokesFoamApp {
     relaunch(PersistedState::default())
@@ -226,13 +236,20 @@ fn frame(
     app: &mut StokesFoamApp,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
+    let size = WINDOW_SIZE.with(|s| s.get());
     let mut input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         events,
         ..Default::default()
     };
     eframe::App::raw_input_hook(app, ctx, &mut input);
     ctx.run(input, |ctx| app.ui_frame(ctx, None))
+}
+
+thread_local! {
+    /// The window size `frame` lays out at — `SCREEN` unless a test needs a taller window to
+    /// have every control of a long screen on screen at once.
+    static WINDOW_SIZE: std::cell::Cell<egui::Vec2> = const { std::cell::Cell::new(SCREEN) };
 }
 
 fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
@@ -340,7 +357,7 @@ fn random_edit(app: &mut StokesFoamApp, rng: &mut XorShift) {
                 center: [(r % 7) as f32, 0.0, 0.0],
                 half_extents: [0.5, 0.5, 0.5],
             }),
-        2 => app.mesh.num_cores = 1 + (r % 16) as u32,
+        2 => app.mesh.cores.set(1 + (r % 16) as u32),
         _ => app.case_setup.wizard.inlet_velocity_text = format!("{}", r % 90 + 1),
     });
 }
@@ -776,7 +793,8 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
 
     // A non-trivial case: geometry, patches, mesh outcome, filled case setup, settings.
     let mut state = crate::project_state::tests::non_trivial_state();
-    state.run.num_cores = Some(1);
+    // Mesh and run share one project core count (apply_state keeps them equal).
+    state.run.num_cores = state.mesh.num_cores;
     app.with_undo_snapshot(|app| app.apply_state(&state));
     // Change history, through the real Override path.
     app.mesh.override_justification = "Skewness accepted for a preliminary study".to_string();
@@ -1012,7 +1030,8 @@ fn test_delete_unlocked_run_confirms_with_safe_default_and_escape_cancels() {
 /// File > Open Project… exists with its Ctrl+O accelerator, and Ctrl+O is what the app reads.
 #[test]
 fn test_file_menu_has_open_project_with_ctrl_o() {
-    let native = build_native_menu();
+    let _menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
     let file = native
         .menu
         .items()
@@ -1995,7 +2014,8 @@ fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui:
     open_test_project(&mut app, &dir, name);
     app.case_setup.solved = true;
     app.mesh.case_dir = case_dir.clone();
-    app.run_monitoring.num_cores = 1;
+    app.run_monitoring.cores.set(1);
+    app.mesh.cores.set(1);
     app.active_tab = 3;
     (dir, name, case_dir, app, egui::Context::default())
 }
@@ -2376,7 +2396,8 @@ fn test_loading_state_offers_cancel_after_10_s_and_cancel_stops_the_run() {
 /// accelerators displayed, and the keys themselves start and stop the solver.
 #[test]
 fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
-    let native = build_native_menu();
+    let menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
     let run_menu = native
         .menu
         .items()
@@ -2398,6 +2419,8 @@ fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     assert_eq!(RUN_ACCELERATOR, (None, Code::F5));
     assert_eq!(STOP_ACCELERATOR, (Some(Modifiers::SHIFT), Code::F5));
 
+    // Building the app builds its own menu under the same (non-re-entrant) lock.
+    drop(menu_lock);
     let (dir, _, _, mut app, ctx) = s04_app("s04-f5");
     let backend = StubBackend::new().with_keeps_running();
     let alive = backend.running_flag();
@@ -3029,7 +3052,8 @@ fn test_tor_05_7bqk6wh_report_write_failure_shows_banner() {
 /// File > Export Report… exists with its Ctrl+E accelerator, and Ctrl+E is what the app reads.
 #[test]
 fn test_file_menu_has_export_report_with_ctrl_e() {
-    let native = build_native_menu();
+    let _menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
     let file = native
         .menu
         .items()
@@ -3196,5 +3220,941 @@ fn test_s05_loading_state_shows_progress_and_cancel_after_10_s() {
         PostProcessingScreenState::Populated
     );
     assert!(painted(&output, REFERENCE_P_SUMMARY));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Epic cWg5k62 — Geometry, Mesh & Run Depth (S-01 / S-02 / S-04) -----------------------
+
+use crate::screens::geometry_workspace::wrap_resolution_field_id;
+use crate::screens::mesh_workspace::{
+    yplus_field_id, ScreenState as MeshState, LAYER_COVERAGE_EMPTY_TEXT,
+};
+use crate::screens::run_monitoring::{run_core_count_field_id, FORCE_COEFFS_EMPTY_TEXT};
+
+/// Runs frames (letting background threads progress between them) until `done(app)`, for at
+/// most 60 s — a generous bound on work that takes well under a second, never a timing
+/// assertion. Returns the frame after.
+fn frames_until(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    what: &str,
+    done: impl Fn(&StokesFoamApp) -> bool,
+) -> egui::FullOutput {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        frame(ctx, app, vec![]);
+        if done(app) {
+            return frame(ctx, app, vec![]);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} never happened"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Clicks the text field `id` (its last laid-out rect), selects whatever it holds, and types
+/// `text` — exactly what a user does to replace a field's value.
+fn type_into_field(ctx: &egui::Context, app: &mut StokesFoamApp, id: egui::Id, text: &str) {
+    frame(ctx, app, vec![]);
+    // A grid lays out on its first frame and settles on the next: read the settled rect.
+    frame(ctx, app, vec![]);
+    let rect = ctx
+        .read_response(id)
+        .unwrap_or_else(|| panic!("field {id:?} is not on screen"))
+        .rect;
+    frame(ctx, app, vec![egui::Event::PointerMoved(rect.center())]);
+    frame(ctx, app, vec![pointer(rect.center(), true)]);
+    frame(ctx, app, vec![pointer(rect.center(), false)]);
+    frame(ctx, app, vec![key(egui::Key::A, egui::Modifiers::COMMAND)]);
+    frame(ctx, app, vec![egui::Event::Text(text.to_string())]);
+    frame(ctx, app, vec![]);
+}
+
+/// The painted texts on the same row as (vertically overlapping) the text `label`, to its
+/// right — what a user reads next to a label or field.
+fn texts_right_of(output: &egui::FullOutput, label: &str) -> Vec<String> {
+    let anchor = rect_of(output, label);
+    texts(output)
+        .into_iter()
+        .filter(|(_, r)| {
+            r.min.x >= anchor.max.x && r.max.y > anchor.min.y && r.min.y < anchor.max.y
+        })
+        .map(|(t, _)| t)
+        .collect()
+}
+
+fn project_in(app: &mut StokesFoamApp, dir: &Path, name: &str, units: crate::project::Units) {
+    app.open_project(dir.to_path_buf(), name.to_string());
+    let project = crate::project::Project {
+        name: name.to_string(),
+        units,
+    };
+    app.with_undo_snapshot(|app| app.geometry.project = Some(project));
+}
+
+/// Independent (test-only) point-to-triangle distance: projection onto the plane when it falls
+/// inside the triangle (barycentric signs), else the nearest edge segment.
+fn independent_point_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let cross = |u: [f64; 3], v: [f64; 3]| {
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    };
+    let segment = |a: [f64; 3], b: [f64; 3]| {
+        let ab = sub(b, a);
+        let len2 = dot(ab, ab);
+        let t = if len2 == 0.0 {
+            0.0
+        } else {
+            (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0)
+        };
+        let q = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t];
+        dot(sub(p, q), sub(p, q)).sqrt()
+    };
+    let n = cross(sub(b, a), sub(c, a));
+    let n2 = dot(n, n);
+    if n2 > 0.0 {
+        let s = dot(sub(p, a), n) / n2;
+        let q = [p[0] - n[0] * s, p[1] - n[1] * s, p[2] - n[2] * s];
+        let inside = [(b, c), (c, a), (a, b)]
+            .iter()
+            .all(|(u, v)| dot(cross(sub(*u, q), sub(*v, q)), n) >= 0.0);
+        if inside {
+            return (s * n2.sqrt()).abs();
+        }
+    }
+    segment(a, b).min(segment(b, c)).min(segment(c, a))
+}
+
+/// Independent (test-only) Hausdorff distance between two triangle meshes: brute force over
+/// every triangle, each sampled on a barycentric lattice of `per_edge_*` subdivisions.
+fn independent_hausdorff(
+    a: &geometry::mesh::TriangleMesh,
+    b: &geometry::mesh::TriangleMesh,
+    per_edge_a: usize,
+    per_edge_b: usize,
+) -> f64 {
+    fn corners(m: &geometry::mesh::TriangleMesh, t: &[u32; 3]) -> [[f64; 3]; 3] {
+        t.map(|i| {
+            let v = m.vertices[i as usize];
+            [v[0] as f64, v[1] as f64, v[2] as f64]
+        })
+    }
+    let one_way =
+        |from: &geometry::mesh::TriangleMesh, to: &geometry::mesh::TriangleMesh, n: usize| {
+            let mut worst = 0.0_f64;
+            for t in &from.triangles {
+                let [x, y, z] = corners(from, t);
+                for i in 0..=n {
+                    for j in 0..=(n - i) {
+                        let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
+                        let w = 1.0 - u - v;
+                        let p = [
+                            w * x[0] + u * y[0] + v * z[0],
+                            w * x[1] + u * y[1] + v * z[1],
+                            w * x[2] + u * y[2] + v * z[2],
+                        ];
+                        let d = to
+                            .triangles
+                            .iter()
+                            .map(|s| {
+                                let [a, b, c] = corners(to, s);
+                                independent_point_triangle(p, a, b, c)
+                            })
+                            .fold(f64::INFINITY, f64::min);
+                        worst = worst.max(d);
+                    }
+                }
+            }
+            worst
+        };
+    one_way(a, b, per_edge_a).max(one_way(b, a, per_edge_b))
+}
+
+/// TOR-01-gjbVCHn — Given an imported STL of two overlapping parts with gaps which still has 3
+/// open-edge loops after "Repair", When the user clicks "Wrap Surface" on S-01, sets the wrap
+/// resolution to 2 mm, and confirms, Then the watertight check reports 0 open-edge loops for
+/// the wrapped surface, And the panel reports the largest deviation, And it is no greater than
+/// 2 mm and equals an independent point-to-surface measurement (a brute-force sampler and
+/// distance written here) within 1 percent.
+#[test]
+fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_independent() {
+    let dir = unique_dir("s01-wrap");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Wrap Study",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("two_parts.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.repair();
+    assert_eq!(
+        app.geometry.watertight_loop_count, 3,
+        "Given: 3 loops after Repair"
+    );
+    let original = app.geometry.imported_mesh.clone().unwrap();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+
+    // When: Wrap Surface, 2 mm, Confirm.
+    let output = frames_until_visible(&ctx, &mut app, &["Wrap Surface"]);
+    click(&ctx, &mut app, &output, "Wrap Surface");
+    type_into_field(&ctx, &mut app, wrap_resolution_field_id(), "2");
+    let output = frames_until_visible(&ctx, &mut app, &["Confirm"]);
+    click(&ctx, &mut app, &output, "Confirm");
+    assert!(
+        app.geometry.pending_wrap.is_some() || app.geometry.wrap_report.is_some(),
+        "Confirm started the wrap"
+    );
+    let output = frames_until(&ctx, &mut app, "the wrap finishing", |app| {
+        app.geometry.pending_wrap.is_none()
+    });
+
+    // Then: the watertight check reports 0 open-edge loops for the wrapped surface.
+    let wrapped = app.geometry.imported_mesh.clone().unwrap();
+    assert_ne!(
+        wrapped, original,
+        "the geometry was replaced by the wrapped surface"
+    );
+    assert_eq!(geometry::watertight::open_edge_loops(&wrapped).len(), 0);
+    assert!(
+        painted(&output, "0 open-edge loops"),
+        "{:?}",
+        text_list(&output)
+    );
+    // And the panel reports the largest deviation (in mm).
+    let prefix = "Wrapped surface: 0 open-edge loops · largest deviation ";
+    let report = text_list(&output)
+        .into_iter()
+        .find(|t| t.starts_with(prefix))
+        .expect("the deviation report line");
+    let reported_mm: f64 = report
+        .trim_start_matches(prefix)
+        .trim_end_matches(" mm")
+        .parse()
+        .expect("a number of mm");
+    // And it is at most 2 mm, and equals an independent measurement within 1 percent.
+    assert!(reported_mm <= 2.0, "{reported_mm} mm");
+    let independent_mm = independent_hausdorff(&wrapped, &original, 8, 24); // mesh unit = mm
+    let relative = (reported_mm - independent_mm).abs() / independent_mm;
+    assert!(
+        relative <= 0.01,
+        "reported {reported_mm} mm vs independent {independent_mm} mm ({:.3}%)",
+        relative * 100.0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wrap through the real S-01 panel clears the patches named on the old surface (their face
+/// indices refer to triangles that no longer exist), shows what happened and the next step, and
+/// Undo brings back the unwrapped surface together with its patches as one step.
+#[test]
+fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
+    let dir = unique_dir("s01-wrap-patches");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Wrap Patches",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("two_parts.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.with_undo_snapshot(|app| {
+        app.geometry.import_from_path(&stl);
+        app.geometry.select_face(0, false);
+        app.geometry.name_selected_as_patch("wing");
+    });
+    let original = app.geometry.imported_mesh.clone().unwrap();
+    let named = app.geometry.patches.clone();
+    assert_eq!(named.patches.len(), 1);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+
+    let output = frames_until_visible(&ctx, &mut app, &["Wrap Surface"]);
+    click(&ctx, &mut app, &output, "Wrap Surface");
+    type_into_field(&ctx, &mut app, wrap_resolution_field_id(), "2");
+    let output = frames_until_visible(&ctx, &mut app, &["Confirm"]);
+    click(&ctx, &mut app, &output, "Confirm");
+    let output = frames_until(&ctx, &mut app, "the wrap finishing", |app| {
+        app.geometry.pending_wrap.is_none()
+    });
+
+    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert!(app.geometry.patches.patches.is_empty());
+    assert!(
+        painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES),
+        "{:?}",
+        text_list(&output)
+    );
+
+    app.do_undo();
+    assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert_eq!(app.geometry.patches, named);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-01-15Ha9W0 — Given the "Wrap Surface" panel open on S-01, When the user enters a wrap
+/// resolution of 0 mm and confirms, Then the text next to the field reads exactly "Enter a
+/// wrap resolution greater than 0 mm.", And focus moves to the wrap resolution field (egui's
+/// own focus memory), And the geometry is unchanged (no wrap runs).
+#[test]
+fn test_tor_01_15ha9w0_zero_resolution_rejected_next_to_field_with_focus() {
+    let dir = unique_dir("s01-wrap-zero");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Wrap Zero",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("two_parts.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.geometry.import_from_path(&stl);
+    let before = app.geometry.imported_mesh.clone();
+    let revision = app.geometry.mesh_revision;
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Wrap Surface"]);
+    click(&ctx, &mut app, &output, "Wrap Surface");
+
+    type_into_field(&ctx, &mut app, wrap_resolution_field_id(), "0");
+    let output = frames_until_visible(&ctx, &mut app, &["Confirm"]);
+    // Clicking Confirm takes focus off the field, so the check below proves the rejection
+    // moved it back.
+    click(&ctx, &mut app, &output, "Confirm");
+    let message = "Enter a wrap resolution greater than 0 mm.";
+    let output = frames_until_visible(&ctx, &mut app, &[message]);
+
+    let field = ctx.read_response(wrap_resolution_field_id()).unwrap().rect;
+    let shown = rect_of(&output, message);
+    assert!(
+        shown.min.y >= field.max.y - 1.0 && shown.min.y - field.max.y < 24.0,
+        "the message is directly beneath the field: {field:?} / {shown:?}"
+    );
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(wrap_resolution_field_id()),
+        "focus is on the wrap resolution field"
+    );
+    assert!(app.geometry.pending_wrap.is_none(), "no wrap ran");
+    assert_eq!(app.geometry.imported_mesh, before);
+    assert_eq!(app.geometry.mesh_revision, revision);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A closed 1×1×1 cube (12 triangles, outward-wound) as ASCII STL.
+fn closed_cube_stl() -> String {
+    let v: [[f32; 3]; 8] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
+    let tris = [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 6, 2],
+        [3, 7, 6],
+        [0, 7, 3],
+        [0, 4, 7],
+        [1, 2, 6],
+        [1, 6, 5],
+    ];
+    let mut s = String::from("solid cube\n");
+    for t in tris {
+        s.push_str("facet normal 0 0 0\nouter loop\n");
+        for i in t {
+            let p = v[i];
+            s.push_str(&format!("vertex {} {} {}\n", p[0], p[1], p[2]));
+        }
+        s.push_str("endloop\nendfacet\n");
+    }
+    s.push_str("endsolid cube\n");
+    s
+}
+
+type Observations = Arc<Mutex<Vec<stub_backend::StartObservation>>>;
+
+/// Given for S-02: a project with a closed geometry whose first 6 faces are the wall patch
+/// "wing" and the rest "fuselage", the material point in the fluid inside the domain, a
+/// project core count of `cores`, and the stub backend (the golden real-format snappyHexMesh
+/// log, simulated decomposition/reconstruction) behind the Mesh button. Returns the stub's
+/// start observations.
+fn s02_app(
+    label: &str,
+    cores: u32,
+) -> (PathBuf, PathBuf, StokesFoamApp, egui::Context, Observations) {
+    let dir = unique_dir(label);
+    let case_dir = dir.join("case");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Mesh Study", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    assert_eq!(app.geometry.watertight_loop_count, 0);
+    app.geometry.patches.name_patch(&[0, 1, 2, 3, 4, 5], "wing");
+    app.geometry
+        .patches
+        .name_patch(&[6, 7, 8, 9, 10, 11], "fuselage");
+    app.geometry.material_point = [-2.0, 0.5, 0.5];
+    app.mesh.case_dir = case_dir.clone();
+    app.mesh.cores.set(cores);
+    let backend = StubBackend::new()
+        .with_simulated_decomposition(cores, "constant/polyMesh")
+        .with_golden_snappy_log();
+    let observations = backend.observations();
+    let slot = Mutex::new(Some(backend));
+    app.mesh_backend = Box::new(move || {
+        Box::new(
+            slot.lock()
+                .unwrap()
+                .take()
+                .expect("one mesh run per test backend"),
+        )
+    });
+    // S-02 is long (core count, layer settings, y-plus calculator): every control on screen.
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    app.active_tab = 1;
+    (dir, case_dir, app, egui::Context::default(), observations)
+}
+
+/// Clicks "Mesh" on S-02 and runs frames until the mesh run has finished.
+fn mesh_through_s02(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullOutput {
+    let output = frames_until_visible(ctx, app, &["Mesh"]);
+    // The "Mesh" button, not the workflow-bar tab of the same name above it.
+    let button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    frame(ctx, app, vec![egui::Event::PointerMoved(button.center())]);
+    frame(ctx, app, vec![pointer(button.center(), true)]);
+    frame(ctx, app, vec![pointer(button.center(), false)]);
+    frames_until(ctx, app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(app.mesh.state, MeshState::Populated, "{:?}", app.mesh.error);
+    frames_until_visible(ctx, app, &["Layer Coverage"])
+}
+
+/// TOR-02-u3UOhXx — Given a mesh generated with layer addition enabled on the wall patches
+/// "wing" and "fuselage" (the written snappyHexMeshDict says so), When mesh generation
+/// completes, Then S-02 shows a Layer Coverage row for "wing" and for "fuselage", And each
+/// percentage equals that patch's value in the snappyHexMesh layer-addition log (read here
+/// from the golden log's own summary table).
+#[test]
+fn test_tor_02_u3uohxx_layer_coverage_rows_equal_the_snappy_log() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("s02-layers", 2);
+    let output = mesh_through_s02(&ctx, &mut app);
+
+    let dict = std::fs::read_to_string(case_dir.join("system/snappyHexMeshDict")).unwrap();
+    assert!(dict.contains("\naddLayers       true;\n"));
+    for patch in ["wing", "fuselage"] {
+        assert!(
+            dict.contains(&format!(
+                "        {patch}\n        {{\n            nSurfaceLayers 3;"
+            )),
+            "layers requested on {patch}"
+        );
+    }
+    // The log's own per-patch values: the 5-column rows of its summary table
+    // (patch, faces, average layers, overall thickness [m], thickness [%] of requested).
+    let log_row = |patch: &str| -> Vec<String> {
+        stub_backend::fixtures::SNAPPY_PARALLEL_LAYERS
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .find(|t| t.len() == 5 && t[0] == patch)
+            .map(|t| t.iter().map(|s| s.to_string()).collect())
+            .expect("the patch's summary row")
+    };
+    assert!(painted(&output, "Average layers"));
+    assert!(painted(&output, "Layer thickness (% of requested)"));
+    for patch in ["wing", "fuselage"] {
+        let log = log_row(patch);
+        let row = texts_right_of(&output, patch);
+        assert!(
+            row.contains(&log[2]),
+            "{patch} row {row:?} shows the log's average layers {}",
+            log[2]
+        );
+        assert!(
+            row.contains(&format!("{}%", log[4])),
+            "{patch} row {row:?} shows the log's thickness percentage {}",
+            log[4]
+        );
+    }
+    assert!(!painted(&output, LAYER_COVERAGE_EMPTY_TEXT));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-02-beIdTso — Given named patches, a defined domain, and a project core count of 4, When
+/// the user clicks "Mesh" on S-02, Then the case is decomposed into 4 processor directories
+/// before snappyHexMesh starts, And snappyHexMesh is launched on 4 processes and its own log
+/// reports `nProcs : 4`, And the reconstructed mesh exists at the case root before checkMesh —
+/// whose report fills the Mesh Check table — starts.
+#[test]
+fn test_tor_02_beidtso_parallel_snappy_on_4_decomposed_and_reconstructed_first() {
+    let (dir, case_dir, mut app, ctx, observations) = s02_app("s02-parallel", 4);
+    let output = mesh_through_s02(&ctx, &mut app);
+    let observed = observations.lock().unwrap().clone();
+    let programs: Vec<&str> = observed.iter().map(|o| o.program.as_str()).collect();
+    assert_eq!(
+        programs,
+        [
+            "blockMesh",
+            "decomposePar",
+            "snappyHexMesh",
+            "reconstructParMesh",
+            "checkMesh"
+        ]
+    );
+    let snappy = &observed[2];
+    assert_eq!(snappy.processor_dirs, 4, "4 processor directories first");
+    assert_eq!(snappy.launched, "mpirun");
+    assert_eq!(
+        &snappy.args[..4],
+        ["-np", "4", "snappyHexMesh", "-parallel"]
+    );
+    assert_eq!(
+        app.mesh.last_outcome.as_ref().unwrap().snappy_processes,
+        Some(4),
+        "snappyHexMesh's own log reports 4 processes"
+    );
+    assert!(painted(&output, "snappyHexMesh log: nProcs 4"));
+    assert!(
+        observed[4].case_root_poly_mesh,
+        "reconstructed before checkMesh"
+    );
+    assert!(case_dir.join("constant/polyMesh").is_dir());
+    assert!(
+        painted(&output, "Non-orthogonality"),
+        "the Mesh Check table is populated"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-02-Ioz8qju (through the app) + UX Baseline "Forms": the y-plus calculator on S-02
+/// computes the TOR's example within 1% of an independent evaluation of the stated formula,
+/// states the formula, and a rejected field shows its error next to it and takes focus.
+#[test]
+fn test_tor_02_ioz8qju_yplus_through_s02_and_inline_field_error() {
+    let (dir, _, mut app, ctx, _) = s02_app("s02-yplus", 1);
+    frame(&ctx, &mut app, vec![]);
+    for (i, value) in ["50", "1", "1.225", "1.5e-5", "1"].iter().enumerate() {
+        type_into_field(&ctx, &mut app, yplus_field_id(i), value);
+    }
+    let output = frames_until_visible(&ctx, &mut app, &["Calculate"]);
+    let output = click(&ctx, &mut app, &output, "Calculate");
+    // Independent evaluation: Re = U L / nu, Cf = 0.026 Re^(-1/7), u_tau = U sqrt(Cf / 2),
+    // y = y+ nu / u_tau.
+    let re: f64 = 50.0 * 1.0 / 1.5e-5;
+    let cf = 0.026 * re.powf(-1.0 / 7.0);
+    let expected = 1.0 * 1.5e-5 / (50.0 * (cf / 2.0).sqrt());
+    assert!((expected - 7.69e-6).abs() / 7.69e-6 < 0.01);
+    let shown = text_list(&output)
+        .into_iter()
+        .find_map(|t| {
+            t.strip_prefix("First-layer thickness: ")
+                .and_then(|v| v.strip_suffix(" m"))
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .expect("the result line");
+    assert!(
+        (shown - expected).abs() / expected < 0.01,
+        "{shown} vs {expected}"
+    );
+    assert!(painted(&output, meshing::yplus::CF_FORMULA_STATEMENT));
+
+    type_into_field(&ctx, &mut app, yplus_field_id(2), "-1");
+    let output = frames_until_visible(&ctx, &mut app, &["Calculate"]);
+    click(&ctx, &mut app, &output, "Calculate");
+    let output = frame(&ctx, &mut app, vec![]);
+    let message = "Enter a density greater than 0 kg/m^3.";
+    assert!(
+        texts_right_of(&output, "Density (kg/m^3)").contains(&message.to_string()),
+        "{:?}",
+        texts_right_of(&output, "Density (kg/m^3)")
+    );
+    assert_eq!(ctx.memory(|m| m.focused()), Some(yplus_field_id(2)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-RGQuJRC — Given a validated case on a machine with 8 physical cores (injected into
+/// the app's own detection path), When the user opens the run settings on S-04, Then the core
+/// count field shows 7; When the user sets it to 4 and clicks "Run", Then the case is
+/// decomposed into 4 processor directories before the solver starts, And when the run ends the
+/// final time directory is reconstructed at the case root. The one project core count is what
+/// S-02 uses too.
+#[test]
+fn test_tor_04_rgqujrc_core_count_defaults_to_physical_minus_one_and_runs_on_4() {
+    let (dir, _, case_dir, mut app, ctx) = s04_app("s04-cores");
+    app.set_detected_physical_cores(Ok(8));
+    let output = frames_until_visible(&ctx, &mut app, &["Core count"]);
+    assert_eq!(
+        texts_right_of(&output, "Core count")
+            .first()
+            .map(String::as_str),
+        Some("7")
+    );
+
+    type_into_field(&ctx, &mut app, run_core_count_field_id(), "4");
+    assert_eq!(app.run_monitoring.cores.value, Some(4));
+    assert_eq!(app.mesh.cores.value, Some(4), "one project core count");
+
+    let solver = StubBackend::new()
+        .with_output_per_poll(vec![iteration_lines(1, 0.5, 0.5)])
+        .with_simulated_decomposition(4, "1000");
+    let observations = solver.observations();
+    queue_stub_backends(&mut app, vec![solver]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    frames_until(&ctx, &mut app, "the run ending", |app| {
+        !app.run_monitoring.is_running()
+    });
+
+    let observed = observations.lock().unwrap().clone();
+    let programs: Vec<&str> = observed.iter().map(|o| o.program.as_str()).collect();
+    assert_eq!(programs, ["decomposePar", "simpleFoam", "reconstructPar"]);
+    assert_eq!(
+        observed[1].processor_dirs, 4,
+        "decomposed before the solver"
+    );
+    assert_eq!(
+        &observed[1].args[..4],
+        ["-np", "4", "simpleFoam", "-parallel"]
+    );
+    assert!(
+        case_dir.join("1000").is_dir(),
+        "final time reconstructed at the case root"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-RGQuJRC: when this machine's physical core count cannot be detected there is no
+/// silent default — the field is empty with the reason, and Run refuses with the fix named.
+#[test]
+fn test_undetectable_core_count_shows_reason_and_refuses_run() {
+    let (dir, _, _, mut app, ctx) = s04_app("s04-no-cores");
+    app.set_detected_physical_cores(Err("test machine".to_string()));
+    let output = frames_until_visible(&ctx, &mut app, &["Core count"]);
+    assert!(text_list(&output)
+        .iter()
+        .any(|t| t.starts_with("Could not detect this computer's physical core count")));
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new()]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "Run was clicked");
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.contains("the run settings have no core count")),
+        "{:?}",
+        text_list(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 100 forceCoeffs rows (OpenFOAM 11 layout `Time Cm Cd Cl`) whose Cd varies by 0.05% of its
+/// mean over the last 100 — under a 0.1% tolerance.
+fn write_converging_force_coeffs(case_dir: &Path) {
+    let post = case_dir.join("postProcessing/forceCoeffs1/0");
+    std::fs::create_dir_all(&post).unwrap();
+    let mut text = String::from("# Time Cm Cd Cl\n");
+    for t in 1..=100 {
+        let cd = if t == 100 { 0.30015 } else { 0.3 };
+        text.push_str(&format!("{t} 0.01 {cd} 0.5\n"));
+    }
+    std::fs::write(post.join("forceCoeffs.dat"), text).unwrap();
+}
+
+/// Turns on "Stop on monitored quantity" with Cd / 0.1% / 100 iterations through S-04's run
+/// settings and clicks Apply.
+fn apply_cd_criterion(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    use crate::screens::run_monitoring::{convergence_field_id, ConvergenceField};
+    let output = frames_until_visible(ctx, app, &["Stop on monitored quantity"]);
+    let output = click(ctx, app, &output, "Stop on monitored quantity");
+    assert!(app.run_monitoring.convergence_enabled);
+    assert!(painted(&output, "Cd"), "Cd is the selected quantity");
+    type_into_field(
+        ctx,
+        app,
+        convergence_field_id(ConvergenceField::Tolerance),
+        "0.1",
+    );
+    type_into_field(
+        ctx,
+        app,
+        convergence_field_id(ConvergenceField::Window),
+        "100",
+    );
+    let output = frames_until_visible(ctx, app, &["Apply"]);
+    click(ctx, app, &output, "Apply");
+    let criterion = app.run_monitoring.convergence_criterion.expect("applied");
+    assert_eq!(criterion.quantity.label(), "Cd");
+    assert_eq!((criterion.tolerance_percent, criterion.window), (0.1, 100));
+}
+
+/// TOR-04-vLvHbD1 — Given a running case with a Cd criterion of 0.1% over the last 100
+/// iterations and residuals still above their criterion, When the Cd spread over the last 100
+/// iterations falls below 0.1% of the mean, Then S-04 marks the run "Converged" naming "Cd",
+/// And the solver stops with a final write (asked to via `stopAt writeNow;`, it wrote its final
+/// time directory and exited — not killed) that leaves the run resumable from that directory
+/// (`startFrom latestTime;`, the original `stopAt` restored).
+#[test]
+fn test_tor_04_vlvhbd1_cd_criterion_converges_with_final_write_resumable() {
+    let (dir, _, case_dir, mut app, ctx) = s04_app("s04-cd-converge");
+    apply_cd_criterion(&ctx, &mut app);
+    write_converging_force_coeffs(&case_dir);
+    let solver = StubBackend::new()
+        .with_output_per_poll(vec![iteration_lines(100, 0.5, 0.5)])
+        .with_write_now_final_time("101");
+    let observations = solver.observations();
+    queue_stub_backends(&mut app, vec![solver]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    frames_until(&ctx, &mut app, "the run converging", |app| {
+        !app.run_monitoring.is_running()
+    });
+
+    app.active_tab = 3;
+    let output = frames_until_visible(&ctx, &mut app, &["Status: Converged — Cd"]);
+    assert!(painted(&output, "Status: Converged — Cd"));
+    assert!(
+        app.run_monitoring.samples().last().unwrap().fields["Ux"] > 1e-3,
+        "residuals were still above their criterion"
+    );
+    assert_eq!(observations.lock().unwrap().len(), 1, "one solver process");
+    assert!(
+        case_dir.join("101/U").is_file(),
+        "the final write's time directory"
+    );
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    assert!(
+        control.contains("startFrom       latestTime;\n"),
+        "{control}"
+    );
+    assert!(control.contains("stopAt          endTime;\n"), "{control}");
+    assert!(!control.contains("writeNow"));
+    let log = app.run_monitoring.history.records[0]
+        .log_path
+        .clone()
+        .unwrap();
+    assert!(std::fs::read_to_string(log)
+        .unwrap()
+        .contains("requested a final write (stopAt writeNow)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-vLvHbD1 with a project core count of 2: the final write lands per processor and
+/// reconstructPar rebuilds it at the case root before the run is marked Converged on Cd.
+#[test]
+fn test_tor_04_vlvhbd1_parallel_final_write_is_reconstructed() {
+    let (dir, _, case_dir, mut app, ctx) = s04_app("s04-cd-parallel");
+    app.run_monitoring.cores.set(2);
+    app.mesh.cores.set(2);
+    apply_cd_criterion(&ctx, &mut app);
+    write_converging_force_coeffs(&case_dir);
+    let solver = StubBackend::new()
+        .with_write_now_final_time("101")
+        .with_simulated_decomposition(2, "101");
+    let observations = solver.observations();
+    queue_stub_backends(&mut app, vec![solver]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    frames_until(&ctx, &mut app, "the run converging", |app| {
+        !app.run_monitoring.is_running()
+    });
+    let programs: Vec<String> = observations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| o.program.clone())
+        .collect();
+    assert_eq!(programs, ["decomposePar", "simpleFoam", "reconstructPar"]);
+    assert!(case_dir.join("processor0/101/U").is_file());
+    assert!(
+        case_dir.join("101").is_dir(),
+        "reconstructed at the case root"
+    );
+    assert_eq!(app.run_monitoring.status_text(), "Status: Converged — Cd");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-PAzJ5Rl (Given: force-coefficient output enabled on the wall patches) — completing
+/// Case Setup through S-03's Solve writes `forceCoeffs1` into the case's controlDict over the
+/// Wall patch, with magUInf = the inlet velocity and lRef/Aref = the reference fields.
+#[test]
+fn test_tor_04_pazj5rl_case_setup_solve_writes_force_coeffs_from_wizard_inputs() {
+    use case_writer::wizard_state::PatchRole;
+    let dir = unique_dir("s03-force-coeffs");
+    let case_dir = dir.join("case");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Coeff Study", crate::project::Units::Meters);
+    meshing::case_writer::write_case(
+        &case_dir,
+        &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+        &geometry::domain::DomainBox {
+            upstream_chords: 2.0,
+            downstream_chords: 4.0,
+        },
+        &[],
+        &geometry::patch::PatchSet::default(),
+        [-1.0, 0.5, 0.5],
+        &meshing::case_writer::MeshSettings::default(),
+    )
+    .unwrap();
+    app.mesh.case_dir = case_dir.clone();
+    app.mesh.override_recorded = true; // the Case Setup tab is unlocked
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[
+                MeshPatch {
+                    name: "wing".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "domain".to_string(),
+                    patch_type: Some("patch".to_string()),
+                },
+            ],
+        );
+        let w = &mut app.case_setup.wizard;
+        w.patch_roles[0].role = Some(PatchRole::Wall);
+        w.patch_roles[1].role = Some(PatchRole::Freestream);
+        w.inlet_velocity_text = "25".to_string();
+        w.turbulence_intensity_text = "5".to_string();
+        w.turbulence_length_scale_text = "0.01".to_string();
+        w.reference_length_text = "0.3".to_string();
+        w.reference_area_text = "0.12".to_string();
+        app.case_setup.step_index = 3;
+    });
+    app.active_tab = 2;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    let block = &control[control.find("    forceCoeffs1\n").expect("forceCoeffs1")..];
+    let block = &block[..block.find("\n    }\n").unwrap()];
+    for line in [
+        "type            forceCoeffs;",
+        "patches         (wing);",
+        "magUInf         25;",
+        "lRef            0.3;",
+        "Aref            0.12;",
+    ] {
+        assert!(block.contains(line), "{line} not in {block}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-04-PAzJ5Rl — Given a validated case with force-coefficient output enabled, When the
+/// user clicks "Run" on S-04, Then the force-coefficient plot shows its empty-state text until
+/// the first row is written, then adds a Cl, a Cd and a Cm point in the very frame that reads
+/// each iteration's row (frames come at most 100 ms apart while running — within 1 second),
+/// And when the run ends the last plotted Cl/Cd/Cm equal the last row of the forceCoeffs file
+/// (parsed here independently).
+#[test]
+fn test_tor_04_pazj5rl_force_coefficient_plot_grows_per_iteration_and_ends_on_last_row() {
+    let (dir, _, case_dir, mut app, ctx) = s04_app("s04-force-coeffs");
+    let post = case_dir.join("postProcessing/forceCoeffs1/0");
+    std::fs::create_dir_all(&post).unwrap();
+    let file = post.join("forceCoeffs.dat");
+    std::fs::write(&file, "# Time Cm Cd Cl\n").unwrap();
+    let solver = StubBackend::new()
+        .with_output_per_poll(vec![
+            iteration_lines(1, 0.5, 0.6),
+            iteration_lines(2, 0.4, 0.5),
+            iteration_lines(3, 0.3, 0.4),
+            iteration_lines(4, 0.2, 0.3),
+            Vec::new(),
+        ])
+        .with_exit_code(0);
+    queue_stub_backends(&mut app, vec![solver]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+
+    // Iteration 1's residuals arrive before its forceCoeffs row: the plot's empty state.
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, FORCE_COEFFS_EMPTY_TEXT),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(app.run_monitoring.force_coeff_samples().is_empty());
+
+    let mut rows = String::from("# Time Cm Cd Cl\n");
+    for i in 1..=3u32 {
+        rows.push_str(&format!(
+            "{i} {} {} {}\n",
+            0.01 * i as f64,
+            0.3 - 0.01 * i as f64,
+            0.5 + 0.02 * i as f64
+        ));
+        std::fs::write(&file, &rows).unwrap();
+        let output = frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.run_monitoring.force_coeff_samples().len(), i as usize);
+        assert!(!painted(&output, FORCE_COEFFS_EMPTY_TEXT));
+        if i >= 2 {
+            // (A one-point line is drawn as no path.) The residual lines hold i + 1 points by
+            // now, so the lines of exactly i points are the force coefficients.
+            let lines_of_i = path_point_counts(&output)
+                .into_iter()
+                .filter(|n| *n == i as usize)
+                .count();
+            assert!(lines_of_i >= 3, "Cl, Cd and Cm each plot {i} points");
+        }
+        assert!(repaint_delay(&output) <= Duration::from_millis(100));
+    }
+    frames_until(&ctx, &mut app, "the run ending", |app| {
+        !app.run_monitoring.is_running()
+    });
+
+    let last_row: Vec<f64> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .rfind(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .unwrap()
+        .split_whitespace()
+        .map(|v| v.parse::<f64>().unwrap())
+        .collect();
+    let last = *app.run_monitoring.force_coeff_samples().last().unwrap();
+    assert_eq!(
+        (last.iteration as f64, last.cm, last.cd, last.cl),
+        (last_row[0], last_row[1], last_row[2], last_row[3])
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -79,9 +79,79 @@ pub fn insert_or_append_functions_entry(existing: String, entry: &str) -> String
     }
 }
 
+/// Removes the function-object entry `name` (a line holding only `name`, then its `{ ... }`
+/// block) from `text`, if present — so a re-written entry replaces, never duplicates, an
+/// earlier one.
+pub fn remove_functions_entry(text: &str, name: &str) -> String {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == name {
+            let after = offset + line.len();
+            let rest = &text[after..];
+            let Some(open_rel) = rest.find('{') else {
+                break;
+            };
+            if !rest[..open_rel].trim().is_empty() {
+                break;
+            }
+            let bytes = text.as_bytes();
+            let mut depth = 0i32;
+            let mut i = after + open_rel;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let mut end = (i + 1).min(text.len());
+            if text[end..].starts_with('\n') {
+                end += 1;
+            }
+            return format!("{}{}", &text[..offset], &text[end..]);
+        }
+        offset += line.len();
+    }
+    text.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_remove_functions_entry_removes_only_that_entry() {
+        let text = "functions
+{
+    a
+    {
+        x { y 1; }
+    }
+    b
+    {
+        type z;
+    }
+}
+";
+        assert_eq!(
+            remove_functions_entry(text, "a"),
+            "functions
+{
+    b
+    {
+        type z;
+    }
+}
+"
+        );
+        assert_eq!(remove_functions_entry(text, "c"), text);
+    }
 
     #[test]
     fn test_find_functions_block_close_is_none_when_absent() {

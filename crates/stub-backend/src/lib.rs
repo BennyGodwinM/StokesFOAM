@@ -4,8 +4,9 @@
 pub mod fixtures;
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wsl2_bridge::{Backend, BackendError};
 
 /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: configurable canned behavior so a fast test can prove the
@@ -56,6 +57,37 @@ pub struct StubBackend {
     /// exited (`try_wait` returns `Some`) or is cancelled — the stand-in for "the solver process
     /// is alive", shared so a test can watch it after the backend is boxed into a session.
     running: Arc<AtomicBool>,
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: what the case directory looked like as each program
+    /// started — shared, so a test can read it after the backend has been boxed into a run.
+    observations: Arc<Mutex<Vec<StartObservation>>>,
+    /// TOR-02-beIdTso / TOR-02-u3UOhXx: a `snappyHexMesh` run with no output of its own prints
+    /// `fixtures::SNAPPY_PARALLEL_LAYERS` with its `nProcs` line set to the real `-np` count.
+    golden_snappy_log: bool,
+    /// TOR-04-vLvHbD1: a solver run that would otherwise keep iterating instead honours a
+    /// `stopAt writeNow;` written into its `system/controlDict`: it writes this time directory
+    /// (under each `processorN` for a `-parallel` run, else at the case root) and exits 0 — what
+    /// a real solver does when it re-reads a modified controlDict.
+    write_now_final_time: Option<String>,
+    /// The `-case` directory and `-parallel` flag of the run in flight.
+    current_case_dir: Option<PathBuf>,
+    current_parallel: bool,
+    /// The OpenFOAM program actually running (the wrapped one for `mpirun`).
+    current_program: String,
+}
+
+/// The state of the case directory at the moment a program started (TOR-02-beIdTso /
+/// TOR-04-RGQuJRC: "decomposed before … starts", "reconstructed before …").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartObservation {
+    /// The OpenFOAM program actually run (the wrapped one for `mpirun`).
+    pub program: String,
+    /// The launched program and its arguments, exactly as passed to `start`.
+    pub launched: String,
+    pub args: Vec<String>,
+    /// How many `processorN` directories the case directory held.
+    pub processor_dirs: usize,
+    /// Whether `constant/polyMesh` existed at the case root.
+    pub case_root_poly_mesh: bool,
 }
 
 /// What a stub run does once its configured output (or delay) is used up.
@@ -86,6 +118,12 @@ impl StubBackend {
             after_output: AfterOutput::Exit,
             distribution: String::new(),
             running: Arc::new(AtomicBool::new(false)),
+            observations: Arc::new(Mutex::new(Vec::new())),
+            golden_snappy_log: false,
+            write_now_final_time: None,
+            current_case_dir: None,
+            current_parallel: false,
+            current_program: String::new(),
         }
     }
 
@@ -102,6 +140,24 @@ impl StubBackend {
     pub fn with_unreachable_after_output(mut self) -> Self {
         self.after_output = AfterOutput::BecomeUnreachable;
         self
+    }
+
+    /// TOR-02-beIdTso / TOR-02-u3UOhXx: see the `golden_snappy_log` field.
+    pub fn with_golden_snappy_log(mut self) -> Self {
+        self.golden_snappy_log = true;
+        self
+    }
+
+    /// TOR-04-vLvHbD1: see the `write_now_final_time` field. Implies the run keeps iterating
+    /// after its configured output until it is told to write and stop (or is cancelled).
+    pub fn with_write_now_final_time(mut self, time: impl Into<String>) -> Self {
+        self.write_now_final_time = Some(time.into());
+        self
+    }
+
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: every program start's view of the case directory.
+    pub fn observations(&self) -> Arc<Mutex<Vec<StartObservation>>> {
+        Arc::clone(&self.observations)
     }
 
     /// TOR-04-J9U9MFT: whether the current run's (simulated) solver process is alive.
@@ -185,6 +241,53 @@ impl StubBackend {
     }
 }
 
+impl StubBackend {
+    /// TOR-04-vLvHbD1: when configured, and the case's `system/controlDict` now says `stopAt
+    /// writeNow;`, writes the final time directory (per processor for a parallel run) and
+    /// reports `true` — the run then exits 0.
+    fn honour_write_now(&mut self) -> bool {
+        let (Some(time), Some(case_dir)) = (&self.write_now_final_time, &self.current_case_dir)
+        else {
+            return false;
+        };
+        let asked = std::fs::read_to_string(case_dir.join("system/controlDict"))
+            .map(|text| {
+                text.lines().any(|l| {
+                    let l = l.trim();
+                    l.starts_with("stopAt") && l.contains("writeNow")
+                })
+            })
+            .unwrap_or(false);
+        if !asked {
+            return false;
+        }
+        let roots: Vec<PathBuf> = if self.current_parallel {
+            std::fs::read_dir(case_dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_dir()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("processor"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            vec![case_dir.clone()]
+        };
+        for root in roots {
+            let dir = root.join(time);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("U"), "// final write\n");
+        }
+        true
+    }
+}
+
 /// Extracts the directory following a `-case` argument, if present. A `/mnt/<drive>/...` path
 /// (what the real runners pass, see `wsl2_bridge::windows_to_wsl_path`) is mapped back to the
 /// Windows folder WSL2's automount exposes it as, so the stub touches the same files a real
@@ -240,6 +343,38 @@ impl Backend for StubBackend {
         self.distribution = distribution.to_string();
         let effective = effective_program(program, args);
         let case_dir = case_dir_from_args(args);
+        if let Ok(mut observations) = self.observations.lock() {
+            let processor_dirs = case_dir
+                .as_ref()
+                .and_then(|d| std::fs::read_dir(d).ok())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .and_then(|n| n.strip_prefix("processor"))
+                                .is_some_and(|n| {
+                                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                                })
+                                && e.path().is_dir()
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            observations.push(StartObservation {
+                program: effective.clone(),
+                launched: program.to_string(),
+                args: args.to_vec(),
+                processor_dirs,
+                case_root_poly_mesh: case_dir
+                    .as_ref()
+                    .is_some_and(|d| d.join("constant/polyMesh").is_dir()),
+            });
+        }
+        self.current_case_dir = case_dir.clone();
+        self.current_parallel = args.iter().any(|a| a == "-parallel");
+        self.current_program = effective.clone();
         if let Some((core_count, marker)) = &self.simulate_decomposition {
             if let Some(case_dir) = &case_dir {
                 match program {
@@ -277,6 +412,23 @@ impl Backend for StubBackend {
             std::mem::take(&mut self.output)
         } else if effective == "checkMesh" {
             fixtures::lines(fixtures::CHECKMESH_PASS)
+        } else if effective == "snappyHexMesh" && self.golden_snappy_log {
+            let np = args
+                .iter()
+                .position(|a| a == "-np")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| "1".to_string());
+            fixtures::lines(fixtures::SNAPPY_PARALLEL_LAYERS)
+                .into_iter()
+                .map(|l| {
+                    if l.starts_with("nProcs :") {
+                        format!("nProcs : {np}")
+                    } else {
+                        l
+                    }
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -314,6 +466,14 @@ impl Backend for StubBackend {
         };
         if still_producing {
             return None;
+        }
+        // TOR-04-vLvHbD1: a solver run in write-now mode keeps iterating until asked to stop.
+        if self.write_now_final_time.is_some() && self.current_program.ends_with("Foam") {
+            if !self.honour_write_now() {
+                return None;
+            }
+            self.running.store(false, Ordering::SeqCst);
+            return Some(Ok(0));
         }
         let result = match self.after_output {
             AfterOutput::KeepRunning => return None,

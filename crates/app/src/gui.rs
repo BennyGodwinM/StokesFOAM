@@ -64,6 +64,19 @@ struct NativeMenu {
 /// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Undo are
 /// OS-handled and never need routing.
 fn build_native_menu() -> NativeMenu {
+    // Unit tests build and inspect native menus on parallel threads; the Win32 menu calls
+    // behind `muda` are not safe to interleave, so tests serialize every build and every
+    // inspection on one lock (see `tests::native_menu`).
+    #[cfg(test)]
+    let _guard = NATIVE_MENU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    build_native_menu_unlocked()
+}
+
+/// Serializes native-menu construction and inspection in unit tests.
+#[cfg(test)]
+pub(crate) static NATIVE_MENU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn build_native_menu_unlocked() -> NativeMenu {
     let menu = Menu::new();
 
     let file_menu = Submenu::new("File", true);
@@ -259,6 +272,11 @@ struct StokesFoamApp {
     /// Makes the backend each solver run is driven through — the real WSL2 bridge; tests
     /// substitute the stub backend here and drive the very same screen code.
     solver_backend: SolverBackendFactory,
+    /// TOR-02-beIdTso: makes the backend each mesh run is driven through — the real WSL2
+    /// bridge; tests substitute the stub backend here and drive the very same screen code.
+    mesh_backend: SolverBackendFactory,
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: the project core count both screens last agreed on.
+    project_cores: crate::widgets::core_count::CoreCountField,
     /// Opens a run's solver log in the OS text viewer (Notepad); tests record the path instead.
     log_opener: LogOpener,
     /// Added to `Instant::now()` for every elapsed-time decision (S-04's Cancel-after-10-s);
@@ -427,11 +445,15 @@ impl StokesFoamApp {
             maximized: persisted.maximized,
             pending_restore: None,
             solver_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
+            mesh_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
+            project_cores: crate::widgets::core_count::CoreCountField::detect(),
             log_opener: Box::new(open_in_notepad),
             clock_offset: std::time::Duration::ZERO,
             post_processing_entered: false,
             report_save_dialog: Box::new(save_report_dialog),
         };
+        // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
+        app.set_detected_physical_cores(crate::widgets::core_count::detected_physical_cores());
         app.last_fingerprint = app.fingerprint();
 
         if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
@@ -520,12 +542,35 @@ impl StokesFoamApp {
             case_setup: &mut self.case_setup,
             run: &mut self.run_monitoring,
         });
+        // One project core count: the restored value is the one both screens and the project show.
+        self.project_cores = self.mesh.cores.clone();
+        self.run_monitoring.cores = self.mesh.cores.clone();
     }
 
     /// TOR-08-DCa18VD: the live state every screen currently shows, as a single comparable,
     /// restorable snapshot.
     fn current_project_state(&self) -> ProjectState {
-        ProjectState::capture(self.screens())
+        let mut state = ProjectState::capture(self.screens());
+        // TOR-02-beIdTso / TOR-04-RGQuJRC: there is one project core count. An edit to either
+        // screen's field reaches the other only at the next frame's `sync_project_core_count`,
+        // so a snapshot taken in between (autosave, undo, save) resolves it the same way here
+        // rather than recording two different counts.
+        let shared = self.shared_core_count();
+        state.mesh.num_cores = shared;
+        state.run.num_cores = shared;
+        state
+    }
+
+    /// The value `sync_project_core_count` will give both screens: whichever screen's field
+    /// differs from the project count is the one the user just changed.
+    fn shared_core_count(&self) -> Option<u32> {
+        if self.mesh.cores != self.project_cores {
+            self.mesh.cores.value
+        } else if self.run_monitoring.cores != self.project_cores {
+            self.run_monitoring.cores.value
+        } else {
+            self.project_cores.value
+        }
     }
 
     fn fingerprint(&self) -> u64 {
@@ -564,6 +609,7 @@ impl StokesFoamApp {
     /// A frame with no edit costs one fingerprint, never a clone of the project.
     fn with_undo_snapshot(&mut self, render: impl FnOnce(&mut Self)) {
         render(self);
+        self.sync_project_core_count();
         let fingerprint = self.fingerprint();
         if fingerprint == self.last_fingerprint {
             return;
@@ -592,6 +638,7 @@ impl StokesFoamApp {
     }
 
     fn do_undo(&mut self) {
+        self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(previous) = self.undo.undo(current) {
             self.apply_state(&previous);
@@ -603,6 +650,7 @@ impl StokesFoamApp {
     }
 
     fn do_redo(&mut self) {
+        self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(next) = self.undo.redo(current) {
             self.apply_state(&next);
@@ -1041,6 +1089,7 @@ impl StokesFoamApp {
                 app.history_trust
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
             }
+            app.sync_project_core_count();
         });
         self.flush_case_history();
 
@@ -1392,6 +1441,11 @@ impl StokesFoamApp {
                         self.start_solver_run();
                     }
                 }
+                // The settings a failed start may name as the fix (e.g. the core count).
+                let settings_action = self.run_monitoring.render_run_settings(ui);
+                if settings_action.apply_convergence_clicked {
+                    self.run_monitoring.submit_convergence_criterion();
+                }
                 history_action = Some(self.run_monitoring.render_run_history(ui));
             }
             RunScreenState::Populated => {
@@ -1481,7 +1535,7 @@ impl StokesFoamApp {
             let (dir, name) = self.project_dir_and_name();
             self.history_trust.open(&dir, &name);
             // Epic KbcEj8T: the study meshes on as many cores as the Mesh Workspace is set to.
-            self.history_trust.convergence.num_cores = self.mesh.num_cores;
+            self.history_trust.convergence.num_cores = self.mesh.cores.value;
             // The trust regions are re-read on tab entry too, but never under a study still
             // running in the background — its live progress is in memory, not yet on disk.
             if !self.history_trust.convergence.is_running()
@@ -1658,10 +1712,31 @@ impl StokesFoamApp {
         // TOR-02-LHT4CV6: the material point set on the Geometry Workspace (S-01) is what the
         // Mesh Workspace (S-02) checks before meshing.
         self.mesh.material_point = self.geometry.material_point;
+        let backend = (self.mesh_backend)();
         self.mesh
-            .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, || {
-                Box::new(wsl2_bridge::Wsl2Bridge::new())
-            });
+            .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, move || backend);
+    }
+
+    /// TOR-02-beIdTso / TOR-04-RGQuJRC: one project core count — whichever screen's field the
+    /// user changed this frame becomes the value both show.
+    fn sync_project_core_count(&mut self) {
+        if self.mesh.cores != self.project_cores {
+            self.project_cores = self.mesh.cores.clone();
+            self.run_monitoring.cores = self.mesh.cores.clone();
+        } else if self.run_monitoring.cores != self.project_cores {
+            self.project_cores = self.run_monitoring.cores.clone();
+            self.mesh.cores = self.run_monitoring.cores.clone();
+        }
+    }
+
+    /// TOR-04-RGQuJRC: applies a physical-core detection result as the project core count's
+    /// default (physical − 1, or no value with the reason) — the same path the screens' own
+    /// defaults take (`CoreCountField::from_detection`); tests inject a machine's count here.
+    pub fn set_detected_physical_cores(&mut self, detected: Result<u32, String>) {
+        let field = crate::widgets::core_count::CoreCountField::from_detection(detected);
+        self.mesh.cores = field.clone();
+        self.run_monitoring.cores = field.clone();
+        self.project_cores = field;
     }
 
     /// The directory and name the project's own files (change history, run history) are
