@@ -13,6 +13,9 @@
 > results-depth corrections; decisions 75–91 were added with Epic KbcEj8T's refresh (75–83 restate
 > the cWg5k62/QS1WSmb choices from that refresh, 84–91 are KbcEj8T's own). Run
 > `/peak-workflow:refresh-docs` after completing further epics to consolidate new decisions.
+> The QS1WSmb wrapup refresh adds decisions 92–95 (derived-field timing, forces settings and units,
+> the Force Breakdown layout, total-pressure units), records the origin-fixed moment centre (decision 56),
+> and removes two stale Known Issues (the `prepare_study` UI-thread copy and the brute-force wrap).
 
 ---
 
@@ -728,7 +731,9 @@ published function-object documentation, not a live v2406 run, so the nightly va
 
 **Decision:** `case-writer` appends the `forces` function object (one block per Wall-role patch) and the `forceCoeffs`
 function object into one `functions {}` block via `case-writer::functions_block`. A second writer inserts into an existing block
-rather than adding a sibling. The forces moment centre is fixed at the origin.
+rather than adding a sibling. The forces moment centre is `dict_writer::MOMENT_CENTRE`, the origin, and the
+same constant is written as `CofR` in both the `forces` and `forceCoeffs1` blocks. The Review step and the
+Force Breakdown header show it; no control changes it (see Known Issues).
 
 **Rationale:** OpenFOAM does not merge two sibling `functions {}` blocks. Two epics (QS1WSmb and cWg5k62) both write this file, so
 the merge rule makes them mergeable in either order. The moment centre is a parameter, so a later epic can expose it as a control
@@ -941,8 +946,8 @@ deviation.
 
 **Rationale:** Because every emitted vertex is bounded by the resolution, the result is structurally
 closed (zero open-edge loops) for any occupancy pattern. The bound is provable, while a tight fit is
-not. TOR-01-gjbVCHn and TOR-01-15Ha9W0 require the bound, not a tight fit. The construction is brute
-force, so very dense imports would need a spatial index (see Known Issues) (`crates/geometry/src/wrap.rs`).
+not. TOR-01-gjbVCHn and TOR-01-15Ha9W0 require the bound, not a tight fit. Distance queries use a uniform-grid triangle index (`TriangleIndex`), so each band query visits only nearby
+grid cells, and the wrap runs on a background thread (decision 74) (`crates/geometry/src/wrap.rs`).
 
 ## 76. The Parallel Path Is Added Beside the Serial Path, Not in Place of It
 
@@ -1064,7 +1069,8 @@ overstate confidence (`crates/numerical-trust/src/study.rs`).
 blockMesh background cell counts by `r` and `r²`, and omits `polyMesh`, `postProcessing`, processor
 directories, and non-zero time directories. snappyHexMesh refinement levels are relative to the
 background mesh, so scaling the background scales the whole mesh. Both refined meshes are then meshed
-again.
+again. The copy runs on a background thread: `submit_form` spawns `prepare_study_cancellable`, so the UI
+frame is not blocked and the study can be cancelled while it copies.
 
 **Rationale:** Refinement levels stay consistent across the three meshes without rewriting any
 refinement settings. Copying solver output would make a study depend on earlier runs
@@ -1118,6 +1124,55 @@ screen keeps one visible heading.
 the 1024x768 minimum window and could not be reached (UX Baseline layout floor). A second heading on
 the screen would break the navigation rule (decision 14).
 
+## 92. Derived Fields Are Computed Once per Load, and a Gradient Is Never Silently Zero
+
+**Decision:** `post_processing::derived_fields::compute_derived_fields` runs once on the background case loader
+(`case_loader::load_case`) and stores every derived field. `PostProcessing` never recomputes a field per frame.
+The S-05 screen keeps its view text in a `ViewCache`, rebuilt by `refresh_view` when an input changes (load,
+field colouring, cut plane, pick, field selection), not on each redraw. A gradient is never a guessed zero: a
+cell with no neighbour along an axis the mesh resolves is a `GradientError`. Only an axis with no neighbour link
+anywhere (`resolved_axes`, the empty direction of a one-cell-thick case) has a zero gradient by definition.
+Wall shear and y+ refuse a non-positive wall distance or `nu`.
+
+**Rationale:** A per-frame recomputation would break the responsiveness budget, and the cache keeps per-frame
+file I/O off the screen. A zero gradient on a resolved axis would give a plausible but wrong vorticity or
+Q-criterion, which is the silent fallback CLAUDE.md forbids (`crates/post-processing/src/derived_fields.rs`,
+`crates/app/src/screens/post_processing.rs`).
+
+## 93. Forces Settings Are Read Back From the Written Case, and Force Units Follow From p
+
+**Decision:** `forces_reader::read_forces_settings` reads `CofR` and `rhoInf` from each `<patch>_forces` block in
+`system/controlDict`. `read_force_breakdown` reads each wall patch's force rows once per load (and again only on
+Reload Results). `ForceUnits` is chosen from `p`'s dimensions and `rhoInf`: a kinematic `p` with `rhoInf = 1`
+gives "per unit density" (m⁴/s², m⁵/s²); a kinematic `p` with another `rhoInf` gives newtons scaled by that
+density; a `p` in Pa gives newtons. A kinematic `p` with no `rho rhoInf;` entry, or a `p` in any other unit, is
+a named error rather than a guessed unit.
+
+**Rationale:** The table header and units note must describe what the solver actually wrote, not an assumed
+setting. Reading `CofR` and `rhoInf` from the case, and refusing an unrecognised value, follows CLAUDE.md's rule
+against silent defaults for physical parameters (`crates/post-processing/src/forces_reader.rs`).
+
+## 94. The Force Breakdown Is a Collapsible Long Table, Not a Summary Card
+
+**Decision:** The Force Breakdown is a collapsible section, closed by default. Its table has the columns Patch,
+Quantity (Force or Moment), Part (Pressure, Viscous, Total), and x, y, z. It sits in one horizontal scroll area,
+with a group of rows per wall patch and a Total group. The section header states the moment centre and the
+units note. Empty and error states are explicit text, and the error state offers Reload Results.
+
+**Rationale:** One value per cell in a long table stays readable at the 1024×768 minimum. The horizontal scroll
+area keeps very long patch names from clipping, and collapsing the section keeps the Populated state compact
+while the user works on the fields (`crates/app/src/screens/post_processing.rs`, `render_force_breakdown`).
+
+## 95. Total Pressure Is Refused for a Non-Kinematic p
+
+**Decision:** Total pressure (`p + ½|U|²`) is computed only when `p` is kinematic (`[0 2 -2 0 0 0 0]`). For any
+other unit of `p`, the field shows a named "unavailable" message that gives the unit found and the kinematic unit
+expected. No value is converted.
+
+**Rationale:** Adding a dynamic head to a pressure in another unit would produce a number with mixed units.
+Refusing it, rather than converting, follows CLAUDE.md's no-silent-fallback rule
+(`crates/post-processing/src/derived_fields.rs`, `total_pressure` and its "unavailable" message).
+
 ---
 
 ## Known Issues and Deferred Work
@@ -1154,6 +1209,9 @@ the screen would break the navigation rule (decision 14).
 - **`forceCoeffs1` reference inputs are the user's:** `lRef` is prefilled from the chord bounding-box X-extent
   (decision 20) and `Aref` has no default, so the coefficients are only as meaningful as those inputs. No real run
   has confirmed the coefficient values (decision 72).
+- **The moment centre has no control:** `dict_writer::MOMENT_CENTRE` is a constant at the origin (decision 56).
+  The forces and `forceCoeffs1` blocks both use it, and the Review step and the Force Breakdown header show it.
+  Nothing in the UI changes it, so moments about another point need a later epic.
 - **The 3D viewport has no depth testing:** the paint callback draws into `egui`'s own shared,
   color-only render pass, which has no depth attachment to give a depth-testing pipeline. A
   concave or self-occluding mesh may show triangles in submission order rather than true
@@ -1215,9 +1273,6 @@ the screen would break the navigation rule (decision 14).
 - **Cell centers and field values are not cached between loads:** every `open` (a Converged event, a tab visit once a run exists, or Retry) re-reads and re-parses the polyMesh and field files on the background loader. That is fine at this epic's test scale; a real 842,000-cell case's load time is a later performance concern no TOR raises.
 - **The point value uses the nearest-centred cell, not a true point-in-cell test:** it is exact for the hex meshes StokesFOAM produces; other cell shapes are not validated.
 - **The coloured boundary is checked by triangle count and colours in tests:** the rendered picture itself needs a manual `cargo run` look.
-- **Wrap is brute force:** `geometry::wrap` tests every grid corner against every original triangle.
-  This is fine for the sizes the Epic cWg5k62 TORs exercise, but a very large or dense import needs
-  a spatial index first.
 - **Parallel meshing and solving are unverified against a real solver:** the `decomposePar` →
   parallel `snappyHexMesh` → `reconstructParMesh` sequence, the `RunSession` stage machine, and the
   y-plus estimate (`Cf = 0.026 Re^(-1/7)`) are documented engineering estimates. Confirmation belongs
@@ -1232,9 +1287,6 @@ the screen would break the navigation rule (decision 14).
   and `rescale_block_mesh_cells` also refines the one-cell empty direction. A 2D case such as
   pitzDaily would get wrong refinement ratios and a two-cell-thick refined mesh. The fix needs a
   design decision: detect the empty direction, refine only the others, and derive `d` from the mesh.
-- **`prepare_study` copies on the UI thread:** `submit_form` copies the whole case, including
-  `polyMesh`, synchronously. A large mesh may freeze frames with no progress shown (Progress
-  feedback and Responsiveness budget). This has not been measured.
 - **A failed save at study start is ignored:** `submit_form` calls `let _ = self.store.save(…)`. The
   end-of-study save does report its errors.
 - **The credibility mesh-convergence item is not tied to the run's mesh revision:** it takes the
