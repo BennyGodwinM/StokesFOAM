@@ -1,7 +1,7 @@
 # Epic notBBDU: Change History & Rollback
 
 **Phase:** 3 — Reliability & Trust
-**Status:** Implemented — 2026-11-17
+**Status:** Complete — 2026-11-18
 **Dependencies:** Epic OD4mavv (Case Setup Wizard — needs field-level edits worth recording)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-12
