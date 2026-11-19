@@ -5,7 +5,7 @@
 > made the case writer a complete steady RANS case (decisions 31–33, 59–61). Epic YptOlU9's wrapup corrections
 > are reflected in decisions 16, 35, and 36 and the Known Issues list (sweep parameters applied, case path
 > translated, failure classification, one per-project Run History file). Earlier epics: REIorbV (Mesh
-> Generation), notBBDU (Change History), jNF7Dy7, l44GpCB, 5SBgt9C, and mVeMcNZ.
+> Generation), notBBDU (Change History), jNF7Dy7 (Post-Processing, including its wrapup decisions 42, 43, 65–69), l44GpCB, 5SBgt9C, and mVeMcNZ.
 > Decisions are drawn from the CLAUDE.md baseline, session handoffs, and the as-built source. Run
 > `/peak-workflow:refresh-docs` after completing further epics to consolidate new decisions.
 
@@ -535,7 +535,7 @@ disclaimer.
 ## 41. The Cut Plane Is Axis-Aligned, and Drawn as a 2D Overlay, Not a 3D-Rendered Quad
 
 **Decision:** `cut_plane::CutPlane` is `{ axis: X|Y|Z, offset: f64 }`, not an arbitrary 3-point
-plane; `PostProcessing::draw_viewport_overlay` paints it (and the picked point) with `egui`'s own
+plane; `PostProcessing::draw_viewport_overlay` paints it (and the picked point), projected through the viewport's own camera (`world_to_screen`), with `egui`'s own
 2D painter directly on `MeshViewport`'s existing rect — no second `wgpu` render pipeline.
 
 **Rationale:** No TOR or wireframe control names plane orientation — the wireframe's "Add Cut
@@ -551,27 +551,19 @@ new `ui_with_response` (which senses clicks) is a sibling, not a replacement.
 
 **Decision:** A viewport click unprojects to a world-space ray
 (`OrbitCamera::screen_to_ray`, via the inverse view-projection matrix) and intersects it with the
-analytic cut plane in closed form (`cut_plane::ray_plane_intersection`); the resulting point is
-matched to the nearest real cell center by a linear scan (`cut_plane::nearest_cell`).
+analytic cut plane in closed form (`cut_plane::ray_plane_intersection`); the resulting point's
+field values are reconstructed from the nearest-centred cell (`cut_plane::nearest_cell`, a linear scan) plus its gradient times the offset (`derived_fields::reconstruct_scalar_at`).
 
 **Rationale:** Since the plane is axis-aligned and known analytically, this needs no BVH or
 triangle raycasting against the mesh — a closed-form intersection is exact and trivial to test.
 The nearest-cell lookup is intentionally unaccelerated; this epic's test meshes are tiny, and a
 real large mesh's lookup performance is a later concern no TOR raises.
 
-## 43. "A Run Has Happened Here" Is a File-System Proxy, Not an In-App Flag
+## 43. The Empty State Follows the Latest Run History Record, Not the Disk Alone
 
-**Decision:** `PostProcessing::maybe_open` treats "some time directory beyond `0` exists" as the
-signal to attempt a real `open` (rather than showing the Empty state) — it never checks
-`RunSession`/`RunHistory` or any other in-app state.
+**Decision:** `PostProcessing::maybe_open` reads the case's latest Run History record (`RunSignal::from_history`). A Running, Failed, or Stopped record keeps the Empty state, which links back to Run & Monitoring. Only when no record exists for the case (a case built outside the application) does the on-disk time directory decide, and then only as a proxy for "a run has happened here". The check is re-evaluated when the history changes or the tab is entered, not every frame.
 
-**Rationale:** TOR-05-jOrfkkV requires reading a case the application never ran at all, so
-Post-Processing's Empty-vs-Populated decision can't depend on in-app run metadata either — it
-has to be answerable from the case directory alone. This is a practical approximation of "has a
-run converged" (it doesn't distinguish a converged run from one still running or one that
-failed), but TOR-05-NdYX1ws's own Error state already covers "exists but not yet readable", and
-no TOR requires the Empty/Populated boundary to track convergence specifically rather than "any
-run at all".
+**Rationale:** The Empty state should answer what the user needs to know: did the run they started finish, or is it still going or failed? The Run History record answers that exactly, so a Failed or Stopped run never opens Post-Processing as if it had converged. The disk-only fallback keeps TOR-05-jOrfkkV working for a case StokesFOAM did not start, since it has no record. The earlier file-existence rule could not tell these apart (wrapup of jNF7Dy7, TOR-05-QgkX7gX).
 
 ## 44. Change History Is Append-Only End to End; Suppression Is Derived, Never a Stored Flag
 
@@ -745,7 +737,7 @@ wall-based fields and forces.
 
 **Decision:** `post_processing::forces_reader::read_patch_forces` tries OpenFOAM 11's nested-parens `forces.dat` first, then v2406's
 flat `force.dat`/`moment.dat`. A patch with no output in either layout shows a named message naming both expected paths.
-`load_poly_mesh` validates owner/faces counts, vertex indices, and each boundary patch's face range (with `checked_add`) before anything
+`load_poly_mesh` validates owner/faces counts, vertex indices, that every point is finite (NaN and infinity are rejected), and each boundary patch's face range (with `checked_add`) before anything
 is built from them, returning `PostProcessingError::Incomplete`.
 
 **Rationale:** An unreadable forces file should be reported, not dropped, so the Force Breakdown table never silently omits a patch. A
@@ -834,6 +826,36 @@ in the Suppress column, and `rebuild_full` skips them. `ChangeEntry::is_suppress
 log without it changes no case value. Suppressing a meta entry would have no defined replay effect. Keeping
 the rows visible, but not actionable, preserves the audit trail.
 
+## 65. Case Loading Runs Off the UI Thread, Can Be Cancelled, and Names Each Failure
+
+**Decision:** `post_processing::case_loader::load_case` reads the mesh, the result fields, `nu`, and the solver name on a background thread, checking a shared cancel flag between steps. The Loading state shows progress from its first frame and offers Cancel once the load has taken 10 seconds (`CANCEL_AFTER`). Each failure has its own `CaseLoadError` variant and message: `DecomposedOnly` (only processor directories exist), `NoResults` (no results written yet), `MeshMissing`, `MeshUnreadable`, `Incomplete` (a missing `U` or `p`, or a damaged field file), and `Cancelled`.
+
+**Rationale:** Parsing a large polyMesh and its fields on the UI thread would break the 50 ms frame budget and leave Cancel unusable. Separate variants give the user a different next action for each case (reconstruct a parallel run, start a run, or restore a damaged mesh), which the error-message standard requires (TOR-05-NdYX1ws).
+
+## 66. Each Viewport Owns Its GPU Buffer, and Post-Processing Colours the Boundary by Field
+
+**Decision:** `MeshViewport` keeps its vertex buffer per viewport (`vertex_buffers`, keyed by viewport id). `set_colored_mesh` uploads the boundary surface with one colour per triangle, taken from the selected field through the `FIELD_COLORMAP` theme tokens. The Mesh Workspace and Post-Processing each hold their own `MeshViewport`.
+
+**Rationale:** A single shared buffer let one screen show the other's mesh. Per-viewport buffers keep each screen's case independent, and the colours come from theme tokens rather than literals, as the theme-token rule in `theme.rs` requires.
+
+## 67. Field Units and the Solver Come From the Case Files, Never From a Default
+
+**Decision:** Each field's unit label comes from its own `dimensions [...]` entry. A field file without one is labelled `UNITS_UNKNOWN`, shown by name rather than guessed. The solver name is read from the `application` entry in `system/controlDict`; if that entry is unreadable, the error is kept and shown, not replaced by a default. The report states "no point picked" when no point was chosen, rather than reporting a value at the origin.
+
+**Rationale:** CLAUDE.md forbids silent defaults for physical parameters. The first Post-Processing version hard-coded `simpleFoam` in the report and reported a pick at (0, 0, 0) when none had been made. Both were wrong for a report meant to describe the run that actually happened (wrapup of jNF7Dy7, TOR-05-7Bqk6Wh).
+
+## 68. Disabled Workflow-Bar Tabs Are Drawn as Labels
+
+**Decision:** A workflow-bar tab whose gate is closed (`StokesFoamApp::tab_enabled` is false) is drawn with `ui.add_enabled(false, egui::Label)`, not as a disabled button. Open tabs stay ordinary buttons.
+
+**Rationale:** In egui 0.28 a disabled button briefly took Tab focus and then dropped it, so Tab jumped back to the first tab and Post-Processing could not be reached by keyboard. A label is not in the focus order, so Tab moves straight to the next enabled tab (wrapup of jNF7Dy7, the UX Baseline keyboard rule).
+
+## 69. RunRecord Carries the Converged Iteration
+
+**Decision:** `RunRecord` gained an optional `final_iteration`, which Run & Monitoring sets from the last residual sample when a run ends. Older history files without the field still load, because the field defaults when absent.
+
+**Rationale:** Post-Processing needs to state the iteration at which the run converged, and the run's own record is the only place that value is kept. The field is optional so an existing `<project>.runs.json` is never rejected (wrapup of jNF7Dy7).
+
 ---
 
 ## Known Issues and Deferred Work
@@ -915,18 +937,8 @@ the rows visible, but not actionable, preserves the audit trail.
   GUI reads, via `history_file_for_project`). A sweep whose project cannot be found is refused with exit 2
   rather than written somewhere else. Each record keeps its own case folder, and a run's log is opened only
   from inside that case folder.
-- **The cut plane's screen position doesn't track the 3D camera:** `PostProcessing::draw_viewport_overlay`
-  draws a fixed horizontal strip across the viewport rect regardless of camera orbit/zoom, and
-  the picked-point marker is drawn at the screen position that was actually clicked rather than
-  being re-projected from the 3D point every frame — so orbiting the camera after picking a point
-  leaves the marker visually behind. No TOR checks the overlay's on-screen position after a
-  camera move, only the point readout's *value* (decision 41/42), which stays correct.
-- **`PostProcessing::maybe_open`'s "a run has happened here" signal is file-existence only**
-  (decision 43) — opening Post-Processing against a case directory where someone else manually
-  created a numbered folder with no real OpenFOAM content would attempt a real (and
-  appropriately failing) `open`, not stay on the Empty state. This is an edge case no TOR
-  exercises.
-- **Cell centers and field values are not cached between frames:** `PostProcessing::open`
-  re-reads and re-parses the whole polyMesh and field files on every call (Converged event,
-  manual tab visit once a run exists, or Retry) — fine at this epic's test scale; a real
-  842,000-cell case's load time is a later performance concern no TOR raises.
+- **The disk fallback for a case with no Run History record is file-existence only** (decision 43): such a case is judged by any numbered time directory, so a folder with no OpenFOAM content makes a real `open` attempt, which fails with a named error rather than staying Empty. No TOR exercises this.
+- **Cell centers and field values are not cached between loads:** every `open` (a Converged event, a tab visit once a run exists, or Retry) re-reads and re-parses the polyMesh and field files on the background loader. That is fine at this epic's test scale; a real 842,000-cell case's load time is a later performance concern no TOR raises.
+- **The point value uses the nearest-centred cell, not a true point-in-cell test:** it is exact for the hex meshes StokesFOAM produces; other cell shapes are not validated.
+- **The report has no credibility-record line:** nothing stores credibility data yet; that is Epic KbcEj8T's surface.
+- **The coloured boundary is checked by triangle count and colours in tests:** the rendered picture itself needs a manual `cargo run` look.
