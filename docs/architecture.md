@@ -2,7 +2,8 @@
 
 > **Note:** Refreshed 2026-11-18 after Epic KbcEj8T (Numerical Trust) completed, on top of Epic
 > QS1WSmb (Results Depth — Derived Fields & Force Breakdown), Epic cWg5k62 (Geometry, Mesh & Run
-> Depth), Epic jNF7Dy7 (Post-Processing), Epic YptOlU9 (Run Control & Monitoring), Epic OD4mavv
+> Depth), and Epic OD4mavv's wrapup (which extended the case writer to a complete steady RANS case),
+> on top of Epic jNF7Dy7 (Post-Processing), Epic YptOlU9 (Run Control & Monitoring), Epic OD4mavv
 > (Case Setup Wizard), Epic l44GpCB (Reliability), Epic REIorbV (Mesh Generation & Quality Gate),
 > Epic 5SBgt9C (Geometry Import & Preparation), and Epic mVeMcNZ (Walking Skeleton). Epic notBBDU
 > (Change History) is also implemented. Sections that describe unbuilt epics are marked *(planned)*
@@ -34,10 +35,14 @@ and it shows a y+ first-layer-thickness calculator and a per-patch Layer Coverag
 mesh-quality check table parsed from real `checkMesh` output, highlights failed cells in the 3D
 viewport, offers a documented suggested fix, and gates the Case Setup workflow-bar tab behind every
 check passing or a justified override recorded in a change-history log. The Case Setup Wizard
-assigns a boundary-condition role to every imported patch, collects inlet velocity/turbulence
-values with inline validation, applies documented scheme defaults unless overridden, and writes a
-complete, solver-ready case (`fvSchemes`, `fvSolution`, `turbulenceProperties`, and the
-`0/{U,p,k,epsilon}` field files) with no manual dictionary edit required. The Run & Monitoring
+assigns a boundary-condition role (Inlet, Outlet, Wall, or Freestream) to every patch of the real
+mesh, collects inlet velocity and turbulence intensity with inline validation (neither has a
+default), prefills kinematic viscosity and turbulence length scale as visible, editable declared
+defaults, applies documented scheme and turbulence-model defaults unless overridden, and writes a
+complete steady incompressible RANS case for both OpenFOAM v2406 and OpenFOAM 11 with no manual
+dictionary edit required: both sets of property files, `fvSchemes`, `fvSolution` (solvers and
+relaxation for p, U, k, and epsilon or omega), `0/{U,p,k,nut}` plus `0/epsilon` or `0/omega`, and
+wall functions on Wall-role patches. The Run & Monitoring
 screen starts and stops `simpleFoam` over the existing WSL2 `Backend` trait, plots live per-field
 residuals and a live Cl/Cd/Cm force-coefficient plot, marks a run Converged once its residuals cross
 the written `fvSolution` criteria or a user-chosen monitored quantity (Cl, Cd, or Cm) settles within
@@ -74,7 +79,7 @@ which can be attached to the exported report (Epic KbcEj8T).
 | WSL2 bridge | Rust (`crates/wsl2-bridge`) | Built (start/poll/wait/cancel) | Drives OpenFOAM via `wsl.exe -d <dist> --exec bash -c <fixed script> …` with every user value passed as a separate argument; Windows→WSL path translation (`windows_to_wsl_path`); OpenFOAM environment sourced per program; default core count = physical cores − 1. Stub backend implements the same trait |
 | Geometry core | Rust (`crates/geometry`, no FFI) | Built (STL only) | STL parsing/writing (ASCII/binary, vertex welding), open-edge-loop watertight check, fan-triangulation repair, voxel-grid surface wrap (`wrap.rs`) for surfaces repair cannot close, patch naming, box-select, domain/refinement boxes, material-point check (`point_in_mesh`, `check_material_point`). STEP is not parsed |
 | Meshing core | Rust (`crates/meshing`, no FFI) | Built | Minimal OpenFOAM case-dict generation (`blockMeshDict`/`snappyHexMeshDict`), the `blockMesh` → `snappyHexMesh` → `checkMesh` runner (with optional decompose/reconstruct around a parallel `snappyHexMesh`), real `checkMesh`-output quality parsing, polyMesh-based failed-cell topology, layer-addition log parsing (Layer Coverage), y+ first-layer-thickness calculator, a documented suggested-fix rule table |
-| Case setup core | Rust (`crates/case-writer`, no FFI) | Built | Wizard state (solver family, per-patch boundary-condition role, inlet velocity/turbulence, scheme defaults) and validation; writes `fvSchemes`/`fvSolution`/`turbulenceProperties`/`0/{U,p,k,epsilon}` — never a partial case (validates first). Also writes `decomposeParDict`, the `forceCoeffs` function object, and the per-wall-patch `forces` function object into `system/controlDict`, merged into one `functions {}` block |
+| Case setup core | Rust (`crates/case-writer`, no FFI) | Built | Wizard state (solver family, per-patch role including Freestream, inlet velocity/turbulence intensity, declared viscosity and length-scale defaults, scheme and turbulence-model defaults) and validation; writes a complete steady incompressible RANS case for OpenFOAM v2406 and 11 (`transportProperties`/`physicalProperties`, `turbulenceProperties`/`momentumTransport`, `fvSchemes`, `fvSolution`, `0/{U,p,k,nut}` and `0/epsilon` or `0/omega`, wall functions) — never a partial case (validates first). Also writes `decomposeParDict`, the `forceCoeffs` function object, and the per-wall-patch `forces` function object into `system/controlDict`, merged into one `functions {}` block |
 | Run control core | Rust (`crates/run-control`, no FFI) | Built | `RunSession` drives `simpleFoam` over the existing `Backend` trait with no extra thread (`poll` is called once per UI frame); residual parsing/convergence, force-coefficient (Cl/Cd/Cm) parsing for both OpenFOAM layouts, a monitored-quantity convergence criterion, a Decomposing/Solving/Reconstructing stage machine used only when more than one core is requested, a `RunHistory` shared by interactive and headless runs (persisted via `project-store::atomic_write`), and the headless sweep executor (validates a TOML sweep script, generates case variants, runs them under a worker-pool concurrency limit) |
 | Numerical trust core | Rust (`crates/numerical-trust`, no FFI) | Built | Grid Convergence Index per Celik et al. (2008) with Fs = 1.25 and named errors (`gci.rs`); Pass/Fail verdict against a stated tolerance and the ±10 % asymptotic-range check (`verdict.rs`); three-mesh study preparation and queued runs (`study.rs`, `<project>.convergence.json`); four-item credibility record (`credibility.rs`, `<project>.credibility.json`); built-in validation reference library whose tolerances come only from the specification (`reference_library.rs`) |
 | Post-processing core | Rust (`crates/post-processing`, no FFI) | Built | Reads the real `constant/polyMesh/{points,faces,owner,neighbour,boundary}` and `<time>/{U,p,k,epsilon,nut…}` files OpenFOAM itself wrote (no app-specific metadata); validates mesh and boundary consistency at load; axis-aligned cut-plane ray intersection and nearest-cell lookup; derived fields (total pressure, vorticity, Q-criterion, wall shear stress, y+) via divided differences; reads `forces` output in both OpenFOAM 11 and v2406 layouts; plain-text report generation with an optional attached credibility section |
@@ -104,9 +109,12 @@ STL file." and a Retry action. Project files are written as `<name>.stokesfoam.j
 `<project-dir>/case/` — just what `blockMesh`, `snappyHexMesh`, and `checkMesh` need. `snappyHexMesh`
 then writes `constant/polyMesh/`, which `checkMesh -writeSets` and `crates/meshing/src/poly_topology.rs`
 read back to map failed checks to cells. `crates/case-writer` adds `system/fvSchemes`,
-`system/fvSolution`, `constant/turbulenceProperties`, `0/{U,p,k,epsilon}`, `system/decomposeParDict`
-(parallel runs), and the `forceCoeffs` and per-wall-patch `forces` function objects appended to
-`system/controlDict` inside one shared `functions {}` block.
+`system/fvSolution`, the viscosity and turbulence property files for both OpenFOAM versions
+(`constant/transportProperties` and `constant/physicalProperties`; `constant/turbulenceProperties` and
+`constant/momentumTransport`), `0/{U,p,k,nut}` plus `0/epsilon` or `0/omega`, `system/decomposeParDict`
+(parallel runs), the `application simpleFoam;` and `solver incompressibleFluid;` entries in
+`system/controlDict` (each version reads its own), and the `forceCoeffs` and per-wall-patch `forces`
+function objects appended to `system/controlDict` inside one shared `functions {}` block.
 
 Outputs read back from disk: `checkMesh` stdout (quality parser), `snappyHexMesh`'s layer-addition
 log (Layer Coverage), `<time>/` field files and `constant/polyMesh/` (Post-Processing),
@@ -195,7 +203,7 @@ Eleven workspace crates (`Cargo.toml` members):
 | `crates/change-history` (lib, pure Rust, no `app` dependency) | `ChangeEntry` (field/old value/new value/timestamp, plus `patch_created`/`patch_referenced` for dependency detection, `suppresses`/`resolves` for the two meta-entry kinds), `ChangeLog` (`load`/`record`/`rebuild_full`/`suppress`/`resolve_and_suppress`/`dependents_of`/`effective_patch_referenced`/`persist_from`), `diff`, `append_entry`/`now_rfc3339` |
 | `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `wrap.rs` (voxel-grid watertight surface wrap, `wrap_surface`, `point_to_mesh_distance`, `WrapReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`, `world_bounds`, `point_in_mesh` ray-cast parity, `point_in_box`, `check_material_point`) — state types are serde-serializable for `ProjectState` |
 | `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL — `controlDict`'s `endTime` is 1000, not 1, since the `simpleFoam` run reads it and `residualControl` stops it early on convergence), `runner.rs` (`run_mesh_sequence`/`run_mesh_sequence_with_progress`, `MeshStage` including `DecomposePar`/`ReconstructParMesh`, `MeshRunOutcome`, `FailureCause`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output` — reads real checkMesh output; zero parsed checks or an unreadable value is an error, never a pass; `parse_label_list` for `-writeSets` sets), `poly_topology.rs` (`PolyTopology::load` — polyMesh plus checkMesh sets → failed cells/faces, `failed_cells_for_check`), `suggested_fix.rs` (`suggest_fix`, `SuggestedFix` carrying a feature-refinement level change, `sharp_feature_edges`), `yplus.rs` (`YPlusInputs`, `first_layer_thickness_m`, `CF_FORMULA_STATEMENT`), `layer_coverage.rs` (`LayerCoverage`, `parse_layer_addition_log`) — `MeshRunOutcome`/`QualityCheck`/`MeshStage` are serde-serializable |
-| `crates/case-writer` (lib, pure Rust, depends on `geometry`) | `wizard_state.rs` (`SolverFamily`, `PatchRole`, `PatchAssignment`, `SchemeDefaults`, `WizardState`, `FieldError`), `dict_writer.rs` (`write_case` — validates first via `WizardState::all_errors`, writes `system/fvSchemes`/`system/fvSolution`/`constant/turbulenceProperties`/`0/{U,p,k,epsilon}` only on success; `decompose_par_dict_text`/`write_decompose_par_dict`; `ForceCoeffsConfig`/`append_force_coeffs_function_object`), `forces_function_object.rs` (`forces_function_object_text`, `append_forces_function_objects` — one block per Wall-role patch, appended to `controlDict`), `functions_block.rs` (the shared `functions {}` block merge used by both writers, so two additions never become two sibling blocks) |
+| `crates/case-writer` (lib, pure Rust, depends on `geometry`) | `wizard_state.rs` (`SolverFamily`, `PatchRole` = Inlet/Outlet/Wall/Freestream, `PatchAssignment`, `TurbulenceModel` = kEpsilon (default) or kOmegaSST, `SchemeDefaults`, `PhysicalInputs`, declared viscosity/length-scale defaults, `WizardState`, `FieldError`), `dict_writer.rs` (`write_case` — validates first via `WizardState::all_errors`, writes the complete RANS file set listed in §3 only on success; inflow k/epsilon/omega from intensity and length scale with C_mu = 0.09; `decompose_par_dict_text`/`write_decompose_par_dict`; `ForceCoeffsConfig`/`append_force_coeffs_function_object`), `forces_function_object.rs` (`forces_function_object_text`, `append_forces_function_objects` — one block per Wall-role patch, appended to `controlDict`), `functions_block.rs` (the shared `functions {}` block merge used by both writers, so two additions never become two sibling blocks) |
 | `crates/run-control` (lib, pure Rust, depends on `wsl2-bridge` and `project-store`) | `residual.rs` (`ResidualSample`, `ResidualAccumulator`, `is_converged` against the fixed `fvSolution` criteria), `force_coeffs.rs` (`ForceCoeffSample`, `ForceCoeffsFileFormat` detected from the file name and parsed for both layouts, `find_force_coeffs_file`, `MonitoredQuantity`), `convergence.rs` (`ConvergenceCriterion`, `spread_percent`, `is_converged` — asymptotic window/tolerance check), `session.rs` (`RunSession` — drives one `Backend` with no extra thread; `RunStatus`, `RunEvent`; Decomposing/Solving/Reconstructing stages only when `num_cores > 1`), `history.rs` (`RunRecord`, `RunSource`, `RunHistory` — `save`/`load` via `project_store::atomic_write`), `sweep.rs` (`SweepFile`/`parse_sweep_file` — TOML `[[combinations]]` rows; `generate_case_variants`; `run_sweep` — a worker-pool over a shared queue, one worker per concurrency slot, each running one `RunSession` to completion before pulling the next case) |
 | `crates/project-store` (lib, pure Rust, no `app` dependency) | `atomic_write.rs` (`atomic_write`, `save_json`/`load_json`), `autosave.rs` (`should_autosave`, rotating-segment `write_recovery_segment`/`recover`), `lock.rs` (`acquire_lock`/`release_lock`/`was_unclean_shutdown`), `undo.rs` (`UndoStack<T>`), `run_lock.rs` (`Run`, `RunLockedError`) — generic over the caller's own state type, so it has no dependency on `app` and no cycle |
 | `crates/wsl2-bridge` | `Backend` trait (`start`/`poll_output`/`try_wait`/`cancel`), `BackendError`, `Wsl2Bridge` (drives `wsl.exe` with piped output and a kept `Child` handle), `openfoam_exec_argv` (the argv-only `--exec bash -c` invocation), `windows_to_wsl_path` / `wsl_to_windows_path`, `contains_shell_metacharacters` (defense in depth for a path reaching argv), `DEFAULT_OPENFOAM_BASHRC`, `default_core_count_from` / `detected_default_core_count` (physical cores − 1) |
@@ -235,7 +243,7 @@ treats a user-visible failure as data, not a panic: every stage's output is chec
 unreadable checkMesh table is an error (never an all-pass), and the Mesh Check table shows each
 value exactly as checkMesh printed it against its limit. Failed-cell highlighting does not use
 checkMesh's volume-cell IDs as STL triangle indices. `poly_topology::PolyTopology::load` reads
-`constant/polyMesh` plus the `-writeSets` sets and maps each failed check to its cells and faces,
+`constant/polyMesh` plus the `-writeSets` sets, rejects any cell index at or above the face count, and maps each failed check to its cells and faces,
 and `MeshViewport::set_highlighted_cells` draws exactly those. With `num_cores == 1`, the path
 never leaves the single-process sequence, so earlier serial behavior is unchanged. Larger counts
 insert `decomposePar` → parallel `snappyHexMesh` → `reconstructParMesh` before `checkMesh`. The
@@ -274,7 +282,8 @@ Wall-role assignment. The Force Breakdown table lists each wall patch plus a Tot
 forces output is missing from both layouts shows a named message rather than a blank table. The cut plane
 is logically axis-aligned, and the picked point comes from ray–plane intersection against it
 (`OrbitCamera::screen_to_ray` → `cut_plane::ray_plane_intersection` → `cut_plane::nearest_cell`) — never
-mesh/triangle ray casting. The plane and the picked point are drawn as a 2D `egui` painter overlay on the
+mesh/triangle ray casting. `load_poly_mesh` likewise rejects any owner/neighbour cell index at or above
+the face count at load, before any derived field is computed. The plane and the picked point are drawn as a 2D `egui` painter overlay on the
 same `MeshViewport` rect Mesh Workspace uses (`PostProcessing::draw_viewport_overlay`), not a second `wgpu`
 render pipeline. `MeshWorkspace` and `PostProcessing` each get their own `MeshViewport` instance (`gui.rs`'s
 `viewport` and `post_viewport` fields).
@@ -384,8 +393,11 @@ Coverage row per wall patch is parsed from the snappyHexMesh layer-addition log.
 
 The Case Setup Wizard (S-03) is a four-step stepper (Patch Roles → Boundary Conditions →
 Numerics → Review) over `case_writer::wizard_state::WizardState`. Choosing the one real solver
-family in its Empty state seeds one `PatchAssignment` (role unset) per patch already assigned in
-the Geometry Workspace. `CaseSetupWizard::try_advance` mirrors the New Project dialog's
+family in its Empty state seeds one `PatchAssignment` (role unset) per patch read from the real
+`constant/polyMesh/boundary` (or, before meshing, the patches meshing will create: one Wall per
+Geometry Workspace patch plus blockMesh's `domain` patch), and prefills kinematic viscosity
+(air at 20 °C) and turbulence length scale (0.07 × chord, when a chord is known) as editable, labelled
+defaults. Inlet velocity and turbulence intensity are never prefilled. `CaseSetupWizard::try_advance` mirrors the New Project dialog's
 field-error-and-focus pattern: advancing past a step with a problem sets `step_error` and
 `needs_focus`, which the next render moves keyboard focus to rather than just leaving a message on
 screen. The Review step's "Solve" button is gated by `WizardState::all_errors().is_empty()` checked

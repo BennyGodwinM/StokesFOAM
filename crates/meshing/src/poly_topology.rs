@@ -71,6 +71,19 @@ impl PolyTopology {
         if self.faces.iter().flatten().any(|&p| p >= self.points.len()) {
             return Err("constant/polyMesh/faces names a point that does not exist".to_string());
         }
+        // A cell owns at least one face, so a cell index at or above the face count is corrupt;
+        // rejecting it keeps `n_cells` from overflowing or sizing buffers from hostile input.
+        if self
+            .owner
+            .iter()
+            .chain(self.neighbour.iter())
+            .any(|&cell| cell >= self.faces.len())
+        {
+            return Err(
+                "constant/polyMesh/owner or neighbour names a cell index larger than the mesh"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 
@@ -262,5 +275,17 @@ mod tests {
         let err = failed_cells_for_check(&dir, &topology, &check).unwrap_err();
         assert!(err.contains("highAspectRatioCells"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cell_index_beyond_the_face_count_is_rejected() {
+        let topology = PolyTopology {
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            faces: vec![vec![0, 1, 1, 0]],
+            owner: vec![usize::MAX],
+            neighbour: vec![],
+        };
+        let err = topology.validate().unwrap_err();
+        assert!(err.contains("cell index"), "{err}");
     }
 }

@@ -18,6 +18,12 @@ use std::path::Path;
 /// as a user setting once case setup needs finer control over mesh resolution.
 const BACKGROUND_CELLS_PER_AXIS: u32 = 20;
 
+/// The single outer patch `blockMeshDict` writes for all six faces of the background domain box
+/// (`type patch`). Every boundary-condition field file needs an entry for it (Case Setup Wizard,
+/// TOR-03-2PuprqL), so the wizard seeds it as a role row whenever no
+/// `constant/polyMesh/boundary` exists yet to read the real patch list from.
+pub const DOMAIN_PATCH_NAME: &str = "domain";
+
 /// A patch name becomes a bareword in `snappyHexMeshDict` (`refinementSurfaces { <name> { ... } }`)
 /// with no quoting — an unchecked name containing `{`, `}`, `;`, or a newline could inject
 /// arbitrary dict syntax into the generated file. Patch names are user input (typed into the
@@ -126,8 +132,9 @@ fn block_mesh_dict_text(
          vertices\n(\n    ({x_min} {y_min} {z_min})\n    ({x_max} {y_min} {z_min})\n    ({x_max} {y_max} {z_min})\n    ({x_min} {y_max} {z_min})\n    ({x_min} {y_min} {z_max})\n    ({x_max} {y_min} {z_max})\n    ({x_max} {y_max} {z_max})\n    ({x_min} {y_max} {z_max})\n);\n\n\
          blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({n} {n} {n}) simpleGrading (1 1 1)\n);\n\n\
          edges\n(\n);\n\n\
-         boundary\n(\n    domain\n    {{\n        type patch;\n        faces\n        (\n            (0 1 2 3)\n            (4 5 6 7)\n            (0 1 5 4)\n            (1 2 6 5)\n            (2 3 7 6)\n            (3 0 4 7)\n        );\n    }}\n);\n",
+         boundary\n(\n    {domain}\n    {{\n        type patch;\n        faces\n        (\n            (0 1 2 3)\n            (4 5 6 7)\n            (0 1 5 4)\n            (1 2 6 5)\n            (2 3 7 6)\n            (3 0 4 7)\n        );\n    }}\n);\n",
         header = foam_file_header("blockMeshDict"),
+        domain = DOMAIN_PATCH_NAME,
     )
 }
 

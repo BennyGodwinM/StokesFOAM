@@ -2,11 +2,12 @@
 
 > **Note:** Refreshed 2026-11-18 after Epic KbcEj8T (Numerical Trust) completed, on top of Epics
 > QS1WSmb (Results Depth — Derived Fields & Force Breakdown) and cWg5k62 (Geometry, Mesh & Run
-> Depth), and Epics REIorbV (Mesh Generation), notBBDU (Change History), jNF7Dy7, YptOlU9, OD4mavv,
-> l44GpCB, 5SBgt9C, and mVeMcNZ. Decisions are drawn from the CLAUDE.md baseline, session handoffs,
-> and the as-built source. Decisions 47–58 record the as-built meshing, parallel-run, and
-> results-depth corrections; decisions 59–75 were added with Epic KbcEj8T's refresh (59–67 restate
-> the cWg5k62/QS1WSmb choices from that refresh, 68–75 are KbcEj8T's own). Run
+> Depth), and after Epic OD4mavv's wrapup made the case writer a complete steady RANS case (decisions
+> 31–33, 59–61). Earlier epics: REIorbV (Mesh Generation), notBBDU (Change History), jNF7Dy7,
+> YptOlU9, l44GpCB, 5SBgt9C, and mVeMcNZ. Decisions are drawn from the CLAUDE.md baseline, session
+> handoffs, and the as-built source. Decisions 47–58 record the as-built meshing, parallel-run, and
+> results-depth corrections; decisions 62–78 were added with Epic KbcEj8T's refresh (62–70 restate
+> the cWg5k62/QS1WSmb choices from that refresh, 71–78 are KbcEj8T's own). Run
 > `/peak-workflow:refresh-docs` after completing further epics to consolidate new decisions.
 
 ---
@@ -384,11 +385,17 @@ Epic YptOlU9 attaches real content to this same `Run` type later.
 
 ## 31. Boundary Conditions Are Per-Patch Roles, Not a Generic Per-Patch Field Model
 
-**Decision:** Every imported patch gets one of `{Inlet, Outlet, Wall}`
+**Decision:** Every mesh patch gets one of `{Inlet, Outlet, Wall, Freestream}`
 (`case_writer::wizard_state::PatchRole`); only `Inlet` patches read the wizard's one global inlet
-velocity/turbulence-intensity field. TOR-03-uvQrkP0's "a case with one boundary patch missing a
-required field... naming the missing patch and field" is satisfied by treating the role itself as
-that per-patch required field, not by giving every patch its own numeric value.
+velocity/turbulence-intensity field. The patch list comes from the real `constant/polyMesh/boundary`.
+Constraint patch types (`empty`, `symmetry`, …) need no role, and a Wall role on a non-wall patch is
+rejected. TOR-03-uvQrkP0's "a case with one boundary patch missing a required field... naming the
+missing patch and field" is satisfied by treating the role itself as that per-patch required field,
+not by giving every patch its own numeric value.
+
+**Freestream (Epic OD4mavv wrapup):** blockMesh's single outer `domain` patch is both inflow and outflow,
+so it cannot honestly be Inlet or Outlet alone. The Freestream role writes `freestreamVelocity` and
+`freestreamPressure` for it (`dict_writer.rs`).
 
 **Rationale:** The wireframe (`S-03-case-setup-wizard.html`) shows only global Boundary Conditions
 fields (inlet velocity, turbulence intensity), not per-patch values; a full per-patch
@@ -403,23 +410,28 @@ selector is real UI (TOR-03-gpGbgWg needs it visible) offering exactly that one 
 second ("Transient incompressible") the wireframe shows only as wireframe content.
 `SchemeDefaults::default()` returns one fixed, named, documented set of simpleFoam-appropriate
 schemes (`kEpsilon` / `Gauss upwind` / `Gauss linear` / `Gauss linear corrected`), written
-whenever the user doesn't override them.
+whenever the user doesn't override them. The user can select `kOmegaSST` instead (`TurbulenceModel::ALL`),
+which writes `0/omega` and `omegaWallFunction` in place of `0/epsilon`.
 
 **Rationale:** No anchor TOR names a second solver family or a scheme-recommendation engine
 computed from the mesh/flow regime; TOR-03-IKDRVS2 only requires that *a* declared default gets
-written, not that it be computed.
+written, not that it be computed. The turbulence-model choice is the one scheme-level control a user
+is likely to change, so it is exposed rather than hidden behind the default.
 
 ## 33. Case Setup Has No Loading State and Writes Into the Existing Case Directory
 
 **Decision:** `case_setup_wizard.rs` has no background thread — `dict_writer::write_case` runs
-synchronously on the UI thread. It writes `system/fvSchemes`, `system/fvSolution`,
-`constant/turbulenceProperties`, and `0/{U,p,k,epsilon}` into the same `MeshWorkspace::case_dir`
-Epic REIorbV's `meshing::case_writer` already established, never a second case location.
+synchronously on the UI thread. It writes the complete RANS file set (`system/fvSchemes`,
+`system/fvSolution`, both OpenFOAM property-file sets, `constant/momentumTransport` and
+`constant/turbulenceProperties`, and `0/{U,p,k,nut}` plus `0/epsilon` or `0/omega`) into the same
+`MeshWorkspace::case_dir` Epic REIorbV's `meshing::case_writer` already established, never a second
+case location. It also adds `application simpleFoam;` and `solver incompressibleFluid;` to
+`system/controlDict` if missing, through `ensure_top_level_entry`, so each version reads its own.
 
 **Rationale:** The Screens table lists only empty/error/populated for S-03 (no Loading) — writing
-a handful of small OpenFOAM dict files is fast enough to do synchronously, unlike STL parsing or
+a few dozen small OpenFOAM dict files is fast enough to do synchronously, unlike STL parsing or
 a real solver run. `system/controlDict` and the mesh dicts already exist from Epic REIorbV;
-`crates/case-writer` does not rewrite them.
+`crates/case-writer` merges into `controlDict` rather than rewriting it.
 
 ## 34. `RunSession::poll` Is Called Once Per UI Frame, Never a Background Thread
 
@@ -730,7 +742,48 @@ partially written or malformed mesh must produce the screen's Error/Retry state,
 partial time-directory write, rather than a silently wrong derived field. Layout and format parsing are checked against hand-written
 fixtures; a real solver run is the validation gate's job.
 
-## 59. Surface Wrap Is a Voxel Grid, Watertight by Construction
+## 59. The Written Case Is a Complete Steady RANS Case for Both OpenFOAM Versions
+
+**Decision:** One written case runs unedited under OpenFOAM v2406 (ESI) and OpenFOAM 11 (Foundation).
+It carries both property-file sets: `transportProperties` and `turbulenceProperties` for v2406, and
+`physicalProperties` and `momentumTransport` for OpenFOAM 11. Each version ignores the other's files.
+`fvSolution` has solvers and relaxation for p, U, k, and epsilon or omega, plus a `SIMPLE {}` block for
+v2406 and a `PIMPLE {}` block for OpenFOAM 11. `fvSchemes` includes `div((nuEff*dev2(T(grad(U)))))`.
+The 0/ fields carry `0/nut`, `0/epsilon` or `0/omega` with their own dimensions, and wall functions
+(`nutkWallFunction`, `kqRWallFunction`, `epsilonWallFunction` / `omegaWallFunction`) on Wall-role patches.
+
+**Rationale:** The wrapup of Epic OD4mavv found that the first writer produced a case `simpleFoam` could not
+run: no k/epsilon solvers or relaxation, no `nut` field, no viscosity file, `epsilon` reusing k's value and
+dimensions, no `omega` for kOmegaSST, zeroGradient on walls, and the blockMesh `domain` patch missing from
+every field file (TOR-03-2PuprqL). The fix is per-file keyword tests for both turbulence models. Those tests
+check text, not a solver run, so a real run stays the nightly WSL2 gate's job.
+
+## 60. Viscosity and Length Scale Are Declared, Visible Defaults; Inlet Velocity and Intensity Are Not
+
+**Decision:** Kinematic viscosity defaults to air at 20 °C (ν = 1.5e-5 m²/s) and the turbulence length
+scale defaults to 0.07 × the geometry chord. Both appear in their field with a "Default: …" hint and are
+editable. Without a known chord, the length scale stays empty and required. Inlet velocity and turbulence
+intensity have no default. The earlier silent values (0.0 m/s velocity, 5 % intensity) were removed.
+The inflow k, epsilon, and omega follow from intensity and length scale: `k = 1.5 (U I)²`,
+`epsilon = C_mu^0.75 k^1.5 / L`, `omega = k^0.5 / (C_mu^0.25 L)`, with C_mu = 0.09.
+
+**Rationale:** CLAUDE.md forbids silent fallbacks for physical parameters. Declaring a default and showing it
+makes the value the user's, not the code's. TOR-03-IKDRVS2's Given sets only velocity and intensity, so
+the two prefills keep that path solvable. The owner chose this at wrapup over making both required fields.
+Air at 20 °C is from Çengel & Cimbala Table A-9, and the 0.07 × chord length scale is from Versteeg &
+Malalasekera §9.10 (both cited in `wizard_state.rs`).
+
+## 61. Known Limits of the Case Writer's Scope
+
+**Decision:** The written case covers steady incompressible RANS only (`SolverFamily` has one variant).
+Its patch handling covers Inlet, Outlet, Wall, and Freestream. Constraint patches (`empty`, `symmetry`, …)
+are written from their mesh type and need no role.
+
+**Rationale:** No anchor TOR asks for transient, compressible, or multiphase setup; those solver families are
+out of OD4mavv's scope. The role model is the minimum that makes every patch of a real blockMesh/snappyHexMesh
+case writable (decision 31).
+
+## 62. Surface Wrap Is a Voxel Grid, Watertight by Construction
 
 **Decision:** When `Repair` cannot close a surface, the Geometry Workspace's Wrap Surface panel
 replaces it with a voxel-grid wrap at the user's resolution. A grid cell is occupied only when all
@@ -743,7 +796,7 @@ closed (zero open-edge loops) for any occupancy pattern. The bound is provable, 
 not. TOR-01-gjbVCHn and TOR-01-15Ha9W0 require the bound, not a tight fit. The construction is brute
 force, so very dense imports would need a spatial index (see Known Issues) (`crates/geometry/src/wrap.rs`).
 
-## 60. The Parallel Path Is Added Beside the Serial Path, Not in Place of It
+## 63. The Parallel Path Is Added Beside the Serial Path, Not in Place of It
 
 **Decision:** `num_cores` of 1 never enters a decompose or reconstruct step, in either
 `meshing::runner::run_mesh_sequence` or `run_control::session::RunSession`. Only `num_cores > 1`
@@ -754,7 +807,7 @@ stages.
 unchanged means no tested behavior moved, and the parallel change is purely additive
 (`crates/meshing/src/runner.rs`, `crates/run-control/src/session.rs`).
 
-## 61. Monitored-Quantity Convergence Is Independent of the Residual Criterion
+## 64. Monitored-Quantity Convergence Is Independent of the Residual Criterion
 
 **Decision:** A run is Converged when a chosen quantity (Cl, Cd, or Cm) has a spread under
 `tolerance_percent` of its mean across the last `window` samples. This evaluator is separate from
@@ -765,7 +818,7 @@ checkpoint step is added.
 `writeInterval 1` already writes a time directory every iteration, so a stopped run can be resumed
 from its last write without new code (`crates/run-control/src/convergence.rs`).
 
-## 62. One Shared `functions {}` Block in `controlDict`
+## 65. One Shared `functions {}` Block in `controlDict`
 
 **Decision:** Every writer that adds a function object to `system/controlDict` (the per-patch
 `forces` objects, the `forceCoeffs` object) merges into one existing `functions {}` block. It finds
@@ -777,7 +830,7 @@ share them.
 read. Merging makes the two writers' order irrelevant (`crates/case-writer/src/functions_block.rs`,
 `dict_writer.rs`).
 
-## 63. Force Output Is Read in Whichever Layout the Installed OpenFOAM Writes
+## 66. Force Output Is Read in Whichever Layout the Installed OpenFOAM Writes
 
 **Decision:** The two OpenFOAM targets name and lay out function-object output differently. OpenFOAM
 11 writes `postProcessing/<name>/<time>/forces.dat` in nested parentheses, and `forceCoeffs.dat` with
@@ -790,7 +843,7 @@ both expected paths.
 real run in this project. A silent empty table would look like zero force
 (`crates/post-processing/src/forces_reader.rs`, `crates/run-control/src/force_coeffs.rs`).
 
-## 64. Velocity Gradients Use Directional Divided Differences, Not Green-Gauss
+## 67. Velocity Gradients Use Directional Divided Differences, Not Green-Gauss
 
 **Decision:** Each gradient component is a divided difference along the dominant axis of each
 `cell_neighbours` link. It is central when both neighbours exist and one-sided when only one does.
@@ -802,7 +855,7 @@ field is exact at any step size, so it reconstructs the reference fixture exactl
 approximation for the smooth fields that post-processing shows
 (`crates/post-processing/src/derived_fields.rs`).
 
-## 65. Wall Shear and y+ Need a Valid Kinematic Viscosity, or the UI Says So
+## 68. Wall Shear and y+ Need a Valid Kinematic Viscosity, or the UI Says So
 
 **Decision:** `nu` is read from `constant/transportProperties` (v2406) or
 `constant/physicalProperties` (OpenFOAM 11). A non-positive value is rejected. If neither file gives
@@ -814,7 +867,7 @@ missing field.
 Numerical Rules). A missing viscosity would otherwise produce plausible-looking but wrong
 wall quantities (`crates/post-processing/src/derived_fields.rs`).
 
-## 66. Mesh Consistency Is Checked at Load
+## 69. Mesh Consistency Is Checked at Load
 
 **Decision:** `load_poly_mesh` checks that the owner and faces counts match, that every face vertex
 index is in range, and that every patch's `startFace..startFace+nFaces` lies inside `faces`, using
@@ -825,7 +878,7 @@ wall-face helpers return errors instead of skipping out-of-range indices.
 Retry. It must never produce a silently wrong or partial derived field, which is the same failure
 mode TOR-05-NdYX1ws covers (`crates/post-processing/src/poly_mesh.rs`).
 
-## 67. Wall Patches Are Read From the Mesh Boundary File, Not App State
+## 70. Wall Patches Are Read From the Mesh Boundary File, Not App State
 
 **Decision:** A wall patch is any `constant/polyMesh/boundary` entry with `type wall;`. This is
 independent of `case-writer`'s own Wall role.
@@ -833,7 +886,7 @@ independent of `case-writer`'s own Wall role.
 **Rationale:** Consistent with decisions 40 and 43. A case built entirely outside the application
 still gets correct wall-based fields and a Force Breakdown (TOR-05-jOrfkkV, TOR-05-2qbyXRx).
 
-## 68. The GCI Follows Celik et al. (2008) With Measured Cell Counts
+## 71. The GCI Follows Celik et al. (2008) With Measured Cell Counts
 
 **Decision:** The representative cell size is `h = N^(-1/d)` for `N` cells, taken from the measured
 counts in `constant/polyMesh/owner`. The refinement ratios `r21` and `r32` come from those measured
@@ -846,7 +899,7 @@ within 1 % (MSH-39), and against a manufactured 2:1 solution to 1e-9. Named `Gci
 silent defaults for a zero difference, a zero fine value, a non-finite input, a ratio not greater
 than 1, or a non-converging iteration (`crates/numerical-trust/src/gci.rs`).
 
-## 69. All Three Runs Share One Queue, and a GCI Waits for All Three
+## 72. All Three Runs Share One Queue, and a GCI Waits for All Three
 
 **Decision:** The original case is solved again in `mesh-0` rather than reusing an earlier run, so
 all three results share solver settings and run conditions. A GCI is shown only after all three cases
@@ -857,7 +910,7 @@ credibility record.
 **Rationale:** A GCI computed from runs with different settings or a partly failed study would
 overstate confidence (`crates/numerical-trust/src/study.rs`).
 
-## 70. Refined Meshes Are Made by Scaling the Background Mesh
+## 73. Refined Meshes Are Made by Scaling the Background Mesh
 
 **Decision:** `prepare_study` copies the case to `convergence-study-<id>/mesh-0..2`. It multiplies the
 blockMesh background cell counts by `r` and `r²`, and omits `polyMesh`, `postProcessing`, processor
@@ -869,7 +922,7 @@ again.
 refinement settings. Copying solver output would make a study depend on earlier runs
 (`crates/numerical-trust/src/study.rs`, `prepare_study`).
 
-## 71. The Asymptotic-Range Check Is Shown With Its Band
+## 74. The Asymptotic-Range Check Is Shown With Its Band
 
 **Decision:** The asymptotic-range check tests whether `GCI_32 / (r21^p · GCI_21)` lies within ±10 %
 of 1 (`ASYMPTOTIC_BAND`). The band is displayed beside the result.
@@ -877,14 +930,14 @@ of 1 (`ASYMPTOTIC_BAND`). The band is displayed beside the result.
 **Rationale:** A bare "Pass" with no stated threshold cannot be checked by a reviewer. Showing the
 band keeps the verdict explainable (`crates/numerical-trust/src/verdict.rs`, TOR-07-oj6yD5f).
 
-## 72. Starting a Study Writes No Change-History Entry
+## 75. Starting a Study Writes No Change-History Entry
 
 **Decision:** Creating a convergence study does not append a `ChangeLog` entry.
 
 **Rationale:** A study does not edit the case. A "Suppress this change" action on it would have no
 meaning, and no TOR requires the entry (`crates/numerical-trust/src/study.rs`).
 
-## 73. Credibility Bases Are Chosen per Run, and Tolerances Come Only From the Specification
+## 76. Credibility Bases Are Chosen per Run, and Tolerances Come Only From the Specification
 
 **Decision:** Each run has its own saved basis choices in `<project>.credibility.json`. Mesh
 convergence comes from the latest completed study for the case. Iterative convergence comes from the
@@ -897,7 +950,7 @@ lists all four items, and any missing one reads "Not Done".
 invented. Catalogue cases with no stated tolerance are left out
 (`crates/numerical-trust/src/credibility.rs`, `reference_library.rs`).
 
-## 74. Attach to Report Passes Plain Lines, Not a Crate Dependency
+## 77. Attach to Report Passes Plain Lines, Not a Crate Dependency
 
 **Decision:** The credibility card hands its report lines to the app, which stores them on the
 Post-Processing screen. `post_processing::report::append_credibility_section` takes plain strings.
@@ -907,7 +960,7 @@ The confirmation toast is a timed text line (4 s).
 `numerical-trust` without a cycle. The app had no toast widget yet, so a timed text line was used
 (`crates/post-processing/src/report.rs`, `crates/app/src/screens/credibility_record.rs`).
 
-## 75. S-06 Scrolls as One Body, and Its Region Titles Are Not Headings
+## 78. S-06 Scrolls as One Body, and Its Region Titles Are Not Headings
 
 **Decision:** The History & Trust body, containing the Change History, convergence, and credibility
 regions, renders in one vertical `ScrollArea`. Region titles are strong labels, not headings, so the
@@ -923,7 +976,7 @@ the screen would break the navigation rule (decision 14).
 
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'
   winding, so non-planar or concave holes may close with inconsistent normals. Surfaces that repair
-  cannot close can be replaced by the voxel wrap instead (decisions 52 and 59).
+  cannot close can be replaced by the voxel wrap instead (decisions 52 and 62).
 - **Box-select is 2D only:** patch naming's box-select still runs on the Geometry Workspace's 2D
   top-down preview. A real 3D viewport now exists (Mesh Workspace's `MeshViewport`, Epic
   REIorbV) — moving box-select onto it is still unbuilt, not blocked on a missing viewport
@@ -975,6 +1028,13 @@ the screen would break the navigation rule (decision 14).
 - **Derived fields and forces are verified against hand-written fixtures:** the forces output layouts
   (decision 58) and the wall-model shear/y+ (decision 57) are exact for the analytic reference fixtures
   but unconfirmed against a real OpenFOAM run.
+- **The written case is unverified against a real solver run:** `dict_writer` tests check file contents
+  by keyword (decision 59). The nightly WSL2 gate should confirm that `simpleFoam` (v2406) and the
+  `incompressibleFluid` module (OpenFOAM 11) accept the case, that SIMPLE vs PIMPLE settings are right
+  under OpenFOAM 11, and that OpenFOAM 11 provides `simpleFoam` at all (run-control launches it by name).
+- **Wizard patch names are the real mesh's, not the geometry's:** the wizard reads
+  `constant/polyMesh/boundary` after meshing, so it is unaffected by snappyHexMesh naming differences.
+  Before meshing it uses the planned names, which may differ from the real ones.
 - **OpenFOAM distribution name is hardcoded to `"Ubuntu"`:** no Settings > OpenFOAM distribution
   picker exists yet (`crates/app/src/screens/mesh_workspace.rs::DEFAULT_DISTRIBUTION`) — the same
   gap the pre-existing "Simulate WSL2 error" debug button already had.
@@ -1025,7 +1085,7 @@ the screen would break the navigation rule (decision 14).
   been checked against a real run.
 - **ESI v2406 `coefficient.dat` layout is from the published documentation:** it has not been
   confirmed against a real v2406 run. The same applies to the `force.dat`/`moment.dat` layout
-  (decision 63).
+  (decision 66).
 - **2D cases are not supported by the GCI study:** `numerical-trust::study` hard-codes `dimension: 3`,
   and `rescale_block_mesh_cells` also refines the one-cell empty direction. A 2D case such as
   pitzDaily would get wrong refinement ratios and a two-cell-thick refined mesh. The fix needs a

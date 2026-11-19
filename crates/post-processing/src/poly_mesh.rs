@@ -382,6 +382,16 @@ fn validate_mesh_consistency(
             return Err(PostProcessingError::Incomplete);
         }
     }
+    // Every cell owns at least one face, so a valid cell index is always below the face count.
+    // Bounding it here keeps `compute_cell_centers`/`compute_cell_neighbours` from sizing their
+    // per-cell buffers (or overflowing `max + 1`) from a hostile or corrupt `owner`/`neighbour`.
+    if owner
+        .iter()
+        .chain(neighbour.iter())
+        .any(|&cell| cell >= faces.len())
+    {
+        return Err(PostProcessingError::Incomplete);
+    }
     Ok(())
 }
 
@@ -684,6 +694,19 @@ FoamFile
             validate_mesh_consistency(&points, &faces, &owner, &neighbour),
             Err(PostProcessingError::Incomplete)
         );
+    }
+
+    #[test]
+    fn test_validate_mesh_consistency_rejects_a_cell_index_at_or_above_the_face_count() {
+        let points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let faces: Vec<Vec<usize>> = vec![vec![0, 1, 1, 0]];
+        // A hostile `owner` value would otherwise overflow `max + 1` or size a huge buffer.
+        for bad_cell in [1usize, usize::MAX] {
+            assert_eq!(
+                validate_mesh_consistency(&points, &faces, &[bad_cell], &[]),
+                Err(PostProcessingError::Incomplete)
+            );
+        }
     }
 
     #[test]

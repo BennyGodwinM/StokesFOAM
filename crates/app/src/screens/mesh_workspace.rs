@@ -1269,6 +1269,16 @@ mod tests {
             Box::new(StubBackend::new().with_delay_polls(usize::MAX))
         });
         let started = ws.mesh_started_at.expect("run started");
+        // The run thread reports its stage asynchronously, and that "Running <program>" line
+        // sits above Cancel; wait for it so Cancel's position is stable between frames.
+        let waiting_since = Instant::now();
+        while ws.current_stage.lock().unwrap().is_none() {
+            assert!(
+                waiting_since.elapsed() < Duration::from_secs(5),
+                "run thread never reported its stage"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         let (before, _) = screen_frame(
             &ctx,
