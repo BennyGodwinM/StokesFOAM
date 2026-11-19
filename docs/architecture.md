@@ -1,14 +1,14 @@
 # StokesFOAM — Architecture Document
 
-> **Note:** Refreshed 2026-11-18 after Epic QS1WSmb (Results Depth — Derived Fields & Force
-> Breakdown) and Epic cWg5k62 (Geometry, Mesh & Run Depth) were implemented, and after Epic OD4mavv's
-> wrapup extended the case writer to a complete steady RANS case, on top of Epic jNF7Dy7
-> (Post-Processing, including its wrapup fixes), Epic YptOlU9 (Run Control & Monitoring), Epic OD4mavv (Case Setup Wizard),
-> Epic l44GpCB (Reliability), Epic REIorbV (Mesh Generation & Quality Gate), Epic 5SBgt9C
-> (Geometry Import & Preparation), and Epic mVeMcNZ (Walking Skeleton). Epic notBBDU (Change
-> History) is also implemented. Sections that describe unbuilt epics are marked *(planned)* or
-> *(to be completed during implementation)*. Run `/peak-workflow:refresh-docs` after completing
-> further epics.
+> **Note:** Refreshed 2026-11-18 after Epic KbcEj8T (Numerical Trust) completed, on top of Epic
+> QS1WSmb (Results Depth — Derived Fields & Force Breakdown), Epic cWg5k62 (Geometry, Mesh & Run
+> Depth), and Epic OD4mavv's wrapup (which extended the case writer to a complete steady RANS case),
+> on top of Epic jNF7Dy7 (Post-Processing, including its wrapup fixes), Epic YptOlU9 (Run Control &
+> Monitoring), Epic OD4mavv (Case Setup Wizard), Epic l44GpCB (Reliability), Epic REIorbV (Mesh
+> Generation & Quality Gate), Epic 5SBgt9C (Geometry Import & Preparation), and Epic mVeMcNZ (Walking
+> Skeleton). Epic notBBDU (Change History) is also implemented. Sections that describe unbuilt epics
+> are marked *(planned)* or *(to be completed during implementation)*. Run `/peak-workflow:refresh-docs`
+> after completing further epics.
 
 ---
 
@@ -59,6 +59,16 @@ A project now saves and reopens exactly, including case setup, mesh settings, an
 writes, a 30-second autosave with crash recovery, real undo/redo, and a relaunch that reloads the last
 project) — Epic l44GpCB.
 
+Later epics extended the same screens rather than adding new ones. The Geometry Workspace gained
+a voxel-grid surface wrap for surfaces that repair cannot close, plus a material-point editor. The
+Mesh Workspace gained a y-plus first-layer calculator, a per-patch layer-coverage check, and a
+core-count setting that runs decomposition and reconstruction around a parallel `snappyHexMesh`
+(Epic cWg5k62). Run & Monitoring gained a live Cl/Cd/Cm plot and a monitored-quantity convergence
+criterion. Post-Processing gained derived fields (total pressure, vorticity, Q-criterion, wall
+shear stress, y+) and a per-patch Force Breakdown (Epic QS1WSmb). The History & Trust screen gained
+a mesh-convergence (Grid Convergence Index) study and a four-item simulation credibility record,
+which can be attached to the exported report (Epic KbcEj8T).
+
 ---
 
 ## 2. Tech Stack
@@ -72,7 +82,8 @@ project) — Epic l44GpCB.
 | Meshing core | Rust (`crates/meshing`, no FFI) | Built | Minimal OpenFOAM case-dict generation (`blockMeshDict`/`snappyHexMeshDict`), the `blockMesh` → `snappyHexMesh` → `checkMesh` runner (with optional decompose/reconstruct around a parallel `snappyHexMesh`), real `checkMesh`-output quality parsing, polyMesh-based failed-cell topology, layer-addition log parsing (Layer Coverage), y+ first-layer-thickness calculator, a documented suggested-fix rule table |
 | Case setup core | Rust (`crates/case-writer`, no FFI) | Built | Wizard state (solver family, per-patch role including Freestream, inlet velocity/turbulence intensity, declared viscosity and length-scale defaults, scheme and turbulence-model defaults) and validation; writes a complete steady incompressible RANS case for OpenFOAM v2406 and 11 (`transportProperties`/`physicalProperties`, `turbulenceProperties`/`momentumTransport`, `fvSchemes`, `fvSolution`, `0/{U,p,k,nut}` and `0/epsilon` or `0/omega`, wall functions) — never a partial case (validates first). Also writes `decomposeParDict`, the `forceCoeffs` function object, and the per-wall-patch `forces` function object into `system/controlDict`, merged into one `functions {}` block |
 | Run control core | Rust (`crates/run-control`, no FFI) | Built | `RunSession` drives `simpleFoam` over the existing `Backend` trait with no extra thread (`poll` is called once per UI frame); residual parsing/convergence, force-coefficient (Cl/Cd/Cm) parsing for both OpenFOAM layouts, a monitored-quantity convergence criterion, a Decomposing/Solving/Reconstructing stage machine used only when more than one core is requested, a `RunHistory` shared by interactive and headless runs (persisted via `project-store::atomic_write`), and the headless sweep executor (validates a TOML sweep script, generates case variants, runs them under a worker-pool concurrency limit) |
-| Post-processing core | Rust (`crates/post-processing`, no FFI) | Built | Reads the real `constant/polyMesh/{points,faces,owner,neighbour,boundary}` and `<time>/{U,p,k,epsilon,nut…}` files OpenFOAM itself wrote (no app-specific metadata); validates mesh and boundary consistency at load; background case load with a cancel flag (`case_loader`); axis-aligned cut-plane ray intersection; point values reconstructed from the nearest-centred cell and its gradient (`reconstruct_scalar_at`); derived fields (total pressure, vorticity, Q-criterion, wall shear stress, y+) via divided differences; reads `forces` output in both OpenFOAM 11 and v2406 layouts; plain-text report generation |
+| Numerical trust core | Rust (`crates/numerical-trust`, no FFI) | Built | Grid Convergence Index per Celik et al. (2008) with Fs = 1.25 and named errors (`gci.rs`); Pass/Fail verdict against a stated tolerance and the ±10 % asymptotic-range check (`verdict.rs`); three-mesh study preparation and queued runs (`study.rs`, `<project>.convergence.json`); four-item credibility record (`credibility.rs`, `<project>.credibility.json`); built-in validation reference library whose tolerances come only from the specification (`reference_library.rs`) |
+| Post-processing core | Rust (`crates/post-processing`, no FFI) | Built | Reads the real `constant/polyMesh/{points,faces,owner,neighbour,boundary}` and `<time>/{U,p,k,epsilon,nut…}` files OpenFOAM itself wrote (no app-specific metadata); validates mesh and boundary consistency at load; background case load with a cancel flag (`case_loader`); axis-aligned cut-plane ray intersection; point values reconstructed from the nearest-centred cell and its gradient (`reconstruct_scalar_at`); derived fields (total pressure, vorticity, Q-criterion, wall shear stress, y+) via divided differences; reads `forces` output in both OpenFOAM 11 and v2406 layouts; plain-text report generation with an optional attached credibility section |
 | Change history core | Rust (`crates/change-history`, no FFI) | Built | `ChangeLog` — ordered, append-only change-history log (field/old value/new value/timestamp); `suppress`/`resolve_and_suppress` (suppress-and-replay, with dependency-graph detection between changes); reads/extends `<name>.history.jsonl` |
 | Live residual and force-coefficient plots | `egui_plot` 0.28.1 | Built | Live per-field residual lines and Cl/Cd/Cm lines on the Run & Monitoring screen |
 | Geometry/visualization interop | C++ (narrow interface) | Planned | Wraps OpenCASCADE (STEP import, Phase 8a) and VTK (mesh/field data, rendering). No C++ in the tree yet; no `cpp/` directory exists |
@@ -115,6 +126,10 @@ which the Run & Monitoring screen tails.
 `crates/app/src/change_log.rs` was superseded by `crates/change-history`; override and suppression
 entries are appended to `<name>.history.jsonl`. The reference-case catalogue
 (`docs/implementation-plan.md` §7.1) is not yet read.
+
+Numerical-trust state is stored beside the project file: `<name>.convergence.json` (study
+records), `<name>.credibility.json` (per-run basis choices), and a `convergence-study-<id>/`
+folder holding the three study cases (`mesh-0` to `mesh-2`). Run-control state is `<name>.runs.json`.
 
 ---
 
@@ -177,17 +192,19 @@ per-stage log, so the failing stage is named and "View log" opens at that stage'
 | `stokesfoam run-script … --stub-backend` (hidden) | Drives the stub backend instead of WSL2, used by CLI tests | as above |
 | Invalid flag or argument | Usage hint to stderr | 2 |
 
-Exit codes: 0 success, 1 operational failure, 2 invalid invocation.
+Exit codes: 0 success, 1 operational failure, 2 invalid invocation. Headless sweep execution is
+built by Epic YptOlU9 (Run Control & Monitoring). A hidden `--stub-backend` flag, used only by the
+CLI tests, drives the deterministic stub backend instead of WSL2.
 
 ---
 
 ## 5. Backend Architecture
 
-Ten workspace crates (`Cargo.toml` members):
+Eleven workspace crates (`Cargo.toml` members):
 
 | Crate | Contents |
 | --- | --- |
-| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes, `run_script` — the headless sweep entry point), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring, `raw_input_hook` modal focus filter, one `ScrollArea` per tab body), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning the screens), `theme.rs` (tokens, including `error`), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport with `OrbitCamera::screen_to_ray`, `world_to_screen`, highlighted-cell overlay, and `set_colored_mesh`), `screens/geometry_workspace.rs` (S-01 state and rendering, wrap panel, material-point editor), `screens/mesh_workspace.rs` (S-02 state and rendering, y+ calculator, Layer Coverage, core count, modal override dialog), `screens/case_setup_wizard.rs` (S-03), `screens/run_monitoring.rs` (S-04, Cl/Cd/Cm plot, convergence criterion editor, core count), `screens/post_processing.rs` (S-05: background load with Cancel, field colouring with a min/max/mean summary, cut plane and point readout, `export_report_to`, derived-field selector, Force Breakdown table), `screens/history_trust.rs` (S-06 Change History region), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
+| `crates/app` (lib `app`, bin `stokesfoam`) | `cli.rs` (argument parsing, exit codes, `run_script` — the headless sweep entry point), `logging.rs` (startup version stamp, level-first formatter), `gui.rs` (app shell, workflow bar with a per-tab enabled gate, native menu, import dialog with STL/STEP/STP filter, Model Tree, window-state persistence, autosave/lock/recovery/undo-redo wiring, `raw_input_hook` modal focus filter, one `ScrollArea` per tab body), `single_instance.rs` (second-launch focus), `project.rs` (`Units` with `to_meters`, `name_problem` validation, project file creation), `project_state.rs` (`ProjectState` — the full save/reopen/undo-redo snapshot spanning the screens), `theme.rs` (tokens, including `error`), `viewport.rs` (the minimal `egui-wgpu` 3D mesh viewport with `OrbitCamera::screen_to_ray`, `world_to_screen`, highlighted-cell overlay, and `set_colored_mesh`), `screens/geometry_workspace.rs` (S-01 state and rendering, wrap panel, material-point editor), `screens/mesh_workspace.rs` (S-02 state and rendering, y+ calculator, Layer Coverage, core count, modal override dialog), `screens/case_setup_wizard.rs` (S-03), `screens/run_monitoring.rs` (S-04, Cl/Cd/Cm plot, convergence criterion editor, core count), `screens/post_processing.rs` (S-05: background load with Cancel, field colouring with a min/max/mean summary, cut plane and point readout, `export_report_to`, derived-field selector, Force Breakdown table), `screens/history_trust.rs` (S-06 region owner: the Change History region from Epic notBBDU, then the convergence and credibility regions, all in one vertical scroll area), `screens/convergence_study.rs` (S-06 Mesh Convergence / GCI Study region and form — Epic KbcEj8T), `screens/credibility_record.rs` (S-06 Credibility Record card and Attach to Report — Epic KbcEj8T), `widgets/` (`error_banner.rs`, with a per-error action label), `test_support.rs` (debug-only fault and latency switches) |
 | `crates/change-history` (lib, pure Rust, no `app` dependency) | `ChangeEntry` (field/old value/new value/timestamp, plus `patch_created`/`patch_referenced` for dependency detection, `suppresses`/`resolves` for the two meta-entry kinds), `ChangeLog` (`load`/`record`/`entry`/`entries`/`truncate`/`is_suppressible`/`is_suppressed`/`rebuild_full`/`suppress`/`resolve_and_suppress`/`restore`/`dependents_of`/`effective_patch_referenced`/`persist_from`), `SuppressOutcome`/`DependencyConflict`, `diff`, `append_entry`/`append_entries` (all-or-nothing batch), `history_path`, `now_rfc3339` |
 | `crates/geometry` (lib, pure Rust) | `stl.rs` (`parse`, `parse_bytes`, `write`, `is_supported_extension`), `mesh.rs` (`TriangleMesh`, bounding box, centroid, signed volume), `watertight.rs` (O(E) ordered boundary walk for open-edge loops), `repair.rs` (fan-triangulation hole closing, `RepairReport`), `wrap.rs` (voxel-grid watertight surface wrap, `wrap_surface`, `point_to_mesh_distance`, `WrapReport`), `patch.rs` (`PatchSet`, `faces_in_box` spatial box-select), `domain.rs` (`DomainBox` in chord multiples, `RefinementBox`, `world_bounds`, `point_in_mesh` ray-cast parity, `point_in_box`, `check_material_point`) — state types are serde-serializable for `ProjectState` |
 | `crates/meshing` (lib, pure Rust) | `case_writer.rs` (writes `system/blockMeshDict`/`system/snappyHexMeshDict`/`system/controlDict` and the geometry STL — `controlDict`'s `endTime` is 1000, not 1, since the `simpleFoam` run reads it and `residualControl` stops it early on convergence), `runner.rs` (`run_mesh_sequence`/`run_mesh_sequence_with_progress`, `MeshStage` including `DecomposePar`/`ReconstructParMesh`, `MeshRunOutcome`, `FailureCause`, `log_from_stage`), `quality_parser.rs` (`QualityCheck`, `parse_checkmesh_output` — reads real checkMesh output; zero parsed checks or an unreadable value is an error, never a pass; `parse_label_list` for `-writeSets` sets), `poly_topology.rs` (`PolyTopology::load` — polyMesh plus checkMesh sets → failed cells/faces, `failed_cells_for_check`), `suggested_fix.rs` (`suggest_fix`, `SuggestedFix` carrying a feature-refinement level change, `sharp_feature_edges`), `yplus.rs` (`YPlusInputs`, `first_layer_thickness_m`, `CF_FORMULA_STATEMENT`), `layer_coverage.rs` (`LayerCoverage`, `parse_layer_addition_log`) — `MeshRunOutcome`/`QualityCheck`/`MeshStage` are serde-serializable |
@@ -196,7 +213,8 @@ Ten workspace crates (`Cargo.toml` members):
 | `crates/project-store` (lib, pure Rust, no `app` dependency) | `atomic_write.rs` (`atomic_write`, `save_json`/`load_json`), `autosave.rs` (`should_autosave`, rotating-segment `write_recovery_segment`/`recover`), `lock.rs` (`acquire_lock`/`release_lock`/`was_unclean_shutdown`), `undo.rs` (`UndoStack<T>`), `run_lock.rs` (`Run`, `RunLockedError`) — generic over the caller's own state type, so it has no dependency on `app` and no cycle |
 | `crates/wsl2-bridge` | `Backend` trait (`start`/`poll_output`/`try_wait`/`cancel`), `BackendError`, `Wsl2Bridge` (drives `wsl.exe` with piped output and a kept `Child` handle), `openfoam_exec_argv` (the argv-only `--exec bash -c` invocation), `windows_to_wsl_path` / `wsl_to_windows_path`, `contains_shell_metacharacters` (defense in depth for a path reaching argv), `DEFAULT_OPENFOAM_BASHRC`, `default_core_count_from` / `detected_default_core_count` (physical cores − 1) |
 | `crates/stub-backend` | `StubBackend` (succeeds by default; `forced_unreachable(distribution)` returns `Unreachable`; per-program exit codes/output/files; `with_delay_polls`/`with_output_per_poll` for deterministic progress/cancel/streaming tests; `with_simulated_decomposition` fabricates processor directories and the reconstructed marker; `programs_started` history). Golden `checkMesh` fixtures live under `fixtures/` |
-| `crates/post-processing` (lib, pure Rust, no FFI, no `app` dependency) | `case_loader.rs` (`load_case` on a background thread with a cancel flag; `CaseLoadError` variants `DecomposedOnly`, `NoResults`, `MeshMissing`, `MeshUnreadable`, `Incomplete`, `Cancelled`; `read_solver_application` from `controlDict`), `poly_mesh.rs` (`load_poly_mesh`, which keeps points and boundary faces and rejects non-finite points; `parse_points`/`parse_faces`/`parse_owner_or_neighbour`, `parse_boundary`, cell centers as the average of touching-face centers, `cell_neighbours`, `wall_faces`, Newell face normals, `validate_mesh_consistency`/`validate_boundary_consistency` at load), `field_reader.rs` (`parse_field_file` — `uniform`/`nonuniform` `internalField`, `find_latest_time_dir`, `read_result_fields`), `derived_fields.rs` (`reconstruct_scalar_at`, the nearest-centred cell value plus gradient × offset; `total_pressure`, `velocity_jacobian`, `vorticity_magnitude`, `q_criterion`, `parse_kinematic_viscosity`, `read_case_kinematic_viscosity` (`transportProperties` for v2406, `physicalProperties` for OpenFOAM 11), `wall_shear_and_y_plus`), `forces_reader.rs` (`read_patch_forces`, `read_all_patch_forces` — nested-parens OpenFOAM 11 layout first, then the flat v2406 pair), `cut_plane.rs` (`Axis`, `CutPlane`, `ray_plane_intersection`, `nearest_cell`), `report.rs` (`generate_report_text`, `write_report`) — reads only real on-disk OpenFOAM files, never any `app`-specific metadata |
+| `crates/post-processing` (lib, pure Rust, no FFI, no `app` dependency) | `case_loader.rs` (`load_case` on a background thread with a cancel flag; `CaseLoadError` variants `DecomposedOnly`, `NoResults`, `MeshMissing`, `MeshUnreadable`, `Incomplete`, `Cancelled`; `read_solver_application` from `controlDict`), `poly_mesh.rs` (`load_poly_mesh`, which keeps points and boundary faces and rejects non-finite points; `parse_points`/`parse_faces`/`parse_owner_or_neighbour`, `parse_boundary`, cell centers as the average of touching-face centers, `cell_neighbours`, `wall_faces`, Newell face normals, `validate_mesh_consistency`/`validate_boundary_consistency` at load), `field_reader.rs` (`parse_field_file` — `uniform`/`nonuniform` `internalField`, `find_latest_time_dir`, `read_result_fields`), `derived_fields.rs` (`reconstruct_scalar_at`, the nearest-centred cell value plus gradient × offset; `total_pressure`, `velocity_jacobian`, `vorticity_magnitude`, `q_criterion`, `parse_kinematic_viscosity`, `read_case_kinematic_viscosity` (`transportProperties` for v2406, `physicalProperties` for OpenFOAM 11), `wall_shear_and_y_plus`), `forces_reader.rs` (`read_patch_forces`, `read_all_patch_forces` — nested-parens OpenFOAM 11 layout first, then the flat v2406 pair), `cut_plane.rs` (`Axis`, `CutPlane`, `ray_plane_intersection`, `nearest_cell`), `report.rs` (`generate_report_text`, `write_report`, `append_credibility_section` — takes plain lines so this crate does not depend on `numerical-trust`) — reads only real on-disk OpenFOAM files, never any `app`-specific metadata |
+| `crates/numerical-trust` (lib, pure Rust; depends on `meshing`, `run-control`, `post-processing`, `project-store`, `wsl2-bridge`) | `gci.rs`, `verdict.rs`, `study.rs`, `credibility.rs`, `reference_library.rs` — contents are described in the Numerical trust core row of §2 (Epic KbcEj8T) |
 
 Geometry import and mesh generation run on a background thread with the same
 channel-plus-shared-cancellation-flag shape: `GeometryWorkspace::begin_import`/`poll_import`/
@@ -313,11 +331,23 @@ un-suppresses by appending a `restoration` entry and applies at once.
 The History & Trust screen (S-06) owns the Change History table and its two modal dialogs (suppress
 confirm, dependency conflict), which use the shared `widgets::modal` helper. History reloads on each tab
 entry. Mesh-quality override rows do not offer Suppress. The mesh-convergence/GCI and credibility-record
-regions are Epic KbcEj8T's, which is not started.
+regions (Epic KbcEj8T) render below it, described below.
+
+**Numerical trust (Epic KbcEj8T).** A Grid Convergence Index study runs three cases through one
+queue: the original plus two refinements at √2 or 2. `prepare_study` copies the case into
+`convergence-study-<id>/mesh-0..2`, scales the blockMesh background cell counts by r and r², and
+removes `polyMesh` so the refined meshes are generated again. `run_study` runs on a background
+thread and polls the solver every 20 ms. The GCI (Celik et al. 2008, Fs = 1.25) is shown only after
+all three cases succeed. The credibility record is built from the latest completed study for the
+case, the selected run's convergence status, and reference-library entries whose tolerances come
+from the specification. `post_processing::report::append_credibility_section` receives plain lines,
+so `post-processing` does not depend on `numerical-trust`.
 
 Not built yet: the job runner beyond `run-control`, any OpenFOAM case-file *reader* beyond
-`crates/post-processing`, and the mesh-convergence/GCI and credibility-record regions of S-06 (Epic
-KbcEj8T's, status Not Started).
+`crates/post-processing`, and any confirmation against a real WSL2 OpenFOAM run of the GCI study, the
+parallel path, or either forces/forceCoeffs layout. Those belong to the nightly/weekly reference-case
+gate (`docs/implementation-plan.md` §7.1); host tests use the stub backend and a fake solver that
+writes the same files.
 
 ---
 
@@ -390,6 +420,11 @@ applies a feature-refinement-level change before re-meshing. An "Override…" mo
 justified override into the change-history log and unlocks the Case Setup tab. The viewport needed
 `eframe`'s `wgpu` Cargo feature explicitly enabled, which is now set in `crates/app/Cargo.toml`.
 
+Epic cWg5k62 added three controls to the same screen. A y-plus calculator states its
+`Cf = 0.026 Re^(-1/7)` estimate and returns the first-layer thickness for a target y+. A Layer
+Coverage row per wall patch is parsed from the snappyHexMesh layer-addition log. A core-count field
+(default: physical cores minus one) sets the parallel decomposition used for meshing.
+
 The Case Setup Wizard (S-03) is a four-step stepper (Patch Roles → Boundary Conditions →
 Numerics → Review) over `case_writer::wizard_state::WizardState`. Choosing the one real solver
 family in its Empty state seeds one `PatchAssignment` (role unset) per patch read from the real
@@ -430,14 +465,27 @@ WSL terminal reads identically to one solved through the GUI (TOR-05-jOrfkkV). `
 A field selector offers the raw `U`/`p` fields and the five derived fields. The boundary surface is coloured by the selected field (`MeshViewport::set_colored_mesh`), with a per-field min/max/mean summary in its units. A wall-based field with no valid `nu` shows a named "unavailable" message. A Force Breakdown table lists each wall patch plus a Total
 row, each with pressure, viscous, and total force and moment components. "Add Cut Plane" picks an
 axis-aligned plane through the mesh's bounding-box center (`cut_plane::default_cut_plane`), drawn through the viewport's own camera. A click in the viewport, or the keyboard "Pick at Plane Centre" control, casts a ray through that camera (`MeshViewport::screen_to_ray`), intersects it with the plane, and reads every loaded field at that point with its units (`derived_fields::reconstruct_scalar_at`). "Export Report…" (also File > Export Report…, Ctrl+E) writes `post_processing::report::generate_report_text`'s output through `export_report_to(path)`, which names the case, solver (from `controlDict`), cell count, field values and convergence status, states "no point picked" when none was picked, and shows a banner and logs the error if the write fails.
+The Report Preview and the exported report include the attached credibility record when one has
+been attached on S-06.
 
-The History & Trust screen (S-06, Change History region only) owns a `change_history::ChangeLog`, opened
+The History & Trust screen (S-06) owns a `change_history::ChangeLog`, opened
 lazily (`HistoryTrust::open`) the first time the tab is shown or a project is (re)opened, from
 `<project_name>.history.jsonl`. The Populated state's `egui::Grid` lists every entry, and clicking
 "Suppress this change" calls `ChangeLog::suppress`, which either applies the suppression directly or returns
 a `DependencyConflict` that opens a dependency-conflict modal naming the dependent change(s);
 "Resolve and Suppress" calls `ChangeLog::resolve_and_suppress`. Both paths persist only the new entries
 they append (`ChangeLog::persist_from`) — the log on disk is never rewritten.
+
+Below the Change History region, the same screen (Epic KbcEj8T) renders two more regions inside one
+vertical `ScrollArea`, so the Attach to Report control stays reachable at 1024x768. The Mesh
+Convergence (GCI) Study region lists each study with its three cases, its status, and the chosen
+refinement ratio and tolerance. "New Convergence Study…" opens a form dialog; closing it returns
+focus to that button. A completed study shows the GCI, a Pass/Fail verdict against the stated
+tolerance, the apparent order p, and the asymptotic-range ratio with its ±10 % band. The Credibility
+Record card always lists four items (mesh convergence, iterative convergence, code-verification
+basis, validation basis). Any item without evidence reads "Not Done", and each cited reference
+shows its basis and tolerance. "Attach to Report" hands the record's report lines to
+Post-Processing (S-05).
 
 `crates/app/src/single_instance.rs` takes an OS-level single-instance lock (`single-instance` crate). A
 second launch signals the first instance over a loopback TCP port and exits before creating a window. The
@@ -459,7 +507,8 @@ advance on the same poll. `run_control::sweep::run_sweep`'s headless worker pool
 OS threads in this codebase, each blocking on its own case until it completes. Geometry import and the
 Mesh Workspace's `blockMesh`/`snappyHexMesh`/`checkMesh` sequence each run on one background thread with a
 shared cancellation flag, and Post-Processing's case load (`post_processing::case_loader::load_case`) runs on a background thread with the same cancel-flag shape. The surface wrap (`geometry::wrap::wrap_surface`) is currently synchronous on
-submit.
+submit. `numerical-trust::study::run_study` uses one background thread for its three-case GCI queue,
+polling the solver every 20 ms.
 
 ---
 

@@ -11,6 +11,7 @@ members = [
     "crates/run-control",
     "crates/change-history",
     "crates/post-processing",
+    "crates/numerical-trust",
 ]
 
 [workspace.package]

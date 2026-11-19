@@ -191,6 +191,11 @@ pub struct PostProcessing {
     pub report_banner: Option<ErrorBanner>,
     job: Option<LoadJob>,
     pub loader: CaseLoader,
+
+    /// TOR-07-6iiNBJ9: the credibility record attached from History & Trust (S-06) with
+    /// "Attach to Report", as report lines. Shown in the Report Preview and written into the
+    /// exported report.
+    pub attached_credibility: Option<Vec<String>>,
 }
 
 impl Default for PostProcessing {
@@ -218,6 +223,8 @@ impl Default for PostProcessing {
             report_banner: None,
             job: None,
             loader: Arc::new(case_loader::load_case),
+
+            attached_credibility: None,
         }
     }
 }
@@ -791,7 +798,11 @@ impl PostProcessing {
                 "Dismiss",
             )
         })?;
-        Ok(ReportContent {
+        Ok(self.report_content_with_solver(solver))
+    }
+
+    fn report_content_with_solver(&self, solver: String) -> ReportContent {
+        ReportContent {
             case_name: self.case_name.clone(),
             solver,
             cell_count: self.cell_count(),
@@ -801,14 +812,44 @@ impl PostProcessing {
             cut_plane: self.cut_plane_text(),
             field_summary: self.field_summary_lines(),
             point_readout: self.point_readout(),
-        })
+        }
+    }
+
+    /// TOR-05-7Bqk6Wh / TOR-07-6iiNBJ9: the Report Preview's lines — the case line, the
+    /// convergence line, then the attached credibility record (if any), exactly as the
+    /// exported report writes them.
+    pub fn report_preview_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.case_line()];
+        if self.run.converged() {
+            lines.push("Residuals converged.".to_string());
+        }
+        if let Some(credibility) = &self.attached_credibility {
+            lines.extend(credibility.iter().cloned());
+        }
+        lines
+    }
+
+    /// TOR-05-7Bqk6Wh / TOR-07-6iiNBJ9: the full report text — case, run, cut plane, field
+    /// summary and point readout, then the attached credibility record. A solver that cannot
+    /// be read is written as unknown with its reason, as the preview shows it; exporting such
+    /// a case is refused (`export_report_to`).
+    pub fn report_text(&self) -> String {
+        let solver = match &self.solver {
+            Ok(solver) => solver.clone(),
+            Err(problem) => format!("solver unknown ({problem})"),
+        };
+        let text = report::generate_report_text(&self.report_content_with_solver(solver));
+        match &self.attached_credibility {
+            Some(lines) => report::append_credibility_section(&text, lines),
+            None => text,
+        }
     }
 
     /// TOR-05-7Bqk6Wh: writes the report to `path`. The outcome is shown on screen (a success
     /// line, or a banner naming the problem and the next action) and logged without the path.
     pub fn export_report_to(&mut self, path: &Path) -> Result<(), ErrorBanner> {
-        let result = self.report_content().and_then(|content| {
-            report::write_report(path, &report::generate_report_text(&content)).map_err(|e| {
+        let result = self.report_content().and_then(|_| {
+            report::write_report(path, &self.report_text()).map_err(|e| {
                 tracing::error!("post-processing: report could not be written: {e}");
                 ErrorBanner::new(
                     format!("Could not write the report ({e})."),
@@ -1106,9 +1147,8 @@ impl PostProcessing {
 
         ui.separator();
         ui.label(egui::RichText::new("Report Preview").strong());
-        ui.label(self.case_line());
-        if self.run.converged() {
-            ui.label("Residuals converged.");
+        for line in self.report_preview_lines() {
+            ui.label(line);
         }
 
         ui.separator();
@@ -1598,6 +1638,36 @@ mod tests {
         screen.pick_plane_centre();
         assert_eq!(screen.picked_point, Some([2.5, 1.0, 0.5]));
 
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-07-6iiNBJ9 (unit): a credibility record attached from History & Trust is shown in
+    /// the Report Preview and written, after the case and field lines, into the exported file.
+    #[test]
+    fn test_tor_07_6iinbj9_exported_report_includes_attached_credibility() {
+        let case_dir = unique_dir("report-credibility");
+        fixtures::write_grid_case(&case_dir, "simpleFoam", KINEMATIC, linear_p, linear_u);
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "grid");
+        let lines = vec![
+            "Credibility record — run run-1".to_string(),
+            "Validation basis: Not Done".to_string(),
+        ];
+        screen.attached_credibility = Some(lines.clone());
+
+        let preview = screen.report_preview_lines();
+        assert_eq!(preview[0], screen.case_line());
+        let path = case_dir.join("report.txt");
+        screen.export_report_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let summary = text.find("Field summary").expect("field summary");
+        for line in &lines {
+            assert!(preview.contains(line), "preview is missing '{line}'");
+            let at = text
+                .find(line.as_str())
+                .expect("line in the exported report");
+            assert!(at > summary, "credibility comes after the field lines");
+        }
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 

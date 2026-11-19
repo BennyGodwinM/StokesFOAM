@@ -235,6 +235,7 @@ dependencies = [
  "glow",
  "meshing",
  "muda",
+ "numerical-trust",
  "post-processing",
  "predicates",
  "project-store",
@@ -2966,6 +2967,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "numerical-trust"
+version = "0.1.0"
+dependencies = [
+ "meshing",
+ "post-processing",
+ "project-store",
+ "run-control",
+ "serde",
+ "serde_json",
+ "stub-backend",
+ "wsl2-bridge",
 ]
 
 [[package]]
