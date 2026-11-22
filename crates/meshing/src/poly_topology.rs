@@ -35,6 +35,17 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 impl PolyTopology {
+    /// Issue #38: the case is written in metres, but the geometry it overlays in the viewport
+    /// (and the sharp feature edges Suggested Fix measures against) stays in the project's
+    /// unit. This converts every point from metres into `unit`, so highlighted cells and cell
+    /// centres sit on the geometry in every unit system.
+    pub fn into_unit(mut self, unit: crate::case_writer::LengthUnit) -> Self {
+        for p in &mut self.points {
+            *p = p.map(|c| unit.from_metres(c));
+        }
+        self
+    }
+
     /// Reads `case_dir/constant/polyMesh/{points,faces,owner,neighbour}` and checks every index
     /// is in range, so later lookups can't panic on a truncated or hand-edited mesh.
     pub fn load(case_dir: &Path) -> Result<Self, String> {

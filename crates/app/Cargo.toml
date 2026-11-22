@@ -26,7 +26,9 @@ numerical-trust = { path = "../numerical-trust" }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-eframe = { version = "0.28", features = ["wgpu"] }
+# `persistence`: eframe's per-user storage, where window state and the last project are kept
+# (TOR-01-vMMxqON, TOR-08-9pSr1Ek). Without it `cc.storage` is always `None`.
+eframe = { version = "0.28", features = ["wgpu", "persistence"] }
 egui = "0.28"
 egui_plot = "0.28"
 egui-wgpu = "0.28"

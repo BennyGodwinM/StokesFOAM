@@ -9,3 +9,4 @@ pub mod test_support;
 pub mod theme;
 pub mod viewport;
 pub mod widgets;
+pub mod window_placement;

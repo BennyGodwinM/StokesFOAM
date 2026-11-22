@@ -91,38 +91,180 @@ fn test_exactly_one_heading_on_geometry_workspace() {
 
 /// TOR-01-vMMxqON: the persisted window state round-trips through serialization exactly,
 /// which is what `eframe`'s storage layer relies on to restore size/position/maximized
-/// state and the active tab across a relaunch.
+/// state and the active tab across a relaunch. (Clamping onto a visible display is
+/// `window_placement`'s, tested there against a real window.)
 #[test]
 fn test_restores_size_position_clamped() {
     let original = PersistedState {
-        window_pos: Some((120.0, 80.0)),
-        window_size: Some((1400.0, 900.0)),
-        maximized: true,
+        window: Some(window_placement::Placement {
+            normal: [120, 80, 1520, 980],
+            maximized: true,
+        }),
         active_tab: 3,
         last_project_dir: None,
         last_project_name: None,
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(restored.window_pos, original.window_pos);
-    assert_eq!(restored.window_size, original.window_size);
-    assert_eq!(restored.maximized, original.maximized);
+    assert_eq!(restored.window, original.window);
     assert_eq!(restored.active_tab, original.active_tab);
+}
 
-    // TOR-01-vMMxqON: an off-screen remembered position is clamped back onto the monitor.
-    let monitor_size = egui::vec2(1920.0, 1080.0);
-    let off_screen_pos = (-500.0, 5000.0);
-    let size = (800.0, 600.0);
-    let clamped = clamp_to_visible_display(off_screen_pos, size, Some(monitor_size));
-    assert!(clamped.0 >= 0.0 && clamped.0 + size.0 <= monitor_size.x);
-    assert!(clamped.1 >= 0.0 && clamped.1 + size.1 <= monitor_size.y);
+/// A key/value store with the same contract as `eframe`'s file storage, for driving the real
+/// `eframe::App::save` hook and the real load path `StokesFoamApp::new` runs.
+#[derive(Default)]
+struct MemoryStorage(std::collections::HashMap<String, String>);
 
-    // An on-screen position is left untouched.
-    let on_screen_pos = (100.0, 100.0);
-    assert_eq!(
-        clamp_to_visible_display(on_screen_pos, size, Some(monitor_size)),
-        on_screen_pos
+impl eframe::Storage for MemoryStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_string(), value);
+    }
+    fn flush(&mut self) {}
+}
+
+/// Issue #46: the build has `eframe`'s `persistence` feature (without it `cc.storage` is always
+/// `None` and nothing is ever restored), the storage lives in the per-user app-data folder, and
+/// eframe calls `save()` every few seconds — not only on a clean exit — so a crash still leaves
+/// the last project recorded (TOR-08-9pSr1Ek). The window is restored by `sync_window_placement`
+/// alone: eframe's own window persistence is off, so the two never fight.
+#[test]
+fn test_persistence_enabled_and_saved_periodically() {
+    // `eframe::storage_dir` exists only when the `persistence` feature is compiled in.
+    let dir = eframe::storage_dir(APP_ID).expect("a per-user storage folder for StokesFOAM");
+    assert!(dir.ends_with(std::path::Path::new(APP_ID).join("data")) || dir.ends_with(APP_ID));
+    let app = test_app();
+    let interval = eframe::App::auto_save_interval(&app);
+    assert!(
+        interval <= STATE_SAVE_INTERVAL && interval <= Duration::from_secs(3),
+        "state must be saved within the 3 s recovery budget, got {interval:?}"
     );
+    assert!(!native_options().persist_window);
+}
+
+/// TOR-01-vMMxqON / TOR-08-9pSr1Ek (issue #46), end to end against real Win32 windows: the app
+/// tracks a real window the user moved and then maximized; `eframe::App::save` writes that into
+/// eframe's storage; after a force-stop, `StokesFoamApp::from_storage` (the whole body of
+/// `new(cc)` apart from the instance guard) reads it back, and the first frame with a fresh real
+/// window restores it — maximized, and un-maximizing returns to the moved-to rectangle. Frames
+/// that run before the real window exists record nothing, so the default creation rectangle
+/// never overwrites the saved one. The force-stopped project is offered for recovery.
+#[cfg(windows)]
+#[test]
+fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_eframe_storage() {
+    use crate::window_placement::test_window::TestWindow;
+    let dir = unique_dir("storage-path");
+    let name = "Storage Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.active_tab = 2;
+
+    // The user moves the real window, then maximizes it.
+    let first = TestWindow::new();
+    app.hwnd = Some(first.hwnd);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    first.set_rect([210, 130, 1410, 930]);
+    first.maximize();
+    frame(&ctx, &mut app, vec![]);
+    let tracked = app.window.expect("live placement tracked");
+    assert!(tracked.maximized);
+
+    // The periodic save eframe runs, then a force-stop (`on_exit` never runs).
+    let mut storage = MemoryStorage::default();
+    eframe::App::save(&mut app, &mut storage);
+    app.writer.flush();
+    drop(app);
+    drop(first);
+
+    // Relaunch through the storage path `new(cc)` uses.
+    let mut app = StokesFoamApp::from_storage(Some(&storage), Mode::Dark, false, None);
+    assert_eq!(app.active_tab, 2);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Recover Project? prompt opens"
+    );
+    assert_eq!(
+        app.pending_recovery,
+        Some((dir.clone(), name.to_string())),
+        "the force-stopped project is the one offered"
+    );
+    // A frame before the real window exists changes nothing that will be saved.
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.window, Some(tracked));
+
+    // The real window appears at its default rectangle; the first frame restores the placement.
+    let second = TestWindow::new();
+    app.hwnd = Some(second.hwnd);
+    frame(&ctx, &mut app, vec![]);
+    let restored = window_placement::read(second.hwnd).expect("placement");
+    assert_eq!(restored, tracked, "same normal rectangle, maximized");
+    second.restore();
+    let rect = second.rect();
+    assert_eq!(
+        (rect[2] - rect[0], rect[3] - rect[1]),
+        (1200, 800),
+        "un-maximizing returns to the moved-to size"
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        app.window.map(|w| (w.normal, w.maximized)),
+        Some((tracked.normal, false))
+    );
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-08-9pSr1Ek (issue #46): while the Recover Project? prompt is waiting, no project is open —
+/// but the periodic save must still record the project awaiting recovery. Otherwise a second
+/// crash (or force-stop) before the user answers erases the only record of it, and the next
+/// launch offers nothing to recover.
+#[test]
+fn test_tor_08_9psr1ek_pending_recovery_survives_a_second_crash() {
+    let dir = unique_dir("second-crash");
+    let name = "Second Crash Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    let mut storage = MemoryStorage::default();
+    eframe::Storage::set_string(
+        &mut storage,
+        STORAGE_KEY,
+        serde_json::to_string(&persisted).unwrap(),
+    );
+
+    // Relaunch: the prompt is waiting; eframe's periodic save runs; then a second force-stop.
+    let mut app = StokesFoamApp::from_storage(Some(&storage), Mode::Dark, false, None);
+    assert!(app.geometry.recover_dialog_open);
+    eframe::App::save(&mut app, &mut storage);
+    app.writer.flush();
+    drop(app);
+
+    // The third launch still offers to recover the same project.
+    let app = StokesFoamApp::from_storage(Some(&storage), Mode::Dark, false, None);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Recover Project? prompt offered again"
+    );
+    assert_eq!(app.pending_recovery, Some((dir.clone(), name.to_string())));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nothing stored (first launch, or `cc.storage` is `None`): the defaults, no prompt.
+#[test]
+fn test_empty_storage_launches_with_defaults() {
+    let app = StokesFoamApp::from_storage(None, Mode::Dark, false, None);
+    assert_eq!(app.active_tab, 0);
+    assert!(!app.geometry.recover_dialog_open);
+    let unreadable = {
+        let mut s = MemoryStorage::default();
+        eframe::Storage::set_string(&mut s, STORAGE_KEY, "not json".into());
+        s
+    };
+    let app = StokesFoamApp::from_storage(Some(&unreadable), Mode::Dark, false, None);
+    assert!(!app.geometry.recover_dialog_open);
 }
 
 /// TOR-01-pjmjYL8: the native menu bar has the five standard menus, and Edit carries the
@@ -4156,6 +4298,7 @@ fn test_tor_04_pazj5rl_case_setup_solve_writes_force_coeffs_from_wizard_inputs()
     meshing::case_writer::write_case(
         &case_dir,
         &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+        meshing::case_writer::LengthUnit::Metre,
         &geometry::domain::DomainBox {
             upstream_chords: 2.0,
             downstream_chords: 4.0,
