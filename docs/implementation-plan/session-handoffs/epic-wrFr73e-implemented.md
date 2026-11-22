@@ -63,6 +63,16 @@ None
   distance` refinement on the geometry surface: one parent-cell size per level, up to the
   surface-wide Min level. The user's surface levels are unchanged. This is not MSH-12's
   user-configurable shells, which remain deferred to #76.
+  - It is shown on S-02 ("Near-surface refinement (added automatically so the surface levels
+    are reached): level 6 within 15.625 mm, …") and recorded in each run's change-history entry.
+  - It is traced in the spec as part of TOR-02-uCWaKpo / TOR-02-lPT1Yub (PR #86 review).
+- **PR #86 review fixes:**
+  - Min/Max level labels name the patch.
+  - "Remove" on a zone asks first, with Cancel as the default and Escape cancelling.
+  - The zones list has an empty-state text.
+  - A project with no folder is not meshed, with a named fix, so every run is recorded.
+  - `clear_previous_mesh` documents that it deletes unreconstructed parallel results, since
+    re-meshing invalidates them.
 - **Measurement on the castellated mesh with `writeFlags (scalarLevels)`.** Neither v2406 nor 11
   has the `snappyHexMesh -writeLevel` option that TOR-02-lPT1Yub's Then names. Both write the
   same `cellLevel` field with that dict entry. The app's own pipeline does not write levels. The
@@ -111,7 +121,7 @@ Implementer's own assessment; `/peak-workflow:wrapup-epic` re-verifies independe
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
-| `cargo test --workspace` (twice) | PASS: 618 passed, 0 failed, both runs (plus 5 ignored real-solver tests) |
+| `cargo test --workspace` (twice) | PASS: 620 passed, 0 failed, both runs (plus 5 ignored real-solver tests) |
 | `cargo build --release` | PASS |
 | `cargo run -- --version` | PASS: `stokesfoam v0.1.0`, exit 0 |
 | Real-solver suite, v2406 and OpenFOAM 11 | PASS: 5/5 on both (see the verification record) |

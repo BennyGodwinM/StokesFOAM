@@ -188,7 +188,9 @@ fn test_tor_02_ucwakpo_defaults_shown_labelled_and_recorded() {
     assert_eq!(
         entry["description"],
         "Mesh run resolution: base cell size 500 mm (geometry-derived default); 'wing' Min level \
-         6 and Max level 6 (geometry-derived default)"
+         6 and Max level 6 (geometry-derived default); near-surface refinement added \
+         automatically: level 6 within 15.625 mm, level 5 within 31.25 mm, level 4 within 62.5 \
+         mm, level 3 within 125 mm, level 2 within 250 mm, level 1 within 500 mm"
     );
     let _ = std::fs::remove_dir_all(&ws.case_dir);
     let _ = std::fs::remove_dir_all(&project);
@@ -509,5 +511,65 @@ fn test_tor_02_92zlqet_remesh_from_populated_state_uses_edited_base() {
     finish(&mut ws);
     let block = std::fs::read_to_string(ws.case_dir.join("system/blockMeshDict")).unwrap();
     assert!(block.contains("(124 81 81)"), "{block}");
+    let _ = std::fs::remove_dir_all(&ws.case_dir);
+}
+
+/// TOR-02-uCWaKpo (no silent refinement): the near-surface refinement added for the surface
+/// levels is listed on S-02 with its distances and levels.
+#[test]
+fn test_tor_02_ucwakpo_near_surface_refinement_is_shown() {
+    let ctx = egui::Context::default();
+    let mut ws = wing_workspace("shell", 120);
+    sync(&mut ws);
+    let texts = show(&ctx, &mut ws);
+    assert!(
+        texts.contains(
+            &"Near-surface refinement (added automatically so the surface levels are reached): \
+              level 6 within 15.625 mm, level 5 within 31.25 mm, level 4 within 62.5 mm, level 3 \
+              within 125 mm, level 2 within 250 mm, level 1 within 500 mm"
+                .to_string()
+        ),
+        "{texts:?}"
+    );
+    assert!(texts.contains(&"Min level (wing)".to_string()), "{texts:?}");
+    assert!(texts.contains(
+        &"No refinement zones. Click Add Zone to refine a box, sphere, cylinder, or closed surface."
+            .to_string()
+    ));
+    let _ = std::fs::remove_dir_all(&ws.case_dir);
+}
+
+/// UX Baseline "Destructive actions": "Remove" on a zone asks first; Escape (and Cancel, the
+/// default) keeps the zone.
+#[test]
+fn test_remove_zone_asks_first_and_escape_keeps_it() {
+    let ctx = egui::Context::default();
+    let mut ws = wing_workspace("remove", 120);
+    sync(&mut ws);
+    ws.resolution.add_zone(ZoneKind::Box);
+    ws.resolution.pending_remove = Some(0);
+    let texts = show(&ctx, &mut ws);
+    assert!(
+        texts.contains(&"Remove Box 1? Its settings will be discarded.".to_string()),
+        "{texts:?}"
+    );
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ws.render_screen(ui, Instant::now());
+        });
+    });
+    assert_eq!(ws.resolution.pending_remove, None);
+    assert_eq!(ws.resolution.zones.len(), 1, "the zone is kept");
     let _ = std::fs::remove_dir_all(&ws.case_dir);
 }

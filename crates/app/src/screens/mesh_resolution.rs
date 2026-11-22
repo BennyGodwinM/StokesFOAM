@@ -25,6 +25,14 @@ use meshing::refinement_zone::{
 use meshing::resolution_defaults::{default_base_cell_size, default_surface_levels};
 use std::path::PathBuf;
 
+/// The line naming the near-surface refinement added for the surface levels.
+pub const NEAR_SURFACE_LABEL: &str =
+    "Near-surface refinement (added automatically so the surface levels are reached)";
+
+/// The zones list's empty state.
+pub const ZONES_EMPTY_TEXT: &str =
+    "No refinement zones. Click Add Zone to refine a box, sphere, cylinder, or closed surface.";
+
 /// TOR-02-uCWaKpo: the label next to a value that is still the geometry-derived default.
 pub const DERIVED_LABEL: &str = "Derived from the geometry (default)";
 
@@ -219,6 +227,10 @@ pub struct ResolutionPanel {
     pub rows: Vec<LevelRow>,
     pub boxes: Vec<BoxLevelDraft>,
     pub zones: Vec<ZoneDraft>,
+    /// The zone whose "Remove" is waiting for confirmation, and whether its Cancel still needs
+    /// focus.
+    pub pending_remove: Option<usize>,
+    remove_needs_focus: bool,
     /// The first invalid field from the last rejected Mesh click, with its message.
     pub error: Option<(ResolutionField, String)>,
     /// The field that takes focus next frame.
@@ -260,6 +272,8 @@ impl ResolutionPanel {
                 })
                 .collect(),
             zones: settings.zones.iter().map(ZoneDraft::from_zone).collect(),
+            pending_remove: None,
+            remove_needs_focus: false,
             error: None,
             focus: None,
             legacy_levels: settings.legacy_levels(),
@@ -579,7 +593,56 @@ impl ResolutionPanel {
                 tag(l.derived)
             ));
         }
+        let shell = meshing::case_writer::near_surface_refinement(settings);
+        if !shell.is_empty() {
+            parts.push(format!(
+                "near-surface refinement added automatically: {}",
+                shell_text(&shell, unit)
+            ));
+        }
         format!("Mesh run resolution: {}", parts.join("; "))
+    }
+
+    /// The near-surface refinement the current fields would add (empty while they do not
+    /// parse, or when no surface asks for a level above 0).
+    pub fn near_surface_refinement(&self) -> Vec<(f64, u32)> {
+        let Some(base) = self
+            .base
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|b| b.is_finite() && *b > 0.0)
+        else {
+            return Vec::new();
+        };
+        let mins: Option<Vec<u32>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                r.min
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|l| *l <= MAX_SURFACE_LEVEL)
+            })
+            .collect();
+        let Some(mins) = mins else {
+            return Vec::new();
+        };
+        let settings = MeshSettings {
+            base_cell_size: Some(base),
+            surface_levels: mins
+                .into_iter()
+                .map(|min| PatchLevels {
+                    patch: String::new(),
+                    min,
+                    max: min,
+                    derived: false,
+                })
+                .collect(),
+            ..MeshSettings::default()
+        };
+        meshing::case_writer::near_surface_refinement(&settings)
     }
 
     fn error_for(&self, field: ResolutionField) -> Option<&str> {
@@ -662,7 +725,7 @@ impl ResolutionPanel {
                 ui.label(&name);
                 edited |= Self::text_field(
                     ui,
-                    "Min level",
+                    &format!("Min level ({name})"),
                     &mut self.rows[i].min,
                     ResolutionField::Min(i),
                     focus,
@@ -670,7 +733,7 @@ impl ResolutionPanel {
                 );
                 edited |= Self::text_field(
                     ui,
-                    "Max level",
+                    &format!("Max level ({name})"),
                     &mut self.rows[i].max,
                     ResolutionField::Max(i),
                     focus,
@@ -686,10 +749,22 @@ impl ResolutionPanel {
             self.show_error(ui, ResolutionField::Min(i));
             self.show_error(ui, ResolutionField::Max(i));
         }
+        // The near-surface refinement StokesFOAM adds so these levels are reached
+        // (`case_writer::near_surface_refinement`): shown, never applied unseen.
+        let shell = self.near_surface_refinement();
+        if !shell.is_empty() {
+            ui.label(format!(
+                "{NEAR_SURFACE_LABEL}: {}",
+                shell_text(&shell, unit)
+            ));
+        }
 
         // TOR-02-MJCfHfs / TOR-02-5mrbAla: refinement zones.
         ui.add_space(4.0);
         ui.label("Refinement zones");
+        if self.boxes.is_empty() && self.zones.is_empty() {
+            ui.weak(ZONES_EMPTY_TEXT);
+        }
         let box_bounds = self
             .context
             .as_ref()
@@ -775,9 +850,29 @@ impl ResolutionPanel {
                     32.0,
                 );
                 if ui.button("Remove").clicked() {
-                    remove = Some(i);
+                    self.pending_remove = Some(i);
+                    self.remove_needs_focus = true;
                 }
             });
+            // UX Baseline "Destructive actions": removing a zone discards its fields, so it is
+            // confirmed first; Cancel is the default and Escape cancels.
+            if self.pending_remove == Some(i) {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Remove {name}? Its settings will be discarded."));
+                    let cancel = ui.button("Cancel");
+                    if self.remove_needs_focus {
+                        cancel.request_focus();
+                        self.remove_needs_focus = false;
+                    }
+                    let escape = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                    if cancel.clicked() || escape {
+                        self.pending_remove = None;
+                    } else if ui.button("Remove zone").clicked() {
+                        remove = Some(i);
+                        self.pending_remove = None;
+                    }
+                });
+            }
             for field in [
                 ResolutionField::ZoneCoordinates(i),
                 ResolutionField::ZoneRadius(i),
@@ -801,6 +896,16 @@ impl ResolutionPanel {
         });
         action
     }
+}
+
+/// "level 6 within 15.625 mm, level 5 within 31.25 mm, …" — the near-surface refinement as S-02
+/// and the change history state it.
+pub fn shell_text(shell: &[(f64, u32)], unit: &str) -> String {
+    shell
+        .iter()
+        .map(|(d, k)| format!("level {k} within {} {unit}", format_length(*d)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// How a surface region is named on screen: faces no patch names are "(unnamed faces)".
@@ -974,7 +1079,9 @@ pub(crate) mod tests {
         assert_eq!(
             ResolutionPanel::history_description(&settings, "mm"),
             "Mesh run resolution: base cell size 500 mm (geometry-derived default); 'wing' Min \
-             level 6 and Max level 6 (geometry-derived default)"
+             level 6 and Max level 6 (geometry-derived default); near-surface refinement added \
+             automatically: level 6 within 15.625 mm, level 5 within 31.25 mm, level 4 within \
+             62.5 mm, level 3 within 125 mm, level 2 within 250 mm, level 1 within 500 mm"
         );
     }
 

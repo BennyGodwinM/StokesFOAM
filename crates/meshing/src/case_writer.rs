@@ -375,6 +375,37 @@ impl MeshSettings {
     }
 }
 
+/// TOR-02-uCWaKpo / TOR-02-lPT1Yub (issue #55, seen on real v2406): the near-surface
+/// refinement StokesFOAM adds so the surface levels are reached. Each entry is (distance, level):
+/// cells whose centre is within the distance of the geometry surface are refined to the level.
+/// Distances are in the project's unit, finest level first.
+///
+/// Why it exists: snappyHexMesh finds a surface only where the segment between two
+/// neighbouring cell centres crosses it. After one split, a body thinner than the background
+/// cells (the 100 mm wing at a 500 mm base) can fall between every child segment; refinement
+/// then stops and the body is lost. One parent-cell size per level (base ÷ 2^(k−1) for level
+/// k), up to the lowest surface Min level, finds the surface at every level. The levels the
+/// user set are unchanged.
+///
+/// It is not hidden: the Mesh Workspace lists it under "Surface refinement" as added
+/// automatically, and each run's change-history entry records it. Empty when no surface asks
+/// for a level above 0.
+pub fn near_surface_refinement(settings: &MeshSettings) -> Vec<(f64, u32)> {
+    let Some(base) = settings.base_cell_size else {
+        return Vec::new();
+    };
+    let level_min = settings
+        .surface_levels
+        .iter()
+        .map(|l| l.min)
+        .min()
+        .unwrap_or(0);
+    (1..=level_min)
+        .rev()
+        .map(|k| (base / f64::from(1u32 << (k - 1)), k))
+        .collect()
+}
+
 /// The background domain box, in the project unit, exactly as `blockMeshDict` writes it: the
 /// geometry's bounding box expanded upstream/downstream along X (the chord axis), with a flat
 /// upstream-sized margin on Y and Z.
@@ -818,17 +849,12 @@ fn snappy_hex_mesh_dict_text(
     // the lowest of them, so it never refines a region beyond what that region asked for.
     let level_min = region_levels.iter().map(|l| l.min).min().unwrap_or(0);
     let level_max = region_levels.iter().map(|l| l.max).min().unwrap_or(0);
-    // Issue #55, seen on real v2406: snappyHexMesh finds a surface only where the segment
-    // between two neighbouring cell centres crosses it. After one split, a body thinner than
-    // the background cells (the 100 mm wing at a 500 mm base) can fall between every child
-    // segment, so refinement stops and the body is lost. A graded distance shell on the surface
-    // refines every cell whose centre is within one parent-cell size of it, level by level up
-    // to the surface-wide Min level, so the surface is found at every level. The surface
-    // levels the user set are unchanged.
-    if let (Some(base), true) = (settings.base_cell_size, level_min > 0) {
-        let levels: Vec<String> = (1..=level_min)
-            .rev()
-            .map(|k| format!("({} {k})", m(base / f64::from(1u32 << (k - 1)))))
+    // See `near_surface_refinement`: shown on S-02 and recorded with each run.
+    let shell = near_surface_refinement(settings);
+    if !shell.is_empty() {
+        let levels: Vec<String> = shell
+            .iter()
+            .map(|(d, k)| format!("({} {k})", m(*d)))
             .collect();
         regions.push_str(&format!(
             "        geometryShape\n        {{\n            mode distance;\n            levels ({});\n        }}\n",

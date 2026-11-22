@@ -1921,6 +1921,20 @@ impl StokesFoamApp {
             .open_project_dir
             .as_deref()
             .zip(self.open_project_name.as_deref());
+        // TOR-02-uCWaKpo: every run's resolution is recorded, so a project with no folder to
+        // hold its change history is not meshed (the New Project dialog writes the folder; this
+        // guards any path that leaves a project without one).
+        if project.is_none() {
+            self.mesh.error = Some(crate::widgets::error_banner::ErrorBanner::new(
+                "Cannot mesh: the project has no folder, so the run could not be recorded in its \
+                 change history.",
+                "Create the project with \"New Project\" on the Geometry Workspace (S-01), or \
+                 open one with File > Open Project…, then click Mesh.",
+                "OK",
+            ));
+            self.mesh.state = MeshScreenState::Error;
+            return;
+        }
         let case_rewritten = self.mesh.begin_mesh(
             &mesh,
             &domain,

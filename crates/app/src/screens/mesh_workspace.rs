@@ -1405,18 +1405,17 @@ mod tests {
         )
     }
 
-    /// A workspace whose case folder already holds a mesh boundary with `wing` resolved — what
-    /// a successful real run leaves (the stub backend writes no mesh of its own).
+    /// A metre-project workspace with its own case folder. A run clears the folder's previous
+    /// mesh before blockMesh (`runner::clear_previous_mesh`), so a mesh boundary for the
+    /// "Named patches" check must come from the run itself: `failing_checkmesh_backend` writes
+    /// one with `wing` resolved. A plain `StubBackend` run leaves none, and its Named patches
+    /// row then fails as unreadable.
     fn workspace() -> MeshWorkspace {
-        let ws = MeshWorkspace {
+        MeshWorkspace {
             case_dir: unique_case_dir(),
             length_unit: Some(LengthUnit::Metre),
             ..MeshWorkspace::default()
-        };
-        let poly = ws.case_dir.join("constant/polyMesh");
-        std::fs::create_dir_all(&poly).unwrap();
-        std::fs::write(poly.join("boundary"), boundary_with_wing(120)).unwrap();
-        ws
+        }
     }
 
     fn wait_for_run(workspace: &mut MeshWorkspace) {

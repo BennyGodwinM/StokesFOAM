@@ -32,6 +32,13 @@ pub const RECONSTRUCT_PAR_MESH_SUPERSEDED: &str =
 /// The next run's snappyHexMesh then aborts with "Number of cells in mesh … does not equal size
 /// of cellLevel", so every re-mesh failed. Only these generated directories under the case
 /// folder are touched; the dicts and `constant/triSurface` written by `write_case` stay.
+///
+/// Deliberate: this also deletes a parallel solve's results that were never reconstructed
+/// (time directories inside `processor<N>`). Re-meshing replaces the mesh those results were
+/// computed on, so they cannot be continued or post-processed on the new mesh; the app already
+/// marks the case unsolved when it re-meshes (Run stays locked until Case Setup's Solve runs
+/// again). Reconstructed results in the case's own time directories are not touched. The
+/// fixed shared case folder this runs in is issue #51.
 pub fn clear_previous_mesh(case_dir: &Path) -> std::io::Result<()> {
     let poly_mesh = case_dir.join("constant").join("polyMesh");
     if poly_mesh.is_dir() {
