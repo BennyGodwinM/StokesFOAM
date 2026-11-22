@@ -1715,6 +1715,8 @@ impl StokesFoamApp {
         // TOR-02-LHT4CV6: the material point set on the Geometry Workspace (S-01) is what the
         // Mesh Workspace (S-02) checks before meshing.
         self.mesh.material_point = self.geometry.material_point;
+        // Issue #38: the unit those lengths are in, so the case is written in metres.
+        self.mesh.length_unit = self.geometry.length_units().map(Into::into);
         let backend = (self.mesh_backend)();
         let case_rewritten =
             self.mesh

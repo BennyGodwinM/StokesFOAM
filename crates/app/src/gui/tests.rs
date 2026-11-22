@@ -4064,6 +4064,7 @@ fn test_tor_04_pazj5rl_case_setup_solve_writes_force_coeffs_from_wizard_inputs()
     meshing::case_writer::write_case(
         &case_dir,
         &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+        meshing::case_writer::LengthUnit::Metre,
         &geometry::domain::DomainBox {
             upstream_chords: 2.0,
             downstream_chords: 4.0,

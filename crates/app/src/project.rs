@@ -26,6 +26,18 @@ impl Units {
     }
 }
 
+/// Issue #38: the meshing case writer's name for the project unit, so the case it writes
+/// converts every length to metres.
+impl From<Units> for meshing::case_writer::LengthUnit {
+    fn from(units: Units) -> Self {
+        match units {
+            Units::Millimeters => Self::Millimetre,
+            Units::Meters => Self::Metre,
+            Units::Inches => Self::Inch,
+        }
+    }
+}
+
 const FORBIDDEN_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 
 /// Why `name` cannot be used as a project file name (naming the fix), or `None` if it can.

@@ -8,7 +8,7 @@ use crate::widgets::error_banner::ErrorBanner;
 use geometry::domain::{DomainBox, MaterialPointProblem, RefinementBox};
 use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
-use meshing::case_writer::MeshSettings;
+use meshing::case_writer::{LengthUnit, MeshSettings};
 use meshing::layer_coverage::LayerCoverage;
 use meshing::poly_topology::{CellHighlight, PolyTopology};
 use meshing::quality_parser::QualityCheck;
@@ -138,6 +138,12 @@ pub struct MeshWorkspace {
     /// the Geometry Workspace (S-01); defaults to the origin, which is almost never a correct
     /// placement for real geometry, so a real project is expected to set this explicitly.
     pub material_point: [f32; 3],
+    /// Issue #38 / TOR-01-SSU1p1F: the project's length unit — the unit the geometry, the
+    /// refinement boxes, and the material point are in. The case is written in metres from it,
+    /// and the SI mesh read back (failed-cell highlight, Suggested Fix) is converted back to it.
+    /// Set from the project (`gui.rs`, `project_state.rs`); `None` (no project) blocks meshing
+    /// with a named next step — never a default unit.
+    pub length_unit: Option<LengthUnit>,
     /// TOR-02-beIdTso: the project's parallel core count — defaults to physical cores minus
     /// one, and is the same project value Run & Monitoring uses (TOR-04-RGQuJRC; `gui.rs`
     /// keeps the two screens' fields in step).
@@ -187,6 +193,7 @@ impl Default for MeshWorkspace {
             log_problem: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             material_point: [0.0, 0.0, 0.0],
+            length_unit: None,
             cores: CoreCountField::detect(),
             yplus_freestream_speed: String::new(),
             yplus_reference_length: String::new(),
@@ -222,6 +229,17 @@ impl MeshWorkspace {
             self.state = ScreenState::Error;
             return false;
         }
+        let Some(unit) = self.length_unit else {
+            self.error = Some(ErrorBanner::new(
+                "Cannot mesh: the project has no length unit, so the case could not be written \
+                 in metres.",
+                "Create a project with \"New Project\" on the Geometry Workspace (S-01) to choose \
+                 its unit, then click Mesh.",
+                "OK",
+            ));
+            self.state = ScreenState::Error;
+            return false;
+        };
         let Some(num_cores) = self.cores.value else {
             self.error = Some(ErrorBanner::new(
                 "Cannot mesh: the project has no core count.",
@@ -235,6 +253,7 @@ impl MeshWorkspace {
         if let Err(e) = meshing::case_writer::write_case(
             &self.case_dir,
             mesh,
+            unit,
             domain,
             refinement_boxes,
             patches,
@@ -371,7 +390,12 @@ impl MeshWorkspace {
         if let Some(t) = &self.topology {
             return Ok(Arc::clone(t));
         }
-        let t = Arc::new(PolyTopology::load(&self.case_dir)?);
+        // Issue #38: the mesh is in metres; the geometry it is drawn over and compared with is
+        // in the project's unit.
+        let unit = self.length_unit.ok_or_else(|| {
+            "the project's length unit is not known (no project is open)".to_string()
+        })?;
+        let t = Arc::new(PolyTopology::load(&self.case_dir)?.into_unit(unit));
         self.topology = Some(Arc::clone(&t));
         Ok(t)
     }
@@ -1199,9 +1223,11 @@ mod tests {
         ))
     }
 
+    /// A metre project's workspace (the fixtures' geometry is in metres).
     fn workspace() -> MeshWorkspace {
         MeshWorkspace {
             case_dir: unique_case_dir(),
+            length_unit: Some(LengthUnit::Metre),
             ..MeshWorkspace::default()
         }
     }
@@ -1355,6 +1381,7 @@ mod tests {
         let dir = unique_case_dir();
         let mut ws = MeshWorkspace {
             case_dir: dir.clone(),
+            length_unit: Some(LengthUnit::Metre),
             ..MeshWorkspace::default()
         };
         let now = Instant::now();
@@ -1739,6 +1766,66 @@ mod tests {
             text_list(&after).contains(&"Highlighting 2 failed cells in the viewport.".to_string())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #38 / TOR-02-Yo3vqyT: in a millimetre project the case (and so the mesh) is in
+    /// metres, but the geometry it is drawn over stays in millimetres — the highlighted cells
+    /// 3-4 (x in [3, 5] m in the SI mesh) are drawn at x in [3000, 5000] mm, on the geometry.
+    #[test]
+    fn test_issue_38_millimetre_project_highlight_is_drawn_in_millimetres() {
+        let mut ws = MeshWorkspace {
+            length_unit: Some(LengthUnit::Millimetre),
+            ..workspace()
+        };
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(&test_mesh(), &unit_domain(), &[], &named_patches(), || {
+            Box::new(failing_checkmesh_backend())
+        });
+        wait_for_run(&mut ws);
+        let skewness = ws
+            .checks()
+            .iter()
+            .position(|c| c.name.to_lowercase().contains("skew"))
+            .expect("a skewness check");
+        assert_eq!(ws.toggle_highlighted_check(skewness), vec![3, 4]);
+        let highlight = ws.highlight.clone().expect("cells highlighted");
+        assert!(!highlight.mesh.vertices.is_empty());
+        for v in &highlight.mesh.vertices {
+            assert!(
+                (3000.0..=5000.0).contains(&v[0]),
+                "vertex {v:?} is not in millimetres"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #38: with no project unit the case cannot be written in metres, so meshing is
+    /// blocked with the problem and the next step named — never a default unit — and no mesher
+    /// process starts.
+    #[test]
+    fn test_issue_38_begin_mesh_without_a_project_unit_is_blocked() {
+        let mut ws = MeshWorkspace {
+            length_unit: None,
+            ..workspace()
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let started_clone = started.clone();
+        let rewritten = ws.begin_mesh(&test_mesh(), &unit_domain(), &[], &named_patches(), {
+            move || {
+                started_clone.store(true, Ordering::Relaxed);
+                Box::new(StubBackend::new())
+            }
+        });
+        assert!(!rewritten, "no case file is written");
+        assert_eq!(ws.state, ScreenState::Error);
+        assert_eq!(
+            ws.error.as_ref().unwrap().display_text(),
+            "Cannot mesh: the project has no length unit, so the case could not be written in \
+             metres. Create a project with \"New Project\" on the Geometry Workspace (S-01) to \
+             choose its unit, then click Mesh."
+        );
+        assert!(!started.load(Ordering::Relaxed));
+        assert!(!ws.case_dir.join("system/blockMeshDict").exists());
     }
 
     // ---- TOR-02-tJ0k0k0 -----------------------------------------------------------------
