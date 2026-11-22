@@ -360,8 +360,11 @@ git add <files> && git commit -m "feat: ..."       # Commit after verification
    git push origin main && git push origin develop && git push origin vX.Y.Z
    ```
 
-**Note:** CI is GitHub Actions (`.github/workflows/ci.yml`, added by Epic mVeMcNZ): build, test,
-clippy, and fmt on `windows-latest` for every push to `develop`/`main` and every pull request.
+**Note:** CI is GitHub Actions (`.github/workflows/ci.yml`, added by Epic mVeMcNZ): fmt, clippy,
+and test on `windows-latest` (cargo-cached) for every non-draft pull request and every push to
+`main`. Docs/requirements-only changes (`docs/**`, `*.md`) skip CI, and a newer push to the same PR
+cancels the older run. Actions minutes are limited (private repo, Windows bills at 2x), so run the
+full local gates before pushing, and push a PR branch only when it is ready for review.
 Branch protection is not enabled on this repository (private repo on GitHub's free
 plan), so steps 2–6 push directly to `main` and `develop` with no gate; enable protection (upgrade
 to GitHub Pro or make the repo public) before adding collaborators who should go through pull
