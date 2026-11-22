@@ -99,6 +99,7 @@ fn test_restores_size_position_clamped() {
         window: Some(window_placement::Placement {
             normal: [120, 80, 1520, 980],
             maximized: true,
+            dpi: 144,
         }),
         active_tab: 3,
         last_project_dir: None,
@@ -182,7 +183,9 @@ fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_the_state_file() {
     app.hwnd = Some(first.hwnd);
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
-    let (moved_to, moved_to_placement) = window_placement::test_rect();
+    // The whole work area: restores exactly on any display with the app's 1024 x 768 minimum
+    // window size applied (see `test_rect_full`).
+    let (moved_to, moved_to_placement) = window_placement::test_rect_full();
     first.set_rect(moved_to);
     first.maximize();
     frame(&ctx, &mut app, vec![]);
