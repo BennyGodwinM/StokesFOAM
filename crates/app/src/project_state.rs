@@ -340,6 +340,8 @@ impl ProjectState {
         mesh.override_recorded = self.mesh.override_recorded;
         mesh.mesh_settings = self.mesh.mesh_settings;
         mesh.material_point = self.mesh.material_point;
+        // Issue #38: a restored mesh is in metres; its highlight converts back to this unit.
+        mesh.length_unit = self.project.as_ref().map(|p| p.units.into());
         if let Some(n) = self.mesh.num_cores {
             mesh.cores.set(n);
         }
@@ -612,6 +614,33 @@ pub(crate) mod tests {
         assert_eq!(recaptured, state);
         assert_eq!(case_setup.state, CaseScreenState::Populated);
         assert_eq!(geometry.state, GeometryScreenState::Populated);
+        // Issue #38: the restored Mesh Workspace knows the project's unit, so a restored
+        // mesh's highlight converts back from metres.
+        assert_eq!(
+            mesh.length_unit,
+            Some(meshing::case_writer::LengthUnit::Metre)
+        );
+    }
+
+    /// Issue #38: a restored millimetre project's Mesh Workspace converts in millimetres.
+    #[test]
+    fn test_issue_38_apply_sets_mesh_length_unit_from_project() {
+        let mut geometry = GeometryWorkspace::default();
+        let mut mesh = MeshWorkspace::default();
+        let mut case_setup = CaseSetupWizard::default();
+        let mut run = RunMonitoring::default();
+        let mut state = non_trivial_state();
+        state.project.as_mut().unwrap().units = Units::Millimeters;
+        state.apply(ScreensMut {
+            geometry: &mut geometry,
+            mesh: &mut mesh,
+            case_setup: &mut case_setup,
+            run: &mut run,
+        });
+        assert_eq!(
+            mesh.length_unit,
+            Some(meshing::case_writer::LengthUnit::Millimetre)
+        );
     }
 
     /// The per-frame fingerprint changes on a small edit and on a mesh replacement, and is
