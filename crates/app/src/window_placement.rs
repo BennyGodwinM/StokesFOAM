@@ -486,7 +486,6 @@ pub(crate) mod test_window {
             unsafe { ShowWindow(self.hwnd, SW_RESTORE) };
         }
 
-        /// The window's current outer rectangle in screen coordinates.
         /// Runs this thread's message loop until no message is waiting — what a real window's
         /// event loop does with posted messages such as WM_CLOSE.
         pub(crate) fn pump_messages(&self) {
@@ -506,6 +505,7 @@ pub(crate) mod test_window {
             unsafe { IsWindow(self.hwnd) != 0 }
         }
 
+        /// The window's current outer rectangle in screen coordinates.
         pub(crate) fn rect(&self) -> [i32; 4] {
             let mut r = Rect::default();
             // SAFETY: `r` outlives the call; `hwnd` is a live window owned by this test.

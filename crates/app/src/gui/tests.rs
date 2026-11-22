@@ -1397,6 +1397,85 @@ fn test_menu_clicks_wake_an_idle_window_and_are_handled_next_frame() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #50 review: autosaving and scheduling the next autosave share one condition. With the
+/// Recover Project? dialog open — even with no recovery pending and a project open — neither
+/// runs, so no frame is scheduled for an autosave that would never happen (an overdue schedule
+/// would otherwise repaint nonstop).
+#[test]
+fn test_no_autosave_wakeups_while_the_recover_dialog_is_open() {
+    let dir = unique_dir("autosave-guard");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Guard Study");
+    app.geometry.recover_dialog_open = true;
+    assert!(app.pending_recovery.is_none());
+    assert!(!app.autosave_active());
+    // An autosave long overdue.
+    app.last_autosave = Instant::now() - Duration::from_secs(600);
+    let ctx = egui::Context::default();
+    // The dialog's own fade-in repaints for its first few frames; then nothing may.
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..12 {
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        repaint_delay(&output),
+        Duration::MAX,
+        "no wake-up scheduled while autosave is suspended"
+    );
+
+    // Dialog closed: autosave runs (overdue) and the next one is scheduled ~30 s out.
+    app.geometry.recover_dialog_open = false;
+    let output = frame(&ctx, &mut app, vec![]);
+    let delay = repaint_delay(&output);
+    assert!(
+        delay > Duration::from_secs(20) && delay <= project_store::autosave::AUTOSAVE_INTERVAL,
+        "{delay:?}"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #50 review: a project save that fails on the writer thread wakes the idle UI at once
+/// (an immediate repaint request, made from that thread with no other input), and the very next
+/// frame shows the failure on the project banner.
+#[test]
+fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
+    let dir = unique_dir("save-failure-wake");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Failing Study");
+    let ctx = egui::Context::default();
+    app.wake_on_write_failure(&ctx);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let immediate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let immediate = immediate.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay == Duration::ZERO {
+                immediate.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
+    std::fs::remove_dir_all(&dir).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
+    app.writer.flush();
+    assert!(
+        immediate.load(Ordering::SeqCst),
+        "the failure woke the UI from the writer thread"
+    );
+    assert!(app.project_banner.is_none(), "not shown until a frame runs");
+
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        app.project_banner.is_some(),
+        "the woken frame shows the failure"
+    );
+    drop(app);
+}
+
 /// TOR-01-i2wX5oD / TOR-08-DCa18VD (mechanism half): calls the real
 /// `StokesFoamApp::do_undo`/`do_redo` — the exact functions `update()`'s Ctrl+Z/Ctrl+Shift+Z
 /// handlers call — against a real edit, exercising the `ProjectState`-snapshot undo/redo.

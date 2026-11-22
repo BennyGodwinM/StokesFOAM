@@ -685,13 +685,25 @@ impl StokesFoamApp {
                 self.hwnd = Some(hwnd);
                 let router = self.menu_router(ctx, Box::new(move || post_close_message(hwnd)));
                 muda::MenuEvent::set_event_handler(Some(move |event| router.route(event)));
+                self.wake_on_write_failure(ctx);
             }
         }
     }
 
     #[cfg(not(windows))]
-    fn attach_native_menu_if_needed(&mut self, _ctx: &egui::Context, _frame: &eframe::Frame) {
-        self.native_menu_attached = true;
+    fn attach_native_menu_if_needed(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+        if !self.native_menu_attached {
+            self.native_menu_attached = true;
+            self.wake_on_write_failure(ctx);
+        }
+    }
+
+    /// A failed project save or autosave wakes the UI at once, so its banner
+    /// (`report_write_failures`) shows without waiting for other input — an idle window no
+    /// longer repaints on its own (issue #50).
+    fn wake_on_write_failure(&self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.writer.on_failure(move || ctx.request_repaint());
     }
 
     /// The router for this app's native menu: queues clicks for `ui_frame` and wakes `ctx`;
@@ -981,7 +993,7 @@ impl StokesFoamApp {
     /// with an empty one). Only a snapshot is taken here; serializing and writing happen on
     /// the writer thread, so the frame never waits on the disk.
     fn maybe_autosave_at(&mut self, now: Instant) {
-        if self.pending_recovery.is_some() || self.geometry.recover_dialog_open {
+        if !self.autosave_active() {
             return;
         }
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
@@ -1000,11 +1012,21 @@ impl StokesFoamApp {
         self.recovery_generation = self.recovery_generation.next();
     }
 
+    /// The one condition both autosaving and scheduling the next autosave use: a project is open
+    /// and no Recover Project? decision is pending. Were the two to differ, a frame could be
+    /// scheduled for an autosave that never runs — and, overdue forever, repaint nonstop.
+    fn autosave_active(&self) -> bool {
+        self.open_project_dir.is_some()
+            && self.open_project_name.is_some()
+            && self.pending_recovery.is_none()
+            && !self.geometry.recover_dialog_open
+    }
+
     /// TOR-08-EV9wIAO / TOR-08-jXiRL4l: with a project open, wakes the UI when the next autosave
     /// is due. Autosave runs inside a frame, and an idle window no longer repaints on its own
     /// (issue #50) — without this, edits followed by inactivity would never be autosaved.
     fn schedule_next_autosave(&self, ctx: &egui::Context) {
-        if self.open_project_dir.is_none() || self.pending_recovery.is_some() {
+        if !self.autosave_active() {
             return;
         }
         let due =
