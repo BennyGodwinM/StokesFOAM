@@ -116,6 +116,101 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-03-vR41Xtr",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Force coefficients can only agree with a hand-built OpenFOAM run if the moment reference the engineer types in reaches the force function objects with its units converted correctly, so the wizard has to handle that conversion."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "While completing the boundary setup, the engineer supplies the point moments are taken about, and the wizard carries it into the written case without any manual editing."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-N4s1gMg",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Validation before save covers the force reference inputs that wall patches need, so those inputs start blank and block saving until the engineer supplies them rather than being guessed."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "For a wall patch on the boundary-conditions step, the engineer must fill in the moment centre, freestream density, and axis directions, and the wizard names whichever one is still missing."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-CalFuzr",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Matching force coefficients against a manual run requires the freestream density to reach the force objects in SI units, so the value the engineer enters must be written through unchanged."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "The engineer sets the freestream density as part of the case boundary setup and expects the force-reporting objects of the solved case to use that same value."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-PgMEjaV",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Force coefficients only match a manual run when the drag, lift, and pitch directions are unit vectors, so the wizard normalizes whatever lengths the engineer enters."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "The engineer types the drag, lift, and pitch-axis directions in any convenient length, and the case the wizard writes uses them as unit directions."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-03-hwXMIep",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Validation before save has to catch degenerate or non-orthogonal force directions at entry, because the solver would otherwise produce misleading coefficients without any error."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "If the engineer enters a zero-length or mutually non-perpendicular set of directions, the wizard names the conflict and returns focus to the field that needs fixing instead of writing the case."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []

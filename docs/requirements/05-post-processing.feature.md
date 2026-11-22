@@ -51,3 +51,22 @@ Scenario: [TOR-05-2qbyXRx] Post-Processing shall report force and moment totals 
     When the user opens the Force Breakdown table
     Then the table should list "wing", "fuselage", and "Total", each with pressure, viscous, and total force components and moments about the project moment centre
     And each value should equal the matching value in the case's forces output within 0.01 percent
+
+
+# --------------------------------------------------------------------------------------------------
+# Moments and Coefficients About the User's Moment Centre and Axes
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-05-V23A6L9] Post-Processing shall report each patch's moments about the moment centre set in Case Setup, equal to the moments about the origin transferred by M' = M - r x F
+    Given two converged runs of the same metre-project case on the same mesh with the Wall patch "wing", identical except that the Case Setup moment centre is (0, 0, 0) m in the first and (0.25, 0, 0.05) m in the second
+    When the user opens the Force Breakdown table on Post-Processing (S-05) for each run
+    Then the second run's table should name its moment centre as (0.25, 0, 0.05) m
+    And each "wing" and "Total" force in the second run should equal the first run's within 1e-9 relative
+    And each "wing" and "Total" moment in the second run should equal M - r x F from the first run's M and F, with r = (0.25, 0, 0.05) m, within 1e-9 relative
+    And the second run's last Cm in its forceCoeffs output should equal the transferred total moment's pitch-axis component divided by (0.5 rhoInf magUInf^2 Aref lRef), within 1e-9 relative
+
+Scenario: [TOR-05-iCIHWPF] Post-Processing shall report each patch's drag, lift, and pitching moment along the drag direction, lift direction, and pitch axis set in Case Setup
+    Given a converged metre-project run with the Wall patch "wing" whose Case Setup drag direction is (1, 0, 0), lift direction (0, 0, 1), and pitch axis (0, -1, 0)
+    When the user opens the Force Breakdown table on Post-Processing (S-05)
+    Then the "wing" and "Total" rows should each show a Drag, a Lift, and a Pitching moment column
+    And each row's Drag should equal its force dotted with (1, 0, 0), its Lift its force dotted with (0, 0, 1), and its Pitching moment its moment about the moment centre dotted with (0, -1, 0), each within 1e-9 relative
