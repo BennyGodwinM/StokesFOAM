@@ -231,6 +231,186 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-02-92ZLqEt",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The Meshing scope is built around a blockMesh wrapper, so the background size the user sets is the first input that wrapper consumes."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Pressing Mesh builds the background mesh from the engineer's base size, and the engineer needs to see the size actually achieved along each axis before trusting it."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-uCWaKpo",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "Tuning many snappyHexMesh parameters with no feedback is a named pain point; starting from geometry-derived values that resolve each patch removes much of that blind tuning."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 5,
+            "paraphrase": "The engineer starts refinement from sensible, visibly labelled values for the base size and each patch rather than entering every number from scratch."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-YcWdTQp",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "Problems that only surface once a long run is underway are a named pain point; rejecting bad mesh inputs at entry, before any process starts, addresses that directly."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "When Mesh is pressed with an unusable size or level, the workspace should refuse to launch the mesher and point at the field that needs fixing."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-lPT1Yub",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The snappyHexMesh wrapper is in MVP scope, so the surface refinement it applies to each named patch must follow the declared level exactly."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Pressing Mesh runs snappyHexMesh, which is where the patch-surface refinement the engineer set takes effect."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-MJCfHfs",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Domain and refinement-shape definition is in MVP scope, so each zone must refine exactly the region and level the engineer defined."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 5,
+            "paraphrase": "The engineer defines refinement regions around the geometry; this requirement makes each region's level apply to the cells it was meant to cover."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-5mrbAla",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Refinement shapes drawn on the geometry side must carry over into meshing, so the geometry-to-mesh handoff for them is part of the MVP scope."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 5,
+            "paraphrase": "A refinement box added on the Geometry Workspace should appear on the Mesh Workspace where its level can be set, rather than being re-entered."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-vxorSeC",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "Setup mistakes should be caught before a multi-hour meshing run rather than discovered after it; refusing an unmeshable zone up front serves that."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Pressing Mesh with a zone the mesher cannot use should stop before the mesher starts, and the engineer should be told what to change."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-2WFU7r2",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Distance-based refinement around a surface belongs to the snappyHexMesh wrapper scope and gives graded cells away from walls without adaptive refinement, which is out of scope."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 5,
+            "paraphrase": "While defining the refinement region around the geometry, the engineer needs to control how refinement tapers away from a surface, not only a single box."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-EioUsOx",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Mesh quality must be gated before solving, and a patch the mesh does not resolve is a failure that must be caught and named before the solver runs."
+          },
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The mesh quality gate scenario names the failed check and the path to a fix; a missing patch is such a failure, and the named route is to refine the mesh rather than accept it."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S3",
+            "step": 1,
+            "paraphrase": "A patch with no faces appears as a failed row in the Mesh Check table with a specific value, next to the other checks."
+          },
+          {
+            "scenario": "S3",
+            "step": 5,
+            "paraphrase": "The Case Setup tab stays disabled while a patch has no faces, and the override route the gate otherwise allows is not offered for this failure."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []
