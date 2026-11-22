@@ -7,6 +7,14 @@
 //! window rectangles, has no race: a frame that reports the maximized rectangle before the
 //! maximized flag, or the default creation rectangle before a restore takes effect, can never be
 //! mistaken for the normal geometry.
+//!
+//! A window minimized from the maximized state is recorded as maximized (Windows'
+//! `WPF_RESTORETOMAXIMIZED`), so it comes back maximized.
+//!
+//! Units: the rectangle is in physical pixels, as Windows stores placements. Restored onto a
+//! display with a different scale factor than the one it was saved on, the window keeps its
+//! pixel size (so it looks larger or smaller by the ratio of the two scales); position and
+//! maximized state are unaffected, and the rectangle is still clamped onto the display.
 
 use serde::{Deserialize, Serialize};
 
@@ -101,7 +109,11 @@ mod win32 {
     }
 
     const SW_SHOWNORMAL: u32 = 1;
+    const SW_SHOWMINIMIZED: u32 = 2;
     const SW_SHOWMAXIMIZED: u32 = 3;
+    const SW_MINIMIZE: u32 = 6;
+    const SW_SHOWMINNOACTIVE: u32 = 7;
+    const WPF_RESTORETOMAXIMIZED: u32 = 0x0002;
     const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
@@ -151,7 +163,11 @@ mod win32 {
         }
         Some(Placement {
             normal: to_array(wp.normal_position),
-            maximized: wp.show_cmd == SW_SHOWMAXIMIZED,
+            maximized: wp.show_cmd == SW_SHOWMAXIMIZED
+                || (matches!(
+                    wp.show_cmd,
+                    SW_SHOWMINIMIZED | SW_MINIMIZE | SW_SHOWMINNOACTIVE
+                ) && wp.flags & WPF_RESTORETOMAXIMIZED != 0),
         })
     }
 
@@ -247,6 +263,26 @@ mod tests {
         assert_eq!(pulled.normal[2] - pulled.normal[0], 900, "size kept");
         assert_eq!(pulled.normal[3] - pulled.normal[1], 700, "size kept");
     }
+
+    /// A window minimized from maximized is recorded as maximized (WPF_RESTORETOMAXIMIZED) —
+    /// relaunched, it comes back maximized; one minimized from normal comes back normal.
+    #[cfg(windows)]
+    #[test]
+    fn test_minimized_from_maximized_is_recorded_maximized() {
+        let window = test_window::TestWindow::new();
+        window.set_rect([150, 110, 950, 710]);
+        window.maximize();
+        window.minimize();
+        let p = read(window.hwnd).expect("placement");
+        assert!(p.maximized, "{p:?}");
+        assert_eq!(p.normal, [150, 110, 950, 710]);
+
+        let normal = test_window::TestWindow::new();
+        normal.set_rect([150, 110, 950, 710]);
+        normal.restore();
+        normal.minimize();
+        assert!(!read(normal.hwnd).expect("placement").maximized);
+    }
 }
 
 /// A real, plain top-level Win32 window (built-in STATIC class) for tests that drive the
@@ -283,10 +319,16 @@ pub(crate) mod test_window {
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, f: u32) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
     }
 
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    /// Layered (made fully transparent below), no taskbar button, never activated by a click —
+    /// so test windows never flash on screen.
+    const WS_EX_INVISIBLE_TEST: u32 = 0x0008_0000 | 0x0000_0080 | 0x0800_0000;
+    const LWA_ALPHA: u32 = 0x0000_0002;
     const SW_HIDE: i32 = 0;
+    const SW_SHOWMINIMIZED: i32 = 2;
     const SW_SHOWMAXIMIZED: i32 = 3;
     const SW_RESTORE: i32 = 9;
     const SWP_NOZORDER_NOACTIVATE: u32 = 0x0004 | 0x0010;
@@ -296,14 +338,14 @@ pub(crate) mod test_window {
     }
 
     impl TestWindow {
-        /// A hidden window at (100, 100), 640 x 480.
+        /// A hidden, fully transparent window at (100, 100), 640 x 480.
         pub(crate) fn new() -> Self {
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             let title: Vec<u16> = "StokesFOAM placement test\0".encode_utf16().collect();
             // SAFETY: both strings are NUL-terminated and outlive the call.
             let hwnd = unsafe {
                 CreateWindowExW(
-                    0,
+                    WS_EX_INVISIBLE_TEST,
                     class.as_ptr(),
                     title.as_ptr(),
                     WS_OVERLAPPEDWINDOW,
@@ -318,7 +360,15 @@ pub(crate) mod test_window {
                 )
             };
             assert_ne!(hwnd, 0, "could not create a test window");
+            // SAFETY: `hwnd` is the live layered window just created.
+            unsafe { SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) };
             Self { hwnd }
+        }
+
+        /// Minimizes the window, as the title bar's Minimize button does.
+        pub(crate) fn minimize(&self) {
+            // SAFETY: `hwnd` is a live window owned by this test.
+            unsafe { ShowWindow(self.hwnd, SW_SHOWMINIMIZED) };
         }
 
         /// Moves and resizes the window, as a user dragging its frame does.
