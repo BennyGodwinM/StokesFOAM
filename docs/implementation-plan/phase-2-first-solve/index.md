@@ -10,3 +10,4 @@
 | cWg5k62 | [Geometry, Mesh & Run Depth](epic-cWg5k62-geometry-mesh-and-run-depth.md) | 5SBgt9C, REIorbV, YptOlU9 |
 | QS1WSmb | [Results Depth — Derived Fields & Force Breakdown](epic-QS1WSmb-results-depth.md) | jNF7Dy7 |
 | 5VCJdAl | [Settings > OpenFOAM — Choosing the OpenFOAM Installation](epic-5VCJdAl-openfoam-settings.md) | REIorbV, YptOlU9, KbcEj8T |
+| wrFr73e | [Mesh Resolution — Base Cell Size, Surface Levels & Refinement Zones](epic-wrFr73e-mesh-resolution.md) | REIorbV, 5SBgt9C, cWg5k62 |
