@@ -54,11 +54,15 @@ Scenario: [TOR-02-hE7TqDN] The Mesh Workspace shall keep the Case Setup workflow
     Then the "Case Setup" tab should be disabled
     And it should become enabled only once the mesh check passes or an override is recorded
 
-Scenario: [TOR-02-U0wFzhR] The Mesh Workspace shall require a one-line justification to override a failed quality gate, and record the override in the change history
-    Given a mesh with 1 failed check
+Scenario: [TOR-02-JUj2d4X] The Mesh Workspace shall require a one-line justification to override a failed quality gate whose failed checks do not include the "Named patches" check, and record the override in the change history
+    Given a mesh with 1 failed check, which is not the "Named patches" check
     When the user clicks "Override…" and types a justification, then clicks "Override and Solve"
     Then the Case Setup tab should become enabled
     And the change history should contain a new entry recording the override and its justification
+    Given a mesh whose failed checks include the "Named patches" check
+    When the user looks at the Mesh Workspace (S-02)
+    Then the "Override…" button should not be available
+    And the "Case Setup" tab on the workflow bar should stay disabled
 
 
 # --------------------------------------------------------------------------------------------------

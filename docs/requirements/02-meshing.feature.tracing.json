@@ -137,25 +137,6 @@
       }
     },
     {
-      "id": "TOR-02-U0wFzhR",
-      "traces_to": {
-        "vision": [
-          {
-            "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "An override path is part of the mesh-gate goal, provided it is explicit and logged rather than silent."
-          }
-        ],
-        "conops": [
-          {
-            "scenario": "S3",
-            "step": 4,
-            "paraphrase": "The engineer can accept a failing mesh by entering a one-line reason, and the decision is recorded in the change history."
-          }
-        ],
-        "claude_md": []
-      }
-    },
-    {
       "id": "TOR-02-LHT4CV6",
       "traces_to": {
         "vision": [
@@ -412,6 +393,30 @@
             "scenario": "S1",
             "step": 6,
             "paraphrase": "Clicking Mesh is the moment the check runs, so no mesher process is started for a domain that would drop the patch."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-JUj2d4X",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The mesh gate allows an explicit, logged override for quality failures, but not for a mesh that has lost a surface the user named."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S3",
+            "step": 4,
+            "paraphrase": "The engineer can accept a failing mesh with a one-line reason recorded in the history; that route is withheld when a named patch is missing from the mesh."
+          },
+          {
+            "scenario": "S3",
+            "step": 5,
+            "paraphrase": "Case Setup stays locked until the mesh passes or a permitted override is recorded."
           }
         ],
         "claude_md": []
