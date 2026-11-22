@@ -10,7 +10,13 @@ Headless runs:
 - exit 2 or 1 with the TOR texts before anything starts;
 - mesh an unmeshed base case first, writing `<case>/mesh.log`.
 
-Shipped as two PRs from this branch: #78 (part A: core, GUI and dialect) and part B (headless and close-out).
+Shipped as two PRs from this branch: #78 (part A: core, GUI and dialect; merged) and part B (headless and close-out).
+
+Part B also carries the items the PM's review of #78 asked for, all done:
+- **No silent fallback.** Solver `Time = …` lines that cannot be read as iterations (`Time = 12 CAD`, `0.5s`) log one WARN and show a notice on S-04: "Residuals could not be read from this solver's output (unrecognised time format '…'). Convergence cannot be detected."
+- **Browse… when listing fails.** If listing the distributions fails, an installation found with Browse… is still listed and usable once saved.
+- **A real check of the app's own convergence stop** (TOR-04-vLvHbD1) on both versions, on a case with no `residualControl`.
+- **TOR-04-3mOGcaL** (added through docs PR #85): the real pitzDaily tutorial runs headless on both lines and matches a hand run.
 
 ## Deferrals
 Count: 0
@@ -33,6 +39,9 @@ None
 | `crates/app/src/screens/{mesh_workspace,run_monitoring,convergence_study}.rs` | `DEFAULT_DISTRIBUTION` removed; the chosen installation threaded in; named mesh and run failures. |
 | `crates/app/src/cli.rs`, `crates/app/src/main.rs` | `--openfoam`, `resolve_installation`, `HeadlessOptions`, and debug-only `--stub-installations` / `--app-state` for the CLI tests. |
 | `crates/app/src/gui/tests.rs`, `crates/app/tests/cli.rs` | App-level TOR tests, plus two ignored real-solver validations. |
+| `crates/app/tests/real_headless_pitzdaily.rs` | New: TOR-04-3mOGcaL against the real solvers (ignored by default). |
+| `crates/run-control/src/residual.rs`, `fixtures_openfoam11_foamrun.log` | OpenFOAM 11 `Time = 1s` lines; unreadable time formats reported (`unreadable_time_format`). |
+| `crates/run-control/tests/real_solvers.rs` | New real-solver tests: live residuals and convergence detection; the app's own convergence stop. |
 | `docs/requirements/04-run-control.feature.md`, `.tracing.json`, `changes/2026-11-22-uxbPk3r.toml` | Amendment CR-uxbPk3r. |
 
 ## Spec Deviations
@@ -56,9 +65,11 @@ Why the requirement had to change: the app meshes imported geometry with snappyH
 - **Headless meshing:** runs only when a variant has `system/blockMeshDict` and no `constant/polyMesh/faces`. It is serial: `blockMesh`, plus `snappyHexMesh -overwrite` if that dictionary exists.
 - **Tests:** unit tests run against `FixtureProbe` (the app defaults to it under `cfg(test)`). The real-WSL2 and real-solver tests are `#[ignore]` (nightly validation per implementation-plan §7.1) and were run here.
 
-**Older defects found during real-solver validation (not this epic's anchors; reported to the PM)**
-- A 1-core mesh runs `mpirun -np 1 snappyHexMesh -parallel`, which v2406 aborts.
-- After a parallel mesh, a parallel solve's `decomposePar` refuses ("Case is already decomposed"), because the mesh run leaves its `processor*` folders behind.
+**Older defects found during real-solver validation (not this epic's anchors; reported to the PM; issues #79 and #80 are planned separately)**
+- **#80:** a 1-core mesh runs `mpirun -np 1 snappyHexMesh -parallel`, which v2406 aborts.
+- **#79:** after a parallel mesh, a parallel solve's `decomposePar` refuses ("Case is already decomposed"). OpenFOAM 11 refuses even with `-force`. A fix, real-validated, is in the shared notes (`issue-79-80-findings.md`); it was taken out of this epic to avoid clashing with epic wrFr73e.
+- **`reconstructPar` without `-latestTime`** rebuilds every written time step (the app writes every iteration), so S-04 stays "Running" for minutes after the solve.
+- **TOR-04-vLvHbD1 on real WSL2:** both versions ignore the app's `stopAt writeNow` edit to `controlDict` on `/mnt/c`. The app's convergence stop therefore ends the run through its 120 s fallback, which stops the process, not through the solver's own final write. The run still ends Converged and resumable.
 
 Design skills used: frontend-design:frontend-design
 
@@ -93,6 +104,7 @@ Implementer's own assessment; `/peak-workflow:wrapup-epic` re-verifies independe
 | TOR-04-RwbAli4 | PASS | `test_tor_04_rwbali4_*` | as above |
 | TOR-04-wjEjkTu | PASS | `test_tor_04_wjejktu_*` (screen and app start) | `chosen_missing`, never replaced |
 | TOR-04-GAvLFt0 | PASS | `test_tor_04_gavlft0_mesh_*`, `test_tor_04_gavlft0_run_*` | `Refusal::ChosenMissing` |
+| TOR-04-3mOGcaL | PASS | `crates/app/tests/real_headless_pitzdaily.rs` (real solvers: v2406 pitzDaily and 11 pitzDailySteady, 12225 cells, iterations 281 and 287, relative L2 = 0) | `cli::run_script` with `--openfoam`; per-version dialect |
 
 ## Verification Results (self-assessment)
 **Quality gates**
@@ -115,6 +127,23 @@ Implementer's own assessment; `/peak-workflow:wrapup-epic` re-verifies independe
   - with 11 saved: `mesh.log` / `run.log` Version "11";
   - with `--openfoam Ubuntu:v2406`: "2406";
   - the unknown, none-chosen and missing refusals exit 2 / 1 / 1, and nothing is created.
+- TOR-04-3mOGcaL, `run-script --headless --openfoam`, on each version's own pitzDaily tutorial:
+
+  | Version | Tutorial | Cells | Iteration | Relative L2 (p) | Relative L2 (U) |
+  |---|---|---|---|---|---|
+  | v2406 | `incompressible/simpleFoam/pitzDaily` | 12225 | 281 | 0 | 0 |
+  | 11 | `incompressibleFluid/pitzDailySteady` | 12225 | 287 | 0 | 0 |
+
+  Both runs end `completed (converged)`.
+- `real_solvers.rs`, live residuals and convergence detection (each version's steady pitzDaily, run through `RunSession`): one sample per iteration on both versions, including OpenFOAM 11's `Time = 1s` lines. Detected Converged at iteration 281 (v2406) and 287 (11).
+- `real_solvers.rs`, the app's own convergence stop (no `residualControl`, endTime 100000, Cd criterion):
+
+  | Version | Stopped at iteration | Final status |
+  |---|---|---|
+  | v2406 | 6060 | Converged; `stopAt` restored; resumable |
+  | 11 | 2224 | Converged; `stopAt` restored; resumable |
+
+  The stop came through the 120 s fallback (see Key Decisions).
 
 **On screen** (release `stokesfoam.exe`)
 - File menu shows `Settings…` with no accelerator.
