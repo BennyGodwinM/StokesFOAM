@@ -6011,6 +6011,11 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
 /// with OpenFOAM 11 chosen in the saved state and no option, the case's meshing log and solver
 /// log report "11"; with `--openfoam Ubuntu:v2406` they report v2406 (ESI's banner number
 /// "2406"). The real refusals exit as the TORs say, before anything starts.
+/// TOR-04-bUeOlDv (headless clause): with nothing chosen and exactly one installation detected,
+/// the run uses it and its meshing log header reports v2406. The unmeshed case is meshed by
+/// the shared mesher and passes the same quality gate as the GUI. Debug builds only: the
+/// single-installation scenario uses the debug-only fixture probe.
+#[cfg(debug_assertions)]
 #[test]
 #[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
 fn test_tor_04_mvwryn1_b7idm8a_real_headless_runs_use_the_resolved_installation() {
@@ -6144,6 +6149,30 @@ fn test_tor_04_mvwryn1_b7idm8a_real_headless_runs_use_the_resolved_installation(
         ));
     }
 
+    // TOR-04-bUeOlDv (headless clause): nothing chosen, exactly one installation detected
+    // (v2406 — this machine has two, so detection is the fixture probe reporting only v2406),
+    // and the real run uses it: the case's meshing log header reports v2406.
+    write_state(None);
+    let script = sweep("single-v2406");
+    let single = crate::cli::HeadlessOptions {
+        stub_installations: Some("Ubuntu|v2406|/usr/lib/openfoam/openfoam2406".to_string()),
+        app_state: Some(state.clone()),
+        ..crate::cli::HeadlessOptions::default()
+    };
+    assert_eq!(
+        crate::cli::run_script(script.to_str().unwrap(), &single),
+        0,
+        "single-v2406"
+    );
+    let mesh_log =
+        std::fs::read_to_string(dir.join("single-v2406-variants/case-0001/mesh.log")).unwrap();
+    assert_eq!(
+        banner(&mesh_log).as_deref(),
+        Some("2406"),
+        "single-v2406 mesh.log"
+    );
+    report.push_str("single-v2406 (none chosen, one detected): mesh.log Version \"2406\"\n");
+
     // The refusals against real WSL2: nothing is made or started.
     write_state(None);
     let script = sweep("unknown");
@@ -6197,7 +6226,7 @@ fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
         &mut app,
         &[
             "Residuals could not be read from this solver's output (unrecognised time format \
-           '12 CAD'). Convergence cannot be detected.",
+           '12 CAD'), so convergence on residuals cannot be detected.",
         ],
     );
     app.run_monitoring.stop();

@@ -162,8 +162,12 @@ fn remove_residual_control(case: &std::path::Path) {
 /// `residualControl` in the case (the solver would otherwise run to its endTime of 100000): the
 /// live forceCoeffs output (the app's own `forceCoeffs1` function object on `lowerWall` —
 /// `coefficient.dat` on v2406, `forceCoeffs.dat` on 11) is tailed, the monitored Cd criterion
-/// is met, and the app stops the solver itself with a final write (`stopAt writeNow`), long
-/// before endTime — ending Converged and resumable.
+/// is met, and the app stops the solver itself long before endTime — ending Converged, with
+/// `stopAt` restored and the case resumable. The app asks for a final write (`stopAt writeNow`)
+/// first, but on real WSL2 today neither version acts on that edit to `controlDict` on
+/// `/mnt/c` (issue #89), so the stop comes from the app's FINAL_WRITE_TIMEOUT fallback, which
+/// stops the process. The test records which path stopped each run and does not require a
+/// clean final write until #89 is fixed.
 #[test]
 #[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
 fn test_tor_04_vlvhbd1_real_app_stops_the_solver_on_its_own_criterion_on_both_versions() {

@@ -8,12 +8,13 @@ The chosen installation persists in `app-state.json` and is chosen automatically
 Headless runs:
 - resolve their installation from `--openfoam`, else the saved choice, else the single detected one;
 - exit 2 or 1 with the TOR texts before anything starts;
-- mesh an unmeshed base case first, writing `<case>/mesh.log`.
+- mesh an unmeshed app-written base case first with the same mesher and quality gate the Mesh Workspace uses, writing `<case>/mesh.log`; a mesh that fails the gate fails the case without starting its solver;
+- name a missing or unreachable WSL as itself, never as "no installation found".
 
 Shipped as two PRs from this branch: #78 (part A: core, GUI and dialect; merged) and part B (headless and close-out).
 
 Part B also carries the items the PM's review of #78 asked for, all done:
-- **No silent fallback.** Solver `Time = …` lines that cannot be read as iterations (`Time = 12 CAD`, `0.5s`) log one WARN and show a notice on S-04: "Residuals could not be read from this solver's output (unrecognised time format '…'). Convergence cannot be detected."
+- **No silent fallback.** Solver `Time = …` lines that cannot be read as iterations (`Time = 12 CAD`, `0.5s`) log one WARN and show a notice on S-04: "Residuals could not be read from this solver's output (unrecognised time format '…'), so convergence on residuals cannot be detected."
 - **Browse… when listing fails.** If listing the distributions fails, an installation found with Browse… is still listed and usable once saved.
 - **A real check of the app's own convergence stop** (TOR-04-vLvHbD1) on both versions, on a case with no `residualControl`.
 - **TOR-04-3mOGcaL** (added through docs PR #85): the real pitzDaily tutorial runs headless on both lines and matches a hand run.
@@ -30,7 +31,8 @@ None
 | `crates/wsl2-bridge/tests/real_wsl.rs` | New real-WSL2 tests (ignored by default): detection, injection safety, each version's solver. |
 | `crates/stub-backend/src/probe.rs` | New `FixtureProbe` (same interface, in-memory installations). |
 | `crates/run-control/src/session.rs` | `RunSession::start` takes the installation and runs its solver command (serial and `mpirun … -parallel`); failures name the chosen installation. |
-| `crates/run-control/src/sweep.rs` | `run_sweep` takes the installation; `mesh_if_unmeshed` meshes an unmeshed headless case (`mesh.log`). |
+| `crates/run-control/src/sweep.rs` | `run_sweep` takes the installation; `run_sweep_with` runs a pre-solve hook (`PreSolve`) on each case before its solver. |
+| `crates/meshing/src/runner.rs` | `MeshRunOutcome::passes_quality_gate` / `first_failed_check`: the one quality gate the Mesh Workspace and headless runs share. |
 | `crates/meshing/src/runner.rs` | Wrapper exits 120 / 121 become `FailureCause::OpenFoamMissing` / `ProgramMissing`. |
 | `crates/numerical-trust/src/study.rs` | `run_study` takes the installation. |
 | `crates/app/src/screens/openfoam_settings.rs` (+ `tests.rs`) | New S-07 screen: detection worker, listing, Browse…, Refresh, Save, refusals (`usable()` → `Refusal`), modal focus. |
@@ -62,14 +64,16 @@ Why the requirement had to change: the app meshes imported geometry with snappyH
 **How the app finds and remembers it**
 - **Open Settings:** `ErrorBanner::ui` records the request in egui temp data, and the shell opens S-07 the same frame. This covers every banner, present and future, whose text names "Settings > OpenFOAM".
 - **Persistence:** the choice is stored in the GUI's existing atomic `app-state.json` as `openfoam: { chosen, added }`. The CLI reads the same file and ignores every other field.
-- **Headless meshing:** runs only when a variant has `system/blockMeshDict` and no `constant/polyMesh/faces`. It is serial: `blockMesh`, plus `snappyHexMesh -overwrite` if that dictionary exists.
+- **Headless meshing** (`cli::headless_mesh`, the sweep's pre-solve hook) runs only for an app-written case with no mesh (`system/blockMeshDict` and `system/snappyHexMeshDict`, no `constant/polyMesh/faces`).
+  - It calls the Mesh Workspace's own `meshing::runner::run_mesh_sequence` on the GUI's default core count (physical cores − 1), so it gets every runner fix, PR #86's included.
+  - It then applies the same quality gate (`passes_quality_gate`). A failed stage or check fails the case, names it, writes `mesh.log`, and starts no solver.
 - **Tests:** unit tests run against `FixtureProbe` (the app defaults to it under `cfg(test)`). The real-WSL2 and real-solver tests are `#[ignore]` (nightly validation per implementation-plan §7.1) and were run here.
 
 **Older defects found during real-solver validation (not this epic's anchors; reported to the PM; issues #79 and #80 are planned separately)**
 - **#80:** a 1-core mesh runs `mpirun -np 1 snappyHexMesh -parallel`, which v2406 aborts.
 - **#79:** after a parallel mesh, a parallel solve's `decomposePar` refuses ("Case is already decomposed"). OpenFOAM 11 refuses even with `-force`. A fix, real-validated, is in the shared notes (`issue-79-80-findings.md`); it was taken out of this epic to avoid clashing with epic wrFr73e.
 - **`reconstructPar` without `-latestTime`** rebuilds every written time step (the app writes every iteration), so S-04 stays "Running" for minutes after the solve.
-- **TOR-04-vLvHbD1 on real WSL2:** both versions ignore the app's `stopAt writeNow` edit to `controlDict` on `/mnt/c`. The app's convergence stop therefore ends the run through its 120 s fallback, which stops the process, not through the solver's own final write. The run still ends Converged and resumable.
+- **TOR-04-vLvHbD1 on real WSL2 (issue #89, P1):** both versions ignore the app's `stopAt writeNow` edit to `controlDict` on `/mnt/c`. The app's convergence stop therefore ends the run through its 120 s fallback, which stops the process, not through the solver's own final write. The run still ends Converged and resumable.
 
 Design skills used: frontend-design:frontend-design
 
@@ -79,7 +83,7 @@ Implementer's own assessment; `/peak-workflow:wrapup-epic` re-verifies independe
 | TOR | Verdict | Test(s) | Implementation |
 |---|---|---|---|
 | TOR-04-pSBKRkN | PASS | `openfoam_settings/tests.rs` `test_tor_04_psbkrkn_*`; `wsl2-bridge` parsers; `real_wsl.rs` real detection | `installation.rs` `detect_all` / `WslProbe`; `openfoam_settings.rs` `render_states` |
-| TOR-04-bUeOlDv | PASS | `test_tor_04_bueoldv_*` (screen and app); `cli.rs` resolution order | `choose_single_installation`; `resolve_installation` single case |
+| TOR-04-bUeOlDv | PASS | `test_tor_04_bueoldv_*` (screen and app); `cli.rs` resolution order; real headless run with one installation detected and none chosen: `mesh.log` reports 2406 (`test_tor_04_mvwryn1_b7idm8a_real_headless_*`) | `choose_single_installation`; `resolve_installation` single case |
 | TOR-04-YAONFMQ | PASS | `test_tor_04_yaonfmq_refresh_finds_a_new_installation` | Refresh → `start_detection` |
 | TOR-04-Vu65wfm | PASS | `test_tor_04_vu65wfm_*` (mapping and screen) | `wsl_unc_to_distro_path`, `browse_folder` |
 | TOR-04-N2PnXRl | PASS | `test_tor_04_n2pnxrl_*` | `FolderProbe::NoBashrc` → `NO_BASHRC_TEXT` |
@@ -89,7 +93,7 @@ Implementer's own assessment; `/peak-workflow:wrapup-epic` re-verifies independe
 | TOR-04-WPrADCJ | PASS | `test_tor_04_wpradcj_*`, plus Open Settings in each refusal test | `ErrorBanner::ui`, `take_open_settings_request` |
 | TOR-04-WjjeUwT | PASS | `test_tor_04_wjjeuwt_*` (through the real state file and relaunch) | `PersistedState.openfoam`, `save()` |
 | TOR-04-YpbpMsh | PASS | `test_tor_04_ypbpmsh_*` (stub), the numerical-trust study test, real log headers | factories per installation; `RunSession` dialect |
-| TOR-04-MVwrYN1 | PASS | `cli.rs` resolution order; real headless (`mesh.log` / `run.log` "11") | `resolve_installation` saved choice; `mesh_if_unmeshed` |
+| TOR-04-MVwrYN1 | PASS | `cli.rs` resolution order; real headless (`mesh.log` / `run.log` "11") | `resolve_installation` saved choice; `cli::headless_mesh` (shared mesher and gate) |
 | TOR-04-b7idm8a | PASS | `cli.rs` resolution order; real headless (`mesh.log` / `run.log` "2406") | `--openfoam` |
 | TOR-04-xubz6h0 | PASS | `test_tor_04_xubz6h0_*`; real exit 2 | `resolve_installation` |
 | TOR-04-LbVVre3 | PASS | `test_tor_04_lbvvre3_*`; real exit 1 | `resolve_installation` |

@@ -2,6 +2,11 @@
 //! /usr/lib/openfoam/openfoam2406 and OpenFOAM 11 at /opt/openfoam11 —
 //! docs/implementation-plan.md §7.1 nightly validation). Run with
 //! `cargo test -p app --test real_headless_pitzdaily -- --ignored --nocapture`.
+//!
+//! Debug builds only: the test points the run at its own empty app state with `--app-state`,
+//! a debug-only flag (a release build has no test switches). In a release build this file
+//! compiles to nothing, so `cargo test --release -- --ignored` skips it rather than failing.
+#![cfg(debug_assertions)]
 
 use std::path::{Path, PathBuf};
 use wsl2_bridge::{OpenFoamInstallation, OpenFoamVersion};

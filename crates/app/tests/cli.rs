@@ -537,3 +537,33 @@ fn test_tor_04_mvwryn1_b7idm8a_bueoldv_resolution_order() {
         let _ = std::fs::remove_dir_all(folder);
     }
 }
+
+/// Review fix: a missing WSL is named as itself — the problem and the next action — not as "no
+/// OpenFOAM installation was found"; nothing starts and the exit code is 1.
+#[test]
+fn test_missing_wsl_is_named_not_reported_as_no_installation() {
+    let (folder, sweep) = sweep_folder("wsl-missing", 1, 1);
+    let state = app_state(&folder, None);
+    let out = run_headless(
+        &sweep,
+        "wsl-missing",
+        &state,
+        &["--openfoam", "Ubuntu:v2406"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "Error: WSL is not installed on this computer, so no OpenFOAM installation can be \
+             found. Install WSL2 with OpenFOAM v2406 or OpenFOAM 11 in a distribution, then run \
+             again."
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("no OpenFOAM installation was found"),
+        "{stderr}"
+    );
+    nothing_started(&folder);
+    let _ = std::fs::remove_dir_all(folder);
+}

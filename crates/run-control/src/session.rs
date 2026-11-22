@@ -502,7 +502,7 @@ impl RunSession {
             tracing::warn!("residuals could not be read: unrecognised time format '{value}'");
             self.residual_notice = Some(format!(
                 "Residuals could not be read from this solver's output (unrecognised time \
-                 format '{value}'). Convergence cannot be detected."
+                 format '{value}'), so convergence on residuals cannot be detected."
             ));
         }
     }
@@ -768,11 +768,13 @@ mod tests {
             session.poll();
         }
         assert!(session.samples().is_empty());
+        // Nothing could be judged, so the run is never reported Converged.
+        assert_eq!(session.status, RunStatus::Finished);
         assert_eq!(
             session.residual_notice.as_deref(),
             Some(
                 "Residuals could not be read from this solver's output (unrecognised time format \
-                 '12 CAD'). Convergence cannot be detected."
+                 '12 CAD'), so convergence on residuals cannot be detected."
             )
         );
     }
