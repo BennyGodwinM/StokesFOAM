@@ -1,7 +1,7 @@
 # Epic 5VCJdAl: Settings > OpenFOAM — Choosing the OpenFOAM Installation
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** In Progress
 **Dependencies:** Epic REIorbV (Mesh Generation & Quality Gate — the meshing runs this epic points at the chosen installation), Epic YptOlU9 (Run Control & Monitoring — interactive and `run-script --headless` runs), Epic KbcEj8T (Numerical Trust — the convergence-study runs)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-22
@@ -29,7 +29,7 @@ with the `incompressibleFluid` module for OpenFOAM 11).
 **Reference installs for development and validation:** WSL2 distribution `Ubuntu`, OpenFOAM v2406
 at `/usr/lib/openfoam/openfoam2406`, OpenFOAM 11 at `/opt/openfoam11`.
 
-**Validation (TOR-04-LTsOl3C) runs against the real solvers, not the stub backend:** the pitzDaily
+**Validation (TOR-04-FYjFDY2) runs against the real solvers, not the stub backend:** the pitzDaily
 case set up once in the Case Setup Wizard is meshed and run on v2406 and on 11; each run's p and U
 must match that version's own tutorial run by hand (`incompressible/simpleFoam/pitzDaily`,
 `incompressibleFluid/pitzDaily`) at the same iteration within 1e-6 relative L2 norm.
@@ -73,7 +73,7 @@ where it names v2406 only. The mesh and solver banners name the real cause rathe
 | TOR-04-LbVVre3 | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-8860YfY | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-uNb7Htu | `docs/requirements/04-run-control.feature.md` |
-| TOR-04-LTsOl3C | `docs/requirements/04-run-control.feature.md` |
+| TOR-04-FYjFDY2 | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-AIcOrC3 | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-egM57yq | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-b66ezBU | `docs/requirements/04-run-control.feature.md` |
@@ -109,4 +109,4 @@ where it names v2406 only. The mesh and solver banners name the real cause rathe
 
 ### Tests
 - Unit/integration (stub backend): detection parsing, `\\wsl.localhost` path mapping and refusals, resolution order and exit codes for `--openfoam`, persistence across a relaunch through the real state file, auto-choice, the refusal texts, and S-07 states driven through `egui::Context` frames.
-- Real-solver validation (WSL2 `Ubuntu`, v2406 and 11 installed): TOR-04-LTsOl3C (pitzDaily vs each version's hand-run tutorial, ≤ 1e-6 relative L2 at the same iteration), TOR-04-YpbpMsh / MVwrYN1 / b7idm8a (log headers), TOR-04-jhW5K1V (marker file absent, deleted before and after).
+- Real-solver validation (WSL2 `Ubuntu`, v2406 and 11 installed): TOR-04-FYjFDY2 (pitzDaily vs each version's hand-run tutorial, ≤ 1e-6 relative L2 at the same iteration), TOR-04-YpbpMsh / MVwrYN1 / b7idm8a (log headers), TOR-04-jhW5K1V (marker file absent, deleted before and after).

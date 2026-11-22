@@ -54,16 +54,15 @@ impl ErrorBanner {
         )
     }
 
-    /// The bridge found no OpenFOAM environment in the distribution: OpenFOAM is not installed
-    /// there — named as that, not as a solver crash whose log would explain nothing. (There is
-    /// no Settings screen to choose another installation yet, so the action is the install.)
-    pub fn openfoam_not_installed(distribution: &str) -> Self {
+    /// The bridge found no OpenFOAM environment file: the chosen installation is gone — named as
+    /// that, not as a solver crash whose log would explain nothing.
+    pub fn openfoam_not_installed(distribution: &str, bashrc: &str) -> Self {
         Self::new(
             format!(
-                "Could not start the solver: OpenFOAM is not installed in WSL2 distribution \
-                 '{distribution}'."
+                "Could not start the solver: the chosen OpenFOAM installation is missing from \
+                 WSL2 distribution '{distribution}' (no {bashrc})."
             ),
-            "Install OpenFOAM v2406 in that distribution, then click Retry.",
+            "Open Settings > OpenFOAM to choose another installation, then click Retry.",
             "Retry",
         )
     }
@@ -75,9 +74,16 @@ impl ErrorBanner {
                 "Could not start the solver: {program} was not found in the OpenFOAM \
                  installation in WSL2 distribution '{distribution}'."
             ),
-            "Reinstall the full OpenFOAM v2406 package in that distribution, then click Retry.",
+            "Reinstall that OpenFOAM installation in full, or open Settings > OpenFOAM to \
+             choose another, then click Retry.",
             "Retry",
         )
+    }
+
+    /// TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-Dlcn7iN / TOR-04-RwbAli4 / TOR-04-GAvLFt0: a
+    /// refusal whose one action opens Settings > OpenFOAM (S-07).
+    pub fn open_settings(problem: impl Into<String>, next_action: impl Into<String>) -> Self {
+        Self::new(problem, next_action, OPEN_SETTINGS_LABEL)
     }
 
     /// The single-sentence form shown on screen: problem, then the next action.
@@ -85,13 +91,61 @@ impl ErrorBanner {
         format!("{} {}", self.problem, self.next_action)
     }
 
+    /// TOR-04-WPrADCJ: whether this error names Settings > OpenFOAM — every such banner offers
+    /// the "Open Settings" action.
+    pub fn names_openfoam_settings(&self) -> bool {
+        self.display_text().contains(SETTINGS_SCREEN_NAME)
+    }
+
+    /// Whether the banner's own action is "Open Settings" — callers then skip their own action
+    /// (Retry, Re-mesh) for it: the click already asked for the screen.
+    pub fn opens_settings(&self) -> bool {
+        self.action_label == OPEN_SETTINGS_LABEL
+    }
+
     /// Renders the banner; returns the action button's response so the caller decides what
-    /// the action does.
+    /// the action does. TOR-04-WPrADCJ: a banner that names Settings > OpenFOAM also shows an
+    /// "Open Settings" button (or has it as its own action); clicking it records a request the
+    /// app shell turns into opening S-07 this frame (`take_open_settings_request`).
     pub fn ui(&self, ui: &mut egui::Ui) -> egui::Response {
         ui.colored_label(ui.visuals().error_fg_color, &self.problem);
         ui.label(&self.next_action);
-        ui.button(&self.action_label)
+        let action = ui.button(&self.action_label);
+        if self.opens_settings() {
+            if action.clicked() {
+                request_open_settings(ui.ctx(), action.id);
+            }
+        } else if self.names_openfoam_settings() {
+            let open = ui.button(OPEN_SETTINGS_LABEL);
+            if open.clicked() {
+                request_open_settings(ui.ctx(), open.id);
+            }
+        }
+        action
     }
+}
+
+/// The screen every OpenFOAM-installation error points at.
+pub const SETTINGS_SCREEN_NAME: &str = "Settings > OpenFOAM";
+/// TOR-04-WPrADCJ: the action that opens it.
+pub const OPEN_SETTINGS_LABEL: &str = "Open Settings";
+
+fn open_settings_request_id() -> egui::Id {
+    egui::Id::new("stokesfoam_open_openfoam_settings_request")
+}
+
+/// Asks the app shell to open Settings > OpenFOAM; `invoker` gets focus back when it closes.
+pub fn request_open_settings(ctx: &egui::Context, invoker: egui::Id) {
+    ctx.data_mut(|d| d.insert_temp(open_settings_request_id(), invoker));
+}
+
+/// The pending "Open Settings" request, if a banner made one — the control that asked.
+pub fn take_open_settings_request(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data_mut(|d| {
+        let id = d.get_temp::<egui::Id>(open_settings_request_id());
+        d.remove::<egui::Id>(open_settings_request_id());
+        id
+    })
 }
 
 #[cfg(test)]

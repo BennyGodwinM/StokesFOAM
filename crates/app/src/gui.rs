@@ -15,6 +15,7 @@ use crate::screens::geometry_workspace::{
 };
 use crate::screens::history_trust::{HistoryTrust, ScreenState as HistoryScreenState};
 use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
+use crate::screens::openfoam_settings::{DetectionState, OpenFoamChoice, OpenFoamSettings};
 use crate::screens::post_processing::{
     PostProcessing, RunSignal, ScreenState as PostProcessingScreenState,
 };
@@ -25,7 +26,7 @@ use crate::single_instance;
 use crate::state_file::{StateFile, StateSaver};
 use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
-use crate::widgets::error_banner::ErrorBanner;
+use crate::widgets::error_banner::{take_open_settings_request, ErrorBanner};
 use crate::window_placement;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use muda::accelerator::{Accelerator, Code, Modifiers};
@@ -54,6 +55,10 @@ const STOP_ACCELERATOR: (Option<Modifiers>, Code) = (Some(Modifiers::SHIFT), Cod
 /// TOR-01-pjmjYL8: File > Quit.
 const QUIT_MENU_TEXT: &str = "Quit";
 
+/// TOR-04-tELvvgt: File > Settings… — no accelerator (Windows has no standard one for
+/// Settings).
+const SETTINGS_MENU_TEXT: &str = "Settings…";
+
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
 /// `MenuRouter` routes.
 struct NativeMenu {
@@ -62,6 +67,7 @@ struct NativeMenu {
     about_id: muda::MenuId,
     open_project_id: muda::MenuId,
     export_report_id: muda::MenuId,
+    settings_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
     quit_id: muda::MenuId,
@@ -176,6 +182,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
         Some(Accelerator::new(Some(modifiers), code)),
     );
     let _ = file_menu.append(&export_report_item);
+    let settings_item = MenuItem::new(SETTINGS_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&settings_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
     let _ = file_menu.append(&PredefinedMenuItem::close_window(Some("Close")));
     // Issue #50: not `PredefinedMenuItem::quit` — on Windows that only posts WM_QUIT, which
@@ -228,6 +236,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         about_id: about_item.id().clone(),
         open_project_id: open_project_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
+        settings_id: settings_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
@@ -294,6 +303,24 @@ struct PersistedState {
     /// relaunch reopens it, or (if its lock file is still present) offers to recover it.
     last_project_dir: Option<PathBuf>,
     last_project_name: Option<String>,
+    /// TOR-04-WjjeUwT: the OpenFOAM installation chosen in Settings > OpenFOAM, and the ones
+    /// added there with Browse… (also read by `run-script --headless`).
+    #[serde(default)]
+    openfoam: OpenFoamChoice,
+}
+
+/// How installations are found: `wsl.exe` in the app. Unit tests never touch the machine's
+/// WSL2 — they get the fixture probe (v2406 and 11 in "Ubuntu"), and swap in others.
+#[cfg(not(test))]
+fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation::InstallationProbe>
+{
+    std::sync::Arc::new(wsl2_bridge::installation::WslProbe)
+}
+
+#[cfg(test)]
+fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation::InstallationProbe>
+{
+    std::sync::Arc::new(stub_backend::FixtureProbe::reference())
 }
 
 /// The `eframe` app name.
@@ -374,6 +401,9 @@ struct StokesFoamApp {
     /// TOR-02-beIdTso: makes the backend each mesh run is driven through — the real WSL2
     /// bridge; tests substitute the stub backend here and drive the very same screen code.
     mesh_backend: SolverBackendFactory,
+    /// Epic 5VCJdAl: Settings > OpenFOAM (S-07) — the chosen installation every mesh, run and
+    /// study uses.
+    openfoam: OpenFoamSettings,
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: the project core count both screens last agreed on.
     project_cores: crate::widgets::core_count::CoreCountField,
     /// Opens a run's solver log in the OS text viewer (Notepad); tests record the path instead.
@@ -389,7 +419,9 @@ struct StokesFoamApp {
     report_save_dialog: ReportPathPicker,
 }
 
-type SolverBackendFactory = Box<dyn Fn() -> Box<dyn wsl2_bridge::Backend + Send>>;
+/// Makes a backend for the chosen OpenFOAM installation (Epic 5VCJdAl).
+type SolverBackendFactory =
+    Box<dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn wsl2_bridge::Backend + Send>>;
 type LogOpener = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
 type ReportPathPicker = Box<dyn FnMut(&str) -> Option<PathBuf>>;
 
@@ -580,8 +612,16 @@ impl StokesFoamApp {
             pending_restore: None,
             state_saver: None,
             last_saved_state: Some(persisted.clone()),
-            solver_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
-            mesh_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
+            solver_backend: Box::new(|installation| {
+                Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
+            }),
+            mesh_backend: Box::new(|installation| {
+                Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
+            }),
+            openfoam: OpenFoamSettings::new(
+                default_installation_probe(),
+                persisted.openfoam.clone(),
+            ),
             project_cores: crate::widgets::core_count::CoreCountField::detect(),
             log_opener: Box::new(open_in_notepad),
             clock_offset: std::time::Duration::ZERO,
@@ -625,6 +665,7 @@ impl StokesFoamApp {
             active_tab: self.active_tab,
             last_project_dir,
             last_project_name,
+            openfoam: self.openfoam.choice.clone(),
         }
     }
 
@@ -1045,7 +1086,8 @@ impl StokesFoamApp {
 
     /// Keyboard & focus: any modal dialog open disables every other control.
     fn any_modal_open(&self) -> bool {
-        self.mesh.modal_open()
+        self.openfoam.open
+            || self.mesh.modal_open()
             || self.geometry.recover_dialog_open
             || self.run_monitoring.modal_open()
             || self.history_trust.modal_open()
@@ -1124,6 +1166,18 @@ impl StokesFoamApp {
                 self.stop_command();
             }
         }
+
+        // TOR-04-pSBKRkN / TOR-04-bUeOlDv: the installations are looked for once at startup (on a
+        // background thread), so the single one is chosen without opening Settings > OpenFOAM.
+        if self.openfoam.detection == DetectionState::NotStarted {
+            let wake_ctx = ctx.clone();
+            self.openfoam
+                .set_wake(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+            self.openfoam.start_detection();
+        }
+        // TOR-04-YpbpMsh: the convergence study uses the chosen installation too.
+        self.history_trust.convergence.installation =
+            self.openfoam.usable().map_err(|refusal| refusal.banner());
 
         self.report_write_failures();
         self.maybe_autosave_at(Instant::now());
@@ -1306,6 +1360,14 @@ impl StokesFoamApp {
                 });
         }
 
+        // TOR-04-WPrADCJ: an "Open Settings" action on any banner this frame opens S-07, with
+        // focus returning to that action when it closes.
+        if let Some(invoker) = take_open_settings_request(ctx) {
+            self.openfoam.open_screen(Some(invoker));
+        }
+        // S-07 is drawn over whichever tab is open. A changed choice is saved below.
+        let _ = self.openfoam.render(ctx);
+
         // Last, so everything this frame changed (a project opened or recovered, the window
         // moved) is what gets saved.
         self.save_state_if_changed();
@@ -1456,6 +1518,7 @@ impl eframe::App for StokesFoamApp {
         self.run_monitoring.filter_modal_input(raw_input);
         self.history_trust.filter_modal_input(raw_input);
         self.history_trust.convergence.filter_modal_input(raw_input);
+        self.openfoam.filter_modal_input(raw_input);
     }
 
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
@@ -1612,7 +1675,8 @@ impl StokesFoamApp {
             RunScreenState::Error => {
                 if let Some(banner) = self.run_monitoring.error.clone() {
                     // TOR-04-g5MAzhl: Retry really runs the case again.
-                    if banner.ui(ui).clicked() {
+                    // An "Open Settings" refusal action opens S-07 instead (TOR-04-WPrADCJ).
+                    if banner.ui(ui).clicked() && !banner.opens_settings() {
                         self.run_monitoring.error = None;
                         self.start_solver_run();
                     }
@@ -1849,13 +1913,27 @@ impl StokesFoamApp {
     /// own Run History file. Also how Retry and Resume run the case again: a stopped case's
     /// `controlDict` already says `startFrom latestTime;`.
     fn start_solver_run(&mut self) {
+        // TOR-04-Dlcn7iN / TOR-04-RwbAli4 / TOR-04-GAvLFt0: no solver starts without a usable
+        // installation; the screen says why and offers "Open Settings".
+        let installation = match self.openfoam.usable() {
+            Ok(installation) => installation,
+            Err(refusal) => {
+                self.run_monitoring.show_refusal(refusal.banner());
+                return;
+            }
+        };
         let case_dir = self.mesh.case_dir.clone();
         let (dir, name) = self.project_dir_and_name();
         let history_path = dir.join(run_history_file_name(&name));
         let started_at = change_history::now_rfc3339();
-        let backend = (self.solver_backend)();
-        self.run_monitoring
-            .begin_run(&case_dir, history_path, started_at, move || backend);
+        let backend = (self.solver_backend)(&installation);
+        self.run_monitoring.begin_run(
+            &case_dir,
+            history_path,
+            started_at,
+            &installation,
+            move || backend,
+        );
     }
 
     /// TOR-04-5XAwmFI: opens a Run History row's actual solver log in the OS text viewer — the
@@ -1885,6 +1963,16 @@ impl StokesFoamApp {
         let Some(mesh) = self.geometry.imported_mesh.clone() else {
             return;
         };
+        // TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-GAvLFt0: no mesher starts without a usable
+        // installation; the screen says why and offers "Open Settings".
+        let installation = match self.openfoam.usable() {
+            Ok(installation) => installation,
+            Err(refusal) => {
+                self.mesh.error = Some(refusal.banner());
+                self.mesh.state = MeshScreenState::Error;
+                return;
+            }
+        };
         let domain = self.geometry.domain;
         let refinement_boxes = self.geometry.refinement_boxes.clone();
         let patches = self.geometry.patches.clone();
@@ -1893,10 +1981,15 @@ impl StokesFoamApp {
         self.mesh.material_point = self.geometry.material_point;
         // Issue #38: the unit those lengths are in, so the case is written in metres.
         self.mesh.length_unit = self.geometry.length_units().map(Into::into);
-        let backend = (self.mesh_backend)();
-        let case_rewritten =
-            self.mesh
-                .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, move || backend);
+        let backend = (self.mesh_backend)(&installation);
+        let case_rewritten = self.mesh.begin_mesh(
+            &mesh,
+            &domain,
+            &refinement_boxes,
+            &patches,
+            &installation,
+            move || backend,
+        );
         // Re-meshing replaces Case Setup's controlDict/fvSchemes/fvSolution with the meshing
         // versions, so the case is no longer solvable as written: Run & Monitor stays disabled
         // until the user runs Case Setup's "Solve" again (PR #56 review).
@@ -2109,6 +2202,9 @@ impl StokesFoamApp {
             self.open_existing_project();
         } else if *id == self.native_menu.export_report_id && !modal_open {
             self.export_report_command();
+        } else if *id == self.native_menu.settings_id && !modal_open {
+            // TOR-04-tELvvgt: File > Settings… opens Settings > OpenFOAM (S-07).
+            self.openfoam.open_screen(None);
         } else if *id == self.native_menu.run_id && !modal_open {
             self.run_command();
         } else if *id == self.native_menu.stop_id && !modal_open {

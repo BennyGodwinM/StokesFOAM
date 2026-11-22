@@ -1,4 +1,5 @@
-//! Drives `simpleFoam` over the `Backend` trait with no extra background thread — unlike
+//! Drives the chosen installation's solver (`simpleFoam` for v2406, `foamRun -solver
+//! incompressibleFluid` for OpenFOAM 11 — Epic 5VCJdAl) over the `Backend` trait with no extra background thread — unlike
 //! `meshing::runner::run_mesh_sequence`, `poll` never blocks internally (it is called once per
 //! UI frame), because `Backend::poll_output`/`try_wait` are already non-blocking.
 //!
@@ -15,7 +16,7 @@ use crate::convergence::{self, ConvergenceCriterion};
 use crate::force_coeffs::{ForceCoeffSample, ForceCoeffsTail, TailUpdate};
 use crate::residual::{is_converged, ResidualAccumulator, ResidualSample};
 use std::path::{Path, PathBuf};
-use wsl2_bridge::{Backend, BackendError};
+use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation, SolverCommand};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -40,7 +41,11 @@ pub enum RunFailure {
     ProgramExited { program: String, code: i32 },
     /// The bridge's wrapper found no OpenFOAM environment file in the distribution
     /// (`wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE`): OpenFOAM is not installed there.
-    OpenFoamNotInstalled { distribution: String },
+    OpenFoamNotInstalled {
+        distribution: String,
+        /// The environment file the wrapper looked for.
+        bashrc: String,
+    },
     /// The environment loaded but the program was not on its `PATH`
     /// (`wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE`): an incomplete installation.
     OpenFoamProgramMissing {
@@ -57,20 +62,23 @@ impl std::fmt::Display for RunFailure {
             RunFailure::Unreachable { distribution } => {
                 write!(f, "WSL2 distribution '{distribution}' became unreachable")
             }
-            RunFailure::OpenFoamNotInstalled { distribution } => write!(
+            RunFailure::OpenFoamNotInstalled {
+                distribution,
+                bashrc,
+            } => write!(
                 f,
-                "OpenFOAM is not installed in WSL2 distribution '{distribution}' (no '{}'). \
-                 Install OpenFOAM v2406 in that distribution, then run again",
-                wsl2_bridge::DEFAULT_OPENFOAM_BASHRC
+                "the chosen OpenFOAM installation is missing from WSL2 distribution \
+                 '{distribution}' (no '{bashrc}'). Install it again, or choose another \
+                 installation in Settings > OpenFOAM, then run again"
             ),
             RunFailure::OpenFoamProgramMissing {
                 distribution,
                 program,
             } => write!(
                 f,
-                "{program} was not found in the OpenFOAM installation in WSL2 distribution \
-                 '{distribution}'. Reinstall the full OpenFOAM v2406 package in that \
-                 distribution, then run again"
+                "{program} was not found in the chosen OpenFOAM installation in WSL2 \
+                 distribution '{distribution}'. Reinstall that installation in full, or choose \
+                 another installation in Settings > OpenFOAM, then run again"
             ),
             RunFailure::ProgramExited { program, code } => {
                 write!(f, "{program} exited with code {code}")
@@ -82,20 +90,21 @@ impl std::fmt::Display for RunFailure {
 
 /// Turns the bridge wrapper's own exit codes into the failures they stand for; every other exit
 /// (127 included — the program's or bash's own) stays the program's exit code.
-pub fn classify_exit(failure: RunFailure, distribution: &str) -> RunFailure {
+pub fn classify_exit(failure: RunFailure, installation: &OpenFoamInstallation) -> RunFailure {
     match failure {
         RunFailure::ProgramExited { code, .. }
             if code == wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE =>
         {
             RunFailure::OpenFoamNotInstalled {
-                distribution: distribution.to_string(),
+                distribution: installation.distribution.clone(),
+                bashrc: installation.bashrc(),
             }
         }
         RunFailure::ProgramExited { program, code }
             if code == wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE =>
         {
             RunFailure::OpenFoamProgramMissing {
-                distribution: distribution.to_string(),
+                distribution: installation.distribution.clone(),
                 program,
             }
         }
@@ -139,6 +148,9 @@ enum Stage {
 pub struct RunSession {
     backend: Box<dyn Backend + Send>,
     distribution: String,
+    /// Epic 5VCJdAl: the installation this run uses, and its solver program (the dialect).
+    installation: OpenFoamInstallation,
+    solver: SolverCommand,
     case_dir: PathBuf,
     /// `case_dir` as the WSL2 path passed to every program's `-case` argument.
     case_dir_arg: String,
@@ -281,12 +293,14 @@ impl RunSession {
     /// greater core count decomposes the case first and starts `simpleFoam -parallel` instead,
     /// moving through `Stage::Decomposing` on later `poll()` calls.
     pub fn start(
-        distribution: &str,
+        installation: &OpenFoamInstallation,
         case_dir: &Path,
         mut backend: Box<dyn Backend + Send>,
         num_cores: u32,
     ) -> Result<Self, BackendError> {
         let num_cores = num_cores.max(1);
+        let distribution = installation.distribution.as_str();
+        let solver = installation.version.solver_command();
         // Defense in depth (shared with `meshing::runner` via `wsl2_bridge`): a case path
         // carrying shell metacharacters is refused before anything starts.
         let raw = case_dir.to_string_lossy();
@@ -316,17 +330,17 @@ impl RunSession {
             )?;
             Stage::Decomposing
         } else {
-            backend.start(
-                distribution,
-                "simpleFoam",
-                &["-case".to_string(), case_dir_arg.clone()],
-            )?;
+            let mut args = solver.args.clone();
+            args.extend(["-case".to_string(), case_dir_arg.clone()]);
+            backend.start(distribution, solver.program, &args)?;
             Stage::Solving
         };
 
         Ok(Self {
             backend,
             distribution: distribution.to_string(),
+            installation: installation.clone(),
+            solver,
             case_dir: case_dir.to_path_buf(),
             case_dir_arg,
             num_cores,
@@ -426,7 +440,7 @@ impl RunSession {
             Some(Ok(code)) => {
                 self.restore_stop_at();
                 return self.fail(RunFailure::ProgramExited {
-                    program: "simpleFoam".to_string(),
+                    program: self.solver.program.to_string(),
                     code,
                 });
             }
@@ -506,7 +520,7 @@ impl RunSession {
 
     /// Marks the run Failed with `failure` and returns the matching event.
     fn fail(&mut self, failure: RunFailure) -> RunEvent {
-        let failure = classify_exit(failure, &self.distribution);
+        let failure = classify_exit(failure, &self.installation);
         self.status = RunStatus::Failed;
         self.failure = Some(failure.clone());
         RunEvent::Failed(failure)
@@ -536,18 +550,14 @@ impl RunSession {
                     "Running simpleFoam in parallel on {} processes\n",
                     self.num_cores
                 ));
-                let start_result = self.backend.start(
-                    &self.distribution,
-                    "mpirun",
-                    &[
-                        "-np".to_string(),
-                        self.num_cores.to_string(),
-                        "simpleFoam".to_string(),
-                        "-parallel".to_string(),
-                        "-case".to_string(),
-                        case_dir_arg,
-                    ],
-                );
+                let mut args = vec![
+                    "-np".to_string(),
+                    self.num_cores.to_string(),
+                    self.solver.program.to_string(),
+                ];
+                args.extend(self.solver.args.iter().cloned());
+                args.extend(["-parallel".to_string(), "-case".to_string(), case_dir_arg]);
+                let start_result = self.backend.start(&self.distribution, "mpirun", &args);
                 match start_result {
                     Ok(()) => {
                         self.stage = Stage::Solving;
@@ -611,7 +621,7 @@ impl RunSession {
                 }
                 if code != 0 {
                     return self.fail(RunFailure::ProgramExited {
-                        program: "simpleFoam".to_string(),
+                        program: self.solver.program.to_string(),
                         code,
                     });
                 }
@@ -706,6 +716,115 @@ impl RunSession {
 mod tests {
     use super::*;
     use stub_backend::StubBackend;
+    use wsl2_bridge::OpenFoamVersion;
+
+    fn v2406() -> OpenFoamInstallation {
+        OpenFoamInstallation::new(
+            "Ubuntu",
+            "/usr/lib/openfoam/openfoam2406",
+            OpenFoamVersion::V2406,
+        )
+    }
+
+    fn v11() -> OpenFoamInstallation {
+        OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11)
+    }
+
+    /// (launched program, args) of every start the stub saw.
+    fn started(
+        obs: &std::sync::Arc<std::sync::Mutex<Vec<stub_backend::StartObservation>>>,
+    ) -> Vec<(String, Vec<String>)> {
+        obs.lock()
+            .unwrap()
+            .iter()
+            .map(|o| (o.launched.clone(), o.args.clone()))
+            .collect()
+    }
+
+    /// TOR-04-YpbpMsh / TOR-04-FYjFDY2: with OpenFOAM 11 chosen, the run starts `foamRun
+    /// -solver incompressibleFluid` in that installation's distribution; with v2406 chosen it
+    /// starts `simpleFoam`. A failure names the program that actually ran.
+    #[test]
+    fn test_tor_04_ypbpmsh_tor_04_fyjfdy2_solver_follows_the_chosen_version() {
+        let dir = unique_dir("dialect-11");
+        let backend = StubBackend::new().with_exit_code(3);
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 1).unwrap();
+        let case = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
+        assert_eq!(
+            started(&obs),
+            vec![(
+                "foamRun".to_string(),
+                vec![
+                    "-solver".to_string(),
+                    "incompressibleFluid".to_string(),
+                    "-case".to_string(),
+                    case,
+                ]
+            )]
+        );
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(
+            session.failure,
+            Some(RunFailure::ProgramExited {
+                program: "foamRun".to_string(),
+                code: 3
+            })
+        );
+
+        let backend = StubBackend::new().with_exit_code(0);
+        let obs = backend.observations();
+        let _session = RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap();
+        assert_eq!(started(&obs)[0].0, "simpleFoam");
+    }
+
+    /// TOR-04-YpbpMsh: a parallel OpenFOAM 11 run starts `mpirun -np 4 foamRun -solver
+    /// incompressibleFluid -parallel`.
+    #[test]
+    fn test_tor_04_ypbpmsh_parallel_v11_runs_foamrun_under_mpirun() {
+        let dir = unique_dir("dialect-11-parallel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(4, "1000");
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 4).unwrap();
+        session.poll();
+        let programs = started(&obs);
+        assert_eq!(programs[1].0, "mpirun");
+        assert_eq!(
+            programs[1].1[..7],
+            [
+                "-np",
+                "4",
+                "foamRun",
+                "-solver",
+                "incompressibleFluid",
+                "-parallel",
+                "-case"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bridge's missing-environment exit names the chosen installation's own bashrc and
+    /// the Settings screen, for any version.
+    #[test]
+    fn test_missing_installation_names_its_bashrc() {
+        let failure = classify_exit(
+            RunFailure::ProgramExited {
+                program: "foamRun".to_string(),
+                code: wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE,
+            },
+            &v11(),
+        );
+        let text = failure.to_string();
+        assert!(text.contains("'/opt/openfoam11/etc/bashrc'"), "{text}");
+        assert!(text.contains("Settings > OpenFOAM"), "{text}");
+        assert!(!text.contains("v2406"), "{text}");
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(|l| l.to_string()).collect()
@@ -724,7 +843,7 @@ mod tests {
                 Vec::new(), // trailing empty batch so the 3rd poll above doesn't also see the exit
             ])
             .with_exit_code(0);
-        let mut session = RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1)
+        let mut session = RunSession::start(&v2406(), &unique_dir("case"), Box::new(backend), 1)
             .expect("stub backend should start");
 
         let e1 = session.poll();
@@ -757,7 +876,7 @@ mod tests {
 
         let backend = StubBackend::new().with_keeps_running();
         let running = backend.running_flag();
-        let mut session = RunSession::start("Ubuntu", &dir, Box::new(backend), 1)
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 1)
             .expect("stub backend should start");
         assert!(running.load(std::sync::atomic::Ordering::SeqCst));
 
@@ -802,7 +921,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let expected = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
         let backend = StubBackend::new().with_keeps_running();
-        let session = RunSession::start("Ubuntu", &dir, Box::new(backend), 1).unwrap();
+        let session = RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap();
         assert_eq!(session.case_dir_arg, expected);
         assert!(expected.starts_with("/mnt/"));
         assert!(!expected.contains('\\'));
@@ -817,7 +936,7 @@ mod tests {
             .with_output_per_poll(vec![lines("Time = 1")])
             .with_unreachable_after_output();
         let mut session =
-            RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1).unwrap();
+            RunSession::start(&v2406(), &unique_dir("case"), Box::new(backend), 1).unwrap();
         assert_eq!(
             session.poll(),
             RunEvent::Failed(RunFailure::Unreachable {
@@ -829,7 +948,7 @@ mod tests {
             .with_output_per_poll(vec![lines("Time = 1")])
             .with_exit_code(139);
         let mut session =
-            RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1).unwrap();
+            RunSession::start(&v2406(), &unique_dir("case"), Box::new(backend), 1).unwrap();
         assert_eq!(
             session.poll(),
             RunEvent::Failed(RunFailure::ProgramExited {
@@ -852,7 +971,7 @@ smoothSolver:  Solving for Uz, Initial residual = 0.5, Final residual = 0.00005,
 GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterations 5",
             )])
             .with_exit_code(0);
-        let mut session = RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1)
+        let mut session = RunSession::start(&v2406(), &unique_dir("case"), Box::new(backend), 1)
             .expect("stub backend should start");
 
         // The single batch both delivers the converging residuals and empties the backend's
@@ -867,7 +986,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     #[test]
     fn test_unreachable_backend_fails_to_start() {
         let backend = StubBackend::forced_unreachable("Ubuntu");
-        let result = RunSession::start("Ubuntu", &unique_dir("case"), Box::new(backend), 1);
+        let result = RunSession::start(&v2406(), &unique_dir("case"), Box::new(backend), 1);
         assert_eq!(
             result.err(),
             Some(BackendError::Unreachable {
@@ -882,7 +1001,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     fn test_start_rejects_case_path_with_shell_metacharacters() {
         let backend = StubBackend::new();
         let result = RunSession::start(
-            "Ubuntu",
+            &v2406(),
             std::path::Path::new("/tmp/case; rm -rf ~"),
             Box::new(backend),
             1,
@@ -915,7 +1034,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             .with_exit_code(0)
             .with_simulated_decomposition(4, "1000");
         let mut session =
-            RunSession::start("Ubuntu", &dir, Box::new(backend), 4).expect("should start");
+            RunSession::start(&v2406(), &dir, Box::new(backend), 4).expect("should start");
 
         for i in 0..4 {
             assert!(
@@ -957,7 +1076,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
 
         let backend = StubBackend::new().with_delay_polls(1).with_exit_code(0);
         let mut session =
-            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
 
         session.poll();
         assert_eq!(session.force_coeff_samples().len(), 1);
@@ -999,7 +1118,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
 
         let backend = StubBackend::new().with_delay_polls(1_000_000);
         let mut session =
-            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
         session.poll();
 
         let sample = session
@@ -1061,7 +1180,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             .with_write_now_final_time("101");
         let running = backend.running_flag();
         let mut session =
-            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
         session.convergence_criterion = Some(cd_criterion());
 
         assert_eq!(session.poll(), RunEvent::Progress, "final write requested");
@@ -1097,7 +1216,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             .with_simulated_decomposition(2, "101");
         let observations = backend.observations();
         let mut session =
-            RunSession::start("Ubuntu", &dir, Box::new(backend), 2).expect("should start");
+            RunSession::start(&v2406(), &dir, Box::new(backend), 2).expect("should start");
         session.convergence_criterion = Some(cd_criterion());
 
         let mut events = Vec::new();
@@ -1134,7 +1253,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let backend = StubBackend::new().with_keeps_running();
         let running = backend.running_flag();
         let mut session =
-            RunSession::start("Ubuntu", &dir, Box::new(backend), 1).expect("should start");
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
         session.convergence_criterion = Some(cd_criterion());
         session.final_write_timeout = std::time::Duration::ZERO;
 

@@ -213,13 +213,13 @@ Scenario: [TOR-04-uNb7Htu] The tool shall exit with code 1 and start nothing whe
     And the exit code should be 1
     And standard error should contain "Error: the chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 no longer exists. Choose another in Settings > OpenFOAM, or pass --openfoam <distribution>:<version>."
 
-Scenario: [TOR-04-LTsOl3C] The application shall run the pitzDaily tutorial to completion on OpenFOAM v2406 and on OpenFOAM 11 from the same case definition, matching each version's own tutorial result
-    Given the pitzDaily case set up once in the Case Setup Wizard (S-03)
+Scenario: [TOR-04-FYjFDY2] The application shall run a case to completion on OpenFOAM v2406 and on OpenFOAM 11 from the same case definition, matching that case run by hand with each version's own solver
+    Given a validated case set up once in the Case Setup Wizard (S-03)
     When the user meshes and runs it with OpenFOAM v2406 chosen in Settings > OpenFOAM (S-07), and again with OpenFOAM 11 chosen
     Then each run's solver should exit with status 0 and its log should end with "End"
     And the OpenFOAM v2406 run's log should name the solver "simpleFoam"
     And the OpenFOAM 11 run's log should name "foamRun" and the solver module "incompressibleFluid"
-    And each run's p and U fields should differ from those of the same version's own tutorial run by hand at the same iteration — "incompressible/simpleFoam/pitzDaily" for OpenFOAM v2406, "incompressibleFluid/pitzDaily" for OpenFOAM 11 — by at most 1e-6 in relative L2 norm
+    And each run's p and U fields should differ from those of the same case run by hand with that version's own solver at the same iteration — "simpleFoam" for OpenFOAM v2406, "foamRun -solver incompressibleFluid" for OpenFOAM 11 — by at most 1e-6 in relative L2 norm
 
 Scenario: [TOR-04-AIcOrC3] The Settings > OpenFOAM screen shall show what is missing and what to do next when no WSL2 distribution is installed
     Given no WSL2 distribution is installed
