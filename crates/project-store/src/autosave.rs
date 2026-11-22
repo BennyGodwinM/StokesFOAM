@@ -119,6 +119,7 @@ enum Job {
     },
     Flush(mpsc::Sender<()>),
     Hold(mpsc::Receiver<()>),
+    OnFailure(Box<dyn Fn() + Send>),
 }
 
 /// TOR-08-EV9wIAO: the one background thread every project save and autosave goes through.
@@ -139,6 +140,7 @@ impl BackgroundWriter {
             .name("stokesfoam-autosave".to_string())
             .spawn(move || {
                 let mut last_stamp = 0u64;
+                let mut on_failure: Option<Box<dyn Fn() + Send>> = None;
                 for job in rx {
                     match job {
                         Job::Write { target, write } => {
@@ -146,8 +148,15 @@ impl BackgroundWriter {
                             let stamp = unix_ns(SystemTime::now()).max(last_stamp + 1);
                             last_stamp = stamp;
                             let error = write(stamp).err().map(|e| e.to_string());
+                            let failed = error.is_some();
                             let _ = report_tx.send(WriteReport { target, error });
+                            if failed {
+                                if let Some(wake) = &on_failure {
+                                    wake();
+                                }
+                            }
                         }
+                        Job::OnFailure(wake) => on_failure = Some(wake),
                         Job::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -213,6 +222,14 @@ impl BackgroundWriter {
         let (release_tx, release_rx) = mpsc::channel();
         self.submit(Job::Hold(release_rx));
         release_tx
+    }
+
+    /// Runs `wake` on the writer thread each time a write fails, right after its report is
+    /// queued — so a UI that only redraws on demand learns of the failure at once instead of at
+    /// its next unrelated redraw. Applies to writes queued after this call; replaces any earlier
+    /// callback.
+    pub fn on_failure(&self, wake: impl Fn() + Send + 'static) {
+        self.submit(Job::OnFailure(Box::new(wake)));
     }
 
     /// Every write that has finished since the last call.
@@ -356,6 +373,30 @@ mod tests {
         assert_eq!((a.edit_count, b.edit_count), (1, 2));
         assert!(stamp_b > stamp_a, "stamps must be strictly increasing");
         assert_eq!(writer.drain_reports().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `on_failure` runs on the writer thread for each failed write — after its report is
+    /// queued — and never for a successful one.
+    #[test]
+    fn test_on_failure_runs_for_each_failed_write_only() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        let dir = unique_dir("on-failure");
+        let writer = BackgroundWriter::new().unwrap();
+        let calls = Arc::new(AtomicU32::new(0));
+        let counted = calls.clone();
+        writer.on_failure(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        writer.write_recovery_segment(&dir, "ok", DemoState { edit_count: 1 }, Generation::A);
+        let missing = dir.join("no-such-folder");
+        writer.write_recovery_segment(&missing, "bad", DemoState { edit_count: 2 }, Generation::A);
+        writer.write_recovery_segment(&missing, "bad", DemoState { edit_count: 3 }, Generation::B);
+        writer.flush();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let reports = writer.drain_reports();
+        assert_eq!(reports.iter().filter(|r| r.error.is_some()).count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

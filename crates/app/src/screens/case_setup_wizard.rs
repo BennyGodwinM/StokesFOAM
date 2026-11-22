@@ -868,6 +868,7 @@ mod tests {
                 vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 triangles: vec![[0, 1, 2]],
             },
+            meshing::case_writer::LengthUnit::Metre,
             &geometry::domain::DomainBox {
                 upstream_chords: 1.0,
                 downstream_chords: 1.0,

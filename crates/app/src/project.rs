@@ -16,12 +16,23 @@ pub enum Units {
 impl Units {
     pub const ALL: [Units; 3] = [Units::Millimeters, Units::Meters, Units::Inches];
 
-    /// Converts a length entered in these units to meters.
+    /// Converts a length entered in these units to meters. Issue #38 review: the single source
+    /// of truth is `meshing::case_writer::LengthUnit::to_metres` — the conversion the meshing
+    /// case is written with — so the reference length (seeded from the chord) and the written
+    /// geometry can never differ, not even by one ulp.
     pub fn to_meters(self, value: f64) -> f64 {
-        match self {
-            Units::Millimeters => value * 1e-3,
-            Units::Meters => value,
-            Units::Inches => value * 0.0254,
+        meshing::case_writer::LengthUnit::from(self).to_metres(value)
+    }
+}
+
+/// Issue #38: the meshing case writer's name for the project unit, so the case it writes
+/// converts every length to metres.
+impl From<Units> for meshing::case_writer::LengthUnit {
+    fn from(units: Units) -> Self {
+        match units {
+            Units::Millimeters => Self::Millimetre,
+            Units::Meters => Self::Metre,
+            Units::Inches => Self::Inch,
         }
     }
 }
@@ -130,5 +141,25 @@ mod tests {
         assert!((Units::Millimeters.to_meters(10.0) - 0.010).abs() < 1e-12);
         assert!((Units::Inches.to_meters(1.0) - 0.0254).abs() < 1e-12);
         assert_eq!(Units::Meters.to_meters(3.0), 3.0);
+    }
+
+    /// Issue #38 review: the project's conversion and the meshing case writer's are one table —
+    /// bit-for-bit equal for every unit, including values where `* 1e-3` and `/ 1000` differ.
+    #[test]
+    fn test_issue_38_units_and_length_unit_agree_exactly() {
+        use meshing::case_writer::LengthUnit;
+        // 0.9 * 1e-3 != 0.9 / 1000 in f64: exactly the value a second table would get wrong.
+        assert_ne!(0.9_f64 * 1e-3, 0.9_f64 / 1000.0);
+        for units in Units::ALL {
+            let unit = LengthUnit::from(units);
+            for v in [0.9, 1.3, 1.8, 1.0, 7.0, 100.0, 1234.567, -2000.0, 39.37] {
+                assert_eq!(
+                    units.to_meters(v).to_bits(),
+                    unit.to_metres(v).to_bits(),
+                    "{units:?} {v}"
+                );
+            }
+        }
+        assert_eq!(Units::Millimeters.to_meters(0.9), 0.9 / 1000.0);
     }
 }
