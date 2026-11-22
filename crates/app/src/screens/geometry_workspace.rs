@@ -850,7 +850,12 @@ impl GeometryWorkspace {
             .selected_text(self.new_project_units.to_string())
             .show_ui(ui, |ui| {
                 for unit in Units::ALL {
-                    ui.selectable_value(&mut self.new_project_units, unit, unit.to_string());
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut self.new_project_units,
+                        unit,
+                        unit.to_string(),
+                    );
                 }
             });
         ui.horizontal(|ui| {
@@ -1110,7 +1115,11 @@ impl GeometryWorkspace {
             .show_rows(ui, row_height, triangle_count, |ui, rows| {
                 for face in rows.map(|r| r as u32) {
                     let selected = self.selected_faces.contains(&face);
-                    let response = ui.selectable_label(selected, format!("face {face}"));
+                    let response = crate::widgets::selectable::selectable_label(
+                        ui,
+                        selected,
+                        format!("face {face}"),
+                    );
                     if response.clicked() {
                         let add = ui.input(|i| i.modifiers.command);
                         self.select_face(face, add);

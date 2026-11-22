@@ -12,6 +12,15 @@ pub struct Tokens {
     pub mid: Rgb,
     pub ink: Rgb,
     pub accent: Rgb,
+    /// Text on an `accent` fill: the label of a selected item (the workflow bar's current tab,
+    /// selected rows, chosen combo entries), drawn by `widgets::selectable`. Must clear 4.5:1
+    /// against `accent` (issue #47, test_contrast_ratios). `selection.stroke` itself stays
+    /// `accent`, because egui also draws the focused text-edit frame with it.
+    pub on_accent: Rgb,
+    /// The resting fill of an interactive control (buttons, combo boxes): `widgets.inactive`
+    /// `bg_fill`/`weak_bg_fill`. `mid` text must clear 4.5:1 on it
+    /// (test_tor_01_bfxmmjo_every_widget_state_text_contrast).
+    pub control: Rgb,
     /// Error text (validation messages, error-banner problems). Must clear 4.5:1 body-text
     /// contrast against `fill` and `paper` (see test_error_token_contrast).
     pub error: Rgb,
@@ -38,6 +47,8 @@ pub const DARK: Tokens = Tokens {
     mid: (0x9B, 0xA3, 0xAA),
     ink: (0xE6, 0xE8, 0xEA),
     accent: (0x4F, 0xA8, 0xD8),
+    on_accent: (0x0B, 0x1A, 0x24),
+    control: (0x2C, 0x30, 0x35),
     error: (0xFF, 0x8A, 0x80),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
@@ -55,6 +66,8 @@ pub const LIGHT: Tokens = Tokens {
     mid: (0x5B, 0x63, 0x68),
     ink: (0x1B, 0x1E, 0x21),
     accent: (0x1E, 0x6F, 0xA3),
+    on_accent: (0xFF, 0xFF, 0xFF),
+    control: (0xE8, 0xEB, 0xED),
     error: (0xB0, 0x1E, 0x1E),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
@@ -175,17 +188,34 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     visuals.widgets.inactive.fg_stroke.color = rgb(tokens.mid);
     visuals.hyperlink_color = rgb(tokens.accent);
     visuals.error_fg_color = rgb(tokens.error);
+    // `accent` so the text-edit selection highlight (egui paints it at 50% over the field)
+    // stays clearly visible. Selected *labels* are drawn by `widgets::selectable`, which puts
+    // `on_accent` text on this fill (issue #47).
     visuals.selection.bg_fill = rgb(tokens.accent);
     // TOR-01-BFxMmJO: `line` is the real control-boundary stroke (every widget state's
     // `bg_stroke`), and `accent` is the real focus-indicator stroke — both genuinely rendered,
     // not just computed for the contrast test.
     visuals.widgets.noninteractive.bg_stroke.color = rgb(tokens.line);
     visuals.widgets.inactive.bg_stroke.color = rgb(tokens.line);
+    // egui's default resting stroke has width 0, so the colour alone painted no boundary:
+    // resting buttons, combo boxes, checkboxes and text edits had only `control` on `fill`
+    // (1.19:1). A 1px `line` boundary gives 3.47:1 (dark) and 3.85:1 (light) (PR #58 review).
+    visuals.widgets.inactive.bg_stroke.width = 1.0;
     visuals.widgets.hovered.bg_stroke.color = rgb(tokens.line);
     visuals.widgets.active.bg_stroke.color = rgb(tokens.line);
     visuals.widgets.open.bg_stroke.color = rgb(tokens.line);
     visuals.selection.stroke.color = rgb(tokens.accent);
     visuals.widgets.active.fg_stroke.color = rgb(tokens.accent);
+    // TOR-01-BFxMmJO (PR #58 review): a pressed or focused widget paints `active.fg_stroke`
+    // (accent) on `active.weak_bg_fill`. egui's default grey there gave 4.49:1 (dark) and
+    // 2.21:1 (light). `paper` gives 6.78:1 and 4.89:1. The fill change itself is subtle; the
+    // pressed or focused state is carried by the accent text, the 1px `line` boundary, and
+    // egui's expansion.
+    visuals.widgets.active.weak_bg_fill = rgb(tokens.paper);
+    visuals.widgets.active.bg_fill = rgb(tokens.paper);
+    // Same review: a resting control painted `mid` text on egui's grey at 4.31:1 (dark).
+    visuals.widgets.inactive.weak_bg_fill = rgb(tokens.control);
+    visuals.widgets.inactive.bg_fill = rgb(tokens.control);
     visuals
 }
 
@@ -204,6 +234,13 @@ mod tests {
             assert!(
                 body >= 4.5,
                 "body text contrast {body} < 4.5:1 for {tokens:?}"
+            );
+
+            // Issue #47: a selected label's text (`on_accent`) on the selection fill (`accent`).
+            let selected = contrast_ratio(tokens.on_accent, tokens.accent);
+            assert!(
+                selected >= 4.5,
+                "selected text contrast {selected} < 4.5:1 for {tokens:?}"
             );
 
             let boundary = contrast_ratio(tokens.line, tokens.fill);
@@ -272,6 +309,53 @@ mod tests {
             assert!(contrast_ratio(tokens.cut_plane, tokens.viewport_bg) >= 3.0);
             assert!(contrast_ratio(tokens.pick_marker, tokens.viewport_bg) >= 3.0);
             assert!(contrast_ratio(tokens.mesh_surface, tokens.viewport_bg) >= 3.0);
+        }
+    }
+
+    /// TOR-01-BFxMmJO: in every interactive widget state, the text egui paints (`fg_stroke`)
+    /// clears 4.5:1 against the fill it paints behind it (`weak_bg_fill`, which buttons and
+    /// selectable labels use), in both themes, as actually applied by `egui_visuals`.
+    #[test]
+    fn test_tor_01_bfxmmjo_every_widget_state_text_contrast() {
+        for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
+            let v = egui_visuals(tokens, mode);
+            let rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
+            for (state, w) in [
+                ("inactive", v.widgets.inactive),
+                ("hovered", v.widgets.hovered),
+                ("active", v.widgets.active),
+                ("open", v.widgets.open),
+            ] {
+                let fg = rgb(w.fg_stroke.color);
+                // Text on the fill buttons and selectable labels paint (weak_bg_fill), and
+                // the check mark or handle on the fill checkboxes, radios and sliders paint
+                // (bg_fill).
+                for (fill_name, fill) in [("weak_bg_fill", w.weak_bg_fill), ("bg_fill", w.bg_fill)]
+                {
+                    let ratio = contrast_ratio(fg, rgb(fill));
+                    assert!(
+                        ratio >= 4.5,
+                        "{state} widget text on {fill_name} {ratio:.2}:1 < 4.5:1 for {mode:?}"
+                    );
+                }
+                // A frameless or resting label's text sits on the panel fill.
+                assert!(
+                    contrast_ratio(fg, tokens.fill) >= 4.5,
+                    "{state} text on fill, {mode:?}"
+                );
+                // The control boundary is really painted (a zero-width stroke paints nothing,
+                // which the PR #58 review caught) and clears 3:1 against the panel.
+                assert!(
+                    w.bg_stroke.width >= 1.0,
+                    "{state} control boundary has width {} (paints nothing) for {mode:?}",
+                    w.bg_stroke.width
+                );
+                let boundary = contrast_ratio(rgb(w.bg_stroke.color), tokens.fill);
+                assert!(
+                    boundary >= 3.0,
+                    "{state} control boundary {boundary:.2}:1 < 3:1 against fill for {mode:?}"
+                );
+            }
         }
     }
 

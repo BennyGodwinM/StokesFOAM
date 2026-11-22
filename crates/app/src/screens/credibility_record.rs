@@ -228,7 +228,12 @@ impl CredibilityPanel {
             .selected_text(selected.clone().unwrap_or_default())
             .show_ui(ui, |ui| {
                 for run in self.runs.records.iter().rev() {
-                    ui.selectable_value(&mut selected, Some(run.id.clone()), &run.id);
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut selected,
+                        Some(run.id.clone()),
+                        &run.id,
+                    );
                 }
             })
             .response
@@ -290,9 +295,14 @@ fn basis_picker(ui: &mut egui::Ui, label: &str, id: &str, value: &mut Option<Str
         egui::ComboBox::from_id_source(id)
             .selected_text(current)
             .show_ui(ui, |ui| {
-                ui.selectable_value(value, None, "None");
+                crate::widgets::selectable::selectable_value(ui, value, None, "None");
                 for r in LIBRARY {
-                    ui.selectable_value(value, Some(r.id.to_string()), r.name);
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        value,
+                        Some(r.id.to_string()),
+                        r.name,
+                    );
                 }
             })
             .response
