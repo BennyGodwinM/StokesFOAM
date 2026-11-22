@@ -46,8 +46,43 @@ Scenario: [TOR-05-qfryvEN] Post-Processing shall compute total pressure, vortici
     Then "Total pressure", "Vorticity", "Q-criterion", "Wall shear stress", and "y+" should be listed
     And each of those fields, when displayed, should equal the analytic value in every cell (or wall face) within 0.1 percent
 
-Scenario: [TOR-05-2qbyXRx] Post-Processing shall report force and moment totals for each named patch and for the whole model, split into pressure and viscous parts
-    Given a converged run with the wall patches "wing" and "fuselage", open in Post-Processing (S-05)
+Scenario: [TOR-05-vVxfHwY] Post-Processing shall report force and moment totals for each named patch and for the whole model, split into pressure and viscous parts, for a run solved with force and moment monitoring on
+    Given a converged run with the wall patches "wing" and "fuselage", solved with force and moment monitoring switched on in Case Setup, open in Post-Processing (S-05)
     When the user opens the Force Breakdown table
-    Then the table should list "wing", "fuselage", and "Total", each with pressure, viscous, and total force components and moments about the project moment centre
+    Then the table should list "wing", "fuselage", and "Total", each with pressure, viscous, and total force components and moments about the moment centre set in Case Setup
     And each value should equal the matching value in the case's forces output within 0.01 percent
+
+
+# --------------------------------------------------------------------------------------------------
+# Moments and Coefficients About the User's Moment Centre and Axes
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-05-V23A6L9] Post-Processing shall report each patch's moments about the moment centre set in Case Setup, as OpenFOAM's forces output computes them about that centre, equal to the moments about the origin transferred by M' = M - r x F
+    Given two converged runs of the same metre-project case on the same mesh with the Wall patch "wing" and force and moment monitoring on, identical except that the Case Setup moment centre is (0, 0, 0) m in the first and (0.25, 0, 0.05) m in the second
+    When the user opens the Force Breakdown table on Post-Processing (S-05) for each run
+    Then the second run's table should name its moment centre as (0.25, 0, 0.05) m
+    And both runs' forces and forceCoeffs output files should carry at least 12 significant digits per value
+    And for "wing" and for "Total", the second run's force vector F2 should satisfy |F2 - F1| <= 1e-9 x |F1|, where F1 is the first run's
+    And for "wing" and for "Total", the second run's moment vector M2 should satisfy |M2 - (M1 - r x F1)| <= 1e-9 x (|M1| + |r| x |F1|), with r = (0.25, 0, 0.05) m and M1 the first run's moment about the origin
+    And the second run's last pitching-moment coefficient in its forceCoeffs output should differ from (M2 . p) / (0.5 rhoInf magUInf^2 Aref lRef) by at most 1e-9 x (|M1| + |r| x |F1|) / (0.5 rhoInf magUInf^2 Aref lRef), where p is the Case Setup pitch axis (lift x drag)
+
+Scenario: [TOR-05-iCIHWPF] Post-Processing shall report each patch's drag, lift, and pitching moment along the drag direction, lift direction, and pitch axis set in Case Setup
+    Given a converged metre-project run with the Wall patch "wing" whose Case Setup drag direction is (1, 0, 0) and lift direction (0, 0, 1), so its pitch axis is lift x drag = (0, 1, 0)
+    When the user opens the Force Breakdown table on Post-Processing (S-05)
+    Then the "wing" and "Total" rows should each show a Drag, a Lift, and a Pitching moment column
+    And each row's Drag should equal F . (1, 0, 0) and its Lift F . (0, 0, 1) to within 1e-9 x |F|, where F is that row's total force vector
+    And each row's Pitching moment should equal M . (0, 1, 0) to within 1e-9 x |M|, where M is that row's total moment vector about the moment centre
+
+Scenario: [TOR-05-38fDxPS] Post-Processing shall show an explicit empty state in the Force Breakdown table for a run solved with force and moment monitoring off, naming how to get forces
+    Given a converged run with the wall patch "wing", solved with force and moment monitoring switched off in Case Setup, open in Post-Processing (S-05)
+    When the user opens the Force Breakdown table
+    Then the table area should show "Force and moment monitoring was off for this run. Turn it on in Case Setup and solve again."
+    And no force or moment value, and no "Total" row, should be shown
+
+Scenario: [TOR-05-OmeMQqU] Post-Processing shall give an incompressible run's Force Breakdown forces in N and moments in N·m whatever freestream density Case Setup set, including exactly 1 kg/m^3
+    Given two converged steady incompressible (simpleFoam) runs of the same case with the wall patch "wing" and force and moment monitoring on, identical except that the Case Setup freestream density is 1.225 kg/m^3 in the first and exactly 1 kg/m^3 in the second
+    When the user opens the Force Breakdown table on Post-Processing (S-05) for each run
+    Then both tables should label forces in N and moments in N·m, with no "per unit density" label
+    And both runs' forces output files should carry at least 12 significant digits per value
+    And the first run's "wing" force vector F1 should satisfy |F1 - 1.225 x F2| <= 1e-9 x |F1|, where F2 is the second run's
+    And the first run's "wing" moment vector M1 should satisfy |M1 - 1.225 x M2| <= 1e-9 x |M1|, where M2 is the second run's
