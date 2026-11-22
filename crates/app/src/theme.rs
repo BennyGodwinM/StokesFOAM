@@ -17,6 +17,10 @@ pub struct Tokens {
     /// against `accent` (issue #47, test_contrast_ratios). `selection.stroke` itself stays
     /// `accent`, because egui also draws the focused text-edit frame with it.
     pub on_accent: Rgb,
+    /// The resting fill of an interactive control (buttons, combo boxes): `widgets.inactive`
+    /// `bg_fill`/`weak_bg_fill`. `mid` text must clear 4.5:1 on it
+    /// (test_tor_01_bfxmmjo_every_widget_state_text_contrast).
+    pub control: Rgb,
     /// Error text (validation messages, error-banner problems). Must clear 4.5:1 body-text
     /// contrast against `fill` and `paper` (see test_error_token_contrast).
     pub error: Rgb,
@@ -44,6 +48,7 @@ pub const DARK: Tokens = Tokens {
     ink: (0xE6, 0xE8, 0xEA),
     accent: (0x4F, 0xA8, 0xD8),
     on_accent: (0x0B, 0x1A, 0x24),
+    control: (0x2C, 0x30, 0x35),
     error: (0xFF, 0x8A, 0x80),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
@@ -62,6 +67,7 @@ pub const LIGHT: Tokens = Tokens {
     ink: (0x1B, 0x1E, 0x21),
     accent: (0x1E, 0x6F, 0xA3),
     on_accent: (0xFF, 0xFF, 0xFF),
+    control: (0xE8, 0xEB, 0xED),
     error: (0xB0, 0x1E, 0x1E),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
@@ -196,6 +202,14 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     visuals.widgets.open.bg_stroke.color = rgb(tokens.line);
     visuals.selection.stroke.color = rgb(tokens.accent);
     visuals.widgets.active.fg_stroke.color = rgb(tokens.accent);
+    // TOR-01-BFxMmJO (PR #58 review): a pressed or focused widget paints `active.fg_stroke`
+    // (accent) on `active.weak_bg_fill`. egui's default grey there gave 4.49:1 (dark) and
+    // 2.21:1 (light). `paper` gives 6.78:1 and 4.89:1, and still reads as pressed against `fill`.
+    visuals.widgets.active.weak_bg_fill = rgb(tokens.paper);
+    visuals.widgets.active.bg_fill = rgb(tokens.paper);
+    // Same review: a resting control painted `mid` text on egui's grey at 4.31:1 (dark).
+    visuals.widgets.inactive.weak_bg_fill = rgb(tokens.control);
+    visuals.widgets.inactive.bg_fill = rgb(tokens.control);
     visuals
 }
 
@@ -289,6 +303,29 @@ mod tests {
             assert!(contrast_ratio(tokens.cut_plane, tokens.viewport_bg) >= 3.0);
             assert!(contrast_ratio(tokens.pick_marker, tokens.viewport_bg) >= 3.0);
             assert!(contrast_ratio(tokens.mesh_surface, tokens.viewport_bg) >= 3.0);
+        }
+    }
+
+    /// TOR-01-BFxMmJO: in every interactive widget state, the text egui paints (`fg_stroke`)
+    /// clears 4.5:1 against the fill it paints behind it (`weak_bg_fill`, which buttons and
+    /// selectable labels use), in both themes, as actually applied by `egui_visuals`.
+    #[test]
+    fn test_tor_01_bfxmmjo_every_widget_state_text_contrast() {
+        for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
+            let v = egui_visuals(tokens, mode);
+            let rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
+            for (state, w) in [
+                ("inactive", v.widgets.inactive),
+                ("hovered", v.widgets.hovered),
+                ("active", v.widgets.active),
+                ("open", v.widgets.open),
+            ] {
+                let ratio = contrast_ratio(rgb(w.fg_stroke.color), rgb(w.weak_bg_fill));
+                assert!(
+                    ratio >= 4.5,
+                    "{state} widget text contrast {ratio:.2}:1 < 4.5:1 for {mode:?}"
+                );
+            }
         }
     }
 
