@@ -75,6 +75,25 @@ pub fn read(hwnd: isize) -> Option<Placement> {
     }
 }
 
+/// Whether a window ended up where `apply` put it: the intended normal rectangle and show
+/// state, and — when maximized — a real window rectangle (`window_rect`, screen coordinates)
+/// covering the work area of its display (`work_area`). A DPI change while the window moves onto
+/// another display can leave any of these stale, e.g. a maximized window sized for the old
+/// display's scale.
+pub fn settled(
+    intended_normal: [i32; 4],
+    maximized: bool,
+    actual: Placement,
+    window_rect: [i32; 4],
+    work_area: [i32; 4],
+) -> bool {
+    let covers = window_rect[0] <= work_area[0]
+        && window_rect[1] <= work_area[1]
+        && window_rect[2] >= work_area[2]
+        && window_rect[3] >= work_area[3];
+    actual.normal == intended_normal && actual.maximized == maximized && (!maximized || covers)
+}
+
 /// Grows `rect` (keeping its top-left corner) so it is at least `min_size` (width, height).
 pub fn grow_to(rect: [i32; 4], min_size: (i32, i32)) -> [i32; 4] {
     let width = (rect[2] - rect[0]).max(min_size.0);
@@ -88,6 +107,11 @@ pub fn grow_to(rect: [i32; 4], min_size: (i32, i32)) -> [i32; 4] {
 /// programmatic placement), then clamped onto that display's work area. A rectangle remembered
 /// from a display that is gone, rearranged, or rescaled thus opens fully visible at the same
 /// apparent size, never below the layout floor. Returns `false` if Windows refused.
+///
+/// Floor vs. visibility: on a display whose work area is smaller than the minimum window (below
+/// about 1024 x 768 plus frame — e.g. a small remote-desktop session), staying fully visible
+/// wins: the clamp shrinks the window to the work area, under the floor. The user can still see
+/// and reach every edge; the alternative, a window larger than the display, cannot be.
 pub fn apply(hwnd: isize, placement: Placement, min_client: (f32, f32)) -> bool {
     #[cfg(windows)]
     {
@@ -102,7 +126,7 @@ pub fn apply(hwnd: isize, placement: Placement, min_client: (f32, f32)) -> bool 
 
 #[cfg(windows)]
 mod win32 {
-    use super::{clamp_into, grow_to, scale_for_dpi, Placement, BASE_DPI};
+    use super::{clamp_into, grow_to, scale_for_dpi, settled, Placement, BASE_DPI};
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -141,6 +165,7 @@ mod win32 {
     }
 
     const SW_SHOWNORMAL: u32 = 1;
+    const SW_SHOWNOACTIVATE: u32 = 4;
     const SW_SHOWMINIMIZED: u32 = 2;
     const SW_SHOWMAXIMIZED: u32 = 3;
     const SW_MINIMIZE: u32 = 6;
@@ -159,6 +184,8 @@ mod win32 {
         fn GetDpiForWindow(hwnd: isize) -> u32;
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         fn GetMenu(hwnd: isize) -> isize;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
         fn AdjustWindowRectExForDpi(
             rect: *mut Rect,
             style: u32,
@@ -169,7 +196,9 @@ mod win32 {
     }
 
     /// The outer size, in `dpi` pixels, of `hwnd` with a client area of `min_client` logical
-    /// units — its own frame, caption and menu bar included. (0, 0) if no minimum is set.
+    /// units — its own frame, caption and menu bar included. (0, 0) if no minimum is set. If
+    /// Windows cannot compute the frame, the client size alone is used (a warning is logged) —
+    /// a floor slightly too small rather than none.
     fn min_outer_size(hwnd: isize, min_client: (f32, f32), dpi: u32) -> (i32, i32) {
         if min_client.0 <= 0.0 && min_client.1 <= 0.0 {
             return (0, 0);
@@ -177,18 +206,29 @@ mod win32 {
         const GWL_STYLE: i32 = -16;
         const GWL_EXSTYLE: i32 = -20;
         let scale = dpi as f32 / BASE_DPI as f32;
+        let client = (
+            (min_client.0 * scale).ceil() as i32,
+            (min_client.1 * scale).ceil() as i32,
+        );
         let mut rect = Rect {
             left: 0,
             top: 0,
-            right: (min_client.0 * scale).ceil() as i32,
-            bottom: (min_client.1 * scale).ceil() as i32,
+            right: client.0,
+            bottom: client.1,
         };
         // SAFETY: plain value arguments and a valid `rect` that outlives the call.
-        unsafe {
+        let adjusted = unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let has_menu = (GetMenu(hwnd) != 0) as i32;
-            AdjustWindowRectExForDpi(&mut rect, style, has_menu, ex_style, dpi);
+            AdjustWindowRectExForDpi(&mut rect, style, has_menu, ex_style, dpi)
+        };
+        if adjusted == 0 {
+            tracing::warn!(
+                "could not measure the window frame; the restored window may be slightly \
+                 below its minimum size"
+            );
+            return client;
         }
         (rect.right - rect.left, rect.bottom - rect.top)
     }
@@ -323,14 +363,44 @@ mod win32 {
             return false;
         }
         // Moving onto a display with another DPI makes the window rescale itself
-        // (WM_DPICHANGED) after the size was already converted; put the intended rectangle back.
-        // Now on that display, it does not rescale again.
-        let intended = to_array(wp.normal_position);
-        if read(hwnd).is_some_and(|now| now.normal != intended) {
+        // (WM_DPICHANGED) after the size was already converted — its normal rectangle, show
+        // state, or (maximized) real rectangle can be left stale; put it back. Now on that
+        // display, it does not rescale again.
+        if !is_settled(hwnd, to_array(wp.normal_position), placement.maximized) {
+            if placement.maximized {
+                // Windows ignores a maximize request for a window it already considers
+                // maximized, stale rectangle and all — so first take it out of the maximized
+                // state (to the normal rectangle, without activating it), then maximize afresh.
+                let unmaximize = WindowPlacement {
+                    show_cmd: SW_SHOWNOACTIVATE,
+                    ..wp
+                };
+                // SAFETY: as above.
+                unsafe { SetWindowPlacement(hwnd, &unmaximize) };
+            }
             // SAFETY: as above.
             return unsafe { SetWindowPlacement(hwnd, &wp) != 0 };
         }
         true
+    }
+
+    /// `settled`, measured on the real window and the display it is now on.
+    pub(super) fn is_settled(hwnd: isize, intended_normal: [i32; 4], maximized: bool) -> bool {
+        let Some(actual) = read(hwnd) else {
+            return false;
+        };
+        let mut window = Rect::default();
+        // SAFETY: `window` outlives the call; plain value arguments.
+        let (got_rect, monitor) = unsafe {
+            (
+                GetWindowRect(hwnd, &mut window) != 0,
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            )
+        };
+        let Some(work) = work_area(monitor) else {
+            return false;
+        };
+        got_rect && settled(intended_normal, maximized, actual, to_array(window), work)
     }
 
     /// `monitor_dpi` of the display nearest `placement_rect` (placement coordinates).
@@ -592,6 +662,148 @@ mod tests {
                 client.bottom - client.top
             );
         }
+    }
+
+    /// Issue #65 review: `settled` catches every way a DPI change can leave the window stale —
+    /// the normal rectangle, the show state, and, when maximized, a real rectangle that no
+    /// longer covers the display's work area.
+    #[test]
+    fn test_settled_detects_stale_window_state() {
+        let normal = [100, 100, 900, 700];
+        let work = [0, 0, 1920, 1040];
+        let maximized_rect = [-8, -8, 1928, 1048];
+        let actual = |maximized| Placement {
+            normal,
+            maximized,
+            dpi: 96,
+        };
+        assert!(settled(normal, true, actual(true), maximized_rect, work));
+        assert!(
+            !settled(normal, true, actual(true), [0, 0, 960, 520], work),
+            "maximized but sized for the old scale"
+        );
+        assert!(
+            !settled(normal, true, actual(false), maximized_rect, work),
+            "show state lost"
+        );
+        let moved = Placement {
+            normal: [0, 0, 800, 600],
+            ..actual(false)
+        };
+        assert!(
+            !settled(normal, false, moved, [0, 0, 800, 600], work),
+            "normal rect rescaled"
+        );
+        assert!(
+            settled(normal, false, actual(false), normal, work),
+            "a normal window's real rectangle is its normal rectangle"
+        );
+    }
+
+    /// Issue #65 review, on a real window: a maximized window whose real rectangle has gone
+    /// stale (as after a DPI change) is detected as unsettled, and `apply` puts it right.
+    #[cfg(windows)]
+    #[test]
+    fn test_stale_maximized_window_is_detected_and_corrected() {
+        let window = test_window::TestWindow::new();
+        let (screen, inside) = test_rect();
+        let wanted = Placement {
+            normal: inside,
+            maximized: true,
+            dpi: 0,
+        };
+        assert!(apply(window.hwnd, wanted, NO_MINIMUM));
+        assert!(win32::is_settled(window.hwnd, inside, true));
+
+        // The maximized window's real rectangle shrinks (what a stale DPI rescale leaves).
+        window.set_rect([screen[0], screen[1], screen[0] + 300, screen[1] + 200]);
+        assert!(
+            !win32::is_settled(window.hwnd, inside, true),
+            "a stale maximized rectangle is noticed"
+        );
+
+        assert!(apply(window.hwnd, wanted, NO_MINIMUM));
+        assert!(
+            win32::is_settled(window.hwnd, inside, true),
+            "apply restores it: maximized over the work area, normal rectangle intact"
+        );
+    }
+
+    /// Issue #65 review: the floor counts the window's real native menu bar. A real window with a
+    /// real HMENU, restored from a placement that would end up tiny, has at least the minimum
+    /// client area — and is taller than the same restore without a menu bar, by that bar.
+    #[cfg(windows)]
+    #[test]
+    fn test_floor_counts_the_native_menu_bar() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct R {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateMenu() -> isize;
+            fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+            fn SetMenu(hwnd: isize, menu: isize) -> i32;
+            fn GetMenu(hwnd: isize) -> isize;
+            fn DrawMenuBar(hwnd: isize) -> i32;
+            fn GetClientRect(hwnd: isize, rect: *mut R) -> i32;
+            fn GetWindowRect(hwnd: isize, rect: *mut R) -> i32;
+        }
+        const MF_STRING: u32 = 0;
+        let min_client = (700.0_f32, 500.0_f32);
+        let restore = |with_menu: bool| {
+            let window = test_window::TestWindow::new();
+            if with_menu {
+                let label: Vec<u16> = "File\0".encode_utf16().collect();
+                // SAFETY: live window owned by this test; `label` outlives the call; the menu
+                // is destroyed with the window.
+                unsafe {
+                    let menu = CreateMenu();
+                    assert_ne!(menu, 0);
+                    AppendMenuW(menu, MF_STRING, 1, label.as_ptr());
+                    assert_ne!(SetMenu(window.hwnd, menu), 0);
+                    DrawMenuBar(window.hwnd);
+                    assert_ne!(GetMenu(window.hwnd), 0);
+                }
+            }
+            let (_, inside) = test_rect();
+            let tiny = Placement {
+                normal: [inside[0], inside[1], inside[0] + 40, inside[1] + 30],
+                maximized: false,
+                dpi: 0,
+            };
+            assert!(apply(window.hwnd, tiny, min_client));
+            let (mut client, mut outer) = (R::default(), R::default());
+            // SAFETY: live window; both rects outlive the calls.
+            unsafe {
+                GetClientRect(window.hwnd, &mut client);
+                GetWindowRect(window.hwnd, &mut outer);
+            }
+            (
+                (client.right - client.left, client.bottom - client.top),
+                outer.bottom - outer.top,
+            )
+        };
+        let here = win32::nearest_dpi(test_rect().1);
+        let scale = here as f32 / BASE_DPI as f32;
+        let min = (
+            (min_client.0 * scale).ceil() as i32,
+            (min_client.1 * scale).ceil() as i32,
+        );
+        let (client_with_menu, outer_with_menu) = restore(true);
+        let (_, outer_without_menu) = restore(false);
+        assert!(
+            client_with_menu.0 >= min.0 && client_with_menu.1 >= min.1,
+            "with a menu bar the client area {client_with_menu:?} still meets {min:?}"
+        );
+        assert!(
+            outer_with_menu > outer_without_menu,
+            "the menu bar was added to the floor ({outer_with_menu} vs {outer_without_menu})"
+        );
     }
 
     /// The floor only grows a rectangle that is too small, from its top-left corner.
