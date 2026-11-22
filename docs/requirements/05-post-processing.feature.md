@@ -57,16 +57,18 @@ Scenario: [TOR-05-2qbyXRx] Post-Processing shall report force and moment totals 
 # Moments and Coefficients About the User's Moment Centre and Axes
 # --------------------------------------------------------------------------------------------------
 
-Scenario: [TOR-05-V23A6L9] Post-Processing shall report each patch's moments about the moment centre set in Case Setup, equal to the moments about the origin transferred by M' = M - r x F
-    Given two converged runs of the same metre-project case on the same mesh with the Wall patch "wing", identical except that the Case Setup moment centre is (0, 0, 0) m in the first and (0.25, 0, 0.05) m in the second
+Scenario: [TOR-05-V23A6L9] Post-Processing shall report each patch's moments about the moment centre set in Case Setup, as OpenFOAM's forces output computes them about that centre, equal to the moments about the origin transferred by M' = M - r x F
+    Given two converged runs of the same metre-project case on the same mesh with the Wall patch "wing" and force and moment monitoring on, identical except that the Case Setup moment centre is (0, 0, 0) m in the first and (0.25, 0, 0.05) m in the second
     When the user opens the Force Breakdown table on Post-Processing (S-05) for each run
     Then the second run's table should name its moment centre as (0.25, 0, 0.05) m
-    And each "wing" and "Total" force in the second run should equal the first run's within 1e-9 relative
-    And each "wing" and "Total" moment in the second run should equal M - r x F from the first run's M and F, with r = (0.25, 0, 0.05) m, within 1e-9 relative
-    And the second run's last Cm in its forceCoeffs output should equal the transferred total moment's pitch-axis component divided by (0.5 rhoInf magUInf^2 Aref lRef), within 1e-9 relative
+    And both runs' forces and forceCoeffs output files should carry at least 12 significant digits per value
+    And for "wing" and for "Total", the second run's force vector F2 should satisfy |F2 - F1| <= 1e-9 x |F1|, where F1 is the first run's
+    And for "wing" and for "Total", the second run's moment vector M2 should satisfy |M2 - (M1 - r x F1)| <= 1e-9 x (|M1| + |r| x |F1|), with r = (0.25, 0, 0.05) m and M1 the first run's moment about the origin
+    And the second run's last pitching-moment coefficient in its forceCoeffs output should differ from (M2 . p) / (0.5 rhoInf magUInf^2 Aref lRef) by at most 1e-9 x (|M1| + |r| x |F1|) / (0.5 rhoInf magUInf^2 Aref lRef), where p is the Case Setup pitch axis (lift x drag)
 
 Scenario: [TOR-05-iCIHWPF] Post-Processing shall report each patch's drag, lift, and pitching moment along the drag direction, lift direction, and pitch axis set in Case Setup
-    Given a converged metre-project run with the Wall patch "wing" whose Case Setup drag direction is (1, 0, 0), lift direction (0, 0, 1), and pitch axis (0, -1, 0)
+    Given a converged metre-project run with the Wall patch "wing" whose Case Setup drag direction is (1, 0, 0) and lift direction (0, 0, 1), so its pitch axis is lift x drag = (0, 1, 0)
     When the user opens the Force Breakdown table on Post-Processing (S-05)
     Then the "wing" and "Total" rows should each show a Drag, a Lift, and a Pitching moment column
-    And each row's Drag should equal its force dotted with (1, 0, 0), its Lift its force dotted with (0, 0, 1), and its Pitching moment its moment about the moment centre dotted with (0, -1, 0), each within 1e-9 relative
+    And each row's Drag should equal F . (1, 0, 0) and its Lift F . (0, 0, 1) to within 1e-9 x |F|, where F is that row's total force vector
+    And each row's Pitching moment should equal M . (0, 1, 0) to within 1e-9 x |M|, where M is that row's total moment vector about the moment centre

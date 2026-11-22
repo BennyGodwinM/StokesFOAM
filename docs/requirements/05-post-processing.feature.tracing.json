@@ -142,14 +142,14 @@
         "vision": [
           {
             "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "Force coefficients must match a manual run, so the per-patch moments shown to the engineer have to be restated about the moment centre chosen in Case Setup rather than left about the origin."
+            "paraphrase": "Moments that match a manual run must be about the engineer's moment centre; the check is the exact transfer between two centres at stated precision."
           }
         ],
         "conops": [
           {
             "scenario": "§7",
             "step": null,
-            "paraphrase": "The post-processing function covers derived force quantities, and the moments the engineer reviews are those about their own reference point, so the transfer belongs to the reporting layer."
+            "paraphrase": "Post-Processing derived quantities include per-patch moments about the moment centre set during case setup."
           }
         ],
         "claude_md": []
@@ -161,14 +161,14 @@
         "vision": [
           {
             "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "Checking force coefficients against a manual run means reporting drag, lift, and pitching moment along the axes the engineer defined, so each patch's loads can be compared directly."
+            "paraphrase": "Comparing loads with a manual run means reading drag, lift, and pitching moment along the engineer's own axes."
           }
         ],
         "conops": [
           {
             "scenario": "§7",
             "step": null,
-            "paraphrase": "The derived-quantity part of post-processing includes the drag, lift, and pitch breakdown per patch, which is the form the engineer reads off when reviewing forces."
+            "paraphrase": "Post-Processing derived quantities include each patch's drag, lift, and pitching moment along the case-setup axes."
           }
         ],
         "claude_md": []
