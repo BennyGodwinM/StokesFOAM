@@ -360,6 +360,9 @@ pub struct CaseOutcome {
     /// Where this case's solver log was written (`<dir>/run.log`) — `None` only if the backend
     /// never started (e.g. an unreachable distribution) or the log could not be written.
     pub log_path: Option<PathBuf>,
+    /// TOR-04-MVwrYN1: where this case's meshing log was written (`<dir>/mesh.log`), when the
+    /// case was meshed before its solve.
+    pub mesh_log_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -394,12 +397,91 @@ fn start_error_text(error: &BackendError) -> String {
     }
 }
 
+/// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-bUeOlDv: a headless case that has meshing
+/// dictionaries but no mesh yet is meshed first, with the same installation its solver then
+/// runs on — `blockMesh`, then `snappyHexMesh -overwrite` when the case has a
+/// `snappyHexMeshDict` — and every stage's output goes to `<case>/mesh.log`. `Ok(None)`: the
+/// case already has a mesh (or nothing to mesh it from), so nothing ran. `Err` names the stage
+/// that failed and why; the case is then failed without starting its solver.
+pub fn mesh_if_unmeshed(
+    case_dir: &Path,
+    installation: &OpenFoamInstallation,
+    backend: &mut dyn Backend,
+) -> Result<Option<PathBuf>, String> {
+    let has_mesh = case_dir.join("constant/polyMesh/faces").is_file()
+        || case_dir.join("constant/polyMesh/faces.gz").is_file();
+    if has_mesh || !case_dir.join("system/blockMeshDict").is_file() {
+        return Ok(None);
+    }
+    let case_arg = wsl2_bridge::windows_to_wsl_path(case_dir).map_err(|e| e.to_string())?;
+    let mut stages: Vec<(&str, Vec<String>)> =
+        vec![("blockMesh", vec!["-case".to_string(), case_arg.clone()])];
+    if case_dir.join("system/snappyHexMeshDict").is_file() {
+        stages.push((
+            "snappyHexMesh",
+            vec!["-overwrite".to_string(), "-case".to_string(), case_arg],
+        ));
+    }
+    let log_path = case_dir.join("mesh.log");
+    let mut log = String::new();
+    let write_log = |log: &str| {
+        std::fs::write(&log_path, log).map_err(|e| {
+            format!(
+                "could not write {} ({e}); check the case folder is writable",
+                log_path.display()
+            )
+        })
+    };
+    for (program, args) in stages {
+        log.push_str(&format!("=== {program} ===\n"));
+        if let Err(e) = backend.start(&installation.distribution, program, &args) {
+            write_log(&log)?;
+            return Err(format!(
+                "meshing failed: {program} could not start ({})",
+                start_error_text(&e)
+            ));
+        }
+        let code = loop {
+            for line in backend.poll_output() {
+                log.push_str(&line);
+                log.push('\n');
+            }
+            match backend.try_wait() {
+                Some(Ok(code)) => break Ok(code),
+                Some(Err(e)) => break Err(e),
+                None => std::thread::sleep(SWEEP_POLL_INTERVAL),
+            }
+        };
+        for line in backend.poll_output() {
+            log.push_str(&line);
+            log.push('\n');
+        }
+        write_log(&log)?;
+        let code = code.map_err(|e| {
+            format!(
+                "meshing failed: {program} stopped ({})",
+                start_error_text(&e)
+            )
+        })?;
+        if code != 0 {
+            let failure = crate::session::classify_exit(
+                crate::session::RunFailure::ProgramExited {
+                    program: program.to_string(),
+                    code,
+                },
+                installation,
+            );
+            return Err(format!("meshing failed: {failure} (see mesh.log)"));
+        }
+    }
+    Ok(Some(log_path))
+}
 /// Runs one case to completion on the calling worker thread.
 fn run_one_case(
     index: usize,
     dir: PathBuf,
     installation: &OpenFoamInstallation,
-    backend: Box<dyn Backend + Send>,
+    mut backend: Box<dyn Backend + Send>,
 ) -> CaseOutcome {
     let started_at = SystemTime::now();
     let mut outcome = CaseOutcome {
@@ -410,7 +492,16 @@ fn run_one_case(
         started_at,
         failure: None,
         log_path: None,
+        mesh_log_path: None,
     };
+    match mesh_if_unmeshed(&outcome.dir, installation, &mut *backend) {
+        Ok(mesh_log) => outcome.mesh_log_path = mesh_log,
+        Err(why) => {
+            outcome.mesh_log_path = Some(outcome.dir.join("mesh.log")).filter(|p| p.is_file());
+            outcome.failure = Some(why);
+            return outcome;
+        }
+    }
     // Headless sweep cases each run single-process; concurrency comes from running several
     // cases at once (the sweep's own concurrency limit), not from decomposing any one of them.
     let mut session = match RunSession::start(installation, &outcome.dir, backend, 1) {
@@ -855,5 +946,153 @@ mod tests {
         fn cancel(&mut self) -> Result<(), wsl2_bridge::BackendError> {
             self.inner.cancel()
         }
+    }
+}
+
+#[cfg(test)]
+mod headless_meshing_tests {
+    use super::*;
+    use stub_backend::StubBackend;
+    use wsl2_bridge::OpenFoamVersion;
+
+    fn case_dir(label: &str, block_mesh: bool, meshed: bool) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-headless-mesh-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "endTime 10;\n").unwrap();
+        if block_mesh {
+            std::fs::write(dir.join("system/blockMeshDict"), "// blocks\n").unwrap();
+        }
+        if meshed {
+            std::fs::create_dir_all(dir.join("constant/polyMesh")).unwrap();
+            std::fs::write(dir.join("constant/polyMesh/faces"), "()\n").unwrap();
+        }
+        dir
+    }
+
+    fn v11() -> OpenFoamInstallation {
+        OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11)
+    }
+
+    /// TOR-04-MVwrYN1 / TOR-04-b7idm8a: an unmeshed headless case is meshed first with the
+    /// resolved installation — blockMesh, then that version's solver — and its meshing log is
+    /// written to `<case>/mesh.log` beside the solver's `run.log`.
+    #[test]
+    fn test_tor_04_mvwryn1_unmeshed_case_is_meshed_then_solved_with_the_installation() {
+        let dir = case_dir("unmeshed", true, false);
+        let backend = StubBackend::new()
+            .with_program_output("blockMesh", vec!["Creating block mesh".to_string()])
+            .with_exit_code(0);
+        let observations = backend.observations();
+        let report = run_sweep(
+            std::slice::from_ref(&dir),
+            1,
+            &v11(),
+            move |_| {
+                // One backend per case; the closure is called once.
+                Box::new(StubBackend::new().with_exit_code(0)) as Box<dyn Backend + Send>
+            },
+            |_| {},
+        );
+        // The sweep above used its own backend; drive this one directly for the order.
+        let mut backend = backend;
+        let mesh_log = mesh_if_unmeshed(&dir, &v11(), &mut backend).unwrap();
+        let started: Vec<String> = observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.launched.clone())
+            .collect();
+        assert_eq!(started, ["blockMesh"]);
+        assert_eq!(mesh_log, Some(dir.join("mesh.log")));
+        let log = std::fs::read_to_string(dir.join("mesh.log")).unwrap();
+        assert!(log.starts_with("=== blockMesh ===\n"), "{log}");
+        assert!(log.contains("Creating block mesh"), "{log}");
+
+        let case = &report.cases[0];
+        assert!(!case.failed, "{:?}", case.failure);
+        assert_eq!(case.mesh_log_path, Some(dir.join("mesh.log")));
+        assert_eq!(case.log_path, Some(dir.join("run.log")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The order inside one sweep case: blockMesh (and snappyHexMesh when the case has its
+    /// dictionary) before the solver, all on the case's one backend, all in the installation's
+    /// distribution.
+    #[test]
+    fn test_tor_04_mvwryn1_sweep_case_meshes_before_its_solver() {
+        let dir = case_dir("order", true, false);
+        std::fs::write(dir.join("system/snappyHexMeshDict"), "// snappy\n").unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        run_sweep(
+            std::slice::from_ref(&dir),
+            1,
+            &v11(),
+            move |_| {
+                let backend = StubBackend::new().with_exit_code(0);
+                *record.lock().unwrap() = vec![backend.observations()];
+                Box::new(backend) as Box<dyn Backend + Send>
+            },
+            |_| {},
+        );
+        let observations = seen.lock().unwrap()[0].clone();
+        let started: Vec<(String, Vec<String>)> = observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| (o.launched.clone(), o.args.clone()))
+            .collect();
+        let programs: Vec<&str> = started.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(programs, ["blockMesh", "snappyHexMesh", "foamRun"]);
+        assert_eq!(started[1].1[0], "-overwrite");
+        assert_eq!(started[2].1[..2], ["-solver", "incompressibleFluid"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A case that already has a mesh, or has no blockMeshDict, is not meshed.
+    #[test]
+    fn test_meshed_or_dictionaryless_case_is_not_meshed() {
+        for (label, block, meshed) in [("meshed", true, true), ("nodict", false, false)] {
+            let dir = case_dir(label, block, meshed);
+            let mut backend = StubBackend::new().with_exit_code(0);
+            assert_eq!(mesh_if_unmeshed(&dir, &v11(), &mut backend), Ok(None));
+            assert!(backend.programs_started.is_empty(), "{label}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A failed meshing stage fails the case, names the cause, and starts no solver.
+    #[test]
+    fn test_failed_meshing_fails_the_case_without_a_solver() {
+        let dir = case_dir("fails", true, false);
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        let report = run_sweep(
+            std::slice::from_ref(&dir),
+            1,
+            &v11(),
+            move |_| {
+                let backend = StubBackend::new().with_program_exit_code(
+                    "blockMesh",
+                    wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE,
+                );
+                *record.lock().unwrap() = vec![backend.observations()];
+                Box::new(backend) as Box<dyn Backend + Send>
+            },
+            |_| {},
+        );
+        let case = &report.cases[0];
+        assert!(case.failed);
+        let why = case.failure.clone().unwrap();
+        assert!(why.starts_with("meshing failed:"), "{why}");
+        assert!(why.contains("/opt/openfoam11/etc/bashrc"), "{why}");
+        let observations = seen.lock().unwrap()[0].clone();
+        assert_eq!(observations.lock().unwrap().len(), 1, "no solver started");
+        assert!(dir.join("mesh.log").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

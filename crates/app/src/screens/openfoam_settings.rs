@@ -648,7 +648,7 @@ impl OpenFoamSettings {
 
 /// Detects the standard installations, then re-checks `extra` (added and chosen ones) where
 /// they are, merging the ones that still exist into their distribution.
-fn scan(
+pub fn scan(
     probe: &dyn InstallationProbe,
     extra: &[OpenFoamInstallation],
 ) -> Result<Listing, ProbeError> {

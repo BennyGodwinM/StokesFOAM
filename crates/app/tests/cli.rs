@@ -353,3 +353,178 @@ fn test_headless_flag_is_an_alias_of_run_script() {
             "sweep file not found. Check the path and try again.",
         ));
 }
+
+// ---- Epic 5VCJdAl: which OpenFOAM installation a headless run uses -------------------------
+
+/// Both reference installations, as `--stub-installations` describes them.
+const BOTH: &str = "Ubuntu|v2406|/usr/lib/openfoam/openfoam2406;Ubuntu|11|/opt/openfoam11";
+
+/// An app state file (the GUI's own format) holding `chosen` as the Settings > OpenFOAM choice.
+fn app_state(folder: &Path, chosen: Option<(&str, &str)>) -> PathBuf {
+    let path = folder.join("app-state.json");
+    let chosen = match chosen {
+        Some((path, version)) => {
+            format!(r#"{{"distribution":"Ubuntu","path":"{path}","version":"{version}"}}"#)
+        }
+        None => "null".to_string(),
+    };
+    std::fs::write(
+        &path,
+        format!(r#"{{"active_tab":0,"openfoam":{{"chosen":{chosen},"added":[]}}}}"#),
+    )
+    .unwrap();
+    path
+}
+
+/// `run-script <sweep> --headless --stub-backend` with the given fixture installations, saved
+/// state and extra arguments.
+fn run_headless(
+    sweep_path: &Path,
+    installations: &str,
+    state: &Path,
+    extra: &[&str],
+) -> std::process::Output {
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .args([
+            "run-script",
+            sweep_path.to_str().unwrap(),
+            "--headless",
+            "--stub-backend",
+            "--stub-installations",
+            installations,
+            "--app-state",
+            state.to_str().unwrap(),
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// Nothing started: no case variant (so no mesher, no solver, no log) was made.
+fn nothing_started(folder: &Path) {
+    assert!(
+        !folder.join("sweep-variants").exists(),
+        "a case variant was made, so something could have started"
+    );
+}
+
+/// TOR-04-xubz6h0 — Given v2406 and 11 are the only installations in "Ubuntu" and a sweep
+/// naming one base case, When run with `--openfoam Ubuntu:12`, Then nothing starts, the exit
+/// code is 2, and stderr names the installation and the ones to use instead.
+#[test]
+fn test_tor_04_xubz6h0_unknown_openfoam_option_exits_2() {
+    let (folder, sweep) = sweep_folder("xubz6h0", 1, 1);
+    let state = app_state(&folder, None);
+    let out = run_headless(&sweep, BOTH, &state, &["--openfoam", "Ubuntu:12"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "Error: OpenFOAM installation 'Ubuntu:12' was not found. Use one of: Ubuntu:v2406, \
+             Ubuntu:11."
+        ),
+        "{stderr}"
+    );
+    nothing_started(&folder);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// TOR-04-LbVVre3 — v2406 and 11 installed, neither chosen, no option: nothing starts, exit 1.
+#[test]
+fn test_tor_04_lbvvre3_several_installations_none_chosen_exits_1() {
+    let (folder, sweep) = sweep_folder("lbvvre3", 1, 1);
+    let state = app_state(&folder, None);
+    let out = run_headless(&sweep, BOTH, &state, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(
+        "Error: no OpenFOAM installation is chosen. Pass --openfoam <distribution>:<version>, or \
+         choose one in Settings > OpenFOAM."
+    ));
+    nothing_started(&folder);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// TOR-04-8860YfY — no installation in any distribution (none at all, or a distribution
+/// without one): nothing starts, exit 1.
+#[test]
+fn test_tor_04_8860yfy_no_installation_found_exits_1() {
+    for (label, installations) in [("8860yfy-none", "none"), ("8860yfy-empty", "Ubuntu")] {
+        let (folder, sweep) = sweep_folder(label, 1, 1);
+        let state = app_state(&folder, None);
+        let out = run_headless(&sweep, installations, &state, &[]);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "Error: no OpenFOAM installation was found in any WSL2 distribution. Install OpenFOAM \
+             v2406 or OpenFOAM 11 in WSL2, then run again."
+        ));
+        nothing_started(&folder);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// TOR-04-uNb7Htu — 11 at /opt/openfoam11 was chosen and has since been removed: nothing
+/// starts, exit 1, and stderr names it and both ways out.
+#[test]
+fn test_tor_04_unb7htu_chosen_installation_missing_exits_1() {
+    let (folder, sweep) = sweep_folder("unb7htu", 1, 1);
+    let state = app_state(&folder, Some(("/opt/openfoam11", "11")));
+    let out = run_headless(
+        &sweep,
+        "Ubuntu|v2406|/usr/lib/openfoam/openfoam2406",
+        &state,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(
+        "Error: the chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 no longer \
+         exists. Choose another in Settings > OpenFOAM, or pass --openfoam \
+         <distribution>:<version>."
+    ));
+    nothing_started(&folder);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-bUeOlDv (resolution order, stub backend): the
+/// saved choice is used when no option is given; `--openfoam` overrides it; with nothing
+/// chosen and one installation, that one is used. The version each run reports in its log
+/// headers is checked against the real solvers (`gui::tests::…_real_headless…`).
+#[test]
+fn test_tor_04_mvwryn1_b7idm8a_buelodv_resolution_order() {
+    let cases: [(&str, &str, Option<(&str, &str)>, &[&str], &str); 3] = [
+        (
+            "mvwryn1",
+            BOTH,
+            Some(("/opt/openfoam11", "11")),
+            &[],
+            "Using OpenFOAM 11 at /opt/openfoam11 in WSL2 distribution 'Ubuntu'.",
+        ),
+        (
+            "b7idm8a",
+            BOTH,
+            Some(("/opt/openfoam11", "11")),
+            &["--openfoam", "Ubuntu:v2406"],
+            "Using OpenFOAM v2406 at /usr/lib/openfoam/openfoam2406 in WSL2 distribution 'Ubuntu'.",
+        ),
+        (
+            "buelodv",
+            "Ubuntu|v2406|/usr/lib/openfoam/openfoam2406",
+            None,
+            &[],
+            "Using OpenFOAM v2406 at /usr/lib/openfoam/openfoam2406 in WSL2 distribution 'Ubuntu'.",
+        ),
+    ];
+    for (label, installations, chosen, extra, expected) in cases {
+        let (folder, sweep) = sweep_folder(label, 2, 1);
+        let state = app_state(&folder, chosen);
+        let out = run_headless(&sweep, installations, &state, extra);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{label}: {stderr}");
+        assert!(stderr.contains(expected), "{label}: {stderr}");
+        assert!(
+            folder.join("sweep-variants/case-0002/run.log").is_file(),
+            "{label}"
+        );
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}

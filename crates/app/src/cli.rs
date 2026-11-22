@@ -17,6 +17,10 @@ pub struct Cli {
     /// Run a sweep script with no GUI — the same as `run-script <SCRIPT> --headless`.
     #[arg(long, value_name = "SCRIPT")]
     pub headless: Option<String>,
+    /// With `--headless`: the OpenFOAM installation to run with, as `<distribution>:<version>`
+    /// (e.g. `Ubuntu:v2406`, `Ubuntu:11`) — instead of the one chosen in Settings > OpenFOAM.
+    #[arg(long, value_name = "DISTRIBUTION:VERSION", requires = "headless")]
+    pub openfoam: Option<String>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -29,28 +33,180 @@ pub enum Command {
         /// Run with no GUI, writing results to stdout and diagnostics to stderr.
         #[arg(long)]
         headless: bool,
+        /// TOR-04-b7idm8a: the OpenFOAM installation to run with, as `<distribution>:<version>`
+        /// (e.g. `Ubuntu:v2406`, `Ubuntu:11`) — instead of the one chosen in Settings > OpenFOAM.
+        #[arg(long, value_name = "DISTRIBUTION:VERSION")]
+        openfoam: Option<String>,
         /// Drive a fixed, deterministic stub backend instead of the real WSL2 bridge — used
         /// only by this epic's own CLI tests, which have no WSL2/OpenFOAM installation to run
         /// against. Debug builds only: a release build has no such flag.
         #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         stub_backend: bool,
+        /// The installations the CLI tests' fixture probe reports instead of asking WSL2:
+        /// `none`, or `;`-separated `<distribution>` or `<distribution>|<version>|<folder>`
+        /// entries. Debug builds only.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true)]
+        stub_installations: Option<String>,
+        /// The app state file to read the saved choice from instead of %APPDATA%. Debug
+        /// builds only (the CLI tests).
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true)]
+        app_state: Option<std::path::PathBuf>,
     },
     /// Initialize logging and exit — used by this epic's own tests to observe the startup
     /// log line and level formatting without launching the GUI or depending on run-script.
     #[command(hide = true)]
     SelfCheckLogging,
 }
-
 impl Command {
-    /// Whether a `run-script` invocation asked for the (debug-only) stub backend.
-    pub fn uses_stub_backend(&self) -> bool {
+    /// The headless options a `run-script` invocation gave (`None` for other commands).
+    pub fn headless_options(&self) -> Option<HeadlessOptions> {
         match self {
-            #[cfg(debug_assertions)]
-            Command::RunScript { stub_backend, .. } => *stub_backend,
-            _ => false,
+            Command::RunScript { openfoam, .. } => {
+                #[allow(unused_mut)]
+                let mut options = HeadlessOptions {
+                    openfoam: openfoam.clone(),
+                    ..HeadlessOptions::default()
+                };
+                #[cfg(debug_assertions)]
+                if let Command::RunScript {
+                    stub_backend,
+                    stub_installations,
+                    app_state,
+                    ..
+                } = self
+                {
+                    options.stub_backend = *stub_backend;
+                    options.stub_installations = stub_installations.clone();
+                    options.app_state = app_state.clone();
+                }
+                Some(options)
+            }
+            _ => None,
         }
     }
+}
+
+/// How a headless run finds its OpenFOAM installation and backend.
+#[derive(Clone, Debug, Default)]
+pub struct HeadlessOptions {
+    /// `--openfoam <distribution>:<version>`.
+    pub openfoam: Option<String>,
+    /// Debug builds only: the deterministic stub sweep.
+    pub stub_backend: bool,
+    /// Debug builds only: the fixture probe's installations (see `fixture_probe`).
+    pub stub_installations: Option<String>,
+    /// Debug builds only: the app state file holding the saved choice.
+    pub app_state: Option<std::path::PathBuf>,
+}
+
+/// The installation `Settings > OpenFOAM` saved, from the GUI's own state file (TOR-04-WjjeUwT).
+/// Every other field of that file is ignored here.
+#[derive(serde::Deserialize, Default)]
+struct SavedState {
+    #[serde(default)]
+    openfoam: crate::screens::openfoam_settings::OpenFoamChoice,
+}
+
+/// The fixture probe the CLI tests describe with `--stub-installations`: `none` (no WSL2
+/// distribution), or `;`-separated `<distribution>` / `<distribution>|<version>|<folder>`
+/// entries.
+pub fn fixture_probe(spec: &str) -> stub_backend::FixtureProbe {
+    let probe = stub_backend::FixtureProbe::new();
+    for entry in spec
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && *e != "none")
+    {
+        let mut parts = entry.split('|');
+        let distribution = parts.next().unwrap_or_default();
+        match (parts.next(), parts.next()) {
+            (Some(version), Some(folder)) => probe.install(distribution, folder, version),
+            _ => probe.add_distribution(distribution),
+        }
+    }
+    probe
+}
+
+/// Why a headless run has no installation to use: the exit code and the stderr text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoInstallation {
+    pub exit_code: i32,
+    pub message: String,
+}
+
+/// TOR-04-b7idm8a / TOR-04-MVwrYN1 / TOR-04-bUeOlDv / TOR-04-xubz6h0 / TOR-04-LbVVre3 /
+/// TOR-04-8860YfY / TOR-04-uNb7Htu: the installation a headless run uses — the `--openfoam`
+/// option, else the one chosen in Settings > OpenFOAM, else the single one detected — checked
+/// against what is really installed. Nothing has started when this refuses.
+pub fn resolve_installation(
+    option: Option<&str>,
+    saved: &crate::screens::openfoam_settings::OpenFoamChoice,
+    probe: &dyn wsl2_bridge::installation::InstallationProbe,
+) -> Result<wsl2_bridge::OpenFoamInstallation, NoInstallation> {
+    let mut extra = saved.added.clone();
+    extra.extend(saved.chosen.iter().cloned());
+    let found = crate::screens::openfoam_settings::scan(probe, &extra)
+        .map(|listing| listing.installations())
+        .unwrap_or_default();
+    let refuse = |exit_code, message: String| NoInstallation { exit_code, message };
+    if let Some(option) = option {
+        if let Some(found) = option.split_once(':').and_then(|(distribution, version)| {
+            found
+                .iter()
+                .find(|i| i.distribution == distribution && i.version.label() == version)
+        }) {
+            return Ok(found.clone());
+        }
+        if found.is_empty() {
+            return Err(refuse(EXIT_OPERATIONAL_FAILURE, none_found_message()));
+        }
+        let keys: Vec<String> = found.iter().map(|i| i.key()).collect();
+        return Err(refuse(
+            EXIT_INVALID_INVOCATION,
+            format!(
+                "Error: OpenFOAM installation '{option}' was not found. Use one of: {}.",
+                keys.join(", ")
+            ),
+        ));
+    }
+    if let Some(chosen) = &saved.chosen {
+        return found
+            .iter()
+            .find(|i| i.same_place(chosen) && i.version == chosen.version)
+            .cloned()
+            .ok_or_else(|| {
+                refuse(
+                    EXIT_OPERATIONAL_FAILURE,
+                    format!(
+                        "Error: the chosen OpenFOAM installation '{}' at {} no longer exists. \
+                         Choose another in Settings > OpenFOAM, or pass --openfoam \
+                         <distribution>:<version>.",
+                        chosen.key(),
+                        chosen.path
+                    ),
+                )
+            });
+    }
+    match found.as_slice() {
+        [] => Err(refuse(EXIT_OPERATIONAL_FAILURE, none_found_message())),
+        [only] => Ok(only.clone()),
+        _ => Err(refuse(
+            EXIT_OPERATIONAL_FAILURE,
+            "Error: no OpenFOAM installation is chosen. Pass --openfoam \
+             <distribution>:<version>, or choose one in Settings > OpenFOAM."
+                .to_string(),
+        )),
+    }
+}
+
+/// TOR-04-8860YfY.
+fn none_found_message() -> String {
+    "Error: no OpenFOAM installation was found in any WSL2 distribution. Install OpenFOAM v2406 \
+     or OpenFOAM 11 in WSL2, then run again."
+        .to_string()
 }
 
 /// Exit codes per TOR-01-WdZJz4m: 0 success, 1 operational failure, 2 invalid invocation.
@@ -99,7 +255,8 @@ pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
 /// every case in the named project's Run History, and returns the exit code: 0 whenever the
 /// sweep ran (whatever each case's own outcome), 2 for an invalid invocation (the sweep file
 /// missing or invalid), 1 for a setup failure (the case variants could not be made).
-pub fn run_script(file: &str, stub_backend: bool) -> i32 {
+pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
+    let stub_backend = options.stub_backend;
     let sweep_path = std::path::Path::new(file);
     let sweep = match run_control::sweep::parse_sweep_file(sweep_path) {
         Ok(sweep) => sweep,
@@ -108,6 +265,33 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
             return EXIT_INVALID_INVOCATION;
         }
     };
+
+    // Epic 5VCJdAl: the installation is settled before anything is written or started.
+    let saved: SavedState = match &options.app_state {
+        Some(path) => crate::state_file::StateFile::at(path).load(),
+        None => crate::state_file::StateFile::in_app_data().and_then(|f| f.load()),
+    }
+    .unwrap_or_default();
+    let probe: Box<dyn wsl2_bridge::installation::InstallationProbe> =
+        match (&options.stub_installations, stub_backend) {
+            (Some(spec), _) => Box::new(fixture_probe(spec)),
+            // The stub sweep's own machine: one installation, v2406 in "Ubuntu".
+            (None, true) => Box::new(fixture_probe("Ubuntu|v2406|/usr/lib/openfoam/openfoam2406")),
+            (None, false) => Box::new(wsl2_bridge::installation::WslProbe),
+        };
+    let installation =
+        match resolve_installation(options.openfoam.as_deref(), &saved.openfoam, &*probe) {
+            Ok(installation) => installation,
+            Err(refusal) => {
+                eprintln!("{}", refusal.message);
+                return refusal.exit_code;
+            }
+        };
+    eprintln!(
+        "Using {} in WSL2 distribution '{}'.",
+        installation.display(),
+        installation.distribution
+    );
 
     eprintln!(
         "Starting sweep: {} case(s), concurrency {}.",
@@ -138,15 +322,6 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
         }
     };
 
-    // The installation headless runs use. Epic 5VCJdAl step 14 replaces this with the
-    // `--openfoam` option, then the installation chosen in Settings > OpenFOAM, then the
-    // single detected one; until then it is named explicitly here (the same installation
-    // headless runs always used).
-    let installation = wsl2_bridge::OpenFoamInstallation::new(
-        "Ubuntu",
-        "/usr/lib/openfoam/openfoam2406",
-        wsl2_bridge::OpenFoamVersion::V2406,
-    );
     let on_progress =
         |event: run_control::sweep::SweepProgress| eprintln!("{}", progress_line(&event));
     let bridge_installation = installation.clone();
