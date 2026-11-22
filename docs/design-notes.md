@@ -1037,7 +1037,7 @@ mode TOR-05-NdYX1ws covers (`crates/post-processing/src/poly_mesh.rs`).
 independent of `case-writer`'s own Wall role.
 
 **Rationale:** Consistent with decisions 40 and 43. A case built entirely outside the application
-still gets correct wall-based fields and a Force Breakdown (TOR-05-jOrfkkV, TOR-05-2qbyXRx).
+still gets correct wall-based fields and a Force Breakdown (TOR-05-jOrfkkV, TOR-05-vVxfHwY).
 
 ## 84. The GCI Follows Celik et al. (2008) With Measured Cell Counts
 

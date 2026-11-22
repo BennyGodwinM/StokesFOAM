@@ -27,9 +27,10 @@
 //! the project's nightly WSL2 validation gate (CLAUDE.md "Verification & Quality Gates"), not a
 //! fast unit test.
 
+use crate::units::LengthUnit;
 use crate::wizard_state::{
-    ErrorLocation, FieldError, PatchAssignment, PatchRole, PhysicalInputs, TurbulenceModel,
-    WizardState,
+    ErrorLocation, FieldError, ForceReferences, PatchAssignment, PatchRole, PhysicalInputs,
+    TurbulenceModel, WizardState,
 };
 use std::path::Path;
 
@@ -61,9 +62,15 @@ pub fn inflow_turbulence(inputs: &PhysicalInputs) -> InflowTurbulence {
 
 /// Validates first (never writes a partial case) and, on success, writes every file a
 /// `simpleFoam` run needs with no manual edit required (TOR-03-2PuprqL). Requires the
-/// `system/controlDict` the meshing step writes.
-pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldError>> {
-    let mut errors = state.all_errors();
+/// `system/controlDict` the meshing step writes. `unit` is the project's length unit — the
+/// unit the moment centre and reference lengths were entered in (TOR-03-vR41Xtr,
+/// TOR-03-M4puXO2); they are written in metres.
+pub fn write_case(
+    case_dir: &Path,
+    state: &WizardState,
+    unit: Option<LengthUnit>,
+) -> Result<(), Vec<FieldError>> {
+    let mut errors = state.all_errors(unit);
     // Its errors, if any, are already in `errors`.
     let inputs = state.physical_inputs().ok();
     let control_dict_path = case_dir.join("system/controlDict");
@@ -128,79 +135,192 @@ pub fn write_case(case_dir: &Path, state: &WizardState) -> Result<(), Vec<FieldE
     std::fs::write(&control_dict_path, &control_dict)
         .map_err(|e| io_error("system/controlDict", e))?;
 
-    // TOR-05-2qbyXRx: a `forces` function object per wall patch, so the Force Breakdown table
-    // has a source. Appends to the `system/controlDict` `meshing::case_writer` already wrote;
-    // never rewrites it. Moments are about the project moment centre `MOMENT_CENTRE` — the
-    // same single value `forceCoeffs1` uses and the Review step declares; Post-Processing reads
-    // it back from this file (`forces_reader::read_forces_settings`) for the table header. A
-    // patch whose function object an earlier write (Retry, re-Solve) already added is skipped,
-    // so re-writing never duplicates it.
-    let wall_patches: Vec<String> = state
-        .patch_roles
-        .iter()
-        .filter(|p| p.constraint_type().is_none() && p.role == Some(PatchRole::Wall))
-        .map(|p| p.patch_name.clone())
-        .filter(|name| !control_dict.contains(&format!("{name}_forces\n")))
-        .collect();
-    crate::forces_function_object::append_forces_function_objects(
-        case_dir,
-        &wall_patches,
-        MOMENT_CENTRE,
-    )
-    .map_err(|e| io_error("system/controlDict", e))?;
-
-    // TOR-04-PAzJ5Rl: live Cl/Cd/Cm on every Wall patch, from the validated wizard inputs —
-    // magUInf is the inlet speed, lRef/Aref the reference fields (both validated above via
-    // `all_errors`). A re-write replaces the earlier `forceCoeffs1`, so it always carries the
-    // current values.
-    if let Some(config) = force_coeffs_config(state, &inputs) {
-        append_force_coeffs_function_object(case_dir, &config)
+    // TOR-03-U7VCOFp: force and moment monitoring is the user's choice. Off: no forces or
+    // forceCoeffs function object — including any an earlier Solve wrote — so nothing is
+    // integrated with values the user never chose. On (validated above via `all_errors`): a
+    // `forces` object per Wall patch (TOR-05-vVxfHwY's source) and `forceCoeffs1`
+    // (TOR-04-PAzJ5Rl's), both rewritten on every Solve so they always carry the current values.
+    let wall_patches = wall_patch_names(state);
+    match state.force_references(unit) {
+        Ok(Some(refs)) => {
+            crate::forces_function_object::write_forces_function_objects(
+                case_dir,
+                &wall_patches,
+                &refs,
+            )
             .map_err(|e| io_error("system/controlDict", e))?;
+            let config = force_coeffs_config(wall_patches, &inputs, &refs);
+            append_force_coeffs_function_object(case_dir, &config)
+                .map_err(|e| io_error("system/controlDict", e))?;
+            raise_control_dict_write_precision(&control_dict_path)
+                .map_err(|e| io_error("system/controlDict", e))?;
+        }
+        Ok(None) => remove_force_function_objects(&control_dict_path, state)
+            .map_err(|e| io_error("system/controlDict", e))?,
+        // Unreachable: `all_errors` above already returned these.
+        Err(errors) => return Err(errors),
     }
 
     Ok(())
 }
 
-/// The project moment centre (m) — the one source of truth both the per-patch `forces` and the
-/// `forceCoeffs` function objects are written with, and the value the Case Setup Review step
-/// declares: the origin of the geometry's coordinates (no control makes it user-configurable
-/// yet). It persists in the written `system/controlDict` (`CofR`), which Post-Processing reads.
-pub const MOMENT_CENTRE: [f64; 3] = [0.0, 0.0, 0.0];
-/// TOR-04-PAzJ5Rl: the force-coefficient axes, from the case's own conventions — drag along the
-/// inflow direction (+x, see the module doc), lift along +y normal to it, pitching moment about
-/// +z (declared on the Review step).
-pub const DRAG_DIR: [f64; 3] = [1.0, 0.0, 0.0];
-pub const LIFT_DIR: [f64; 3] = [0.0, 1.0, 0.0];
-pub const PITCH_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
-/// TOR-04-PAzJ5Rl: `rhoInf` for the incompressible solver. Its kinematic pressure makes the
-/// forces scale with `rhoInf` exactly as the coefficients' dynamic pressure `0.5 rhoInf U^2` does,
-/// so Cl/Cd/Cm are independent of the value; 1 keeps the written forces kinematic (m^4/s^2).
-pub const KINEMATIC_RHO_INF: f64 = 1.0;
-
-/// TOR-04-PAzJ5Rl: the `forceCoeffs1` configuration for `state` — every Wall-role patch, magUInf
-/// from the inlet velocity, lRef/Aref from the reference fields — or `None` with no Wall patch.
-pub fn force_coeffs_config(
-    state: &WizardState,
-    inputs: &PhysicalInputs,
-) -> Option<ForceCoeffsConfig> {
-    let (l_ref, a_ref) = state.force_coefficient_references().ok()??;
-    let patches: Vec<String> = state
+/// The Wall-role patches — the patches the force function objects integrate over.
+fn wall_patch_names(state: &WizardState) -> Vec<String> {
+    state
         .patch_roles
         .iter()
         .filter(|p| p.constraint_type().is_none() && p.role == Some(PatchRole::Wall))
         .map(|p| p.patch_name.clone())
+        .collect()
+}
+
+/// TOR-03-U7VCOFp: removes the force function objects StokesFOAM writes — `forceCoeffs1` and
+/// `<patch>_forces` (`forces_entry_name`) for every patch of this case, whatever its role now —
+/// from the case's `controlDict` (monitoring switched off), and restores the `writePrecision`
+/// they raised. A function object the user wrote themselves (e.g. `myprobe_forces`) is left
+/// alone, as is every other entry.
+fn remove_force_function_objects(
+    control_dict_path: &Path,
+    state: &WizardState,
+) -> std::io::Result<()> {
+    let mut text = std::fs::read_to_string(control_dict_path)?;
+    let ours: Vec<String> = state
+        .patch_roles
+        .iter()
+        .map(|p| crate::forces_function_object::forces_entry_name(&p.patch_name))
+        .chain([FORCE_COEFFS_ENTRY.to_string()])
         .collect();
-    Some(ForceCoeffsConfig {
-        patches,
-        lift_dir: LIFT_DIR,
-        drag_dir: DRAG_DIR,
-        pitch_axis: PITCH_AXIS,
-        mag_u_inf: inputs.inlet_velocity_mps,
-        rho_inf: KINEMATIC_RHO_INF,
-        l_ref,
-        a_ref,
-        cof_r: MOMENT_CENTRE,
+    for name in crate::functions_block::functions_entry_names(&text) {
+        if ours.contains(&name) {
+            text = crate::functions_block::remove_functions_entry(&text, &name);
+        }
+    }
+    let text = restore_write_precision(&text);
+    std::fs::write(control_dict_path, text)
+}
+
+/// TOR-05-V23A6L9: the force output must carry `FORCE_OUTPUT_PRECISION` significant digits.
+/// v2406 honours the per-object `writePrecision` the force function objects carry; OpenFOAM 11
+/// does not (its `writeFile` uses `IOstream::defaultPrecision()`, set only by the `controlDict`
+/// top-level `writePrecision`), so the top-level value is raised too. **Trade-off:** that also
+/// writes the field files at 12 digits instead of 6 (larger time directories) while monitoring
+/// is on. The previous value is recorded on the line (`PRECISION_MARKER`) and restored when
+/// monitoring is switched off (`restore_write_precision`). An existing value of 12 or more is
+/// left as it is.
+fn raise_control_dict_write_precision(control_dict_path: &Path) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(control_dict_path)?;
+    let wanted = crate::forces_function_object::FORCE_OUTPUT_PRECISION;
+    let new_text = set_top_level_minimum(&text, "writePrecision", wanted);
+    std::fs::write(control_dict_path, new_text)
+}
+
+/// Marks a `writePrecision` line StokesFOAM raised for the force output; `(was: N)` or
+/// `(was: unset)` records what to restore.
+const PRECISION_MARKER: &str = "// StokesFOAM: raised for force output (was: ";
+
+/// Calls `f` with each top-level (outside any `{}` block) line of `text` whose first word is
+/// `key`, and copies every other line; `f` returns the replacement (empty to drop the line).
+fn map_top_level_entry(text: &str, key: &str, mut f: impl FnMut(&str) -> String) -> (String, bool) {
+    let mut depth = 0i32;
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut found = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_key = depth == 0
+            && trimmed
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace()));
+        if is_key {
+            found = true;
+            out.push_str(&f(line));
+        } else {
+            out.push_str(line);
+        }
+        for c in line.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    (out, found)
+}
+
+/// `key value;` at top level set to at least `minimum`: an existing smaller or unreadable value
+/// is replaced in place, a missing one is appended — each recording the previous value with
+/// `PRECISION_MARKER`; a line already raised (marked) or already at least `minimum` is kept.
+fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
+    let (mut out, found) = map_top_level_entry(text, key, |line| {
+        if line.contains(PRECISION_MARKER) {
+            return line.to_string();
+        }
+        let value = line.trim_start()[key.len()..]
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if value.parse::<u32>().is_ok_and(|c| c >= minimum) {
+            line.to_string()
+        } else {
+            format!("{key:<16}{minimum}; {PRECISION_MARKER}{value})\n")
+        }
+    });
+    if !found {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("{key:<16}{minimum}; {PRECISION_MARKER}unset)\n"));
+    }
+    out
+}
+
+/// Undoes `set_top_level_minimum` for `writePrecision`: a marked line goes back to the value it
+/// records, or is dropped when it was unset. Unmarked lines are the user's and are kept.
+fn restore_write_precision(text: &str) -> String {
+    let key = "writePrecision";
+    map_top_level_entry(text, key, |line| {
+        let Some(at) = line.find(PRECISION_MARKER) else {
+            return line.to_string();
+        };
+        let was = line[at + PRECISION_MARKER.len()..]
+            .trim()
+            .trim_end_matches(')')
+            .trim();
+        if was == "unset" || was.is_empty() {
+            String::new()
+        } else {
+            format!("{key:<16}{was};\n")
+        }
     })
+    .0
+}
+
+/// The name of the force-coefficient function object.
+pub const FORCE_COEFFS_ENTRY: &str = "forceCoeffs1";
+
+/// TOR-04-PAzJ5Rl / TOR-03-M4puXO2 / TOR-03-PgMEjaV: the `forceCoeffs1` configuration — every
+/// Wall-role patch, `magUInf` = the inlet speed, and the user's references in SI: `lRef` (m),
+/// `Aref` (m²), the unit drag and lift directions, the pitch axis derived as lift × drag, the
+/// freestream density, and the moment centre (m).
+pub fn force_coeffs_config(
+    patches: Vec<String>,
+    inputs: &PhysicalInputs,
+    refs: &ForceReferences,
+) -> ForceCoeffsConfig {
+    ForceCoeffsConfig {
+        patches,
+        lift_dir: refs.lift_dir,
+        drag_dir: refs.drag_dir,
+        pitch_axis: refs.pitch_axis,
+        mag_u_inf: inputs.inlet_velocity_mps,
+        rho_inf: refs.rho_inf,
+        l_ref: refs.l_ref_m,
+        a_ref: refs.a_ref_m2,
+        cof_r: refs.moment_centre_m,
+    }
 }
 
 fn io_error(relative: &str, e: std::io::Error) -> Vec<FieldError> {
@@ -470,9 +590,12 @@ pub fn append_force_coeffs_function_object(
         }
     }
     let patch_list = config.patches.join(" ");
-    let v = |p: [f64; 3]| format!("({} {} {})", p[0], p[1], p[2]);
+    let v = crate::forces_function_object::vector_text;
     let entry = format!(
-        "    forceCoeffs1\n    {{\n        type            forceCoeffs;\n        libs            (\"libforces.so\");\n        patches         ({patch_list});\n        rho             rhoInf;\n        rhoInf          {rho_inf};\n        liftDir         {lift_dir};\n        dragDir         {drag_dir};\n        pitchAxis       {pitch_axis};\n        magUInf         {mag_u_inf};\n        lRef            {l_ref};\n        Aref            {a_ref};\n        CofR            {cof_r};\n        writeControl    timeStep;\n        writeInterval   1;\n    }}\n",
+        "    {name}\n    {{\n        {marker}\n        type            forceCoeffs;\n        libs            (\"libforces.so\");\n        patches         ({patch_list});\n        rho             rhoInf;\n        rhoInf          {rho_inf};\n        liftDir         {lift_dir};\n        dragDir         {drag_dir};\n        pitchAxis       {pitch_axis};\n        magUInf         {mag_u_inf};\n        lRef            {l_ref};\n        Aref            {a_ref};\n        CofR            {cof_r};\n        writePrecision  {precision};\n        writeControl    timeStep;\n        writeInterval   1;\n    }}\n",
+        name = FORCE_COEFFS_ENTRY,
+        marker = crate::forces_function_object::DENSITY_MARKER,
+        precision = crate::forces_function_object::FORCE_OUTPUT_PRECISION,
         rho_inf = config.rho_inf,
         lift_dir = v(config.lift_dir),
         drag_dir = v(config.drag_dir),
@@ -485,7 +608,7 @@ pub fn append_force_coeffs_function_object(
 
     let control_dict_path = case_dir.join("system/controlDict");
     let existing = std::fs::read_to_string(&control_dict_path)?;
-    let existing = crate::functions_block::remove_functions_entry(&existing, "forceCoeffs1");
+    let existing = crate::functions_block::remove_functions_entry(&existing, FORCE_COEFFS_ENTRY);
     let new_text = crate::functions_block::insert_or_append_functions_entry(existing, &entry);
     std::fs::write(&control_dict_path, new_text)
 }
@@ -514,6 +637,10 @@ mod tests {
         ("frontAndBack", "empty", None),
     ];
 
+    /// A metre project.
+    const M: Option<LengthUnit> = Some(LengthUnit::Metre);
+
+    /// A fully valid wizard in a metre project, with force and moment monitoring on.
     fn valid_state() -> WizardState {
         let mut state = WizardState {
             solver_family: Some(SolverFamily::SteadyIncompressibleRans),
@@ -523,6 +650,12 @@ mod tests {
             kinematic_viscosity_text: "1.5e-5".to_string(),
             reference_length_text: "0.5".to_string(),
             reference_area_text: "0.25".to_string(),
+            force_monitoring: true,
+            moment_centre_text: ["0".into(), "0".into(), "0".into()],
+            freestream_density_text: "1.225".to_string(),
+            drag_direction_text: "(1, 0, 0)".to_string(),
+            lift_direction_text: "(0, 0, 1)".to_string(),
+            reference_lengths_in_project_unit: true,
             ..WizardState::default()
         };
         let patches: Vec<MeshPatch> = MESH
@@ -597,7 +730,7 @@ mod tests {
             let dir = meshed_case_dir(model.name());
             let mut state = valid_state();
             state.schemes.turbulence_model = model;
-            write_case(&dir, &state).expect("a fully valid state should write");
+            write_case(&dir, &state, M).expect("a fully valid state should write");
 
             let diss = model.dissipation_field();
             let field_files = ["U", "p", "k", "nut", diss];
@@ -786,7 +919,7 @@ mod tests {
         let state = valid_state();
         assert_eq!(state.schemes, Default::default());
 
-        write_case(&dir, &state).expect("defaults should be valid");
+        write_case(&dir, &state, M).expect("defaults should be valid");
 
         let fv_schemes = read(&dir, "system/fvSchemes");
         assert!(fv_schemes.contains(&state.schemes.div_scheme));
@@ -805,12 +938,12 @@ mod tests {
         let dir = meshed_case_dir("invalid");
         let mut state = valid_state();
         state.patch_roles[0].role = None;
-        assert!(write_case(&dir, &state).is_err());
+        assert!(write_case(&dir, &state, M).is_err());
         assert!(!dir.join("system/fvSchemes").exists());
         assert!(!dir.join("0").exists());
 
         let empty = unique_dir("no-control-dict");
-        let errors = write_case(&empty, &valid_state()).unwrap_err();
+        let errors = write_case(&empty, &valid_state(), M).unwrap_err();
         assert_eq!(
             errors[0].message,
             "The case has no system/controlDict. Generate the mesh on the Mesh Workspace \
@@ -821,6 +954,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `name`'s block body in the written controlDict.
+    fn function_block(control: &str, name: &str) -> String {
+        let at = control
+            .find(&format!("    {name}\n"))
+            .unwrap_or_else(|| panic!("{name} missing from {control}"));
+        let block = &control[at..];
+        block[..block.find("\n    }\n").unwrap()].to_string()
+    }
+
     /// TOR-04-PAzJ5Rl: the case write path itself adds `forceCoeffs1` over every Wall patch,
     /// with magUInf from the validated inlet velocity and lRef/Aref from the reference fields; a
     /// re-write with a new inlet velocity replaces it (one entry, the new value).
@@ -828,19 +970,18 @@ mod tests {
     fn test_write_case_adds_force_coeffs_from_wizard_inputs_and_rewrites_it() {
         let dir = meshed_case_dir("force-coeffs-write");
         let mut state = valid_state();
-        write_case(&dir, &state).unwrap();
+        write_case(&dir, &state, M).unwrap();
         let control = read(&dir, "system/controlDict");
-        let block = &control[control.find("    forceCoeffs1\n").expect("forceCoeffs1")..];
-        let block = &block[..block.find("\n    }\n").unwrap()];
+        let block = function_block(&control, "forceCoeffs1");
         for line in [
             "type            forceCoeffs;",
             "patches         (walls);",
             "magUInf         20;",
             "lRef            0.5;",
             "Aref            0.25;",
-            "liftDir         (0 1 0);",
+            "liftDir         (0 0 1);",
             "dragDir         (1 0 0);",
-            "pitchAxis       (0 0 1);",
+            "pitchAxis       (0 1 0);",
             "CofR            (0 0 0);",
             "writeInterval   1;",
         ] {
@@ -848,7 +989,7 @@ mod tests {
         }
 
         state.inlet_velocity_text = "35".to_string();
-        write_case(&dir, &state).unwrap();
+        write_case(&dir, &state, M).unwrap();
         let control = read(&dir, "system/controlDict");
         assert_eq!(control.matches("forceCoeffs1").count(), 1, "{control}");
         assert!(control.contains("magUInf         35;"));
@@ -856,14 +997,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-04-PAzJ5Rl: with a Wall patch, a missing reference area blocks the write (no silent
-    /// default) and names the field.
+    /// TOR-03-N4s1gMg: with monitoring on, a missing reference area blocks the write (no silent
+    /// default) and names the field and the project's unit.
     #[test]
     fn test_missing_reference_area_blocks_write() {
         let dir = meshed_case_dir("no-aref");
         let mut state = valid_state();
         state.reference_area_text.clear();
-        let errors = write_case(&dir, &state).unwrap_err();
+        let errors = write_case(&dir, &state, M).unwrap_err();
         assert!(errors.iter().any(|e| e.location
             == ErrorLocation::Field(crate::wizard_state::FieldId::ReferenceArea)
             && e.message == "Reference area is required. Enter a value in m^2."));
@@ -871,12 +1012,238 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A millimetre project's wizard: moment centre (250, 0, 50) mm, lRef 1000 mm,
+    /// Aref 200000 mm², density 1.225, drag (2, 0, 0), lift (0, 0, 1), U 20 m/s.
+    fn mm_state() -> WizardState {
+        WizardState {
+            moment_centre_text: ["250".into(), "0".into(), "50".into()],
+            reference_length_text: "1000".to_string(),
+            reference_area_text: "200000".to_string(),
+            drag_direction_text: "(2, 0, 0)".to_string(),
+            ..valid_state()
+        }
+    }
+
+    const MM: Option<LengthUnit> = Some(LengthUnit::Millimetre);
+
+    /// TOR-03-U7VCOFp: with force and moment monitoring off, the written controlDict contains no
+    /// forces function object and no forceCoeffs function object — including ones an earlier
+    /// Solve (monitoring on) wrote — while other function objects are kept, and none of the
+    /// monitoring inputs is required.
+    #[test]
+    fn test_tor_03_u7vcofp_monitoring_off_writes_no_forces_objects_and_removes_old_ones() {
+        let dir = meshed_case_dir("monitoring-off");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(control.contains("walls_forces") && control.contains("forceCoeffs1"));
+        // Another writer's function object must survive.
+        std::fs::write(
+            dir.join("system/controlDict"),
+            crate::functions_block::insert_or_append_functions_entry(
+                control,
+                "    residuals1\n    {\n        type solverInfo;\n    }\n",
+            ),
+        )
+        .unwrap();
+
+        let off = WizardState {
+            force_monitoring: false,
+            moment_centre_text: Default::default(),
+            freestream_density_text: String::new(),
+            reference_length_text: String::new(),
+            reference_area_text: String::new(),
+            drag_direction_text: String::new(),
+            lift_direction_text: String::new(),
+            ..valid_state()
+        };
+        assert!(off.all_errors(M).is_empty(), "{:?}", off.all_errors(M));
+        write_case(&dir, &off, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(!control.contains("type            forces;"), "{control}");
+        assert!(
+            !control.contains("type            forceCoeffs;"),
+            "{control}"
+        );
+        assert!(!control.contains("walls_forces"), "{control}");
+        assert!(!control.contains("forceCoeffs1"), "{control}");
+        assert!(
+            control.contains("residuals1"),
+            "other function objects kept: {control}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-03-vR41Xtr: a millimetre project's moment centre (250, 0, 50) mm is written as the
+    /// centre of rotation `CofR (0.25 0 0.05)` in both the "walls" forces function object and
+    /// the forceCoeffs function object.
+    #[test]
+    fn test_tor_03_vr41xtr_mm_moment_centre_written_as_metres() {
+        let dir = meshed_case_dir("cofr-mm");
+        write_case(&dir, &mm_state(), MM).unwrap();
+        let control = read(&dir, "system/controlDict");
+        for name in ["walls_forces", "forceCoeffs1"] {
+            assert!(
+                function_block(&control, name).contains("CofR            (0.25 0 0.05);"),
+                "{name}: {control}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-03-M4puXO2: in a millimetre project, reference length 1000 mm and area 200000 mm²
+    /// are written as `lRef 1` and `Aref 0.2`, and `magUInf` is the inlet speed (20 m/s).
+    #[test]
+    fn test_tor_03_m4puxo2_lref_aref_si_and_maguinf_inlet_speed() {
+        let dir = meshed_case_dir("lref-mm");
+        write_case(&dir, &mm_state(), MM).unwrap();
+        let block = function_block(&read(&dir, "system/controlDict"), "forceCoeffs1");
+        for line in [
+            "lRef            1;",
+            "Aref            0.2;",
+            "magUInf         20;",
+        ] {
+            assert!(block.contains(line), "{line} missing from {block}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-03-CalFuzr: a steady incompressible case's forces and forceCoeffs function objects
+    /// each carry "rho rhoInf;" and the user's "rhoInf 1.225;".
+    #[test]
+    fn test_tor_03_calfuzr_rho_rhoinf_written() {
+        let dir = meshed_case_dir("rho");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        for name in ["walls_forces", "forceCoeffs1"] {
+            let block = function_block(&control, name);
+            assert!(block.contains("rho             rhoInf;"), "{name}: {block}");
+            assert!(block.contains("rhoInf          1.225;"), "{name}: {block}");
+            assert!(
+                block.contains(crate::forces_function_object::DENSITY_MARKER),
+                "{name}: {block}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-03-PgMEjaV (#63): drag (2, 0, 0) and lift (0, 0, 1) are written as unit vectors
+    /// `dragDir (1 0 0)`, `liftDir (0 0 1)`, with `pitchAxis (0 1 0)` = lift × drag — the axis
+    /// OpenFOAM v2406 derives itself, so v2406 and OpenFOAM 11 report the same pitching moment.
+    #[test]
+    fn test_tor_03_pgmejav_unit_directions_and_derived_pitch() {
+        let dir = meshed_case_dir("axes");
+        write_case(&dir, &mm_state(), MM).unwrap();
+        let block = function_block(&read(&dir, "system/controlDict"), "forceCoeffs1");
+        for line in [
+            "dragDir         (1 0 0);",
+            "liftDir         (0 0 1);",
+            "pitchAxis       (0 1 0);",
+        ] {
+            assert!(block.contains(line), "{line} missing from {block}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-05-V23A6L9: the force output is written to at least 12 significant digits — the
+    /// per-object `writePrecision` (v2406) and the controlDict top level (OpenFOAM 11), keeping a
+    /// larger existing value and replacing a smaller one.
+    #[test]
+    fn test_tor_05_v23a6l9_write_precision_at_least_12() {
+        let dir = meshed_case_dir("precision");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert_eq!(
+            control.matches("writePrecision  12;").count(),
+            3,
+            "{control}"
+        );
+        assert!(control.contains(&format!("writePrecision  12; {PRECISION_MARKER}unset)\n")));
+        // Re-writing keeps one marked line (idempotent).
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert_eq!(control.matches(PRECISION_MARKER).count(), 1, "{control}");
+        // Monitoring off restores the previous (here: unset) value.
+        let off = WizardState {
+            force_monitoring: false,
+            ..valid_state()
+        };
+        write_case(&dir, &off, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(!control.contains("writePrecision"), "{control}");
+
+        let raised =
+            set_top_level_minimum("writePrecision 6;\nfunctions\n{\n}\n", "writePrecision", 12);
+        assert_eq!(
+            raised,
+            format!("writePrecision  12; {PRECISION_MARKER}6)\nfunctions\n{{\n}}\n")
+        );
+        assert_eq!(
+            restore_write_precision(&raised),
+            "writePrecision  6;\nfunctions\n{\n}\n"
+        );
+        assert_eq!(
+            set_top_level_minimum("writePrecision 16;\n", "writePrecision", 12),
+            "writePrecision 16;\n"
+        );
+        assert_eq!(
+            restore_write_precision("writePrecision 16;\n"),
+            "writePrecision 16;\n",
+            "an unmarked (user) value is kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-03-U7VCOFp: switching monitoring off removes only the force function objects
+    /// StokesFOAM wrote; a user's own `myprobe_forces` survives.
+    #[test]
+    fn test_monitoring_off_keeps_user_written_forces_object() {
+        let dir = meshed_case_dir("user-forces");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        std::fs::write(
+            dir.join("system/controlDict"),
+            crate::functions_block::insert_or_append_functions_entry(
+                control,
+                "    myprobe_forces\n    {\n        type forces;\n        patches (walls);\n    }\n",
+            ),
+        )
+        .unwrap();
+        let off = WizardState {
+            force_monitoring: false,
+            ..valid_state()
+        };
+        write_case(&dir, &off, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(control.contains("myprobe_forces"), "{control}");
+        assert!(!control.contains("walls_forces"), "{control}");
+        assert!(!control.contains("forceCoeffs1"), "{control}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A re-Solve with a changed moment centre rewrites every force function object (before Epic
+    /// KkBQccl an existing `<patch>_forces` block was skipped, keeping the stale centre).
+    #[test]
+    fn test_resolve_rewrites_changed_moment_centre_everywhere() {
+        let dir = meshed_case_dir("resolve-centre");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let moved = WizardState {
+            moment_centre_text: ["0.25".into(), "0".into(), "0.05".into()],
+            ..valid_state()
+        };
+        write_case(&dir, &moved, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert_eq!(control.matches("CofR            (0.25 0 0.05);").count(), 2);
+        assert!(!control.contains("CofR            (0 0 0);"), "{control}");
+        assert_eq!(control.matches("walls_forces").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Writing twice adds the controlDict solver-selection entries only once.
     #[test]
     fn test_rewriting_case_does_not_duplicate_control_dict_entries() {
         let dir = meshed_case_dir("rewrite");
-        write_case(&dir, &valid_state()).unwrap();
-        write_case(&dir, &valid_state()).unwrap();
+        write_case(&dir, &valid_state(), M).unwrap();
+        write_case(&dir, &valid_state(), M).unwrap();
         let control = read(&dir, "system/controlDict");
         assert_eq!(control.matches("application ").count(), 1);
         assert_eq!(control.matches("solver ").count(), 1);
@@ -981,10 +1348,11 @@ mod tests {
             std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
 
             let write_forces = |dir: &std::path::Path| {
-                crate::forces_function_object::append_forces_function_objects(
+                let refs = valid_state().force_references(M).unwrap().unwrap();
+                crate::forces_function_object::write_forces_function_objects(
                     dir,
                     &["wing".to_string()],
-                    [0.0, 0.0, 0.0],
+                    &refs,
                 )
                 .expect("forces writer should succeed");
             };

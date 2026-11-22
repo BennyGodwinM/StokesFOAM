@@ -4,7 +4,7 @@
 //! per-field summary, lets the user add a cut plane and read the field values at a picked
 //! point, and exports a report. TOR-05-jOrfkkV / TOR-05-z7SkUGs / TOR-05-7Bqk6Wh /
 //! TOR-05-QgkX7gX / TOR-05-NdYX1ws. Also the field selector's five derived fields and the
-//! Force Breakdown table: TOR-05-qfryvEN / TOR-05-2qbyXRx.
+//! Force Breakdown table: TOR-05-qfryvEN / TOR-05-vVxfHwY.
 //!
 //! The case is loaded on a background thread (`post_processing::case_loader`), so the screen
 //! shows a real Loading state with a spinner from its first frame and offers Cancel once the
@@ -48,10 +48,10 @@ pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
 pub const RELOAD_LABEL: &str = "Reload Results";
 /// TOR-05-qfryvEN: the derived-field selector's label.
 pub const FIELD_SELECTOR_LABEL: &str = "Field";
-/// TOR-05-2qbyXRx: the Force Breakdown table's (collapsible) caption — clicking it opens the
+/// TOR-05-vVxfHwY: the Force Breakdown table's (collapsible) caption — clicking it opens the
 /// table.
 pub const FORCE_BREAKDOWN_TITLE: &str = "Force Breakdown";
-/// TOR-05-2qbyXRx: the table's column headers.
+/// TOR-05-vVxfHwY: the table's column headers.
 pub const FORCE_TABLE_HEADERS: [&str; 6] = [
     "Patch",
     "Quantity",
@@ -60,6 +60,10 @@ pub const FORCE_TABLE_HEADERS: [&str; 6] = [
     "y-component",
     "z-component",
 ];
+/// TOR-05-38fDxPS: the Force Breakdown's Empty state for a run solved with force and moment
+/// monitoring off.
+pub const FORCE_MONITORING_OFF_TEXT: &str =
+    "Force and moment monitoring was off for this run. Turn it on in Case Setup and solve again.";
 /// UX Baseline "Screen states": the Force Breakdown's Empty state.
 pub const FORCE_EMPTY_TEXT: &str = "No wall patches in this case: the Force Breakdown lists \
      forces on wall patches only. Assign the Wall role to a patch in Case Setup, re-write and \
@@ -230,7 +234,7 @@ pub struct PostProcessing {
     pub nu: Option<f64>,
     /// TOR-05-qfryvEN: every derived field, computed once by the background loader.
     pub derived: Option<DerivedFields>,
-    /// TOR-05-2qbyXRx: the Force Breakdown, read once by the background loader (again on
+    /// TOR-05-vVxfHwY: the Force Breakdown, read once by the background loader (again on
     /// Retry / Reload Results).
     pub forces: Option<ForceBreakdownState>,
     /// `derived_fields::resolved_axes` of the loaded mesh, for point reconstruction.
@@ -1081,7 +1085,7 @@ impl PostProcessing {
             .unwrap_or_default()
     }
 
-    /// TOR-05-2qbyXRx: the Force Breakdown as the background loader read it — `None` only
+    /// TOR-05-vVxfHwY: the Force Breakdown as the background loader read it — `None` only
     /// when no case is loaded.
     pub fn force_breakdown(&self) -> Option<&ForceBreakdownState> {
         self.forces.as_ref()
@@ -1345,7 +1349,7 @@ impl PostProcessing {
         }
     }
 
-    /// TOR-05-2qbyXRx: the Force Breakdown — a collapsible section the user opens by its
+    /// TOR-05-vVxfHwY: the Force Breakdown — a collapsible section the user opens by its
     /// caption. Inside: the moment centre and units it was computed with, then one row per
     /// (patch, force/moment, pressure/viscous/total) with x/y/z columns, every wall patch then
     /// "Total" — a compact long layout that fits the 1024 px minimum window, inside a
@@ -1363,6 +1367,9 @@ impl PostProcessing {
                 Some(ForceBreakdownState::NoWallPatches) => {
                     ui.label(FORCE_EMPTY_TEXT);
                 }
+                Some(ForceBreakdownState::MonitoringOff) => {
+                    ui.label(FORCE_MONITORING_OFF_TEXT);
+                }
                 Some(ForceBreakdownState::Unavailable(message)) => {
                     ui.colored_label(ui.visuals().error_fg_color, message);
                     reload = ui
@@ -1378,11 +1385,7 @@ impl PostProcessing {
     }
 
     fn render_force_table(ui: &mut egui::Ui, breakdown: &ForceBreakdown) {
-        let [cx, cy, cz] = breakdown.moment_centre.map(format_significant);
-        ui.label(format!(
-            "Moments about the project moment centre ({cx}, {cy}, {cz}) m (CofR of the forces \
-             function objects in system/controlDict)."
-        ));
+        ui.label(moment_centre_caption(breakdown.moment_centre));
         ui.label(breakdown.units.note());
         let force_quantity = format!("Force ({})", breakdown.units.force_unit());
         let moment_quantity = format!("Moment ({})", breakdown.units.moment_unit());
@@ -1418,7 +1421,70 @@ impl PostProcessing {
                         }
                     });
             });
+        Self::render_axis_table(ui, breakdown);
     }
+
+    /// TOR-05-iCIHWPF: "Along the case axes" — each patch and the Total with its Drag (F·d̂),
+    /// Lift (F·l̂), and Pitching moment (M·p̂) from the case's own drag/lift/pitch axes, in the
+    /// breakdown's units. Shown only when the case has those axes (never assumed).
+    fn render_axis_table(ui: &mut egui::Ui, breakdown: &ForceBreakdown) {
+        let Some(axes) = breakdown.axes else {
+            return;
+        };
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(AXIS_TABLE_TITLE).strong());
+        ui.label(format!(
+            "Drag direction {}, lift direction {}, pitch axis {} (lift x drag), from Case Setup.",
+            crate::screens::case_setup_wizard::vector_display(axes.drag),
+            crate::screens::case_setup_wizard::vector_display(axes.lift),
+            crate::screens::case_setup_wizard::vector_display(axes.pitch),
+        ));
+        let headers = axis_table_headers(&breakdown.units);
+        egui::Grid::new("force_axis_table")
+            .striped(true)
+            .show(ui, |ui| {
+                for header in &headers {
+                    ui.label(egui::RichText::new(header).strong());
+                }
+                ui.end_row();
+                for row in &breakdown.rows {
+                    let c = axes.components(row);
+                    let name = egui::RichText::new(&row.patch);
+                    ui.label(if row.patch == "Total" {
+                        name.strong()
+                    } else {
+                        name
+                    });
+                    for value in [c.drag, c.lift, c.pitching_moment] {
+                        ui.label(format_significant(value));
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+}
+
+/// TOR-05-iCIHWPF: the axis table's title.
+pub const AXIS_TABLE_TITLE: &str = "Along the case axes";
+
+/// TOR-05-iCIHWPF / TOR-05-OmeMQqU: the axis table's column headers, with the breakdown's units.
+pub fn axis_table_headers(units: &post_processing::forces_reader::ForceUnits) -> [String; 4] {
+    [
+        "Patch".to_string(),
+        format!("Drag ({})", units.force_unit()),
+        format!("Lift ({})", units.force_unit()),
+        format!("Pitching moment ({})", units.moment_unit()),
+    ]
+}
+
+/// TOR-05-vVxfHwY: the line naming the centre the moments are about — the Case Setup moment
+/// centre, as the forces function objects' `CofR` in `system/controlDict`.
+pub fn moment_centre_caption(centre: [f64; 3]) -> String {
+    let [cx, cy, cz] = centre.map(format_significant);
+    format!(
+        "Moments about the moment centre set in Case Setup ({cx}, {cy}, {cz}) m (CofR of the \
+         forces function objects in system/controlDict)."
+    )
 }
 
 /// Hand-written OpenFOAM case fixtures — the same files a case solved from a plain WSL
@@ -2293,7 +2359,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
-    /// Reviewer follow-up on TOR-05-2qbyXRx: a wall patch with no readable forces output
+    /// Reviewer follow-up on TOR-05-vVxfHwY: a wall patch with no readable forces output
     /// surfaces a named message through the screen, not a silently empty table.
     #[test]
     fn test_force_breakdown_names_the_patch_with_no_forces_output() {

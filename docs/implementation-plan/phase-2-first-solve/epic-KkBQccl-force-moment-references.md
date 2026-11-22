@@ -1,7 +1,7 @@
 # Epic KkBQccl: Force & Moment References — Moment Centre, Density, Axes
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** Implemented — 2026-11-22
 **Dependencies:** Epic OD4mavv (Case Setup Wizard — the Boundary Conditions and Review steps this epic extends), Epic cWg5k62 (Geometry, Mesh & Run Depth — the `forceCoeffs1` function object and the live Cl/Cd/Cm plot), Epic QS1WSmb (Results Depth — the per-patch `forces` function objects and the Force Breakdown table)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-22
