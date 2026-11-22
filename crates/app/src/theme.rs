@@ -197,6 +197,10 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     // not just computed for the contrast test.
     visuals.widgets.noninteractive.bg_stroke.color = rgb(tokens.line);
     visuals.widgets.inactive.bg_stroke.color = rgb(tokens.line);
+    // egui's default resting stroke has width 0, so the colour alone painted no boundary:
+    // resting buttons, combo boxes, checkboxes and text edits had only `control` on `fill`
+    // (1.19:1). A 1px `line` boundary gives 3.47:1 (dark) and 3.85:1 (light) (PR #58 review).
+    visuals.widgets.inactive.bg_stroke.width = 1.0;
     visuals.widgets.hovered.bg_stroke.color = rgb(tokens.line);
     visuals.widgets.active.bg_stroke.color = rgb(tokens.line);
     visuals.widgets.open.bg_stroke.color = rgb(tokens.line);
@@ -204,7 +208,9 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     visuals.widgets.active.fg_stroke.color = rgb(tokens.accent);
     // TOR-01-BFxMmJO (PR #58 review): a pressed or focused widget paints `active.fg_stroke`
     // (accent) on `active.weak_bg_fill`. egui's default grey there gave 4.49:1 (dark) and
-    // 2.21:1 (light). `paper` gives 6.78:1 and 4.89:1, and still reads as pressed against `fill`.
+    // 2.21:1 (light). `paper` gives 6.78:1 and 4.89:1. The fill change itself is subtle; the
+    // pressed or focused state is carried by the accent text, the 1px `line` boundary, and
+    // egui's expansion.
     visuals.widgets.active.weak_bg_fill = rgb(tokens.paper);
     visuals.widgets.active.bg_fill = rgb(tokens.paper);
     // Same review: a resting control painted `mid` text on egui's grey at 4.31:1 (dark).
@@ -320,10 +326,34 @@ mod tests {
                 ("active", v.widgets.active),
                 ("open", v.widgets.open),
             ] {
-                let ratio = contrast_ratio(rgb(w.fg_stroke.color), rgb(w.weak_bg_fill));
+                let fg = rgb(w.fg_stroke.color);
+                // Text on the fill buttons and selectable labels paint (weak_bg_fill), and
+                // the check mark or handle on the fill checkboxes, radios and sliders paint
+                // (bg_fill).
+                for (fill_name, fill) in [("weak_bg_fill", w.weak_bg_fill), ("bg_fill", w.bg_fill)]
+                {
+                    let ratio = contrast_ratio(fg, rgb(fill));
+                    assert!(
+                        ratio >= 4.5,
+                        "{state} widget text on {fill_name} {ratio:.2}:1 < 4.5:1 for {mode:?}"
+                    );
+                }
+                // A frameless or resting label's text sits on the panel fill.
                 assert!(
-                    ratio >= 4.5,
-                    "{state} widget text contrast {ratio:.2}:1 < 4.5:1 for {mode:?}"
+                    contrast_ratio(fg, tokens.fill) >= 4.5,
+                    "{state} text on fill, {mode:?}"
+                );
+                // The control boundary is really painted (a zero-width stroke paints nothing,
+                // which the PR #58 review caught) and clears 3:1 against the panel.
+                assert!(
+                    w.bg_stroke.width >= 1.0,
+                    "{state} control boundary has width {} (paints nothing) for {mode:?}",
+                    w.bg_stroke.width
+                );
+                let boundary = contrast_ratio(rgb(w.bg_stroke.color), tokens.fill);
+                assert!(
+                    boundary >= 3.0,
+                    "{state} control boundary {boundary:.2}:1 < 3:1 against fill for {mode:?}"
                 );
             }
         }
