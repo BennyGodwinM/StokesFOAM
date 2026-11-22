@@ -64,9 +64,19 @@ None
   `coefficient.dat` is `Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch …`, not the documented
   `Time Cd Cs Cl CmRoll CmPitch`. The live plot had been showing Cd(r) as Cl and Cl(f) as Cm on
   v2406.
-- **Legacy projects** (metre lRef/Aref, forces always written): converted once to the project
-  unit, with monitoring switched on. The moment centre and density are then required, so there is
-  no silent default.
+- **Legacy projects** (metre lRef/Aref): converted once to the project unit. Monitoring stays
+  off (TOR-03-U7VCOFp: off until the user switches it on), so a re-Solve of an old project writes
+  no force objects until the user turns monitoring on and enters the moment centre and density.
+- **Monitoring off** removes only the force objects StokesFOAM writes — `forceCoeffs1` and
+  `<patch>_forces` for this case's own patches. A user's own function object (e.g.
+  `myprobe_forces`) is kept.
+- **writePrecision trade-off:** v2406 takes the per-object `writePrecision 12`. OpenFOAM 11 only
+  honours the global `controlDict` value, so it is raised to 12 while monitoring is on, which also
+  writes field files at 12 digits. The line records the previous value
+  (`// StokesFOAM: raised for force output (was: …)`), and switching monitoring off restores it.
+- **Reading solver output safely:** only lines that end in a newline are read (a line still being
+  written is never parsed). v2406's `force.dat` and `moment.dat` are paired by their latest common
+  time.
 - **Real-solver test work-arounds:**
   - It meshes on 2 cores, because of issue #80 (a 1-core mesh runs `-parallel`, which v2406
     aborts).
@@ -98,13 +108,13 @@ None
 
 - **fmt:** PASS.
 - **clippy -D warnings** (debug and `--release`, repo `clippy.toml`): PASS.
-- **cargo test --workspace:** PASS twice (670 passed, 0 failed, 9 ignored).
+- **cargo test --workspace:** PASS twice (675 passed, 0 failed, 9 ignored).
 - **cargo build --release:** PASS.
 - **`--version`:** PASS (`stokesfoam v0.1.0`, exit 0).
 - **Real solvers** (WSL `Ubuntu`, OpenFOAM v2406 and 11): PASS for
   `test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_versions`.
-  - v2406: Cm_A 6.676798575013e-4.
-  - OpenFOAM 11: Cm_A 6.672344090706e-4, the same sign (difference 6.7e-4 relative, from the
+  - v2406: Cm_A 6.699843639712e-4.
+  - OpenFOAM 11: Cm_A 6.697225567879e-4, the same sign (difference 3.9e-4 relative, from the
     different solvers).
 - **`tor-lifecycle sweep TOR-05-2qbyXRx`:** exit 0. `check --base develop`: 0 own-branch, 0 blocking.
 - **UX Baseline** (egui tests):

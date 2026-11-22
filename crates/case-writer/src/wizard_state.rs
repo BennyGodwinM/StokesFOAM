@@ -465,7 +465,16 @@ fn parse_direction(
             format!("{name} must be three numbers (x, y, z). Enter it like {example}."),
         )
     })?;
-    if norm(v) < MIN_DIRECTION_LENGTH {
+    let length = norm(v);
+    // Components near f64::MAX overflow the length to infinity, and scaling by it would give
+    // (0, 0, 0) — refused, never silently turned into a zero direction.
+    if !length.is_finite() {
+        return Err(FieldError::field(
+            id,
+            format!("{name} is too large to scale to unit length. Enter smaller numbers, e.g. {example}."),
+        ));
+    }
+    if length < MIN_DIRECTION_LENGTH {
         return Err(FieldError::field(id, zero_message.to_string()));
     }
     Ok(unit_vector(v))
@@ -517,11 +526,11 @@ impl WizardState {
         self.reference_lengths_in_project_unit = true;
     }
 
-    /// Project files written before Epic KkBQccl kept `lRef`/`Aref` in metres and wrote the
-    /// forces function objects whenever a patch was a Wall. Converts those metre values once
-    /// into `unit` (through the project's one conversion table) and keeps monitoring on for such
-    /// a case, so a re-Solve still writes its forces — with the moment centre and density now
-    /// required (no silent default). A no-op once `reference_lengths_in_project_unit` is set.
+    /// Project files written before Epic KkBQccl kept `lRef`/`Aref` in metres. Converts those
+    /// metre values once into `unit` (through the project's one conversion table), so they are
+    /// right if the user switches monitoring on. Monitoring itself stays off (TOR-03-U7VCOFp:
+    /// off until the user switches it on — an old project is not switched on for them). A no-op
+    /// once `reference_lengths_in_project_unit` is set.
     pub fn migrate_legacy_reference_units(&mut self, unit: LengthUnit) {
         if self.reference_lengths_in_project_unit {
             return;
@@ -532,13 +541,8 @@ impl WizardState {
                 _ => text.to_string(),
             }
         };
-        let had_references = !self.reference_length_text.trim().is_empty()
-            || !self.reference_area_text.trim().is_empty();
         self.reference_length_text = convert(&self.reference_length_text, 1);
         self.reference_area_text = convert(&self.reference_area_text, 2);
-        if had_references {
-            self.force_monitoring = true;
-        }
         self.reference_lengths_in_project_unit = true;
     }
 
@@ -1561,19 +1565,29 @@ mod tests {
         legacy.migrate_legacy_reference_units(LengthUnit::Millimetre);
         assert_eq!(legacy.reference_length_text, "300");
         assert_eq!(legacy.reference_area_text, "120000");
-        assert!(legacy.force_monitoring);
+        assert!(
+            !legacy.force_monitoring,
+            "TOR-03-U7VCOFp: monitoring stays off until the user switches it on"
+        );
         assert!(legacy.reference_lengths_in_project_unit);
         legacy.migrate_legacy_reference_units(LengthUnit::Millimetre);
         assert_eq!(
             legacy.reference_length_text, "300",
             "a no-op the second time"
         );
+    }
 
-        let mut untouched = with_wing();
-        untouched.migrate_legacy_reference_units(LengthUnit::Millimetre);
-        assert!(
-            !untouched.force_monitoring,
-            "no references → monitoring stays off"
+    /// A direction whose length overflows to infinity is refused with a named error, never
+    /// turned into (0, 0, 0).
+    #[test]
+    fn test_direction_with_infinite_length_is_refused() {
+        let state = WizardState {
+            drag_direction_text: "(1e300, 1e300, 0)".into(),
+            ..monitored()
+        };
+        assert_eq!(
+            messages_for(&state, FieldId::DragDirection),
+            ["Drag direction is too large to scale to unit length. Enter smaller numbers, e.g. (1, 0, 0)."]
         );
     }
 

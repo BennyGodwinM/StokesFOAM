@@ -109,24 +109,48 @@ fn parse_flat_components_line(line: &str) -> Option<ForceMomentComponents> {
     })
 }
 
-fn last_data_line(text: &str) -> Option<&str> {
-    text.lines()
-        .rev()
-        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+/// The complete data lines of a function-object file, in file order: only lines the solver has
+/// finished writing (terminated by `\n`), never a comment. A final line with no newline may
+/// still be mid-write — a cut-off number (`2.78627` of `2.786276160002e-09`) or a cut-off
+/// porous group would otherwise parse as a plausible, wrong value — so it is never read (the
+/// same rule as `run_control::force_coeffs::ForceCoeffsTail`).
+fn complete_data_lines(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split_inclusive('\n')
+        .filter(|l| l.ends_with('\n'))
+        .map(|l| l.trim_end_matches(['\n', '\r']))
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+}
+
+/// A data line's leading time value.
+fn line_time(line: &str) -> Option<f64> {
+    line.split_whitespace().next()?.parse().ok()
 }
 
 fn read_nested_forces(time_dir: &Path) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
     let text = std::fs::read_to_string(time_dir.join("forces.dat")).ok()?;
-    let line = last_data_line(&text)?;
+    let line = complete_data_lines(&text).next_back()?;
     parse_nested_forces_line(line)
 }
 
+/// v2406 writes force and moment to two files; their rows are paired by time — the latest time
+/// both files have completely written — never by each file's own last line.
 fn read_flat_forces(time_dir: &Path) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
     let force_text = std::fs::read_to_string(time_dir.join("force.dat")).ok()?;
     let moment_text = std::fs::read_to_string(time_dir.join("moment.dat")).ok()?;
-    let force = parse_flat_components_line(last_data_line(&force_text)?)?;
-    let moment = parse_flat_components_line(last_data_line(&moment_text)?)?;
-    Some((force, moment))
+    let moments: Vec<(f64, &str)> = complete_data_lines(&moment_text)
+        .filter_map(|l| Some((line_time(l)?, l)))
+        .collect();
+    let paired = complete_data_lines(&force_text)
+        .rev()
+        .find_map(|force_line| {
+            let time = line_time(force_line)?;
+            let (_, moment_line) = moments.iter().rev().find(|(t, _)| *t == time)?;
+            Some((
+                parse_flat_components_line(force_line)?,
+                parse_flat_components_line(moment_line)?,
+            ))
+        });
+    paired
 }
 
 /// Reads one patch's latest-time forces/moments from
@@ -682,6 +706,60 @@ mod tests {
             forces.force.viscous,
             [1.314343751306e-01, -4.233135498356e-04, 2.786276160002e-09]
         );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-vVxfHwY: a last line the solver is still writing (no trailing newline) is never
+    /// read, in either layout — the previous complete row is used.
+    #[test]
+    fn test_truncated_last_line_is_never_read_in_any_layout() {
+        // OpenFOAM 11 nested: a porous line (19 numbers) cut after 13 numbers must not be read
+        // as the 13-number no-porous layout; the previous complete row is used.
+        let case_dir = unique_dir("truncated-nested");
+        let dir = case_dir.join("postProcessing/wing_forces/0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let complete = "1 ((1 2 3) (4 5 6) (0 0 0)) ((7 8 9) (10 11 12) (0 0 0))\n";
+        let cut = "2 ((10 20 30) (40 50 60) (70 80 90)) ((100 200 300) (400";
+        std::fs::write(dir.join("forces.dat"), format!("# Time\n{complete}{cut}")).unwrap();
+        let f = read_patch_forces(&case_dir, "wing").expect("previous complete row");
+        assert_eq!(f.force.pressure, [1.0, 2.0, 3.0]);
+        assert_eq!(f.moment.pressure, [7.0, 8.0, 9.0]);
+        let _ = std::fs::remove_dir_all(&case_dir);
+
+        // v2406 flat: a cut-off exponent (`2.78627` of `2.786276160002e-09`) is never read.
+        let case_dir = unique_dir("truncated-flat");
+        let dir = case_dir.join("postProcessing/wing_forces/0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row1 = "1 1 1 1 0.5 0.5 0.5 0.5 0.5 2.786276160002e-09\n";
+        let cut = "2 9 9 9 4 4 4 5 5 2.78627";
+        std::fs::write(dir.join("force.dat"), format!("# Time\n{row1}{cut}")).unwrap();
+        std::fs::write(dir.join("moment.dat"), format!("# Time\n{row1}")).unwrap();
+        let f = read_patch_forces(&case_dir, "wing").expect("previous complete row");
+        assert_eq!(f.force.viscous, [0.5, 0.5, 2.786276160002e-09]);
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// v2406's force.dat and moment.dat are paired by time: when the solver has finished more
+    /// rows of one than the other, the latest time both have is used for both.
+    #[test]
+    fn test_flat_force_and_moment_paired_by_latest_common_time() {
+        let case_dir = unique_dir("flat-pairing");
+        let dir = case_dir.join("postProcessing/wing_forces/0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |t: u32, v: f64| format!("{t} 0 0 0 {v} {v} {v} 0 0 0\n");
+        std::fs::write(
+            dir.join("force.dat"),
+            format!("# Time\n{}{}{}", row(1, 1.0), row(2, 2.0), row(3, 3.0)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("moment.dat"),
+            format!("# Time\n{}{}", row(1, 10.0), row(2, 20.0)),
+        )
+        .unwrap();
+        let f = read_patch_forces(&case_dir, "wing").expect("a common time");
+        assert_eq!(f.force.pressure, [2.0, 2.0, 2.0], "force at time 2, not 3");
+        assert_eq!(f.moment.pressure, [20.0, 20.0, 20.0]);
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 

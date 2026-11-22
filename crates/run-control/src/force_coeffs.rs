@@ -128,10 +128,13 @@ fn parse_rows(text: &str, columns: &mut CoeffColumns) -> Vec<ForceCoeffSample> {
     samples
 }
 
-/// Parses every data row in a `forceCoeffs`/`coefficient` output file's text — columns located
-/// by the file's own header line, else `format`'s real layout.
+/// Parses every complete data row in a `forceCoeffs`/`coefficient` output file's text — columns
+/// located by the file's own header line, else `format`'s real layout. A final line with no
+/// trailing newline may still be mid-write (a cut-off number parses as a wrong value), so it is
+/// never read — the same rule `ForceCoeffsTail::poll` applies.
 pub fn parse_force_coeffs_text(text: &str, format: ForceCoeffsFileFormat) -> Vec<ForceCoeffSample> {
-    parse_rows(text, &mut CoeffColumns::default_for(format))
+    let complete = &text[..text.rfind('\n').map(|i| i + 1).unwrap_or(0)];
+    parse_rows(complete, &mut CoeffColumns::default_for(format))
 }
 
 /// Reads and parses whichever forceCoeffs output file is at `path`, auto-detecting its column
@@ -296,6 +299,16 @@ mod tests {
         assert_eq!(samples[0].cd, 5.252110243266e-03);
         assert_eq!(samples[0].cl, -1.244528754655e-06);
         assert_eq!(samples[0].cm, 5.255886521167e-04);
+    }
+
+    /// A whole-file read never parses a last line the solver is still writing: the previous
+    /// complete row is the last sample.
+    #[test]
+    fn test_whole_file_read_skips_truncated_last_line() {
+        let text = "# Time Cm Cd Cl\n1 0.01 0.02 0.03\n2 0.011 0.021 0.0";
+        let samples = parse_force_coeffs_text(text, ForceCoeffsFileFormat::OpenFoam11);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].cl, 0.03);
     }
 
     /// Without a header line, each format's real column layout is assumed.

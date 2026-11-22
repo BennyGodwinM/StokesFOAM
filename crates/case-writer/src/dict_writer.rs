@@ -155,7 +155,7 @@ pub fn write_case(
             raise_control_dict_write_precision(&control_dict_path)
                 .map_err(|e| io_error("system/controlDict", e))?;
         }
-        Ok(None) => remove_force_function_objects(&control_dict_path)
+        Ok(None) => remove_force_function_objects(&control_dict_path, state)
             .map_err(|e| io_error("system/controlDict", e))?,
         // Unreachable: `all_errors` above already returned these.
         Err(errors) => return Err(errors),
@@ -174,22 +174,39 @@ fn wall_patch_names(state: &WizardState) -> Vec<String> {
         .collect()
 }
 
-/// TOR-03-U7VCOFp: removes every `<patch>_forces` entry and `forceCoeffs1` from the case's
-/// `controlDict` (monitoring switched off). Other function objects are left alone.
-fn remove_force_function_objects(control_dict_path: &Path) -> std::io::Result<()> {
+/// TOR-03-U7VCOFp: removes the force function objects StokesFOAM writes — `forceCoeffs1` and
+/// `<patch>_forces` (`forces_entry_name`) for every patch of this case, whatever its role now —
+/// from the case's `controlDict` (monitoring switched off), and restores the `writePrecision`
+/// they raised. A function object the user wrote themselves (e.g. `myprobe_forces`) is left
+/// alone, as is every other entry.
+fn remove_force_function_objects(
+    control_dict_path: &Path,
+    state: &WizardState,
+) -> std::io::Result<()> {
     let mut text = std::fs::read_to_string(control_dict_path)?;
+    let ours: Vec<String> = state
+        .patch_roles
+        .iter()
+        .map(|p| crate::forces_function_object::forces_entry_name(&p.patch_name))
+        .chain([FORCE_COEFFS_ENTRY.to_string()])
+        .collect();
     for name in crate::functions_block::functions_entry_names(&text) {
-        if name == FORCE_COEFFS_ENTRY || name.ends_with("_forces") {
+        if ours.contains(&name) {
             text = crate::functions_block::remove_functions_entry(&text, &name);
         }
     }
+    let text = restore_write_precision(&text);
     std::fs::write(control_dict_path, text)
 }
 
-/// TOR-05-V23A6L9: OpenFOAM 11 writes function-object files at the `controlDict` top-level
-/// `writePrecision` (default 6); raises it to `FORCE_OUTPUT_PRECISION` significant digits (an
-/// existing larger value is kept). v2406 also honours the per-object entry the force function
-/// objects carry.
+/// TOR-05-V23A6L9: the force output must carry `FORCE_OUTPUT_PRECISION` significant digits.
+/// v2406 honours the per-object `writePrecision` the force function objects carry; OpenFOAM 11
+/// does not (its `writeFile` uses `IOstream::defaultPrecision()`, set only by the `controlDict`
+/// top-level `writePrecision`), so the top-level value is raised too. **Trade-off:** that also
+/// writes the field files at 12 digits instead of 6 (larger time directories) while monitoring
+/// is on. The previous value is recorded on the line (`PRECISION_MARKER`) and restored when
+/// monitoring is switched off (`restore_write_precision`). An existing value of 12 or more is
+/// left as it is.
 fn raise_control_dict_write_precision(control_dict_path: &Path) -> std::io::Result<()> {
     let text = std::fs::read_to_string(control_dict_path)?;
     let wanted = crate::forces_function_object::FORCE_OUTPUT_PRECISION;
@@ -197,11 +214,15 @@ fn raise_control_dict_write_precision(control_dict_path: &Path) -> std::io::Resu
     std::fs::write(control_dict_path, new_text)
 }
 
-/// `key value;` at top level (outside any `{}` block) set to at least `minimum`: an existing
-/// smaller or unreadable value is replaced in place, a missing one is appended.
-fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
+/// Marks a `writePrecision` line StokesFOAM raised for the force output; `(was: N)` or
+/// `(was: unset)` records what to restore.
+const PRECISION_MARKER: &str = "// StokesFOAM: raised for force output (was: ";
+
+/// Calls `f` with each top-level (outside any `{}` block) line of `text` whose first word is
+/// `key`, and copies every other line; `f` returns the replacement (empty to drop the line).
+fn map_top_level_entry(text: &str, key: &str, mut f: impl FnMut(&str) -> String) -> (String, bool) {
     let mut depth = 0i32;
-    let mut out = String::with_capacity(text.len() + 32);
+    let mut out = String::with_capacity(text.len() + 64);
     let mut found = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
@@ -211,17 +232,7 @@ fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
                 .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace()));
         if is_key {
             found = true;
-            let current = trimmed[key.len()..]
-                .trim()
-                .trim_end_matches(';')
-                .trim()
-                .parse::<u32>()
-                .ok();
-            if current.is_some_and(|c| c >= minimum) {
-                out.push_str(line);
-            } else {
-                out.push_str(&format!("{key:<16}{minimum};\n"));
-            }
+            out.push_str(&f(line));
         } else {
             out.push_str(line);
         }
@@ -233,13 +244,58 @@ fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
             }
         }
     }
+    (out, found)
+}
+
+/// `key value;` at top level set to at least `minimum`: an existing smaller or unreadable value
+/// is replaced in place, a missing one is appended — each recording the previous value with
+/// `PRECISION_MARKER`; a line already raised (marked) or already at least `minimum` is kept.
+fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
+    let (mut out, found) = map_top_level_entry(text, key, |line| {
+        if line.contains(PRECISION_MARKER) {
+            return line.to_string();
+        }
+        let value = line.trim_start()[key.len()..]
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if value.parse::<u32>().is_ok_and(|c| c >= minimum) {
+            line.to_string()
+        } else {
+            format!("{key:<16}{minimum}; {PRECISION_MARKER}{value})\n")
+        }
+    });
     if !found {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(&format!("{key:<16}{minimum};\n"));
+        out.push_str(&format!("{key:<16}{minimum}; {PRECISION_MARKER}unset)\n"));
     }
     out
+}
+
+/// Undoes `set_top_level_minimum` for `writePrecision`: a marked line goes back to the value it
+/// records, or is dropped when it was unset. Unmarked lines are the user's and are kept.
+fn restore_write_precision(text: &str) -> String {
+    let key = "writePrecision";
+    map_top_level_entry(text, key, |line| {
+        let Some(at) = line.find(PRECISION_MARKER) else {
+            return line.to_string();
+        };
+        let was = line[at + PRECISION_MARKER.len()..]
+            .trim()
+            .trim_end_matches(')')
+            .trim();
+        if was == "unset" || was.is_empty() {
+            String::new()
+        } else {
+            format!("{key:<16}{was};\n")
+        }
+    })
+    .0
 }
 
 /// The name of the force-coefficient function object.
@@ -1101,15 +1157,66 @@ mod tests {
             3,
             "{control}"
         );
-        assert!(control.contains("writePrecision  12;\n"));
+        assert!(control.contains(&format!("writePrecision  12; {PRECISION_MARKER}unset)\n")));
+        // Re-writing keeps one marked line (idempotent).
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert_eq!(control.matches(PRECISION_MARKER).count(), 1, "{control}");
+        // Monitoring off restores the previous (here: unset) value.
+        let off = WizardState {
+            force_monitoring: false,
+            ..valid_state()
+        };
+        write_case(&dir, &off, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(!control.contains("writePrecision"), "{control}");
+
+        let raised =
+            set_top_level_minimum("writePrecision 6;\nfunctions\n{\n}\n", "writePrecision", 12);
         assert_eq!(
-            set_top_level_minimum("writePrecision 6;\nfunctions\n{\n}\n", "writePrecision", 12),
-            "writePrecision  12;\nfunctions\n{\n}\n"
+            raised,
+            format!("writePrecision  12; {PRECISION_MARKER}6)\nfunctions\n{{\n}}\n")
+        );
+        assert_eq!(
+            restore_write_precision(&raised),
+            "writePrecision  6;\nfunctions\n{\n}\n"
         );
         assert_eq!(
             set_top_level_minimum("writePrecision 16;\n", "writePrecision", 12),
             "writePrecision 16;\n"
         );
+        assert_eq!(
+            restore_write_precision("writePrecision 16;\n"),
+            "writePrecision 16;\n",
+            "an unmarked (user) value is kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-03-U7VCOFp: switching monitoring off removes only the force function objects
+    /// StokesFOAM wrote; a user's own `myprobe_forces` survives.
+    #[test]
+    fn test_monitoring_off_keeps_user_written_forces_object() {
+        let dir = meshed_case_dir("user-forces");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        std::fs::write(
+            dir.join("system/controlDict"),
+            crate::functions_block::insert_or_append_functions_entry(
+                control,
+                "    myprobe_forces\n    {\n        type forces;\n        patches (walls);\n    }\n",
+            ),
+        )
+        .unwrap();
+        let off = WizardState {
+            force_monitoring: false,
+            ..valid_state()
+        };
+        write_case(&dir, &off, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(control.contains("myprobe_forces"), "{control}");
+        assert!(!control.contains("walls_forces"), "{control}");
+        assert!(!control.contains("forceCoeffs1"), "{control}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
