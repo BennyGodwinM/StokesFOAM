@@ -665,6 +665,11 @@ impl StokesFoamApp {
                 let _ = self.native_menu.menu.init_for_hwnd(hwnd);
                 self.native_menu_attached = true;
                 self.hwnd = Some(hwnd);
+                // Issue #70 / TOR-01-4yTl4vG: the menu bar just took its height out of the client
+                // area — restore the 1024 x 768 minimum, and enforce it (menu bar included) on
+                // every user resize from now on.
+                crate::window_min_size::enforce_min_client(hwnd, MIN_WINDOW_SIZE);
+                crate::window_min_size::grow_to_min_client(hwnd, MIN_WINDOW_SIZE);
                 // Issue #66: taskbar Close / Alt+F4 / any WM_CLOSE works while minimized.
                 crate::window_close::restore_minimized_on_close(hwnd);
                 let router = self.menu_router(ctx, Box::new(move || post_close_message(hwnd)));
