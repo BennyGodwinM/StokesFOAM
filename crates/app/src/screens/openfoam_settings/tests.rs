@@ -593,3 +593,39 @@ fn test_tor_04_vu65wfm_browsed_and_saved_installation_is_usable() {
     settle(&ctx, &mut gone);
     assert_eq!(gone.usable(), Err(Refusal::ChosenMissing(browsed)));
 }
+
+/// Review fix (listing failure): when listing the WSL2 distributions fails, an installation
+/// Browse… finds is still listed, and once saved it is the usable choice — not "missing" because
+/// the failed listing could not show it.
+#[test]
+fn test_tor_04_vu65wfm_browse_works_when_listing_distributions_fails() {
+    let browsed = OpenFoamInstallation::new(
+        "Ubuntu",
+        "/home/cfd/OpenFOAM/OpenFOAM-11",
+        OpenFoamVersion::V11,
+    );
+    let probe =
+        FixtureProbe::reference().with_install("Ubuntu", "/home/cfd/OpenFOAM/OpenFOAM-11", "11");
+    probe.set_wsl_missing(true);
+    let mut s = screen_with(&probe, OpenFoamChoice::default());
+    s.folder_picker = Box::new(|| {
+        Some(PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\cfd\OpenFOAM\OpenFOAM-11",
+        ))
+    });
+    let ctx = egui::Context::default();
+    s.open_screen(None);
+    let (out, _) = settle(&ctx, &mut s);
+    assert!(matches!(s.detection, DetectionState::Done(Err(_))));
+    click(&ctx, &mut s, &out, BROWSE_LABEL);
+    let (out, _) = settle(&ctx, &mut s);
+    assert!(shows(
+        &out,
+        &row("OpenFOAM 11", "/home/cfd/OpenFOAM/OpenFOAM-11")
+    ));
+    click(&ctx, &mut s, &out, SAVE_LABEL);
+    settle(&ctx, &mut s);
+    assert_eq!(s.choice.chosen, Some(browsed.clone()));
+    assert_eq!(s.chosen_missing(), None);
+    assert_eq!(s.usable(), Ok(browsed));
+}

@@ -17,6 +17,10 @@ pub struct Cli {
     /// Run a sweep script with no GUI — the same as `run-script <SCRIPT> --headless`.
     #[arg(long, value_name = "SCRIPT")]
     pub headless: Option<String>,
+    /// With `--headless`: the OpenFOAM installation to run with, as `<distribution>:<version>`
+    /// (e.g. `Ubuntu:v2406`, `Ubuntu:11`) — instead of the one chosen in Settings > OpenFOAM.
+    #[arg(long, value_name = "DISTRIBUTION:VERSION", requires = "headless")]
+    pub openfoam: Option<String>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -29,28 +33,202 @@ pub enum Command {
         /// Run with no GUI, writing results to stdout and diagnostics to stderr.
         #[arg(long)]
         headless: bool,
+        /// TOR-04-b7idm8a: the OpenFOAM installation to run with, as `<distribution>:<version>`
+        /// (e.g. `Ubuntu:v2406`, `Ubuntu:11`) — instead of the one chosen in Settings > OpenFOAM.
+        #[arg(long, value_name = "DISTRIBUTION:VERSION")]
+        openfoam: Option<String>,
         /// Drive a fixed, deterministic stub backend instead of the real WSL2 bridge — used
         /// only by this epic's own CLI tests, which have no WSL2/OpenFOAM installation to run
         /// against. Debug builds only: a release build has no such flag.
         #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         stub_backend: bool,
+        /// The installations the CLI tests' fixture probe reports instead of asking WSL2:
+        /// `none`, `wsl-missing`, or `;`-separated `<distribution>` or `<distribution>|<version>|<folder>`
+        /// entries. Debug builds only.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true)]
+        stub_installations: Option<String>,
+        /// The app state file to read the saved choice from instead of %APPDATA%. Debug
+        /// builds only (the CLI tests).
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true)]
+        app_state: Option<std::path::PathBuf>,
     },
     /// Initialize logging and exit — used by this epic's own tests to observe the startup
     /// log line and level formatting without launching the GUI or depending on run-script.
     #[command(hide = true)]
     SelfCheckLogging,
 }
-
 impl Command {
-    /// Whether a `run-script` invocation asked for the (debug-only) stub backend.
-    pub fn uses_stub_backend(&self) -> bool {
+    /// The headless options a `run-script` invocation gave (`None` for other commands).
+    pub fn headless_options(&self) -> Option<HeadlessOptions> {
         match self {
-            #[cfg(debug_assertions)]
-            Command::RunScript { stub_backend, .. } => *stub_backend,
-            _ => false,
+            Command::RunScript { openfoam, .. } => {
+                #[allow(unused_mut)]
+                let mut options = HeadlessOptions {
+                    openfoam: openfoam.clone(),
+                    ..HeadlessOptions::default()
+                };
+                #[cfg(debug_assertions)]
+                if let Command::RunScript {
+                    stub_backend,
+                    stub_installations,
+                    app_state,
+                    ..
+                } = self
+                {
+                    options.stub_backend = *stub_backend;
+                    options.stub_installations = stub_installations.clone();
+                    options.app_state = app_state.clone();
+                }
+                Some(options)
+            }
+            _ => None,
         }
     }
+}
+
+/// How a headless run finds its OpenFOAM installation and backend.
+#[derive(Clone, Debug, Default)]
+pub struct HeadlessOptions {
+    /// `--openfoam <distribution>:<version>`.
+    pub openfoam: Option<String>,
+    /// Debug builds only: the deterministic stub sweep.
+    pub stub_backend: bool,
+    /// Debug builds only: the fixture probe's installations (see `fixture_probe`).
+    pub stub_installations: Option<String>,
+    /// Debug builds only: the app state file holding the saved choice.
+    pub app_state: Option<std::path::PathBuf>,
+}
+
+/// The installation `Settings > OpenFOAM` saved, from the GUI's own state file (TOR-04-WjjeUwT).
+/// Every other field of that file is ignored here.
+#[derive(serde::Deserialize, Default)]
+struct SavedState {
+    #[serde(default)]
+    openfoam: crate::screens::openfoam_settings::OpenFoamChoice,
+}
+
+/// The fixture probe the CLI tests describe with `--stub-installations`: `none` (no WSL2
+/// distribution), or `;`-separated `<distribution>` / `<distribution>|<version>|<folder>`
+/// entries.
+pub fn fixture_probe(spec: &str) -> stub_backend::FixtureProbe {
+    let probe = stub_backend::FixtureProbe::new();
+    if spec.trim() == "wsl-missing" {
+        probe.set_wsl_missing(true);
+        return probe;
+    }
+    for entry in spec
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && *e != "none")
+    {
+        let mut parts = entry.split('|');
+        let distribution = parts.next().unwrap_or_default();
+        match (parts.next(), parts.next()) {
+            (Some(version), Some(folder)) => probe.install(distribution, folder, version),
+            _ => probe.add_distribution(distribution),
+        }
+    }
+    probe
+}
+
+/// Why a headless run has no installation to use: the exit code and the stderr text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoInstallation {
+    pub exit_code: i32,
+    pub message: String,
+}
+
+/// TOR-04-b7idm8a / TOR-04-MVwrYN1 / TOR-04-bUeOlDv / TOR-04-xubz6h0 / TOR-04-LbVVre3 /
+/// TOR-04-8860YfY / TOR-04-uNb7Htu: the installation a headless run uses — the `--openfoam`
+/// option, else the one chosen in Settings > OpenFOAM, else the single one detected — checked
+/// against what is really installed. Nothing has started when this refuses.
+pub fn resolve_installation(
+    option: Option<&str>,
+    saved: &crate::screens::openfoam_settings::OpenFoamChoice,
+    probe: &dyn wsl2_bridge::installation::InstallationProbe,
+) -> Result<wsl2_bridge::OpenFoamInstallation, NoInstallation> {
+    let mut extra = saved.added.clone();
+    extra.extend(saved.chosen.iter().cloned());
+    let refuse = |exit_code, message: String| NoInstallation { exit_code, message };
+    // Review fix: a missing or unreachable WSL is named as itself, never as "no installation".
+    let found =
+        match crate::screens::openfoam_settings::scan(probe, &extra) {
+            Ok(listing) => listing.installations(),
+            Err(wsl2_bridge::installation::ProbeError::WslMissing) => return Err(refuse(
+                EXIT_OPERATIONAL_FAILURE,
+                "Error: WSL is not installed on this computer, so no OpenFOAM installation can \
+                 be found. Install WSL2 with OpenFOAM v2406 or OpenFOAM 11 in a distribution, \
+                 then run again."
+                    .to_string(),
+            )),
+            Err(e) => {
+                return Err(refuse(
+                    EXIT_OPERATIONAL_FAILURE,
+                    format!(
+                        "Error: the WSL2 distributions could not be listed ({e}). Check that WSL2 \
+                     works with 'wsl --list --verbose' in a terminal, then run again."
+                    ),
+                ))
+            }
+        };
+    if let Some(option) = option {
+        if let Some(found) = option.split_once(':').and_then(|(distribution, version)| {
+            found
+                .iter()
+                .find(|i| i.distribution == distribution && i.version.label() == version)
+        }) {
+            return Ok(found.clone());
+        }
+        if found.is_empty() {
+            return Err(refuse(EXIT_OPERATIONAL_FAILURE, none_found_message()));
+        }
+        let keys: Vec<String> = found.iter().map(|i| i.key()).collect();
+        return Err(refuse(
+            EXIT_INVALID_INVOCATION,
+            format!(
+                "Error: OpenFOAM installation '{option}' was not found. Use one of: {}.",
+                keys.join(", ")
+            ),
+        ));
+    }
+    if let Some(chosen) = &saved.chosen {
+        return found
+            .iter()
+            .find(|i| i.same_place(chosen) && i.version == chosen.version)
+            .cloned()
+            .ok_or_else(|| {
+                refuse(
+                    EXIT_OPERATIONAL_FAILURE,
+                    format!(
+                        "Error: the chosen OpenFOAM installation '{}' at {} no longer exists. \
+                         Choose another in Settings > OpenFOAM, or pass --openfoam \
+                         <distribution>:<version>.",
+                        chosen.key(),
+                        chosen.path
+                    ),
+                )
+            });
+    }
+    match found.as_slice() {
+        [] => Err(refuse(EXIT_OPERATIONAL_FAILURE, none_found_message())),
+        [only] => Ok(only.clone()),
+        _ => Err(refuse(
+            EXIT_OPERATIONAL_FAILURE,
+            "Error: no OpenFOAM installation is chosen. Pass --openfoam \
+             <distribution>:<version>, or choose one in Settings > OpenFOAM."
+                .to_string(),
+        )),
+    }
+}
+
+/// TOR-04-8860YfY.
+fn none_found_message() -> String {
+    "Error: no OpenFOAM installation was found in any WSL2 distribution. Install OpenFOAM v2406 \
+     or OpenFOAM 11 in WSL2, then run again."
+        .to_string()
 }
 
 /// Exit codes per TOR-01-WdZJz4m: 0 success, 1 operational failure, 2 invalid invocation.
@@ -99,7 +277,8 @@ pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
 /// every case in the named project's Run History, and returns the exit code: 0 whenever the
 /// sweep ran (whatever each case's own outcome), 2 for an invalid invocation (the sweep file
 /// missing or invalid), 1 for a setup failure (the case variants could not be made).
-pub fn run_script(file: &str, stub_backend: bool) -> i32 {
+pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
+    let stub_backend = options.stub_backend;
     let sweep_path = std::path::Path::new(file);
     let sweep = match run_control::sweep::parse_sweep_file(sweep_path) {
         Ok(sweep) => sweep,
@@ -108,6 +287,28 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
             return EXIT_INVALID_INVOCATION;
         }
     };
+
+    // Epic 5VCJdAl: the installation is settled before anything is written or started.
+    let saved: SavedState = match &options.app_state {
+        Some(path) => crate::state_file::StateFile::at(path).load(),
+        None => crate::state_file::StateFile::in_app_data().and_then(|f| f.load()),
+    }
+    .unwrap_or_default();
+    let probe: Box<dyn wsl2_bridge::installation::InstallationProbe> =
+        test_probe(options).unwrap_or_else(|| Box::new(wsl2_bridge::installation::WslProbe));
+    let installation =
+        match resolve_installation(options.openfoam.as_deref(), &saved.openfoam, &*probe) {
+            Ok(installation) => installation,
+            Err(refusal) => {
+                eprintln!("{}", refusal.message);
+                return refusal.exit_code;
+            }
+        };
+    eprintln!(
+        "Using {} in WSL2 distribution '{}'.",
+        installation.display(),
+        installation.distribution
+    );
 
     eprintln!(
         "Starting sweep: {} case(s), concurrency {}.",
@@ -138,36 +339,19 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
         }
     };
 
-    // The installation headless runs use. Epic 5VCJdAl step 14 replaces this with the
-    // `--openfoam` option, then the installation chosen in Settings > OpenFOAM, then the
-    // single detected one; until then it is named explicitly here (the same installation
-    // headless runs always used).
-    let installation = wsl2_bridge::OpenFoamInstallation::new(
-        "Ubuntu",
-        "/usr/lib/openfoam/openfoam2406",
-        wsl2_bridge::OpenFoamVersion::V2406,
-    );
     let on_progress =
         |event: run_control::sweep::SweepProgress| eprintln!("{}", progress_line(&event));
     let bridge_installation = installation.clone();
-    let report = if stub_backend {
-        // The fixed, deterministic stub sweep the CLI tests run against: the first case's
-        // distribution is unreachable, every other case runs to completion.
-        run_control::sweep::run_sweep(
-            &variants,
-            sweep.concurrency,
-            &installation,
-            |index| {
-                if index == 0 {
-                    Box::new(stub_backend::StubBackend::forced_unreachable("Ubuntu"))
-                } else {
-                    Box::new(stub_backend::StubBackend::new().with_exit_code(0))
-                }
-            },
-            on_progress,
-        )
-    } else {
-        run_control::sweep::run_sweep(
+    let pre_solve: run_control::sweep::PreSolve = std::sync::Arc::new(headless_mesh);
+    let report = match stub_sweep(
+        &variants,
+        sweep.concurrency,
+        &installation,
+        stub_backend,
+        on_progress,
+    ) {
+        Some(report) => report,
+        None => run_control::sweep::run_sweep_with(
             &variants,
             sweep.concurrency,
             &installation,
@@ -177,7 +361,8 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
                 ))
             },
             on_progress,
-        )
+            pre_solve,
+        ),
     };
 
     let mut cases = report.cases.clone();
@@ -201,6 +386,130 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
     EXIT_SUCCESS
 }
 
+/// The CLI tests' fixture probe (`--stub-installations`, or the stub sweep's own machine: v2406
+/// in "Ubuntu"). Debug builds only — a release build always asks WSL2.
+#[cfg(debug_assertions)]
+fn test_probe(
+    options: &HeadlessOptions,
+) -> Option<Box<dyn wsl2_bridge::installation::InstallationProbe>> {
+    match (&options.stub_installations, options.stub_backend) {
+        (Some(spec), _) => Some(Box::new(fixture_probe(spec))),
+        (None, true) => Some(Box::new(fixture_probe(
+            "Ubuntu|v2406|/usr/lib/openfoam/openfoam2406",
+        ))),
+        (None, false) => None,
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn test_probe(
+    _options: &HeadlessOptions,
+) -> Option<Box<dyn wsl2_bridge::installation::InstallationProbe>> {
+    None
+}
+
+/// The fixed, deterministic stub sweep the CLI tests run against (`--stub-backend`): the first
+/// case's distribution is unreachable, every other case runs to completion. Debug builds only.
+#[cfg(debug_assertions)]
+fn stub_sweep(
+    variants: &[std::path::PathBuf],
+    concurrency: usize,
+    installation: &wsl2_bridge::OpenFoamInstallation,
+    stub_backend: bool,
+    on_progress: impl Fn(run_control::sweep::SweepProgress) + Send + Sync + 'static,
+) -> Option<run_control::sweep::SweepReport> {
+    if !stub_backend {
+        return None;
+    }
+    let unreachable = installation.distribution.clone();
+    Some(run_control::sweep::run_sweep(
+        variants,
+        concurrency,
+        installation,
+        move |index| {
+            if index == 0 {
+                Box::new(stub_backend::StubBackend::forced_unreachable(&unreachable))
+            } else {
+                Box::new(stub_backend::StubBackend::new().with_exit_code(0))
+            }
+        },
+        on_progress,
+    ))
+}
+
+#[cfg(not(debug_assertions))]
+fn stub_sweep(
+    _variants: &[std::path::PathBuf],
+    _concurrency: usize,
+    _installation: &wsl2_bridge::OpenFoamInstallation,
+    _stub_backend: bool,
+    _on_progress: impl Fn(run_control::sweep::SweepProgress) + Send + Sync + 'static,
+) -> Option<run_control::sweep::SweepReport> {
+    None
+}
+
+/// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-bUeOlDv: before a headless case's solver, an
+/// app-written case that has no mesh yet (`system/blockMeshDict` and
+/// `system/snappyHexMeshDict`, no `constant/polyMesh/faces`) is meshed by the same mesher the
+/// Mesh Workspace uses (`meshing::runner::run_mesh_sequence`, on the same default core count,
+/// in the resolved installation), its whole log written to `<case>/mesh.log`. The mesh must then pass the same
+/// quality gate the GUI applies (`MeshRunOutcome::passes_quality_gate`), or the case fails —
+/// naming the failing stage or check — and its solver never starts.
+pub fn headless_mesh(
+    case_dir: &std::path::Path,
+    installation: &wsl2_bridge::OpenFoamInstallation,
+    backend: &mut dyn wsl2_bridge::Backend,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let has_mesh = case_dir.join("constant/polyMesh/faces").is_file()
+        || case_dir.join("constant/polyMesh/faces.gz").is_file();
+    let app_written = case_dir.join("system/blockMeshDict").is_file()
+        && case_dir.join("system/snappyHexMeshDict").is_file();
+    if has_mesh || !app_written {
+        return Ok(None);
+    }
+    // The same default core count the Mesh Workspace starts from (physical cores − 1,
+    // TOR-02-beIdTso); a machine that cannot report its cores fails the case, never a guess.
+    let cores = wsl2_bridge::detected_default_core_count().map_err(|e| {
+        format!(
+            "the meshing core count could not be determined ({e}); mesh the case in the app, \
+             then run again"
+        )
+    })?;
+    let outcome = meshing::runner::run_mesh_sequence(
+        backend,
+        &installation.distribution,
+        case_dir,
+        cores,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    let log_path = case_dir.join("mesh.log");
+    std::fs::write(&log_path, &outcome.log_text).map_err(|e| {
+        format!(
+            "could not write {} ({e}); check the case folder is writable",
+            log_path.display()
+        )
+    })?;
+    if let Some(stage) = outcome.stage_failed {
+        return Err(format!(
+            "meshing failed at {} (see mesh.log); fix the mesh settings in the app, then run \
+             again",
+            stage.program()
+        ));
+    }
+    if !outcome.passes_quality_gate() {
+        return Err(match outcome.first_failed_check() {
+            Some(check) => format!(
+                "the mesh failed the quality check '{}' ({}, limit {}; see mesh.log); improve \
+                 the mesh in the app, then run again",
+                check.name, check.value_text, check.limit
+            ),
+            None => "the mesh quality report could not be read (see mesh.log); check the \
+                     mesh in the app, then run again"
+                .to_string(),
+        });
+    }
+    Ok(Some(log_path))
+}
 /// TOR-01-3Vko3rn / TOR-01-WdZJz4m: the stderr text for an invalid command line — the problem
 /// named (which option, command or argument), then the usage hint.
 pub fn invalid_invocation_message(err: &clap::Error) -> String {
@@ -381,5 +690,123 @@ mod tests {
             unknown.starts_with("Error: unknown command 'frobnicate'"),
             "{unknown}"
         );
+    }
+
+    /// An app-written case with no mesh yet (blockMeshDict + snappyHexMeshDict).
+    fn unmeshed_case(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-headless-gate-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        for file in ["blockMeshDict", "snappyHexMeshDict"] {
+            std::fs::write(dir.join("system").join(file), "// dictionary\n").unwrap();
+        }
+        std::fs::write(dir.join("system/controlDict"), "endTime 10;\n").unwrap();
+        dir
+    }
+
+    fn v11() -> wsl2_bridge::OpenFoamInstallation {
+        wsl2_bridge::OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            wsl2_bridge::OpenFoamVersion::V11,
+        )
+    }
+
+    /// The stub run of the 6-cell fixture mesh whose checkMesh fails three checks.
+    fn failing_checkmesh() -> stub_backend::StubBackend {
+        use stub_backend::fixtures;
+        let mut files = fixtures::block_row_polymesh_files(6);
+        files.push(fixtures::set_file("faceSet", "nonOrthoFaces", &[0]));
+        files.push(fixtures::set_file("faceSet", "skewFaces", &[3]));
+        files.push(fixtures::set_file("cellSet", "highAspectRatioCells", &[5]));
+        stub_backend::StubBackend::new()
+            .with_exit_code(0)
+            .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_FAIL_3))
+            .with_program_files("checkMesh", files)
+    }
+
+    /// TOR-04-MVwrYN1 (review fix): an unmeshed headless case is meshed by the shared mesher
+    /// (`run_mesh_sequence`: blockMesh … checkMesh, in the resolved installation's
+    /// distribution) and must pass the GUI's quality gate; its whole log is `mesh.log`.
+    #[test]
+    fn test_tor_04_mvwryn1_headless_mesh_uses_the_shared_mesher_and_gate() {
+        use stub_backend::fixtures;
+        let dir = unmeshed_case("pass");
+        let mut backend = stub_backend::StubBackend::new()
+            .with_exit_code(0)
+            .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
+            .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
+        let log = headless_mesh(&dir, &v11(), &mut backend).expect("passes the gate");
+        assert_eq!(log, Some(dir.join("mesh.log")));
+        let programs: Vec<&str> = backend
+            .programs_started
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        assert_eq!(programs.first(), Some(&"blockMesh"));
+        assert_eq!(programs.last(), Some(&"checkMesh"));
+        let text = std::fs::read_to_string(dir.join("mesh.log")).unwrap();
+        assert!(text.contains("=== checkMesh ==="), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-04-MVwrYN1 (review fix): a mesh that fails the quality gate fails the headless case —
+    /// naming the failing check — and its solver never starts.
+    #[test]
+    fn test_tor_04_mvwryn1_failed_quality_gate_refuses_to_solve() {
+        let dir = unmeshed_case("gate-fails");
+        let mut backend = failing_checkmesh();
+        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        assert!(
+            why.starts_with("the mesh failed the quality check '"),
+            "{why}"
+        );
+        assert!(why.contains("see mesh.log"), "{why}");
+        assert!(dir.join("mesh.log").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Through a sweep: the case fails and no solver starts.
+        let dir = unmeshed_case("gate-fails-sweep");
+        let observations = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let keep = std::sync::Arc::clone(&observations);
+        let report = run_control::sweep::run_sweep_with(
+            std::slice::from_ref(&dir),
+            1,
+            &v11(),
+            move |_| {
+                let backend = failing_checkmesh();
+                *keep.lock().unwrap() = Some(backend.observations());
+                Box::new(backend) as Box<dyn wsl2_bridge::Backend + Send>
+            },
+            |_| {},
+            std::sync::Arc::new(headless_mesh),
+        );
+        let case = &report.cases[0];
+        assert!(case.failed);
+        assert!(
+            case.failure
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("the mesh failed the quality check '"),
+            "{:?}",
+            case.failure
+        );
+        let obs = observations.lock().unwrap().clone().unwrap();
+        let started: Vec<String> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.program.clone())
+            .collect();
+        assert!(
+            !started.iter().any(|p| p == "foamRun"),
+            "no solver: {started:?}"
+        );
+        assert_eq!(case.mesh_log_path, Some(dir.join("mesh.log")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -473,9 +473,10 @@ impl MeshWorkspace {
         if self.override_recorded {
             return true;
         }
-        self.last_outcome.as_ref().is_some_and(|o| {
-            o.stage_failed.is_none() && !o.checks.is_empty() && o.checks.iter().all(|c| c.passed)
-        })
+        // The same gate headless runs apply (`MeshRunOutcome::passes_quality_gate`).
+        self.last_outcome
+            .as_ref()
+            .is_some_and(MeshRunOutcome::passes_quality_gate)
     }
 
     pub fn checks(&self) -> &[QualityCheck] {
