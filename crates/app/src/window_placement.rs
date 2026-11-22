@@ -179,6 +179,14 @@ mod win32 {
         work_area(primary).map_or((0, 0), |w| (w[0], w[1]))
     }
 
+    /// The primary display's work area, in screen coordinates.
+    #[cfg(test)]
+    pub(super) fn primary_work_area() -> [i32; 4] {
+        // SAFETY: plain value arguments; no pointers.
+        let primary = unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        work_area(primary).expect("a primary display")
+    }
+
     pub(super) fn apply(hwnd: isize, placement: Placement) -> bool {
         let (ox, oy) = workspace_origin();
         let n = placement.normal;
@@ -202,6 +210,24 @@ mod win32 {
         // SAFETY: `wp` is a correctly sized, initialized WINDOWPLACEMENT that outlives the call.
         unsafe { SetWindowPlacement(hwnd, &wp) != 0 }
     }
+}
+
+/// Test-only: a rectangle well inside the primary display's work area — half its size, offset by
+/// an eighth — as `(screen coordinates, placement coordinates)`. Real-window tests use it so they
+/// hold on any display size (CI runners have small displays, where a fixed large rectangle would
+/// rightly be clamped).
+#[cfg(all(test, windows))]
+pub(crate) fn test_rect() -> ([i32; 4], [i32; 4]) {
+    let a = win32::primary_work_area();
+    let (w, h) = (a[2] - a[0], a[3] - a[1]);
+    let placement = [w / 8, h / 8, w / 8 + w / 2, h / 8 + h / 2];
+    let screen = [
+        a[0] + placement[0],
+        a[1] + placement[1],
+        a[0] + placement[2],
+        a[1] + placement[3],
+    ];
+    (screen, placement)
 }
 
 #[cfg(test)]
@@ -233,9 +259,11 @@ mod tests {
     fn test_placement_round_trips_on_a_real_window() {
         let window = test_window::TestWindow::new();
         let hwnd = window.hwnd;
+        let (_, inside) = test_rect();
+        let (width, height) = (inside[2] - inside[0], inside[3] - inside[1]);
 
         let wanted = Placement {
-            normal: [140, 120, 1040, 820],
+            normal: inside,
             maximized: true,
         };
         assert!(apply(hwnd, wanted));
@@ -251,7 +279,7 @@ mod tests {
         assert_eq!(after.normal, wanted.normal, "un-maximizing returns to it");
 
         let off_screen = Placement {
-            normal: [-40000, -40000, -39100, -39300],
+            normal: [-40000, -40000, -40000 + width, -40000 + height],
             maximized: false,
         };
         assert!(apply(hwnd, off_screen));
@@ -260,8 +288,8 @@ mod tests {
             pulled.normal[0] > -10000 && pulled.normal[1] > -10000,
             "{pulled:?}"
         );
-        assert_eq!(pulled.normal[2] - pulled.normal[0], 900, "size kept");
-        assert_eq!(pulled.normal[3] - pulled.normal[1], 700, "size kept");
+        assert_eq!(pulled.normal[2] - pulled.normal[0], width, "size kept");
+        assert_eq!(pulled.normal[3] - pulled.normal[1], height, "size kept");
     }
 
     /// A window minimized from maximized is recorded as maximized (WPF_RESTORETOMAXIMIZED) —
@@ -269,16 +297,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_minimized_from_maximized_is_recorded_maximized() {
+        let (screen, inside) = test_rect();
         let window = test_window::TestWindow::new();
-        window.set_rect([150, 110, 950, 710]);
+        window.set_rect(screen);
         window.maximize();
         window.minimize();
         let p = read(window.hwnd).expect("placement");
         assert!(p.maximized, "{p:?}");
-        assert_eq!(p.normal, [150, 110, 950, 710]);
+        assert_eq!(p.normal, inside);
 
         let normal = test_window::TestWindow::new();
-        normal.set_rect([150, 110, 950, 710]);
+        normal.set_rect(screen);
         normal.restore();
         normal.minimize();
         assert!(!read(normal.hwnd).expect("placement").maximized);

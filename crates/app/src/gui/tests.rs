@@ -182,11 +182,13 @@ fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_the_state_file() {
     app.hwnd = Some(first.hwnd);
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
-    first.set_rect([210, 130, 1410, 930]);
+    let (moved_to, moved_to_placement) = window_placement::test_rect();
+    first.set_rect(moved_to);
     first.maximize();
     frame(&ctx, &mut app, vec![]);
     let tracked = app.window.expect("live placement tracked");
     assert!(tracked.maximized);
+    assert_eq!(tracked.normal, moved_to_placement, "the moved-to rectangle");
     force_stop_launch(app);
     drop(first);
 
@@ -214,11 +216,10 @@ fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_the_state_file() {
     let restored = window_placement::read(second.hwnd).expect("placement");
     assert_eq!(restored, tracked, "same normal rectangle, maximized");
     second.restore();
-    let rect = second.rect();
     assert_eq!(
-        (rect[2] - rect[0], rect[3] - rect[1]),
-        (1200, 800),
-        "un-maximizing returns to the moved-to size"
+        second.rect(),
+        moved_to,
+        "un-maximizing returns to the moved-to rectangle"
     );
     frame(&ctx, &mut app, vec![]);
     assert_eq!(
