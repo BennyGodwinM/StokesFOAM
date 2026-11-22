@@ -91,13 +91,11 @@ Scenario: [TOR-03-M4puXO2] The Case Setup Wizard shall write the reference lengt
     Then the Review step should have shown reference length 1000 mm, reference area 200000 mm^2, and freestream speed 20 m/s (the inlet speed)
     And the written forceCoeffs function object should have lRef 1, Aref 0.2, and magUInf 20
 
-Scenario: [TOR-03-CalFuzr] The Case Setup Wizard shall, for an incompressible solver, write the freestream density the user enters into every forces and forceCoeffs function object as rhoInf with rho rhoInf, so that forces are reported in newtons
+Scenario: [TOR-03-CalFuzr] The Case Setup Wizard shall, for an incompressible solver, write the freestream density the user enters into every forces and forceCoeffs function object as rhoInf with rho rhoInf, so that the kinematic pressure is scaled to newtons
     Given a steady incompressible (simpleFoam) case whose mesh has the Wall patch "wing", with force and moment monitoring switched on in the Case Setup Wizard (S-03)
     When the user enters a freestream density of 1.225 and completes the wizard with "Solve"
     Then the Review step should have shown the freestream density as 1.225 kg/m^3
     And in the written system/controlDict, the "wing" forces function object and the forceCoeffs function object should each have "rho rhoInf;" and "rhoInf 1.225;"
-    And after a converged run, the Force Breakdown table on Post-Processing (S-05) should give forces in N and moments in N·m
-    And had the user entered a freestream density of exactly 1, the Force Breakdown table should still give forces in N and moments in N·m
 
 Scenario: [TOR-03-PgMEjaV] The Case Setup Wizard shall write the drag and lift directions the user enters into the forceCoeffs function object as unit vectors, with the pitch axis derived as lift x drag, so that OpenFOAM v2406 and OpenFOAM 11 report the same pitching moment
     Given a case whose mesh has the Wall patch "wing", with force and moment monitoring switched on in the Case Setup Wizard (S-03)
@@ -112,6 +110,11 @@ Scenario: [TOR-03-hwXMIep] The Case Setup Wizard shall refuse a drag or lift dir
     Then the field should show "Lift direction cannot be zero. Enter a direction at 90 degrees to the drag direction."
     And focus should move to the Lift direction field
     When the user enters a lift direction of (0, 0, 0.00000001) and clicks "Next"
+    Then the wizard should accept the direction and move to the Numerics step
+    When the user goes back, enters a drag direction of (0, 0, 0), and clicks "Next"
+    Then the field should show "Drag direction cannot be zero. Enter the direction of the freestream flow."
+    And focus should move to the Drag direction field
+    When the user enters a drag direction of (0.00000001, 0, 0) and clicks "Next"
     Then the wizard should accept the direction and move to the Numerics step
 
 Scenario: [TOR-03-96e74mF] The Case Setup Wizard shall refuse a lift direction whose unit vector has a dot product with the drag direction's unit vector greater than 1e-6 in magnitude, naming the problem and the fix

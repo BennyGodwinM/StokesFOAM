@@ -225,7 +225,7 @@
           {
             "scenario": "§7",
             "step": null,
-            "paraphrase": "Live Monitoring and the force breakdown report forces in newtons, scaled by the density set during case setup."
+            "paraphrase": "Case Setup writes the engineer's freestream density into the force function objects, so the forces Live Monitoring and the force breakdown read are scaled to physical units."
           }
         ],
         "claude_md": []

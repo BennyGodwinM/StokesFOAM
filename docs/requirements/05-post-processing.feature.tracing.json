@@ -118,25 +118,6 @@
       }
     },
     {
-      "id": "TOR-05-2qbyXRx",
-      "traces_to": {
-        "vision": [
-          {
-            "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "The zero-manual-edit goal requires that force coefficients match a manual OpenFOAM run, so the force totals must be broken out and checkable against the solver output."
-          }
-        ],
-        "conops": [
-          {
-            "scenario": "§7",
-            "step": null,
-            "paraphrase": "Post-processing covers derived quantities, and the force breakdown by patch is the reportable form of those quantities that the engineer reviews."
-          }
-        ],
-        "claude_md": []
-      }
-    },
-    {
       "id": "TOR-05-V23A6L9",
       "traces_to": {
         "vision": [
@@ -169,6 +150,63 @@
             "scenario": "§7",
             "step": null,
             "paraphrase": "Post-Processing derived quantities include each patch's drag, lift, and pitching moment along the case-setup axes."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-vVxfHwY",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The zero-manual-edit goal requires that force coefficients match a manual OpenFOAM run, so the force totals must be broken out and checkable against the solver output."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§7",
+            "step": null,
+            "paraphrase": "Post-processing covers derived quantities, and the force breakdown by patch is the reportable form of those quantities that the engineer reviews."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-38fDxPS",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Force results the engineer cannot get must still be explained, so a run without force output says why and how to get it rather than showing an empty table."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§7",
+            "step": null,
+            "paraphrase": "The force breakdown in Post-Processing has an explicit state for a run solved without force monitoring, pointing back to Case Setup."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-05-OmeMQqU",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Forces that must match a manual run in physical units are reported in newtons whatever density the engineer entered."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§7",
+            "step": null,
+            "paraphrase": "Post-Processing reports the force breakdown in N and N·m, scaled by the Case Setup freestream density."
           }
         ],
         "claude_md": []
