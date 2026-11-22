@@ -61,12 +61,12 @@ fn relative_l2(a: &[f64], b: &[f64]) -> f64 {
     (diff / norm).sqrt()
 }
 
-/// TOR-04-3mOGcaL — Given a sweep script "sweep.toml" whose base case is that version's own
-/// pitzDaily tutorial ("incompressible/simpleFoam/pitzDaily" for OpenFOAM v2406,
-/// "incompressibleFluid/pitzDailySteady" for OpenFOAM 11) meshed with the tutorial's own
-/// blockMesh step, When the Tool is Run with 'run-script sweep.toml --headless --openfoam
+/// TOR-04-3mOGcaL — Given a base case "pitzDaily" holding that version's own pitzDaily tutorial
+/// ("incompressible/simpleFoam/pitzDaily" for OpenFOAM v2406, "incompressibleFluid/pitzDailySteady"
+/// for OpenFOAM 11) meshed by hand with that version's own blockMesh (the run meshes nothing),
+/// And a sweep script "sweep.toml" with exactly one combination row that sets no parameter, When the Tool is Run with 'run-script sweep.toml --headless --openfoam
 /// Ubuntu:v2406' on the v2406 tutorial and again with '--openfoam Ubuntu:11' on the 11
-/// tutorial, Then each run exits 0 and reports its case completed, each case's solver log ends
+/// tutorial, Then each run exits 0 and prints "case-0001: completed", each case's solver log ends
 /// with "End", And each run's p and U differ from the same tutorial run by hand with that
 /// version's own solver at the same iteration by at most 1e-6 relative L2.
 #[test]
@@ -127,21 +127,31 @@ fn test_tor_04_3mogcal_real_headless_pitzdaily_on_both_versions() {
         let sweep = dir.join("sweep.toml");
         std::fs::write(
             &sweep,
+            // Pinned: exactly one combination row that sets no parameter — the variant is the
+            // tutorial unchanged.
             "project = \"project/PitzDaily.stokesfoam.json\"\nbase_case = \"pitzDaily\"\n\
-             concurrency = 1\n\n[[combinations]]\nend_time = 2000\n",
+             concurrency = 1\n\n[[combinations]]\n",
         )
         .unwrap();
+        // No saved choice: the installation is the one `--openfoam` names.
         let state = dir.join("app-state.json");
         std::fs::write(&state, "{}").unwrap();
-        let code = app::cli::run_script(
-            sweep.to_str().unwrap(),
-            &app::cli::HeadlessOptions {
-                openfoam: Some(format!("Ubuntu:{label}")),
-                app_state: Some(state),
-                ..app::cli::HeadlessOptions::default()
-            },
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_stokesfoam"))
+            .current_dir(&dir)
+            .args(["run-script", "sweep.toml", "--headless", "--openfoam"])
+            .arg(format!("Ubuntu:{label}"))
+            .arg("--app-state")
+            .arg(&state)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(code, 0, "{label}: exit code");
+        assert_eq!(stdout.trim(), "case-0001: completed", "{label}: stdout");
         let variant: PathBuf = dir.join("sweep-variants/case-0001");
         let history = std::fs::read_to_string(dir.join("project/PitzDaily.runs.json"))
             .expect("run history written");
