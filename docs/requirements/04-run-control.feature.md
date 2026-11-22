@@ -274,8 +274,9 @@ Scenario: [TOR-04-GAvLFt0] The application shall start neither meshing nor a sol
 # --------------------------------------------------------------------------------------------------
 
 Scenario: [TOR-04-3mOGcaL] The tool shall run the pitzDaily tutorial headless to completion on OpenFOAM v2406 and on OpenFOAM 11, each chosen with --openfoam, matching that tutorial run by hand with that version's own solver
-    Given a sweep script "sweep.toml" whose base case is that version's own pitzDaily tutorial — "incompressible/simpleFoam/pitzDaily" for OpenFOAM v2406, "incompressibleFluid/pitzDailySteady" for OpenFOAM 11 — meshed with the tutorial's own blockMesh step
+    Given a base case folder "pitzDaily" holding a copy of that version's own pitzDaily tutorial — "incompressible/simpleFoam/pitzDaily" for OpenFOAM v2406, "incompressibleFluid/pitzDailySteady" for OpenFOAM 11 — meshed by hand before the run with that version's own "blockMesh" ("blockMesh" for OpenFOAM v2406, "blockMesh -dict $FOAM_TUTORIALS/resources/blockMesh/pitzDaily" for OpenFOAM 11), so the run itself meshes nothing
+    And a sweep script "sweep.toml" beside it reading project = "project/PitzDaily.stokesfoam.json", base_case = "pitzDaily", concurrency = 1, and exactly one [[combinations]] row that sets no parameter, so the case variant is the tutorial unchanged
     When the Tool is Run with 'run-script sweep.toml --headless --openfoam Ubuntu:v2406' on the OpenFOAM v2406 tutorial, and again with 'run-script sweep.toml --headless --openfoam Ubuntu:11' on the OpenFOAM 11 tutorial
-    Then each run should exit with code 0 and report its case as completed on standard output
+    Then each run should exit with code 0 and print "case-0001: completed" on standard output
     And each case's solver log should end with "End"
     And each run's p and U fields should differ from those of the same tutorial run by hand with that version's own solver at the same iteration — "simpleFoam" for OpenFOAM v2406, "foamRun -solver incompressibleFluid" for OpenFOAM 11 — by at most 1e-6 in relative L2 norm
