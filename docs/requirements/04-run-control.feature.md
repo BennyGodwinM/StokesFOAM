@@ -96,3 +96,73 @@ Scenario: [TOR-04-RGQuJRC] The Run & Monitoring screen shall run the solver in p
     When the user sets the core count to 4 and clicks "Run"
     Then the case should be decomposed into 4 processor directories before the solver starts
     And when the run ends, the final time directory should be reconstructed at the case root
+
+
+# --------------------------------------------------------------------------------------------------
+# Choosing the OpenFOAM Installation (Settings > OpenFOAM)
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-04-pSBKRkN] The Settings > OpenFOAM screen shall list each installed WSL2 distribution and every OpenFOAM installation found in it at the standard install locations of OpenFOAM v2406 and OpenFOAM 11, with its version, without the user typing a path
+    Given the WSL2 distribution "Ubuntu" has OpenFOAM v2406 installed at "/usr/lib/openfoam/openfoam2406" and OpenFOAM 11 installed at "/opt/openfoam11"
+    When the user opens Settings > OpenFOAM
+    Then the screen should list the distribution "Ubuntu"
+    And under "Ubuntu" it should list "OpenFOAM v2406" at "/usr/lib/openfoam/openfoam2406" and "OpenFOAM 11" at "/opt/openfoam11"
+
+Scenario: [TOR-04-Vu65wfm] The Settings > OpenFOAM screen shall let the user add an OpenFOAM installation from a non-standard location by choosing its folder in the native folder dialog, and shall refuse a folder that holds no OpenFOAM installation
+    Given the WSL2 distribution "Ubuntu" has an OpenFOAM 11 installation at "/home/cfd/OpenFOAM/OpenFOAM-11", outside the standard install locations
+    When the user activates "Browse…" on Settings > OpenFOAM and chooses that folder in the native folder dialog
+    Then the screen should list "OpenFOAM 11" at "/home/cfd/OpenFOAM/OpenFOAM-11" under "Ubuntu"
+    When the user chooses a folder with no "etc/bashrc" in it
+    Then nothing should be added
+    And the screen should show "That folder is not an OpenFOAM installation: it has no etc/bashrc. Choose the folder that contains etc/bashrc."
+
+Scenario: [TOR-04-tELvvgt] The application shall open the Settings > OpenFOAM screen from the File > Settings… menu item and from the "Open Settings" action of every error that names Settings > OpenFOAM
+    Given the application is open on any workflow tab
+    When the user chooses File > Settings…
+    Then the Settings > OpenFOAM screen should open
+    And the File > Settings… menu item should show no accelerator, as Windows has no standard accelerator for Settings
+    When an error banner names "Settings > OpenFOAM" and the user activates its "Open Settings" action
+    Then the Settings > OpenFOAM screen should open
+
+Scenario: [TOR-04-WjjeUwT] The Settings > OpenFOAM screen shall save the chosen WSL2 distribution and OpenFOAM installation, and the application shall keep using it after a restart
+    Given the Settings > OpenFOAM screen lists OpenFOAM v2406 and OpenFOAM 11 in "Ubuntu", with OpenFOAM v2406 chosen
+    When the user chooses OpenFOAM 11 and saves
+    And the user closes and relaunches the application
+    Then Settings > OpenFOAM should show OpenFOAM 11 in "Ubuntu" as the chosen installation
+
+Scenario: [TOR-04-YpbpMsh] The application shall mesh and run the solver with the OpenFOAM installation chosen in Settings > OpenFOAM, for interactive runs and convergence-study runs alike
+    Given OpenFOAM 11 at "/opt/openfoam11" in "Ubuntu" is chosen in Settings > OpenFOAM
+    When the user meshes a validated case and runs it from Run & Monitoring (S-04)
+    Then the meshing log and the solver log should each report OpenFOAM version "11" in their header
+    When the user chooses OpenFOAM v2406 instead and runs a mesh-convergence study
+    Then every study mesh's log and every study run's log should report OpenFOAM version "v2406" in their header
+
+Scenario: [TOR-04-MVwrYN1] The tool shall run a headless script with the OpenFOAM installation chosen in Settings > OpenFOAM unless the --openfoam option names another, and shall exit 2 when the named or chosen installation cannot be used
+    Given OpenFOAM 11 at "/opt/openfoam11" and OpenFOAM v2406 at "/usr/lib/openfoam/openfoam2406" are installed in "Ubuntu", with OpenFOAM 11 chosen in Settings > OpenFOAM
+    When the user runs a headless script that meshes and solves a case
+    Then the case's meshing log and solver log should report OpenFOAM version "11" in their header
+    When the user runs the same script with the commandline args '--openfoam Ubuntu:v2406'
+    Then the case's meshing log and solver log should report OpenFOAM version "v2406" in their header
+    When the user runs the same script with the commandline args '--openfoam Ubuntu:12'
+    Then no mesher or solver should start
+    And the exit code should be 2
+    And the standard error should contain "Error: OpenFOAM installation 'Ubuntu:12' was not found. Use one of: Ubuntu:v2406, Ubuntu:11."
+    When no installation is chosen in Settings > OpenFOAM and the user runs the script without --openfoam
+    Then the exit code should be 2
+    And the standard error should contain "Error: no OpenFOAM installation is chosen. Pass --openfoam <distribution>:<version>, or choose one in Settings > OpenFOAM."
+
+Scenario: [TOR-04-LTsOl3C] The application shall run the pitzDaily tutorial to completion on OpenFOAM v2406 and on OpenFOAM 11 from the same case definition
+    Given the pitzDaily case set up once in the Case Setup Wizard (S-03)
+    When the user meshes and runs it with OpenFOAM v2406 chosen in Settings > OpenFOAM, and again with OpenFOAM 11 chosen
+    Then each run's solver should exit with status 0 and its log should end with "End"
+    And each run's final initial residuals for p and U should be below the convergence criteria set in the case
+    And each run's final p and U fields should differ from those of the same version's own pitzDaily tutorial, run by hand, by at most 1% in relative L2 norm
+
+Scenario: [TOR-04-egM57yq] The application shall show what is missing and what to do next when no OpenFOAM installation can be used, and shall not start meshing or a run until one is chosen
+    Given no OpenFOAM installation exists in the WSL2 distribution "Ubuntu"
+    When the user opens Settings > OpenFOAM
+    Then the screen should show "No OpenFOAM installation was found in WSL2 distribution 'Ubuntu'. Install OpenFOAM v2406 or OpenFOAM 11 in it, then choose Refresh."
+    And the screen should show a "Refresh" button
+    When the user starts meshing in the Mesh Workspace (S-02)
+    Then no mesher should start
+    And the screen should show "No OpenFOAM installation is chosen. Open Settings > OpenFOAM to choose one." with an "Open Settings" action

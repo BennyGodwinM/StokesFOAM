@@ -250,6 +250,173 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-04-pSBKRkN",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§3 — Target Users",
+            "paraphrase": "Students and new OpenFOAM users need a guided, discoverable screen instead of command-line setup, so installations should be found and listed without the user typing a path."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§6",
+            "step": null,
+            "paraphrase": "The WSL2 bridge is the external link to the OpenFOAM process, so the app must know which distribution and installations it can reach before any run starts."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-tELvvgt",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§9 — Design Direction",
+            "paraphrase": "The power-user design depends on keyboard shortcuts and a discoverable command surface, so Settings must open from the menu, from its shortcut, and from error prompts that point to it."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§4",
+            "step": null,
+            "paraphrase": "A new user asks what to do next when something fails, so an error naming Settings should carry an action that opens it directly."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-WjjeUwT",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The MVP expects the tool to stay dependable across sessions, so a saved installation choice must survive a restart and not have to be re-selected."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§6",
+            "step": null,
+            "paraphrase": "Every later run is driven through the WSL2 bridge, so the saved choice determines which OpenFOAM installation each run uses after the app is relaunched."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-YpbpMsh",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The MVP solver goal requires a steady RANS run to work end to end, so the installation chosen for meshing and solving must be the one that actually runs the case."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "When the engineer clicks Mesh on the Mesh Workspace, the mesher must run on the installation chosen in Settings."
+          },
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "The live solver run on Run & Monitoring must use the same chosen installation, so the monitored residuals come from the expected OpenFOAM version."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-MVwrYN1",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The headless overnight scenario expects scripted runs to match interactive ones, so the headless tool must use the same chosen OpenFOAM installation as the GUI."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 1,
+            "paraphrase": "The engineer launches the headless tool from a terminal with no screen to pick an installation, so the script run must honour the saved choice."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-LTsOl3C",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The goal of zero manual file edits from geometry to result means one case definition must carry through to results, so switching OpenFOAM version must not require hand-editing files."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 8,
+            "paraphrase": "The engineer sets the case up once in the wizard and expects that same setup to run on whichever supported installation is chosen."
+          },
+          {
+            "scenario": "§8",
+            "step": null,
+            "paraphrase": "Both OpenFOAM v2406 and OpenFOAM 11 are supported, with the case writer handling dictionary syntax differences for each version."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-egM57yq",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "Setup problems that only surface after a solver starts waste time, so the app must refuse to mesh or run without a usable installation and say what to do next."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§3",
+            "step": null,
+            "paraphrase": "Anything that can be checked before an expensive operation must block with a specific, actionable message, so meshing and running do not begin without an installation."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-Vu65wfm",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§3 — Target Users",
+            "paraphrase": "Students and new OpenFOAM users should not need to know where an installation lives, so the app lets them point to a folder through a native dialog and refuses folders that are not installations."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§6",
+            "step": null,
+            "paraphrase": "The OpenFOAM process is reached through the WSL2 bridge, so an installation outside the standard locations must still be recognised and usable as a link to that process."
+          },
+          {
+            "scenario": "§3",
+            "step": null,
+            "paraphrase": "Invalid input must be caught at the point of entry with a specific, actionable message, so a bad folder is rejected before any later step is affected."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []
