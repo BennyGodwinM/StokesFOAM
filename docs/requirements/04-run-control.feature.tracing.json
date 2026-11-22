@@ -257,14 +257,14 @@
         "vision": [
           {
             "section": "§3 — Target Users",
-            "paraphrase": "Students and new OpenFOAM users need a guided, discoverable screen instead of command-line setup, so installations should be found and listed without the user typing a path."
+            "paraphrase": "Students and new OpenFOAM users need a guided, discoverable screen instead of command-line setup, so installations at the standard locations should be found and listed without the user typing a path."
           }
         ],
         "conops": [
           {
             "scenario": "§6",
             "step": null,
-            "paraphrase": "The WSL2 bridge is the external link to the OpenFOAM process, so the app must know which distribution and installations it can reach before any run starts."
+            "paraphrase": "The WSL2 bridge is the external link to the OpenFOAM process, so the app must know which distribution and standard-location installations it can reach before any run starts."
           }
         ],
         "claude_md": []
@@ -276,7 +276,7 @@
         "vision": [
           {
             "section": "§9 — Design Direction",
-            "paraphrase": "The power-user design depends on keyboard shortcuts and a discoverable command surface, so Settings must open from the menu, from its shortcut, and from error prompts that point to it."
+            "paraphrase": "The power-user design relies on a discoverable command surface, so Settings must open from the File menu and from any error prompt that names it. The menu entry carries no shortcut, since Windows has no standard one for Settings."
           }
         ],
         "conops": [
@@ -338,14 +338,14 @@
         "vision": [
           {
             "section": "§8 — Key Business Scenarios",
-            "paraphrase": "The headless overnight scenario expects scripted runs to match interactive ones, so the headless tool must use the same chosen OpenFOAM installation as the GUI."
+            "paraphrase": "The headless overnight scenario expects scripted runs to match interactive ones, so when no installation option is given, the headless tool must use the same chosen OpenFOAM installation as the GUI."
           }
         ],
         "conops": [
           {
             "scenario": "S6",
             "step": 1,
-            "paraphrase": "The engineer launches the headless tool from a terminal with no screen to pick an installation, so the script run must honour the saved choice."
+            "paraphrase": "The engineer launches the headless tool from a terminal with no screen to pick an installation, so with no installation option given, the script run must honour the saved choice."
           }
         ],
         "claude_md": []
@@ -357,7 +357,7 @@
         "vision": [
           {
             "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "The goal of zero manual file edits from geometry to result means one case definition must carry through to results, so switching OpenFOAM version must not require hand-editing files."
+            "paraphrase": "The goal of zero manual file edits from geometry to result means one case definition must run on either supported version and match that version's own tutorial result, so switching version must not require hand-editing."
           }
         ],
         "conops": [
@@ -381,14 +381,14 @@
         "vision": [
           {
             "section": "§2 — Problem Statement",
-            "paraphrase": "Setup problems that only surface after a solver starts waste time, so the app must refuse to mesh or run without a usable installation and say what to do next."
+            "paraphrase": "Setup problems that only surface late waste time, so when a distribution has no OpenFOAM installation the screen must say what is missing and offer a Refresh path once one is installed."
           }
         ],
         "conops": [
           {
             "scenario": "§3",
             "step": null,
-            "paraphrase": "Anything that can be checked before an expensive operation must block with a specific, actionable message, so meshing and running do not begin without an installation."
+            "paraphrase": "A precondition that can be checked up front must be reported with a specific, actionable message, so the engineer knows what to install and what to do next."
           }
         ],
         "claude_md": []
@@ -400,19 +400,214 @@
         "vision": [
           {
             "section": "§3 — Target Users",
-            "paraphrase": "Students and new OpenFOAM users should not need to know where an installation lives, so the app lets them point to a folder through a native dialog and refuses folders that are not installations."
+            "paraphrase": "Students and new OpenFOAM users should not need to know where an installation lives, so the app lets them pick its folder through a native dialog and reads the distribution and Linux path from that choice."
           }
         ],
         "conops": [
           {
             "scenario": "§6",
             "step": null,
-            "paraphrase": "The OpenFOAM process is reached through the WSL2 bridge, so an installation outside the standard locations must still be recognised and usable as a link to that process."
+            "paraphrase": "The OpenFOAM process is reached through the WSL2 bridge, so an installation outside the standard locations must still be usable once its folder is mapped to a Linux path inside the distribution."
           },
           {
             "scenario": "§3",
             "step": null,
             "paraphrase": "Invalid input must be caught at the point of entry with a specific, actionable message, so a bad folder is rejected before any later step is affected."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-bUeOlDv",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§3 — Target Users",
+            "paraphrase": "A new user with a single installation should not have to make a choice they cannot yet evaluate, so the app selects it and lets meshing start."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§6",
+            "step": null,
+            "paraphrase": "The OpenFOAM process is reached through the WSL2 bridge, so when exactly one installation exists the bridge can use it without the engineer selecting it first."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-YAONFMQ",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§3 — Target Users",
+            "paraphrase": "Students and new users install OpenFOAM at their own pace, so the screen should pick up a newly added installation on Refresh rather than requiring a restart."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§4",
+            "step": null,
+            "paraphrase": "A new user who has just installed a second version asks what to do next, so Refresh is the visible way to make it available."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-N2PnXRl",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "Mistakes that only surface after a solver starts waste time, so a folder that is not an installation or not inside WSL2 is rejected at selection, with the fix named."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§3",
+            "step": null,
+            "paraphrase": "Anything that can be checked before an action starts must block with a specific, actionable message, so an invalid folder is refused and the next step is named."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-jhW5K1V",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The meshing wrappers take the installation path from user-chosen folders, so the path must reach the mesher as data and never be interpreted as shell commands."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§6",
+            "step": null,
+            "paraphrase": "The OpenFOAM process is started through the WSL2 bridge, so a folder name containing shell characters must be passed as an argument, not read as part of a command."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-b7idm8a",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "An automation engineer may run a specific version from one script without changing GUI settings, so an explicit installation option on the headless tool must override the saved choice."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 1,
+            "paraphrase": "The engineer names the base case and sweep at the terminal, optionally with an installation option, so the script can target a specific version."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-xubz6h0",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "The overnight scenario separates a finished batch from a broken invocation, so a mistyped installation name is an invocation error, not a solver outcome."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 4,
+            "paraphrase": "A non-existent installation named on the command line is an invocation error, so the process exits with status 2 and starts nothing, following the project exit-code convention."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-LbVVre3",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "An unattended run with no installation available must fail at start rather than silently mesh or solve with something else, which keeps the overnight batch trustworthy."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 4,
+            "paraphrase": "With no installation chosen and none named on the command line, this is a setup error: the process exits with status 1, starts nothing, and follows the project exit-code convention."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-uNb7Htu",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "A saved installation that has since been removed must not let an overnight batch run silently, so the batch stops at start and says which installation is missing."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 4,
+            "paraphrase": "A saved installation that no longer exists is a setup error, so the process exits with status 1 and starts nothing, per the project exit-code convention."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-AIcOrC3",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§3 — Target Users",
+            "paraphrase": "A new user without WSL2 needs to know what to install first, so the screen names the missing distribution and the next step."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§8",
+            "step": null,
+            "paraphrase": "WSL2 with Ubuntu is required for the real OpenFOAM backend, so the screen must say clearly when no distribution is present."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-b66ezBU",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The MVP gates work before an expensive run, and the same principle applies to choosing an installation: meshing and solving must not start until one is chosen."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "When the engineer clicks Mesh without an installation chosen, the app stops there and points to Settings with an action to open it."
+          },
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "When the engineer clicks Run without an installation chosen, no solver starts and the same pointer to Settings is shown."
           }
         ],
         "claude_md": []
