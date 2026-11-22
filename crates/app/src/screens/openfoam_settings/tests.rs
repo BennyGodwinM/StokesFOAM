@@ -70,11 +70,17 @@ fn settle(ctx: &egui::Context, s: &mut OpenFoamSettings) -> (egui::FullOutput, b
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(!s.is_busy(), "background work never finished");
-    // A few more frames so a resized window has laid out.
+    // Frames until two in a row paint the same texts at the same places: a window that just
+    // grew (and re-centred) has finished laying out, so a click lands where it was aimed.
     let mut last = frame(ctx, s, vec![]);
-    for _ in 0..3 {
-        last = frame(ctx, s, vec![]);
-        changed |= last.1.choice_changed;
+    for _ in 0..50 {
+        let next = frame(ctx, s, vec![]);
+        changed |= next.1.choice_changed;
+        let same = texts(&next.0) == texts(&last.0);
+        last = next;
+        if same {
+            break;
+        }
     }
     (last.0, changed)
 }
@@ -362,7 +368,7 @@ fn test_tor_04_wjejktu_missing_chosen_is_named_and_not_replaced() {
 /// TOR-04-bUeOlDv (screen half): with nothing chosen and exactly one installation found,
 /// detection chooses it and reports the change; with two found, nothing is chosen.
 #[test]
-fn test_tor_04_buelodv_single_installation_is_chosen_automatically() {
+fn test_tor_04_bueoldv_single_installation_is_chosen_automatically() {
     let probe =
         FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
     let mut s = screen_with(&probe, OpenFoamChoice::default());
@@ -537,4 +543,53 @@ fn test_failing_distribution_is_named() {
          with 'wsl -d OpenFOAM' in a terminal to see why, then choose Refresh."
     ));
     assert!(shows(&out, &row("OpenFOAM 11", "/opt/openfoam11")));
+}
+
+/// TOR-04-Vu65wfm through Save (review fix): an installation added with Browse… and saved is
+/// the chosen, present installation at once — `usable()` gives it, nothing names it missing —
+/// and after a relaunch (a fresh screen re-checking it where it was added) it still is; once
+/// its folder is gone, it is named missing.
+#[test]
+fn test_tor_04_vu65wfm_browsed_and_saved_installation_is_usable() {
+    let browsed = OpenFoamInstallation::new(
+        "Ubuntu",
+        "/home/cfd/OpenFOAM/OpenFOAM-11",
+        OpenFoamVersion::V11,
+    );
+    let probe =
+        FixtureProbe::reference().with_install("Ubuntu", "/home/cfd/OpenFOAM/OpenFOAM-11", "11");
+    let mut s = screen_with(&probe, OpenFoamChoice::default());
+    s.folder_picker = Box::new(|| {
+        Some(PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\cfd\OpenFOAM\OpenFOAM-11",
+        ))
+    });
+    let ctx = egui::Context::default();
+    s.open_screen(None);
+    let (out, _) = settle(&ctx, &mut s);
+    click(&ctx, &mut s, &out, BROWSE_LABEL);
+    let (out, _) = settle(&ctx, &mut s);
+    click(&ctx, &mut s, &out, SAVE_LABEL);
+    let (out, _) = settle(&ctx, &mut s);
+    assert_eq!(s.choice.chosen, Some(browsed.clone()));
+    assert_eq!(s.choice.added, vec![browsed.clone()]);
+    assert_eq!(s.chosen_missing(), None);
+    assert_eq!(s.usable(), Ok(browsed.clone()));
+    assert!(shows(
+        &out,
+        &chosen_row("OpenFOAM 11", "/home/cfd/OpenFOAM/OpenFOAM-11")
+    ));
+
+    // Relaunch: the saved choice, re-checked where it was added.
+    let mut relaunched = screen_with(&probe, s.choice.clone());
+    relaunched.start_detection();
+    settle(&ctx, &mut relaunched);
+    assert_eq!(relaunched.usable(), Ok(browsed.clone()));
+
+    // The folder is removed: named missing, never silently replaced.
+    probe.uninstall("Ubuntu", "/home/cfd/OpenFOAM/OpenFOAM-11");
+    let mut gone = screen_with(&probe, s.choice.clone());
+    gone.start_detection();
+    settle(&ctx, &mut gone);
+    assert_eq!(gone.usable(), Err(Refusal::ChosenMissing(browsed)));
 }

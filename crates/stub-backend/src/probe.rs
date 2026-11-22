@@ -16,6 +16,8 @@ struct Distribution {
     folders: Vec<(String, String)>,
     /// When set, looking inside the distribution fails with this message.
     failure: Option<String>,
+    /// The distribution has no bash (docker-desktop and similar).
+    no_shell: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,6 +96,14 @@ impl FixtureProbe {
         *self.delay.lock().unwrap() = delay;
     }
 
+    /// Adds a distribution with no bash shell (a utility distribution).
+    pub fn add_shell_less_distribution(&self, distribution: &str) {
+        self.add_distribution(distribution);
+        let mut list = self.distributions.lock().unwrap();
+        let d = list.iter_mut().find(|d| d.name == distribution).unwrap();
+        d.no_shell = true;
+    }
+
     pub fn set_wsl_missing(&self, missing: bool) {
         *self.wsl_missing.lock().unwrap() = missing;
     }
@@ -132,6 +142,9 @@ impl InstallationProbe for FixtureProbe {
             .iter()
             .find(|d| d.name == distribution)
             .ok_or_else(|| ProbeError::Failed(format!("no distribution '{distribution}'")))?;
+        if d.no_shell {
+            return Err(ProbeError::NoShell);
+        }
         if let Some(message) = &d.failure {
             return Err(ProbeError::Failed(message.clone()));
         }
@@ -172,6 +185,21 @@ impl InstallationProbe for FixtureProbe {
 mod tests {
     use super::*;
     use wsl2_bridge::installation::detect_all;
+
+    /// TOR-04-pSBKRkN: a distribution without bash (docker-desktop and similar) is not listed —
+    /// neither as a distribution nor as an error.
+    #[test]
+    fn test_tor_04_psbkrkn_shell_less_distribution_is_not_listed() {
+        let probe = FixtureProbe::reference();
+        probe.add_shell_less_distribution("docker-desktop");
+        let detection = detect_all(&probe).unwrap();
+        let names: Vec<&str> = detection
+            .distributions
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["Ubuntu"]);
+    }
 
     #[test]
     fn test_fixture_detects_only_standard_locations() {

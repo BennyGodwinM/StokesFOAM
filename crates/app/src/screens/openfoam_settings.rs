@@ -273,6 +273,11 @@ impl OpenFoamSettings {
                          WSL2 distribution could be looked in. Install WSL2 and a distribution \
                          such as Ubuntu, then choose Refresh."
                             .to_string(),
+                        // Only a single distribution can lack a shell; listing them never does.
+                        ProbeError::NoShell => "The WSL2 distributions could not be listed. Check \
+                         that WSL2 is working with 'wsl --list --verbose' in a terminal, then \
+                         choose Refresh."
+                            .to_string(),
                         ProbeError::Failed(message) => format!(
                         "The WSL2 distributions could not be listed ({message}). Check that WSL2 \
                          is working with 'wsl --list --verbose' in a terminal, then choose Refresh."
@@ -422,6 +427,7 @@ impl OpenFoamSettings {
                         .any(|i| i.same_place(&installation))
                     {
                         self.pending_added.push(installation.clone());
+                        self.add_to_listing(&installation);
                     }
                     self.pending = Some(installation);
                 }
@@ -447,8 +453,7 @@ impl OpenFoamSettings {
         }
     }
 
-    /// Every installation the screen lists: detected ones, plus pending added ones not
-    /// detected (just added with Browse…, not yet rechecked).
+    /// Every installation the screen lists — each one a probe has seen.
     pub fn listed_installations(&self) -> Vec<OpenFoamInstallation> {
         self.listed_distributions()
             .into_iter()
@@ -457,31 +462,35 @@ impl OpenFoamSettings {
             .collect()
     }
 
-    /// The distributions as listed on screen (detected, with Browse… additions merged in).
-    pub fn listed_distributions(&self) -> Vec<ListedDistribution> {
-        let mut distributions = self
-            .listing()
-            .map(|l| l.distributions.clone())
-            .unwrap_or_default();
-        for added in &self.pending_added {
-            match distributions
-                .iter_mut()
-                .find(|d| d.name == added.distribution)
-            {
-                Some(d) => {
-                    if let Ok(list) = &mut d.installations {
-                        if !list.iter().any(|i| i.same_place(added)) {
-                            list.push(added.clone());
-                        }
-                    }
-                }
-                None => distributions.push(ListedDistribution {
-                    name: added.distribution.clone(),
-                    installations: Ok(vec![added.clone()]),
-                }),
-            }
+    /// Review fix (Epic 5VCJdAl): an installation the folder check just found is part of what is
+    /// installed — added to the listing itself, so once saved it is chosen and present (never
+    /// "missing") without waiting for the next Refresh.
+    fn add_to_listing(&mut self, installation: &OpenFoamInstallation) {
+        let DetectionState::Done(Ok(listing)) = &mut self.detection else {
+            return;
+        };
+        match listing
+            .distributions
+            .iter_mut()
+            .find(|d| d.name == installation.distribution)
+        {
+            Some(d) => match &mut d.installations {
+                Ok(list) => list.push(installation.clone()),
+                Err(_) => d.installations = Ok(vec![installation.clone()]),
+            },
+            None => listing.distributions.push(ListedDistribution {
+                name: installation.distribution.clone(),
+                installations: Ok(vec![installation.clone()]),
+            }),
         }
-        distributions
+    }
+
+    /// The distributions as listed on screen: only installations a probe has seen — detected at
+    /// a standard location, re-checked where they were added, or just found with Browse….
+    pub fn listed_distributions(&self) -> Vec<ListedDistribution> {
+        self.listing()
+            .map(|l| l.distributions.clone())
+            .unwrap_or_default()
     }
 
     /// Call before the frame runs (`eframe::App::raw_input_hook`) while the screen is open.

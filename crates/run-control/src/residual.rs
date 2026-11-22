@@ -74,9 +74,12 @@ fn is_execution_time_line(line: &str) -> bool {
     line.trim_start().starts_with("ExecutionTime = ")
 }
 
+/// `Time = 12` (ESI OpenFOAM v2406) or `Time = 12s` (OpenFOAM 11's `foamRun` prints the time
+/// with its unit, `userTimeName()`) — the iteration of a steady run.
 fn parse_time_line(line: &str) -> Option<u32> {
-    let rest = line.trim().strip_prefix("Time = ")?;
-    rest.trim().parse().ok()
+    let rest = line.trim().strip_prefix("Time = ")?.trim();
+    let number = rest.strip_suffix('s').unwrap_or(rest);
+    number.trim().parse().ok()
 }
 
 /// Matches `"<solver>:  Solving for <field>, Initial residual = X, Final residual = Y, ..."`.
@@ -112,6 +115,36 @@ pub fn is_converged(sample: &ResidualSample) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Epic 5VCJdAl review (OpenFOAM 11): `foamRun` prints `Time = 1s` — with its unit — before
+    /// each iteration. Lines captured from a real OpenFOAM 11 `foamRun -solver incompressibleFluid`
+    /// run (`fixtures_openfoam11_foamrun.log`) give one sample per iteration, with every field,
+    /// exactly as v2406's `Time = 1` does (TOR-04-alxx3vv / TOR-04-TOXhzlQ on OpenFOAM 11).
+    #[test]
+    fn test_openfoam11_time_lines_with_units_give_samples() {
+        let log = include_str!("fixtures_openfoam11_foamrun.log");
+        let lines: Vec<String> = log.lines().map(str::to_string).collect();
+        let mut acc = ResidualAccumulator::default();
+        let mut samples = acc.feed(&lines);
+        samples.extend(acc.finish());
+        assert!(samples.len() >= 2, "{samples:?}");
+        assert_eq!(samples[0].iteration, 1);
+        assert_eq!(samples[1].iteration, 2);
+        for field in ["Ux", "Uy", "Uz", "p", "k", "epsilon"] {
+            assert!(
+                samples[0].fields.contains_key(field),
+                "{field}: {samples:?}"
+            );
+        }
+        assert_eq!(samples[0].fields["p"], 0.0644663);
+        assert_eq!(parse_time_line("Time = 12s"), Some(12));
+        assert_eq!(parse_time_line("Time = 12"), Some(12));
+        assert_eq!(
+            parse_time_line("Time = 0.5s"),
+            None,
+            "not an iteration number"
+        );
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(|l| l.to_string()).collect()
