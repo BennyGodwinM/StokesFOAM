@@ -138,16 +138,25 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
         }
     };
 
-    let distribution = "Ubuntu";
+    // The installation headless runs use. Epic 5VCJdAl step 14 replaces this with the
+    // `--openfoam` option, then the installation chosen in Settings > OpenFOAM, then the
+    // single detected one; until then it is named explicitly here (the same installation
+    // headless runs always used).
+    let installation = wsl2_bridge::OpenFoamInstallation::new(
+        "Ubuntu",
+        "/usr/lib/openfoam/openfoam2406",
+        wsl2_bridge::OpenFoamVersion::V2406,
+    );
     let on_progress =
         |event: run_control::sweep::SweepProgress| eprintln!("{}", progress_line(&event));
+    let bridge_installation = installation.clone();
     let report = if stub_backend {
         // The fixed, deterministic stub sweep the CLI tests run against: the first case's
         // distribution is unreachable, every other case runs to completion.
         run_control::sweep::run_sweep(
             &variants,
             sweep.concurrency,
-            distribution,
+            &installation,
             |index| {
                 if index == 0 {
                     Box::new(stub_backend::StubBackend::forced_unreachable("Ubuntu"))
@@ -161,8 +170,12 @@ pub fn run_script(file: &str, stub_backend: bool) -> i32 {
         run_control::sweep::run_sweep(
             &variants,
             sweep.concurrency,
-            distribution,
-            |_index| Box::new(wsl2_bridge::Wsl2Bridge::new()),
+            &installation,
+            move |_index| {
+                Box::new(wsl2_bridge::Wsl2Bridge::for_installation(
+                    &bridge_installation,
+                ))
+            },
             on_progress,
         )
     };

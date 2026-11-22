@@ -245,12 +245,8 @@ pub fn wsl_to_windows_path(wsl_path: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(out))
 }
 
-/// Where OpenFOAM v2406's Ubuntu/Debian package installs its environment file. Hardcoded until a
-/// Settings > OpenFOAM installation picker exists — the same gap as the hardcoded "Ubuntu"
-/// distribution. OpenFOAM 11 users pass `/opt/openfoam11/etc/bashrc` via
-/// `Wsl2Bridge::with_openfoam_bashrc`. A missing file is never silently skipped: the wrapper
-/// script below exits `OPENFOAM_ENV_MISSING_EXIT_CODE` with a message naming the file and the fix.
-pub const DEFAULT_OPENFOAM_BASHRC: &str = "/usr/lib/openfoam/openfoam2406/etc/bashrc";
+pub mod installation;
+pub use installation::{OpenFoamInstallation, OpenFoamVersion, SolverCommand};
 
 /// The wrapper's own exit code when the OpenFOAM environment file does not exist in the
 /// distribution (OpenFOAM is not installed there). Distinct from 127, which bash and any program
@@ -273,7 +269,7 @@ pub const OPENFOAM_PROGRAM_MISSING_EXIT_CODE: i32 = 121;
 /// `exec` keeps the process id, so `<pid>` is the Linux id of the OpenFOAM program itself (or of
 /// `mpirun`, which forwards SIGTERM to its ranks) — what `Wsl2Bridge::cancel` signals, because
 /// killing `wsl.exe` alone leaves the Linux process running.
-pub const OPENFOAM_ENV_SCRIPT: &str = r#"__sf_env="$1"; shift; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution. Install OpenFOAM v2406 in this distribution, then run again." >&2; exit 120; fi; . "$__sf_env"; if ! command -v -- "${__sf_argv[0]}" >/dev/null 2>&1; then printf '%s\n' "OpenFOAM program '${__sf_argv[0]}' was not found after loading '$__sf_env'. Reinstall the full OpenFOAM v2406 package in this distribution, then run again." >&2; exit 121; fi; printf '%s %s\n' __STOKESFOAM_PID__ "$$" >&2; exec "${__sf_argv[@]}""#;
+pub const OPENFOAM_ENV_SCRIPT: &str = r#"__sf_env="$1"; shift; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution: the chosen OpenFOAM installation is missing. Install it again, or choose another installation, then run again." >&2; exit 120; fi; . "$__sf_env"; if ! command -v -- "${__sf_argv[0]}" >/dev/null 2>&1; then printf '%s\n' "OpenFOAM program '${__sf_argv[0]}' was not found after loading '$__sf_env': the OpenFOAM installation is incomplete. Reinstall it in full, or choose another installation, then run again." >&2; exit 121; fi; printf '%s %s\n' __STOKESFOAM_PID__ "$$" >&2; exec "${__sf_argv[@]}""#;
 
 /// The marker `OPENFOAM_ENV_SCRIPT` prints, followed by the Linux process id, before `exec`.
 pub const PID_MARKER: &str = "__STOKESFOAM_PID__";
@@ -351,27 +347,22 @@ pub struct Wsl2Bridge {
 }
 
 impl Wsl2Bridge {
-    pub fn new() -> Self {
+    /// Epic 5VCJdAl: a bridge that loads `installation`'s own environment file before every
+    /// program. There is no default installation — the caller always names the one the user
+    /// chose (Settings > OpenFOAM, or `--openfoam`).
+    pub fn for_installation(installation: &OpenFoamInstallation) -> Self {
         Self {
             child: None,
             output: Arc::new(Mutex::new(VecDeque::new())),
-            openfoam_bashrc: DEFAULT_OPENFOAM_BASHRC.to_string(),
-            distribution: String::new(),
+            openfoam_bashrc: installation.bashrc(),
+            distribution: installation.distribution.clone(),
             linux_pid: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Uses a different OpenFOAM environment file (a path inside the distribution), e.g.
-    /// `/opt/openfoam11/etc/bashrc` for OpenFOAM 11.
-    pub fn with_openfoam_bashrc(mut self, path: impl Into<String>) -> Self {
-        self.openfoam_bashrc = path.into();
-        self
-    }
-}
-
-impl Default for Wsl2Bridge {
-    fn default() -> Self {
-        Self::new()
+    /// The environment file this bridge sources.
+    pub fn openfoam_bashrc(&self) -> &str {
+        &self.openfoam_bashrc
     }
 }
 
@@ -518,7 +509,12 @@ mod tests {
     /// fast unit test).
     #[test]
     fn test_fresh_bridge_has_no_running_process() {
-        let mut bridge = Wsl2Bridge::new();
+        let mut bridge = Wsl2Bridge::for_installation(&OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            OpenFoamVersion::V11,
+        ));
+        assert_eq!(bridge.openfoam_bashrc(), "/opt/openfoam11/etc/bashrc");
         assert_eq!(bridge.try_wait(), None);
         assert_eq!(bridge.poll_output(), Vec::<String>::new());
         assert_eq!(bridge.cancel(), Ok(()));

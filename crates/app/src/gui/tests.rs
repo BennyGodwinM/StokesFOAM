@@ -104,6 +104,7 @@ fn test_restores_size_position_clamped() {
         active_tab: 3,
         last_project_dir: None,
         last_project_name: None,
+        openfoam: OpenFoamChoice::default(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -124,7 +125,9 @@ fn temp_state_file(label: &str) -> (PathBuf, StateFile) {
 
 /// A launch exactly as `new(cc)` does it, reading and saving `file`.
 fn launch_with(file: &StateFile) -> StokesFoamApp {
-    StokesFoamApp::from_state_file(Some(file.clone()), Mode::Dark, false, None)
+    let mut app = StokesFoamApp::from_state_file(Some(file.clone()), Mode::Dark, false, None);
+    settle_detection(&mut app);
+    app
 }
 
 /// A force-stop: `on_exit` never runs (the project lock stays), but writes already handed to the
@@ -397,7 +400,48 @@ fn test_app() -> StokesFoamApp {
 
 /// A launch from what the previous run persisted — exactly what `StokesFoamApp::new` does.
 fn relaunch(persisted: PersistedState) -> StokesFoamApp {
-    StokesFoamApp::from_persisted(persisted, Mode::Dark, false, None)
+    let mut app = StokesFoamApp::from_persisted(persisted, Mode::Dark, false, None);
+    settle_detection(&mut app);
+    // Every launch in these tests has OpenFOAM v2406 chosen (Settings > OpenFOAM), unless the
+    // state it relaunches from chose otherwise; the Epic 5VCJdAl tests clear or change it.
+    if app.openfoam.choice.chosen.is_none() {
+        app.openfoam.choice.chosen = Some(v2406());
+    }
+    app
+}
+
+/// Runs the startup installation detection to completion (fixture probe), so a test's frames
+/// see a settled app: no background result arrives mid-test to wake the window.
+fn settle_detection(app: &mut StokesFoamApp) {
+    app.openfoam.start_detection();
+    // Real WSL2 (the validation tests) may need to boot a distribution first.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        let _ = app.openfoam.poll();
+        if !app.openfoam.is_busy() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("installation detection never finished");
+}
+
+/// OpenFOAM v2406 in "Ubuntu" (the fixture probe's first installation).
+fn v2406() -> wsl2_bridge::OpenFoamInstallation {
+    wsl2_bridge::OpenFoamInstallation::new(
+        "Ubuntu",
+        "/usr/lib/openfoam/openfoam2406",
+        wsl2_bridge::OpenFoamVersion::V2406,
+    )
+}
+
+/// OpenFOAM 11 in "Ubuntu" (the fixture probe's second installation).
+fn v11() -> wsl2_bridge::OpenFoamInstallation {
+    wsl2_bridge::OpenFoamInstallation::new(
+        "Ubuntu",
+        "/opt/openfoam11",
+        wsl2_bridge::OpenFoamVersion::V11,
+    )
 }
 
 /// Opens `dir`/`name` as the project and creates it (the New Project dialog's effect).
@@ -997,6 +1041,7 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
         &case_dir,
         dir.join(run_history_file_name(name)),
         "2026-11-18T10:00:00Z".to_string(),
+        &v2406(),
         || Box::new(backend),
     );
     while app.run_monitoring.is_running() {
@@ -2383,7 +2428,7 @@ fn queue_stub_backends(app: &mut StokesFoamApp, backends: Vec<StubBackend>) -> A
     let queue = Arc::new(Mutex::new(VecDeque::from(backends)));
     let taken = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&taken);
-    app.solver_backend = Box::new(move || {
+    app.solver_backend = Box::new(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
         let backend = queue
             .lock()
@@ -2884,7 +2929,7 @@ fn headless_sweep_into_project(dir: &Path, name: &str, cases: usize) {
     let report = run_control::sweep::run_sweep(
         &variants,
         sweep.concurrency,
-        "Ubuntu",
+        &v2406(),
         |_| {
             Box::new(
                 StubBackend::new()
@@ -4048,7 +4093,7 @@ fn s02_app(
         .with_golden_snappy_log();
     let observations = backend.observations();
     let slot = Mutex::new(Some(backend));
-    app.mesh_backend = Box::new(move || {
+    app.mesh_backend = Box::new(move |_| {
         Box::new(
             slot.lock()
                 .unwrap()
@@ -4106,7 +4151,7 @@ fn test_remesh_after_case_setup_relocks_run_until_solve_again() {
             .with_simulated_decomposition(1, "constant/polyMesh")
             .with_golden_snappy_log(),
     ));
-    app.mesh_backend = Box::new(move || Box::new(backend.lock().unwrap().take().unwrap()));
+    app.mesh_backend = Box::new(move |_| Box::new(backend.lock().unwrap().take().unwrap()));
     app.geometry.material_point = [-2.0, 0.5, 0.5];
     app.start_mesh_run();
     assert!(
@@ -5197,4 +5242,765 @@ fn test_tor_05_qfryven_field_selector_lists_derived_fields_matching_analytic_val
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Epic 5VCJdAl: Settings > OpenFOAM (S-07) in the app ------------------------------------
+
+use crate::screens::openfoam_settings::{
+    missing_chosen_text, OpenFoamChoice as Choice, Refusal, SETTINGS_TITLE,
+};
+use stub_backend::FixtureProbe;
+
+/// Points the app at `probe`, sets the chosen installation, and runs detection to completion.
+fn with_installations(
+    app: &mut StokesFoamApp,
+    probe: &FixtureProbe,
+    chosen: Option<wsl2_bridge::OpenFoamInstallation>,
+) {
+    app.openfoam.set_probe(Arc::new(probe.clone()));
+    app.openfoam.choice.chosen = chosen;
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    settle_detection(app);
+}
+
+/// Records the installation every mesh run is made for; each run gets a fresh stub backend.
+fn record_mesh_installations(
+    app: &mut StokesFoamApp,
+) -> Arc<Mutex<Vec<wsl2_bridge::OpenFoamInstallation>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    app.mesh_backend = Box::new(move |installation| {
+        record.lock().unwrap().push(installation.clone());
+        Box::new(
+            StubBackend::new()
+                .with_simulated_decomposition(1, "constant/polyMesh")
+                .with_golden_snappy_log(),
+        )
+    });
+    seen
+}
+
+/// Clicks the S-02 "Mesh" button (not the workflow tab of the same name).
+fn click_mesh_button(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullOutput {
+    let output = shown(ctx, app, &["Mesh"]);
+    let button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    frame(ctx, app, vec![egui::Event::PointerMoved(button.center())]);
+    frame(ctx, app, vec![pointer(button.center(), true)]);
+    frame(ctx, app, vec![pointer(button.center(), false)]);
+    frame(ctx, app, vec![])
+}
+
+/// The native menu items' own labels as Windows draws them (text, then a tab and the
+/// accelerator when there is one).
+#[cfg(windows)]
+fn native_menu_strings(submenu: &muda::Submenu) -> Vec<String> {
+    use muda::ContextMenu;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetMenuItemCount(menu: isize) -> i32;
+        fn GetMenuStringW(menu: isize, item: u32, text: *mut u16, max: i32, flags: u32) -> i32;
+    }
+    const MF_BYPOSITION: u32 = 0x400;
+    let hmenu = submenu.hpopupmenu();
+    // SAFETY: `hmenu` is the live popup menu `submenu` owns; the buffer holds 256 u16s.
+    let count = unsafe { GetMenuItemCount(hmenu) };
+    (0..count.max(0) as u32)
+        .map(|i| {
+            let mut buf = [0u16; 256];
+            // SAFETY: as above.
+            let n = unsafe { GetMenuStringW(hmenu, i, buf.as_mut_ptr(), 256, MF_BYPOSITION) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        })
+        .collect()
+}
+
+/// TOR-04-tELvvgt — Given the application open on any workflow tab, When the user chooses File >
+/// Settings…, Then Settings > OpenFOAM (S-07) opens, And the item shows no accelerator (the
+/// native item's own label has no tab-separated shortcut, unlike File > Open Project…).
+#[test]
+fn test_tor_04_telvvgt_file_settings_opens_s07_without_accelerator() {
+    let menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
+    let file = native
+        .menu
+        .items()
+        .iter()
+        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
+        .expect("File menu exists");
+    assert!(file.items().iter().any(|i| i
+        .as_menuitem()
+        .is_some_and(|m| m.text() == "Settings…" && m.id() == &native.settings_id)));
+    #[cfg(windows)]
+    {
+        let labels = native_menu_strings(&file);
+        assert!(labels.iter().any(|l| l == "Settings…"), "{labels:?}");
+        assert!(
+            labels.iter().any(|l| l.starts_with("Open Project…\t")),
+            "the check sees accelerators where there are some: {labels:?}"
+        );
+    }
+    drop(file);
+    drop(native);
+    drop(menu_lock);
+
+    for tab in [0, 3, 5] {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.active_tab = tab;
+        frame(&ctx, &mut app, vec![]);
+        let id = app.native_menu.settings_id.clone();
+        app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
+        shown(
+            &ctx,
+            &mut app,
+            &[SETTINGS_TITLE, "OpenFOAM 11   /opt/openfoam11"],
+        );
+        assert!(app.openfoam.open, "tab {tab}");
+    }
+}
+
+/// TOR-04-WPrADCJ — Given an error banner that names "Settings > OpenFOAM" (the solver could not
+/// start: WSL2 distribution not found), When the user activates its "Open Settings" action,
+/// Then Settings > OpenFOAM (S-07) opens, and closing it returns focus to that action.
+#[test]
+fn test_tor_04_wpradcj_open_settings_action_opens_s07() {
+    let (dir, _, _, mut app, ctx) = s04_app("wpradcj");
+    queue_stub_backends(&mut app, vec![StubBackend::forced_unreachable("Ubuntu")]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    let banner = app.run_monitoring.error.clone().unwrap();
+    assert!(
+        banner.names_openfoam_settings(),
+        "{}",
+        banner.display_text()
+    );
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    let output = shown(&ctx, &mut app, &[SETTINGS_TITLE]);
+    assert!(app.openfoam.open);
+    assert!(painted(&output, "Close"));
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.openfoam.open);
+    assert!(
+        ctx.memory(|m| m.focused()).is_some(),
+        "focus returned to the action"
+    );
+    // The Mesh Workspace's "WSL2 distribution was not found" banner and the Geometry
+    // Workspace's demo banner name the screen too, so they carry the same action.
+    assert!(ErrorBanner::wsl2_unreachable("Ubuntu").names_openfoam_settings());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// TOR-04-WjjeUwT — Given S-07 lists v2406 and 11 in "Ubuntu" with v2406 chosen, When the user
+/// chooses OpenFOAM 11 and saves, And closes and relaunches the application, Then S-07 shows
+/// OpenFOAM 11 in "Ubuntu" as the chosen installation — through the real state file.
+#[test]
+fn test_tor_04_wjjeuwt_choice_survives_a_relaunch() {
+    let (dir, file) = temp_state_file("wjjeuwt");
+    let mut app = launch_with(&file);
+    app.openfoam.choice.chosen = Some(v2406());
+    let ctx = egui::Context::default();
+    app.openfoam.open_screen(None);
+    let output = shown(
+        &ctx,
+        &mut app,
+        &["OpenFOAM v2406   /usr/lib/openfoam/openfoam2406   (chosen)"],
+    );
+    let output = click(&ctx, &mut app, &output, "OpenFOAM 11   /opt/openfoam11");
+    click(&ctx, &mut app, &output, "Save");
+    assert_eq!(app.openfoam.choice.chosen, Some(v11()));
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+
+    let saved = std::fs::read_to_string(file.path()).unwrap();
+    assert!(saved.contains("/opt/openfoam11"), "{saved}");
+    let mut app = launch_with(&file);
+    assert_eq!(app.openfoam.choice.chosen, Some(v11()));
+    let ctx = egui::Context::default();
+    app.openfoam.open_screen(None);
+    let output = shown(
+        &ctx,
+        &mut app,
+        &["OpenFOAM 11   /opt/openfoam11   (chosen)"],
+    );
+    assert!(!painted(
+        &output,
+        "OpenFOAM v2406   /usr/lib/openfoam/openfoam2406   (chosen)"
+    ));
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// TOR-04-wjEjkTu — Given 11 at /opt/openfoam11 was chosen and has since been removed while
+/// v2406 remains, When the application starts, Then S-07 names it missing, And v2406 is not
+/// shown as the chosen installation (nothing is chosen in its place).
+#[test]
+fn test_tor_04_wjejktu_app_start_names_the_missing_installation() {
+    let persisted = PersistedState {
+        openfoam: Choice {
+            chosen: Some(v11()),
+            added: Vec::new(),
+        },
+        ..PersistedState::default()
+    };
+    let mut app = StokesFoamApp::from_persisted(persisted, Mode::Dark, false, None);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    app.openfoam.set_probe(Arc::new(probe));
+    let ctx = egui::Context::default();
+    // The startup detection itself (the first frame starts it).
+    frames_until(&ctx, &mut app, "startup detection", |app| {
+        matches!(
+            app.openfoam.detection,
+            crate::screens::openfoam_settings::DetectionState::Done(_)
+        )
+    });
+    assert_eq!(app.openfoam.choice.chosen, Some(v11()));
+    let missing = missing_chosen_text(&v11());
+    assert_eq!(
+        missing,
+        "The chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 is missing. Choose \
+         another installation."
+    );
+    app.openfoam.open_screen(None);
+    let output = shown(&ctx, &mut app, &[missing.as_str()]);
+    assert!(!painted(
+        &output,
+        "OpenFOAM v2406   /usr/lib/openfoam/openfoam2406   (chosen)"
+    ));
+    assert_eq!(app.persisted_state().openfoam.chosen, Some(v11()));
+}
+
+/// TOR-04-bUeOlDv (GUI clauses) — Given nothing chosen and only v2406 in "Ubuntu", When the
+/// application starts and the user meshes without opening S-07, Then the mesh run uses v2406
+/// (its backend is made for that installation, whose log header then reports v2406 — verified
+/// on the real solver), And S-07 shows "OpenFOAM v2406" in "Ubuntu" as chosen, And the choice
+/// is saved (where headless runs read it).
+#[test]
+fn test_tor_04_bueoldv_single_installation_is_used_without_opening_settings() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("bueoldv", 1);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    app.openfoam.set_probe(Arc::new(probe));
+    app.openfoam.choice.chosen = None;
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    let seen = record_mesh_installations(&mut app);
+    // Startup: the first frames run detection.
+    frames_until(&ctx, &mut app, "startup detection", |app| {
+        app.openfoam.choice.chosen.is_some()
+    });
+    assert!(!app.openfoam.open, "S-07 was never opened");
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v2406()]);
+    assert_eq!(app.persisted_state().openfoam.chosen, Some(v2406()));
+    app.openfoam.open_screen(None);
+    shown(
+        &ctx,
+        &mut app,
+        &["OpenFOAM v2406   /usr/lib/openfoam/openfoam2406   (chosen)"],
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Clicks Mesh with `probe`/`chosen` and returns the refusal shown — asserting no mesher started
+/// and that the banner's "Open Settings" opens S-07.
+fn mesh_refusal(
+    label: &str,
+    probe: FixtureProbe,
+    chosen: Option<wsl2_bridge::OpenFoamInstallation>,
+) -> String {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app(label, 1);
+    with_installations(&mut app, &probe, chosen);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert!(seen.lock().unwrap().is_empty(), "no mesher started");
+    assert_eq!(app.mesh.state, MeshState::Error);
+    let banner = app.mesh.error.clone().unwrap();
+    let output = shown(
+        &ctx,
+        &mut app,
+        &[
+            banner.problem.as_str(),
+            banner.next_action.as_str(),
+            "Open Settings",
+        ],
+    );
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    shown(&ctx, &mut app, &[SETTINGS_TITLE]);
+    assert!(app.openfoam.open);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "Open Settings is not Re-mesh"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    banner.display_text()
+}
+
+/// TOR-04-b66ezBU — v2406 and 11 installed, neither chosen: "Mesh" starts no mesher and says how
+/// to choose one, with "Open Settings".
+#[test]
+fn test_tor_04_b66ezbu_mesh_refused_when_none_chosen() {
+    assert_eq!(
+        mesh_refusal("b66ezbu", FixtureProbe::reference(), None),
+        "No OpenFOAM installation is chosen. Open Settings > OpenFOAM to choose one."
+    );
+}
+
+/// TOR-04-oIYjuop — no installation in any distribution: "Mesh" starts no mesher and says how
+/// to add one, with "Open Settings".
+#[test]
+fn test_tor_04_oiyjuop_mesh_refused_when_none_found() {
+    assert_eq!(
+        mesh_refusal(
+            "oiyjuop",
+            FixtureProbe::new().with_distribution("Ubuntu"),
+            None
+        ),
+        "No OpenFOAM installation was found in WSL2. Open Settings > OpenFOAM to add one."
+    );
+}
+
+/// TOR-04-GAvLFt0 (Mesh) — the chosen 11 was removed while v2406 remains: "Mesh" starts no
+/// mesher and says how to choose another.
+#[test]
+fn test_tor_04_gavlft0_mesh_refused_when_chosen_is_missing() {
+    assert_eq!(
+        mesh_refusal(
+            "gavlft0-mesh",
+            FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406"),
+            Some(v11())
+        ),
+        "The chosen OpenFOAM installation 'Ubuntu:11' is missing. Open Settings > OpenFOAM to \
+         choose another."
+    );
+}
+
+/// Clicks Run with `probe`/`chosen` and returns the refusal shown — asserting no solver started.
+fn run_refusal(
+    label: &str,
+    probe: FixtureProbe,
+    chosen: Option<wsl2_bridge::OpenFoamInstallation>,
+) -> String {
+    let (dir, _, _, mut app, ctx) = s04_app(label);
+    with_installations(&mut app, &probe, chosen);
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "no solver started");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    let banner = app.run_monitoring.error.clone().unwrap();
+    let output = shown(
+        &ctx,
+        &mut app,
+        &[
+            banner.problem.as_str(),
+            banner.next_action.as_str(),
+            "Open Settings",
+        ],
+    );
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    shown(&ctx, &mut app, &[SETTINGS_TITLE]);
+    assert_eq!(
+        taken.load(Ordering::SeqCst),
+        0,
+        "Open Settings is not Retry"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    banner.display_text()
+}
+
+/// TOR-04-Dlcn7iN — v2406 and 11 installed, neither chosen: "Run" starts no solver.
+#[test]
+fn test_tor_04_dlcn7in_run_refused_when_none_chosen() {
+    assert_eq!(
+        run_refusal("dlcn7in", FixtureProbe::reference(), None),
+        "No OpenFOAM installation is chosen. Open Settings > OpenFOAM to choose one."
+    );
+}
+
+/// TOR-04-RwbAli4 — no installation anywhere: "Run" starts no solver.
+#[test]
+fn test_tor_04_rwbali4_run_refused_when_none_found() {
+    assert_eq!(
+        run_refusal(
+            "rwbali4",
+            FixtureProbe::new().with_distribution("Ubuntu"),
+            None
+        ),
+        "No OpenFOAM installation was found in WSL2. Open Settings > OpenFOAM to add one."
+    );
+}
+
+/// TOR-04-GAvLFt0 (Run) — the chosen 11 was removed: "Run" starts no solver.
+#[test]
+fn test_tor_04_gavlft0_run_refused_when_chosen_is_missing() {
+    assert_eq!(
+        run_refusal(
+            "gavlft0-run",
+            FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406"),
+            Some(v11())
+        ),
+        "The chosen OpenFOAM installation 'Ubuntu:11' is missing. Open Settings > OpenFOAM to \
+         choose another."
+    );
+}
+
+/// TOR-04-YpbpMsh — with OpenFOAM 11 chosen, meshing and the S-04 run both use it: each backend
+/// is made for /opt/openfoam11 (its bashrc is what the bridge sources) and the solver is
+/// `foamRun -solver incompressibleFluid`; with v2406 chosen instead, the convergence study is
+/// handed v2406 (the study's own runs are `simpleFoam` — `numerical-trust` tests).
+#[test]
+fn test_tor_04_ypbpmsh_mesh_run_and_study_use_the_chosen_installation() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("ypbpmsh-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), Some(v11()));
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v11()]);
+    assert_eq!(
+        seen.lock().unwrap()[0].bashrc(),
+        "/opt/openfoam11/etc/bashrc"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (dir, _, _, mut app, ctx) = s04_app("ypbpmsh-run");
+    with_installations(&mut app, &FixtureProbe::reference(), Some(v11()));
+    let backend = StubBackend::new().with_keeps_running();
+    let observations = backend.observations();
+    let installs = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&installs);
+    let slot = Mutex::new(Some(backend));
+    app.solver_backend = Box::new(move |installation| {
+        record.lock().unwrap().push(installation.clone());
+        Box::new(slot.lock().unwrap().take().unwrap())
+    });
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(*installs.lock().unwrap(), vec![v11()]);
+    let started = observations.lock().unwrap().clone();
+    assert_eq!(started[0].launched, "foamRun");
+    assert_eq!(started[0].args[..2], ["-solver", "incompressibleFluid"]);
+    app.run_monitoring.stop();
+
+    with_installations(&mut app, &FixtureProbe::reference(), Some(v2406()));
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.history_trust.convergence.installation, Ok(v2406()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The convergence study is refused like Mesh and Run when nothing usable is chosen.
+#[test]
+fn test_convergence_study_gets_the_refusal() {
+    let mut app = test_app();
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        app.history_trust.convergence.installation,
+        Err(Refusal::NoneChosen.banner())
+    );
+}
+
+/// Runs frames (in real time, up to 20 s) until S-07's background work is done and every text
+/// in `wanted` is painted — detection runs on its own thread, so frame counts alone are not
+/// enough under a loaded test run.
+fn shown(ctx: &egui::Context, app: &mut StokesFoamApp, wanted: &[&str]) -> egui::FullOutput {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut previous: Option<Vec<(String, egui::Rect)>> = None;
+    loop {
+        let output = frame(ctx, app, vec![]);
+        let painted = text_list(&output);
+        let ready =
+            !app.openfoam.is_busy() && wanted.iter().all(|w| painted.iter().any(|p| p == w));
+        // Two identical frames in a row: a window that just grew has finished laying out.
+        let laid_out = texts(&output);
+        if ready && previous.as_ref() == Some(&laid_out) {
+            return output;
+        }
+        previous = ready.then_some(laid_out);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{wanted:?} never became visible: {painted:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// ---- Epic 5VCJdAl: real-solver validation (WSL2 "Ubuntu" with v2406 and 11) -----------------
+
+/// Runs `script` in Ubuntu with `args` as positional parameters (never interpolated).
+fn wsl_script(script: &str, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new("wsl.exe");
+    cmd.args(["-d", "Ubuntu", "--exec", "bash", "-c", script, "sf-test"]);
+    cmd.args(args);
+    cmd.output().expect("wsl.exe runs")
+}
+
+/// Copies a case folder (files only, recursively).
+fn copy_case(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_case(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// ‖a − b‖₂ / ‖b‖₂ over every component of every cell.
+fn relative_l2(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let diff: f64 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
+    let norm: f64 = b.iter().map(|y| y * y).sum();
+    (diff / norm).sqrt()
+}
+
+/// The (time name, p, U flattened) of a case's latest time directory.
+fn latest_p_u(case: &Path) -> (String, Vec<f64>, Vec<f64>) {
+    let time = post_processing::field_reader::find_latest_time_dir(case).expect("a time dir");
+    let cells = std::fs::read_to_string(case.join("constant/polyMesh/owner"))
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.split("nCells:").nth(1))
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse::<usize>().ok())
+        })
+        .expect("cell count in the owner header");
+    let fields = post_processing::field_reader::read_result_fields(&time).expect("fields read");
+    let p = fields.scalar_values("p", cells).expect("p");
+    let u: Vec<f64> = fields
+        .vector_values("U", cells)
+        .expect("U")
+        .into_iter()
+        .flatten()
+        .collect();
+    (
+        time.file_name().unwrap().to_string_lossy().into_owned(),
+        p,
+        u,
+    )
+}
+
+/// TOR-04-FYjFDY2 / TOR-04-YpbpMsh, against the real solvers — Given a validated case set up
+/// once in the Case Setup Wizard (S-03) (one wizard state: the same case definition), When the
+/// user meshes and runs it with OpenFOAM v2406 chosen, and again with OpenFOAM 11 chosen (the
+/// app's own Mesh button, Case Setup write, and Run, through the real WSL2 bridge), Then each
+/// solver exits 0 and its log ends with "End", the v2406 log names "simpleFoam", the 11 log
+/// names "foamRun" and "incompressibleFluid", the meshing and solver logs report that version,
+/// And p and U differ from the same case run by hand with that version's own solver at the
+/// same iteration by at most 1e-6 relative L2. Writes its evidence to `STOKESFOAM_EVIDENCE_DIR`
+/// when set.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
+    let evidence = std::env::var_os("STOKESFOAM_EVIDENCE_DIR").map(PathBuf::from);
+    let mut report = String::new();
+    for installation in [v2406(), v11()] {
+        let label = installation.version.label();
+        // A parallel (2-core) mesh, as the default core count gives on most machines.
+        let (dir, case_dir, mut app, ctx, _) = s02_app(&format!("real-{label}"), 2);
+        app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.openfoam
+            .set_probe(Arc::new(wsl2_bridge::installation::WslProbe));
+        app.openfoam.choice.chosen = Some(installation.clone());
+        app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+        settle_detection(&mut app);
+        assert_eq!(app.openfoam.usable(), Ok(installation.clone()));
+
+        // Mesh with the chosen installation (the S-02 Mesh button).
+        click_mesh_button(&ctx, &mut app);
+        let deadline = std::time::Instant::now() + Duration::from_secs(900);
+        while app.mesh.state == MeshState::Loading {
+            frame(&ctx, &mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline, "meshing timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mesh_log = app
+            .mesh
+            .last_outcome
+            .as_ref()
+            .map(|o| o.log_text.clone())
+            .unwrap_or_default();
+        assert!(
+            app.mesh
+                .last_outcome
+                .as_ref()
+                .unwrap()
+                .stage_failed
+                .is_none(),
+            "{label}: meshing failed: {:?}\n{mesh_log}",
+            app.mesh.error
+        );
+        let banner = |log: &str| {
+            log.lines()
+                .find_map(|l| l.split("Version:").nth(1))
+                .and_then(|v| v.split_whitespace().next())
+                .map(str::to_string)
+        };
+        let expected_banner = label.trim_start_matches('v');
+        assert_eq!(
+            banner(&mesh_log).as_deref(),
+            Some(expected_banner),
+            "{label}"
+        );
+
+        // The one case definition, set up in the Case Setup Wizard and written as Solve writes it.
+        let patches =
+            crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
+                .expect("mesh patches");
+        app.case_setup.start(
+            case_writer::wizard_state::SolverFamily::SteadyIncompressibleRans,
+            &patches,
+        );
+        let wizard = &mut app.case_setup.wizard;
+        wizard.inlet_velocity_text = "10".to_string();
+        wizard.turbulence_intensity_text = "5".to_string();
+        wizard.turbulence_length_scale_text = "0.1".to_string();
+        wizard.kinematic_viscosity_text = "1.5e-5".to_string();
+        wizard.reference_length_text = "1".to_string();
+        wizard.reference_area_text = "1".to_string();
+        for role in &mut wizard.patch_roles {
+            if role.constraint_type().is_some() {
+                continue;
+            }
+            let name = role.patch_name.to_lowercase();
+            role.role = Some(if name.contains("inlet") {
+                case_writer::wizard_state::PatchRole::Inlet
+            } else if name.contains("outlet") {
+                case_writer::wizard_state::PatchRole::Outlet
+            } else if name == "wing" || name == "fuselage" {
+                case_writer::wizard_state::PatchRole::Wall
+            } else {
+                case_writer::wizard_state::PatchRole::Freestream
+            });
+        }
+        assert!(
+            app.case_setup.wizard.all_errors().is_empty(),
+            "{:?}",
+            app.case_setup.wizard.all_errors()
+        );
+        case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard)
+            .expect("the case is written");
+        // A short run keeps the validation quick; the same controlDict goes to the hand run.
+        let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+        let control = run_control::sweep::set_top_level_entry(&control, "endTime", "40")
+            .expect("endTime set");
+        std::fs::write(case_dir.join("system/controlDict"), control).unwrap();
+        app.case_setup.solved = true;
+
+        // The same case, run by hand later with this version's own solver.
+        let hand_dir = dir.join("hand");
+        copy_case(&case_dir, &hand_dir);
+
+        // Run with the chosen installation (S-04 Run, through the real bridge), serially like
+        // the hand run, so the two are the same computation.
+        app.run_monitoring.cores.set(1);
+        app.mesh.cores.set(1);
+        app.active_tab = 3;
+        app.start_solver_run();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+        while app.run_monitoring.is_running() {
+            app.run_monitoring.poll();
+            assert!(std::time::Instant::now() < deadline, "solve timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let record = app.run_monitoring.history.records.last().unwrap().clone();
+        let run_log =
+            std::fs::read_to_string(record.log_path.as_ref().expect("a solver log")).unwrap();
+        assert!(
+            app.run_monitoring.error.is_none(),
+            "{label}: {:?}\n{run_log}",
+            app.run_monitoring.error
+        );
+        assert_eq!(
+            run_log
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(str::trim),
+            Some("End"),
+            "{label}: the solver log ends with End"
+        );
+        assert_eq!(
+            banner(&run_log).as_deref(),
+            Some(expected_banner),
+            "{label}"
+        );
+        let exec = run_log
+            .lines()
+            .find(|l| l.starts_with("Exec"))
+            .unwrap_or_default()
+            .to_string();
+        match installation.version {
+            wsl2_bridge::OpenFoamVersion::V2406 => {
+                assert!(exec.contains("simpleFoam"), "{exec}")
+            }
+            wsl2_bridge::OpenFoamVersion::V11 => {
+                assert!(exec.contains("foamRun"), "{exec}");
+                assert!(exec.contains("incompressibleFluid"), "{exec}");
+            }
+        }
+
+        // The same case by hand: the version's own bashrc and solver in a plain shell.
+        let hand_wsl = wsl2_bridge::windows_to_wsl_path(&hand_dir).unwrap();
+        let solver = installation.version.solver_command();
+        let mut command = vec![installation.bashrc(), solver.program.to_string()];
+        command.extend(solver.args.iter().cloned());
+        command.extend(["-case".to_string(), hand_wsl.clone()]);
+        let args: Vec<&str> = command.iter().map(String::as_str).collect();
+        let hand = wsl_script(
+            r#"env_file="$1"; shift; set -- "$@"; argv=("$@"); set --; . "$env_file"; "${argv[@]}" > "${argv[-1]}/log.hand" 2>&1"#,
+            &args,
+        );
+        assert!(hand.status.success(), "{label}: hand run failed: {hand:?}");
+
+        let (app_time, app_p, app_u) = latest_p_u(&case_dir);
+        let (hand_time, hand_p, hand_u) = latest_p_u(&hand_dir);
+        assert_eq!(app_time, hand_time, "{label}: the same iteration");
+        let p_err = relative_l2(&app_p, &hand_p);
+        let u_err = relative_l2(&app_u, &hand_u);
+        report.push_str(&format!(
+            "{label}: cells {} iteration {app_time} exec '{}' mesh banner {:?} run banner {:?} \
+             relL2(p) {p_err:e} relL2(U) {u_err:e}\n",
+            app_p.len(),
+            exec.trim(),
+            banner(&mesh_log),
+            banner(&run_log),
+        ));
+        assert!(p_err <= 1e-6, "{label}: p differs by {p_err:e}");
+        assert!(u_err <= 1e-6, "{label}: U differs by {u_err:e}");
+        if let Some(evidence) = &evidence {
+            let out = evidence.join(label);
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("mesh.log"), &mesh_log).unwrap();
+            std::fs::write(out.join("run.log"), &run_log).unwrap();
+            let _ = std::fs::copy(hand_dir.join("log.hand"), out.join("hand.log"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    eprintln!("{report}");
+    if let Some(evidence) = &evidence {
+        std::fs::write(evidence.join("summary.txt"), &report).unwrap();
+    }
 }

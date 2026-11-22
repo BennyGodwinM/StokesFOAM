@@ -3,7 +3,6 @@
 //! `Card` regions (`docs/product-vision-planning/ux/wireframes/S-06-history-trust.html`).
 //! TOR-07-NFsnsuB / TOR-07-m4G4lEn / TOR-07-oj6yD5f.
 
-use crate::screens::run_monitoring::DEFAULT_DISTRIBUTION;
 use crate::widgets::error_banner::ErrorBanner;
 use crate::widgets::modal::{self, ModalFocus};
 use numerical_trust::study::{
@@ -17,7 +16,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use wsl2_bridge::Backend;
 
-pub type BackendFactory = Arc<dyn Fn() -> Box<dyn Backend + Send> + Send + Sync>;
+/// Makes the backend each study mesh and run is driven through, for the chosen installation.
+pub type BackendFactory =
+    Arc<dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn Backend + Send> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudyPanelState {
@@ -141,6 +142,9 @@ pub struct ConvergenceStudyPanel {
     /// `widgets::modal` plumbing, as the History & Trust dialogs use).
     modal_focus: ModalFocus,
     pub backend_factory: BackendFactory,
+    /// Epic 5VCJdAl / TOR-04-YpbpMsh: the installation the study uses — chosen in Settings >
+    /// OpenFOAM and handed in by the app shell — or the refusal to show instead of starting.
+    pub installation: Result<wsl2_bridge::OpenFoamInstallation, ErrorBanner>,
     /// The project's core count (the Mesh Workspace's "Parallel core count"), or `None` when
     /// it is unknown — a study is then refused with the fix, never run on a guessed count.
     pub num_cores: Option<u32>,
@@ -162,7 +166,10 @@ impl Default for ConvergenceStudyPanel {
             save_error: None,
             open_button: None,
             modal_focus: ModalFocus::default(),
-            backend_factory: Arc::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
+            backend_factory: Arc::new(|installation| {
+                Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
+            }),
+            installation: Err(crate::screens::openfoam_settings::Refusal::StillLooking.banner()),
             num_cores: wsl2_bridge::detected_default_core_count().ok(),
         }
     }
@@ -249,6 +256,14 @@ impl ConvergenceStudyPanel {
         };
         let ratio = form.ratio;
         self.form = None;
+        // Nothing starts without a usable installation (TOR-04-GAvLFt0 and its siblings).
+        let installation = match &self.installation {
+            Ok(installation) => installation.clone(),
+            Err(refusal) => {
+                self.start_error = Some(refusal.clone());
+                return false;
+            }
+        };
         let Some(num_cores) = self.num_cores else {
             self.start_error = Some(ErrorBanner::new(
                 "Cannot start the convergence study: the project has no core count.",
@@ -298,10 +313,10 @@ impl ConvergenceStudyPanel {
             }
             // The copies are ready: tells the panel to leave "Preparing meshes…".
             let _ = tx.send(study.clone());
-            let make_backend = move || factory();
+            let make_backend = || factory(&installation);
             run_study(
                 &mut study,
-                DEFAULT_DISTRIBUTION,
+                &installation,
                 num_cores,
                 &make_backend,
                 &thread_cancel,
@@ -758,7 +773,8 @@ pub(crate) mod tests {
         write_case(&base);
         let mut panel = ConvergenceStudyPanel {
             // A solver that never finishes, so the queue is observed before it advances.
-            backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            backend_factory: Arc::new(|_| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
             num_cores: Some(1),
             ..Default::default()
         };
@@ -948,6 +964,7 @@ pub(crate) mod tests {
         write_case(&base);
         let mut panel = ConvergenceStudyPanel {
             num_cores: None,
+            installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
             ..Default::default()
         };
         panel.open(&root, "proj", &base);
@@ -999,7 +1016,10 @@ pub(crate) mod tests {
     fn test_case_without_block_mesh_dict_shows_start_error() {
         let root = unique_dir("start-error");
         std::fs::create_dir_all(root.join("case")).unwrap();
-        let mut panel = ConvergenceStudyPanel::default();
+        let mut panel = ConvergenceStudyPanel {
+            installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
+            ..Default::default()
+        };
         panel.open(&root, "proj", &root.join("case"));
         panel.open_form();
         assert!(panel.submit_form());
@@ -1039,7 +1059,8 @@ pub(crate) mod tests {
         let base = root.join("case");
         write_case(&base);
         let mut panel = ConvergenceStudyPanel {
-            backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            backend_factory: Arc::new(|_| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
             num_cores: Some(1),
             ..Default::default()
         };
@@ -1072,7 +1093,8 @@ pub(crate) mod tests {
         let not_a_dir = root.join("project-is-a-file");
         std::fs::write(&not_a_dir, "x").unwrap();
         let mut panel = ConvergenceStudyPanel {
-            backend_factory: Arc::new(|| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            backend_factory: Arc::new(|_| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
             num_cores: Some(1),
             ..Default::default()
         };

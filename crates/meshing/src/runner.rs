@@ -49,6 +49,12 @@ impl MeshStage {
 pub enum FailureCause {
     /// The stage's program ran and exited non-zero (see the log).
     ExitedWithError,
+    /// Epic 5VCJdAl / issue #48: the chosen OpenFOAM installation's environment file is gone
+    /// (`wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE`).
+    OpenFoamMissing,
+    /// The environment loaded but the stage's program is not in it — an incomplete
+    /// installation (`wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE`).
+    ProgramMissing,
     /// The stage's program could not be started because the WSL2 distribution was not found.
     DistributionUnreachable { distribution: String },
     /// The stage's program could not be started for another reason (the backend's message).
@@ -341,7 +347,13 @@ pub fn run_mesh_sequence_with_progress(
         }
 
         if exit_code != 0 {
-            return MeshRunOutcome::failed(stage, FailureCause::ExitedWithError, log_text, checks);
+            // Issue #48 point 3: the bridge wrapper's own exit codes name the real cause.
+            let cause = match exit_code {
+                wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE => FailureCause::OpenFoamMissing,
+                wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE => FailureCause::ProgramMissing,
+                _ => FailureCause::ExitedWithError,
+            };
+            return MeshRunOutcome::failed(stage, cause, log_text, checks);
         }
 
         if stage == MeshStage::CheckMesh {
@@ -482,6 +494,26 @@ mod tests {
         assert!(sliced.starts_with("=== snappyHexMesh ===\n"));
         assert!(sliced.contains("FOAM FATAL ERROR: cannot find surface geometry.stl"));
         assert!(!sliced.contains("=== blockMesh ==="));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #48 point 3 (TOR-01-zunCHHB): the bridge wrapper's own exits name the real cause —
+    /// a missing installation (120) or a program missing from it (121) — not "exited with an
+    /// error".
+    #[test]
+    fn test_wrapper_exit_codes_name_the_missing_installation() {
+        let dir = unique_case_dir("env-missing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut backend = StubBackend::new()
+            .with_program_exit_code("blockMesh", wsl2_bridge::OPENFOAM_ENV_MISSING_EXIT_CODE);
+        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 1, &AtomicBool::new(false));
+        assert_eq!(outcome.stage_failed, Some(MeshStage::BlockMesh));
+        assert_eq!(outcome.cause(), Some(FailureCause::OpenFoamMissing));
+
+        let mut backend = StubBackend::new()
+            .with_program_exit_code("blockMesh", wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE);
+        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 1, &AtomicBool::new(false));
+        assert_eq!(outcome.cause(), Some(FailureCause::ProgramMissing));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

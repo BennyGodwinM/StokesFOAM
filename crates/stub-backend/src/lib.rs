@@ -2,6 +2,8 @@
 //! need a real WSL2 distribution installed, plus a forced-failure mode for error-path TORs.
 
 pub mod fixtures;
+pub mod probe;
+pub use probe::FixtureProbe;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
