@@ -769,6 +769,50 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-04-3mOGcaL",
+      "rationale": "Restores RUN-04.1 pitzDaily coverage after CR-uxbPk3r superseded TOR-04-LTsOl3C with a comparison against an app-written case; requested by the PM review of PR #78 (epic 5VCJdAl).",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "An unattended headless batch must leave the same inspectable project state as an interactive run, so a scripted pitzDaily run is checked against a hand-run tutorial on each supported version."
+          },
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The zero-manual-edit goal requires results that agree with a manual OpenFOAM run within solver tolerance, which the tutorial comparison tests directly for each version."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 1,
+            "paraphrase": "The automation engineer starts a headless script run from a terminal with a chosen OpenFOAM installation and no GUI, so the tutorial case runs through that scripted path."
+          },
+          {
+            "scenario": "S6",
+            "step": 4,
+            "paraphrase": "A headless run must exit 0 when its cases complete, so a passing scripted run on each version can be read as a success."
+          },
+          {
+            "scenario": "S6",
+            "step": 5,
+            "paraphrase": "Scripted runs must match interactive ones in what can be inspected afterwards, and the field comparison against a hand-run tutorial checks that at the level of the solution fields."
+          },
+          {
+            "scenario": "S4",
+            "step": 5,
+            "paraphrase": "A credibility record needs a validation basis built from a reference case with a stated tolerance, which this pitzDaily comparison supplies for each supported version."
+          },
+          {
+            "scenario": "§8",
+            "step": null,
+            "paraphrase": "The product supports both OpenFOAM v2406 and OpenFOAM 11, so each version needs its own verified run path and the tutorial check is applied to each separately."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []
