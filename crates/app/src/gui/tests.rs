@@ -110,54 +110,70 @@ fn test_restores_size_position_clamped() {
     assert_eq!(restored.active_tab, original.active_tab);
 }
 
-/// A key/value store with the same contract as `eframe`'s file storage, for driving the real
-/// `eframe::App::save` hook and the real load path `StokesFoamApp::new` runs.
-#[derive(Default)]
-struct MemoryStorage(std::collections::HashMap<String, String>);
-
-impl eframe::Storage for MemoryStorage {
-    fn get_string(&self, key: &str) -> Option<String> {
-        self.0.get(key).cloned()
-    }
-    fn set_string(&mut self, key: &str, value: String) {
-        self.0.insert(key.to_string(), value);
-    }
-    fn flush(&mut self) {}
-}
-
-/// Issue #46: the build has `eframe`'s `persistence` feature (without it `cc.storage` is always
-/// `None` and nothing is ever restored), the storage lives in the per-user app-data folder, and
-/// eframe calls `save()` every few seconds — not only on a clean exit — so a crash still leaves
-/// the last project recorded (TOR-08-9pSr1Ek). The window is restored by `sync_window_placement`
-/// alone: eframe's own window persistence is off, so the two never fight.
-#[test]
-fn test_persistence_enabled_and_saved_periodically() {
-    // `eframe::storage_dir` exists only when the `persistence` feature is compiled in.
-    let dir = eframe::storage_dir(APP_ID).expect("a per-user storage folder for StokesFOAM");
-    assert!(dir.ends_with(std::path::Path::new(APP_ID).join("data")) || dir.ends_with(APP_ID));
-    let app = test_app();
-    let interval = eframe::App::auto_save_interval(&app);
-    assert!(
-        interval <= STATE_SAVE_INTERVAL && interval <= Duration::from_secs(3),
-        "state must be saved within the 3 s recovery budget, got {interval:?}"
+/// A real state file in a fresh temporary folder — the same type, files, and atomic writes the
+/// app uses under %APPDATA%.
+fn temp_state_file(label: &str) -> (PathBuf, StateFile) {
+    let dir = unique_dir(label);
+    let file = StateFile::at(
+        dir.join("app-data")
+            .join(crate::state_file::STATE_FILE_NAME),
     );
-    assert!(!native_options().persist_window);
+    (dir, file)
 }
 
-/// TOR-01-vMMxqON / TOR-08-9pSr1Ek (issue #46), end to end against real Win32 windows: the app
-/// tracks a real window the user moved and then maximized; `eframe::App::save` writes that into
-/// eframe's storage; after a force-stop, `StokesFoamApp::from_storage` (the whole body of
-/// `new(cc)` apart from the instance guard) reads it back, and the first frame with a fresh real
-/// window restores it — maximized, and un-maximizing returns to the moved-to rectangle. Frames
-/// that run before the real window exists record nothing, so the default creation rectangle
-/// never overwrites the saved one. The force-stopped project is offered for recovery.
+/// A launch exactly as `new(cc)` does it, reading and saving `file`.
+fn launch_with(file: &StateFile) -> StokesFoamApp {
+    StokesFoamApp::from_state_file(Some(file.clone()), Mode::Dark, false, None)
+}
+
+/// A force-stop: `on_exit` never runs (the project lock stays), but writes already handed to the
+/// OS — the project writer's and the state saver's — complete.
+fn force_stop_launch(mut app: StokesFoamApp) {
+    app.writer.flush();
+    if let Some(saver) = &mut app.state_saver {
+        saver.flush();
+    }
+    drop(app);
+}
+
+/// Issue #46 / TOR-08-9pSr1Ek: the state is saved to the real state file on disk as soon as it
+/// changes — opening a project is recorded at once, not at exit — so a crash right after still
+/// leaves the project to recover.
+#[test]
+fn test_state_saved_to_disk_as_soon_as_it_changes() {
+    let (dir, file) = temp_state_file("saved-on-change");
+    let mut app = launch_with(&file);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        file.load::<PersistedState>(),
+        None,
+        "nothing changed, nothing written"
+    );
+
+    open_test_project(&mut app, &dir, "Saved Study");
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+    let saved: PersistedState = file.load().expect("state on disk");
+    assert_eq!(saved.last_project_name.as_deref(), Some("Saved Study"));
+    assert_eq!(saved.last_project_dir.as_deref(), Some(dir.as_path()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-01-vMMxqON / TOR-08-9pSr1Ek (issue #46), end to end against real Win32 windows and the
+/// real state file on disk: the app tracks a real window the user moved and then maximized and
+/// saves it; after a force-stop, `StokesFoamApp::from_state_file` (the whole body of `new(cc)`
+/// apart from the instance guard) reads it back, and the first frame with a fresh real window
+/// restores it — maximized, and un-maximizing returns to the moved-to rectangle. Frames that run
+/// before the real window exists record nothing, so the default creation rectangle never
+/// overwrites the saved one. The force-stopped project is offered for recovery.
 #[cfg(windows)]
 #[test]
-fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_eframe_storage() {
+fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_the_state_file() {
     use crate::window_placement::test_window::TestWindow;
-    let dir = unique_dir("storage-path");
+    let (dir, file) = temp_state_file("storage-path");
     let name = "Storage Study";
-    let mut app = test_app();
+    let mut app = launch_with(&file);
     open_test_project(&mut app, &dir, name);
     app.active_tab = 2;
 
@@ -171,16 +187,11 @@ fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_eframe_storage() {
     frame(&ctx, &mut app, vec![]);
     let tracked = app.window.expect("live placement tracked");
     assert!(tracked.maximized);
-
-    // The periodic save eframe runs, then a force-stop (`on_exit` never runs).
-    let mut storage = MemoryStorage::default();
-    eframe::App::save(&mut app, &mut storage);
-    app.writer.flush();
-    drop(app);
+    force_stop_launch(app);
     drop(first);
 
-    // Relaunch through the storage path `new(cc)` uses.
-    let mut app = StokesFoamApp::from_storage(Some(&storage), Mode::Dark, false, None);
+    // Relaunch from the file on disk.
+    let mut app = launch_with(&file);
     assert_eq!(app.active_tab, 2);
     assert!(
         app.geometry.recover_dialog_open,
@@ -214,35 +225,38 @@ fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_eframe_storage() {
         app.window.map(|w| (w.normal, w.maximized)),
         Some((tracked.normal, false))
     );
+    drop(app);
     drop(second);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// TOR-08-9pSr1Ek (issue #46): while the Recover Project? prompt is waiting, no project is open —
-/// but the periodic save must still record the project awaiting recovery. Otherwise a second
-/// crash (or force-stop) before the user answers erases the only record of it, and the next
-/// launch offers nothing to recover.
+/// but a save in that time (here, triggered by switching tab) must still record the project
+/// awaiting recovery. Otherwise a second crash before the user answers erases the only record of
+/// it, and the next launch offers nothing to recover.
 #[test]
 fn test_tor_08_9psr1ek_pending_recovery_survives_a_second_crash() {
-    let dir = unique_dir("second-crash");
+    let (dir, file) = temp_state_file("second-crash");
     let name = "Second Crash Study";
     let persisted = force_stopped_mid_edit(&dir, name, 0);
-    let mut storage = MemoryStorage::default();
-    eframe::Storage::set_string(
-        &mut storage,
-        STORAGE_KEY,
-        serde_json::to_string(&persisted).unwrap(),
+    file.write(&serde_json::to_vec(&persisted).unwrap())
+        .unwrap();
+
+    // Relaunch: the prompt is waiting; the state changes and is saved; a second force-stop.
+    let mut app = launch_with(&file);
+    assert!(app.geometry.recover_dialog_open);
+    app.active_tab = 1;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+    assert_eq!(
+        file.load::<PersistedState>().unwrap().active_tab,
+        1,
+        "saved"
     );
 
-    // Relaunch: the prompt is waiting; eframe's periodic save runs; then a second force-stop.
-    let mut app = StokesFoamApp::from_storage(Some(&storage), Mode::Dark, false, None);
-    assert!(app.geometry.recover_dialog_open);
-    eframe::App::save(&mut app, &mut storage);
-    app.writer.flush();
-    drop(app);
-
     // The third launch still offers to recover the same project.
-    let app = StokesFoamApp::from_storage(Some(&storage), Mode::Dark, false, None);
+    let app = launch_with(&file);
     assert!(
         app.geometry.recover_dialog_open,
         "Recover Project? prompt offered again"
@@ -252,19 +266,38 @@ fn test_tor_08_9psr1ek_pending_recovery_survives_a_second_crash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Nothing stored (first launch, or `cc.storage` is `None`): the defaults, no prompt.
+/// Issue #46 review: a state file damaged on disk (truncated or garbage) does not lose the
+/// crash record — the backup copy still offers recovery. With no usable copy at all, or no
+/// state file, the app starts with defaults and no prompt.
 #[test]
-fn test_empty_storage_launches_with_defaults() {
-    let app = StokesFoamApp::from_storage(None, Mode::Dark, false, None);
+fn test_damaged_state_file_still_offers_recovery() {
+    let (dir, file) = temp_state_file("damaged");
+    let name = "Damaged Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    file.write(&serde_json::to_vec(&persisted).unwrap())
+        .unwrap();
+    for damage in [&b""[..], &b"{\"window\":nu"[..]] {
+        std::fs::write(file.path(), damage).unwrap();
+        let app = launch_with(&file);
+        assert!(
+            app.geometry.recover_dialog_open,
+            "{damage:?}: recovery offered"
+        );
+        assert_eq!(app.pending_recovery, Some((dir.clone(), name.to_string())));
+        drop(app);
+    }
+
+    std::fs::write(file.backup_path(), b"also damaged").unwrap();
+    let app = launch_with(&file);
     assert_eq!(app.active_tab, 0);
     assert!(!app.geometry.recover_dialog_open);
-    let unreadable = {
-        let mut s = MemoryStorage::default();
-        eframe::Storage::set_string(&mut s, STORAGE_KEY, "not json".into());
-        s
-    };
-    let app = StokesFoamApp::from_storage(Some(&unreadable), Mode::Dark, false, None);
+    drop(app);
+
+    let app = StokesFoamApp::from_state_file(None, Mode::Dark, false, None);
+    assert_eq!(app.active_tab, 0);
     assert!(!app.geometry.recover_dialog_open);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// TOR-01-pjmjYL8: the native menu bar has the five standard menus, and Edit carries the
@@ -1253,9 +1286,9 @@ fn test_file_quit_closes_through_the_clean_exit_path() {
         drop(native);
     }
 
-    let dir = unique_dir("quit");
+    let (dir, file) = temp_state_file("quit");
     let name = "Quit Study";
-    let mut app = test_app();
+    let mut app = launch_with(&file);
     open_test_project(&mut app, &dir, name);
     let path = project_path(&dir, name);
     assert!(
@@ -1282,27 +1315,23 @@ fn test_file_quit_closes_through_the_clean_exit_path() {
         "Quit never waits for a frame"
     );
 
-    // What eframe runs when it receives WM_CLOSE, for Close and Quit alike.
-    #[derive(Default)]
-    struct Saved(Option<String>);
-    impl eframe::Storage for Saved {
-        fn get_string(&self, _key: &str) -> Option<String> {
-            self.0.clone()
-        }
-        fn set_string(&mut self, _key: &str, value: String) {
-            self.0 = Some(value);
-        }
-        fn flush(&mut self) {}
-    }
-    let mut saved = Saved::default();
-    eframe::App::save(&mut app, &mut saved);
+    // What eframe runs when it receives WM_CLOSE, for Close and Quit alike: `on_exit`, which
+    // flushes the state file to disk and releases the project lock.
     eframe::App::on_exit(&mut app, None);
-    let state: PersistedState = serde_json::from_str(saved.0.as_deref().unwrap()).unwrap();
+    let state: PersistedState = file.load().expect("state saved on disk");
     assert_eq!(state.last_project_name.as_deref(), Some(name));
     assert!(
         !project_store::lock::was_unclean_shutdown(&path),
         "a clean exit releases the project lock"
     );
+    drop(app);
+
+    // Issue #50 review: Quit → relaunch restores the state — the same project reopens, with no
+    // Recover Project? prompt (it was a clean exit).
+    let app = launch_with(&file);
+    assert!(!app.geometry.recover_dialog_open, "clean exit: no recovery");
+    assert_eq!(app.open_project_name.as_deref(), Some(name));
+    assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

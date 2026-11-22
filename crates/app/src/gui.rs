@@ -22,6 +22,7 @@ use crate::screens::run_monitoring::{
     RunMonitoring, RunMonitoringEvent, ScreenState as RunScreenState,
 };
 use crate::single_instance;
+use crate::state_file::{StateFile, StateSaver};
 use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::ErrorBanner;
@@ -300,9 +301,10 @@ const WORKFLOW_TABS: [&str; 6] = [
     "History & Trust",
 ];
 
-/// Persisted across relaunches via `eframe`'s storage (TOR-01-vMMxqON): window size, position,
-/// maximized state, and the active workflow tab.
-#[derive(Serialize, Deserialize, Default, Clone)]
+/// Persisted across relaunches in the app's own crash-safe state file (`state_file`,
+/// TOR-01-vMMxqON): window size, position, maximized state, the active workflow tab, and the
+/// last project.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 struct PersistedState {
     /// The window's normal rectangle and maximized state, as Windows reports them.
     window: Option<window_placement::Placement>,
@@ -313,31 +315,8 @@ struct PersistedState {
     last_project_name: Option<String>,
 }
 
-const STORAGE_KEY: &str = "stokesfoam-window-state";
-
-/// The `eframe` app id: names the per-user folder (`%APPDATA%\stokesfoam\data\app.ron` on
-/// Windows) that `eframe`'s `persistence` feature keeps `PersistedState` in.
+/// The `eframe` app name.
 const APP_ID: &str = "stokesfoam";
-
-/// TOR-08-9pSr1Ek: how often `eframe` calls `save()` while the app runs (it also saves on a clean
-/// exit). A crash or force-stop leaves the project opened at most this long ago recorded, so the
-/// next launch can offer to recover it. `eframe`'s file storage writes only when the state
-/// changed, so a short interval costs nothing while the window is idle.
-const STATE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Reads what the previous run saved. Nothing saved, or unreadable, launches with defaults.
-fn persisted_from_storage(storage: Option<&dyn eframe::Storage>) -> PersistedState {
-    storage
-        .and_then(|s| s.get_string(STORAGE_KEY))
-        .and_then(|s| match serde_json::from_str(&s) {
-            Ok(state) => Some(state),
-            Err(err) => {
-                tracing::warn!("ignoring unreadable saved window state: {err}");
-                None
-            }
-        })
-        .unwrap_or_default()
-}
 
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
@@ -404,6 +383,10 @@ struct StokesFoamApp {
     /// Set once from `PersistedState` on startup; applied to the real window on the first
     /// frame, then cleared.
     pending_restore: Option<PersistedState>,
+    /// Saves the state to the state file (`None` in most tests: nothing is saved).
+    state_saver: Option<StateSaver>,
+    /// The state last handed to `state_saver` — nothing is re-saved until it changes.
+    last_saved_state: Option<PersistedState>,
     /// Makes the backend each solver run is driven through — the real WSL2 bridge; tests
     /// substitute the stub backend here and drive the very same screen code.
     solver_backend: SolverBackendFactory,
@@ -504,28 +487,50 @@ impl StokesFoamApp {
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
-        Self::from_storage(
-            cc.storage,
+        Self::from_state_file(
+            StateFile::in_app_data(),
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
         )
     }
 
-    /// Everything `new` does with `eframe`'s storage: reads the state the previous run saved
-    /// (TOR-01-vMMxqON, TOR-08-9pSr1Ek) and builds the app from it.
-    fn from_storage(
-        storage: Option<&dyn eframe::Storage>,
+    /// Everything `new` does with the state file: reads the state the previous run saved
+    /// (TOR-01-vMMxqON, TOR-08-9pSr1Ek), builds the app from it, and saves every later change
+    /// back to the same file. `None`: nothing is restored or saved.
+    fn from_state_file(
+        file: Option<StateFile>,
         mode: Mode,
         reduced_motion: bool,
         instance_guard: Option<single_instance::InstanceGuard>,
     ) -> Self {
-        Self::from_persisted(
-            persisted_from_storage(storage),
-            mode,
-            reduced_motion,
-            instance_guard,
-        )
+        let persisted: PersistedState = file.as_ref().and_then(|f| f.load()).unwrap_or_default();
+        let mut app = Self::from_persisted(persisted, mode, reduced_motion, instance_guard);
+        app.state_saver = file.and_then(|f| match StateSaver::new(f) {
+            Ok(saver) => Some(saver),
+            Err(err) => {
+                tracing::warn!("could not start the state saver ({err}); state will not be saved");
+                None
+            }
+        });
+        app
+    }
+
+    /// TOR-01-vMMxqON / TOR-08-9pSr1Ek: queues the state for saving whenever it changes — the
+    /// project just opened, the window just moved — so a crash a moment later still leaves it
+    /// recorded. The write itself happens off the UI thread.
+    fn save_state_if_changed(&mut self) {
+        let state = self.persisted_state();
+        if self.last_saved_state.as_ref() == Some(&state) {
+            return;
+        }
+        if let Some(saver) = &self.state_saver {
+            match serde_json::to_vec_pretty(&state) {
+                Ok(bytes) => saver.save(bytes),
+                Err(err) => tracing::warn!("could not encode the app state ({err})"),
+            }
+        }
+        self.last_saved_state = Some(state);
     }
 
     /// Builds the app exactly as a launch does from the state the previous run persisted —
@@ -592,6 +597,8 @@ impl StokesFoamApp {
             window: persisted.window,
             hwnd: None,
             pending_restore: None,
+            state_saver: None,
+            last_saved_state: Some(persisted.clone()),
             solver_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             mesh_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             project_cores: crate::widgets::core_count::CoreCountField::detect(),
@@ -1287,6 +1294,10 @@ impl StokesFoamApp {
                     }
                 });
         }
+
+        // Last, so everything this frame changed (a project opened or recovered, the window
+        // moved) is what gets saved.
+        self.save_state_if_changed();
     }
 }
 
@@ -1436,29 +1447,15 @@ impl eframe::App for StokesFoamApp {
         self.history_trust.convergence.filter_modal_input(raw_input);
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // TOR-01-vMMxqON: persist the live values `update()` tracked from the real viewport
-        // each frame — not placeholders.
-        if let Ok(json) = serde_json::to_string(&self.persisted_state()) {
-            storage.set_string(STORAGE_KEY, json);
-        }
-    }
-
-    /// TOR-08-9pSr1Ek: saved periodically, not only on a clean exit (see `STATE_SAVE_INTERVAL`).
-    fn auto_save_interval(&self) -> std::time::Duration {
-        STATE_SAVE_INTERVAL
-    }
-
-    /// Only `PersistedState` is kept; egui's own widget memory is not needed across launches.
-    fn persist_egui_memory(&self) -> bool {
-        false
-    }
-
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
-    /// every queued save is finished first, then the lock file is removed: exactly what lets
-    /// the *next* launch tell a clean exit apart from an unclean one.
+    /// every queued save (project and app state) is finished first, then the lock file is
+    /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         self.writer.flush();
+        self.save_state_if_changed();
+        if let Some(saver) = &mut self.state_saver {
+            saver.flush();
+        }
         if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
             project_store::lock::release_lock(&project_file_path(dir, name));
         }
@@ -2110,14 +2107,13 @@ impl StokesFoamApp {
 }
 
 /// The main window's options. TOR-01-vMMxqON: the window state is restored by
-/// `sync_window_placement` from `PersistedState` alone (with off-screen clamping), so
-/// `eframe`'s own window persistence is off — two restorers would fight over the geometry.
+/// `sync_window_placement` from `PersistedState` alone (with off-screen clamping); eframe is
+/// built without its `persistence` feature, so it never saves or restores anything itself.
 fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
             .with_title("StokesFOAM"),
-        persist_window: false,
         ..Default::default()
     }
 }
