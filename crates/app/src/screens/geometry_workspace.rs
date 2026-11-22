@@ -1226,7 +1226,9 @@ impl GeometryWorkspace {
         let transform = PreviewTransform::fit(mesh, response.rect.shrink(8.0));
         let stroke =
             egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.fg_stroke.color);
-        let selected_color = ui.visuals().selection.bg_fill;
+        // The accent (`selection.stroke`), not `selection.bg_fill`: since issue #47 that fill is
+        // a subtle tint that would vanish against the viewport canvas.
+        let selected_color = ui.visuals().selection.stroke.color;
 
         if mesh.triangles.len() <= PREVIEW_EDGE_LIMIT {
             for (i, tri) in mesh.triangles.iter().enumerate() {
