@@ -150,31 +150,12 @@ impl MenuRouter {
     }
 }
 
-/// Asks `hwnd` to close, as File > Close (muda's predefined Close Window) does.
-///
-/// eframe 0.28 finishes a close in its next frame and skips frames while the window is
-/// minimized, so a close sent to a minimized window would wait until the user restores it. A
-/// minimized window is therefore first restored without activating it (no focus steal), so
-/// the close completes at once.
+/// Asks `hwnd` to close, as File > Close (muda's predefined Close Window) does. A minimized
+/// window is handled by the close hook every close goes through
+/// (`window_close::restore_minimized_on_close`, issue #66).
 #[cfg(windows)]
 fn post_close_message(hwnd: isize) {
-    const WM_CLOSE: u32 = 0x0010;
-    const SW_SHOWNOACTIVATE: i32 = 4;
-    #[link(name = "user32")]
-    extern "system" {
-        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
-        fn IsIconic(hwnd: isize) -> i32;
-        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-    }
-    // SAFETY: plain value arguments; calls on a window that is already gone just fail.
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 {
-            tracing::warn!("could not ask the window to close");
-        }
-    }
+    crate::window_close::post_close(hwnd);
 }
 
 fn build_native_menu_unlocked() -> NativeMenu {
@@ -689,6 +670,8 @@ impl StokesFoamApp {
                 // every user resize from now on.
                 crate::window_min_size::enforce_min_client(hwnd, MIN_WINDOW_SIZE);
                 crate::window_min_size::grow_to_min_client(hwnd, MIN_WINDOW_SIZE);
+                // Issue #66: taskbar Close / Alt+F4 / any WM_CLOSE works while minimized.
+                crate::window_close::restore_minimized_on_close(hwnd);
                 let router = self.menu_router(ctx, Box::new(move || post_close_message(hwnd)));
                 muda::MenuEvent::set_event_handler(Some(move |event| router.route(event)));
                 self.wake_on_write_failure(ctx);

@@ -77,21 +77,29 @@ pub fn read(hwnd: isize) -> Option<Placement> {
 
 /// Whether a window ended up where `apply` put it: the intended normal rectangle and show
 /// state, and — when maximized — a real window rectangle (`window_rect`, screen coordinates)
-/// covering the work area of its display (`work_area`). A DPI change while the window moves onto
-/// another display can leave any of these stale, e.g. a maximized window sized for the old
-/// display's scale.
+/// that covers the work area of its display (`work_area`) yet lies within `max_bounds`, the
+/// display's full rectangle grown by the window frame (a maximized window's frame hangs just
+/// off the display). A DPI change while the window moves onto another display can leave any of
+/// these stale — a maximized window sized for the old display's scale is too small or too large.
 pub fn settled(
     intended_normal: [i32; 4],
     maximized: bool,
     actual: Placement,
     window_rect: [i32; 4],
     work_area: [i32; 4],
+    max_bounds: [i32; 4],
 ) -> bool {
     let covers = window_rect[0] <= work_area[0]
         && window_rect[1] <= work_area[1]
         && window_rect[2] >= work_area[2]
         && window_rect[3] >= work_area[3];
-    actual.normal == intended_normal && actual.maximized == maximized && (!maximized || covers)
+    let within = window_rect[0] >= max_bounds[0]
+        && window_rect[1] >= max_bounds[1]
+        && window_rect[2] <= max_bounds[2]
+        && window_rect[3] <= max_bounds[3];
+    actual.normal == intended_normal
+        && actual.maximized == maximized
+        && (!maximized || (covers && within))
 }
 
 /// The outer (frame, caption and menu bar included) size, in the window's own current physical
@@ -201,6 +209,7 @@ mod win32 {
         fn GetMenu(hwnd: isize) -> isize;
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
         fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
         fn AdjustWindowRectExForDpi(
             rect: *mut Rect,
             style: u32,
@@ -277,6 +286,11 @@ mod win32 {
 
     /// The work area (screen coordinates) of `monitor`, if Windows reports it.
     fn work_area(monitor: isize) -> Option<[i32; 4]> {
+        monitor_rects(monitor).map(|(_, work)| work)
+    }
+
+    /// `monitor`'s full rectangle and its work area (screen coordinates).
+    fn monitor_rects(monitor: isize) -> Option<([i32; 4], [i32; 4])> {
         let mut info = MonitorInfo {
             size: std::mem::size_of::<MonitorInfo>() as u32,
             ..Default::default()
@@ -285,7 +299,23 @@ mod win32 {
         if monitor == 0 || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
             return None;
         }
-        Some(to_array(info.work))
+        Some((to_array(info.monitor), to_array(info.work)))
+    }
+
+    /// How far a maximized window's frame may hang off the display at `dpi`: the sizing frame
+    /// plus the padded border, horizontally and vertically.
+    fn maximized_frame(dpi: u32) -> (i32, i32) {
+        const SM_CXSIZEFRAME: i32 = 32;
+        const SM_CYSIZEFRAME: i32 = 33;
+        const SM_CXPADDEDBORDER: i32 = 92;
+        // SAFETY: plain value arguments.
+        unsafe {
+            let padded = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            (
+                GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padded,
+                GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padded,
+            )
+        }
     }
 
     fn to_array(r: Rect) -> [i32; 4] {
@@ -421,10 +451,25 @@ mod win32 {
                 MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
             )
         };
-        let Some(work) = work_area(monitor) else {
+        let Some((full, work)) = monitor_rects(monitor) else {
             return false;
         };
-        got_rect && settled(intended_normal, maximized, actual, to_array(window), work)
+        // SAFETY: plain value argument.
+        let dpi = match unsafe { GetDpiForWindow(hwnd) } {
+            0 => BASE_DPI,
+            dpi => dpi,
+        };
+        let (fx, fy) = maximized_frame(dpi);
+        let max_bounds = [full[0] - fx, full[1] - fy, full[2] + fx, full[3] + fy];
+        got_rect
+            && settled(
+                intended_normal,
+                maximized,
+                actual,
+                to_array(window),
+                work,
+                max_bounds,
+            )
     }
 
     /// `monitor_dpi` of the display nearest `placement_rect` (placement coordinates).
@@ -695,19 +740,28 @@ mod tests {
     fn test_settled_detects_stale_window_state() {
         let normal = [100, 100, 900, 700];
         let work = [0, 0, 1920, 1040];
+        // The display is 1920 x 1080; the frame hangs off it by up to 8 px.
+        let bounds = [-8, -8, 1928, 1088];
         let maximized_rect = [-8, -8, 1928, 1048];
         let actual = |maximized| Placement {
             normal,
             maximized,
             dpi: 96,
         };
-        assert!(settled(normal, true, actual(true), maximized_rect, work));
+        let check = |intended_max, placement, rect| {
+            settled(normal, intended_max, placement, rect, work, bounds)
+        };
+        assert!(check(true, actual(true), maximized_rect));
         assert!(
-            !settled(normal, true, actual(true), [0, 0, 960, 520], work),
-            "maximized but sized for the old scale"
+            !check(true, actual(true), [0, 0, 960, 520]),
+            "maximized but too small (sized for a lower scale or smaller display)"
         );
         assert!(
-            !settled(normal, true, actual(false), maximized_rect, work),
+            !check(true, actual(true), [-16, -16, 3856, 2096]),
+            "maximized but too large (sized for a higher scale or larger display)"
+        );
+        assert!(
+            !check(true, actual(false), maximized_rect),
             "show state lost"
         );
         let moved = Placement {
@@ -715,11 +769,11 @@ mod tests {
             ..actual(false)
         };
         assert!(
-            !settled(normal, false, moved, [0, 0, 800, 600], work),
+            !check(false, moved, [0, 0, 800, 600]),
             "normal rect rescaled"
         );
         assert!(
-            settled(normal, false, actual(false), normal, work),
+            check(false, actual(false), normal),
             "a normal window's real rectangle is its normal rectangle"
         );
     }
@@ -750,6 +804,37 @@ mod tests {
         assert!(
             win32::is_settled(window.hwnd, inside, true),
             "apply restores it: maximized over the work area, normal rectangle intact"
+        );
+    }
+
+    /// Issue #65 review: the other way round — a maximized window that has gone stale *too
+    /// large* (as when sized for a higher scale or a larger display) is detected and corrected.
+    #[cfg(windows)]
+    #[test]
+    fn test_oversized_maximized_window_is_detected_and_corrected() {
+        let window = test_window::TestWindow::new();
+        let (_, inside) = test_rect();
+        let wanted = Placement {
+            normal: inside,
+            maximized: true,
+            dpi: 0,
+        };
+        assert!(apply(window.hwnd, wanted, NO_MINIMUM));
+        assert!(win32::is_settled(window.hwnd, inside, true));
+
+        // Twice the display in each direction, well past its frame.
+        let a = win32::primary_work_area();
+        let (w, h) = (a[2] - a[0], a[3] - a[1]);
+        window.set_rect([a[0] - w / 2, a[1] - h / 2, a[2] + w / 2, a[3] + h / 2]);
+        assert!(
+            !win32::is_settled(window.hwnd, inside, true),
+            "an oversized maximized rectangle is noticed"
+        );
+
+        assert!(apply(window.hwnd, wanted, NO_MINIMUM));
+        assert!(
+            win32::is_settled(window.hwnd, inside, true),
+            "apply restores it: maximized within the display, normal rectangle intact"
         );
     }
 
@@ -922,7 +1007,7 @@ pub(crate) mod test_window {
     const WS_EX_INVISIBLE_TEST: u32 = 0x0008_0000 | 0x0000_0080 | 0x0800_0000;
     const LWA_ALPHA: u32 = 0x0000_0002;
     const SW_HIDE: i32 = 0;
-    const SW_SHOWMINIMIZED: i32 = 2;
+    const SW_MINIMIZE: i32 = 6;
     const SW_SHOWMAXIMIZED: i32 = 3;
     const SW_RESTORE: i32 = 9;
     const SWP_NOZORDER_NOACTIVATE: u32 = 0x0004 | 0x0010;
@@ -972,10 +1057,12 @@ pub(crate) mod test_window {
             Self { hwnd }
         }
 
-        /// Minimizes the window, as the title bar's Minimize button does.
+        /// Minimizes the window, as the title bar's Minimize button does (SC_MINIMIZE →
+        /// SW_MINIMIZE: the window is deactivated and the next one activated — unlike
+        /// SW_SHOWMINIMIZED, which would leave the minimized window active).
         pub(crate) fn minimize(&self) {
             // SAFETY: `hwnd` is a live window owned by this test.
-            unsafe { ShowWindow(self.hwnd, SW_SHOWMINIMIZED) };
+            unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
         }
 
         /// Moves and resizes the window, as a user dragging its frame does.
