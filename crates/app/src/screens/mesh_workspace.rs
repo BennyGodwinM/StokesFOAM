@@ -427,16 +427,19 @@ impl MeshWorkspace {
             ),
             FailureCause::OpenFoamMissing => ErrorBanner::new(
                 format!(
-                    "Mesh generation failed: {program} could not start because the OpenFOAM \n                     installation {named} is missing."
+                    "Mesh generation failed: {program} could not start because the OpenFOAM \
+                     installation {named} is missing."
                 ),
                 "Open Settings > OpenFOAM to choose another installation, then click Re-mesh.",
                 VIEW_LOG_LABEL,
             ),
             FailureCause::ProgramMissing => ErrorBanner::new(
                 format!(
-                    "Mesh generation failed: {program} was not found in the OpenFOAM \n                     installation {named}."
+                    "Mesh generation failed: {program} was not found in the OpenFOAM \
+                     installation {named}."
                 ),
-                "Reinstall that installation in full, or open Settings > OpenFOAM to choose \n                 another, then click Re-mesh.",
+                "Reinstall that installation in full, or open Settings > OpenFOAM to choose \
+                 another, then click Re-mesh.",
                 VIEW_LOG_LABEL,
             ),
             FailureCause::DistributionUnreachable { distribution } => ErrorBanner::new(
@@ -2334,6 +2337,36 @@ pub(crate) mod tests {
             "Check the project folder is writable, then click Override and Solve again."
         );
         let _ = std::fs::remove_dir_all(&ws.case_dir);
+    }
+
+    /// Issue #48 point 3 (TOR-01-zunCHHB): a mesh stage the bridge wrapper refused names the real
+    /// cause, the chosen installation, and the next action — as exact single-line sentences.
+    #[test]
+    fn test_missing_installation_mesh_banners_exact_text() {
+        let eleven = OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            wsl2_bridge::OpenFoamVersion::V11,
+        );
+        let outcome = |cause| MeshRunOutcome {
+            stage_failed: Some(MeshStage::BlockMesh),
+            failure_cause: Some(cause),
+            ..MeshRunOutcome::default()
+        };
+        assert_eq!(
+            MeshWorkspace::failure_banner(&outcome(FailureCause::OpenFoamMissing), Some(&eleven))
+                .display_text(),
+            "Mesh generation failed: blockMesh could not start because the OpenFOAM installation \
+             'Ubuntu:11' at /opt/openfoam11 is missing. Open Settings > OpenFOAM to choose another \
+             installation, then click Re-mesh."
+        );
+        assert_eq!(
+            MeshWorkspace::failure_banner(&outcome(FailureCause::ProgramMissing), Some(&eleven))
+                .display_text(),
+            "Mesh generation failed: blockMesh was not found in the OpenFOAM installation \
+             'Ubuntu:11' at /opt/openfoam11. Reinstall that installation in full, or open Settings \
+             > OpenFOAM to choose another, then click Re-mesh."
+        );
     }
 
     // ---- earlier behavior, kept -----------------------------------------------------------

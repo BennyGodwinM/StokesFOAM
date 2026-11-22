@@ -142,30 +142,38 @@ pub const NO_BASHRC_MARKER: &str = "NOBASHRC";
 
 /// `wsl.exe` arguments that run `DETECT_SCRIPT` in `distribution`.
 pub fn detect_argv(distribution: &str) -> Vec<String> {
-    vec![
+    probe_argv(distribution, DETECT_SCRIPT, None)
+}
+
+/// Runs a probe script under `bash` when the distribution has it, through a fixed `sh` wrapper
+/// that prints `NO_BASH_MARKER` instead when it does not (docker-desktop and similar utility
+/// distributions) — so such a distribution is skipped, not shown as an error. The script, its
+/// `$0` and the folder are positional parameters of the wrapper, never part of its text.
+pub const SHELL_WRAPPER: &str = r#"__sf_s="$1"; shift; if command -v bash >/dev/null 2>&1; then exec bash -c "$__sf_s" "$@"; else printf '%s\n' __SF_NO_BASH__; fi"#;
+
+/// What `SHELL_WRAPPER` prints for a distribution without `bash`.
+pub const NO_BASH_MARKER: &str = "__SF_NO_BASH__";
+
+fn probe_argv(distribution: &str, script: &str, folder: Option<&str>) -> Vec<String> {
+    let mut argv = vec![
         "-d".to_string(),
         distribution.to_string(),
         "--exec".to_string(),
-        "bash".to_string(),
+        "sh".to_string(),
         "-c".to_string(),
-        DETECT_SCRIPT.to_string(),
+        SHELL_WRAPPER.to_string(),
+        "stokesfoam-shell".to_string(),
+        script.to_string(),
         PROBE_SCRIPT_NAME.to_string(),
-    ]
+    ];
+    argv.extend(folder.map(str::to_string));
+    argv
 }
 
 /// `wsl.exe` arguments that run `FOLDER_PROBE_SCRIPT` on `folder` in `distribution` — the
 /// folder is its own argument after the fixed script.
 pub fn folder_probe_argv(distribution: &str, folder: &str) -> Vec<String> {
-    vec![
-        "-d".to_string(),
-        distribution.to_string(),
-        "--exec".to_string(),
-        "bash".to_string(),
-        "-c".to_string(),
-        FOLDER_PROBE_SCRIPT.to_string(),
-        PROBE_SCRIPT_NAME.to_string(),
-        folder.to_string(),
-    ]
+    probe_argv(distribution, FOLDER_PROBE_SCRIPT, Some(folder))
 }
 
 /// One `<version>\t<folder>` line a probe printed.
@@ -253,12 +261,16 @@ pub enum ProbeError {
     WslMissing,
     /// `wsl.exe` or the probe failed; the text says why.
     Failed(String),
+    /// The distribution has no `bash` (docker-desktop and similar utility distributions): it
+    /// cannot hold an OpenFOAM installation and is not listed.
+    NoShell,
 }
 
 impl std::fmt::Display for ProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProbeError::WslMissing => write!(f, "WSL is not installed on this computer"),
+            ProbeError::NoShell => write!(f, "the distribution has no bash shell"),
             ProbeError::Failed(message) => write!(f, "{message}"),
         }
     }
@@ -325,6 +337,12 @@ fn failure_text(output: &std::process::Output) -> String {
     }
 }
 
+fn has_no_bash_marker(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .any(|l| l.trim() == NO_BASH_MARKER)
+}
+
 impl InstallationProbe for WslProbe {
     fn distributions(&self) -> Result<Vec<String>, ProbeError> {
         let output = run_wsl(&["--list".to_string(), "--verbose".to_string()])?;
@@ -345,6 +363,9 @@ impl InstallationProbe for WslProbe {
         if !output.status.success() {
             return Err(ProbeError::Failed(failure_text(&output)));
         }
+        if has_no_bash_marker(&output.stdout) {
+            return Err(ProbeError::NoShell);
+        }
         Ok(parse_probe_output(&String::from_utf8_lossy(&output.stdout)))
     }
 
@@ -352,6 +373,9 @@ impl InstallationProbe for WslProbe {
         let output = run_wsl(&folder_probe_argv(distribution, folder))?;
         if !output.status.success() {
             return Err(ProbeError::Failed(failure_text(&output)));
+        }
+        if has_no_bash_marker(&output.stdout) {
+            return Err(ProbeError::NoShell);
         }
         let text = String::from_utf8_lossy(&output.stdout);
         if text.lines().any(|l| l.trim() == NO_BASHRC_MARKER) {
@@ -399,22 +423,27 @@ pub fn detect_all(probe: &dyn InstallationProbe) -> Result<Detection, ProbeError
         let handles: Vec<_> = names
             .iter()
             .map(|name| {
-                scope.spawn(move || DistributionResult {
-                    name: name.clone(),
-                    installations: probe
-                        .detect(name)
-                        .map(|found| found.iter().filter_map(|f| f.supported(name)).collect())
-                        .map_err(|e| e.to_string()),
+                scope.spawn(move || match probe.detect(name) {
+                    // No bash: a utility distribution, not a place for OpenFOAM — not listed.
+                    Err(ProbeError::NoShell) => None,
+                    result => Some(DistributionResult {
+                        name: name.clone(),
+                        installations: result
+                            .map(|found| found.iter().filter_map(|f| f.supported(name)).collect())
+                            .map_err(|e| e.to_string()),
+                    }),
                 })
             })
             .collect();
         handles
             .into_iter()
             .zip(names.iter())
-            .map(|(h, name)| {
-                h.join().unwrap_or_else(|_| DistributionResult {
-                    name: name.clone(),
-                    installations: Err("the check stopped unexpectedly".to_string()),
+            .filter_map(|(h, name)| {
+                h.join().unwrap_or_else(|_| {
+                    Some(DistributionResult {
+                        name: name.clone(),
+                        installations: Err("the check stopped unexpectedly".to_string()),
+                    })
                 })
             })
             .collect()
@@ -422,6 +451,22 @@ pub fn detect_all(probe: &dyn InstallationProbe) -> Result<Detection, ProbeError
     Ok(Detection {
         distributions: results,
     })
+}
+
+/// WSL shows a Linux name's characters that Windows forbids in file names — the control
+/// characters and `" * : < > ? \ |` — as U+F000 plus the character (verified on
+/// `\\wsl.localhost`). Only those are mapped back; every other character is the name's own.
+fn wsl_name_char(c: char) -> char {
+    let Some(original) = (c as u32).checked_sub(0xF000).and_then(char::from_u32) else {
+        return c;
+    };
+    let mapped = (0x01..=0x1F).contains(&(original as u32))
+        || matches!(original, '"' | '*' | ':' | '<' | '>' | '?' | '\\' | '|');
+    if mapped {
+        original
+    } else {
+        c
+    }
 }
 
 /// Why a folder chosen with "Browse…" is not inside a WSL2 distribution (TOR-04-ADOwizv).
@@ -451,10 +496,7 @@ pub fn wsl_unc_to_distro_path(folder: &std::path::Path) -> Result<(String, Strin
     let mut linux = String::new();
     for part in parts.filter(|p| !p.is_empty()) {
         linux.push('/');
-        linux.extend(part.chars().map(|c| match c as u32 {
-            0xF001..=0xF07F => char::from_u32(c as u32 - 0xF000).unwrap_or(c),
-            _ => c,
-        }));
+        linux.extend(part.chars().map(wsl_name_char));
     }
     if linux.is_empty() {
         linux.push('/');
@@ -530,7 +572,9 @@ mod tests {
     fn test_tor_04_jhw5k1v_probe_argv_keeps_paths_out_of_the_script() {
         let hostile = "/tmp/sf-inj/OF$(id>/tmp/stokesfoam-injected)/OpenFOAM-11";
         let argv = folder_probe_argv("Ubuntu", hostile);
-        assert_eq!(argv[5], FOLDER_PROBE_SCRIPT);
+        assert_eq!(argv[5], SHELL_WRAPPER);
+        assert_eq!(argv[7], FOLDER_PROBE_SCRIPT);
+        assert!(!SHELL_WRAPPER.contains("stokesfoam-injected"));
         assert_eq!(argv.last().unwrap(), hostile);
         assert!(!FOLDER_PROBE_SCRIPT.contains("stokesfoam-injected"));
         assert!(FOLDER_PROBE_SCRIPT.starts_with(r#"__sf_d="$1"; set --;"#));
@@ -582,6 +626,24 @@ mod tests {
             wsl_unc_to_distro_path(Path::new(r"\\wsl.localhost\")),
             Err(NotInWsl)
         );
+    }
+
+    /// TOR-04-Vu65wfm: only WSL's own private-use mapping is undone — the Windows-forbidden
+    /// characters and control characters; any other private-use character in a name is kept.
+    #[test]
+    fn test_tor_04_vu65wfm_only_wsl_mapped_characters_are_decoded() {
+        for (shown, linux) in [
+            ('\u{F03E}', '>'),
+            ('\u{F07C}', '|'),
+            ('\u{F05C}', '\\'),
+            ('\u{F022}', '"'),
+            ('\u{F001}', '\u{1}'),
+        ] {
+            assert_eq!(wsl_name_char(shown), linux);
+        }
+        for kept in ['\u{F041}', '\u{F07F}', '\u{F02F}', 'a', '\u{F100}'] {
+            assert_eq!(wsl_name_char(kept), kept, "{:X}", kept as u32);
+        }
     }
 
     #[test]

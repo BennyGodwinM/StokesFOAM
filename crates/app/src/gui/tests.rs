@@ -5488,8 +5488,8 @@ fn test_tor_04_wjejktu_app_start_names_the_missing_installation() {
 /// on the real solver), And S-07 shows "OpenFOAM v2406" in "Ubuntu" as chosen, And the choice
 /// is saved (where headless runs read it).
 #[test]
-fn test_tor_04_buelodv_single_installation_is_used_without_opening_settings() {
-    let (dir, _case_dir, mut app, ctx, _) = s02_app("buelodv", 1);
+fn test_tor_04_bueoldv_single_installation_is_used_without_opening_settings() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("bueoldv", 1);
     let probe =
         FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
     app.openfoam.set_probe(Arc::new(probe));
@@ -5817,8 +5817,7 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
     let mut report = String::new();
     for installation in [v2406(), v11()] {
         let label = installation.version.label();
-        // 2 cores: a 1-core mesh run is `mpirun -np 1 snappyHexMesh -parallel`, which real v2406
-        // refuses (a separate meshing defect, reported apart from this epic).
+        // A parallel (2-core) mesh, as the default core count gives on most machines.
         let (dir, case_dir, mut app, ctx, _) = s02_app(&format!("real-{label}"), 2);
         app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
         app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
@@ -5915,8 +5914,7 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
         copy_case(&case_dir, &hand_dir);
 
         // Run with the chosen installation (S-04 Run, through the real bridge), serially like
-        // the hand run. (A parallel solve right after a parallel mesh trips decomposePar on the
-        // mesh run's leftover processor folders — a separate defect, reported apart.)
+        // the hand run, so the two are the same computation.
         app.run_monitoring.cores.set(1);
         app.mesh.cores.set(1);
         app.active_tab = 3;
