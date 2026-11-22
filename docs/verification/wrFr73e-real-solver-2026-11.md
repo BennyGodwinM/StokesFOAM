@@ -38,8 +38,9 @@ Scratch cases: `target/real-solver/<version>/<test>/` (each keeps its `stokesfoa
 3. **OpenFOAM 11's `reconstructParMesh` is a stub.** It prints "has been superseded … by
    reconstructPar" and exits 0 without reconstructing, so `constant/polyMesh` kept the blockMesh
    background (`domain=53298`, no `wing`) and checkMesh checked an empty box. This is the
-   OpenFOAM 11 side of issue #55. The runner now runs `reconstructPar -constant` when that notice
-   appears.
+   OpenFOAM 11 side of issue #55. The runner now chooses the program from the installation's
+   version (Epic 5VCJdAl's `OpenFoamVersion`): `reconstructPar -constant` on OpenFOAM 11,
+   `reconstructParMesh -constant` on v2406.
 4. **The layer report was empty on v2406.** v2406 prints the layer summary with `target` and
    `mesh` layer columns and a `target mesh [m] [%]` units line. The parser stopped before the
    rows, which is why issue #55's log said "No layer-addition summary in the snappyHexMesh log".

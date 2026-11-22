@@ -32,7 +32,7 @@ None
 | `crates/meshing/src/patch_faces.rs` (new) | `constant/polyMesh/boundary` reader and the "Named patches" check |
 | `crates/meshing/src/cell_level.rs` (new) | `cellLevel` reader for the real-solver measurement |
 | `crates/meshing/src/quality_parser.rs` | `QualityCheck.overridable_blocked`, `.problem`; `NAMED_PATCHES` |
-| `crates/meshing/src/runner.rs` | `decomposePar -force`; `clear_previous_mesh` before blockMesh; the OpenFOAM 11 `reconstructParMesh` → `reconstructPar -constant` fallback |
+| `crates/meshing/src/runner.rs` | `decomposePar -force`; `clear_previous_mesh` before blockMesh; the reconstruct program chosen by the installation's version (`reconstruct_program`); takes the `OpenFoamInstallation` |
 | `crates/meshing/src/layer_coverage.rs` | Parses v2406's `target mesh` layer table |
 | `crates/meshing/src/suggested_fix.rs` | The level bump now applies per surface |
 | `crates/meshing/tests/real_solver_wing_box.rs` (new) | Five `#[ignore]` real-solver tests, each run on v2406 and on 11 |
@@ -88,8 +88,10 @@ None
 - **Legacy projects.** A project file with the old global `surface_level_min/max` loads; the pair
   becomes each surface's user levels on the first sync.
 - **Real-backend runner fixes made here** (each blocked this epic's validation):
-  - OpenFOAM 11's `reconstructParMesh` only prints that it has been superseded, so the runner now
-    runs `reconstructPar -constant`.
+  - OpenFOAM 11's `reconstructParMesh` only prints that it has been superseded. The runner now
+    picks the program from the installation's version (`runner::reconstruct_program`):
+    `reconstructPar -constant` on OpenFOAM 11, `reconstructParMesh -constant` on v2406.
+  - After #78, `run_mesh_sequence` and `begin_mesh` take the chosen `OpenFoamInstallation`.
   - `decomposePar -force` and clearing the previous mesh make re-meshing work on the real
     backend.
 - **Issues filed for bugs found but outside this epic:**
@@ -121,7 +123,7 @@ Implementer's own assessment; `/peak-workflow:wrapup-epic` re-verifies independe
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
-| `cargo test --workspace` (twice) | PASS: 620 passed, 0 failed, both runs (plus 5 ignored real-solver tests) |
+| `cargo test --workspace` (twice) | PASS: 665 passed (after merging #78), 0 failed, both runs (plus 5 ignored real-solver tests) |
 | `cargo build --release` | PASS |
 | `cargo run -- --version` | PASS: `stokesfoam v0.1.0`, exit 0 |
 | Real-solver suite, v2406 and OpenFOAM 11 | PASS: 5/5 on both (see the verification record) |
