@@ -22,9 +22,11 @@ use crate::screens::run_monitoring::{
     RunMonitoring, RunMonitoringEvent, ScreenState as RunScreenState,
 };
 use crate::single_instance;
+use crate::state_file::{StateFile, StateSaver};
 use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::ErrorBanner;
+use crate::window_placement;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -195,13 +197,13 @@ const WORKFLOW_TABS: [&str; 6] = [
     "History & Trust",
 ];
 
-/// Persisted across relaunches via `eframe`'s storage (TOR-01-vMMxqON): window size, position,
-/// maximized state, and the active workflow tab.
-#[derive(Serialize, Deserialize, Default, Clone)]
+/// Persisted across relaunches in the app's own crash-safe state file (`state_file`,
+/// TOR-01-vMMxqON): window size, position, maximized state, the active workflow tab, and the
+/// last project.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 struct PersistedState {
-    window_pos: Option<(f32, f32)>,
-    window_size: Option<(f32, f32)>,
-    maximized: bool,
+    /// The window's normal rectangle and maximized state, as Windows reports them.
+    window: Option<window_placement::Placement>,
     active_tab: usize,
     /// TOR-08-9pSr1Ek / TOR-08-YN7t1Kz: the project directory/name open at last exit —
     /// relaunch reopens it, or (if its lock file is still present) offers to recover it.
@@ -209,7 +211,8 @@ struct PersistedState {
     last_project_name: Option<String>,
 }
 
-const STORAGE_KEY: &str = "stokesfoam-window-state";
+/// The `eframe` app name.
+const APP_ID: &str = "stokesfoam";
 
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
@@ -261,14 +264,18 @@ struct StokesFoamApp {
     native_menu: NativeMenu,
     native_menu_attached: bool,
     dock_state: DockState<String>,
-    /// TOR-01-vMMxqON: the window's live size/position/maximized state, read from
-    /// `egui`'s `ViewportInfo` each frame — `save()` persists these, not placeholders.
-    window_pos: Option<(f32, f32)>,
-    window_size: Option<(f32, f32)>,
-    maximized: bool,
-    /// Set once from `PersistedState` on startup; applied to the real viewport on the first
+    /// TOR-01-vMMxqON: the window's live placement, read from the real window each frame once
+    /// the saved one has been restored — `save()` persists this, not placeholders.
+    window: Option<window_placement::Placement>,
+    /// The real window, once it exists (the first frame); `None` in tests.
+    hwnd: Option<isize>,
+    /// Set once from `PersistedState` on startup; applied to the real window on the first
     /// frame, then cleared.
     pending_restore: Option<PersistedState>,
+    /// Saves the state to the state file (`None` in most tests: nothing is saved).
+    state_saver: Option<StateSaver>,
+    /// The state last handed to `state_saver` — nothing is re-saved until it changes.
+    last_saved_state: Option<PersistedState>,
     /// Makes the backend each solver run is driven through — the real WSL2 bridge; tests
     /// substitute the stub backend here and drive the very same screen code.
     solver_backend: SolverBackendFactory,
@@ -369,18 +376,50 @@ impl StokesFoamApp {
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
-        let persisted: PersistedState = cc
-            .storage
-            .and_then(|s| s.get_string(STORAGE_KEY))
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        Self::from_persisted(
-            persisted,
+        Self::from_state_file(
+            StateFile::in_app_data(),
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
         )
+    }
+
+    /// Everything `new` does with the state file: reads the state the previous run saved
+    /// (TOR-01-vMMxqON, TOR-08-9pSr1Ek), builds the app from it, and saves every later change
+    /// back to the same file. `None`: nothing is restored or saved.
+    fn from_state_file(
+        file: Option<StateFile>,
+        mode: Mode,
+        reduced_motion: bool,
+        instance_guard: Option<single_instance::InstanceGuard>,
+    ) -> Self {
+        let persisted: PersistedState = file.as_ref().and_then(|f| f.load()).unwrap_or_default();
+        let mut app = Self::from_persisted(persisted, mode, reduced_motion, instance_guard);
+        app.state_saver = file.and_then(|f| match StateSaver::new(f) {
+            Ok(saver) => Some(saver),
+            Err(err) => {
+                tracing::warn!("could not start the state saver ({err}); state will not be saved");
+                None
+            }
+        });
+        app
+    }
+
+    /// TOR-01-vMMxqON / TOR-08-9pSr1Ek: queues the state for saving whenever it changes — the
+    /// project just opened, the window just moved — so a crash a moment later still leaves it
+    /// recorded. The write itself happens off the UI thread.
+    fn save_state_if_changed(&mut self) {
+        let state = self.persisted_state();
+        if self.last_saved_state.as_ref() == Some(&state) {
+            return;
+        }
+        if let Some(saver) = &self.state_saver {
+            match serde_json::to_vec_pretty(&state) {
+                Ok(bytes) => saver.save(bytes),
+                Err(err) => tracing::warn!("could not encode the app state ({err})"),
+            }
+        }
+        self.last_saved_state = Some(state);
     }
 
     /// Builds the app exactly as a launch does from the state the previous run persisted —
@@ -440,10 +479,11 @@ impl StokesFoamApp {
             native_menu: build_native_menu(),
             native_menu_attached: false,
             dock_state: default_dock_layout(),
-            window_pos: persisted.window_pos,
-            window_size: persisted.window_size,
-            maximized: persisted.maximized,
+            window: persisted.window,
+            hwnd: None,
             pending_restore: None,
+            state_saver: None,
+            last_saved_state: Some(persisted.clone()),
             solver_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             mesh_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             project_cores: crate::widgets::core_count::CoreCountField::detect(),
@@ -473,33 +513,42 @@ impl StokesFoamApp {
         app
     }
 
-    /// The state `save()` persists.
+    /// The state `save()` persists. TOR-08-9pSr1Ek: while the Recover Project? prompt is
+    /// waiting, the project awaiting recovery is recorded as the last project — so a second crash
+    /// before the user answers still leaves it to recover.
     fn persisted_state(&self) -> PersistedState {
+        let (last_project_dir, last_project_name) = match &self.pending_recovery {
+            Some((dir, name)) => (Some(dir.clone()), Some(name.clone())),
+            None => (
+                self.open_project_dir.clone(),
+                self.open_project_name.clone(),
+            ),
+        };
         PersistedState {
-            window_pos: self.window_pos,
-            window_size: self.window_size,
-            maximized: self.maximized,
+            window: self.window,
             active_tab: self.active_tab,
-            last_project_dir: self.open_project_dir.clone(),
-            last_project_name: self.open_project_name.clone(),
+            last_project_dir,
+            last_project_name,
         }
     }
 
-    /// TOR-01-vMMxqON: applies the persisted window size/position/maximized state to the real
-    /// viewport on the first frame — clamping the remembered position onto a visible display
-    /// if it would otherwise open off-screen.
-    fn apply_pending_restore(&mut self, ctx: &egui::Context) {
-        let Some(persisted) = self.pending_restore.take() else {
+    /// TOR-01-vMMxqON: on the first frame with a real window, restores the saved placement
+    /// (normal rectangle clamped onto a visible display, then maximized if it was), and from
+    /// then on records the window's live placement every frame. Nothing is recorded before
+    /// the restore, so the default creation rectangle can never overwrite the saved one.
+    fn sync_window_placement(&mut self) {
+        let Some(hwnd) = self.hwnd else {
             return;
         };
-        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
-        if let (Some(pos), Some(size)) = (persisted.window_pos, persisted.window_size) {
-            let clamped_pos = clamp_to_visible_display(pos, size, monitor_size);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped_pos.into()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+        if let Some(persisted) = self.pending_restore.take() {
+            if let Some(placement) = persisted.window {
+                if !window_placement::apply(hwnd, placement) {
+                    tracing::warn!("could not restore the window's last size and position");
+                }
+            }
         }
-        if persisted.maximized {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        if let Some(placement) = window_placement::read(hwnd) {
+            self.window = Some(placement);
         }
     }
 
@@ -517,6 +566,7 @@ impl StokesFoamApp {
                 let hwnd: isize = win32.hwnd.into();
                 let _ = self.native_menu.menu.init_for_hwnd(hwnd);
                 self.native_menu_attached = true;
+                self.hwnd = Some(hwnd);
             }
         }
     }
@@ -868,20 +918,8 @@ impl StokesFoamApp {
         ctx: &egui::Context,
         wgpu_render_state: Option<&egui_wgpu::RenderState>,
     ) {
-        self.apply_pending_restore(ctx);
-
-        // TOR-01-vMMxqON: track the window's live size/position/maximized state every frame
-        // so `save()` has real values to persist.
-        ctx.input(|i| {
-            let viewport = i.viewport();
-            if let Some(outer_rect) = viewport.outer_rect {
-                self.window_pos = Some((outer_rect.min.x, outer_rect.min.y));
-                self.window_size = Some((outer_rect.width(), outer_rect.height()));
-            }
-            if let Some(maximized) = viewport.maximized {
-                self.maximized = maximized;
-            }
-        });
+        // TOR-01-vMMxqON: restore the saved window placement, then track the live one.
+        self.sync_window_placement();
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
 
@@ -1113,6 +1151,10 @@ impl StokesFoamApp {
                     }
                 });
         }
+
+        // Last, so everything this frame changed (a project opened or recovered, the window
+        // moved) is what gets saved.
+        self.save_state_if_changed();
     }
 }
 
@@ -1209,24 +1251,6 @@ fn window_title_for_tab(tab: usize) -> String {
     format!("StokesFOAM — {}", page_heading_for_tab(tab))
 }
 
-/// TOR-01-vMMxqON: clamps a remembered window position back onto a visible display, given the
-/// window's size and the primary monitor's size (egui/eframe 0.28 exposes only the current
-/// monitor's size via `ViewportInfo::monitor_size`, not full multi-monitor enumeration — this
-/// clamps against that one monitor, anchored at the origin). A `None` monitor size (unknown,
-/// e.g. no window created yet) passes the position through unchanged.
-fn clamp_to_visible_display(
-    pos: (f32, f32),
-    size: (f32, f32),
-    monitor_size: Option<egui::Vec2>,
-) -> (f32, f32) {
-    let Some(monitor_size) = monitor_size else {
-        return pos;
-    };
-    let max_x = (monitor_size.x - size.0).max(0.0);
-    let max_y = (monitor_size.y - size.1).max(0.0);
-    (pos.0.clamp(0.0, max_x), pos.1.clamp(0.0, max_y))
-}
-
 /// TOR-01-xluKxx4: when reduced motion is on, zero out `egui`'s animation time so no transition
 /// plays longer than one frame — the exact mutation `update()` applies every frame, and what
 /// this crate's test calls directly instead of duplicating.
@@ -1280,19 +1304,15 @@ impl eframe::App for StokesFoamApp {
         self.history_trust.convergence.filter_modal_input(raw_input);
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // TOR-01-vMMxqON: persist the live values `update()` tracked from the real viewport
-        // each frame — not placeholders.
-        if let Ok(json) = serde_json::to_string(&self.persisted_state()) {
-            storage.set_string(STORAGE_KEY, json);
-        }
-    }
-
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
-    /// every queued save is finished first, then the lock file is removed: exactly what lets
-    /// the *next* launch tell a clean exit apart from an unclean one.
+    /// every queued save (project and app state) is finished first, then the lock file is
+    /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         self.writer.flush();
+        self.save_state_if_changed();
+        if let Some(saver) = &mut self.state_saver {
+            saver.flush();
+        }
         if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
             project_store::lock::release_lock(&project_file_path(dir, name));
         }
@@ -1927,6 +1947,18 @@ impl StokesFoamApp {
     }
 }
 
+/// The main window's options. TOR-01-vMMxqON: the window state is restored by
+/// `sync_window_placement` from `PersistedState` alone (with off-screen clamping); eframe is
+/// built without its `persistence` feature, so it never saves or restores anything itself.
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
+            .with_title("StokesFOAM"),
+        ..Default::default()
+    }
+}
+
 pub fn run() {
     // TOR-01-mT5p854: acquire the single-instance lock before anything else. A second launch
     // signals the first instance and exits here — it never creates a window.
@@ -1936,15 +1968,9 @@ pub fn run() {
         return;
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
-            .with_title("StokesFOAM"),
-        ..Default::default()
-    };
     let _ = eframe::run_native(
-        "stokesfoam",
-        options,
+        APP_ID,
+        native_options(),
         Box::new(move |cc| {
             let egui_ctx = cc.egui_ctx.clone();
             single_instance::spawn_focus_listener(&mut instance_guard, move || {

@@ -91,38 +91,214 @@ fn test_exactly_one_heading_on_geometry_workspace() {
 
 /// TOR-01-vMMxqON: the persisted window state round-trips through serialization exactly,
 /// which is what `eframe`'s storage layer relies on to restore size/position/maximized
-/// state and the active tab across a relaunch.
+/// state and the active tab across a relaunch. (Clamping onto a visible display is
+/// `window_placement`'s, tested there against a real window.)
 #[test]
 fn test_restores_size_position_clamped() {
     let original = PersistedState {
-        window_pos: Some((120.0, 80.0)),
-        window_size: Some((1400.0, 900.0)),
-        maximized: true,
+        window: Some(window_placement::Placement {
+            normal: [120, 80, 1520, 980],
+            maximized: true,
+        }),
         active_tab: 3,
         last_project_dir: None,
         last_project_name: None,
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(restored.window_pos, original.window_pos);
-    assert_eq!(restored.window_size, original.window_size);
-    assert_eq!(restored.maximized, original.maximized);
+    assert_eq!(restored.window, original.window);
     assert_eq!(restored.active_tab, original.active_tab);
+}
 
-    // TOR-01-vMMxqON: an off-screen remembered position is clamped back onto the monitor.
-    let monitor_size = egui::vec2(1920.0, 1080.0);
-    let off_screen_pos = (-500.0, 5000.0);
-    let size = (800.0, 600.0);
-    let clamped = clamp_to_visible_display(off_screen_pos, size, Some(monitor_size));
-    assert!(clamped.0 >= 0.0 && clamped.0 + size.0 <= monitor_size.x);
-    assert!(clamped.1 >= 0.0 && clamped.1 + size.1 <= monitor_size.y);
-
-    // An on-screen position is left untouched.
-    let on_screen_pos = (100.0, 100.0);
-    assert_eq!(
-        clamp_to_visible_display(on_screen_pos, size, Some(monitor_size)),
-        on_screen_pos
+/// A real state file in a fresh temporary folder — the same type, files, and atomic writes the
+/// app uses under %APPDATA%.
+fn temp_state_file(label: &str) -> (PathBuf, StateFile) {
+    let dir = unique_dir(label);
+    let file = StateFile::at(
+        dir.join("app-data")
+            .join(crate::state_file::STATE_FILE_NAME),
     );
+    (dir, file)
+}
+
+/// A launch exactly as `new(cc)` does it, reading and saving `file`.
+fn launch_with(file: &StateFile) -> StokesFoamApp {
+    StokesFoamApp::from_state_file(Some(file.clone()), Mode::Dark, false, None)
+}
+
+/// A force-stop: `on_exit` never runs (the project lock stays), but writes already handed to the
+/// OS — the project writer's and the state saver's — complete.
+fn force_stop_launch(mut app: StokesFoamApp) {
+    app.writer.flush();
+    if let Some(saver) = &mut app.state_saver {
+        saver.flush();
+    }
+    drop(app);
+}
+
+/// Issue #46 / TOR-08-9pSr1Ek: the state is saved to the real state file on disk as soon as it
+/// changes — opening a project is recorded at once, not at exit — so a crash right after still
+/// leaves the project to recover.
+#[test]
+fn test_state_saved_to_disk_as_soon_as_it_changes() {
+    let (dir, file) = temp_state_file("saved-on-change");
+    let mut app = launch_with(&file);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        file.load::<PersistedState>(),
+        None,
+        "nothing changed, nothing written"
+    );
+
+    open_test_project(&mut app, &dir, "Saved Study");
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+    let saved: PersistedState = file.load().expect("state on disk");
+    assert_eq!(saved.last_project_name.as_deref(), Some("Saved Study"));
+    assert_eq!(saved.last_project_dir.as_deref(), Some(dir.as_path()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-01-vMMxqON / TOR-08-9pSr1Ek (issue #46), end to end against real Win32 windows and the
+/// real state file on disk: the app tracks a real window the user moved and then maximized and
+/// saves it; after a force-stop, `StokesFoamApp::from_state_file` (the whole body of `new(cc)`
+/// apart from the instance guard) reads it back, and the first frame with a fresh real window
+/// restores it — maximized, and un-maximizing returns to the moved-to rectangle. Frames that run
+/// before the real window exists record nothing, so the default creation rectangle never
+/// overwrites the saved one. The force-stopped project is offered for recovery.
+#[cfg(windows)]
+#[test]
+fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_the_state_file() {
+    use crate::window_placement::test_window::TestWindow;
+    let (dir, file) = temp_state_file("storage-path");
+    let name = "Storage Study";
+    let mut app = launch_with(&file);
+    open_test_project(&mut app, &dir, name);
+    app.active_tab = 2;
+
+    // The user moves the real window, then maximizes it.
+    let first = TestWindow::new();
+    app.hwnd = Some(first.hwnd);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let (moved_to, moved_to_placement) = window_placement::test_rect();
+    first.set_rect(moved_to);
+    first.maximize();
+    frame(&ctx, &mut app, vec![]);
+    let tracked = app.window.expect("live placement tracked");
+    assert!(tracked.maximized);
+    assert_eq!(tracked.normal, moved_to_placement, "the moved-to rectangle");
+    force_stop_launch(app);
+    drop(first);
+
+    // Relaunch from the file on disk.
+    let mut app = launch_with(&file);
+    assert_eq!(app.active_tab, 2);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Recover Project? prompt opens"
+    );
+    assert_eq!(
+        app.pending_recovery,
+        Some((dir.clone(), name.to_string())),
+        "the force-stopped project is the one offered"
+    );
+    // A frame before the real window exists changes nothing that will be saved.
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.window, Some(tracked));
+
+    // The real window appears at its default rectangle; the first frame restores the placement.
+    let second = TestWindow::new();
+    app.hwnd = Some(second.hwnd);
+    frame(&ctx, &mut app, vec![]);
+    let restored = window_placement::read(second.hwnd).expect("placement");
+    assert_eq!(restored, tracked, "same normal rectangle, maximized");
+    second.restore();
+    assert_eq!(
+        second.rect(),
+        moved_to,
+        "un-maximizing returns to the moved-to rectangle"
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        app.window.map(|w| (w.normal, w.maximized)),
+        Some((tracked.normal, false))
+    );
+    drop(app);
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-08-9pSr1Ek (issue #46): while the Recover Project? prompt is waiting, no project is open —
+/// but a save in that time (here, triggered by switching tab) must still record the project
+/// awaiting recovery. Otherwise a second crash before the user answers erases the only record of
+/// it, and the next launch offers nothing to recover.
+#[test]
+fn test_tor_08_9psr1ek_pending_recovery_survives_a_second_crash() {
+    let (dir, file) = temp_state_file("second-crash");
+    let name = "Second Crash Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    file.write(&serde_json::to_vec(&persisted).unwrap())
+        .unwrap();
+
+    // Relaunch: the prompt is waiting; the state changes and is saved; a second force-stop.
+    let mut app = launch_with(&file);
+    assert!(app.geometry.recover_dialog_open);
+    app.active_tab = 1;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+    assert_eq!(
+        file.load::<PersistedState>().unwrap().active_tab,
+        1,
+        "saved"
+    );
+
+    // The third launch still offers to recover the same project.
+    let app = launch_with(&file);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Recover Project? prompt offered again"
+    );
+    assert_eq!(app.pending_recovery, Some((dir.clone(), name.to_string())));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #46 review: a state file damaged on disk (truncated or garbage) does not lose the
+/// crash record — the backup copy still offers recovery. With no usable copy at all, or no
+/// state file, the app starts with defaults and no prompt.
+#[test]
+fn test_damaged_state_file_still_offers_recovery() {
+    let (dir, file) = temp_state_file("damaged");
+    let name = "Damaged Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    file.write(&serde_json::to_vec(&persisted).unwrap())
+        .unwrap();
+    for damage in [&b""[..], &b"{\"window\":nu"[..]] {
+        std::fs::write(file.path(), damage).unwrap();
+        let app = launch_with(&file);
+        assert!(
+            app.geometry.recover_dialog_open,
+            "{damage:?}: recovery offered"
+        );
+        assert_eq!(app.pending_recovery, Some((dir.clone(), name.to_string())));
+        drop(app);
+    }
+
+    std::fs::write(file.backup_path(), b"also damaged").unwrap();
+    let app = launch_with(&file);
+    assert_eq!(app.active_tab, 0);
+    assert!(!app.geometry.recover_dialog_open);
+    drop(app);
+
+    let app = StokesFoamApp::from_state_file(None, Mode::Dark, false, None);
+    assert_eq!(app.active_tab, 0);
+    assert!(!app.geometry.recover_dialog_open);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// TOR-01-pjmjYL8: the native menu bar has the five standard menus, and Edit carries the
