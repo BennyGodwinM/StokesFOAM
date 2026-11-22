@@ -965,7 +965,9 @@ impl StokesFoamApp {
                             ui.add_enabled(false, egui::Label::new(*tab));
                             continue;
                         }
-                        if ui.add(egui::SelectableLabel::new(selected, *tab)).clicked() {
+                        if crate::widgets::selectable::selectable_label(ui, selected, *tab)
+                            .clicked()
+                        {
                             self.active_tab = i;
                         }
                     }

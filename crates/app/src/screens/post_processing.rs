@@ -1250,7 +1250,12 @@ impl PostProcessing {
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
                 for (name, shown) in &self.view.field_choices {
-                    ui.selectable_value(&mut color_field, name.clone(), shown);
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut color_field,
+                        name.clone(),
+                        shown,
+                    );
                 }
             });
         if color_field != self.color_field {
@@ -1324,7 +1329,12 @@ impl PostProcessing {
             .selected_text(self.selected_field.label())
             .show_ui(ui, |ui| {
                 for field in DerivedField::ALL {
-                    ui.selectable_value(&mut self.selected_field, field, field.label());
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut self.selected_field,
+                        field,
+                        field.label(),
+                    );
                 }
             });
         if self.selected_field != before {

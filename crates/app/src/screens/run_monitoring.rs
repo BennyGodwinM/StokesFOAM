@@ -510,7 +510,12 @@ impl RunMonitoring {
                             MonitoredQuantity::Cd,
                             MonitoredQuantity::Cm,
                         ] {
-                            ui.selectable_value(&mut self.convergence_quantity, q, q.label());
+                            crate::widgets::selectable::selectable_value(
+                                ui,
+                                &mut self.convergence_quantity,
+                                q,
+                                q.label(),
+                            );
                         }
                     })
                     .response
@@ -677,8 +682,7 @@ impl RunMonitoring {
                 }
                 ui.end_row();
                 for (i, record) in self.history.records.iter().enumerate() {
-                    if ui
-                        .selectable_label(false, &record.id)
+                    if crate::widgets::selectable::selectable_label(ui, false, &record.id)
                         .on_hover_text("Open this run's solver log")
                         .clicked()
                     {
