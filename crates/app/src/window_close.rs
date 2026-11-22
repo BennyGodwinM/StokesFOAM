@@ -36,20 +36,45 @@ mod win32 {
         ) -> i32;
         pub(super) fn DefSubclassProc(hwnd: isize, msg: u32, wparam: usize, lparam: isize)
             -> isize;
+        fn RemoveWindowSubclass(hwnd: isize, proc_: SubclassProc, id: usize) -> i32;
     }
+
+    const WM_NCDESTROY: u32 = 0x0082;
 
     unsafe extern "system" fn restore_before_close(
         hwnd: isize,
         msg: u32,
         wparam: usize,
         lparam: isize,
-        _id: usize,
+        id: usize,
         _data: usize,
     ) -> isize {
         if msg == WM_CLOSE && IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        if msg == WM_NCDESTROY {
+            // The window is going away: unhook, as the subclassing documentation asks, before
+            // passing the message on.
+            RemoveWindowSubclass(hwnd, restore_before_close, id);
+        }
         DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    /// Test-only: whether this hook is still installed on `hwnd`.
+    #[cfg(test)]
+    pub(super) fn is_installed(hwnd: isize) -> bool {
+        #[link(name = "comctl32")]
+        extern "system" {
+            fn GetWindowSubclass(
+                hwnd: isize,
+                proc_: SubclassProc,
+                id: usize,
+                data: *mut usize,
+            ) -> i32;
+        }
+        let mut data = 0usize;
+        // SAFETY: `data` outlives the call; an invalid window just returns FALSE.
+        unsafe { GetWindowSubclass(hwnd, restore_before_close, SUBCLASS_ID, &mut data) != 0 }
     }
 
     pub(super) fn install(hwnd: isize) -> bool {
@@ -90,17 +115,35 @@ mod tests {
     use super::win32::{DefSubclassProc, SetWindowSubclass, WM_CLOSE};
     use super::*;
     use crate::window_placement::test_window::TestWindow;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
     #[link(name = "user32")]
     extern "system" {
         fn IsIconic(hwnd: isize) -> i32;
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
     }
 
-    /// Stands in for eframe's handler: records in `*data` (an `AtomicI32`) whether the window
-    /// was still minimized when the close reached it — 0 restored, 1 minimized — then lets the
-    /// close proceed (the STATIC class destroys the window).
+    /// What the window's own WM_CLOSE handler saw.
+    struct Seen {
+        /// -1 not reached yet; 0 the window was restored; 1 it was still minimized.
+        iconic: AtomicI32,
+        /// The foreground window at that moment.
+        foreground: AtomicIsize,
+    }
+
+    impl Seen {
+        fn new() -> Self {
+            Self {
+                iconic: AtomicI32::new(-1),
+                foreground: AtomicIsize::new(0),
+            }
+        }
+    }
+
+    /// Stands in for eframe's handler: records into `*data` (a `Seen`) whether the window was
+    /// still minimized when the close reached it, and which window had the foreground, then lets
+    /// the close proceed (the STATIC class destroys the window).
     unsafe extern "system" fn record_close(
         hwnd: isize,
         msg: u32,
@@ -110,29 +153,28 @@ mod tests {
         data: usize,
     ) -> isize {
         if msg == WM_CLOSE {
-            let seen = &*(data as *const AtomicI32);
-            seen.store((IsIconic(hwnd) != 0) as i32, Ordering::SeqCst);
+            let seen = &*(data as *const Seen);
+            seen.iconic
+                .store((IsIconic(hwnd) != 0) as i32, Ordering::SeqCst);
+            seen.foreground
+                .store(GetForegroundWindow(), Ordering::SeqCst);
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 
-    /// A minimized real window whose WM_CLOSE handler reports into `seen` (-1 until it runs).
-    fn minimized_window(seen: &AtomicI32, with_hook: bool) -> TestWindow {
+    /// A minimized real window whose WM_CLOSE handler reports into `seen`.
+    fn minimized_window(seen: &Seen, with_hook: bool) -> TestWindow {
         let window = TestWindow::new();
         // Installed first so it runs last — after the app's hook, like eframe's handler.
         // SAFETY: live window owned by this thread; `seen` outlives the window (the caller
         // keeps both until the window is destroyed).
         let ok = unsafe {
-            SetWindowSubclass(
-                window.hwnd,
-                record_close,
-                1,
-                seen as *const AtomicI32 as usize,
-            )
+            SetWindowSubclass(window.hwnd, record_close, 1, seen as *const Seen as usize)
         };
         assert_ne!(ok, 0);
         if with_hook {
             restore_minimized_on_close(window.hwnd);
+            assert!(win32::is_installed(window.hwnd));
         }
         window.minimize();
         // SAFETY: plain value argument.
@@ -143,7 +185,8 @@ mod tests {
     /// Issue #66: on a real minimized Win32 window, a taskbar Close (WM_SYSCOMMAND SC_CLOSE,
     /// which the default handler turns into WM_CLOSE — also what Alt+F4 sends) and a posted
     /// WM_CLOSE (File > Close, File > Quit) both reach the window's handler with the window
-    /// already restored, and the close goes through (the window is destroyed).
+    /// already restored — without taking the foreground (no focus steal) — and the close goes
+    /// through (the window is destroyed).
     #[test]
     fn test_close_reaches_handler_restored_when_minimized() {
         const WM_SYSCOMMAND: u32 = 0x0112;
@@ -153,16 +196,24 @@ mod tests {
             ("WM_CLOSE", WM_CLOSE, 0),
         ];
         for (how, msg, wparam) in closes {
-            let seen = AtomicI32::new(-1);
+            let seen = Seen::new();
             let window = minimized_window(&seen, true);
+            // SAFETY: no arguments.
+            let foreground_before = unsafe { GetForegroundWindow() };
             // SAFETY: plain value arguments.
             unsafe { PostMessageW(window.hwnd, msg, wparam, 0) };
             window.pump_messages();
             assert_eq!(
-                seen.load(Ordering::SeqCst),
+                seen.iconic.load(Ordering::SeqCst),
                 0,
                 "{how}: the close reached the handler with the window restored"
             );
+            assert_eq!(
+                seen.foreground.load(Ordering::SeqCst),
+                foreground_before,
+                "{how}: restoring did not take the foreground (no focus steal)"
+            );
+            assert_ne!(foreground_before, window.hwnd);
             assert!(!window.is_open(), "{how}: the close went through");
         }
     }
@@ -172,11 +223,11 @@ mod tests {
     /// wrong reason.
     #[test]
     fn test_without_the_hook_the_close_arrives_minimized() {
-        let seen = AtomicI32::new(-1);
+        let seen = Seen::new();
         let window = minimized_window(&seen, false);
         post_close(window.hwnd);
         window.pump_messages();
-        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.iconic.load(Ordering::SeqCst), 1);
         assert!(!window.is_open());
     }
 }
