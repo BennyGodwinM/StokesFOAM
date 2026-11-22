@@ -104,22 +104,24 @@ Scenario: [TOR-02-beIdTso] The Mesh Workspace shall run snappyHexMesh in paralle
 # Mesh Resolution: Base Cell Size and Surface Refinement
 # --------------------------------------------------------------------------------------------------
 
-Scenario: [TOR-02-92ZLqEt] The Mesh Workspace shall build the background mesh from a global base cell size that the user sets, and show the achieved background cell size along each axis
-    Given the wing box geometry (a closed 1000 x 100 x 200 mm box with the patch "wing") and its domain of 10 chords upstream and 20 chords downstream
+Scenario: [TOR-02-92ZLqEt] The Mesh Workspace shall build the background mesh from a global base cell size that the user sets, dividing each domain axis into the domain length divided by the base cell size rounded up, and show the achieved background cell size along each axis
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md)
     When the user enters 250 mm in the "Base cell size" field on the Mesh Workspace (S-02) and clicks "Mesh"
-    Then every background-mesh cell edge should be at most 250 mm long and within 1 percent of 250 mm
-    And the Mesh Workspace (S-02) should show the achieved background cell size along X, Y, and Z
+    Then the background mesh should have 124 cells along X, 81 along Y, and 81 along Z
+    And the Mesh Workspace (S-02) should show an achieved background cell size of 250.0 mm along X, 248.1 mm along Y, and 249.4 mm along Z
+    And no background-mesh cell edge should be longer than 250 mm
 
-Scenario: [TOR-02-uCWaKpo] The Mesh Workspace shall fill the base cell size and each named patch's surface refinement levels with defaults derived from the geometry that resolve every named patch, shown as editable values before meshing
-    Given the wing box geometry with the patch "wing" and no mesh setting changed by the user
+Scenario: [TOR-02-uCWaKpo] The Mesh Workspace shall fill the base cell size and each named patch's surface refinement levels with defaults derived from the geometry that resolve every named patch, shown as editable values before meshing and recorded in the change history when a mesh run uses them
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with no mesh setting changed by the user
     When the user opens the Mesh Workspace (S-02)
     Then the "Base cell size" field and the "Min level" and "Max level" fields for "wing" should show values, each labelled as derived from the geometry
     When the user clicks "Mesh" without changing any value
     Then the generated mesh should contain the patch "wing" with more than 0 faces
-    And the cell edge length at the "wing" surface should be at most 10 mm, one tenth of the patch's smallest bounding-box extent
+    And in the castellated mesh, before snapping, every cell that intersects the "wing" surface should have a refinement level in the snappyHexMesh cellLevel field that gives an edge length of at most 10 mm, one tenth of the patch's smallest bounding-box extent
+    And the change history should contain an entry for the mesh run recording the base cell size and the "wing" levels used, each marked as a geometry-derived default
 
 Scenario: [TOR-02-YcWdTQp] The Mesh Workspace shall reject an invalid base cell size or surface refinement level with an error next to the field that names the problem and the fix, and start no mesh process
-    Given the Mesh Workspace (S-02) for the wing box geometry
+    Given the Mesh Workspace (S-02) for the wing box reference case (docs/requirements/fixtures/wing-box.md)
     When the user enters 0 in the "Base cell size" field and clicks "Mesh"
     Then the text "Base cell size must be greater than 0. Enter a positive size." should be shown next to the "Base cell size" field
     And focus should move to the "Base cell size" field
@@ -131,18 +133,19 @@ Scenario: [TOR-02-YcWdTQp] The Mesh Workspace shall reject an invalid base cell 
     Then the text "Refinement level for 'wing' must be from 0 to 10. Enter a level from 0 to 10." should be shown next to the "Max level" field for "wing"
     And no blockMesh or snappyHexMesh process should start
 
-Scenario: [TOR-02-lPT1Yub] The Mesh Workspace shall refine each named patch's surface cells to its set level, giving a cell edge equal to the achieved base cell size divided by 2 to the power of the level within 1 percent
-    Given the wing box geometry, a base cell size of 250 mm, and a "Min level" and "Max level" of 5 for "wing"
+Scenario: [TOR-02-lPT1Yub] The Mesh Workspace shall refine each named patch's surface cells to its set level, giving a castellated cell edge equal to the achieved base cell size divided by 2 to the power of the level within 1 percent
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with a base cell size of 250 mm, and a "Min level" and "Max level" of 5 for "wing"
     When the user clicks "Mesh" on the Mesh Workspace (S-02)
-    Then the cells that have a face on the "wing" patch should have an edge length within 1 percent of the achieved background cell size divided by 32 along each axis
+    Then in the castellated mesh, before snapping, every cell that intersects the "wing" surface should have level 5 in the cellLevel field written by snappyHexMesh -writeLevel
+    And each of those cells should have an edge length within 1 percent of the achieved background cell size on that axis divided by 32 (7.8125 mm along X, 7.7546 mm along Y, 7.7932 mm along Z)
 
 
 # --------------------------------------------------------------------------------------------------
-# Refinement Zones and Distance Shells
+# Refinement Zones
 # --------------------------------------------------------------------------------------------------
 
 Scenario: [TOR-02-MJCfHfs] The Mesh Workspace shall refine the cells inside each refinement zone (box, sphere, cylinder, or closed surface) to the zone's own level, leaving cells outside the transition buffer at the base cell size
-    Given the wing box geometry with a base cell size of 250 mm, the "wing" levels at 0, and these refinement zones added with the "Add Zone" button on the Mesh Workspace (S-02):
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md), with nCellsBetweenLevels 3, a base cell size of 250 mm, the "wing" levels at 0, and these refinement zones added with the "Add Zone" button on the Mesh Workspace (S-02):
       | Shape          | Definition                                                         | Level |
       | Box            | min (3000 -1000 -1000) mm, max (5000 1000 1000) mm                 | 2     |
       | Sphere         | centre (-3000 0 0) mm, radius 1000 mm                              | 3     |
@@ -150,16 +153,21 @@ Scenario: [TOR-02-MJCfHfs] The Mesh Workspace shall refine the cells inside each
       | Closed surface | a closed 2000 mm cube STL centred on (14000 0 0) mm                | 1     |
     When the user clicks "Mesh" on the Mesh Workspace (S-02)
     Then the cells whose centres lie inside each zone should have an edge length within 1 percent of the achieved background cell size divided by 2 to the power of that zone's level
-    And every cell whose centre lies more than 3 base cells from every zone and from the "wing" surface should have the achieved background cell size
+    And every cell whose centre lies more than 1000 mm (4 base cells) from every zone and from the "wing" surface should have the achieved background cell size on each axis
 
-Scenario: [TOR-02-5mrbAla] The Mesh Workspace shall list each refinement box added on the Geometry Workspace (S-01) as a box refinement zone with its own editable level
-    Given the wing box geometry and one refinement box added with "Add Refinement Box" on the Geometry Workspace (S-01)
+Scenario: [TOR-02-5mrbAla] The Mesh Workspace shall list each refinement box added on the Geometry Workspace (S-01) as a box refinement zone whose level is shown as an editable value, labelled as the default until the user changes it
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) and one refinement box added with "Add Refinement Box" on the Geometry Workspace (S-01)
     When the user opens the Mesh Workspace (S-02)
-    Then the Refinement Zones list should contain a "Box" zone with that box's bounds and an editable "Level" field
-    And meshing with that zone's level set to 2 should refine the cells inside the box to the achieved background cell size divided by 4 within 1 percent
+    Then the Refinement Zones list should contain a "Box" zone with that box's bounds and an editable "Level" field showing 2 with the label "Default: 2"
+    When the user sets that zone's "Level" to 3 and clicks "Mesh"
+    Then the "Default" label should no longer be shown for that zone
+    And the cells whose centres lie inside the box should have an edge length within 1 percent of the achieved background cell size on each axis divided by 8
 
 Scenario: [TOR-02-vxorSeC] The Mesh Workspace shall reject a refinement zone that cannot be meshed, naming the problem and the fix, and start no mesh process
-    Given the Mesh Workspace (S-02) for the wing box geometry
+    Given the Mesh Workspace (S-02) for the wing box reference case (docs/requirements/fixtures/wing-box.md)
+    When the user sets the "Level" of a "Box" zone named "Box 1" to 11 and clicks "Mesh"
+    Then the text "Refinement level for zone 'Box 1' must be from 0 to 10. Enter a level from 0 to 10." should be shown next to that zone's "Level" field
+    And no blockMesh or snappyHexMesh process should start
     When the user adds a "Sphere" zone with a radius of 0 mm and clicks "Mesh"
     Then the text "Sphere radius must be greater than 0. Enter a positive radius." should be shown next to the sphere's "Radius" field
     And no blockMesh or snappyHexMesh process should start
@@ -170,22 +178,21 @@ Scenario: [TOR-02-vxorSeC] The Mesh Workspace shall reject a refinement zone tha
     Then the Mesh Workspace (S-02) should show "This refinement zone lies outside the domain, so it would refine no cells. Move it inside the domain box or remove it."
     And no blockMesh or snappyHexMesh process should start
 
-Scenario: [TOR-02-2WFU7r2] The Mesh Workspace shall build distance-based refinement shells that grow outward from a surface by a growth ratio the user sets, each shell one refinement level coarser than the one inside it
-    Given the wing box geometry with a base cell size of 250 mm and "wing" levels of 5, and for "wing" a "Shell inner distance" of 100 mm, a "Growth ratio" of 5, and a "Shell count" of 3
-    When the user looks at the Refinement Shells table for "wing" on the Mesh Workspace (S-02)
-    Then it should list shells to 100 mm at level 4, to 500 mm at level 3, and to 2500 mm at level 2
-    When the user clicks "Mesh"
-    Then the refinement level of the cells at 0.1, 0.5, and 1.0 chord (100, 500, and 1000 mm) from the "wing" surface should be within one level of 4, 3, and 2 respectively
-
 
 # --------------------------------------------------------------------------------------------------
 # Mesh Check: Unresolved Patches
 # --------------------------------------------------------------------------------------------------
 
-Scenario: [TOR-02-EioUsOx] The Mesh Workspace shall fail the mesh check when a named geometry patch ends up with 0 faces in the mesh, naming the patch and the next action, and offer no override for that failure
-    Given the wing box geometry with the patch "wing", a base cell size of 20000 mm, and "wing" levels of 0, so that no cell resolves the wing
+Scenario: [TOR-02-EioUsOx] The Mesh Workspace shall fail the mesh check when any patch named on the Geometry Workspace (S-01) ends up with 0 faces in the mesh, naming the patch, the cause, and the next action, and offer no override for that failure
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with a base cell size of 20000 mm and "wing" levels of 0, so that no cell resolves the wing
     When mesh generation completes and the mesh check runs
     Then the Mesh Check table should show a failed "Named patches" check
     And the Mesh Workspace (S-02) should show "Patch 'wing' has 0 faces: the mesh does not resolve this surface. Reduce the base cell size or raise the refinement level for 'wing' on the Mesh Workspace (S-02), then mesh again."
     And the "Case Setup" tab on the workflow bar should stay disabled
     And the "Override…" button should not be available while a named patch has 0 faces
+
+Scenario: [TOR-02-nR3Jm1M] The Mesh Workspace shall block mesh generation when the domain does not strictly enclose every patch named on the Geometry Workspace (S-01), naming the patch and the fix
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with the domain's upstream distance set to 0 chords on the Geometry Workspace (S-01), so that faces of "wing" lie on the domain boundary, and the material point moved to (5000, 50, 100) mm inside that domain
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then the Mesh Workspace (S-02) should show "Cannot mesh: patch 'wing' lies on or outside the domain boundary, so the mesh would not contain it. Set the upstream and downstream distances above 0 on the Geometry Workspace (S-01) so the domain encloses 'wing'."
+    And no blockMesh or snappyHexMesh process should start

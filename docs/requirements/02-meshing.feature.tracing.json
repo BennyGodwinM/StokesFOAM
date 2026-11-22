@@ -366,25 +366,6 @@
       }
     },
     {
-      "id": "TOR-02-2WFU7r2",
-      "traces_to": {
-        "vision": [
-          {
-            "section": "§6 — MVP Scope Summary",
-            "paraphrase": "Distance-based refinement around a surface belongs to the snappyHexMesh wrapper scope and gives graded cells away from walls without adaptive refinement, which is out of scope."
-          }
-        ],
-        "conops": [
-          {
-            "scenario": "S1",
-            "step": 5,
-            "paraphrase": "While defining the refinement region around the geometry, the engineer needs to control how refinement tapers away from a surface, not only a single box."
-          }
-        ],
-        "claude_md": []
-      }
-    },
-    {
       "id": "TOR-02-EioUsOx",
       "traces_to": {
         "vision": [
@@ -407,6 +388,30 @@
             "scenario": "S3",
             "step": 5,
             "paraphrase": "The Case Setup tab stays disabled while a patch has no faces, and the override route the gate otherwise allows is not offered for this failure."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-nR3Jm1M",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Problems that would make a mesh unusable are meant to be caught before the expensive step starts, so a domain that cannot contain a named surface stops meshing up front."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 5,
+            "paraphrase": "The engineer sizes the domain in chord multiples around the geometry; a domain that does not enclose a named patch is caught here with a pointer back to those settings."
+          },
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Clicking Mesh is the moment the check runs, so no mesher process is started for a domain that would drop the patch."
           }
         ],
         "claude_md": []
