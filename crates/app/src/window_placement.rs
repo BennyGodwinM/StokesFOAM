@@ -179,6 +179,19 @@ mod win32 {
         work_area(primary).map_or((0, 0), |w| (w[0], w[1]))
     }
 
+    /// The work area of the display nearest `placement_rect` (given in placement coordinates),
+    /// returned in placement coordinates — where `apply` must clamp that rectangle to.
+    #[cfg(test)]
+    pub(super) fn nearest_work_area(placement_rect: [i32; 4]) -> [i32; 4] {
+        let (ox, oy) = workspace_origin();
+        let r = placement_rect;
+        let rect = from_array([r[0] + ox, r[1] + oy, r[2] + ox, r[3] + oy]);
+        // SAFETY: `rect` is valid for the call.
+        let nearest = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+        let w = work_area(nearest).expect("a display");
+        [w[0] - ox, w[1] - oy, w[2] - ox, w[3] - oy]
+    }
+
     /// The primary display's work area, in screen coordinates.
     #[cfg(test)]
     pub(super) fn primary_work_area() -> [i32; 4] {
@@ -284,12 +297,38 @@ mod tests {
         };
         assert!(apply(hwnd, off_screen));
         let pulled = read(hwnd).expect("placement");
+        let area = win32::nearest_work_area(off_screen.normal);
         assert!(
-            pulled.normal[0] > -10000 && pulled.normal[1] > -10000,
-            "{pulled:?}"
+            pulled.normal[0] >= area[0]
+                && pulled.normal[1] >= area[1]
+                && pulled.normal[2] <= area[2]
+                && pulled.normal[3] <= area[3],
+            "{pulled:?} lies inside the work area {area:?}"
+        );
+        assert_eq!(
+            pulled.normal,
+            clamp_into(off_screen.normal, area),
+            "moved exactly onto the nearest display's work area"
         );
         assert_eq!(pulled.normal[2] - pulled.normal[0], width, "size kept");
         assert_eq!(pulled.normal[3] - pulled.normal[1], height, "size kept");
+    }
+
+    /// TOR-01-vMMxqON: a rectangle larger than the display (as on a small CI desktop) is shrunk
+    /// onto the nearest display's work area — checked against the real work area, so it holds on
+    /// any display size.
+    #[cfg(windows)]
+    #[test]
+    fn test_oversized_placement_fits_the_real_work_area() {
+        let window = test_window::TestWindow::new();
+        let huge = Placement {
+            normal: [-100, -100, 20000, 15000],
+            maximized: false,
+        };
+        assert!(apply(window.hwnd, huge));
+        let fitted = read(window.hwnd).expect("placement");
+        let area = win32::nearest_work_area(huge.normal);
+        assert_eq!(fitted.normal, clamp_into(huge.normal, area), "{area:?}");
     }
 
     /// A window minimized from maximized is recorded as maximized (WPF_RESTORETOMAXIMIZED) —
