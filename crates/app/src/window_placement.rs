@@ -219,10 +219,7 @@ mod win32 {
         ) -> i32;
     }
 
-    /// The outer size, in `dpi` pixels, of `hwnd` with a client area of `min_client` logical
-    /// units — its own frame, caption and menu bar included. (0, 0) if no minimum is set. If
-    /// Windows cannot compute the frame, the client size alone is used (a warning is logged) —
-    /// a floor slightly too small rather than none.
+    /// `min_outer_size` at the window's own current DPI (100% if Windows does not report it).
     pub(super) fn min_outer_size_now(hwnd: isize, min_client: (f32, f32)) -> (i32, i32) {
         // SAFETY: plain value argument; 0 for an invalid window.
         let dpi = match unsafe { GetDpiForWindow(hwnd) } {
@@ -232,6 +229,10 @@ mod win32 {
         min_outer_size(hwnd, min_client, dpi)
     }
 
+    /// The outer size, in `dpi` pixels, of `hwnd` with a client area of `min_client` logical
+    /// units — its own frame, caption and menu bar included. (0, 0) if no minimum is set. If
+    /// Windows cannot compute the frame, the client size alone is used (a warning is logged) —
+    /// a floor slightly too small rather than none.
     fn min_outer_size(hwnd: isize, min_client: (f32, f32), dpi: u32) -> (i32, i32) {
         if min_client.0 <= 0.0 && min_client.1 <= 0.0 {
             return (0, 0);

@@ -9,9 +9,26 @@
 //! - subclasses the window so its WM_GETMINMAXINFO answer — the minimum Windows enforces while
 //!   the user resizes — is at least the minimum client area plus the real frame, caption and
 //!   menu bar at the window's current DPI (`enforce_min_client`). It runs after winit's own answer
-//!   and only ever raises it.
+//!   and raises it.
+//!
+//! Floor vs. visibility (as in `window_placement::apply`): on a display whose work area is
+//! smaller than the minimum window, both are capped to the work area (`cap_to_work_area`) — the
+//! window stays fully visible and reachable, below the floor.
 
+#[cfg(windows)]
 use crate::window_placement::min_outer_size_now;
+
+/// The minimum track size to enforce: `raised` (the declared minimum with frame and menu bar),
+/// capped to the size of the monitor's work area `work` (screen rectangle). Floor vs.
+/// visibility, as in `window_placement::apply`: on a display smaller than the minimum window,
+/// staying fully visible wins — a minimum larger than the work area would force the window past
+/// the screen edges, where the user could not reach them.
+pub fn cap_to_work_area(raised: (i32, i32), work: [i32; 4]) -> (i32, i32) {
+    (
+        raised.0.min(work[2] - work[0]),
+        raised.1.min(work[3] - work[1]),
+    )
+}
 
 #[cfg(windows)]
 mod win32 {
@@ -64,18 +81,48 @@ mod win32 {
         fn RemoveWindowSubclass(hwnd: isize, proc_: SubclassProc, id: usize) -> i32;
     }
 
-    // The minimum client size (logical units, whole numbers) travels in the subclass data.
-    const _: () = assert!(usize::BITS >= 64);
-
-    fn pack(min_client: (f32, f32)) -> usize {
-        ((min_client.0.max(0.0) as u32 as usize) << 32) | (min_client.1.max(0.0) as u32 as usize)
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
     }
 
-    fn unpack(data: usize) -> (f32, f32) {
-        (
-            (data >> 32) as u32 as f32,
-            (data & 0xFFFF_FFFF) as u32 as f32,
-        )
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+    }
+
+    /// The work area (screen coordinates) of the monitor `hwnd` is on.
+    pub(super) fn monitor_work_area_of(hwnd: isize) -> Option<[i32; 4]> {
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is valid for the calls and `info.size` is set as required.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+        }
+        let w = info.work;
+        Some([w.left, w.top, w.right, w.bottom])
+    }
+
+    // The minimum client size (logical units, whole numbers up to 65535) travels in the
+    // subclass data as two 16-bit halves — fits a pointer-sized value on every target.
+    pub(super) fn pack(min_client: (f32, f32)) -> usize {
+        let half = |v: f32| v.clamp(0.0, u16::MAX as f32) as u32;
+        ((half(min_client.0) << 16) | half(min_client.1)) as usize
+    }
+
+    pub(super) fn unpack(data: usize) -> (f32, f32) {
+        (((data >> 16) & 0xFFFF) as f32, (data & 0xFFFF) as f32)
     }
 
     unsafe extern "system" fn raise_min_track_size(
@@ -86,13 +133,21 @@ mod win32 {
         id: usize,
         data: usize,
     ) -> isize {
-        // winit (and the default handler) answer first; then the minimum is only ever raised.
+        // winit (and the default handler) answer first; then the minimum is raised to the floor,
+        // and the result capped to the monitor's work area (visibility wins).
         let result = DefSubclassProc(hwnd, msg, wparam, lparam);
         if msg == WM_GETMINMAXINFO && lparam != 0 {
             let floor = super::min_outer_size_now(hwnd, unpack(data));
             let info = &mut *(lparam as *mut MinMaxInfo);
-            info.min_track_size[0] = info.min_track_size[0].max(floor.0);
-            info.min_track_size[1] = info.min_track_size[1].max(floor.1);
+            let raised = (
+                info.min_track_size[0].max(floor.0),
+                info.min_track_size[1].max(floor.1),
+            );
+            let (w, h) = match monitor_work_area_of(hwnd) {
+                Some(work) => super::cap_to_work_area(raised, work),
+                None => raised,
+            };
+            info.min_track_size = [w, h];
         }
         if msg == WM_NCDESTROY {
             RemoveWindowSubclass(hwnd, raise_min_track_size, id);
@@ -127,6 +182,11 @@ pub fn grow_to_min_client(hwnd: isize, min_client: (f32, f32)) {
     {
         use win32::*;
         let floor = min_outer_size_now(hwnd, min_client);
+        // Never past a work area smaller than the minimum window (visibility wins).
+        let floor = match monitor_work_area_of(hwnd) {
+            Some(work) => cap_to_work_area(floor, work),
+            None => floor,
+        };
         let mut rect = Rect::default();
         // SAFETY: `rect` outlives the call; plain value arguments.
         unsafe {
@@ -153,6 +213,23 @@ pub fn grow_to_min_client(hwnd: isize, min_client: (f32, f32)) {
     }
     #[cfg(not(windows))]
     let _ = (hwnd, min_client);
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::cap_to_work_area;
+
+    /// Issue #70 review: on a work area smaller than the minimum window (a small remote
+    /// desktop), the enforced minimum is capped to the work area — visibility wins; on a large
+    /// one it is left alone.
+    #[test]
+    fn test_minimum_is_capped_to_a_small_work_area() {
+        let floor = (1040, 827);
+        assert_eq!(cap_to_work_area(floor, [0, 0, 800, 560]), (800, 560));
+        assert_eq!(cap_to_work_area(floor, [0, 0, 1024, 728]), (1024, 728));
+        assert_eq!(cap_to_work_area(floor, [-1920, 0, 0, 1040]), (1040, 827));
+        assert_eq!(cap_to_work_area(floor, [0, 0, 1920, 600]), (1040, 600));
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -250,6 +327,7 @@ mod tests {
         resize(&window, outer_without_menu);
         let min = min_client_px(&window);
         let before = client_size(&window);
+        let outer_before = outer_size(&window);
         assert!(
             before.1 < min.1,
             "reproduces the bug: client {before:?} < {min:?}"
@@ -257,10 +335,38 @@ mod tests {
 
         grow_to_min_client(window.hwnd, MIN);
         let after = client_size(&window);
-        assert!(
-            after.0 >= min.0 && after.1 >= min.1,
-            "client {after:?} meets the {min:?} minimum"
-        );
+        if minimum_fits(&window) {
+            assert!(
+                after.0 >= min.0 && after.1 >= min.1,
+                "client {after:?} meets the {min:?} minimum"
+            );
+        } else {
+            // A display too small for the minimum window (e.g. a CI desktop): grown to the work
+            // area, no further — visibility wins.
+            let cap = capped_floor(&window);
+            assert_eq!(
+                outer_size(&window),
+                (outer_before.0.max(cap.0), outer_before.1.max(cap.1))
+            );
+        }
+    }
+
+    /// The minimum outer size for `MIN` on this window, and whether it fits the work area of the
+    /// window's monitor.
+    fn minimum_fits(window: &TestWindow) -> bool {
+        capped_floor(window) == min_outer_size_now(window.hwnd, MIN)
+    }
+
+    fn capped_floor(window: &TestWindow) -> (i32, i32) {
+        let work = super::win32::monitor_work_area_of(window.hwnd).expect("a display");
+        cap_to_work_area(min_outer_size_now(window.hwnd, MIN), work)
+    }
+
+    fn outer_size(window: &TestWindow) -> (i32, i32) {
+        let mut r = Rect::default();
+        // SAFETY: live window; `r` outlives the call.
+        unsafe { super::win32::GetWindowRect(window.hwnd, &mut r) };
+        (r.right - r.left, r.bottom - r.top)
     }
 
     /// Issue #70, user resize: with the hook, the minimum size Windows enforces while the user
@@ -297,6 +403,12 @@ mod tests {
         let window = window_with_menu_bar();
         enforce_min_client(window.hwnd, MIN);
         let floor = min_track(&window);
+        assert_eq!(floor, capped_floor(&window));
+        if !minimum_fits(&window) {
+            // A display too small for the minimum window (e.g. a CI desktop): the enforced
+            // minimum is the work area (checked above) — the window stays reachable.
+            return;
+        }
 
         // The enforced minimum is exactly right: a menu-bar window of that size has exactly the
         // declared minimum client area, and one pixel less would be below it (measured on the
@@ -320,5 +432,37 @@ mod tests {
             client.0 >= min.0 && client.1 >= min.1,
             "the hooked window keeps the minimum client area: {client:?} vs {min:?}"
         );
+    }
+
+    /// Issue #70 review, on a real window: a minimum larger than this display (here a declared
+    /// client minimum of 20000 x 15000) is capped to the monitor's work area — the window can
+    /// never be forced past the screen edges.
+    #[test]
+    fn test_enforced_minimum_is_capped_to_the_real_work_area() {
+        let window = window_with_menu_bar();
+        enforce_min_client(window.hwnd, (20000.0, 15000.0));
+        let mut info = MinMaxInfo::default();
+        // SAFETY: `info` outlives the synchronous call.
+        unsafe {
+            SendMessageW(
+                window.hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                &mut info as *mut MinMaxInfo as isize,
+            )
+        };
+        let work = super::win32::monitor_work_area_of(window.hwnd).expect("a display");
+        assert_eq!(
+            (info.min_track_size[0], info.min_track_size[1]),
+            (work[2] - work[0], work[3] - work[1])
+        );
+    }
+
+    /// The declared minimum survives the trip through the subclass data.
+    #[test]
+    fn test_min_client_packs_and_unpacks() {
+        for v in [(1024.0, 768.0), (0.0, 0.0), (65535.0, 1.0)] {
+            assert_eq!(super::win32::unpack(super::win32::pack(v)), v);
+        }
     }
 }
