@@ -311,7 +311,8 @@ fn test_damaged_state_file_still_offers_recovery() {
 #[test]
 fn test_standard_menus_and_roles() {
     let _menu_lock = lock_native_menu();
-    let menu = build_native_menu_unlocked().menu;
+    let native = build_native_menu_unlocked();
+    let menu = &native.menu;
     let items = menu.items();
     let names: Vec<String> = items
         .iter()
@@ -348,7 +349,8 @@ fn test_standard_menus_and_roles() {
 #[test]
 fn test_menu_items_display_accelerators() {
     let _menu_lock = lock_native_menu();
-    let menu = build_native_menu_unlocked().menu;
+    let native = build_native_menu_unlocked();
+    let menu = &native.menu;
     let edit = menu
         .items()
         .iter()
@@ -382,11 +384,10 @@ fn unique_dir(label: &str) -> PathBuf {
 }
 
 /// Holds the native-menu lock for a whole test that builds and inspects a menu, so menus
-/// built by other tests' app constructions never interleave with the inspection.
-fn lock_native_menu() -> std::sync::MutexGuard<'static, ()> {
-    super::NATIVE_MENU_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+/// built or destroyed by other tests' apps never interleave with the inspection. Re-entrant on
+/// this thread: menus (and apps) dropped inside the locked section reuse it.
+fn lock_native_menu() -> Option<super::NativeMenuLock> {
+    super::lock_native_menus()
 }
 
 /// A fresh launch with nothing persisted.
@@ -1246,6 +1247,236 @@ fn test_file_menu_has_open_project_with_ctrl_o() {
     let (filter, extensions) = project_open_filter();
     assert_eq!(filter, "StokesFOAM project");
     assert_eq!(extensions, &["json"]);
+}
+
+/// Issue #50 / TOR-01-pjmjYL8: File > Quit is a plain item the app routes itself (muda's
+/// predefined Quit only posts WM_QUIT, which winit ignores on Windows).
+///
+/// Its click goes through the app's real `MenuRouter`, which posts WM_CLOSE to the window —
+/// tested against a real Win32 window whose message loop then destroys it, with no egui frame
+/// involved (so it works while minimized, when eframe skips repaints). Quit is never queued for
+/// a frame. WM_CLOSE is exactly what File > Close sends; eframe answers it by running `save()`
+/// then `on_exit()`, which record the last project and release the project lock — the next
+/// launch sees a clean exit.
+#[cfg(windows)]
+#[test]
+fn test_file_quit_closes_through_the_clean_exit_path() {
+    {
+        // Built, inspected and dropped entirely under the native-menu lock (Win32 menu calls
+        // must not interleave with other tests'); released before the app builds its own.
+        let _menu_lock = lock_native_menu();
+        let native = build_native_menu_unlocked();
+        let file = native
+            .menu
+            .items()
+            .iter()
+            .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
+            .expect("File menu exists");
+        let file_items = file.items();
+        assert!(
+            file_items.iter().any(|i| i
+                .as_menuitem()
+                .is_some_and(|m| m.text() == QUIT_MENU_TEXT && m.id() == &native.quit_id)),
+            "File menu must contain a routed {QUIT_MENU_TEXT:?} item"
+        );
+        assert!(
+            !file_items.iter().any(|i| i
+                .as_predefined_menuitem()
+                .is_some_and(|p| p.text() == "Quit")),
+            "muda's predefined Quit does nothing on Windows"
+        );
+        drop(file_items);
+        drop(file);
+        drop(native);
+    }
+
+    let (dir, file) = temp_state_file("quit");
+    let name = "Quit Study";
+    let mut app = launch_with(&file);
+    open_test_project(&mut app, &dir, name);
+    let path = project_path(&dir, name);
+    assert!(
+        project_store::lock::was_unclean_shutdown(&path),
+        "lock held while open"
+    );
+
+    // A click on Quit, as muda delivers it, through the router the app installs.
+    let window = crate::window_placement::test_window::TestWindow::new();
+    let hwnd = window.hwnd;
+    let ctx = egui::Context::default();
+    let router = app.menu_router(&ctx, Box::new(move || super::post_close_message(hwnd)));
+    router.route(muda::MenuEvent {
+        id: app.native_menu.quit_id.clone(),
+    });
+    assert!(
+        window.is_open(),
+        "closing happens in the window's own message loop"
+    );
+    window.pump_messages();
+    assert!(!window.is_open(), "WM_CLOSE closed the real window");
+    assert!(
+        app.menu_events.try_recv().is_err(),
+        "Quit never waits for a frame"
+    );
+
+    // What eframe runs when it receives WM_CLOSE, for Close and Quit alike: `on_exit`, which
+    // flushes the state file to disk and releases the project lock.
+    eframe::App::on_exit(&mut app, None);
+    let state: PersistedState = file.load().expect("state saved on disk");
+    assert_eq!(state.last_project_name.as_deref(), Some(name));
+    assert!(
+        !project_store::lock::was_unclean_shutdown(&path),
+        "a clean exit releases the project lock"
+    );
+    drop(app);
+
+    // Issue #50 review: Quit → relaunch restores the state — the same project reopens, with no
+    // Recover Project? prompt (it was a clean exit).
+    let app = launch_with(&file);
+    assert!(!app.geometry.recover_dialog_open, "clean exit: no recovery");
+    assert_eq!(app.open_project_name.as_deref(), Some(name));
+    assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #50: an idle window does not repaint on its own — the title is sent only when it
+/// changes — so a native-menu click must wake the UI itself. The router queues the click and
+/// requests a repaint; the next frame handles it. With a project open, the UI is also woken
+/// when the next 30-second autosave is due (TOR-08-EV9wIAO), so edits followed by inactivity
+/// are still autosaved.
+#[test]
+fn test_menu_clicks_wake_an_idle_window_and_are_handled_next_frame() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    let first = frame(&ctx, &mut app, vec![]);
+    let title_sent = |output: &egui::FullOutput| {
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Title(_)))
+    };
+    assert!(title_sent(&first), "the first frame sets the title");
+    let mut idle = first;
+    for _ in 0..5 {
+        idle = frame(&ctx, &mut app, vec![]);
+        assert!(!title_sent(&idle), "an unchanged title is not re-sent");
+    }
+    assert_eq!(
+        repaint_delay(&idle),
+        Duration::MAX,
+        "an idle window with no project schedules no repaint"
+    );
+    assert!(!ctx.has_requested_repaint());
+
+    // A click on About, delivered outside any frame as muda does.
+    let router = app.menu_router(&ctx, Box::new(|| panic!("only Quit closes")));
+    router.route(muda::MenuEvent {
+        id: app.native_menu.about_id.clone(),
+    });
+    assert!(ctx.has_requested_repaint(), "the click woke the UI");
+    assert!(
+        !app.show_about,
+        "handled in the next frame, not the menu handler"
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.show_about, "the woken frame handled the click");
+
+    // A project open: the next autosave is scheduled even with no input at all.
+    let dir = unique_dir("autosave-wake");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Wake Study");
+    let ctx = egui::Context::default();
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..5 {
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    let delay = repaint_delay(&output);
+    assert!(
+        delay <= project_store::autosave::AUTOSAVE_INTERVAL && delay > Duration::from_secs(20),
+        "woken for the next autosave, got {delay:?}"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #50 review: autosaving and scheduling the next autosave share one condition. With the
+/// Recover Project? dialog open — even with no recovery pending and a project open — neither
+/// runs, so no frame is scheduled for an autosave that would never happen (an overdue schedule
+/// would otherwise repaint nonstop).
+#[test]
+fn test_no_autosave_wakeups_while_the_recover_dialog_is_open() {
+    let dir = unique_dir("autosave-guard");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Guard Study");
+    app.geometry.recover_dialog_open = true;
+    assert!(app.pending_recovery.is_none());
+    assert!(!app.autosave_active());
+    // An autosave long overdue.
+    app.last_autosave = Instant::now() - Duration::from_secs(600);
+    let ctx = egui::Context::default();
+    // The dialog's own fade-in repaints for its first few frames; then nothing may.
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..12 {
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        repaint_delay(&output),
+        Duration::MAX,
+        "no wake-up scheduled while autosave is suspended"
+    );
+
+    // Dialog closed: autosave runs (overdue) and the next one is scheduled ~30 s out.
+    app.geometry.recover_dialog_open = false;
+    let output = frame(&ctx, &mut app, vec![]);
+    let delay = repaint_delay(&output);
+    assert!(
+        delay > Duration::from_secs(20) && delay <= project_store::autosave::AUTOSAVE_INTERVAL,
+        "{delay:?}"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #50 review: a project save that fails on the writer thread wakes the idle UI at once
+/// (an immediate repaint request, made from that thread with no other input), and the very next
+/// frame shows the failure on the project banner.
+#[test]
+fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
+    let dir = unique_dir("save-failure-wake");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Failing Study");
+    let ctx = egui::Context::default();
+    app.wake_on_write_failure(&ctx);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let immediate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let immediate = immediate.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay == Duration::ZERO {
+                immediate.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
+    std::fs::remove_dir_all(&dir).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
+    app.writer.flush();
+    assert!(
+        immediate.load(Ordering::SeqCst),
+        "the failure woke the UI from the writer thread"
+    );
+    assert!(app.project_banner.is_none(), "not shown until a frame runs");
+
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        app.project_banner.is_some(),
+        "the woken frame shows the failure"
+    );
+    drop(app);
 }
 
 /// TOR-01-i2wX5oD / TOR-08-DCa18VD (mechanism half): calls the real
@@ -2598,7 +2829,11 @@ fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     assert_eq!(RUN_ACCELERATOR, (None, Code::F5));
     assert_eq!(STOP_ACCELERATOR, (Some(Modifiers::SHIFT), Code::F5));
 
-    // Building the app builds its own menu under the same (non-re-entrant) lock.
+    // Building the app builds its own menu under the same (non-re-entrant) lock. The inspected
+    // menu is destroyed first, while the lock is still held — destroying it after the release
+    // interleaved its Win32 calls with another test's inspection (an intermittent failure).
+    drop(run_menu);
+    drop(native);
     drop(menu_lock);
     let (dir, _, _, mut app, ctx) = s04_app("s04-f5");
     let backend = StubBackend::new().with_keeps_running();

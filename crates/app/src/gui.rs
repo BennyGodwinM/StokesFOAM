@@ -51,32 +51,131 @@ const STOP_MENU_TEXT: &str = "Stop";
 const RUN_ACCELERATOR: (Option<Modifiers>, Code) = (None, Code::F5);
 const STOP_ACCELERATOR: (Option<Modifiers>, Code) = (Some(Modifiers::SHIFT), Code::F5);
 
+/// TOR-01-pjmjYL8: File > Quit.
+const QUIT_MENU_TEXT: &str = "Quit";
+
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
-/// `update()` routes via `muda::MenuEvent`.
+/// `MenuRouter` routes.
 struct NativeMenu {
-    menu: Menu,
+    /// Destroyed only in `Drop`, under the test lock (see `lock_native_menus`).
+    menu: std::mem::ManuallyDrop<Menu>,
     about_id: muda::MenuId,
     open_project_id: muda::MenuId,
     export_report_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
+    quit_id: muda::MenuId,
+}
+
+impl Drop for NativeMenu {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        let _guard = lock_native_menus();
+        // SAFETY: `menu` is dropped exactly once, here, and never used afterwards.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.menu) };
+    }
 }
 
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
 /// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Undo are
 /// OS-handled and never need routing.
 fn build_native_menu() -> NativeMenu {
-    // Unit tests build and inspect native menus on parallel threads; the Win32 menu calls
-    // behind `muda` are not safe to interleave, so tests serialize every build and every
-    // inspection on one lock (see `tests::native_menu`).
+    // Unit tests build, inspect, and destroy native menus on parallel threads; the Win32 menu
+    // calls behind `muda` are not safe to interleave, so tests serialize every one of them on
+    // one lock.
     #[cfg(test)]
-    let _guard = NATIVE_MENU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = lock_native_menus();
     build_native_menu_unlocked()
 }
 
-/// Serializes native-menu construction and inspection in unit tests.
+/// Serializes native-menu construction, inspection, and destruction in unit tests.
 #[cfg(test)]
-pub(crate) static NATIVE_MENU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static NATIVE_MENU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// `true` while this thread holds `NATIVE_MENU_LOCK`, so a menu dropped inside a test's
+    /// own locked section does not deadlock re-taking it.
+    static HOLDS_NATIVE_MENU_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds `NATIVE_MENU_LOCK` for this thread until dropped.
+#[cfg(test)]
+pub(crate) struct NativeMenuLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for NativeMenuLock {
+    fn drop(&mut self) {
+        HOLDS_NATIVE_MENU_LOCK.with(|h| h.set(false));
+    }
+}
+
+/// Takes `NATIVE_MENU_LOCK` unless this thread already holds it (then `None`: the outer holder
+/// still covers this call).
+#[cfg(test)]
+pub(crate) fn lock_native_menus() -> Option<NativeMenuLock> {
+    if HOLDS_NATIVE_MENU_LOCK.with(|h| h.get()) {
+        return None;
+    }
+    let guard = NATIVE_MENU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    HOLDS_NATIVE_MENU_LOCK.with(|h| h.set(true));
+    Some(NativeMenuLock { _guard: guard })
+}
+
+/// Issue #50: routes each native-menu click the moment the window's menu handler receives it.
+/// `muda` handles menu clicks itself, outside `winit`, so a click alone never wakes the event
+/// loop: without this, a click waits unread until something else repaints the window.
+///
+/// Quit (TOR-01-pjmjYL8) posts WM_CLOSE straight to the window — exactly what File > Close
+/// sends — so it takes the same clean exit (eframe's `save()`, then `on_exit()`), needs no
+/// frame to run, and works even while the window is minimized, when eframe skips repaints.
+/// Every other item is queued for `ui_frame` and the UI is woken to handle it.
+struct MenuRouter {
+    quit_id: muda::MenuId,
+    events: std::sync::mpsc::Sender<muda::MenuEvent>,
+    wake: Box<dyn Fn() + Send + Sync>,
+    close_window: Box<dyn Fn() + Send + Sync>,
+}
+
+impl MenuRouter {
+    fn route(&self, event: muda::MenuEvent) {
+        if event.id == self.quit_id {
+            (self.close_window)();
+            return;
+        }
+        let _ = self.events.send(event);
+        (self.wake)();
+    }
+}
+
+/// Asks `hwnd` to close, as File > Close (muda's predefined Close Window) does.
+///
+/// eframe 0.28 finishes a close in its next frame and skips frames while the window is
+/// minimized, so a close sent to a minimized window would wait until the user restores it. A
+/// minimized window is therefore first restored without activating it (no focus steal), so
+/// the close completes at once.
+#[cfg(windows)]
+fn post_close_message(hwnd: isize) {
+    const WM_CLOSE: u32 = 0x0010;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    #[link(name = "user32")]
+    extern "system" {
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    // SAFETY: plain value arguments; calls on a window that is already gone just fail.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 {
+            tracing::warn!("could not ask the window to close");
+        }
+    }
+}
 
 fn build_native_menu_unlocked() -> NativeMenu {
     let menu = Menu::new();
@@ -98,7 +197,11 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = file_menu.append(&export_report_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
     let _ = file_menu.append(&PredefinedMenuItem::close_window(Some("Close")));
-    let _ = file_menu.append(&PredefinedMenuItem::quit(Some("Quit")));
+    // Issue #50: not `PredefinedMenuItem::quit` — on Windows that only posts WM_QUIT, which
+    // winit's event loop ignores, so the app kept running. A plain item, routed by
+    // `handle_menu_event` to the same clean-exit path as File > Close.
+    let quit_item = MenuItem::new(QUIT_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&quit_item);
 
     let edit_menu = Submenu::new("Edit", true);
     let _ = edit_menu.append(&PredefinedMenuItem::undo(Some("Undo")));
@@ -140,12 +243,13 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = menu.append(&help_menu);
 
     NativeMenu {
-        menu,
+        menu: std::mem::ManuallyDrop::new(menu),
         about_id: about_item.id().clone(),
         open_project_id: open_project_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
+        quit_id: quit_item.id().clone(),
     }
 }
 
@@ -263,6 +367,13 @@ struct StokesFoamApp {
     _instance_guard: Option<single_instance::InstanceGuard>,
     native_menu: NativeMenu,
     native_menu_attached: bool,
+    /// Issue #50: native-menu clicks `MenuRouter` queued for `ui_frame`, and the sending end
+    /// the router is given once the menu is attached to the real window.
+    menu_events: std::sync::mpsc::Receiver<muda::MenuEvent>,
+    menu_event_sender: std::sync::mpsc::Sender<muda::MenuEvent>,
+    /// The title last sent to the window — a title command is sent only when it changes, so an
+    /// idle window does not repaint every frame.
+    last_title: String,
     dock_state: DockState<String>,
     /// TOR-01-vMMxqON: the window's live placement, read from the real window each frame once
     /// the saved one has been restored — `save()` persists this, not placeholders.
@@ -448,6 +559,7 @@ impl StokesFoamApp {
         });
         let writer = BackgroundWriter::new()
             .expect("could not start the project writer thread (the OS refused a new thread)");
+        let (menu_event_sender, menu_events) = std::sync::mpsc::channel();
 
         let mut app = Self {
             mode,
@@ -478,6 +590,9 @@ impl StokesFoamApp {
             _instance_guard: instance_guard,
             native_menu: build_native_menu(),
             native_menu_attached: false,
+            menu_events,
+            menu_event_sender,
+            last_title: String::new(),
             dock_state: default_dock_layout(),
             window: persisted.window,
             hwnd: None,
@@ -553,11 +668,12 @@ impl StokesFoamApp {
         }
     }
 
-    /// Attaches the native menu bar to the real window HWND once it exists. `eframe`/`winit`
-    /// only exposes the handle after the window is created, so this runs on the first frame
-    /// rather than in `new()`.
+    /// Attaches the native menu bar to the real window HWND once it exists, and from then on
+    /// routes its clicks through `MenuRouter` (issue #50). `eframe`/`winit` only exposes the
+    /// handle after the window is created, so this runs on the first frame rather than in
+    /// `new()` — and no menu click is possible before it.
     #[cfg(windows)]
-    fn attach_native_menu_if_needed(&mut self, frame: &eframe::Frame) {
+    fn attach_native_menu_if_needed(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.native_menu_attached {
             return;
         }
@@ -568,13 +684,43 @@ impl StokesFoamApp {
                 let _ = self.native_menu.menu.init_for_hwnd(hwnd);
                 self.native_menu_attached = true;
                 self.hwnd = Some(hwnd);
+                let router = self.menu_router(ctx, Box::new(move || post_close_message(hwnd)));
+                muda::MenuEvent::set_event_handler(Some(move |event| router.route(event)));
+                self.wake_on_write_failure(ctx);
             }
         }
     }
 
     #[cfg(not(windows))]
-    fn attach_native_menu_if_needed(&mut self, _frame: &eframe::Frame) {
-        self.native_menu_attached = true;
+    fn attach_native_menu_if_needed(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+        if !self.native_menu_attached {
+            self.native_menu_attached = true;
+            self.wake_on_write_failure(ctx);
+        }
+    }
+
+    /// A failed project save or autosave wakes the UI at once, so its banner
+    /// (`report_write_failures`) shows without waiting for other input — an idle window no
+    /// longer repaints on its own (issue #50).
+    fn wake_on_write_failure(&self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.writer.on_failure(move || ctx.request_repaint());
+    }
+
+    /// The router for this app's native menu: queues clicks for `ui_frame` and wakes `ctx`;
+    /// Quit runs `close_window`.
+    fn menu_router(
+        &self,
+        ctx: &egui::Context,
+        close_window: Box<dyn Fn() + Send + Sync>,
+    ) -> MenuRouter {
+        let ctx = ctx.clone();
+        MenuRouter {
+            quit_id: self.native_menu.quit_id.clone(),
+            events: self.menu_event_sender.clone(),
+            wake: Box::new(move || ctx.request_repaint()),
+            close_window,
+        }
     }
 
     fn screens(&self) -> Screens<'_> {
@@ -848,7 +994,7 @@ impl StokesFoamApp {
     /// with an empty one). Only a snapshot is taken here; serializing and writing happen on
     /// the writer thread, so the frame never waits on the disk.
     fn maybe_autosave_at(&mut self, now: Instant) {
-        if self.pending_recovery.is_some() || self.geometry.recover_dialog_open {
+        if !self.autosave_active() {
             return;
         }
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
@@ -865,6 +1011,28 @@ impl StokesFoamApp {
         self.writer
             .write_recovery_segment(dir, name, state, self.recovery_generation);
         self.recovery_generation = self.recovery_generation.next();
+    }
+
+    /// The one condition both autosaving and scheduling the next autosave use: a project is open
+    /// and no Recover Project? decision is pending. Were the two to differ, a frame could be
+    /// scheduled for an autosave that never runs — and, overdue forever, repaint nonstop.
+    fn autosave_active(&self) -> bool {
+        self.open_project_dir.is_some()
+            && self.open_project_name.is_some()
+            && self.pending_recovery.is_none()
+            && !self.geometry.recover_dialog_open
+    }
+
+    /// TOR-08-EV9wIAO / TOR-08-jXiRL4l: with a project open, wakes the UI when the next autosave
+    /// is due. Autosave runs inside a frame, and an idle window no longer repaints on its own
+    /// (issue #50) — without this, edits followed by inactivity would never be autosaved.
+    fn schedule_next_autosave(&self, ctx: &egui::Context) {
+        if !self.autosave_active() {
+            return;
+        }
+        let due =
+            project_store::autosave::AUTOSAVE_INTERVAL.saturating_sub(self.last_autosave.elapsed());
+        ctx.request_repaint_after(due);
     }
 
     /// Surfaces failed background writes: logged (no paths) and shown on the project banner.
@@ -922,21 +1090,17 @@ impl StokesFoamApp {
         // TOR-01-vMMxqON: restore the saved window placement, then track the live one.
         self.sync_window_placement();
 
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+        // Issue #50: only when the title changes — a viewport command requests a repaint, so
+        // sending it every frame kept an idle window repainting (and burning CPU) forever.
+        let title = self.window_title();
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
 
         let modal_open = self.any_modal_open();
-        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-            if event.id == self.native_menu.about_id {
-                self.show_about = true;
-            } else if event.id == self.native_menu.open_project_id && !modal_open {
-                self.open_existing_project();
-            } else if event.id == self.native_menu.export_report_id && !modal_open {
-                self.export_report_command();
-            } else if event.id == self.native_menu.run_id && !modal_open {
-                self.run_command();
-            } else if event.id == self.native_menu.stop_id && !modal_open {
-                self.stop_command();
-            }
+        while let Ok(event) = self.menu_events.try_recv() {
+            self.handle_menu_event(&event.id, modal_open);
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
@@ -975,6 +1139,7 @@ impl StokesFoamApp {
 
         self.report_write_failures();
         self.maybe_autosave_at(Instant::now());
+        self.schedule_next_autosave(ctx);
 
         // TOR-04-alxx3vv / TOR-04-TOXhzlQ: the active run is polled every frame whichever tab
         // is showing, so its plot, history record, and convergence never wait on S-04 being
@@ -1320,7 +1485,7 @@ impl eframe::App for StokesFoamApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.attach_native_menu_if_needed(frame);
+        self.attach_native_menu_if_needed(ctx, frame);
         let wgpu_render_state = frame.wgpu_render_state().cloned();
         self.ui_frame(ctx, wgpu_render_state.as_ref());
     }
@@ -1945,6 +2110,22 @@ impl StokesFoamApp {
             return;
         };
         self.open_project_file(&path);
+    }
+
+    /// Handles one click on a custom native-menu item that `MenuRouter` queued (Quit never is:
+    /// the router closes the window itself). While a modal dialog is open, only About acts.
+    fn handle_menu_event(&mut self, id: &muda::MenuId, modal_open: bool) {
+        if *id == self.native_menu.about_id {
+            self.show_about = true;
+        } else if *id == self.native_menu.open_project_id && !modal_open {
+            self.open_existing_project();
+        } else if *id == self.native_menu.export_report_id && !modal_open {
+            self.export_report_command();
+        } else if *id == self.native_menu.run_id && !modal_open {
+            self.run_command();
+        } else if *id == self.native_menu.stop_id && !modal_open {
+            self.stop_command();
+        }
     }
 }
 

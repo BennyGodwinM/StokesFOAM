@@ -658,8 +658,27 @@ pub(crate) mod test_window {
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, f: u32) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+        fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
         fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
     }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        private: u32,
+    }
+
+    const PM_REMOVE: u32 = 0x0001;
 
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     /// Layered (made fully transparent below), no taskbar button, never activated by a click —
@@ -749,6 +768,25 @@ pub(crate) mod test_window {
         pub(crate) fn restore(&self) {
             // SAFETY: `hwnd` is a live window owned by this test.
             unsafe { ShowWindow(self.hwnd, SW_RESTORE) };
+        }
+
+        /// Runs this thread's message loop until no message is waiting — what a real window's
+        /// event loop does with posted messages such as WM_CLOSE.
+        pub(crate) fn pump_messages(&self) {
+            let mut msg = Msg::default();
+            // SAFETY: `msg` outlives every call; messages are dispatched to this thread's windows.
+            unsafe {
+                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        /// `false` once the window has been destroyed (e.g. closed by WM_CLOSE).
+        pub(crate) fn is_open(&self) -> bool {
+            // SAFETY: plain value argument.
+            unsafe { IsWindow(self.hwnd) != 0 }
         }
 
         /// The window's current outer rectangle in screen coordinates.
