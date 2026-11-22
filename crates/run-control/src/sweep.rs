@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use wsl2_bridge::{Backend, BackendError};
+use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SweepError(pub String);
@@ -398,7 +398,7 @@ fn start_error_text(error: &BackendError) -> String {
 fn run_one_case(
     index: usize,
     dir: PathBuf,
-    distribution: &str,
+    installation: &OpenFoamInstallation,
     backend: Box<dyn Backend + Send>,
 ) -> CaseOutcome {
     let started_at = SystemTime::now();
@@ -413,7 +413,7 @@ fn run_one_case(
     };
     // Headless sweep cases each run single-process; concurrency comes from running several
     // cases at once (the sweep's own concurrency limit), not from decomposing any one of them.
-    let mut session = match RunSession::start(distribution, &outcome.dir, backend, 1) {
+    let mut session = match RunSession::start(installation, &outcome.dir, backend, 1) {
         Ok(session) => session,
         Err(e) => {
             outcome.failure = Some(start_error_text(&e));
@@ -456,7 +456,7 @@ fn run_one_case(
 pub fn run_sweep(
     variant_dirs: &[PathBuf],
     concurrency: usize,
-    distribution: &str,
+    installation: &OpenFoamInstallation,
     make_backend: impl Fn(usize) -> Box<dyn Backend + Send> + Send + Sync + 'static,
     on_progress: impl Fn(SweepProgress) + Send + Sync + 'static,
 ) -> SweepReport {
@@ -464,7 +464,7 @@ pub fn run_sweep(
     let queue = Arc::new(Mutex::new(queue));
     let make_backend = Arc::new(make_backend);
     let on_progress = Arc::new(on_progress);
-    let distribution = distribution.to_string();
+    let installation = installation.clone();
 
     let completed = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
@@ -478,7 +478,7 @@ pub fn run_sweep(
         let queue = Arc::clone(&queue);
         let make_backend = Arc::clone(&make_backend);
         let on_progress = Arc::clone(&on_progress);
-        let distribution = distribution.clone();
+        let installation = installation.clone();
         let completed = Arc::clone(&completed);
         let failed = Arc::clone(&failed);
         let converged = Arc::clone(&converged);
@@ -491,7 +491,7 @@ pub fn run_sweep(
                 dir: dir.clone(),
             });
             let backend = make_backend(index);
-            let outcome = run_one_case(index, dir, &distribution, backend);
+            let outcome = run_one_case(index, dir, &installation, backend);
             if outcome.failed {
                 failed.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -735,7 +735,11 @@ mod tests {
         let report = run_sweep(
             &variants,
             2,
-            "Ubuntu",
+            &wsl2_bridge::OpenFoamInstallation::new(
+                "Ubuntu",
+                "/usr/lib/openfoam/openfoam2406",
+                wsl2_bridge::OpenFoamVersion::V2406,
+            ),
             move |index| {
                 let now = concurrent_now_clone.fetch_add(1, Ordering::SeqCst) + 1;
                 max_concurrent_clone.fetch_max(now, Ordering::SeqCst);

@@ -352,12 +352,12 @@
       }
     },
     {
-      "id": "TOR-04-LTsOl3C",
+      "id": "TOR-04-FYjFDY2",
       "traces_to": {
         "vision": [
           {
             "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "The goal of zero manual file edits from geometry to result means one case definition must run on either supported version and match that version's own tutorial result, so switching version must not require hand-editing."
+            "paraphrase": "The goal of zero manual file edits from geometry to result means one case definition must run on either supported version and give the same result as that case run by hand with the version's own solver, so switching version must not require hand-editing."
           }
         ],
         "conops": [
@@ -373,7 +373,8 @@
           }
         ],
         "claude_md": []
-      }
+      },
+      "rationale": "Supersedes TOR-04-LTsOl3C (CR-uxbPk3r): the app meshes imported geometry with snappyHexMesh and writes its own schemes, so it cannot reproduce a tutorial's hand-built mesh, and OpenFOAM 11's incompressibleFluid/pitzDaily tutorial is transient; the comparison is now the same case run by hand with each version's own solver."
     },
     {
       "id": "TOR-04-egM57yq",
