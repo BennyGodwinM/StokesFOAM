@@ -284,7 +284,8 @@ impl CaseSetupWizard {
             .selected_text("Select a solver family")
             .show_ui(ui, |ui| {
                 let family = SolverFamily::SteadyIncompressibleRans;
-                if ui.selectable_label(false, family.label()).clicked() {
+                if crate::widgets::selectable::selectable_label(ui, false, family.label()).clicked()
+                {
                     chosen = Some(family);
                 }
             })
@@ -505,13 +506,13 @@ impl CaseSetupWizard {
                         .selected_text(assignment.role.map(|r| r.label()).unwrap_or("—"))
                         .show_ui(ui, |ui| {
                             for role in PatchRole::ALL {
-                                selected |= ui
-                                    .selectable_value(
-                                        &mut assignment.role,
-                                        Some(role),
-                                        role.label(),
-                                    )
-                                    .changed();
+                                selected |= crate::widgets::selectable::selectable_value(
+                                    ui,
+                                    &mut assignment.role,
+                                    Some(role),
+                                    role.label(),
+                                )
+                                .changed();
                             }
                         })
                         .response
@@ -604,9 +605,13 @@ impl CaseSetupWizard {
             .selected_text(model.name())
             .show_ui(ui, |ui| {
                 for candidate in TurbulenceModel::ALL {
-                    selected |= ui
-                        .selectable_value(model, candidate, candidate.name())
-                        .changed();
+                    selected |= crate::widgets::selectable::selectable_value(
+                        ui,
+                        model,
+                        candidate,
+                        candidate.name(),
+                    )
+                    .changed();
                 }
             })
             .response

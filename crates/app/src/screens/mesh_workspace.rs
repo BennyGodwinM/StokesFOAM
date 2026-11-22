@@ -878,7 +878,9 @@ impl MeshWorkspace {
                 ui.end_row();
                 for (i, check) in checks.iter().enumerate() {
                     let selected = self.highlighted_check == Some(i);
-                    if ui.selectable_label(selected, &check.name).clicked() {
+                    if crate::widgets::selectable::selectable_label(ui, selected, &check.name)
+                        .clicked()
+                    {
                         action.row_clicked = Some(i);
                     }
                     // TOR-02-O3QQncJ: the measured value exactly as checkMesh printed it.
