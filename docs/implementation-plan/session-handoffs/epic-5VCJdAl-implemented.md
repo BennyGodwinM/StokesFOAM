@@ -68,7 +68,7 @@ Implementer's own assessment; `/peak-workflow:wrapup-epic` re-verifies independe
 | TOR | Verdict | Test(s) | Implementation |
 |---|---|---|---|
 | TOR-04-pSBKRkN | PASS | `openfoam_settings/tests.rs` `test_tor_04_psbkrkn_*`; `wsl2-bridge` parsers; `real_wsl.rs` real detection | `installation.rs` `detect_all` / `WslProbe`; `openfoam_settings.rs` `render_states` |
-| TOR-04-bUeOlDv | PASS | `test_tor_04_buelodv_*` (screen and app); `cli.rs` resolution order | `choose_single_installation`; `resolve_installation` single case |
+| TOR-04-bUeOlDv | PASS | `test_tor_04_bueoldv_*` (screen and app); `cli.rs` resolution order | `choose_single_installation`; `resolve_installation` single case |
 | TOR-04-YAONFMQ | PASS | `test_tor_04_yaonfmq_refresh_finds_a_new_installation` | Refresh → `start_detection` |
 | TOR-04-Vu65wfm | PASS | `test_tor_04_vu65wfm_*` (mapping and screen) | `wsl_unc_to_distro_path`, `browse_folder` |
 | TOR-04-N2PnXRl | PASS | `test_tor_04_n2pnxrl_*` | `FolderProbe::NoBashrc` → `NO_BASHRC_TEXT` |

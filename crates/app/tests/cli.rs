@@ -485,13 +485,22 @@ fn test_tor_04_unb7htu_chosen_installation_missing_exits_1() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// (label, fixture installations, saved choice, extra arguments, expected stderr line)
+type ResolutionCase<'a> = (
+    &'a str,
+    &'a str,
+    Option<(&'a str, &'a str)>,
+    &'a [&'a str],
+    &'a str,
+);
+
 /// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-bUeOlDv (resolution order, stub backend): the
 /// saved choice is used when no option is given; `--openfoam` overrides it; with nothing
 /// chosen and one installation, that one is used. The version each run reports in its log
 /// headers is checked against the real solvers (`gui::tests::…_real_headless…`).
 #[test]
-fn test_tor_04_mvwryn1_b7idm8a_buelodv_resolution_order() {
-    let cases: [(&str, &str, Option<(&str, &str)>, &[&str], &str); 3] = [
+fn test_tor_04_mvwryn1_b7idm8a_bueoldv_resolution_order() {
+    let cases: [ResolutionCase; 3] = [
         (
             "mvwryn1",
             BOTH,
@@ -507,7 +516,7 @@ fn test_tor_04_mvwryn1_b7idm8a_buelodv_resolution_order() {
             "Using OpenFOAM v2406 at /usr/lib/openfoam/openfoam2406 in WSL2 distribution 'Ubuntu'.",
         ),
         (
-            "buelodv",
+            "bueoldv",
             "Ubuntu|v2406|/usr/lib/openfoam/openfoam2406",
             None,
             &[],
