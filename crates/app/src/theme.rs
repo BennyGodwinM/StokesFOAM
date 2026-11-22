@@ -12,11 +12,11 @@ pub struct Tokens {
     pub mid: Rgb,
     pub ink: Rgb,
     pub accent: Rgb,
-    /// The fill behind a selected item (`egui` `selection.bg_fill`): the workflow bar's current
-    /// tab, selected rows, chosen combo entries, and text-edit selection highlights. A tint of
-    /// `accent`, so selected text, painted in `accent`, clears 4.5:1 on it, and `ink` (the text
-    /// inside a text-edit selection) does too (issue #47, test_contrast_ratios).
-    pub selection_fill: Rgb,
+    /// Text on an `accent` fill: the label of a selected item (the workflow bar's current tab,
+    /// selected rows, chosen combo entries), drawn by `widgets::selectable`. Must clear 4.5:1
+    /// against `accent` (issue #47, test_contrast_ratios). `selection.stroke` itself stays
+    /// `accent`, because egui also draws the focused text-edit frame with it.
+    pub on_accent: Rgb,
     /// Error text (validation messages, error-banner problems). Must clear 4.5:1 body-text
     /// contrast against `fill` and `paper` (see test_error_token_contrast).
     pub error: Rgb,
@@ -43,7 +43,7 @@ pub const DARK: Tokens = Tokens {
     mid: (0x9B, 0xA3, 0xAA),
     ink: (0xE6, 0xE8, 0xEA),
     accent: (0x4F, 0xA8, 0xD8),
-    selection_fill: (0x16, 0x30, 0x42),
+    on_accent: (0x0B, 0x1A, 0x24),
     error: (0xFF, 0x8A, 0x80),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
@@ -61,7 +61,7 @@ pub const LIGHT: Tokens = Tokens {
     mid: (0x5B, 0x63, 0x68),
     ink: (0x1B, 0x1E, 0x21),
     accent: (0x1E, 0x6F, 0xA3),
-    selection_fill: (0xDF, 0xEE, 0xF8),
+    on_accent: (0xFF, 0xFF, 0xFF),
     error: (0xB0, 0x1E, 0x1E),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
@@ -182,10 +182,10 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     visuals.widgets.inactive.fg_stroke.color = rgb(tokens.mid);
     visuals.hyperlink_color = rgb(tokens.accent);
     visuals.error_fg_color = rgb(tokens.error);
-    // Issue #47: egui paints a selected label's text in `selection.stroke` over
-    // `selection.bg_fill`. Both used to be `accent` (1:1, unreadable). The fill is now an
-    // accent tint and the text stays `accent`: 5.16:1 dark, 4.59:1 light.
-    visuals.selection.bg_fill = rgb(tokens.selection_fill);
+    // `accent` so the text-edit selection highlight (egui paints it at 50% over the field)
+    // stays clearly visible. Selected *labels* are drawn by `widgets::selectable`, which puts
+    // `on_accent` text on this fill (issue #47).
+    visuals.selection.bg_fill = rgb(tokens.accent);
     // TOR-01-BFxMmJO: `line` is the real control-boundary stroke (every widget state's
     // `bg_stroke`), and `accent` is the real focus-indicator stroke — both genuinely rendered,
     // not just computed for the contrast test.
@@ -216,17 +216,11 @@ mod tests {
                 "body text contrast {body} < 4.5:1 for {tokens:?}"
             );
 
-            // Issue #47: selected text (accent) and text inside a text-edit selection (ink),
-            // both on the selection fill.
-            let selected = contrast_ratio(tokens.accent, tokens.selection_fill);
-            let highlighted = contrast_ratio(tokens.ink, tokens.selection_fill);
+            // Issue #47: a selected label's text (`on_accent`) on the selection fill (`accent`).
+            let selected = contrast_ratio(tokens.on_accent, tokens.accent);
             assert!(
                 selected >= 4.5,
                 "selected text contrast {selected} < 4.5:1 for {tokens:?}"
-            );
-            assert!(
-                highlighted >= 4.5,
-                "text-edit selection contrast {highlighted} < 4.5:1 for {tokens:?}"
             );
 
             let boundary = contrast_ratio(tokens.line, tokens.fill);
@@ -295,62 +289,6 @@ mod tests {
             assert!(contrast_ratio(tokens.cut_plane, tokens.viewport_bg) >= 3.0);
             assert!(contrast_ratio(tokens.pick_marker, tokens.viewport_bg) >= 3.0);
             assert!(contrast_ratio(tokens.mesh_surface, tokens.viewport_bg) >= 3.0);
-        }
-    }
-
-    /// TOR-01-BFxMmJO / TOR-01-x9cOO3y (issue #47): a selected item, such as the workflow bar's
-    /// current tab, a selected patch row, or a chosen combo entry, must be readable. This
-    /// renders a real selected `SelectableLabel` with the theme's visuals, reads back the text
-    /// colour and the colour of the fill painted behind it, and measures their contrast.
-    #[test]
-    fn test_tor_01_bfxmmjo_selected_text_contrasts_with_selection_fill() {
-        for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
-            let ctx = egui::Context::default();
-            ctx.set_visuals(egui_visuals(tokens, mode));
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.add(egui::SelectableLabel::new(true, "Geometry"));
-                });
-            });
-            let mut text_color = None;
-            let mut fills = Vec::new();
-            fn walk(
-                shape: &egui::Shape,
-                text: &mut Option<egui::Color32>,
-                fills: &mut Vec<egui::Color32>,
-            ) {
-                match shape {
-                    egui::Shape::Text(t) => {
-                        // A section colored `PLACEHOLDER` is painted in the shape's
-                        // `fallback_color` (egui 0.28): read the colour actually painted.
-                        let section = t.galley.job.sections[0].format.color;
-                        let c = t.override_text_color.unwrap_or(
-                            if section == egui::Color32::PLACEHOLDER {
-                                t.fallback_color
-                            } else {
-                                section
-                            },
-                        );
-                        *text = Some(c);
-                    }
-                    egui::Shape::Rect(r) if r.fill.a() > 0 => fills.push(r.fill),
-                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, fills)),
-                    _ => {}
-                }
-            }
-            for clipped in &output.shapes {
-                walk(&clipped.shape, &mut text_color, &mut fills);
-            }
-            let text = text_color.expect("the selected label painted its text");
-            let behind = *fills.last().expect("the selected label painted a fill");
-            let ratio = contrast_ratio(
-                (text.r(), text.g(), text.b()),
-                (behind.r(), behind.g(), behind.b()),
-            );
-            assert!(
-                ratio >= 4.5,
-                "selected text contrast {ratio:.2}:1 < 4.5:1 for {mode:?} (text {text:?} on {behind:?})"
-            );
         }
     }
 

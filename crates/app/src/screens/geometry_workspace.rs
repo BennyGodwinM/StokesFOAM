@@ -850,7 +850,12 @@ impl GeometryWorkspace {
             .selected_text(self.new_project_units.to_string())
             .show_ui(ui, |ui| {
                 for unit in Units::ALL {
-                    ui.selectable_value(&mut self.new_project_units, unit, unit.to_string());
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut self.new_project_units,
+                        unit,
+                        unit.to_string(),
+                    );
                 }
             });
         ui.horizontal(|ui| {
@@ -1110,7 +1115,11 @@ impl GeometryWorkspace {
             .show_rows(ui, row_height, triangle_count, |ui, rows| {
                 for face in rows.map(|r| r as u32) {
                     let selected = self.selected_faces.contains(&face);
-                    let response = ui.selectable_label(selected, format!("face {face}"));
+                    let response = crate::widgets::selectable::selectable_label(
+                        ui,
+                        selected,
+                        format!("face {face}"),
+                    );
                     if response.clicked() {
                         let add = ui.input(|i| i.modifiers.command);
                         self.select_face(face, add);
@@ -1226,9 +1235,7 @@ impl GeometryWorkspace {
         let transform = PreviewTransform::fit(mesh, response.rect.shrink(8.0));
         let stroke =
             egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.fg_stroke.color);
-        // The accent (`selection.stroke`), not `selection.bg_fill`: since issue #47 that fill is
-        // a subtle tint that would vanish against the viewport canvas.
-        let selected_color = ui.visuals().selection.stroke.color;
+        let selected_color = ui.visuals().selection.bg_fill;
 
         if mesh.triangles.len() <= PREVIEW_EDGE_LIMIT {
             for (i, tri) in mesh.triangles.iter().enumerate() {
