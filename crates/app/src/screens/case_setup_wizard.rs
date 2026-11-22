@@ -15,6 +15,7 @@ use case_writer::wizard_state::{
     depends_on_inflow_patch, ErrorLocation, FieldError, FieldId, MeshPatch, PatchRole,
     SchemeDefaults, SolverFamily, TurbulenceModel, WizardState, UNASSIGNED_ROLE,
 };
+use case_writer::units::LengthUnit;
 use change_history::{ChangeEntry, FieldChange};
 use geometry::patch::PatchSet;
 use std::path::Path;
@@ -54,11 +55,12 @@ impl WizardStep {
         }
     }
 
-    /// This step's own validation errors (none on Review, which only summarises).
-    fn errors(&self, wizard: &WizardState) -> Vec<FieldError> {
+    /// This step's own validation errors (none on Review, which only summarises). `unit` is the
+    /// project's length unit (the force and moment references are entered in it).
+    fn errors(&self, wizard: &WizardState, unit: Option<LengthUnit>) -> Vec<FieldError> {
         match self {
             WizardStep::PatchRoles => wizard.patch_role_errors(),
-            WizardStep::BoundaryConditions => wizard.boundary_condition_errors(),
+            WizardStep::BoundaryConditions => wizard.boundary_condition_errors(unit),
             WizardStep::Numerics => wizard.numerics_errors(),
             WizardStep::Review => Vec::new(),
         }
@@ -85,6 +87,11 @@ pub struct CaseSetupWizard {
     /// The geometry chord in metres when the wizard started (TOR-03-IKDRVS2 length-scale
     /// default); `None` when no geometry/project unit was available.
     pub chord_m: Option<f64>,
+    /// TOR-03-vR41Xtr / TOR-03-M4puXO2: the project's length unit — the moment centre and
+    /// reference lengths are entered in it and written in metres. Set from the project by
+    /// `gui.rs` every frame; `None` (no project) makes switched-on monitoring an error naming
+    /// the next action, never an assumed unit.
+    pub length_unit: Option<LengthUnit>,
     /// TOR-06-euXu5ZG: every field's value as of the last committed edit — what the next
     /// commit diffs against. `None` until the wizard has started (or after a load, until the
     /// next frame re-baselines it).
@@ -108,6 +115,16 @@ pub enum CaseRebuild {
     /// them and must be completed again before the case can be written (the message names the
     /// first problem).
     NeedsSetup(String),
+}
+
+/// TOR-03-U7VCOFp: the force and moment monitoring checkbox's label.
+pub const FORCE_MONITORING_LABEL: &str = "Monitor forces and moments";
+
+/// A direction as the Review step and the pitch read-out show it: `(1, 0, 0)` — components at
+/// full precision, with a negative zero shown as `0`.
+pub fn vector_display(v: [f64; 3]) -> String {
+    let c = |x: f64| if x == 0.0 { "0".to_string() } else { x.to_string() };
+    format!("({}, {}, {})", c(v[0]), c(v[1]), c(v[2]))
 }
 
 /// The egui id of a wizard text field.
@@ -228,6 +245,11 @@ impl CaseSetupWizard {
             }
             ScreenState::Error => self.render_error_state(ui),
             ScreenState::Populated => {
+                // A project file from before Epic KkBQccl kept lRef/Aref in metres: convert them
+                // once into the project's unit (a no-op afterwards).
+                if let Some(unit) = self.length_unit {
+                    self.wizard.migrate_legacy_reference_units(unit);
+                }
                 if self.solved {
                     ui.label("Case written — no manual dictionary edit required.");
                     return;
@@ -240,7 +262,11 @@ impl CaseSetupWizard {
                     self.commit_edits();
                 }
                 if solve {
-                    match case_writer::dict_writer::write_case(case_dir, &self.wizard) {
+                    match case_writer::dict_writer::write_case(
+                        case_dir,
+                        &self.wizard,
+                        self.length_unit,
+                    ) {
                         Ok(()) => {
                             tracing::info!("case setup: case written");
                             self.solved = true;
@@ -410,13 +436,13 @@ impl CaseSetupWizard {
         if !self.solved {
             return CaseRebuild::WizardUpdated;
         }
-        if let Some(first) = self.wizard.all_errors().into_iter().next() {
+        if let Some(first) = self.wizard.all_errors(self.length_unit).into_iter().next() {
             self.solved = false;
             self.step_index = 0;
             self.show_step_errors = false;
             return CaseRebuild::NeedsSetup(first.message);
         }
-        match case_writer::dict_writer::write_case(case_dir, &self.wizard) {
+        match case_writer::dict_writer::write_case(case_dir, &self.wizard, self.length_unit) {
             Ok(()) => {
                 tracing::info!("case setup: case rewritten from the rebuilt change history");
                 CaseRebuild::CaseRewritten
@@ -477,7 +503,7 @@ impl CaseSetupWizard {
     /// TOR-03-uvQrkP0: one row per mesh patch — name, role control (labelled by the name), and
     /// that row's validation error beside it.
     fn render_patch_roles_step(&mut self, ui: &mut egui::Ui) {
-        let errors = WizardStep::PatchRoles.errors(&self.wizard);
+        let errors = WizardStep::PatchRoles.errors(&self.wizard, self.length_unit);
         let mut ids = Vec::new();
         let rows: Vec<(String, Option<String>)> = self
             .wizard
@@ -539,7 +565,7 @@ impl CaseSetupWizard {
 
     /// TOR-03-tJKl1WO: the inflow and fluid values, each required, with inline errors.
     fn render_boundary_conditions_step(&mut self, ui: &mut egui::Ui) {
-        let errors = WizardStep::BoundaryConditions.errors(&self.wizard);
+        let errors = WizardStep::BoundaryConditions.errors(&self.wizard, self.length_unit);
         let fields = [
             (FieldId::InletVelocity, "Inlet velocity (m/s)"),
             (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
@@ -570,33 +596,7 @@ impl CaseSetupWizard {
             }
         }
 
-        // TOR-04-PAzJ5Rl: the force coefficients' reference values, needed once a patch is a
-        // Wall (the forceCoeffs function object integrates over the Wall patches).
-        if self.wizard.has_wall_patch() {
-            ui.label("Force coefficients (Wall patches)");
-            for (id, label) in [
-                (FieldId::ReferenceLength, "Reference length (m)"),
-                (FieldId::ReferenceArea, "Reference area (m^2)"),
-            ] {
-                let location = ErrorLocation::Field(id);
-                let focus = self.take_focus(&errors, &location);
-                let typed = !self.text_of(id).trim().is_empty();
-                let error = self
-                    .visible_error(&errors, &location, typed)
-                    .map(str::to_string);
-                self.commit_requested |= text_field(
-                    ui,
-                    label,
-                    self.text_of_mut(id),
-                    field_id(id),
-                    error.as_deref(),
-                    focus,
-                );
-                if let Some(hint) = self.default_hint(id) {
-                    ui.weak(hint);
-                }
-            }
-        }
+        self.render_force_monitoring(ui, &errors);
 
         let label = ui.label("Turbulence model");
         let model = &mut self.wizard.schemes.turbulence_model;
@@ -619,8 +619,86 @@ impl CaseSetupWizard {
         self.commit_requested |= selected;
     }
 
+    /// TOR-03-U7VCOFp / TOR-03-N4s1gMg / TOR-03-PgMEjaV: the "Monitor forces and moments"
+    /// choice — unchecked until the user checks it — and, once checked, its inputs, each shown
+    /// empty until typed (no prefill), with its unit in the label (the project's length unit for
+    /// lengths) and its error beneath it; then the pitch axis the drag and lift directions give
+    /// (lift × drag), read-only.
+    fn render_force_monitoring(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
+        if ui
+            .checkbox(&mut self.wizard.force_monitoring, FORCE_MONITORING_LABEL)
+            .changed()
+        {
+            self.commit_requested = true;
+        }
+        if let Some(error) = self
+            .visible_error(errors, &ErrorLocation::ForceMonitoring, true)
+            .map(str::to_string)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if !self.wizard.force_monitoring {
+            return;
+        }
+        let unit = self.length_unit.map(LengthUnit::label).unwrap_or("no project unit");
+        let labels = [
+            (FieldId::MomentCentreX, format!("Moment centre X ({unit})")),
+            (FieldId::MomentCentreY, format!("Moment centre Y ({unit})")),
+            (FieldId::MomentCentreZ, format!("Moment centre Z ({unit})")),
+            (FieldId::FreestreamDensity, "Freestream density (kg/m^3)".to_string()),
+            (FieldId::ReferenceLength, format!("Reference length ({unit})")),
+            (FieldId::ReferenceArea, format!("Reference area ({unit}^2)")),
+            (FieldId::DragDirection, "Drag direction (x, y, z)".to_string()),
+            (FieldId::LiftDirection, "Lift direction (x, y, z)".to_string()),
+        ];
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            for (id, label) in labels {
+                let location = ErrorLocation::Field(id);
+                let focus = self.take_focus(errors, &location);
+                let typed = !self.text_of(id).trim().is_empty();
+                let error = self
+                    .visible_error(errors, &location, typed)
+                    .map(str::to_string);
+                self.commit_requested |= text_field(
+                    ui,
+                    &label,
+                    self.text_of_mut(id),
+                    field_id(id),
+                    error.as_deref(),
+                    focus,
+                );
+            }
+            ui.weak(format!("Pitch axis (lift x drag): {}", self.pitch_axis_text()));
+        });
+    }
+
+    /// The pitch axis the current drag and lift directions give (lift × drag, unit length), or
+    /// "—" while either is missing or invalid.
+    fn pitch_axis_text(&self) -> String {
+        let parse = |text: &str| {
+            case_writer::wizard_state::parse_vector(text)
+                .filter(|v| v.iter().map(|c| c * c).sum::<f64>().sqrt()
+                    >= case_writer::wizard_state::MIN_DIRECTION_LENGTH)
+                .map(case_writer::wizard_state::unit_vector)
+        };
+        match (
+            parse(&self.wizard.drag_direction_text),
+            parse(&self.wizard.lift_direction_text),
+        ) {
+            (Some(drag), Some(lift))
+                if case_writer::wizard_state::dot(drag, lift).abs()
+                    <= case_writer::wizard_state::PERPENDICULAR_TOLERANCE =>
+            {
+                vector_display(case_writer::wizard_state::unit_vector(
+                    case_writer::wizard_state::cross(lift, drag),
+                ))
+            }
+            _ => "—".to_string(),
+        }
+    }
+
     fn render_numerics_step(&mut self, ui: &mut egui::Ui) {
-        let errors = WizardStep::Numerics.errors(&self.wizard);
+        let errors = WizardStep::Numerics.errors(&self.wizard, self.length_unit);
         for (id, label) in [
             (FieldId::DivScheme, "Divergence scheme"),
             (FieldId::GradScheme, "Gradient scheme"),
@@ -655,11 +733,6 @@ impl CaseSetupWizard {
             {
                 Some("Default: air at 20 °C".to_string())
             }
-            FieldId::ReferenceLength => {
-                let chord = self.chord_m?;
-                (Some(text.to_string()) == WizardState::reference_length_default_text(Some(chord)))
-                    .then(|| "Default: the chord (geometry X-extent)".to_string())
-            }
             FieldId::TurbulenceLengthScale => {
                 let chord = self.chord_m?;
                 (Some(text.to_string()) == WizardState::length_scale_default_text(Some(chord)))
@@ -675,33 +748,11 @@ impl CaseSetupWizard {
     }
 
     fn text_of(&self, id: FieldId) -> &str {
-        let w = &self.wizard;
-        match id {
-            FieldId::InletVelocity => &w.inlet_velocity_text,
-            FieldId::TurbulenceIntensity => &w.turbulence_intensity_text,
-            FieldId::TurbulenceLengthScale => &w.turbulence_length_scale_text,
-            FieldId::KinematicViscosity => &w.kinematic_viscosity_text,
-            FieldId::ReferenceLength => &w.reference_length_text,
-            FieldId::ReferenceArea => &w.reference_area_text,
-            FieldId::DivScheme => &w.schemes.div_scheme,
-            FieldId::GradScheme => &w.schemes.grad_scheme,
-            FieldId::LaplacianScheme => &w.schemes.laplacian_scheme,
-        }
+        self.wizard.field_text(id)
     }
 
     fn text_of_mut(&mut self, id: FieldId) -> &mut String {
-        let w = &mut self.wizard;
-        match id {
-            FieldId::InletVelocity => &mut w.inlet_velocity_text,
-            FieldId::TurbulenceIntensity => &mut w.turbulence_intensity_text,
-            FieldId::TurbulenceLengthScale => &mut w.turbulence_length_scale_text,
-            FieldId::KinematicViscosity => &mut w.kinematic_viscosity_text,
-            FieldId::ReferenceLength => &mut w.reference_length_text,
-            FieldId::ReferenceArea => &mut w.reference_area_text,
-            FieldId::DivScheme => &mut w.schemes.div_scheme,
-            FieldId::GradScheme => &mut w.schemes.grad_scheme,
-            FieldId::LaplacianScheme => &mut w.schemes.laplacian_scheme,
-        }
+        self.wizard.field_text_mut(id)
     }
 
     /// TOR-03-sQ3UyPe: the review step's "Solve" button, disabled until every step's fields
@@ -733,26 +784,11 @@ impl CaseSetupWizard {
             "Turbulence model: {}",
             self.wizard.schemes.turbulence_model.name()
         ));
-        // TOR-04-PAzJ5Rl: what the forceCoeffs function object will use, declared in full.
-        if self.wizard.has_wall_patch() {
-            let text = |id| {
-                let t = self.text_of(id).trim();
-                if t.is_empty() {
-                    "—".to_string()
-                } else {
-                    t.to_string()
-                }
-            };
-            let [cx, cy, cz] = case_writer::dict_writer::MOMENT_CENTRE;
-            ui.label(format!(
-                "Force coefficients: lRef {} m, Aref {} m^2, magUInf = inlet velocity; drag +x, \
-                 lift +y, pitch axis +z, moment centre ({cx}, {cy}, {cz})",
-                text(FieldId::ReferenceLength),
-                text(FieldId::ReferenceArea)
-            ));
+        for line in self.force_monitoring_review_lines() {
+            ui.label(line);
         }
 
-        let errors = self.wizard.all_errors();
+        let errors = self.wizard.all_errors(self.length_unit);
         let all_valid = errors.is_empty();
         if !all_valid {
             ui.colored_label(
@@ -766,6 +802,50 @@ impl CaseSetupWizard {
         let solve = ui.add_enabled(all_valid, egui::Button::new("Solve"));
         self.solve_button_id = Some(solve.id);
         solve.clicked() && all_valid
+    }
+
+    /// TOR-03-U7VCOFp / TOR-03-vR41Xtr / TOR-03-M4puXO2 / TOR-03-CalFuzr / TOR-03-PgMEjaV: the
+    /// Review step's force and moment lines — "Force and moment monitoring: off", or every value
+    /// the force function objects will be written with, with its unit: the moment centre and
+    /// reference lengths in the project's unit (as entered), the density, the freestream speed
+    /// (the inlet speed), and the unit drag and lift directions with the derived pitch axis.
+    pub fn force_monitoring_review_lines(&self) -> Vec<String> {
+        if !self.wizard.force_monitoring {
+            return vec!["Force and moment monitoring: off".to_string()];
+        }
+        let unit = self.length_unit.map(LengthUnit::label).unwrap_or("—");
+        let shown = |text: &str| -> String {
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".to_string())
+        };
+        let w = &self.wizard;
+        let centre: Vec<String> = w.moment_centre_text.iter().map(|t| shown(t)).collect();
+        let refs = w.force_references(self.length_unit).ok().flatten();
+        let direction = |v: Option<[f64; 3]>| v.map(vector_display).unwrap_or_else(|| "—".into());
+        vec![
+            "Force and moment monitoring: on".to_string(),
+            format!("Moment centre: ({}) {unit}", centre.join(", ")),
+            format!(
+                "Freestream density: {} kg/m^3",
+                shown(&w.freestream_density_text)
+            ),
+            format!("Reference length: {} {unit}", shown(&w.reference_length_text)),
+            format!("Reference area: {} {unit}^2", shown(&w.reference_area_text)),
+            format!(
+                "Freestream speed: {} m/s (the inlet speed)",
+                shown(&w.inlet_velocity_text)
+            ),
+            format!("Drag direction: {}", direction(refs.map(|r| r.drag_dir))),
+            format!("Lift direction: {}", direction(refs.map(|r| r.lift_dir))),
+            format!(
+                "Pitch axis: {} as lift x drag",
+                direction(refs.map(|r| r.pitch_axis))
+            ),
+        ]
     }
 
     /// Renders the current step and the Back/Next navigation; returns `true` once "Solve" is
@@ -824,7 +904,7 @@ impl CaseSetupWizard {
             .take(self.step_index + 1)
             .skip(first_checked);
         for (index, step) in checked {
-            if !step.errors(&self.wizard).is_empty() {
+            if !step.errors(&self.wizard, self.length_unit).is_empty() {
                 self.step_index = index;
                 self.show_step_errors = true;
                 self.needs_focus = true;
@@ -932,9 +1012,9 @@ mod tests {
         wizard.wizard.kinematic_viscosity_text = "1.5e-5".into();
     }
 
-    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+    fn raw_input_sized(events: Vec<egui::Event>, size: egui::Vec2) -> egui::RawInput {
         egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..Default::default()
         }
@@ -949,6 +1029,9 @@ mod tests {
         geometry: PatchSet,
         /// The chord the app passes from `GeometryWorkspace::chord_meters()`.
         chord_m: Option<f64>,
+        /// The window size (the 1024 x 768 floor unless a test needs every field visible at
+        /// once).
+        size: egui::Vec2,
     }
 
     impl Harness {
@@ -961,6 +1044,7 @@ mod tests {
                 case_dir,
                 geometry: PatchSet::default(),
                 chord_m: None,
+                size: SCREEN,
             }
         }
 
@@ -971,8 +1055,9 @@ mod tests {
                 case_dir,
                 geometry,
                 chord_m,
+                size,
             } = self;
-            ctx.run(raw_input(events), |ctx| {
+            ctx.run(raw_input_sized(events, *size), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -1451,7 +1536,7 @@ mod tests {
         assert_eq!(wizard.wizard.turbulence_intensity_text, "");
         assert!(wizard
             .wizard
-            .boundary_condition_errors()
+            .boundary_condition_errors(None)
             .iter()
             .any(|e| e.message == "Turbulence length scale is required. Enter a value in m."));
     }
@@ -1599,5 +1684,288 @@ mod tests {
         assert_eq!(edits[0].patch_referenced.as_deref(), Some("inlet"));
         assert_eq!(edits[0].timestamp.len(), "2026-01-01T00:00:00Z".len());
         assert!(h.focused().is_none(), "Enter completed the edit");
+    }
+
+    // ---- Force and moment references (Epic KkBQccl) -----------------------------------------
+
+    /// A window tall enough to show every Boundary Conditions field with monitoring on.
+    const TALL: egui::Vec2 = egui::vec2(1024.0, 1600.0);
+
+    /// A wizard on the Boundary Conditions step of a project in `unit`, whose mesh has an
+    /// inlet and the Wall patch "wing", with the physical inputs filled.
+    fn wing_wizard(label: &str, unit: LengthUnit) -> Harness {
+        let dir = meshed_case_dir(label);
+        let mut wizard = CaseSetupWizard {
+            length_unit: Some(unit),
+            ..CaseSetupWizard::default()
+        };
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("inlet", "patch"), ("wing", "wall")]),
+        );
+        wizard.wizard.patch_roles[0].role = Some(PatchRole::Inlet);
+        wizard.wizard.patch_roles[1].role = Some(PatchRole::Wall);
+        fill_valid_values(&mut wizard);
+        wizard.step_index = 1;
+        let mut h = Harness::new(wizard, dir);
+        h.size = TALL;
+        h
+    }
+
+    /// Types every monitoring input except those in `skip`, as a user would.
+    fn type_references(h: &mut Harness, skip: &[FieldId], lift: &str, density: &str) {
+        for (id, text) in [
+            (FieldId::MomentCentreX, "250"),
+            (FieldId::MomentCentreY, "0"),
+            (FieldId::MomentCentreZ, "50"),
+            (FieldId::FreestreamDensity, density),
+            (FieldId::ReferenceLength, "1000"),
+            (FieldId::ReferenceArea, "200000"),
+            (FieldId::DragDirection, "(1, 0, 0)"),
+            (FieldId::LiftDirection, lift),
+        ] {
+            if !skip.contains(&id) {
+                h.type_into(field_id(id), text);
+            }
+        }
+    }
+
+    /// TOR-03-U7VCOFp — Given a case whose mesh has the Wall patch "wing", When the user opens
+    /// the Boundary Conditions step, Then "Monitor forces and moments" is unchecked and none of
+    /// its fields is shown; When only inlet velocity and intensity (with the declared defaults)
+    /// are set and the Review step is reached, Then it states "Force and moment monitoring:
+    /// off" And "Solve" is enabled; When "Solve" is clicked, Then the written controlDict has
+    /// no forces and no forceCoeffs function object.
+    #[test]
+    fn test_tor_03_u7vcofp_checkbox_unchecked_review_off_solve_enabled_no_force_objects() {
+        let mut h = wing_wizard("u7vcofp", LengthUnit::Millimetre);
+        let output = h.settle();
+        assert!(!h.wizard.wizard.force_monitoring);
+        assert!(text_list(&output).contains(&FORCE_MONITORING_LABEL.to_string()));
+        assert!(
+            !text_list(&output)
+                .iter()
+                .any(|t| t.starts_with("Moment centre") || t.starts_with("Freestream density")),
+            "no monitoring field while unchecked: {:?}",
+            text_list(&output)
+        );
+        h.click_text("Next");
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Review);
+        assert!(text_list(&output).contains(&"Force and moment monitoring: off".to_string()));
+        let solve = h.wizard.solve_button_id.unwrap();
+        assert!(h.ctx.read_response(solve).unwrap().enabled());
+        h.click_text("Solve");
+        assert!(h.wizard.solved, "{:?}", h.wizard.error_messages);
+        let control = std::fs::read_to_string(h.case_dir.join("system/controlDict")).unwrap();
+        assert!(!control.contains("type            forces;"), "{control}");
+        assert!(!control.contains("type            forceCoeffs;"), "{control}");
+    }
+
+    /// TOR-03-N4s1gMg — Given a millimetre project whose mesh has the Wall patch "wing", When
+    /// the user checks "Monitor forces and moments", Then every monitoring field is shown empty;
+    /// When every one but "Moment centre" Z is filled and "Next" is clicked, Then it shows
+    /// "Moment centre Z is required. Enter a value in mm.", focus moves to that field, and
+    /// "Solve" stays disabled.
+    #[test]
+    fn test_tor_03_n4s1gmg_check_shows_empty_fields_missing_z_message_and_focus() {
+        let mut h = wing_wizard("n4s1gmg", LengthUnit::Millimetre);
+        let output = h.click_text(FORCE_MONITORING_LABEL);
+        assert!(h.wizard.wizard.force_monitoring);
+        for label in [
+            "Moment centre X (mm)",
+            "Moment centre Y (mm)",
+            "Moment centre Z (mm)",
+            "Freestream density (kg/m^3)",
+            "Reference length (mm)",
+            "Reference area (mm^2)",
+            "Drag direction (x, y, z)",
+            "Lift direction (x, y, z)",
+        ] {
+            assert!(text_list(&output).contains(&label.to_string()), "{label}");
+        }
+        for id in [
+            FieldId::MomentCentreX,
+            FieldId::MomentCentreY,
+            FieldId::MomentCentreZ,
+            FieldId::FreestreamDensity,
+            FieldId::ReferenceLength,
+            FieldId::ReferenceArea,
+            FieldId::DragDirection,
+            FieldId::LiftDirection,
+        ] {
+            assert!(h.wizard.text_of(id).is_empty(), "{id:?} is not empty");
+            assert!(h.ctx.read_response(field_id(id)).is_some(), "{id:?} shown");
+        }
+        type_references(&mut h, &[FieldId::MomentCentreZ], "(0, 0, 1)", "1.225");
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+        assert!(text_list(&output)
+            .contains(&"Moment centre Z is required. Enter a value in mm.".to_string()));
+        assert_eq!(h.focused(), Some(field_id(FieldId::MomentCentreZ)));
+        assert!(!h.wizard.wizard.all_errors(h.wizard.length_unit).is_empty(), "Solve disabled");
+    }
+
+    /// TOR-03-Wd0rSt2 — Given monitoring on and every other input valid, When "Freestream
+    /// density" is 0 and "Next" is clicked, Then the field shows "Freestream density must be
+    /// greater than 0. Enter a value in kg/m^3.", focus moves to it, and Solve stays disabled.
+    #[test]
+    fn test_tor_03_wd0rst2_density_zero_message_focus_solve_disabled() {
+        let mut h = wing_wizard("wd0rst2", LengthUnit::Millimetre);
+        h.click_text(FORCE_MONITORING_LABEL);
+        type_references(&mut h, &[], "(0, 0, 1)", "0");
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+        assert!(text_list(&output).contains(
+            &"Freestream density must be greater than 0. Enter a value in kg/m^3.".to_string()
+        ));
+        assert_eq!(h.focused(), Some(field_id(FieldId::FreestreamDensity)));
+        assert!(!h.wizard.wizard.all_errors(h.wizard.length_unit).is_empty());
+    }
+
+    /// TOR-03-hwXMIep — with drag (1, 0, 0): lift (0, 0, 0) → "Lift direction cannot be zero. …"
+    /// with focus there; lift (0, 0, 0.00000001) → accepted (Numerics). Then back, drag
+    /// (0, 0, 0) → "Drag direction cannot be zero. …" with focus there; drag (0.00000001, 0, 0)
+    /// → accepted.
+    #[test]
+    fn test_tor_03_hwxmiep_zero_directions_refused_tiny_accepted() {
+        let mut h = wing_wizard("hwxmiep", LengthUnit::Millimetre);
+        h.click_text(FORCE_MONITORING_LABEL);
+        type_references(&mut h, &[], "(0, 0, 0)", "1.225");
+        let output = h.click_text("Next");
+        assert!(text_list(&output).contains(
+            &"Lift direction cannot be zero. Enter a direction at 90 degrees to the drag direction."
+                .to_string()
+        ));
+        assert_eq!(h.focused(), Some(field_id(FieldId::LiftDirection)));
+        h.wizard.wizard.lift_direction_text = "(0, 0, 0.00000001)".into();
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Numerics);
+
+        h.click_text("Back");
+        h.wizard.wizard.drag_direction_text = "(0, 0, 0)".into();
+        let output = h.click_text("Next");
+        assert!(text_list(&output).contains(
+            &"Drag direction cannot be zero. Enter the direction of the freestream flow."
+                .to_string()
+        ));
+        assert_eq!(h.focused(), Some(field_id(FieldId::DragDirection)));
+        h.wizard.wizard.drag_direction_text = "(0.00000001, 0, 0)".into();
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Numerics);
+    }
+
+    /// TOR-03-96e74mF — with drag (1, 0, 0): lift (0.5, 0, 1) → "Lift direction must be
+    /// perpendicular to the drag direction. …" with focus there; lift (0.0000005, 0, 1) →
+    /// accepted (Numerics).
+    #[test]
+    fn test_tor_03_96e74mf_non_perpendicular_lift_refused_within_tolerance_accepted() {
+        let mut h = wing_wizard("96e74mf", LengthUnit::Millimetre);
+        h.click_text(FORCE_MONITORING_LABEL);
+        type_references(&mut h, &[], "(0.5, 0, 1)", "1.225");
+        let output = h.click_text("Next");
+        assert!(text_list(&output).contains(
+            &"Lift direction must be perpendicular to the drag direction. Enter a direction at \
+              90 degrees to it."
+                .to_string()
+        ));
+        assert_eq!(h.focused(), Some(field_id(FieldId::LiftDirection)));
+        h.wizard.wizard.lift_direction_text = "(0.0000005, 0, 1)".into();
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Numerics);
+    }
+
+    /// The millimetre wing case of TOR-03-vR41Xtr / M4puXO2 / CalFuzr / PgMEjaV, completed with
+    /// "Solve": monitoring on, moment centre (250, 0, 50) mm, density 1.225, lRef 1000 mm,
+    /// Aref 200000 mm², drag (2, 0, 0), lift (0, 0, 1), inlet 20 m/s. Returns the Review step's
+    /// painted texts and the written controlDict.
+    fn solved_mm_wing_case(label: &str) -> (Vec<String>, String) {
+        let mut h = wing_wizard(label, LengthUnit::Millimetre);
+        h.click_text(FORCE_MONITORING_LABEL);
+        type_references(&mut h, &[FieldId::DragDirection], "(0, 0, 1)", "1.225");
+        h.type_into(field_id(FieldId::DragDirection), "(2, 0, 0)");
+        h.click_text("Next");
+        let review = text_list(&h.click_text("Next"));
+        assert_eq!(h.wizard.current_step(), WizardStep::Review);
+        h.click_text("Solve");
+        assert!(h.wizard.solved, "{:?}", h.wizard.error_messages);
+        let control = std::fs::read_to_string(h.case_dir.join("system/controlDict")).unwrap();
+        (review, control)
+    }
+
+    fn block<'a>(control: &'a str, name: &str) -> &'a str {
+        let at = control
+            .find(&format!("    {name}\n"))
+            .unwrap_or_else(|| panic!("{name} missing: {control}"));
+        let rest = &control[at..];
+        &rest[..rest.find("\n    }\n").unwrap()]
+    }
+
+    /// TOR-03-vR41Xtr — the Review step showed the moment centre as (250, 0, 50) mm, And the
+    /// "wing" forces and the forceCoeffs function objects each have `CofR (0.25 0 0.05)`.
+    #[test]
+    fn test_tor_03_vr41xtr_review_shows_mm_and_controldict_has_metres() {
+        let (review, control) = solved_mm_wing_case("vr41xtr");
+        assert!(review.contains(&"Moment centre: (250, 0, 50) mm".to_string()), "{review:?}");
+        for name in ["wing_forces", "forceCoeffs1"] {
+            assert!(block(&control, name).contains("CofR            (0.25 0 0.05);"));
+        }
+    }
+
+    /// TOR-03-M4puXO2 — the Review step showed reference length 1000 mm, reference area
+    /// 200000 mm^2, and freestream speed 20 m/s (the inlet speed), And forceCoeffs has lRef 1,
+    /// Aref 0.2, and magUInf 20.
+    #[test]
+    fn test_tor_03_m4puxo2_review_and_force_coeffs_values() {
+        let (review, control) = solved_mm_wing_case("m4puxo2");
+        for line in [
+            "Reference length: 1000 mm",
+            "Reference area: 200000 mm^2",
+            "Freestream speed: 20 m/s (the inlet speed)",
+        ] {
+            assert!(review.contains(&line.to_string()), "{line}: {review:?}");
+        }
+        let coeffs = block(&control, "forceCoeffs1");
+        for line in ["lRef            1;", "Aref            0.2;", "magUInf         20;"] {
+            assert!(coeffs.contains(line), "{line}: {coeffs}");
+        }
+    }
+
+    /// TOR-03-CalFuzr — the Review step showed the freestream density as 1.225 kg/m^3, And the
+    /// "wing" forces and forceCoeffs function objects each have "rho rhoInf;" and
+    /// "rhoInf 1.225;".
+    #[test]
+    fn test_tor_03_calfuzr_review_and_rho_entries() {
+        let (review, control) = solved_mm_wing_case("calfuzr");
+        assert!(review.contains(&"Freestream density: 1.225 kg/m^3".to_string()));
+        for name in ["wing_forces", "forceCoeffs1"] {
+            let b = block(&control, name);
+            assert!(b.contains("rho             rhoInf;"), "{name}: {b}");
+            assert!(b.contains("rhoInf          1.225;"), "{name}: {b}");
+        }
+    }
+
+    /// TOR-03-PgMEjaV — drag (2, 0, 0) and lift (0, 0, 1): the Review step showed drag
+    /// direction (1, 0, 0), lift direction (0, 0, 1), and pitch axis (0, 1, 0) as lift x drag,
+    /// And forceCoeffs has dragDir (1 0 0), liftDir (0 0 1), pitchAxis (0 1 0). (The coefficient
+    /// output header on both OpenFOAM versions is the real-solver test in `gui/tests.rs`.)
+    #[test]
+    fn test_tor_03_pgmejav_review_shows_derived_pitch() {
+        let (review, control) = solved_mm_wing_case("pgmejav");
+        for line in [
+            "Drag direction: (1, 0, 0)",
+            "Lift direction: (0, 0, 1)",
+            "Pitch axis: (0, 1, 0) as lift x drag",
+        ] {
+            assert!(review.contains(&line.to_string()), "{line}: {review:?}");
+        }
+        let coeffs = block(&control, "forceCoeffs1");
+        for line in [
+            "dragDir         (1 0 0);",
+            "liftDir         (0 0 1);",
+            "pitchAxis       (0 1 0);",
+        ] {
+            assert!(coeffs.contains(line), "{line}: {coeffs}");
+        }
     }
 }

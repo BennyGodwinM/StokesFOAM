@@ -4556,8 +4556,14 @@ fn test_tor_04_pazj5rl_case_setup_solve_writes_force_coeffs_from_wizard_inputs()
         w.inlet_velocity_text = "25".to_string();
         w.turbulence_intensity_text = "5".to_string();
         w.turbulence_length_scale_text = "0.01".to_string();
+        // "force-coefficient output enabled": monitoring on, with every reference set.
+        w.force_monitoring = true;
+        w.moment_centre_text = ["0".into(), "0".into(), "0".into()];
+        w.freestream_density_text = "1.225".to_string();
         w.reference_length_text = "0.3".to_string();
         w.reference_area_text = "0.12".to_string();
+        w.drag_direction_text = "(1, 0, 0)".to_string();
+        w.lift_direction_text = "(0, 0, 1)".to_string();
         app.case_setup.step_index = 3;
     });
     app.active_tab = 2;
@@ -4682,10 +4688,23 @@ fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// 5 x 2 x 1 grid solved by simpleFoam (kinematic p), its forces output in the given layouts,
 /// and its `system/controlDict` function objects written by Case Setup's own Solve (the real
 /// S-03 path: wing and fuselage assigned the Wall role).
+/// The moment centre `s05_force_case` sets in Case Setup (metre project).
+const S05_MOMENT_CENTRE: [f64; 3] = [0.25, 0.0, 0.05];
+
 fn s05_force_case(
     label: &str,
     wing_layout: ForcesLayout,
     fuselage_layout: ForcesLayout,
+) -> (PathBuf, PathBuf, StokesFoamApp, egui::Context) {
+    s05_force_case_with_density(label, wing_layout, fuselage_layout, "1.225")
+}
+
+/// `s05_force_case` with the Case Setup freestream density `density` (kg/m³).
+fn s05_force_case_with_density(
+    label: &str,
+    wing_layout: ForcesLayout,
+    fuselage_layout: ForcesLayout,
+    density: &str,
 ) -> (PathBuf, PathBuf, StokesFoamApp, egui::Context) {
     use case_writer::wizard_state::PatchRole;
     let (dir, case_dir, mut app, ctx) = s05_app(label);
@@ -4725,6 +4744,11 @@ fn s05_force_case(
                 },
             ],
         );
+        // A metre project: the moment centre and reference lengths are entered in metres.
+        app.geometry.project = Some(crate::project::Project {
+            name: "Force Study".to_string(),
+            units: crate::project::Units::Meters,
+        });
         let w = &mut app.case_setup.wizard;
         w.patch_roles[0].role = Some(PatchRole::Wall);
         w.patch_roles[1].role = Some(PatchRole::Wall);
@@ -4732,8 +4756,14 @@ fn s05_force_case(
         w.inlet_velocity_text = "25".to_string();
         w.turbulence_intensity_text = "5".to_string();
         w.turbulence_length_scale_text = "0.01".to_string();
+        // TOR-05-vVxfHwY's Given: solved with force and moment monitoring switched on.
+        w.force_monitoring = true;
+        w.moment_centre_text = S05_MOMENT_CENTRE.map(|c| c.to_string());
+        w.freestream_density_text = density.to_string();
         w.reference_length_text = "0.3".to_string();
         w.reference_area_text = "0.12".to_string();
+        w.drag_direction_text = "(1, 0, 0)".to_string();
+        w.lift_direction_text = "(0, 0, 1)".to_string();
         app.case_setup.step_index = 3;
     });
     app.active_tab = 2;
@@ -4808,18 +4838,18 @@ fn assert_cell_matches(key: &(String, String, String), got: &[String; 3], expect
     }
 }
 
-/// TOR-05-2qbyXRx — Given a converged run with the wall patches "wing" and "fuselage", open
-/// in Post-Processing (S-05), When the user opens the Force Breakdown table, Then the table
-/// lists "wing", "fuselage", and "Total", each with pressure, viscous, and total force
-/// components and moments about the project moment centre, And each value equals the matching
-/// value in the case's forces output within 0.01 percent. Run for both on-disk layouts (each
-/// patch in the other one too): OpenFOAM 11's nested `forces.dat` and ESI v2406's flat
-/// `force.dat` + `moment.dat`.
+/// TOR-05-vVxfHwY — Given a converged run with the wall patches "wing" and "fuselage", solved
+/// with force and moment monitoring switched on in Case Setup, open in Post-Processing (S-05),
+/// When the user opens the Force Breakdown table, Then the table lists "wing", "fuselage", and
+/// "Total", each with pressure, viscous, and total force components and moments about the
+/// moment centre set in Case Setup, And each value equals the matching value in the case's
+/// forces output within 0.01 percent. Run for both on-disk layouts (each patch in the other one
+/// too): OpenFOAM 11's nested `forces.dat` and ESI v2406's flat `force.dat` + `moment.dat`.
 #[test]
-fn test_tor_05_2qbyxrx_force_breakdown_lists_every_patch_and_total_matching_forces_output() {
-    let units_note = "Kinematic values (per unit density): the forces function object uses \
-         rhoInf = 1 with the case's kinematic pressure, so force is in m⁴/s² and moment in \
-         m⁵/s². Multiply by the fluid density in kg/m³ for N and N·m.";
+fn test_tor_05_vvxfhwy_force_breakdown_lists_every_patch_and_total_matching_forces_output() {
+    let units_note =
+        post_processing::forces_reader::ForceUnits::ScaledByRhoInf(1.225).note();
+    let units_note = units_note.as_str();
     for (n, (wing_layout, fuselage_layout)) in [
         (ForcesLayout::Nested, ForcesLayout::Flat),
         (ForcesLayout::Flat, ForcesLayout::Nested),
@@ -4827,12 +4857,12 @@ fn test_tor_05_2qbyxrx_force_breakdown_lists_every_patch_and_total_matching_forc
     .into_iter()
     .enumerate()
     {
-        // Given: Case Setup wrote the forces function objects about the project moment
-        // centre, and the run's forces output is on disk.
+        // Given: Case Setup, with monitoring on, wrote the forces function objects about the
+        // moment centre the user set, and the run's forces output is on disk.
         let (dir, case_dir, mut app, ctx) =
             s05_force_case(&format!("s05-forces-{n}"), wing_layout, fuselage_layout);
         let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
-        let [cx, cy, cz] = case_writer::dict_writer::MOMENT_CENTRE;
+        let [cx, cy, cz] = S05_MOMENT_CENTRE;
         let cofr = format!("CofR            ({cx} {cy} {cz});");
         for block in ["wing_forces", "fuselage_forces", "forceCoeffs1"] {
             let body = function_object_block(&control, block);
@@ -4858,10 +4888,9 @@ fn test_tor_05_2qbyxrx_force_breakdown_lists_every_patch_and_total_matching_forc
         );
 
         // Then: the moment centre and units are stated …
-        let centre_line = format!(
-            "Moments about the project moment centre ({cx}, {cy}, {cz}) m (CofR of the forces \
-             function objects in system/controlDict)."
-        );
+        let centre_line =
+            crate::screens::post_processing::moment_centre_caption(S05_MOMENT_CENTRE);
+        assert!(centre_line.contains("moment centre set in Case Setup (0.25, 0, 0.05) m"));
         assert!(painted(&output, &centre_line), "{:?}", text_list(&output));
         assert!(painted(&output, units_note), "{:?}", text_list(&output));
 
@@ -4884,7 +4913,7 @@ fn test_tor_05_2qbyxrx_force_breakdown_lists_every_patch_and_total_matching_forc
             ("fuselage", (FUSELAGE_FORCE, FUSELAGE_MOMENT)),
             ("Total", total),
         ] {
-            for (quantity, (p, v)) in [("Force (m⁴/s²)", force), ("Moment (m⁵/s²)", moment)] {
+            for (quantity, (p, v)) in [("Force (N)", force), ("Moment (N·m)", moment)] {
                 for (part, value) in [("Pressure", p), ("Viscous", v), ("Total", add3(p, v))] {
                     expected.push((
                         (patch.to_string(), quantity.to_string(), part.to_string()),
@@ -4911,6 +4940,117 @@ fn test_tor_05_2qbyxrx_force_breakdown_lists_every_patch_and_total_matching_forc
     }
 }
 
+/// Opens S-05's Force Breakdown for `app` and settles with `wanted` painted.
+fn open_force_breakdown(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    wanted: &[&str],
+) -> egui::FullOutput {
+    let output = open_s05(ctx, app, &[FORCE_BREAKDOWN_TITLE]);
+    click_text_at(ctx, app, TALL_WINDOW, &output, FORCE_BREAKDOWN_TITLE);
+    settled_with(ctx, app, TALL_WINDOW, wanted)
+}
+
+/// TOR-05-iCIHWPF — Given a converged metre-project run with the Wall patch "wing" whose Case
+/// Setup drag direction is (1, 0, 0) and lift direction (0, 0, 1), so its pitch axis is
+/// (0, 1, 0), When the user opens the Force Breakdown table, Then the "wing" and "Total" rows
+/// each show a Drag, a Lift, and a Pitching moment column, And Drag = F·(1,0,0), Lift =
+/// F·(0,0,1), Pitching moment = M·(0,1,0) from the row's total vectors (as painted, to the
+/// table's 6 significant digits; the 1e-9 bound is checked on the values in
+/// `forces_reader`'s own test).
+#[test]
+fn test_tor_05_icihwpf_axis_columns_rendered_from_case_axes() {
+    use crate::screens::post_processing::{axis_table_headers, format_significant, AXIS_TABLE_TITLE};
+    let (dir, _case_dir, mut app, ctx) =
+        s05_force_case("s05-axes", ForcesLayout::Nested, ForcesLayout::Flat);
+    let units = post_processing::forces_reader::ForceUnits::ScaledByRhoInf(1.225);
+    let headers = axis_table_headers(&units);
+    assert_eq!(headers[1], "Drag (N)");
+    assert_eq!(headers[2], "Lift (N)");
+    assert_eq!(headers[3], "Pitching moment (N·m)");
+    let output = open_force_breakdown(&ctx, &mut app, &[AXIS_TABLE_TITLE, "Pitching moment (N·m)"]);
+    let all = texts(&output);
+    let header_y = rect_of(&output, "Pitching moment (N·m)").center().y;
+    let column_x: Vec<f32> = headers
+        .iter()
+        .map(|h| {
+            all.iter()
+                .find(|(t, r)| t == h && (r.center().y - header_y).abs() < 2.0)
+                .unwrap_or_else(|| panic!("{h} not painted"))
+                .1
+                .min
+                .x
+        })
+        .collect();
+    let total_force = add3(
+        add3(WING_FORCE.0, WING_FORCE.1),
+        add3(FUSELAGE_FORCE.0, FUSELAGE_FORCE.1),
+    );
+    let total_moment = add3(
+        add3(WING_MOMENT.0, WING_MOMENT.1),
+        add3(FUSELAGE_MOMENT.0, FUSELAGE_MOMENT.1),
+    );
+    for (patch, f, m) in [
+        ("wing", add3(WING_FORCE.0, WING_FORCE.1), add3(WING_MOMENT.0, WING_MOMENT.1)),
+        ("Total", total_force, total_moment),
+    ] {
+        // The axis table's row for `patch`: below its header, in its Patch column.
+        let row_y = all
+            .iter()
+            .filter(|(t, r)| t == patch && r.center().y > header_y && (r.min.x - column_x[0]).abs() < 1.0)
+            .map(|(_, r)| r.center().y)
+            .next()
+            .unwrap_or_else(|| panic!("{patch} row not painted in the axis table"));
+        let cell = |col: usize| {
+            all.iter()
+                .find(|(_, r)| (r.center().y - row_y).abs() < 2.0 && (r.min.x - column_x[col]).abs() < 1.0)
+                .unwrap_or_else(|| panic!("{patch} column {col} not painted"))
+                .0
+                .clone()
+        };
+        assert_eq!(cell(1), format_significant(f[0]), "{patch} Drag");
+        assert_eq!(cell(2), format_significant(f[2]), "{patch} Lift");
+        assert_eq!(cell(3), format_significant(m[1]), "{patch} Pitching moment");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-05-OmeMQqU — Given two converged incompressible runs identical except that the Case
+/// Setup freestream density is 1.225 kg/m^3 and exactly 1 kg/m^3, When the user opens each
+/// Force Breakdown table, Then both label forces in N and moments in N·m with no "per unit
+/// density" label. (The 1.225 scaling of the forces themselves needs a real solver run — the
+/// real-solver test `test_tor_05_omemqqu_real_density_scaling_and_units`.)
+#[test]
+fn test_tor_05_omemqqu_labels_n_and_nm_for_density_one() {
+    for (n, density) in ["1.225", "1"].into_iter().enumerate() {
+        let (dir, _case_dir, mut app, ctx) = s05_force_case_with_density(
+            &format!("s05-density-{n}"),
+            ForcesLayout::Nested,
+            ForcesLayout::Flat,
+            density,
+        );
+        let output = open_force_breakdown(&ctx, &mut app, &["Force (N)", "Moment (N·m)"]);
+        let shown = text_list(&output);
+        assert!(shown.iter().any(|t| t == "Force (N)"), "{density}: {shown:?}");
+        assert!(shown.iter().any(|t| t == "Moment (N·m)"), "{density}: {shown:?}");
+        assert!(
+            !shown.iter().any(|t| t.contains("per unit density") || t.contains("m⁴/s²")),
+            "{density}: {shown:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The density marker the case writer writes and the one the forces reader looks for are the
+/// same string (the two crates do not depend on each other).
+#[test]
+fn test_density_marker_is_the_same_in_writer_and_reader() {
+    assert_eq!(
+        case_writer::forces_function_object::DENSITY_MARKER,
+        post_processing::forces_reader::DENSITY_MARKER
+    );
+}
+
 /// UX Baseline "Screen states" on the Force Breakdown: a case with no wall patch shows the
 /// explicit empty text; a wall patch with no forces output shows a named error with the next
 /// action and a Reload Results button.
@@ -4924,9 +5064,49 @@ fn test_s05_force_breakdown_empty_and_error_states_are_explicit() {
         fixtures::linear_p,
         fixtures::linear_u,
     );
-    // The grid's "walls" patch has no forces output.
+    // TOR-05-38fDxPS — Given a converged run with the wall patch "walls", solved with force
+    // and moment monitoring switched off (its controlDict has no force function object), When
+    // the user opens the Force Breakdown table, Then it shows the monitoring-off text, And no
+    // force or moment value and no "Total" row.
     let output = open_s05(&ctx, &mut app, &[FORCE_BREAKDOWN_TITLE]);
     click_text_at(&ctx, &mut app, TALL_WINDOW, &output, FORCE_BREAKDOWN_TITLE);
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &["Force and moment monitoring was off for this run. Turn it on in Case Setup and solve again."],
+    );
+    assert!(!painted(&output, "Total"), "{:?}", text_list(&output));
+    assert!(!painted(&output, FORCE_TABLE_HEADERS[3]));
+    assert_eq!(
+        crate::screens::post_processing::FORCE_MONITORING_OFF_TEXT,
+        "Force and moment monitoring was off for this run. Turn it on in Case Setup and solve again."
+    );
+
+    // Monitoring on (a forces function object for "walls"), but no forces output yet: a named
+    // error with the next action and a Reload Results button.
+    let refs = case_writer::wizard_state::ForceReferences {
+        moment_centre_m: [0.0; 3],
+        rho_inf: 1.225,
+        l_ref_m: 1.0,
+        a_ref_m2: 1.0,
+        drag_dir: [1.0, 0.0, 0.0],
+        lift_dir: [0.0, 0.0, 1.0],
+        pitch_axis: [0.0, 1.0, 0.0],
+    };
+    case_writer::forces_function_object::write_forces_function_objects(
+        &case_dir,
+        &["walls".to_string()],
+        &refs,
+    )
+    .unwrap();
+    let reload = texts(&output)
+        .into_iter()
+        .rfind(|(t, _)| t == crate::screens::post_processing::RELOAD_LABEL)
+        .unwrap()
+        .1;
+    click_pos(&ctx, &mut app, TALL_WINDOW, reload.center());
+    app.post_processing.wait_for_load();
     let error = "No forces output found for patch 'walls': expected \
          postProcessing/walls_forces/<time>/forces.dat (OpenFOAM 11) or force.dat + \
          moment.dat (OpenFOAM v2406). Re-write the case in Case Setup (click Solve on its \
@@ -5801,6 +5981,390 @@ fn latest_p_u(case: &Path) -> (String, Vec<f64>, Vec<f64>) {
     )
 }
 
+// ---- Epic KkBQccl: force and moment references against the real solvers ----------------------
+
+/// The wing box (`docs/requirements/fixtures/wing-box.md`) in a metre project: a closed box
+/// from (0, 0, 0) to (1, 0.1, 0.2) m, 12 triangles.
+fn wing_box_stl_m() -> String {
+    closed_cube_stl()
+        .lines()
+        .map(|line| match line.strip_prefix("vertex ") {
+            Some(rest) => {
+                let v: Vec<f64> = rest.split_whitespace().map(|c| c.parse().unwrap()).collect();
+                format!("vertex {} {} {}", v[0], v[1] * 0.1, v[2] * 0.2)
+            }
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// Every number in the last data line of `file` (parentheses stripped), after the time column.
+fn last_row_values(file: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .expect("a data row");
+    line.replace(['(', ')'], " ")
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// The significant digits a written number carries (`-1.23456789012e-05` → 12).
+fn significant_digits(token: &str) -> usize {
+    let mantissa = token
+        .trim_start_matches(['-', '+'])
+        .split(['e', 'E'])
+        .next()
+        .unwrap();
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    digits.trim_start_matches('0').len()
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// One real run of the wing box: the forces output of patch "wing" (total force and moment),
+/// the coefficient file's last pitching-moment coefficient and its header, and the files read.
+struct RealForcesRun {
+    force: [f64; 3],
+    moment: [f64; 3],
+    cm: f64,
+    coefficient_header: String,
+    force_files: Vec<PathBuf>,
+    coefficient_file: PathBuf,
+    units: String,
+}
+
+/// TOR-05-V23A6L9 / TOR-03-PgMEjaV (#63) / TOR-05-OmeMQqU / TOR-05-vVxfHwY, against the real
+/// solvers. For each of OpenFOAM v2406 and OpenFOAM 11 (chosen in the app, through the real
+/// WSL2 bridge): the wing box is meshed once with the app's Mesh button; three copies of that
+/// mesh are set up in the Case Setup Wizard with force and moment monitoring on — drag (1, 0, 0),
+/// lift (0, 0, 1), U 20 m/s, lRef 1 m, Aref 0.2 m² — and run serially by the app's Run:
+/// A = moment centre (0, 0, 0) m and density 1.225; B = centre (0.25, 0, 0.05) m, density 1.225;
+/// C = centre (0, 0, 0), density exactly 1. Then:
+/// - TOR-05-V23A6L9: the forces and coefficient files carry at least 12 significant digits;
+///   |F_B − F_A| ≤ 1e-9 |F_A|; |M_B − (M_A − r × F_A)| ≤ 1e-9 (|M_A| + |r||F_A|) with
+///   r = (0.25, 0, 0.05); B's last pitching-moment coefficient differs from
+///   (M_B · p)/(½ ρ U² A l), p = lift × drag = (0, 1, 0), by at most the same bound / (½ρU²Al).
+/// - TOR-03-PgMEjaV / #63: each version's coefficient header reports pitch axis (0 1 0), and
+///   run A's pitching-moment coefficient has the same sign on both versions (values recorded).
+/// - TOR-05-OmeMQqU: F_A and M_A equal 1.225 × run C's within 1e-9 of their magnitude, and the
+///   Force Breakdown read from both cases is labelled N / N·m.
+/// - TOR-05-vVxfHwY: run A's Force Breakdown reads "wing" and "Total" from the forces output.
+///
+/// Writes its evidence to `STOKESFOAM_EVIDENCE_DIR` when set.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_versions() {
+    let evidence = std::env::var_os("STOKESFOAM_EVIDENCE_DIR").map(PathBuf::from);
+    let mut report = String::new();
+    let r = [0.25, 0.0, 0.05];
+    let (rho, u, a_ref, l_ref) = (1.225, 20.0, 0.2, 1.0);
+    let q = 0.5 * rho * u * u * a_ref * l_ref;
+    let mut cm_a_by_version = Vec::new();
+    for installation in [v2406(), v11()] {
+        let label = installation.version.label();
+        let dir = unique_dir(&format!("real-forces-{label}"));
+        let case_dir = dir.join("case");
+        let mut app = test_app();
+        project_in(&mut app, &dir, "Wing Box", crate::project::Units::Meters);
+        let stl = dir.join("wing-box.stl");
+        std::fs::write(&stl, wing_box_stl_m()).unwrap();
+        app.geometry.import_from_path(&stl);
+        assert_eq!(app.geometry.watertight_loop_count, 0);
+        app.geometry
+            .patches
+            .name_patch(&(0..12).collect::<Vec<_>>(), "wing");
+        // 1 chord upstream, 2 downstream: the fixed background grid then has cell centres
+        // inside the 0.1 m-thick box, so snappyHexMesh resolves it.
+        app.geometry.domain = geometry::domain::DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 2.0,
+        };
+        app.geometry.material_point = [-0.5, 0.05, 0.1];
+        app.mesh.case_dir = case_dir.clone();
+        // A 2-core mesh, as the existing real-solver test does: the meshing runner launches
+        // `snappyHexMesh -parallel` even for 1 core, which v2406 refuses (a separate issue).
+        // The solver runs are serial (set below), so A/B/C are the same computation.
+        app.mesh.cores.set(2);
+        WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+        app.active_tab = 1;
+        app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.openfoam
+            .set_probe(Arc::new(wsl2_bridge::installation::WslProbe));
+        app.openfoam.choice.chosen = Some(installation.clone());
+        app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+        settle_detection(&mut app);
+        assert_eq!(app.openfoam.usable(), Ok(installation.clone()));
+        let ctx = egui::Context::default();
+
+        click_mesh_button(&ctx, &mut app);
+        let deadline = std::time::Instant::now() + Duration::from_secs(900);
+        while app.mesh.state == MeshState::Loading {
+            frame(&ctx, &mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline, "meshing timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let outcome = app.mesh.last_outcome.clone().expect("a mesh outcome");
+        assert!(
+            outcome.stage_failed.is_none(),
+            "{label}: meshing failed: {:?}\n{}",
+            app.mesh.error,
+            outcome.log_text
+        );
+        if installation.version == wsl2_bridge::OpenFoamVersion::V11 {
+            // Work-around for a separate meshing-runner bug found here: on OpenFOAM 11
+            // `reconstructParMesh` is a stub that only prints "superseded by reconstructPar" and
+            // leaves the case root at the blockMesh background, so the app's parallel mesh never
+            // reaches the root. OpenFOAM 11's own `reconstructPar -constant` brings it back; the
+            // force function objects under test are unaffected.
+            let case_wsl = wsl2_bridge::windows_to_wsl_path(&case_dir).unwrap();
+            let bashrc = installation.bashrc();
+            let out = wsl_script(
+                r#"env_file="$1"; case_dir="$2"; set --; . "$env_file"; reconstructPar -constant -case "$case_dir" > "$case_dir/log.reconstructPar" 2>&1"#,
+                &[bashrc.as_str(), case_wsl.as_str()],
+            );
+            assert!(out.status.success(), "{label}: reconstructPar failed: {out:?}");
+        }
+        let patches =
+            crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
+                .expect("mesh patches");
+        assert!(patches.iter().any(|p| p.name == "wing"), "{patches:?}");
+        let unit = app.geometry.length_units().map(Into::into);
+        app.run_monitoring.cores.set(1);
+        app.mesh.cores.set(1);
+
+        let mut run = |name: &str, centre: [&str; 3], density: &str| -> RealForcesRun {
+            let run_dir = dir.join(name);
+            copy_case(&case_dir, &run_dir);
+            app.case_setup.start(
+                case_writer::wizard_state::SolverFamily::SteadyIncompressibleRans,
+                &patches,
+            );
+            let w = &mut app.case_setup.wizard;
+            w.inlet_velocity_text = "20".to_string();
+            w.turbulence_intensity_text = "5".to_string();
+            w.turbulence_length_scale_text = "0.01".to_string();
+            w.kinematic_viscosity_text = "1.5e-5".to_string();
+            w.force_monitoring = true;
+            w.moment_centre_text = centre.map(str::to_string);
+            w.freestream_density_text = density.to_string();
+            w.reference_length_text = "1".to_string();
+            w.reference_area_text = "0.2".to_string();
+            w.drag_direction_text = "(1, 0, 0)".to_string();
+            w.lift_direction_text = "(0, 0, 1)".to_string();
+            for role in &mut w.patch_roles {
+                if role.constraint_type().is_some() {
+                    continue;
+                }
+                role.role = Some(if role.patch_name == "wing" {
+                    case_writer::wizard_state::PatchRole::Wall
+                } else {
+                    case_writer::wizard_state::PatchRole::Freestream
+                });
+            }
+            assert!(
+                app.case_setup.wizard.all_errors(unit).is_empty(),
+                "{:?}",
+                app.case_setup.wizard.all_errors(unit)
+            );
+            case_writer::dict_writer::write_case(&run_dir, &app.case_setup.wizard, unit)
+                .expect("the case is written");
+            let control = std::fs::read_to_string(run_dir.join("system/controlDict")).unwrap();
+            let control = run_control::sweep::set_top_level_entry(&control, "endTime", "150")
+                .expect("endTime set");
+            std::fs::write(run_dir.join("system/controlDict"), control).unwrap();
+            app.case_setup.solved = true;
+
+            app.mesh.case_dir = run_dir.clone();
+            app.active_tab = 3;
+            app.start_solver_run();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+            while app.run_monitoring.is_running() {
+                app.run_monitoring.poll();
+                assert!(std::time::Instant::now() < deadline, "solve timed out");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let record = app.run_monitoring.history.records.last().unwrap().clone();
+            let log =
+                std::fs::read_to_string(record.log_path.as_ref().expect("a solver log")).unwrap();
+            assert!(
+                app.run_monitoring.error.is_none(),
+                "{label} {name}: {:?}\n{log}",
+                app.run_monitoring.error
+            );
+            if let Some(evidence) = &evidence {
+                let out = evidence.join(label).join(name);
+                std::fs::create_dir_all(&out).unwrap();
+                std::fs::write(out.join("run.log"), &log).unwrap();
+                let _ = std::fs::copy(run_dir.join("system/controlDict"), out.join("controlDict"));
+            }
+
+            let forces = post_processing::forces_reader::read_patch_forces(&run_dir, "wing")
+                .expect("wing forces output");
+            let forces_dir = run_dir.join("postProcessing/wing_forces");
+            let time = post_processing::field_reader::find_latest_time_dir(&forces_dir)
+                .expect("forces time dir");
+            let force_files: Vec<PathBuf> = ["forces.dat", "force.dat", "moment.dat"]
+                .iter()
+                .map(|f| time.join(f))
+                .filter(|p| p.is_file())
+                .collect();
+            let coefficient_file =
+                run_control::force_coeffs::find_force_coeffs_file(&run_dir).expect("coefficients");
+            let text = std::fs::read_to_string(&coefficient_file).unwrap();
+            let coefficient_header = text
+                .lines()
+                .take_while(|l| l.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let format = run_control::force_coeffs::ForceCoeffsFileFormat::detect(&coefficient_file);
+            let cm = run_control::force_coeffs::parse_force_coeffs_text(&text, format)
+                .last()
+                .expect("a coefficient row")
+                .cm;
+            let p_unit = post_processing::derived_fields::KINEMATIC_PRESSURE_UNIT;
+            let units = match post_processing::forces_reader::read_force_breakdown(
+                &run_dir,
+                &["wing".to_string()],
+                p_unit,
+            ) {
+                post_processing::forces_reader::ForceBreakdownState::Ready(b) => {
+                    assert_eq!(b.rows.last().unwrap().patch, "Total");
+                    format!("{} / {}", b.units.force_unit(), b.units.moment_unit())
+                }
+                other => panic!("{label} {name}: no Force Breakdown: {other:?}"),
+            };
+            RealForcesRun {
+                force: forces.force.total(),
+                moment: forces.moment.total(),
+                cm,
+                coefficient_header,
+                force_files,
+                coefficient_file,
+                units,
+            }
+        };
+        let run_a = run("A", ["0", "0", "0"], "1.225");
+        let run_b = run("B", ["0.25", "0", "0.05"], "1.225");
+        let run_c = run("C", ["0", "0", "0"], "1");
+
+        // TOR-05-V23A6L9: 12-digit output.
+        for file in run_b.force_files.iter().chain([&run_b.coefficient_file]) {
+            for token in last_row_values(file) {
+                let v: f64 = token.parse().unwrap();
+                if v != 0.0 {
+                    assert!(
+                        significant_digits(&token) >= 12,
+                        "{label}: {} value {token} has fewer than 12 significant digits",
+                        file.display()
+                    );
+                }
+            }
+        }
+        // Forces equal; moments transferred by M' = M − r × F; Cm from the transferred moment.
+        let (f_a, m_a) = (run_a.force, run_a.moment);
+        let df = norm3(sub3(run_b.force, f_a));
+        assert!(df <= 1e-9 * norm3(f_a), "{label}: |F_B - F_A| = {df:e}");
+        let expected_m = sub3(m_a, cross3(r, f_a));
+        let bound = 1e-9 * (norm3(m_a) + norm3(r) * norm3(f_a));
+        let dm = norm3(sub3(run_b.moment, expected_m));
+        assert!(dm <= bound, "{label}: |M_B - (M_A - r x F_A)| = {dm:e} > {bound:e}");
+        let pitch = [0.0, 1.0, 0.0];
+        let cm_expected = (run_b.moment[0] * pitch[0]
+            + run_b.moment[1] * pitch[1]
+            + run_b.moment[2] * pitch[2])
+            / q;
+        let dcm = (run_b.cm - cm_expected).abs();
+        assert!(
+            dcm <= bound / q,
+            "{label}: Cm {} vs (M_B . p)/q {cm_expected} differ by {dcm:e} > {:e}",
+            run_b.cm,
+            bound / q
+        );
+        // TOR-03-PgMEjaV / #63: pitch axis (0 1 0) in each coefficient header (OpenFOAM
+        // writes it in scientific notation, e.g. `(0.000000000000e+00 1.000000000000e+00 …)`).
+        for run in [&run_a, &run_b, &run_c] {
+            let axis = run
+                .coefficient_header
+                .lines()
+                .find(|l| l.contains("pitchAxis"))
+                .and_then(|l| {
+                    let inner = l.split('(').nth(1)?.split(')').next()?;
+                    let v: Vec<f64> = inner
+                        .split_whitespace()
+                        .map(|c| c.parse().ok())
+                        .collect::<Option<_>>()?;
+                    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+                });
+            assert_eq!(
+                axis,
+                Some([0.0, 1.0, 0.0]),
+                "{label}: coefficient header pitch axis:\n{}",
+                run.coefficient_header
+            );
+        }
+        cm_a_by_version.push((label.to_string(), run_a.cm));
+        // TOR-05-OmeMQqU: density scaling and N / N·m labels.
+        let df = norm3(sub3(f_a, run_c.force.map(|c| c * 1.225)));
+        assert!(df <= 1e-9 * norm3(f_a), "{label}: F_A vs 1.225 F_C: {df:e}");
+        let dm = norm3(sub3(m_a, run_c.moment.map(|c| c * 1.225)));
+        assert!(dm <= 1e-9 * norm3(m_a), "{label}: M_A vs 1.225 M_C: {dm:e}");
+        assert_eq!(run_a.units, "N / N·m", "{label}");
+        assert_eq!(run_c.units, "N / N·m", "{label} (density exactly 1)");
+
+        report.push_str(&format!(
+            "{label}: F_A {f_a:?} M_A {m_a:?} | F_B {:?} M_B {:?} | |dF| ok, |dM| {:e} (bound {bound:e}) | \
+             Cm_A {} Cm_B {} expected {cm_expected} | F_C {:?} | coefficient file {} | header:\n{}\n",
+            run_b.force,
+            run_b.moment,
+            norm3(sub3(run_b.moment, expected_m)),
+            run_a.cm,
+            run_b.cm,
+            run_c.force,
+            run_b.coefficient_file.file_name().unwrap().to_string_lossy(),
+            run_b.coefficient_header,
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // #63: the same pitching-moment sign on both versions for the same case.
+    let (v2406_cm, v11_cm) = (cm_a_by_version[0].1, cm_a_by_version[1].1);
+    report.push_str(&format!(
+        "Cm_A v2406 {v2406_cm} v11 {v11_cm} relative difference {:e}\n",
+        ((v2406_cm - v11_cm) / v11_cm).abs()
+    ));
+    eprintln!("{report}");
+    if let Some(evidence) = &evidence {
+        std::fs::create_dir_all(evidence).unwrap();
+        std::fs::write(evidence.join("forces-summary.txt"), &report).unwrap();
+    }
+    assert_eq!(
+        v2406_cm.signum(),
+        v11_cm.signum(),
+        "#63: Cm has a different sign on v2406 ({v2406_cm}) and 11 ({v11_cm})"
+    );
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
 /// TOR-04-FYjFDY2 / TOR-04-YpbpMsh, against the real solvers — Given a validated case set up
 /// once in the Case Setup Wizard (S-03) (one wizard state: the same case definition), When the
 /// user meshes and runs it with OpenFOAM v2406 chosen, and again with OpenFOAM 11 chosen (the
@@ -5895,12 +6459,13 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
                 case_writer::wizard_state::PatchRole::Freestream
             });
         }
+        let unit = app.geometry.length_units().map(Into::into);
         assert!(
-            app.case_setup.wizard.all_errors().is_empty(),
+            app.case_setup.wizard.all_errors(unit).is_empty(),
             "{:?}",
-            app.case_setup.wizard.all_errors()
+            app.case_setup.wizard.all_errors(unit)
         );
-        case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard)
+        case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard, unit)
             .expect("the case is written");
         // A short run keeps the validation quick; the same controlDict goes to the hand run.
         let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();

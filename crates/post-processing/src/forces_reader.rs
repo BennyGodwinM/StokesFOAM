@@ -1,6 +1,6 @@
 //! Reads the per-patch `forces` function object output `case-writer` configures (one per wall
 //! patch — see `case_writer::forces_function_object`) and assembles the Force Breakdown table
-//! (TOR-05-2qbyXRx): pressure and viscous force and moment totals for each named patch and for
+//! (TOR-05-vVxfHwY): pressure and viscous force and moment totals for each named patch and for
 //! the whole model.
 //!
 //! **File format (Key Decision):** two on-disk layouts are supported, since the OpenFOAM
@@ -61,37 +61,46 @@ pub struct PatchForces {
     pub moment: ForceMomentComponents,
 }
 
-/// OpenFOAM 11's layout: `<time> ((px py pz)(vx vy vz)(porx pory porz)) ((mpx mpy mpz)(mvx mvy mvz)(…))`.
+/// OpenFOAM 11's layout: `<time> ((px py pz) (vx vy vz)) ((mpx mpy mpz) (mvx mvy mvz))` — the
+/// form a real OpenFOAM 11 run with no porous zones writes (header `# Time forces(pressure
+/// viscous) moments(pressure viscous)`, seen on the WSL2 backend while validating Epic
+/// KkBQccl) — or, with porous zones, a third `(x y z)` group in each.
 fn parse_nested_forces_line(line: &str) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
     let floats: Vec<f64> = line
         .split(['(', ')'])
         .flat_map(|s| s.split_whitespace())
         .filter_map(|s| s.parse::<f64>().ok())
         .collect();
-    // time + 9 force floats (pressure/viscous/porous x3) + 9 moment floats.
-    if floats.len() != 19 {
-        return None;
-    }
+    // time + force groups (pressure, viscous[, porous]) + the same moment groups.
+    let group = match floats.len() {
+        13 => 6,
+        19 => 9,
+        _ => return None,
+    };
     let force = ForceMomentComponents {
         pressure: [floats[1], floats[2], floats[3]],
         viscous: [floats[4], floats[5], floats[6]],
     };
+    let m = 1 + group;
     let moment = ForceMomentComponents {
-        pressure: [floats[10], floats[11], floats[12]],
-        viscous: [floats[13], floats[14], floats[15]],
+        pressure: [floats[m], floats[m + 1], floats[m + 2]],
+        viscous: [floats[m + 3], floats[m + 4], floats[m + 5]],
     };
     Some((force, moment))
 }
 
 /// ESI OpenFOAM v2406's layout (one component group, `force.dat` or `moment.dat`): flat
-/// `<time> <total xyz> <pressure xyz> <viscous xyz> <porous xyz>`.
+/// `<time> <total xyz> <pressure xyz> <viscous xyz>`, plus `<porous xyz>` only when the case
+/// has porous zones. A real v2406 run with no porosity writes the 10-column form (header
+/// `# Time total_x total_y total_z pressure_x … viscous_z`, seen on the WSL2 backend while
+/// validating Epic KkBQccl); the 13-column form is accepted too.
 fn parse_flat_components_line(line: &str) -> Option<ForceMomentComponents> {
     let floats: Vec<f64> = line
         .split_whitespace()
         .filter_map(|s| s.parse::<f64>().ok())
         .collect();
-    // time + total(3) + pressure(3) + viscous(3) + porous(3).
-    if floats.len() != 13 {
+    // time + total(3) + pressure(3) + viscous(3) [+ porous(3)].
+    if floats.len() != 10 && floats.len() != 13 {
         return None;
     }
     Some(ForceMomentComponents {
@@ -152,7 +161,7 @@ fn total_row(rows: &[PatchForces]) -> PatchForces {
     total
 }
 
-/// TOR-05-2qbyXRx: every named wall patch's row, plus a "Total" row summing them all. Reports a
+/// TOR-05-vVxfHwY: every named wall patch's row, plus a "Total" row summing them all. Reports a
 /// named message (not a silent gap) naming the patch and the layouts it looked for, when
 /// neither forces-output layout exists for a patch.
 pub fn read_all_patch_forces(
@@ -270,6 +279,84 @@ pub struct ForcesSettings {
     pub moment_centre: [f64; 3],
     /// `rhoInf`, kg/m³, when `rho rhoInf;` — the density kinematic pressure is scaled by.
     pub rho_inf: Option<f64>,
+    /// TOR-05-OmeMQqU: the block carries `DENSITY_MARKER` — `rhoInf` is the density the user
+    /// entered in Case Setup (so even exactly 1 means kg/m³, forces in N).
+    pub density_from_case_setup: bool,
+}
+
+/// TOR-05-OmeMQqU: the comment line `case_writer::forces_function_object::DENSITY_MARKER` writes
+/// into every force function object (the two crates do not depend on each other; the app's
+/// tests pin the two strings equal). Its presence means `rhoInf` is the freestream density the
+/// user entered; a case written before Epic KkBQccl lacks it, and its `rhoInf 1` meant
+/// per-unit-density values.
+pub const DENSITY_MARKER: &str =
+    "// StokesFOAM: rhoInf is the freestream density entered in Case Setup (kg/m^3)";
+
+/// TOR-05-iCIHWPF: the drag direction, lift direction, and pitch axis the case's `forceCoeffs1`
+/// function object was written with (unit vectors; pitch = lift × drag).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForceAxes {
+    pub drag: [f64; 3],
+    pub lift: [f64; 3],
+    pub pitch: [f64; 3],
+}
+
+/// TOR-05-iCIHWPF: a row's force along the drag and lift directions and its moment about the
+/// pitch axis — dot products of the row's total force and moment vectors with the case's axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisComponents {
+    pub drag: f64,
+    pub lift: f64,
+    pub pitching_moment: f64,
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+impl ForceAxes {
+    /// TOR-05-iCIHWPF: `row`'s Drag = F·d̂, Lift = F·l̂, and Pitching moment = M·p̂, where F and
+    /// M are the row's total (pressure + viscous) force and moment about the moment centre.
+    pub fn components(&self, row: &PatchForces) -> AxisComponents {
+        let f = row.force.total();
+        let m = row.moment.total();
+        AxisComponents {
+            drag: dot(f, self.drag),
+            lift: dot(f, self.lift),
+            pitching_moment: dot(m, self.pitch),
+        }
+    }
+}
+
+/// The name of the force-coefficient function object `case-writer` writes.
+pub const FORCE_COEFFS_ENTRY: &str = "forceCoeffs1";
+
+/// TOR-05-iCIHWPF: the axes from `forceCoeffs1` in `system/controlDict`, or `None` when the case
+/// has none (e.g. written before Epic KkBQccl) — never assumed.
+pub fn read_force_axes(case_dir: &Path) -> Option<ForceAxes> {
+    let text = std::fs::read_to_string(case_dir.join("system").join("controlDict")).ok()?;
+    let text = crate::poly_mesh::strip_comments(&text);
+    let body = dict_block(&text, FORCE_COEFFS_ENTRY)?;
+    let get = |key| entry_value(body, key).and_then(parse_vector);
+    Some(ForceAxes {
+        drag: get("dragDir")?,
+        lift: get("liftDir")?,
+        pitch: get("pitchAxis")?,
+    })
+}
+
+/// TOR-05-38fDxPS: whether the case was solved with force and moment monitoring off — its
+/// `system/controlDict` has no `<patch>_forces` function object for any wall patch and no
+/// `forceCoeffs1`. `false` when the file cannot be read (that is reported elsewhere).
+pub fn monitoring_was_off(case_dir: &Path, wall_patches: &[String]) -> bool {
+    let Ok(text) = std::fs::read_to_string(case_dir.join("system").join("controlDict")) else {
+        return false;
+    };
+    let text = crate::poly_mesh::strip_comments(&text);
+    dict_block(&text, FORCE_COEFFS_ENTRY).is_none()
+        && wall_patches
+            .iter()
+            .all(|p| dict_block(&text, &format!("{p}_forces")).is_none())
 }
 
 /// Reads every wall patch's `<patch>_forces` block from `system/controlDict`; they must all
@@ -278,12 +365,14 @@ pub fn read_forces_settings(
     case_dir: &Path,
     wall_patches: &[String],
 ) -> Result<ForcesSettings, String> {
-    let text = std::fs::read_to_string(case_dir.join("system").join("controlDict"))
+    let raw = std::fs::read_to_string(case_dir.join("system").join("controlDict"))
         .map_err(|_| format!("system/controlDict could not be read. {REWRITE_AND_RERUN}"))?;
-    let text = crate::poly_mesh::strip_comments(&text);
+    let text = crate::poly_mesh::strip_comments(&raw);
     let mut settings: Option<(String, ForcesSettings)> = None;
     for patch in wall_patches {
         let name = format!("{patch}_forces");
+        let density_from_case_setup =
+            dict_block(&raw, &name).is_some_and(|body| body.contains(DENSITY_MARKER));
         let body = dict_block(&text, &name).ok_or_else(|| {
             format!(
                 "system/controlDict has no {name} function object, so the centre the moments \
@@ -315,6 +404,7 @@ pub fn read_forces_settings(
         let this = ForcesSettings {
             moment_centre,
             rho_inf,
+            density_from_case_setup,
         };
         match &settings {
             None => settings = Some((name, this)),
@@ -379,27 +469,31 @@ impl ForceUnits {
     }
 }
 
-/// TOR-05-2qbyXRx: the whole Force Breakdown — rows, the moment centre they are about, and
-/// their units.
+/// TOR-05-vVxfHwY: the whole Force Breakdown — rows, the moment centre they are about, their
+/// units, and (TOR-05-iCIHWPF) the case's drag/lift/pitch axes when it has them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ForceBreakdown {
     /// Every wall patch (name order), then "Total".
     pub rows: Vec<PatchForces>,
     pub moment_centre: [f64; 3],
     pub units: ForceUnits,
+    pub axes: Option<ForceAxes>,
 }
 
-/// TOR-05-2qbyXRx: the Force Breakdown's three states once a case has loaded.
+/// TOR-05-vVxfHwY: the Force Breakdown's states once a case has loaded.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ForceBreakdownState {
     /// The case declares no `type wall;` patch.
     NoWallPatches,
+    /// TOR-05-38fDxPS: the run was solved with force and moment monitoring off — no force
+    /// function object was written, so there is nothing to break down.
+    MonitoringOff,
     /// The forces output or its settings are missing/inconsistent: the problem and next action.
     Unavailable(String),
     Ready(ForceBreakdown),
 }
 
-/// TOR-05-2qbyXRx: reads the Force Breakdown once (on the case loader's thread). `p_unit` is
+/// TOR-05-vVxfHwY: reads the Force Breakdown once (on the case loader's thread). `p_unit` is
 /// the unit label of the case's `p` field (`field_reader::unit_label`).
 pub fn read_force_breakdown(
     case_dir: &Path,
@@ -409,12 +503,20 @@ pub fn read_force_breakdown(
     if wall_patches.is_empty() {
         return ForceBreakdownState::NoWallPatches;
     }
+    // TOR-05-38fDxPS: monitoring off is a state of its own, not a missing-output error.
+    if monitoring_was_off(case_dir, wall_patches) {
+        return ForceBreakdownState::MonitoringOff;
+    }
     let result = (|| {
         // The output itself first: its absence is the more fundamental problem to name.
         let rows = read_all_patch_forces(case_dir, wall_patches)?;
         let settings = read_forces_settings(case_dir, wall_patches)?;
         let units = if p_unit == crate::derived_fields::KINEMATIC_PRESSURE_UNIT {
             match settings.rho_inf {
+                // TOR-05-OmeMQqU: the user's density, whatever its value — 1 included — scales
+                // the kinematic pressure into newtons.
+                Some(rho) if settings.density_from_case_setup => ForceUnits::ScaledByRhoInf(rho),
+                // A case written before Epic KkBQccl: `rhoInf 1` meant per unit density.
                 Some(1.0) => ForceUnits::PerUnitDensity,
                 Some(rho) => ForceUnits::ScaledByRhoInf(rho),
                 None => {
@@ -438,6 +540,7 @@ pub fn read_force_breakdown(
             rows,
             moment_centre: settings.moment_centre,
             units,
+            axes: read_force_axes(case_dir),
         })
     })();
     match result {
@@ -473,7 +576,7 @@ mod tests {
         .unwrap();
     }
 
-    /// TOR-05-2qbyXRx: a hand-written fixture in OpenFOAM's real nested-parens forces-output
+    /// TOR-05-vVxfHwY: a hand-written fixture in OpenFOAM's real nested-parens forces-output
     /// layout parses into the exact pressure/viscous components (±0.01 percent — exact here).
     #[test]
     fn test_read_patch_forces_parses_nested_parens_layout() {
@@ -498,7 +601,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
-    /// TOR-05-2qbyXRx: "wing", "fuselage", and "Total" — Total sums every patch's row.
+    /// TOR-05-vVxfHwY: "wing", "fuselage", and "Total" — Total sums every patch's row.
     #[test]
     fn test_read_all_patch_forces_includes_a_total_row_summing_every_patch() {
         let case_dir = unique_dir("multi");
@@ -557,7 +660,63 @@ mod tests {
         .unwrap();
     }
 
-    /// TOR-05-2qbyXRx: ESI OpenFOAM v2406's separate `force.dat`/`moment.dat` flat layout
+    /// TOR-05-vVxfHwY: the exact `force.dat` a real OpenFOAM v2406 run with no porous zones
+    /// writes — 10 columns (time, total, pressure, viscous), tab-separated header — reads into
+    /// its pressure and viscous parts. (Copied from the wing-box validation run, Epic KkBQccl;
+    /// the earlier 13-column fixture had hidden that real v2406 output could not be read.)
+    #[test]
+    fn test_tor_05_vvxfhwy_real_v2406_ten_column_force_file_is_read() {
+        let case_dir = unique_dir("v2406-real");
+        let dir = case_dir.join("postProcessing/wing_forces/0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = "# Force             \n# CofR              : (0.000000000000e+00 0.000000000000e+00 0.000000000000e+00)\n#\n# Time              \ttotal_x total_y total_z\tpressure_x pressure_y pressure_z\tviscous_x viscous_y viscous_z\n";
+        let line = "55                   3.283003914710e-01 3.511446613982e-01 4.484427288178e-07 1.968660163405e-01 3.515679749480e-01 4.456564526578e-07 1.314343751306e-01 -4.233135498356e-04 2.786276160002e-09\n";
+        std::fs::write(dir.join("force.dat"), format!("{header}{line}")).unwrap();
+        std::fs::write(dir.join("moment.dat"), format!("{header}{line}")).unwrap();
+        let forces = read_patch_forces(&case_dir, "wing").expect("real v2406 output is read");
+        assert_eq!(
+            forces.force.pressure,
+            [1.968660163405e-01, 3.515679749480e-01, 4.456564526578e-07]
+        );
+        assert_eq!(
+            forces.force.viscous,
+            [1.314343751306e-01, -4.233135498356e-04, 2.786276160002e-09]
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-vVxfHwY: the exact `forces.dat` a real OpenFOAM 11 run with no porous zones writes
+    /// — `((p) (v)) ((p) (v))`, 13 numbers — reads into its pressure and viscous parts. (Copied
+    /// from the wing-box validation run, Epic KkBQccl; the earlier fixture carried a porous
+    /// group and had hidden that real OpenFOAM 11 output could not be read.)
+    #[test]
+    fn test_tor_05_vvxfhwy_real_openfoam11_forces_file_without_porous_is_read() {
+        let case_dir = unique_dir("of11-real");
+        let dir = case_dir.join("postProcessing/wing_forces/0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "# Forces            \n# CofR              : (0.000000000000e+00 0.000000000000e+00 0.000000000000e+00)\n# Time              forces(pressure viscous)\tmoments(pressure viscous)\n52                  \t((1.958586392485e-01 3.494551059696e-01 7.101277579580e-07) (1.312122878862e-01 -4.254677471931e-04 1.086887293518e-09)) ((-3.494553669441e-02 1.958517380920e-02 3.168554779660e-01) (4.254681918455e-05 1.312123848731e-02 -3.713964238247e-03))\n";
+        std::fs::write(dir.join("forces.dat"), text).unwrap();
+        let forces = read_patch_forces(&case_dir, "wing").expect("real OpenFOAM 11 output is read");
+        assert_eq!(
+            forces.force.pressure,
+            [1.958586392485e-01, 3.494551059696e-01, 7.101277579580e-07]
+        );
+        assert_eq!(
+            forces.force.viscous,
+            [1.312122878862e-01, -4.254677471931e-04, 1.086887293518e-09]
+        );
+        assert_eq!(
+            forces.moment.pressure,
+            [-3.494553669441e-02, 1.958517380920e-02, 3.168554779660e-01]
+        );
+        assert_eq!(
+            forces.moment.viscous,
+            [4.254681918455e-05, 1.312123848731e-02, -3.713964238247e-03]
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-vVxfHwY: ESI OpenFOAM v2406's separate `force.dat`/`moment.dat` flat layout
     /// parses into the exact pressure/viscous components, same as the nested-parens layout.
     #[test]
     fn test_read_patch_forces_parses_esi_v2406_flat_force_and_moment_files() {
@@ -580,7 +739,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
-    /// TOR-05-2qbyXRx: the OpenFOAM 11 nested-parens layout is still tried first and still
+    /// TOR-05-vVxfHwY: the OpenFOAM 11 nested-parens layout is still tried first and still
     /// works when only it is present (no `force.dat`/`moment.dat` alongside it).
     #[test]
     fn test_read_patch_forces_still_parses_nested_layout_when_flat_files_are_absent() {
@@ -634,7 +793,7 @@ mod tests {
         std::fs::write(case_dir.join("system/controlDict"), text).unwrap();
     }
 
-    /// TOR-05-2qbyXRx "moments about the project moment centre": the centre is read from each
+    /// TOR-05-vVxfHwY "moments about the project moment centre": the centre is read from each
     /// patch's `forces` block in `system/controlDict` — a non-zero one included.
     #[test]
     fn test_read_forces_settings_reads_cofr_and_rho_inf_from_control_dict() {
@@ -704,6 +863,106 @@ mod tests {
             read_force_breakdown(&case_dir, &[], "Pa"),
             ForceBreakdownState::NoWallPatches
         );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// A controlDict as Case Setup writes it with monitoring on: the density marker in each
+    /// block, plus `forceCoeffs1` with the case's axes.
+    fn write_marked_control_dict(case_dir: &Path, rho_inf: &str) {
+        std::fs::create_dir_all(case_dir.join("system")).unwrap();
+        let text = format!(
+            "application simpleFoam;\nfunctions\n{{\n    wing_forces\n    {{\n        {DENSITY_MARKER}\n        type forces;\n        patches (wing);\n        rho rhoInf;\n        rhoInf {rho_inf};\n        CofR (0.25 0 0.05);\n    }}\n    forceCoeffs1\n    {{\n        {DENSITY_MARKER}\n        type forceCoeffs;\n        patches (wing);\n        rho rhoInf;\n        rhoInf {rho_inf};\n        liftDir (0 0 1);\n        dragDir (1 0 0);\n        pitchAxis (0 1 0);\n        CofR (0.25 0 0.05);\n    }}\n}}\n"
+        );
+        std::fs::write(case_dir.join("system/controlDict"), text).unwrap();
+    }
+
+    /// TOR-05-38fDxPS: a case whose controlDict has no force function object for any wall patch
+    /// (monitoring was off) is its own state — not "No forces output found".
+    #[test]
+    fn test_tor_05_38fdxps_no_forces_objects_is_monitoring_off() {
+        let case_dir = unique_dir("monitoring-off");
+        std::fs::create_dir_all(case_dir.join("system")).unwrap();
+        std::fs::write(
+            case_dir.join("system/controlDict"),
+            "application simpleFoam;\nfunctions\n{\n    residuals1\n    {\n        type solverInfo;\n    }\n}\n",
+        )
+        .unwrap();
+        let wing = ["wing".to_string()];
+        assert_eq!(
+            read_force_breakdown(&case_dir, &wing, "m²/s²"),
+            ForceBreakdownState::MonitoringOff
+        );
+        // With monitoring on but no output yet, it is still the named missing-output error.
+        write_marked_control_dict(&case_dir, "1.225");
+        assert!(matches!(
+            read_force_breakdown(&case_dir, &wing, "m²/s²"),
+            ForceBreakdownState::Unavailable(m) if m.contains("No forces output found")
+        ));
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-OmeMQqU: a Case Setup density of exactly 1 kg/m³ (marked) gives N and N·m, not
+    /// "per unit density"; an unmarked legacy `rhoInf 1` still reads as per unit density.
+    #[test]
+    fn test_tor_05_omemqqu_density_one_with_marker_is_newtons() {
+        let case_dir = unique_dir("density-one");
+        write_marked_control_dict(&case_dir, "1");
+        write_forces_file(
+            &case_dir,
+            "wing",
+            "1000 ((1 2 3) (4 5 6) (0 0 0)) ((7 8 9) (10 11 12) (0 0 0))",
+        );
+        let wing = ["wing".to_string()];
+        let ForceBreakdownState::Ready(b) = read_force_breakdown(&case_dir, &wing, "m²/s²")
+        else {
+            panic!("expected a ready breakdown");
+        };
+        assert_eq!(b.units, ForceUnits::ScaledByRhoInf(1.0));
+        assert_eq!(b.units.force_unit(), "N");
+        assert_eq!(b.units.moment_unit(), "N·m");
+        assert_eq!(b.moment_centre, [0.25, 0.0, 0.05]);
+
+        write_control_dict(&case_dir, &[("wing", "(0 0 0)", "1")]);
+        let ForceBreakdownState::Ready(b) = read_force_breakdown(&case_dir, &wing, "m²/s²")
+        else {
+            panic!("expected a ready breakdown");
+        };
+        assert_eq!(b.units, ForceUnits::PerUnitDensity, "legacy unmarked case");
+        assert_eq!(b.axes, None, "no forceCoeffs1, no assumed axes");
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// TOR-05-iCIHWPF: with drag (1, 0, 0), lift (0, 0, 1), pitch (0, 1, 0), each row's Drag is
+    /// F·(1,0,0), Lift F·(0,0,1), Pitching moment M·(0,1,0) — F and M the row's total vectors —
+    /// within 1e-9 of their magnitudes, for the patch and the Total row.
+    #[test]
+    fn test_tor_05_icihwpf_axis_components_from_vectors() {
+        let case_dir = unique_dir("axes");
+        write_marked_control_dict(&case_dir, "1.225");
+        write_forces_file(
+            &case_dir,
+            "wing",
+            "1000 ((1.5 -2 3) (0.25 0.5 -0.75) (0 0 0)) ((7 -8 9) (1 2 3) (0 0 0))",
+        );
+        let wing = ["wing".to_string()];
+        let ForceBreakdownState::Ready(b) = read_force_breakdown(&case_dir, &wing, "m²/s²")
+        else {
+            panic!("expected a ready breakdown");
+        };
+        let axes = b.axes.expect("axes from forceCoeffs1");
+        assert_eq!(axes.drag, [1.0, 0.0, 0.0]);
+        assert_eq!(axes.lift, [0.0, 0.0, 1.0]);
+        assert_eq!(axes.pitch, [0.0, 1.0, 0.0]);
+        for row in &b.rows {
+            let f = row.force.total();
+            let m = row.moment.total();
+            let c = axes.components(row);
+            let mag = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            assert!((c.drag - f[0]).abs() <= 1e-9 * mag(f), "{}", row.patch);
+            assert!((c.lift - f[2]).abs() <= 1e-9 * mag(f), "{}", row.patch);
+            assert!((c.pitching_moment - m[1]).abs() <= 1e-9 * mag(m), "{}", row.patch);
+        }
+        assert_eq!(b.rows.last().unwrap().patch, "Total");
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 }

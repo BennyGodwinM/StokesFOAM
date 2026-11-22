@@ -1637,6 +1637,8 @@ impl StokesFoamApp {
     /// The screen owns its whole state machine (including writing the case and showing a
     /// failed write's problem and next action) so its tests drive the exact same code path.
     fn render_case_setup_wizard(&mut self, ui: &mut egui::Ui) {
+        // TOR-03-vR41Xtr / TOR-03-M4puXO2: lengths are entered in the project's unit.
+        self.case_setup.length_unit = self.geometry.length_units().map(Into::into);
         self.case_setup.render_screen(
             ui,
             &self.mesh.case_dir,

@@ -6,6 +6,7 @@
 //! non-finite, or out-of-range value is an explicit `FieldError` naming the problem and the fix.
 
 use crate::is_valid_openfoam_word;
+use crate::units::LengthUnit;
 
 /// The MVP's single solver family. An enum of one — the wireframe's selector lists a second
 /// ("Transient incompressible") as wireframe content only; no TOR requires it to work, so it
@@ -147,10 +148,22 @@ pub enum FieldId {
     TurbulenceIntensity,
     TurbulenceLengthScale,
     KinematicViscosity,
-    /// TOR-04-PAzJ5Rl: the force coefficients' reference length `lRef`, m.
+    /// TOR-03-M4puXO2: the force coefficients' reference length `lRef`, in the project's length
+    /// unit (written in metres).
     ReferenceLength,
-    /// TOR-04-PAzJ5Rl: the force coefficients' reference area `Aref`, m^2.
+    /// TOR-03-M4puXO2: the force coefficients' reference area `Aref`, in the project's length
+    /// unit squared (written in square metres).
     ReferenceArea,
+    /// TOR-03-vR41Xtr: the moment centre's coordinates, in the project's length unit.
+    MomentCentreX,
+    MomentCentreY,
+    MomentCentreZ,
+    /// TOR-03-CalFuzr / TOR-03-Wd0rSt2: the freestream density `rhoInf`, kg/m^3.
+    FreestreamDensity,
+    /// TOR-03-PgMEjaV: the drag and lift directions, three numbers each (any length ≥ 1e-9;
+    /// written scaled to unit length).
+    DragDirection,
+    LiftDirection,
     DivScheme,
     GradScheme,
     LaplacianScheme,
@@ -162,6 +175,9 @@ pub enum ErrorLocation {
     /// A boundary patch's role (TOR-03-uvQrkP0).
     Patch(String),
     Field(FieldId),
+    /// TOR-03-U7VCOFp: the "Monitor forces and moments" choice itself (e.g. switched on with no
+    /// Wall patch to integrate over).
+    ForceMonitoring,
     /// Writing the case to disk (not a form field).
     CaseDirectory,
 }
@@ -226,15 +242,119 @@ pub struct WizardState {
     pub turbulence_length_scale_text: String,
     /// Raw text as typed, m^2/s.
     pub kinematic_viscosity_text: String,
-    /// TOR-04-PAzJ5Rl: raw text as typed, m — the force coefficients' `lRef` (required when a
-    /// patch has the Wall role; prefilled with the chord as a declared default).
+    /// TOR-03-M4puXO2: raw text as typed, in the project's length unit — the force
+    /// coefficients' `lRef` (required while force and moment monitoring is on; no prefill).
+    /// Project files from before Epic KkBQccl hold metres here; see
+    /// `reference_lengths_in_project_unit`.
     #[serde(default)]
     pub reference_length_text: String,
-    /// TOR-04-PAzJ5Rl: raw text as typed, m^2 — the force coefficients' `Aref` (required when
-    /// a patch has the Wall role; no default).
+    /// TOR-03-M4puXO2: raw text as typed, in the project's length unit squared — `Aref`.
     #[serde(default)]
     pub reference_area_text: String,
     pub schemes: SchemeDefaults,
+    /// TOR-03-U7VCOFp: "Monitor forces and moments" — off until the user switches it on. Off:
+    /// none of the inputs below are required and no forces/forceCoeffs function object is
+    /// written.
+    #[serde(default)]
+    pub force_monitoring: bool,
+    /// TOR-03-vR41Xtr: the moment centre's X, Y, Z as typed, in the project's length unit.
+    #[serde(default)]
+    pub moment_centre_text: [String; 3],
+    /// TOR-03-CalFuzr: the freestream density as typed, kg/m^3.
+    #[serde(default)]
+    pub freestream_density_text: String,
+    /// TOR-03-PgMEjaV: the drag direction as typed — three numbers, e.g. `(1, 0, 0)`.
+    #[serde(default)]
+    pub drag_direction_text: String,
+    /// TOR-03-PgMEjaV: the lift direction as typed — three numbers, e.g. `(0, 0, 1)`.
+    #[serde(default)]
+    pub lift_direction_text: String,
+    /// `true` once `reference_length_text` / `reference_area_text` are in the project's length
+    /// unit. Project files written before Epic KkBQccl lack it (`false`): their reference values
+    /// are metres, converted once by `migrate_legacy_reference_units`.
+    #[serde(default)]
+    pub reference_lengths_in_project_unit: bool,
+}
+
+/// TOR-03-hwXMIep: a drag or lift direction shorter than this cannot define a coefficient.
+pub const MIN_DIRECTION_LENGTH: f64 = 1e-9;
+/// TOR-03-96e74mF: lift and drag count as perpendicular when the dot product of their unit
+/// vectors is at most this in magnitude.
+pub const PERPENDICULAR_TOLERANCE: f64 = 1e-6;
+
+/// TOR-03-vR41Xtr / TOR-03-M4puXO2 / TOR-03-CalFuzr / TOR-03-PgMEjaV: the validated force and
+/// moment references, in SI — what the `forces` and `forceCoeffs` function objects are written
+/// with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForceReferences {
+    /// The moment centre (`CofR`), m.
+    pub moment_centre_m: [f64; 3],
+    /// Freestream density (`rhoInf`), kg/m^3.
+    pub rho_inf: f64,
+    /// Reference length (`lRef`), m.
+    pub l_ref_m: f64,
+    /// Reference area (`Aref`), m^2.
+    pub a_ref_m2: f64,
+    /// Unit drag direction (`dragDir`).
+    pub drag_dir: [f64; 3],
+    /// Unit lift direction (`liftDir`).
+    pub lift_dir: [f64; 3],
+    /// Unit pitch axis, lift × drag (`pitchAxis`) — the axis OpenFOAM v2406 derives from
+    /// `liftDir` and `dragDir` itself, written explicitly so OpenFOAM 11 uses the same one.
+    pub pitch_axis: [f64; 3],
+}
+
+/// `a × b`.
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// `a · b`.
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
+}
+
+/// `a` scaled to unit length (the caller has checked `|a| >= MIN_DIRECTION_LENGTH`).
+pub fn unit_vector(a: [f64; 3]) -> [f64; 3] {
+    let n = norm(a);
+    [a[0] / n, a[1] / n, a[2] / n]
+}
+
+/// Three numbers as the user typed a direction: `x, y, z`, `(x, y, z)`, or `(x y z)`. `None`
+/// unless exactly three finite numbers are given.
+pub fn parse_vector(text: &str) -> Option<[f64; 3]> {
+    let inner = text.trim();
+    let inner = inner
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(inner);
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut v = [0.0; 3];
+    for (slot, part) in v.iter_mut().zip(&parts) {
+        *slot = part.parse::<f64>().ok().filter(|x| x.is_finite())?;
+    }
+    Some(v)
+}
+
+/// `value` as text with up to 12 significant digits, shortest form — how a converted value is
+/// shown back in a field (e.g. 0.3 m → `300` mm) without a float artefact or a lost digit.
+pub fn significant_text(value: f64) -> String {
+    let rounded: f64 = format!("{value:.11e}").parse().unwrap_or(value);
+    rounded.to_string()
 }
 
 /// Parses one strictly positive, finite physical value, naming the problem and the fix on
@@ -282,6 +402,76 @@ fn parse_positive(
     Ok(value)
 }
 
+/// TOR-03-N4s1gMg: one coordinate of any sign (a moment centre may sit on either side of the
+/// origin) — required, finite, in `unit`.
+fn parse_signed(text: &str, id: FieldId, name: &str, unit: &str) -> Result<f64, FieldError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(FieldError::field(
+            id,
+            format!("{name} is required. Enter a value in {unit}."),
+        ));
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(FieldError::field(
+            id,
+            format!("{name} must be a number. Enter a value in {unit}, e.g. 0."),
+        )),
+    }
+}
+
+/// TOR-03-Wd0rSt2: the freestream density — required, a number, and greater than zero.
+fn parse_density(text: &str) -> Result<f64, FieldError> {
+    let id = FieldId::FreestreamDensity;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(FieldError::field(
+            id,
+            "Freestream density is required. Enter a value in kg/m^3.".to_string(),
+        ));
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        Ok(v) if v.is_finite() => Err(FieldError::field(
+            id,
+            "Freestream density must be greater than 0. Enter a value in kg/m^3.".to_string(),
+        )),
+        _ => Err(FieldError::field(
+            id,
+            "Freestream density must be a number. Enter a value in kg/m^3, e.g. 1.225."
+                .to_string(),
+        )),
+    }
+}
+
+/// TOR-03-hwXMIep / TOR-03-PgMEjaV: a direction as three numbers, returned scaled to unit
+/// length; refused (with `zero_message`) when shorter than `MIN_DIRECTION_LENGTH`.
+fn parse_direction(
+    text: &str,
+    id: FieldId,
+    name: &str,
+    example: &str,
+    zero_message: &str,
+) -> Result<[f64; 3], FieldError> {
+    if text.trim().is_empty() {
+        return Err(FieldError::field(
+            id,
+            format!("{name} is required. Enter three numbers (x, y, z), e.g. {example}."),
+        ));
+    }
+    let v = parse_vector(text).ok_or_else(|| {
+        FieldError::field(
+            id,
+            format!("{name} must be three numbers (x, y, z). Enter it like {example}."),
+        )
+    })?;
+    if norm(v) < MIN_DIRECTION_LENGTH {
+        return Err(FieldError::field(id, zero_message.to_string()));
+    }
+    Ok(unit_vector(v))
+}
+
 /// A scheme entry is written verbatim into `fvSchemes`, so it must be non-empty and contain no
 /// dictionary syntax (`;`, `{`, `}`, quotes, newlines).
 fn scheme_error(text: &str, id: FieldId, name: &str, example: &str) -> Option<FieldError> {
@@ -318,23 +508,41 @@ impl WizardState {
             .map(|c| default_text(LENGTH_SCALE_CHORD_FRACTION * c))
     }
 
-    /// TOR-04-PAzJ5Rl: the prefilled reference-length text — the chord itself (the geometry's
-    /// bounding-box X-extent in metres), the standard `lRef` for a lifting surface; `None` with
-    /// no usable chord.
-    pub fn reference_length_default_text(chord_m: Option<f64>) -> Option<String> {
-        chord_m
-            .filter(|c| c.is_finite() && *c > 0.0)
-            .map(default_text)
-    }
-
     /// TOR-03-IKDRVS2: prefills the declared, visible defaults for viscosity and (when the
-    /// chord is known) the turbulence length scale. Never inlet velocity or intensity.
+    /// chord is known) the turbulence length scale. Never inlet velocity or intensity, and
+    /// never a force or moment reference (TOR-03-N4s1gMg: those are shown empty).
     pub fn prefill_declared_defaults(&mut self, chord_m: Option<f64>) {
         self.kinematic_viscosity_text = Self::kinematic_viscosity_default_text();
         self.turbulence_length_scale_text =
             Self::length_scale_default_text(chord_m).unwrap_or_default();
-        self.reference_length_text =
-            Self::reference_length_default_text(chord_m).unwrap_or_default();
+        self.reference_lengths_in_project_unit = true;
+    }
+
+    /// Project files written before Epic KkBQccl kept `lRef`/`Aref` in metres and wrote the
+    /// forces function objects whenever a patch was a Wall. Converts those metre values once
+    /// into `unit` (through the project's one conversion table) and keeps monitoring on for such
+    /// a case, so a re-Solve still writes its forces — with the moment centre and density now
+    /// required (no silent default). A no-op once `reference_lengths_in_project_unit` is set.
+    pub fn migrate_legacy_reference_units(&mut self, unit: LengthUnit) {
+        if self.reference_lengths_in_project_unit {
+            return;
+        }
+        let convert = |text: &str, power: i32| -> String {
+            match text.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() => {
+                    significant_text(v / unit.metres_per_unit().powi(power))
+                }
+                _ => text.to_string(),
+            }
+        };
+        let had_references = !self.reference_length_text.trim().is_empty()
+            || !self.reference_area_text.trim().is_empty();
+        self.reference_length_text = convert(&self.reference_length_text, 1);
+        self.reference_area_text = convert(&self.reference_area_text, 2);
+        if had_references {
+            self.force_monitoring = true;
+        }
+        self.reference_lengths_in_project_unit = true;
     }
 
     /// Seeds one `PatchAssignment` (role unset) per boundary patch of the mesh.
@@ -393,16 +601,12 @@ impl WizardState {
         errors
     }
 
-    /// TOR-03-tJKl1WO / TOR-04-PAzJ5Rl: the Boundary Conditions step's errors, in on-screen
-    /// field order — the physical inputs, then (with a Wall patch) the force-coefficient
-    /// reference values.
-    pub fn boundary_condition_errors(&self) -> Vec<FieldError> {
+    /// TOR-03-tJKl1WO / TOR-03-N4s1gMg: the Boundary Conditions step's errors, in on-screen
+    /// field order — the physical inputs, then (with force and moment monitoring on) the force
+    /// and moment references. `unit` is the project's length unit.
+    pub fn boundary_condition_errors(&self, unit: Option<LengthUnit>) -> Vec<FieldError> {
         let mut errors = self.physical_inputs().err().unwrap_or_default();
-        errors.extend(
-            self.force_coefficient_references()
-                .err()
-                .unwrap_or_default(),
-        );
+        errors.extend(self.force_references(unit).err().unwrap_or_default());
         errors
     }
 
@@ -414,33 +618,121 @@ impl WizardState {
             .any(|p| p.constraint_type().is_none() && p.role == Some(PatchRole::Wall))
     }
 
-    /// TOR-04-PAzJ5Rl: the validated force-coefficient reference length `lRef` (m) and area
-    /// `Aref` (m^2) — `Ok(None)` when no patch is a Wall (no forceCoeffs is written then);
-    /// both required and strictly positive otherwise, never defaulted silently.
-    pub fn force_coefficient_references(&self) -> Result<Option<(f64, f64)>, Vec<FieldError>> {
-        if !self.has_wall_patch() {
+    /// TOR-03-U7VCOFp / TOR-03-N4s1gMg / TOR-03-Wd0rSt2 / TOR-03-hwXMIep / TOR-03-96e74mF: the
+    /// validated force and moment references, converted to SI — `Ok(None)` while monitoring is
+    /// off (nothing required, no forces/forceCoeffs written). With monitoring on, every input is
+    /// required (none is prefilled or defaulted) and every failure is reported, in on-screen
+    /// order: moment centre X, Y, Z, freestream density, reference length, reference area, drag
+    /// direction, lift direction. `unit` is the project's length unit; lengths are entered in it.
+    pub fn force_references(
+        &self,
+        unit: Option<LengthUnit>,
+    ) -> Result<Option<ForceReferences>, Vec<FieldError>> {
+        if !self.force_monitoring {
             return Ok(None);
         }
+        let mut errors = Vec::new();
+        if !self.has_wall_patch() {
+            errors.push(FieldError {
+                location: ErrorLocation::ForceMonitoring,
+                message: "Force and moment monitoring needs a Wall patch to integrate over. \
+                          Give a patch the Wall role on the Patch Roles step, or switch \
+                          monitoring off."
+                    .to_string(),
+            });
+        }
+        let Some(unit) = unit else {
+            errors.push(FieldError {
+                location: ErrorLocation::ForceMonitoring,
+                message: "The project has no length unit, so the moment centre and reference \
+                          lengths cannot be converted to metres. Create a project with \"New \
+                          Project\" on the Geometry Workspace (S-01) to choose its unit."
+                    .to_string(),
+            });
+            return Err(errors);
+        };
+        let u = unit.label();
+
+        let axes = ["X", "Y", "Z"];
+        let ids = [
+            FieldId::MomentCentreX,
+            FieldId::MomentCentreY,
+            FieldId::MomentCentreZ,
+        ];
+        let mut centre = [0.0; 3];
+        let mut centre_ok = true;
+        for i in 0..3 {
+            match parse_signed(&self.moment_centre_text[i], ids[i], &format!("Moment centre {}", axes[i]), u) {
+                Ok(v) => centre[i] = unit.to_metres(v),
+                Err(e) => {
+                    centre_ok = false;
+                    errors.push(e);
+                }
+            }
+        }
+        let density = parse_density(&self.freestream_density_text);
         let length = parse_positive(
             &self.reference_length_text,
             FieldId::ReferenceLength,
             "Reference length",
-            "m",
-            "0.5",
+            u,
+            "1",
             None,
         );
         let area = parse_positive(
             &self.reference_area_text,
             FieldId::ReferenceArea,
             "Reference area",
-            "m^2",
-            "0.25",
+            &format!("{u}^2"),
+            "1",
             None,
         );
-        match (length, area) {
-            (Ok(l), Ok(a)) => Ok(Some((l, a))),
-            (l, a) => Err([l.err(), a.err()].into_iter().flatten().collect()),
+        let drag = parse_direction(
+            &self.drag_direction_text,
+            FieldId::DragDirection,
+            "Drag direction",
+            "(1, 0, 0)",
+            "Drag direction cannot be zero. Enter the direction of the freestream flow.",
+        );
+        let lift = parse_direction(
+            &self.lift_direction_text,
+            FieldId::LiftDirection,
+            "Lift direction",
+            "(0, 0, 1)",
+            "Lift direction cannot be zero. Enter a direction at 90 degrees to the drag direction.",
+        );
+        // TOR-03-96e74mF: only a pair of valid, non-zero directions can be judged perpendicular.
+        let lift = match (&drag, lift) {
+            (Ok(d), Ok(l)) if dot(*d, l).abs() > PERPENDICULAR_TOLERANCE => Err(FieldError::field(
+                FieldId::LiftDirection,
+                "Lift direction must be perpendicular to the drag direction. Enter a direction \
+                 at 90 degrees to it."
+                    .to_string(),
+            )),
+            (_, l) => l,
+        };
+        let density = density.map_err(|e| errors.push(e)).ok();
+        let length = length.map_err(|e| errors.push(e)).ok();
+        let area = area.map_err(|e| errors.push(e)).ok();
+        let drag = drag.map_err(|e| errors.push(e)).ok();
+        let lift = lift.map_err(|e| errors.push(e)).ok();
+        if !errors.is_empty() || !centre_ok {
+            return Err(errors);
         }
+        let (Some(rho_inf), Some(l), Some(a), Some(drag_dir), Some(lift_dir)) =
+            (density, length, area, drag, lift)
+        else {
+            return Err(errors);
+        };
+        Ok(Some(ForceReferences {
+            moment_centre_m: centre,
+            rho_inf,
+            l_ref_m: unit.to_metres(l),
+            a_ref_m2: unit.area_to_square_metres(a),
+            drag_dir,
+            lift_dir,
+            pitch_axis: unit_vector(cross(lift_dir, drag_dir)),
+        }))
     }
 
     /// The Numerics step's errors.
@@ -519,10 +811,10 @@ impl WizardState {
     }
 
     /// TOR-03-sQ3UyPe: every required field across every step, independent of which step is
-    /// currently showing.
-    pub fn all_errors(&self) -> Vec<FieldError> {
+    /// currently showing. `unit` is the project's length unit.
+    pub fn all_errors(&self, unit: Option<LengthUnit>) -> Vec<FieldError> {
         let mut errors = self.patch_role_errors();
-        errors.extend(self.boundary_condition_errors());
+        errors.extend(self.boundary_condition_errors(unit));
         errors.extend(self.numerics_errors());
         errors
     }
@@ -530,9 +822,12 @@ impl WizardState {
 
 // ---- Change-history field names (Epic notBBDU, TOR-06-euXu5ZG / TOR-06-iTPXv3J) ------------
 
-/// The change-history name of each user-editable, non-patch wizard field, in on-screen order.
-/// These are the `field` of every recorded edit and what a replayed case is applied back by.
-pub const HISTORY_FIELDS: [(FieldId, &str); 9] = [
+/// The change-history name of each user-editable, non-patch wizard text field, in on-screen
+/// order. These are the `field` of every recorded edit and what a replayed case is applied back
+/// by. The first `PHYSICAL_HISTORY_FIELDS` are the fluid/inflow values; the force and moment
+/// references follow (Epic KkBQccl: lengths in the project's unit, hence no unit in the name);
+/// the schemes are last (from `SCHEME_HISTORY_FIELDS_START`).
+pub const HISTORY_FIELDS: [(FieldId, &str); 15] = [
     (FieldId::InletVelocity, "Inlet velocity (m/s)"),
     (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
     (
@@ -540,11 +835,35 @@ pub const HISTORY_FIELDS: [(FieldId, &str); 9] = [
         "Turbulence length scale (m)",
     ),
     (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
-    (FieldId::ReferenceLength, "Reference length (m)"),
-    (FieldId::ReferenceArea, "Reference area (m^2)"),
+    (FieldId::MomentCentreX, "Moment centre X"),
+    (FieldId::MomentCentreY, "Moment centre Y"),
+    (FieldId::MomentCentreZ, "Moment centre Z"),
+    (FieldId::FreestreamDensity, "Freestream density (kg/m^3)"),
+    (FieldId::ReferenceLength, "Reference length"),
+    (FieldId::ReferenceArea, "Reference area"),
+    (FieldId::DragDirection, "Drag direction"),
+    (FieldId::LiftDirection, "Lift direction"),
     (FieldId::DivScheme, "Divergence scheme"),
     (FieldId::GradScheme, "Gradient scheme"),
     (FieldId::LaplacianScheme, "Laplacian scheme"),
+];
+
+/// How many leading `HISTORY_FIELDS` are the fluid/inflow values.
+pub const PHYSICAL_HISTORY_FIELDS: usize = 4;
+/// Where the scheme entries start in `HISTORY_FIELDS`.
+pub const SCHEME_HISTORY_FIELDS_START: usize = 12;
+
+/// TOR-03-U7VCOFp: the change-history name of the "Monitor forces and moments" choice.
+pub const FORCE_MONITORING_FIELD: &str = "Monitor forces and moments";
+const FORCE_MONITORING_ON: &str = "On";
+const FORCE_MONITORING_OFF: &str = "Off";
+
+/// History names recorded before Epic KkBQccl, when the reference values were metres. Replaying
+/// one sets the metre text and clears `reference_lengths_in_project_unit`, so
+/// `migrate_legacy_reference_units` converts it to the project's unit.
+const LEGACY_REFERENCE_FIELDS: [(FieldId, &str); 2] = [
+    (FieldId::ReferenceLength, "Reference length (m)"),
+    (FieldId::ReferenceArea, "Reference area (m^2)"),
 ];
 
 /// The change-history name of the turbulence-model selection.
@@ -597,15 +916,27 @@ impl WizardState {
                 )
             })
             .collect();
-        for (id, name) in &HISTORY_FIELDS[..6] {
-            values.push((name.to_string(), self.text_of(*id).to_string()));
+        for (id, name) in &HISTORY_FIELDS[..PHYSICAL_HISTORY_FIELDS] {
+            values.push((name.to_string(), self.field_text(*id).to_string()));
+        }
+        values.push((
+            FORCE_MONITORING_FIELD.to_string(),
+            if self.force_monitoring {
+                FORCE_MONITORING_ON
+            } else {
+                FORCE_MONITORING_OFF
+            }
+            .to_string(),
+        ));
+        for (id, name) in &HISTORY_FIELDS[PHYSICAL_HISTORY_FIELDS..SCHEME_HISTORY_FIELDS_START] {
+            values.push((name.to_string(), self.field_text(*id).to_string()));
         }
         values.push((
             TURBULENCE_MODEL_FIELD.to_string(),
             self.schemes.turbulence_model.name().to_string(),
         ));
-        for (id, name) in &HISTORY_FIELDS[6..] {
-            values.push((name.to_string(), self.text_of(*id).to_string()));
+        for (id, name) in &HISTORY_FIELDS[SCHEME_HISTORY_FIELDS_START..] {
+            values.push((name.to_string(), self.field_text(*id).to_string()));
         }
         values
     }
@@ -626,7 +957,27 @@ impl WizardState {
     /// silently skipped or defaulted.
     pub fn apply_history_field(&mut self, field: &str, value: &str) -> Result<bool, String> {
         if let Some((id, _)) = HISTORY_FIELDS.iter().find(|(_, name)| *name == field) {
-            *self.text_of_mut(*id) = value.to_string();
+            *self.field_text_mut(*id) = value.to_string();
+            return Ok(true);
+        }
+        if let Some((id, _)) = LEGACY_REFERENCE_FIELDS
+            .iter()
+            .find(|(_, name)| *name == field)
+        {
+            *self.field_text_mut(*id) = value.to_string();
+            self.reference_lengths_in_project_unit = false;
+            return Ok(true);
+        }
+        if field == FORCE_MONITORING_FIELD {
+            self.force_monitoring = match value {
+                FORCE_MONITORING_ON => true,
+                FORCE_MONITORING_OFF => false,
+                _ => {
+                    return Err(format!(
+                        "'{value}' is not a force-monitoring choice (expected On or Off)"
+                    ))
+                }
+            };
             return Ok(true);
         }
         if field == TURBULENCE_MODEL_FIELD {
@@ -657,7 +1008,8 @@ impl WizardState {
         Ok(false)
     }
 
-    fn text_of(&self, id: FieldId) -> &str {
+    /// The raw text of a wizard text field, as typed.
+    pub fn field_text(&self, id: FieldId) -> &str {
         match id {
             FieldId::InletVelocity => &self.inlet_velocity_text,
             FieldId::TurbulenceIntensity => &self.turbulence_intensity_text,
@@ -665,13 +1017,20 @@ impl WizardState {
             FieldId::KinematicViscosity => &self.kinematic_viscosity_text,
             FieldId::ReferenceLength => &self.reference_length_text,
             FieldId::ReferenceArea => &self.reference_area_text,
+            FieldId::MomentCentreX => &self.moment_centre_text[0],
+            FieldId::MomentCentreY => &self.moment_centre_text[1],
+            FieldId::MomentCentreZ => &self.moment_centre_text[2],
+            FieldId::FreestreamDensity => &self.freestream_density_text,
+            FieldId::DragDirection => &self.drag_direction_text,
+            FieldId::LiftDirection => &self.lift_direction_text,
             FieldId::DivScheme => &self.schemes.div_scheme,
             FieldId::GradScheme => &self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &self.schemes.laplacian_scheme,
         }
     }
 
-    fn text_of_mut(&mut self, id: FieldId) -> &mut String {
+    /// The raw text of a wizard text field, for editing.
+    pub fn field_text_mut(&mut self, id: FieldId) -> &mut String {
         match id {
             FieldId::InletVelocity => &mut self.inlet_velocity_text,
             FieldId::TurbulenceIntensity => &mut self.turbulence_intensity_text,
@@ -679,6 +1038,12 @@ impl WizardState {
             FieldId::KinematicViscosity => &mut self.kinematic_viscosity_text,
             FieldId::ReferenceLength => &mut self.reference_length_text,
             FieldId::ReferenceArea => &mut self.reference_area_text,
+            FieldId::MomentCentreX => &mut self.moment_centre_text[0],
+            FieldId::MomentCentreY => &mut self.moment_centre_text[1],
+            FieldId::MomentCentreZ => &mut self.moment_centre_text[2],
+            FieldId::FreestreamDensity => &mut self.freestream_density_text,
+            FieldId::DragDirection => &mut self.drag_direction_text,
+            FieldId::LiftDirection => &mut self.lift_direction_text,
             FieldId::DivScheme => &mut self.schemes.div_scheme,
             FieldId::GradScheme => &mut self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &mut self.schemes.laplacian_scheme,
@@ -822,7 +1187,7 @@ mod tests {
     fn test_tor_03_tjkl1wo_inlet_velocity_required_message() {
         let mut state = filled();
         state.inlet_velocity_text.clear();
-        let errors = state.boundary_condition_errors();
+        let errors = state.boundary_condition_errors(Some(LengthUnit::Metre));
         assert_eq!(errors.len(), 1);
         assert_eq!(
             errors[0].location,
@@ -862,7 +1227,7 @@ mod tests {
         ] {
             let mut state = filled();
             state.inlet_velocity_text = text.into();
-            let errors = state.boundary_condition_errors();
+            let errors = state.boundary_condition_errors(Some(LengthUnit::Metre));
             assert_eq!(errors.len(), 1, "{text}");
             assert_eq!(errors[0].message, expected, "{text}");
         }
@@ -870,14 +1235,14 @@ mod tests {
         let mut state = filled();
         state.turbulence_intensity_text = "150".into();
         assert_eq!(
-            state.boundary_condition_errors()[0].message,
+            state.boundary_condition_errors(Some(LengthUnit::Metre))[0].message,
             "Turbulence intensity must be at most 100 %. Enter a value between 0 and 100, e.g. 5."
         );
 
         let mut state = filled();
         state.kinematic_viscosity_text.clear();
         state.turbulence_length_scale_text.clear();
-        let errors = state.boundary_condition_errors();
+        let errors = state.boundary_condition_errors(Some(LengthUnit::Metre));
         assert_eq!(errors.len(), 2);
         assert_eq!(
             errors[0].message,
@@ -899,9 +1264,9 @@ mod tests {
     fn test_all_errors_includes_earlier_step_problem() {
         let mut state = filled();
         state.patch_roles[0].role = None;
-        assert!(!state.all_errors().is_empty());
+        assert!(!state.all_errors(Some(LengthUnit::Metre)).is_empty());
         state.patch_roles[0].role = Some(PatchRole::Inlet);
-        assert!(state.all_errors().is_empty());
+        assert!(state.all_errors(Some(LengthUnit::Metre)).is_empty());
     }
 
     /// Scheme text is written verbatim into fvSchemes, so dict syntax is rejected.
@@ -920,5 +1285,284 @@ mod tests {
         let defaults = SchemeDefaults::default();
         assert_eq!(defaults.turbulence_model.name(), "kEpsilon");
         assert_eq!(defaults.div_scheme, "Gauss upwind");
+    }
+
+    // ---- Force and moment references (Epic KkBQccl) -----------------------------------------
+
+    const MM: Option<LengthUnit> = Some(LengthUnit::Millimetre);
+
+    /// `filled()` plus a Wall patch "wing" (the force function objects' patch).
+    fn with_wing() -> WizardState {
+        let mut state = filled();
+        state.seed_patch_roles(&mesh_patches(&[("inlet", "patch"), ("wing", "wall")]));
+        state.patch_roles[0].role = Some(PatchRole::Inlet);
+        state.patch_roles[1].role = Some(PatchRole::Wall);
+        state
+    }
+
+    /// `with_wing()` with monitoring on and every reference valid (millimetre project).
+    fn monitored() -> WizardState {
+        WizardState {
+            force_monitoring: true,
+            moment_centre_text: ["250".into(), "0".into(), "50".into()],
+            freestream_density_text: "1.225".into(),
+            reference_length_text: "1000".into(),
+            reference_area_text: "200000".into(),
+            drag_direction_text: "(1, 0, 0)".into(),
+            lift_direction_text: "(0, 0, 1)".into(),
+            ..with_wing()
+        }
+    }
+
+    fn messages_for(state: &WizardState, id: FieldId) -> Vec<String> {
+        state
+            .boundary_condition_errors(MM)
+            .into_iter()
+            .filter(|e| e.location == ErrorLocation::Field(id))
+            .map(|e| e.message)
+            .collect()
+    }
+
+    /// TOR-03-U7VCOFp: monitoring starts off, and while it is off none of its inputs is
+    /// required — a case with a Wall patch and only the physical inputs set is valid.
+    #[test]
+    fn test_tor_03_u7vcofp_monitoring_off_requires_nothing() {
+        let state = with_wing();
+        assert!(!state.force_monitoring, "off until the user switches it on");
+        assert!(state.all_errors(MM).is_empty(), "{:?}", state.all_errors(MM));
+        assert_eq!(state.force_references(MM), Ok(None));
+    }
+
+    /// TOR-03-N4s1gMg: with monitoring on, every input starts empty (nothing prefilled — not even
+    /// from the chord), each is required, and the message names the problem and the project's
+    /// unit; errors come in on-screen order.
+    #[test]
+    fn test_tor_03_n4s1gmg_monitoring_on_requires_every_input_with_unit_in_message() {
+        let mut fresh = WizardState::default();
+        fresh.prefill_declared_defaults(Some(1.0));
+        assert!(fresh.reference_length_text.is_empty(), "no chord prefill");
+        assert!(fresh.reference_area_text.is_empty());
+        assert!(fresh.moment_centre_text.iter().all(String::is_empty));
+        assert!(fresh.freestream_density_text.is_empty());
+        assert!(fresh.drag_direction_text.is_empty() && fresh.lift_direction_text.is_empty());
+
+        let state = WizardState {
+            force_monitoring: true,
+            ..with_wing()
+        };
+        let errors = state.boundary_condition_errors(MM);
+        let locations: Vec<_> = errors.iter().map(|e| e.location.clone()).collect();
+        assert_eq!(
+            locations,
+            [
+                FieldId::MomentCentreX,
+                FieldId::MomentCentreY,
+                FieldId::MomentCentreZ,
+                FieldId::FreestreamDensity,
+                FieldId::ReferenceLength,
+                FieldId::ReferenceArea,
+                FieldId::DragDirection,
+                FieldId::LiftDirection,
+            ]
+            .map(ErrorLocation::Field)
+        );
+
+        let mut z_only = monitored();
+        z_only.moment_centre_text[2].clear();
+        let errors = z_only.boundary_condition_errors(MM);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].location, ErrorLocation::Field(FieldId::MomentCentreZ));
+        assert_eq!(
+            errors[0].message,
+            "Moment centre Z is required. Enter a value in mm."
+        );
+        assert!(!z_only.all_errors(MM).is_empty(), "Solve stays disabled");
+        assert_eq!(
+            messages_for(
+                &WizardState {
+                    reference_area_text: String::new(),
+                    ..monitored()
+                },
+                FieldId::ReferenceArea
+            ),
+            ["Reference area is required. Enter a value in mm^2."]
+        );
+    }
+
+    /// TOR-03-Wd0rSt2: a freestream density of 0 (or below) is refused with the exact message.
+    #[test]
+    fn test_tor_03_wd0rst2_density_must_be_positive() {
+        for text in ["0", "-1.2"] {
+            let state = WizardState {
+                freestream_density_text: text.into(),
+                ..monitored()
+            };
+            assert_eq!(
+                messages_for(&state, FieldId::FreestreamDensity),
+                ["Freestream density must be greater than 0. Enter a value in kg/m^3."],
+                "{text}"
+            );
+            assert!(!state.all_errors(MM).is_empty());
+        }
+        assert!(monitored().all_errors(MM).is_empty());
+    }
+
+    /// TOR-03-hwXMIep: a zero lift direction and a zero drag direction are refused with their
+    /// exact messages; 1e-8 long (above the 1e-9 floor) is accepted.
+    #[test]
+    fn test_tor_03_hwxmiep_zero_drag_and_lift_refused_1e_8_accepted() {
+        let zero_lift = WizardState {
+            lift_direction_text: "(0, 0, 0)".into(),
+            ..monitored()
+        };
+        assert_eq!(
+            messages_for(&zero_lift, FieldId::LiftDirection),
+            ["Lift direction cannot be zero. Enter a direction at 90 degrees to the drag direction."]
+        );
+        let tiny_lift = WizardState {
+            lift_direction_text: "(0, 0, 0.00000001)".into(),
+            ..monitored()
+        };
+        assert!(tiny_lift.all_errors(MM).is_empty(), "{:?}", tiny_lift.all_errors(MM));
+
+        let zero_drag = WizardState {
+            lift_direction_text: "(0, 0, 0.00000001)".into(),
+            drag_direction_text: "(0, 0, 0)".into(),
+            ..monitored()
+        };
+        assert_eq!(
+            messages_for(&zero_drag, FieldId::DragDirection),
+            ["Drag direction cannot be zero. Enter the direction of the freestream flow."]
+        );
+        let tiny_drag = WizardState {
+            lift_direction_text: "(0, 0, 0.00000001)".into(),
+            drag_direction_text: "(0.00000001, 0, 0)".into(),
+            ..monitored()
+        };
+        assert!(tiny_drag.all_errors(MM).is_empty(), "{:?}", tiny_drag.all_errors(MM));
+    }
+
+    /// TOR-03-96e74mF: with drag (1, 0, 0), a lift direction of (0.5, 0, 1) (unit dot product
+    /// 0.447) is refused with the exact message; (0.0000005, 0, 1) (dot product 5e-7 ≤ 1e-6) is
+    /// accepted.
+    #[test]
+    fn test_tor_03_96e74mf_perpendicularity_boundary() {
+        let skewed = WizardState {
+            lift_direction_text: "(0.5, 0, 1)".into(),
+            ..monitored()
+        };
+        assert_eq!(
+            messages_for(&skewed, FieldId::LiftDirection),
+            ["Lift direction must be perpendicular to the drag direction. Enter a direction at 90 degrees to it."]
+        );
+        let nearly = WizardState {
+            lift_direction_text: "(0.0000005, 0, 1)".into(),
+            ..monitored()
+        };
+        assert!(nearly.all_errors(MM).is_empty(), "{:?}", nearly.all_errors(MM));
+    }
+
+    /// TOR-03-vR41Xtr / TOR-03-M4puXO2 / TOR-03-PgMEjaV: the references in SI — the moment
+    /// centre and lRef through the project's length table, Aref through it twice, unit
+    /// directions, and pitch = lift × drag.
+    #[test]
+    fn test_force_references_in_si() {
+        let refs = WizardState {
+            drag_direction_text: "2 0 0".into(),
+            ..monitored()
+        }
+        .force_references(MM)
+        .unwrap()
+        .unwrap();
+        assert_eq!(refs.moment_centre_m, [0.25, 0.0, 0.05]);
+        assert_eq!(refs.l_ref_m, 1.0);
+        assert_eq!(refs.a_ref_m2, 0.2);
+        assert_eq!(refs.rho_inf, 1.225);
+        assert_eq!(refs.drag_dir, [1.0, 0.0, 0.0]);
+        assert_eq!(refs.lift_dir, [0.0, 0.0, 1.0]);
+        assert_eq!(refs.pitch_axis, [0.0, 1.0, 0.0]);
+    }
+
+    /// Monitoring on with no Wall patch, or with no project unit, is refused with the problem
+    /// and the next action — never a silent default.
+    #[test]
+    fn test_monitoring_needs_a_wall_patch_and_a_project_unit() {
+        let mut no_wall = monitored();
+        no_wall.patch_roles[1].role = Some(PatchRole::Outlet);
+        let errors = no_wall.boundary_condition_errors(MM);
+        assert!(errors.iter().any(|e| e.location == ErrorLocation::ForceMonitoring
+            && e.message.contains("needs a Wall patch")));
+        let errors = monitored().boundary_condition_errors(None);
+        assert!(errors.iter().any(|e| e.location == ErrorLocation::ForceMonitoring
+            && e.message.contains("no length unit")
+            && e.message.contains("New Project")));
+    }
+
+    #[test]
+    fn test_parse_vector_forms() {
+        for text in ["1, 2, 3", "(1, 2, 3)", "(1 2 3)", " 1 2 3 "] {
+            assert_eq!(parse_vector(text), Some([1.0, 2.0, 3.0]), "{text}");
+        }
+        for text in ["", "1, 2", "1, 2, 3, 4", "(a, 0, 0)", "(inf, 0, 0)", "(NaN 0 0)"] {
+            assert_eq!(parse_vector(text), None, "{text}");
+        }
+        let state = WizardState {
+            drag_direction_text: "1, 0".into(),
+            ..monitored()
+        };
+        assert_eq!(
+            messages_for(&state, FieldId::DragDirection),
+            ["Drag direction must be three numbers (x, y, z). Enter it like (1, 0, 0)."]
+        );
+    }
+
+    /// A project file from before Epic KkBQccl (metre references, no marker) is migrated once:
+    /// metres → the project's unit, and monitoring stays on for a case that had references.
+    #[test]
+    fn test_legacy_reference_units_migrate_once() {
+        let mut legacy = WizardState {
+            reference_length_text: "0.3".into(),
+            reference_area_text: "0.12".into(),
+            ..with_wing()
+        };
+        assert!(!legacy.reference_lengths_in_project_unit);
+        legacy.migrate_legacy_reference_units(LengthUnit::Millimetre);
+        assert_eq!(legacy.reference_length_text, "300");
+        assert_eq!(legacy.reference_area_text, "120000");
+        assert!(legacy.force_monitoring);
+        assert!(legacy.reference_lengths_in_project_unit);
+        legacy.migrate_legacy_reference_units(LengthUnit::Millimetre);
+        assert_eq!(legacy.reference_length_text, "300", "a no-op the second time");
+
+        let mut untouched = with_wing();
+        untouched.migrate_legacy_reference_units(LengthUnit::Millimetre);
+        assert!(!untouched.force_monitoring, "no references → monitoring stays off");
+    }
+
+    /// The monitoring choice and the new fields round-trip through the change history; a legacy
+    /// "Reference length (m)" entry re-applies as metres to be migrated.
+    #[test]
+    fn test_force_reference_history_round_trip_and_legacy_names() {
+        let state = monitored();
+        let mut copy = with_wing();
+        for (field, value) in state.history_field_values() {
+            assert_eq!(copy.apply_history_field(&field, &value), Ok(true), "{field}");
+        }
+        assert_eq!(copy.force_monitoring, state.force_monitoring);
+        assert_eq!(copy.moment_centre_text, state.moment_centre_text);
+        assert_eq!(copy.lift_direction_text, state.lift_direction_text);
+        assert!(copy.apply_history_field(FORCE_MONITORING_FIELD, "Maybe").is_err());
+
+        let mut legacy = WizardState {
+            reference_lengths_in_project_unit: true,
+            ..with_wing()
+        };
+        assert_eq!(
+            legacy.apply_history_field("Reference length (m)", "0.3"),
+            Ok(true)
+        );
+        assert!(!legacy.reference_lengths_in_project_unit);
+        legacy.migrate_legacy_reference_units(LengthUnit::Millimetre);
+        assert_eq!(legacy.reference_length_text, "300");
     }
 }
