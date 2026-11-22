@@ -478,7 +478,7 @@ pub fn compute_results(study: &ConvergenceStudy) -> Result<Vec<QuantityResult>, 
 #[allow(clippy::too_many_arguments)]
 pub fn run_study(
     study: &mut ConvergenceStudy,
-    distribution: &str,
+    installation: &wsl2_bridge::OpenFoamInstallation,
     num_cores: u32,
     make_backend: &dyn Fn() -> Box<dyn Backend + Send>,
     cancelled: &AtomicBool,
@@ -494,7 +494,7 @@ pub fn run_study(
             let mut backend = make_backend();
             let outcome = meshing::runner::run_mesh_sequence(
                 &mut *backend,
-                distribution,
+                installation,
                 &dir,
                 num_cores,
                 cancelled,
@@ -514,7 +514,7 @@ pub fn run_study(
 
         study.cases[i].status = CaseStatus::Solving;
         on_update(study);
-        let mut session = match RunSession::start(distribution, &dir, make_backend(), num_cores) {
+        let mut session = match RunSession::start(installation, &dir, make_backend(), num_cores) {
             Ok(s) => s,
             Err(e) => {
                 let why = match e {
@@ -658,7 +658,7 @@ pub(crate) mod tests {
     }
 
     /// The solver a fake backend stands in for: on `blockMesh` it writes a mesh with the cell
-    /// count for that case, and on `simpleFoam` it writes that case's final force
+    /// count for that case, and on its solver (`simpleFoam` or `foamRun`) it writes that case's final force
     /// coefficients — as the real utilities would write to the same files. Every
     /// `(program, case)` started is recorded so a test can see what was queued and run.
     pub struct FakeSolver {
@@ -693,7 +693,8 @@ pub(crate) mod tests {
             if program == "blockMesh" {
                 write_owner(Path::new(&case), cells);
             }
-            if program == "simpleFoam" {
+            // Either version's solver (Epic 5VCJdAl): v2406 `simpleFoam`, OpenFOAM 11 `foamRun`.
+            if program == "simpleFoam" || program == "foamRun" {
                 write_force_coeffs(Path::new(&case), values.cd, values.cl, values.cm);
             }
             self.started
@@ -743,6 +744,66 @@ pub(crate) mod tests {
                 per_case: Arc::clone(&per_case),
             })
         }
+    }
+
+    pub fn v2406() -> wsl2_bridge::OpenFoamInstallation {
+        wsl2_bridge::OpenFoamInstallation::new(
+            "Ubuntu",
+            "/usr/lib/openfoam/openfoam2406",
+            wsl2_bridge::OpenFoamVersion::V2406,
+        )
+    }
+
+    pub fn v11() -> wsl2_bridge::OpenFoamInstallation {
+        wsl2_bridge::OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            wsl2_bridge::OpenFoamVersion::V11,
+        )
+    }
+
+    /// TOR-04-YpbpMsh: every study mesh and every study run uses the chosen installation — with
+    /// OpenFOAM 11 chosen, each run is `foamRun -solver incompressibleFluid` in its
+    /// distribution; with v2406 chosen (the NFsnsuB test below), `simpleFoam`.
+    #[test]
+    fn test_tor_04_ypbpmsh_study_runs_use_the_chosen_installation() {
+        let root = unique_dir("ypbpmsh");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let dirs = prepare_study(
+            &base,
+            &root.join("convergence-study-1"),
+            RefinementRatio::Sqrt2,
+        )
+        .unwrap();
+        let mut study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Sqrt2,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let factory = fake_factory(Arc::clone(&started), Arc::new(manufactured));
+        run_study(
+            &mut study,
+            &v11(),
+            1,
+            &factory,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let started = started.lock().unwrap().clone();
+        for case in ["mesh-0", "mesh-1", "mesh-2"] {
+            assert!(
+                started.iter().any(|(p, c)| p == "foamRun" && c == case),
+                "{case}: {started:?}"
+            );
+        }
+        assert!(!started.iter().any(|(p, _)| p == "simpleFoam"));
+        assert!(study.cases.iter().all(|c| c.status == CaseStatus::Done));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// TOR-07-NFsnsuB: Given a case and a chosen refinement ratio of √2, When the study is
@@ -797,7 +858,7 @@ pub(crate) mod tests {
         let mut updates = 0;
         run_study(
             &mut study,
-            "Ubuntu",
+            &v2406(),
             1,
             &factory,
             &AtomicBool::new(false),
@@ -874,7 +935,7 @@ pub(crate) mod tests {
         let factory = || -> Box<dyn Backend + Send> {
             Box::new(UnstoppableSolver(StubBackend::new().with_keeps_running()))
         };
-        run_study(&mut study, "Ubuntu", 1, &factory, &cancelled, &mut |s| {
+        run_study(&mut study, &v2406(), 1, &factory, &cancelled, &mut |s| {
             if s.cases[0].status == CaseStatus::Solving {
                 cancelled.store(true, Ordering::Relaxed);
             }
@@ -913,7 +974,7 @@ pub(crate) mod tests {
         let factory = fake_factory(Arc::new(Mutex::new(Vec::new())), Arc::new(manufactured));
         run_study(
             &mut study,
-            "Ubuntu",
+            &v2406(),
             1,
             &factory,
             &AtomicBool::new(false),
@@ -956,7 +1017,7 @@ pub(crate) mod tests {
         // mesh-0 already has a mesh, so the first failure is its missing forceCoeffs file.
         run_study(
             &mut study,
-            "Ubuntu",
+            &v2406(),
             1,
             &factory,
             &AtomicBool::new(false),

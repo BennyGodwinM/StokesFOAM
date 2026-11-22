@@ -5,5 +5,6 @@ pub mod geometry_workspace;
 pub mod history_trust;
 pub mod mesh_resolution;
 pub mod mesh_workspace;
+pub mod openfoam_settings;
 pub mod post_processing;
 pub mod run_monitoring;

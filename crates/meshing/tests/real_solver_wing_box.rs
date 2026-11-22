@@ -27,13 +27,28 @@ use meshing::refinement_zone::{RefinementZone, ZoneShape};
 use meshing::runner::{run_mesh_sequence, POLL_INTERVAL};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use wsl2_bridge::{Backend, Wsl2Bridge};
+use wsl2_bridge::{Backend, OpenFoamInstallation, OpenFoamVersion, Wsl2Bridge};
 
 const DISTRIBUTION: &str = "Ubuntu";
-const VERSIONS: [(&str, &str); 2] = [
-    ("v2406", "/usr/lib/openfoam/openfoam2406/etc/bashrc"),
-    ("of11", "/opt/openfoam11/etc/bashrc"),
-];
+
+/// The two reference installations (Epic 5VCJdAl's `OpenFoamInstallation`), each with the
+/// short name its scratch folders use.
+fn installations() -> [(&'static str, OpenFoamInstallation); 2] {
+    [
+        (
+            "v2406",
+            OpenFoamInstallation::new(
+                DISTRIBUTION,
+                "/usr/lib/openfoam/openfoam2406",
+                OpenFoamVersion::V2406,
+            ),
+        ),
+        (
+            "of11",
+            OpenFoamInstallation::new(DISTRIBUTION, "/opt/openfoam11", OpenFoamVersion::V11),
+        ),
+    ]
+}
 const MATERIAL_POINT: [f32; 3] = [-5000.0, 50.0, 100.0];
 
 fn wing_box() -> (TriangleMesh, PatchSet, DomainBox) {
@@ -239,10 +254,10 @@ fn assert_size(bounds: &([f64; 3], [f64; 3]), want: [f64; 3], what: &str) {
 fn real_tor_02_lpt1yub_wing_level_5_castellated_cell_size() {
     let base = 250.0;
     let target = achieved(base).map(|s| s / 32.0);
-    for (version, bashrc) in VERSIONS {
+    for (version, installation) in installations() {
         let dir = scratch(version, "lpt1yub");
         write(&dir, &wing_settings(base, 5, 5), &[]);
-        let mut bridge = Wsl2Bridge::new().with_openfoam_bashrc(bashrc);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
         castellate(&mut bridge, &dir);
         let topology = PolyTopology::load(&dir).unwrap();
         let n_cells = topology.n_cells();
@@ -276,10 +291,10 @@ fn real_tor_02_ucwakpo_defaults_resolve_wing_at_most_10mm() {
     let settings = meshing::resolution_defaults::default_settings(&mesh, &patches);
     assert_eq!(settings.base_cell_size, Some(500.0));
     let level = settings.surface_levels[0].max;
-    for (version, bashrc) in VERSIONS {
+    for (version, installation) in installations() {
         let dir = scratch(version, "ucwakpo");
         write(&dir, &settings, &[]);
-        let mut bridge = Wsl2Bridge::new().with_openfoam_bashrc(bashrc);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
         castellate(&mut bridge, &dir);
         let topology = PolyTopology::load(&dir).unwrap();
         let n_cells = topology.n_cells();
@@ -317,12 +332,12 @@ fn real_tor_02_ucwakpo_defaults_resolve_wing_at_most_10mm() {
 #[test]
 #[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
 fn real_full_pipeline_wing_has_faces_and_layer_report() {
-    for (version, bashrc) in VERSIONS {
+    for (version, installation) in installations() {
         let dir = scratch(version, "pipeline");
         write(&dir, &wing_settings(250.0, 5, 5), &[]);
-        let mut bridge = Wsl2Bridge::new().with_openfoam_bashrc(bashrc);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
         let outcome =
-            run_mesh_sequence(&mut bridge, DISTRIBUTION, &dir, 4, &AtomicBool::new(false));
+            run_mesh_sequence(&mut bridge, &installation, &dir, 4, &AtomicBool::new(false));
         std::fs::write(dir.join("stokesfoam-mesh.log"), &outcome.log_text).unwrap();
         assert_eq!(
             outcome.stage_failed, None,
@@ -376,7 +391,7 @@ fn real_tor_02_mjcfhfs_zones_refine_to_their_levels() {
         center: [500.0, 50.0, 100.0],
         half_extents: [1500.0, 1000.0, 1000.0],
     };
-    for (version, bashrc) in VERSIONS {
+    for (version, installation) in installations() {
         let dir = scratch(version, "zones");
         // The closed-surface zone: a closed 2000 mm cube centred on (14000, 0, 0) mm.
         let cube_stl = dir.join("cube-zone.stl");
@@ -423,7 +438,7 @@ fn real_tor_02_mjcfhfs_zones_refine_to_their_levels() {
         settings.zones = zones.clone();
         settings.geometry_box_levels = vec![Some(3)];
         write(&dir, &settings, &[s01_box]);
-        let mut bridge = Wsl2Bridge::new().with_openfoam_bashrc(bashrc);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
         castellate(&mut bridge, &dir);
         let topology = PolyTopology::load(&dir).unwrap();
         let n_cells = topology.n_cells();
@@ -504,14 +519,14 @@ fn s01_box_bounds(b: &RefinementBox) -> ([f64; 3], [f64; 3]) {
 #[test]
 #[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
 fn real_tor_02_eiousox_unresolved_wing_fails_named_patches() {
-    for (version, bashrc) in VERSIONS {
+    for (version, installation) in installations() {
         let dir = scratch(version, "eiousox");
         write(&dir, &wing_settings(20000.0, 0, 0), &[]);
-        let mut bridge = Wsl2Bridge::new().with_openfoam_bashrc(bashrc);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
         let outcome =
             // 4 cores: a 1-core run is a separate known problem (`mpirun -np 1 … -parallel`
             // aborts on v2406).
-            run_mesh_sequence(&mut bridge, DISTRIBUTION, &dir, 4, &AtomicBool::new(false));
+            run_mesh_sequence(&mut bridge, &installation, &dir, 4, &AtomicBool::new(false));
         std::fs::write(dir.join("stokesfoam-mesh.log"), &outcome.log_text).unwrap();
         let boundary = read_boundary(&dir);
         let check = named_patches_check(&dir, &["wing".to_string()]).unwrap();

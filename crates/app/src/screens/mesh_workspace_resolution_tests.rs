@@ -95,10 +95,18 @@ fn click_mesh(ws: &mut MeshWorkspace, project: Option<(&std::path::Path, &str)>)
     let started = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&started);
     let faces = WING_FACES.with(|f| f.get());
-    ws.begin_mesh(&mesh, &domain, &[], &patches, project, move || {
-        flag.store(true, Ordering::Relaxed);
-        Box::new(stub_run(faces))
-    });
+    ws.begin_mesh(
+        &mesh,
+        &domain,
+        &[],
+        &patches,
+        &super::tests::test_install(),
+        project,
+        move || {
+            flag.store(true, Ordering::Relaxed);
+            Box::new(stub_run(faces))
+        },
+    );
     if let Some(t) = ws.mesh_thread.take() {
         t.join().unwrap();
     }
@@ -274,9 +282,15 @@ fn test_tor_02_5mrbala_box_zone_shows_default_label_until_edited() {
     let texts = show(&ctx, &mut ws);
     assert!(!texts.contains(&"Default: 2".to_string()), "{texts:?}");
     let faces = WING_FACES.with(|f| f.get());
-    ws.begin_mesh(&mesh, &domain, &boxes, &patches, None, move || {
-        Box::new(stub_run(faces))
-    });
+    ws.begin_mesh(
+        &mesh,
+        &domain,
+        &boxes,
+        &patches,
+        &super::tests::test_install(),
+        None,
+        move || Box::new(stub_run(faces)),
+    );
     finish(&mut ws);
     let snappy = std::fs::read_to_string(ws.case_dir.join("system/snappyHexMeshDict")).unwrap();
     assert!(snappy.contains("levels ((1e15 3));"), "{snappy}");
@@ -376,10 +390,18 @@ fn test_tor_02_nr3jm1m_domain_not_enclosing_patch_blocks_mesh() {
     let started = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&started);
     let faces = WING_FACES.with(|f| f.get());
-    ws.begin_mesh(&mesh, &domain, &[], &patches, None, move || {
-        flag.store(true, Ordering::Relaxed);
-        Box::new(stub_run(faces))
-    });
+    ws.begin_mesh(
+        &mesh,
+        &domain,
+        &[],
+        &patches,
+        &super::tests::test_install(),
+        None,
+        move || {
+            flag.store(true, Ordering::Relaxed);
+            Box::new(stub_run(faces))
+        },
+    );
     assert!(!started.load(Ordering::Relaxed));
     assert_eq!(ws.state, ScreenState::Error);
     assert_eq!(

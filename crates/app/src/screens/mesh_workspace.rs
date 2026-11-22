@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use wsl2_bridge::Backend;
+use wsl2_bridge::{Backend, OpenFoamInstallation};
 
 /// Label of the Mesh Workspace's log action on a failure banner.
 pub const VIEW_LOG_LABEL: &str = "View log";
@@ -28,10 +28,6 @@ pub const VIEW_LOG_LABEL: &str = "View log";
 pub const REMESH_LABEL: &str = "Re-mesh";
 /// TOR-02-eWkXWt8: Cancel is offered once a run has been going this long.
 pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
-
-/// Hardcoded until a Settings > OpenFOAM distribution picker exists — the same gap the existing
-/// "Simulate WSL2 error" debug button already has.
-pub const DEFAULT_DISTRIBUTION: &str = "Ubuntu";
 
 /// The justification field's stable id (focus target on a rejected submit).
 pub fn override_justification_field_id() -> egui::Id {
@@ -76,6 +72,9 @@ pub struct MeshWorkspace {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
     pub mesh_started_at: Option<Instant>,
+    /// Epic 5VCJdAl: the OpenFOAM installation the current (or last) mesh run uses — chosen
+    /// in Settings > OpenFOAM.
+    pub installation: Option<OpenFoamInstallation>,
 
     pending_mesh: Option<mpsc::Receiver<MeshRunOutcome>>,
     /// Checked by the background thread between polls, so Cancel stops the run promptly rather
@@ -173,6 +172,7 @@ impl Default for MeshWorkspace {
             state: ScreenState::Empty,
             error: None,
             mesh_started_at: None,
+            installation: None,
             pending_mesh: None,
             mesh_cancelled: Arc::new(AtomicBool::new(false)),
             mesh_thread: None,
@@ -238,6 +238,7 @@ impl MeshWorkspace {
         domain: &DomainBox,
         refinement_boxes: &[RefinementBox],
         patches: &PatchSet,
+        installation: &OpenFoamInstallation,
         project: Option<(&std::path::Path, &str)>,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
     ) -> bool {
@@ -349,13 +350,15 @@ impl MeshWorkspace {
         let cancelled = Arc::clone(&self.mesh_cancelled);
         let current_stage = Arc::clone(&self.current_stage);
         let case_dir = self.case_dir.clone();
+        self.installation = Some(installation.clone());
+        let run_installation = installation.clone();
 
         let (tx, rx) = mpsc::channel();
         self.mesh_thread = Some(std::thread::spawn(move || {
             let mut backend = make_backend();
             let mut outcome = run_mesh_sequence_with_progress(
                 &mut *backend,
-                DEFAULT_DISTRIBUTION,
+                &run_installation,
                 &case_dir,
                 num_cores,
                 &cancelled,
@@ -426,7 +429,7 @@ impl MeshWorkspace {
             return;
         }
         if outcome.stage_failed.is_some() {
-            self.error = Some(Self::failure_banner(&outcome));
+            self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
             self.last_outcome = Some(outcome);
             self.state = ScreenState::Error;
             return;
@@ -478,7 +481,13 @@ impl MeshWorkspace {
 
     /// TOR-02-8ZWRzWX: the exact message a failed run shows, naming the failing stage and the
     /// real cause — a program that exited with an error, or one that could not start (and why).
-    fn failure_banner(outcome: &MeshRunOutcome) -> ErrorBanner {
+    fn failure_banner(
+        outcome: &MeshRunOutcome,
+        installation: Option<&OpenFoamInstallation>,
+    ) -> ErrorBanner {
+        let named = installation
+            .map(|i| format!("'{}' at {}", i.key(), i.path))
+            .unwrap_or_else(|| "chosen".to_string());
         let program = outcome
             .stage_failed
             .map(|s| s.program())
@@ -487,6 +496,23 @@ impl MeshWorkspace {
             FailureCause::ExitedWithError => ErrorBanner::new(
                 format!("Mesh generation failed: {program} exited with an error."),
                 "See the log for the failing stage.",
+                VIEW_LOG_LABEL,
+            ),
+            FailureCause::OpenFoamMissing => ErrorBanner::new(
+                format!(
+                    "Mesh generation failed: {program} could not start because the OpenFOAM \
+                     installation {named} is missing."
+                ),
+                "Open Settings > OpenFOAM to choose another installation, then click Re-mesh.",
+                VIEW_LOG_LABEL,
+            ),
+            FailureCause::ProgramMissing => ErrorBanner::new(
+                format!(
+                    "Mesh generation failed: {program} was not found in the OpenFOAM \
+                     installation {named}."
+                ),
+                "Reinstall that installation in full, or open Settings > OpenFOAM to choose \
+                 another, then click Re-mesh.",
                 VIEW_LOG_LABEL,
             ),
             FailureCause::DistributionUnreachable { distribution } => ErrorBanner::new(
@@ -992,7 +1018,8 @@ impl MeshWorkspace {
             .clone()
             .unwrap_or_else(|| ErrorBanner::new("Mesh generation failed.", "Try again.", "Retry"));
         let mut action = ErrorAction {
-            banner_clicked: banner.ui(ui).clicked(),
+            // An "Open Settings" action already asked the shell for S-07 (TOR-04-WPrADCJ).
+            banner_clicked: banner.ui(ui).clicked() && !banner.opens_settings(),
             ..ErrorAction::default()
         };
         if banner.action_label == VIEW_LOG_LABEL && ui.button(REMESH_LABEL).clicked() {
@@ -1336,8 +1363,17 @@ impl MeshWorkspace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The installation the screen tests mesh with (chosen in Settings > OpenFOAM).
+    pub(crate) fn test_install() -> OpenFoamInstallation {
+        OpenFoamInstallation::new(
+            "Ubuntu",
+            "/usr/lib/openfoam/openfoam2406",
+            wsl2_bridge::OpenFoamVersion::V2406,
+        )
+    }
     use geometry::mesh::TriangleMesh;
     use stub_backend::{fixtures, StubBackend};
 
@@ -1586,6 +1622,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(StubBackend::new().with_delay_polls(10)),
         );
@@ -1654,6 +1691,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
         );
@@ -1719,6 +1757,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
         );
@@ -1730,6 +1769,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
         );
@@ -1766,6 +1806,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || {
                 Box::new(
@@ -1822,6 +1863,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(StubBackend::forced_unreachable("Ubuntu")),
         );
@@ -1857,6 +1899,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(failing_checkmesh_backend()),
         );
@@ -1929,6 +1972,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || {
                 Box::new(
@@ -1963,6 +2007,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(failing_checkmesh_backend()),
         );
@@ -2026,6 +2071,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(failing_checkmesh_backend()),
         );
@@ -2058,12 +2104,20 @@ mod tests {
         };
         let started = Arc::new(AtomicBool::new(false));
         let started_clone = started.clone();
-        let rewritten = ws.begin_mesh(&test_mesh(), &unit_domain(), &[], &named_patches(), None, {
-            move || {
-                started_clone.store(true, Ordering::Relaxed);
-                Box::new(StubBackend::new())
-            }
-        });
+        let rewritten = ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            {
+                move || {
+                    started_clone.store(true, Ordering::Relaxed);
+                    Box::new(StubBackend::new())
+                }
+            },
+        );
         assert!(!rewritten, "no case file is written");
         assert_eq!(ws.state, ScreenState::Error);
         assert_eq!(
@@ -2092,6 +2146,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || { Box::new(StubBackend::new()) }
         ));
@@ -2130,6 +2185,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(failing_checkmesh_backend()),
         );
@@ -2203,9 +2259,15 @@ mod tests {
             row.max = "0".to_string();
             row.derived = false;
         }
-        ws.begin_mesh(&cube, &domain, &[], &named_patches(), None, || {
-            Box::new(failing_checkmesh_backend())
-        });
+        ws.begin_mesh(
+            &cube,
+            &domain,
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(failing_checkmesh_backend()),
+        );
         wait_for_run(&mut ws);
         assert_eq!(ws.state, ScreenState::Populated);
         assert!(ws.suggested_fix.is_some(), "a remedy is computed");
@@ -2278,9 +2340,15 @@ mod tests {
             row.max = "0".to_string();
             row.derived = false;
         }
-        ws.begin_mesh(&cube, &domain, &[], &named_patches(), None, || {
-            Box::new(failing_checkmesh_backend())
-        });
+        ws.begin_mesh(
+            &cube,
+            &domain,
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(failing_checkmesh_backend()),
+        );
         let first_dict = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
         assert!(
             first_dict.contains("            level (0 0);\n"),
@@ -2309,9 +2377,15 @@ mod tests {
             .iter()
             .all(|r| r.max == "1" && !r.derived));
         // gui.rs's start_mesh_run on that action:
-        ws.begin_mesh(&cube, &domain, &[], &named_patches(), None, || {
-            Box::new(StubBackend::new())
-        });
+        ws.begin_mesh(
+            &cube,
+            &domain,
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(StubBackend::new()),
+        );
         assert_eq!(ws.state, ScreenState::Loading);
         let second_dict = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
         assert!(
@@ -2331,6 +2405,7 @@ mod tests {
             &unit_domain(),
             &[],
             &named_patches(),
+            &test_install(),
             None,
             || Box::new(failing_checkmesh_backend()),
         );
@@ -2491,6 +2566,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws.case_dir);
     }
 
+    /// Issue #48 point 3 (TOR-01-zunCHHB): a mesh stage the bridge wrapper refused names the real
+    /// cause, the chosen installation, and the next action — as exact single-line sentences.
+    #[test]
+    fn test_missing_installation_mesh_banners_exact_text() {
+        let eleven = OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            wsl2_bridge::OpenFoamVersion::V11,
+        );
+        let outcome = |cause| MeshRunOutcome {
+            stage_failed: Some(MeshStage::BlockMesh),
+            failure_cause: Some(cause),
+            ..MeshRunOutcome::default()
+        };
+        assert_eq!(
+            MeshWorkspace::failure_banner(&outcome(FailureCause::OpenFoamMissing), Some(&eleven))
+                .display_text(),
+            "Mesh generation failed: blockMesh could not start because the OpenFOAM installation \
+             'Ubuntu:11' at /opt/openfoam11 is missing. Open Settings > OpenFOAM to choose another \
+             installation, then click Re-mesh."
+        );
+        assert_eq!(
+            MeshWorkspace::failure_banner(&outcome(FailureCause::ProgramMissing), Some(&eleven))
+                .display_text(),
+            "Mesh generation failed: blockMesh was not found in the OpenFOAM installation \
+             'Ubuntu:11' at /opt/openfoam11. Reinstall that installation in full, or open Settings \
+             > OpenFOAM to choose another, then click Re-mesh."
+        );
+    }
+
     // ---- earlier behavior, kept -----------------------------------------------------------
 
     fn workspace_with_checks(checks: Vec<QualityCheck>) -> MeshWorkspace {
@@ -2592,10 +2697,18 @@ mod tests {
         };
         let started = Arc::new(AtomicBool::new(false));
         let started_clone = started.clone();
-        workspace.begin_mesh(&mesh, &domain, &[], &PatchSet::default(), None, move || {
-            started_clone.store(true, Ordering::Relaxed);
-            Box::new(StubBackend::new())
-        });
+        workspace.begin_mesh(
+            &mesh,
+            &domain,
+            &[],
+            &PatchSet::default(),
+            &test_install(),
+            None,
+            move || {
+                started_clone.store(true, Ordering::Relaxed);
+                Box::new(StubBackend::new())
+            },
+        );
 
         assert_eq!(workspace.state, ScreenState::Error);
         assert_eq!(
@@ -2626,6 +2739,7 @@ mod tests {
             &unit_domain(),
             &[],
             &PatchSet::default(),
+            &test_install(),
             None,
             move || {
                 started_clone.store(true, Ordering::Relaxed);

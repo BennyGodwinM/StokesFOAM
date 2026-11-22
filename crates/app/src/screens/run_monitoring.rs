@@ -15,11 +15,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use wsl2_bridge::{Backend, BackendError};
-
-/// Hardcoded until a Settings > OpenFOAM distribution picker exists — the same gap
-/// `MeshWorkspace::DEFAULT_DISTRIBUTION` already has.
-pub const DEFAULT_DISTRIBUTION: &str = "Ubuntu";
+use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation};
 
 /// UX Baseline "Progress feedback": the Loading state (WSL start, `decomposePar`, the first
 /// iteration) offers Cancel once it has lasted this long — the same bound the Mesh Workspace
@@ -189,9 +185,10 @@ fn start_failure_banner(error: BackendError) -> ErrorBanner {
 fn failure_banner(failure: &RunFailure) -> ErrorBanner {
     match failure {
         RunFailure::Unreachable { .. } => ErrorBanner::solver_stopped_unexpectedly(),
-        RunFailure::OpenFoamNotInstalled { distribution } => {
-            ErrorBanner::openfoam_not_installed(distribution)
-        }
+        RunFailure::OpenFoamNotInstalled {
+            distribution,
+            bashrc,
+        } => ErrorBanner::openfoam_not_installed(distribution, bashrc),
         RunFailure::OpenFoamProgramMissing {
             distribution,
             program,
@@ -206,6 +203,15 @@ fn failure_banner(failure: &RunFailure) -> ErrorBanner {
 }
 
 impl RunMonitoring {
+    /// TOR-04-Dlcn7iN / TOR-04-RwbAli4 / TOR-04-GAvLFt0: Run was refused before any solver
+    /// started (no usable OpenFOAM installation) — shown on the Error state with its "Open
+    /// Settings" action.
+    pub fn show_refusal(&mut self, banner: ErrorBanner) {
+        self.session = None;
+        self.error = Some(banner);
+        self.state = ScreenState::Error;
+    }
+
     /// TOR-04-alxx3vv / TOR-04-g5MAzhl: starts the solver; on success enters Loading (until the
     /// first residual sample arrives), on failure (e.g. an unreachable WSL2 distribution) shows
     /// the named error directly, mirroring `MeshWorkspace::begin_mesh`'s own failure path.
@@ -214,6 +220,7 @@ impl RunMonitoring {
         case_dir: &std::path::Path,
         history_path: PathBuf,
         started_at: String,
+        installation: &OpenFoamInstallation,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send>,
     ) {
         self.case_dir = case_dir.to_path_buf();
@@ -234,7 +241,7 @@ impl RunMonitoring {
             return;
         };
 
-        match RunSession::start(DEFAULT_DISTRIBUTION, case_dir, make_backend(), num_cores) {
+        match RunSession::start(installation, case_dir, make_backend(), num_cores) {
             Ok(mut session) => {
                 session.convergence_criterion = self.convergence_criterion;
                 let id = next_run_id();
@@ -905,8 +912,9 @@ mod tests {
     use stub_backend::StubBackend;
 
     /// The bridge wrapper's own exits — no OpenFOAM environment (120), program missing from it
-    /// (121) — become named failures through a real `RunSession`, with an action the user can
-    /// take now (no Settings screen exists). A 127 from the program itself stays its exit code.
+    /// (121) — become named failures through a real `RunSession`, naming the chosen
+    /// installation and pointing at Settings > OpenFOAM (Epic 5VCJdAl). A 127 from the program
+    /// itself stays its exit code.
     #[test]
     fn test_wrapper_exit_codes_name_missing_openfoam_and_127_stays_an_exit_code() {
         let failure_for = |code: i32| {
@@ -916,9 +924,13 @@ mod tests {
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let backend = StubBackend::new().with_exit_code(code);
-            let mut session =
-                run_control::session::RunSession::start("Ubuntu", &dir, Box::new(backend), 1)
-                    .unwrap();
+            let mut session = run_control::session::RunSession::start(
+                &test_install(),
+                &dir,
+                Box::new(backend),
+                1,
+            )
+            .unwrap();
             let event = loop {
                 match session.poll() {
                     run_control::session::RunEvent::Failed(f) => break f,
@@ -935,21 +947,23 @@ mod tests {
         assert_eq!(
             not_installed,
             RunFailure::OpenFoamNotInstalled {
-                distribution: "Ubuntu".to_string()
+                distribution: "Ubuntu".to_string(),
+                bashrc: "/usr/lib/openfoam/openfoam2406/etc/bashrc".to_string(),
             }
         );
         let banner = failure_banner(&not_installed).display_text();
         assert_eq!(
             banner,
-            "Could not start the solver: OpenFOAM is not installed in WSL2 distribution \
-             'Ubuntu'. Install OpenFOAM v2406 in that distribution, then click Retry."
+            "Could not start the solver: the chosen OpenFOAM installation is missing from WSL2 \
+             distribution 'Ubuntu' (no /usr/lib/openfoam/openfoam2406/etc/bashrc). Open \
+             Settings > OpenFOAM to choose another installation, then click Retry."
         );
         let headless = not_installed.to_string();
         assert!(
-            headless.contains("not installed in WSL2 distribution 'Ubuntu'"),
+            headless.contains("missing from WSL2 distribution 'Ubuntu'"),
             "{headless}"
         );
-        assert!(headless.contains("Install OpenFOAM v2406"), "{headless}");
+        assert!(!headless.contains("v2406 in"), "{headless}");
 
         let missing = failure_for(wsl2_bridge::OPENFOAM_PROGRAM_MISSING_EXIT_CODE);
         assert_eq!(
@@ -962,7 +976,7 @@ mod tests {
         let banner = failure_banner(&missing).display_text();
         assert!(banner.contains("simpleFoam was not found in the OpenFOAM installation"));
         assert!(
-            banner.contains("Reinstall the full OpenFOAM v2406 package"),
+            banner.contains("Reinstall that OpenFOAM installation in full"),
             "{banner}"
         );
 
@@ -980,14 +994,19 @@ mod tests {
             .display_text()
             .contains("exited with code 127"));
 
-        for failure in [not_installed, missing, own] {
-            let text = format!("{} {}", failure, failure_banner(&failure).display_text());
-            assert!(!text.contains("Settings"), "{text}");
-        }
+        // TOR-04-WPrADCJ: the two installation failures name the screen that fixes them; the
+        // program's own exit does not.
+        assert!(failure_banner(&not_installed).names_openfoam_settings());
+        assert!(failure_banner(&missing).names_openfoam_settings());
+        assert!(!failure_banner(&own).names_openfoam_settings());
     }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(|l| l.to_string()).collect()
+    }
+
+    fn test_install() -> OpenFoamInstallation {
+        crate::screens::mesh_workspace::tests::test_install()
     }
 
     fn unique_dir(label: &str) -> PathBuf {
@@ -1011,6 +1030,7 @@ mod tests {
             &dir,
             history_path,
             "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
             || Box::new(StubBackend::forced_unreachable("Ubuntu")),
         );
 
@@ -1051,6 +1071,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             &dir,
             history_path.clone(),
             "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
             || Box::new(backend),
         );
         assert_eq!(screen.state, ScreenState::Loading);
@@ -1092,6 +1113,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             &dir,
             history_path,
             "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
             || Box::new(backend),
         );
         assert_eq!(screen.state, ScreenState::Loading);
@@ -1189,9 +1211,13 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         std::fs::create_dir_all(&dir).unwrap();
         let backend = StubBackend::new();
         let started = backend.observations();
-        screen.begin_run(&dir, dir.join("h.runs.json"), "t".to_string(), || {
-            Box::new(backend)
-        });
+        screen.begin_run(
+            &dir,
+            dir.join("h.runs.json"),
+            "t".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
         assert_eq!(screen.state, ScreenState::Error);
         assert!(screen
             .error
@@ -1221,6 +1247,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             &dir,
             history_path,
             "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
             || Box::new(backend),
         );
         for i in 0..4 {
@@ -1266,6 +1293,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             &dir,
             history_path,
             "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
             || Box::new(backend),
         );
 
@@ -1299,6 +1327,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             &dir,
             history_path,
             "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
             || Box::new(backend),
         );
         screen.poll();
