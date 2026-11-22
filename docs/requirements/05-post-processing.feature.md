@@ -83,4 +83,6 @@ Scenario: [TOR-05-OmeMQqU] Post-Processing shall give an incompressible run's Fo
     Given two converged steady incompressible (simpleFoam) runs of the same case with the wall patch "wing" and force and moment monitoring on, identical except that the Case Setup freestream density is 1.225 kg/m^3 in the first and exactly 1 kg/m^3 in the second
     When the user opens the Force Breakdown table on Post-Processing (S-05) for each run
     Then both tables should label forces in N and moments in N·m, with no "per unit density" label
-    And each "wing" force in the first run should equal 1.225 times the matching force in the second run within 1e-9 x its magnitude
+    And both runs' forces output files should carry at least 12 significant digits per value
+    And the first run's "wing" force vector F1 should satisfy |F1 - 1.225 x F2| <= 1e-9 x |F1|, where F2 is the second run's
+    And the first run's "wing" moment vector M1 should satisfy |M1 - 1.225 x M2| <= 1e-9 x |M1|, where M2 is the second run's
