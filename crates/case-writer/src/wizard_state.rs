@@ -439,8 +439,7 @@ fn parse_density(text: &str) -> Result<f64, FieldError> {
         )),
         _ => Err(FieldError::field(
             id,
-            "Freestream density must be a number. Enter a value in kg/m^3, e.g. 1.225."
-                .to_string(),
+            "Freestream density must be a number. Enter a value in kg/m^3, e.g. 1.225.".to_string(),
         )),
     }
 }
@@ -529,9 +528,7 @@ impl WizardState {
         }
         let convert = |text: &str, power: i32| -> String {
             match text.trim().parse::<f64>() {
-                Ok(v) if v.is_finite() => {
-                    significant_text(v / unit.metres_per_unit().powi(power))
-                }
+                Ok(v) if v.is_finite() => significant_text(v / unit.metres_per_unit().powi(power)),
                 _ => text.to_string(),
             }
         };
@@ -662,7 +659,12 @@ impl WizardState {
         let mut centre = [0.0; 3];
         let mut centre_ok = true;
         for i in 0..3 {
-            match parse_signed(&self.moment_centre_text[i], ids[i], &format!("Moment centre {}", axes[i]), u) {
+            match parse_signed(
+                &self.moment_centre_text[i],
+                ids[i],
+                &format!("Moment centre {}", axes[i]),
+                u,
+            ) {
                 Ok(v) => centre[i] = unit.to_metres(v),
                 Err(e) => {
                     centre_ok = false;
@@ -1329,7 +1331,11 @@ mod tests {
     fn test_tor_03_u7vcofp_monitoring_off_requires_nothing() {
         let state = with_wing();
         assert!(!state.force_monitoring, "off until the user switches it on");
-        assert!(state.all_errors(MM).is_empty(), "{:?}", state.all_errors(MM));
+        assert!(
+            state.all_errors(MM).is_empty(),
+            "{:?}",
+            state.all_errors(MM)
+        );
         assert_eq!(state.force_references(MM), Ok(None));
     }
 
@@ -1371,7 +1377,10 @@ mod tests {
         z_only.moment_centre_text[2].clear();
         let errors = z_only.boundary_condition_errors(MM);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].location, ErrorLocation::Field(FieldId::MomentCentreZ));
+        assert_eq!(
+            errors[0].location,
+            ErrorLocation::Field(FieldId::MomentCentreZ)
+        );
         assert_eq!(
             errors[0].message,
             "Moment centre Z is required. Enter a value in mm."
@@ -1423,7 +1432,11 @@ mod tests {
             lift_direction_text: "(0, 0, 0.00000001)".into(),
             ..monitored()
         };
-        assert!(tiny_lift.all_errors(MM).is_empty(), "{:?}", tiny_lift.all_errors(MM));
+        assert!(
+            tiny_lift.all_errors(MM).is_empty(),
+            "{:?}",
+            tiny_lift.all_errors(MM)
+        );
 
         let zero_drag = WizardState {
             lift_direction_text: "(0, 0, 0.00000001)".into(),
@@ -1439,7 +1452,11 @@ mod tests {
             drag_direction_text: "(0.00000001, 0, 0)".into(),
             ..monitored()
         };
-        assert!(tiny_drag.all_errors(MM).is_empty(), "{:?}", tiny_drag.all_errors(MM));
+        assert!(
+            tiny_drag.all_errors(MM).is_empty(),
+            "{:?}",
+            tiny_drag.all_errors(MM)
+        );
     }
 
     /// TOR-03-96e74mF: with drag (1, 0, 0), a lift direction of (0.5, 0, 1) (unit dot product
@@ -1459,7 +1476,11 @@ mod tests {
             lift_direction_text: "(0.0000005, 0, 1)".into(),
             ..monitored()
         };
-        assert!(nearly.all_errors(MM).is_empty(), "{:?}", nearly.all_errors(MM));
+        assert!(
+            nearly.all_errors(MM).is_empty(),
+            "{:?}",
+            nearly.all_errors(MM)
+        );
     }
 
     /// TOR-03-vR41Xtr / TOR-03-M4puXO2 / TOR-03-PgMEjaV: the references in SI — the moment
@@ -1490,12 +1511,16 @@ mod tests {
         let mut no_wall = monitored();
         no_wall.patch_roles[1].role = Some(PatchRole::Outlet);
         let errors = no_wall.boundary_condition_errors(MM);
-        assert!(errors.iter().any(|e| e.location == ErrorLocation::ForceMonitoring
-            && e.message.contains("needs a Wall patch")));
+        assert!(errors
+            .iter()
+            .any(|e| e.location == ErrorLocation::ForceMonitoring
+                && e.message.contains("needs a Wall patch")));
         let errors = monitored().boundary_condition_errors(None);
-        assert!(errors.iter().any(|e| e.location == ErrorLocation::ForceMonitoring
-            && e.message.contains("no length unit")
-            && e.message.contains("New Project")));
+        assert!(errors
+            .iter()
+            .any(|e| e.location == ErrorLocation::ForceMonitoring
+                && e.message.contains("no length unit")
+                && e.message.contains("New Project")));
     }
 
     #[test]
@@ -1503,7 +1528,14 @@ mod tests {
         for text in ["1, 2, 3", "(1, 2, 3)", "(1 2 3)", " 1 2 3 "] {
             assert_eq!(parse_vector(text), Some([1.0, 2.0, 3.0]), "{text}");
         }
-        for text in ["", "1, 2", "1, 2, 3, 4", "(a, 0, 0)", "(inf, 0, 0)", "(NaN 0 0)"] {
+        for text in [
+            "",
+            "1, 2",
+            "1, 2, 3, 4",
+            "(a, 0, 0)",
+            "(inf, 0, 0)",
+            "(NaN 0 0)",
+        ] {
             assert_eq!(parse_vector(text), None, "{text}");
         }
         let state = WizardState {
@@ -1532,11 +1564,17 @@ mod tests {
         assert!(legacy.force_monitoring);
         assert!(legacy.reference_lengths_in_project_unit);
         legacy.migrate_legacy_reference_units(LengthUnit::Millimetre);
-        assert_eq!(legacy.reference_length_text, "300", "a no-op the second time");
+        assert_eq!(
+            legacy.reference_length_text, "300",
+            "a no-op the second time"
+        );
 
         let mut untouched = with_wing();
         untouched.migrate_legacy_reference_units(LengthUnit::Millimetre);
-        assert!(!untouched.force_monitoring, "no references → monitoring stays off");
+        assert!(
+            !untouched.force_monitoring,
+            "no references → monitoring stays off"
+        );
     }
 
     /// The monitoring choice and the new fields round-trip through the change history; a legacy
@@ -1546,12 +1584,18 @@ mod tests {
         let state = monitored();
         let mut copy = with_wing();
         for (field, value) in state.history_field_values() {
-            assert_eq!(copy.apply_history_field(&field, &value), Ok(true), "{field}");
+            assert_eq!(
+                copy.apply_history_field(&field, &value),
+                Ok(true),
+                "{field}"
+            );
         }
         assert_eq!(copy.force_monitoring, state.force_monitoring);
         assert_eq!(copy.moment_centre_text, state.moment_centre_text);
         assert_eq!(copy.lift_direction_text, state.lift_direction_text);
-        assert!(copy.apply_history_field(FORCE_MONITORING_FIELD, "Maybe").is_err());
+        assert!(copy
+            .apply_history_field(FORCE_MONITORING_FIELD, "Maybe")
+            .is_err());
 
         let mut legacy = WizardState {
             reference_lengths_in_project_unit: true,

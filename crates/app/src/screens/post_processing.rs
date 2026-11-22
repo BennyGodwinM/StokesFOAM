@@ -1450,7 +1450,11 @@ impl PostProcessing {
                 for row in &breakdown.rows {
                     let c = axes.components(row);
                     let name = egui::RichText::new(&row.patch);
-                    ui.label(if row.patch == "Total" { name.strong() } else { name });
+                    ui.label(if row.patch == "Total" {
+                        name.strong()
+                    } else {
+                        name
+                    });
                     for value in [c.drag, c.lift, c.pitching_moment] {
                         ui.label(format_significant(value));
                     }

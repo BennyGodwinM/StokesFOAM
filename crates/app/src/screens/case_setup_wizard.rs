@@ -11,11 +11,11 @@
 //! recorded as a change-history entry (field, old value, new value, timestamp), never once per
 //! keystroke. `gui.rs` drains them into the project's `.history.jsonl` each frame.
 
+use case_writer::units::LengthUnit;
 use case_writer::wizard_state::{
     depends_on_inflow_patch, ErrorLocation, FieldError, FieldId, MeshPatch, PatchRole,
     SchemeDefaults, SolverFamily, TurbulenceModel, WizardState, UNASSIGNED_ROLE,
 };
-use case_writer::units::LengthUnit;
 use change_history::{ChangeEntry, FieldChange};
 use geometry::patch::PatchSet;
 use std::path::Path;
@@ -123,7 +123,13 @@ pub const FORCE_MONITORING_LABEL: &str = "Monitor forces and moments";
 /// A direction as the Review step and the pitch read-out show it: `(1, 0, 0)` — components at
 /// full precision, with a negative zero shown as `0`.
 pub fn vector_display(v: [f64; 3]) -> String {
-    let c = |x: f64| if x == 0.0 { "0".to_string() } else { x.to_string() };
+    let c = |x: f64| {
+        if x == 0.0 {
+            "0".to_string()
+        } else {
+            x.to_string()
+        }
+    };
     format!("({}, {}, {})", c(v[0]), c(v[1]), c(v[2]))
 }
 
@@ -640,16 +646,31 @@ impl CaseSetupWizard {
         if !self.wizard.force_monitoring {
             return;
         }
-        let unit = self.length_unit.map(LengthUnit::label).unwrap_or("no project unit");
+        let unit = self
+            .length_unit
+            .map(LengthUnit::label)
+            .unwrap_or("no project unit");
         let labels = [
             (FieldId::MomentCentreX, format!("Moment centre X ({unit})")),
             (FieldId::MomentCentreY, format!("Moment centre Y ({unit})")),
             (FieldId::MomentCentreZ, format!("Moment centre Z ({unit})")),
-            (FieldId::FreestreamDensity, "Freestream density (kg/m^3)".to_string()),
-            (FieldId::ReferenceLength, format!("Reference length ({unit})")),
+            (
+                FieldId::FreestreamDensity,
+                "Freestream density (kg/m^3)".to_string(),
+            ),
+            (
+                FieldId::ReferenceLength,
+                format!("Reference length ({unit})"),
+            ),
             (FieldId::ReferenceArea, format!("Reference area ({unit}^2)")),
-            (FieldId::DragDirection, "Drag direction (x, y, z)".to_string()),
-            (FieldId::LiftDirection, "Lift direction (x, y, z)".to_string()),
+            (
+                FieldId::DragDirection,
+                "Drag direction (x, y, z)".to_string(),
+            ),
+            (
+                FieldId::LiftDirection,
+                "Lift direction (x, y, z)".to_string(),
+            ),
         ];
         egui::Frame::group(ui.style()).show(ui, |ui| {
             for (id, label) in labels {
@@ -668,7 +689,10 @@ impl CaseSetupWizard {
                     focus,
                 );
             }
-            ui.weak(format!("Pitch axis (lift x drag): {}", self.pitch_axis_text()));
+            ui.weak(format!(
+                "Pitch axis (lift x drag): {}",
+                self.pitch_axis_text()
+            ));
         });
     }
 
@@ -677,8 +701,10 @@ impl CaseSetupWizard {
     fn pitch_axis_text(&self) -> String {
         let parse = |text: &str| {
             case_writer::wizard_state::parse_vector(text)
-                .filter(|v| v.iter().map(|c| c * c).sum::<f64>().sqrt()
-                    >= case_writer::wizard_state::MIN_DIRECTION_LENGTH)
+                .filter(|v| {
+                    v.iter().map(|c| c * c).sum::<f64>().sqrt()
+                        >= case_writer::wizard_state::MIN_DIRECTION_LENGTH
+                })
                 .map(case_writer::wizard_state::unit_vector)
         };
         match (
@@ -833,7 +859,10 @@ impl CaseSetupWizard {
                 "Freestream density: {} kg/m^3",
                 shown(&w.freestream_density_text)
             ),
-            format!("Reference length: {} {unit}", shown(&w.reference_length_text)),
+            format!(
+                "Reference length: {} {unit}",
+                shown(&w.reference_length_text)
+            ),
             format!("Reference area: {} {unit}^2", shown(&w.reference_area_text)),
             format!(
                 "Freestream speed: {} m/s (the inlet speed)",
@@ -1759,7 +1788,10 @@ mod tests {
         assert!(h.wizard.solved, "{:?}", h.wizard.error_messages);
         let control = std::fs::read_to_string(h.case_dir.join("system/controlDict")).unwrap();
         assert!(!control.contains("type            forces;"), "{control}");
-        assert!(!control.contains("type            forceCoeffs;"), "{control}");
+        assert!(
+            !control.contains("type            forceCoeffs;"),
+            "{control}"
+        );
     }
 
     /// TOR-03-N4s1gMg — Given a millimetre project whose mesh has the Wall patch "wing", When
@@ -1803,7 +1835,10 @@ mod tests {
         assert!(text_list(&output)
             .contains(&"Moment centre Z is required. Enter a value in mm.".to_string()));
         assert_eq!(h.focused(), Some(field_id(FieldId::MomentCentreZ)));
-        assert!(!h.wizard.wizard.all_errors(h.wizard.length_unit).is_empty(), "Solve disabled");
+        assert!(
+            !h.wizard.wizard.all_errors(h.wizard.length_unit).is_empty(),
+            "Solve disabled"
+        );
     }
 
     /// TOR-03-Wd0rSt2 — Given monitoring on and every other input valid, When "Freestream
@@ -1906,7 +1941,10 @@ mod tests {
     #[test]
     fn test_tor_03_vr41xtr_review_shows_mm_and_controldict_has_metres() {
         let (review, control) = solved_mm_wing_case("vr41xtr");
-        assert!(review.contains(&"Moment centre: (250, 0, 50) mm".to_string()), "{review:?}");
+        assert!(
+            review.contains(&"Moment centre: (250, 0, 50) mm".to_string()),
+            "{review:?}"
+        );
         for name in ["wing_forces", "forceCoeffs1"] {
             assert!(block(&control, name).contains("CofR            (0.25 0 0.05);"));
         }
@@ -1926,7 +1964,11 @@ mod tests {
             assert!(review.contains(&line.to_string()), "{line}: {review:?}");
         }
         let coeffs = block(&control, "forceCoeffs1");
-        for line in ["lRef            1;", "Aref            0.2;", "magUInf         20;"] {
+        for line in [
+            "lRef            1;",
+            "Aref            0.2;",
+            "magUInf         20;",
+        ] {
             assert!(coeffs.contains(line), "{line}: {coeffs}");
         }
     }

@@ -4847,8 +4847,7 @@ fn assert_cell_matches(key: &(String, String, String), got: &[String; 3], expect
 /// too): OpenFOAM 11's nested `forces.dat` and ESI v2406's flat `force.dat` + `moment.dat`.
 #[test]
 fn test_tor_05_vvxfhwy_force_breakdown_lists_every_patch_and_total_matching_forces_output() {
-    let units_note =
-        post_processing::forces_reader::ForceUnits::ScaledByRhoInf(1.225).note();
+    let units_note = post_processing::forces_reader::ForceUnits::ScaledByRhoInf(1.225).note();
     let units_note = units_note.as_str();
     for (n, (wing_layout, fuselage_layout)) in [
         (ForcesLayout::Nested, ForcesLayout::Flat),
@@ -4888,8 +4887,7 @@ fn test_tor_05_vvxfhwy_force_breakdown_lists_every_patch_and_total_matching_forc
         );
 
         // Then: the moment centre and units are stated …
-        let centre_line =
-            crate::screens::post_processing::moment_centre_caption(S05_MOMENT_CENTRE);
+        let centre_line = crate::screens::post_processing::moment_centre_caption(S05_MOMENT_CENTRE);
         assert!(centre_line.contains("moment centre set in Case Setup (0.25, 0, 0.05) m"));
         assert!(painted(&output, &centre_line), "{:?}", text_list(&output));
         assert!(painted(&output, units_note), "{:?}", text_list(&output));
@@ -4960,7 +4958,9 @@ fn open_force_breakdown(
 /// `forces_reader`'s own test).
 #[test]
 fn test_tor_05_icihwpf_axis_columns_rendered_from_case_axes() {
-    use crate::screens::post_processing::{axis_table_headers, format_significant, AXIS_TABLE_TITLE};
+    use crate::screens::post_processing::{
+        axis_table_headers, format_significant, AXIS_TABLE_TITLE,
+    };
     let (dir, _case_dir, mut app, ctx) =
         s05_force_case("s05-axes", ForcesLayout::Nested, ForcesLayout::Flat);
     let units = post_processing::forces_reader::ForceUnits::ScaledByRhoInf(1.225);
@@ -4991,19 +4991,27 @@ fn test_tor_05_icihwpf_axis_columns_rendered_from_case_axes() {
         add3(FUSELAGE_MOMENT.0, FUSELAGE_MOMENT.1),
     );
     for (patch, f, m) in [
-        ("wing", add3(WING_FORCE.0, WING_FORCE.1), add3(WING_MOMENT.0, WING_MOMENT.1)),
+        (
+            "wing",
+            add3(WING_FORCE.0, WING_FORCE.1),
+            add3(WING_MOMENT.0, WING_MOMENT.1),
+        ),
         ("Total", total_force, total_moment),
     ] {
         // The axis table's row for `patch`: below its header, in its Patch column.
         let row_y = all
             .iter()
-            .filter(|(t, r)| t == patch && r.center().y > header_y && (r.min.x - column_x[0]).abs() < 1.0)
+            .filter(|(t, r)| {
+                t == patch && r.center().y > header_y && (r.min.x - column_x[0]).abs() < 1.0
+            })
             .map(|(_, r)| r.center().y)
             .next()
             .unwrap_or_else(|| panic!("{patch} row not painted in the axis table"));
         let cell = |col: usize| {
             all.iter()
-                .find(|(_, r)| (r.center().y - row_y).abs() < 2.0 && (r.min.x - column_x[col]).abs() < 1.0)
+                .find(|(_, r)| {
+                    (r.center().y - row_y).abs() < 2.0 && (r.min.x - column_x[col]).abs() < 1.0
+                })
                 .unwrap_or_else(|| panic!("{patch} column {col} not painted"))
                 .0
                 .clone()
@@ -5031,10 +5039,18 @@ fn test_tor_05_omemqqu_labels_n_and_nm_for_density_one() {
         );
         let output = open_force_breakdown(&ctx, &mut app, &["Force (N)", "Moment (N·m)"]);
         let shown = text_list(&output);
-        assert!(shown.iter().any(|t| t == "Force (N)"), "{density}: {shown:?}");
-        assert!(shown.iter().any(|t| t == "Moment (N·m)"), "{density}: {shown:?}");
         assert!(
-            !shown.iter().any(|t| t.contains("per unit density") || t.contains("m⁴/s²")),
+            shown.iter().any(|t| t == "Force (N)"),
+            "{density}: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t == "Moment (N·m)"),
+            "{density}: {shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|t| t.contains("per unit density") || t.contains("m⁴/s²")),
             "{density}: {shown:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -5990,7 +6006,10 @@ fn wing_box_stl_m() -> String {
         .lines()
         .map(|line| match line.strip_prefix("vertex ") {
             Some(rest) => {
-                let v: Vec<f64> = rest.split_whitespace().map(|c| c.parse().unwrap()).collect();
+                let v: Vec<f64> = rest
+                    .split_whitespace()
+                    .map(|c| c.parse().unwrap())
+                    .collect();
                 format!("vertex {} {} {}", v[0], v[1] * 0.1, v[2] * 0.2)
             }
             None => line.to_string(),
@@ -6125,7 +6144,7 @@ fn test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_version
             outcome.log_text
         );
         if installation.version == wsl2_bridge::OpenFoamVersion::V11 {
-            // Work-around for a separate meshing-runner bug found here: on OpenFOAM 11
+            // Work-around for issue #95 (a meshing-runner bug found here): on OpenFOAM 11
             // `reconstructParMesh` is a stub that only prints "superseded by reconstructPar" and
             // leaves the case root at the blockMesh background, so the app's parallel mesh never
             // reaches the root. OpenFOAM 11's own `reconstructPar -constant` brings it back; the
@@ -6136,7 +6155,10 @@ fn test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_version
                 r#"env_file="$1"; case_dir="$2"; set --; . "$env_file"; reconstructPar -constant -case "$case_dir" > "$case_dir/log.reconstructPar" 2>&1"#,
                 &[bashrc.as_str(), case_wsl.as_str()],
             );
-            assert!(out.status.success(), "{label}: reconstructPar failed: {out:?}");
+            assert!(
+                out.status.success(),
+                "{label}: reconstructPar failed: {out:?}"
+            );
         }
         let patches =
             crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
@@ -6230,7 +6252,8 @@ fn test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_version
                 .take_while(|l| l.trim_start().starts_with('#'))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let format = run_control::force_coeffs::ForceCoeffsFileFormat::detect(&coefficient_file);
+            let format =
+                run_control::force_coeffs::ForceCoeffsFileFormat::detect(&coefficient_file);
             let cm = run_control::force_coeffs::parse_force_coeffs_text(&text, format)
                 .last()
                 .expect("a coefficient row")
@@ -6281,12 +6304,14 @@ fn test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_version
         let expected_m = sub3(m_a, cross3(r, f_a));
         let bound = 1e-9 * (norm3(m_a) + norm3(r) * norm3(f_a));
         let dm = norm3(sub3(run_b.moment, expected_m));
-        assert!(dm <= bound, "{label}: |M_B - (M_A - r x F_A)| = {dm:e} > {bound:e}");
+        assert!(
+            dm <= bound,
+            "{label}: |M_B - (M_A - r x F_A)| = {dm:e} > {bound:e}"
+        );
         let pitch = [0.0, 1.0, 0.0];
-        let cm_expected = (run_b.moment[0] * pitch[0]
-            + run_b.moment[1] * pitch[1]
-            + run_b.moment[2] * pitch[2])
-            / q;
+        let cm_expected =
+            (run_b.moment[0] * pitch[0] + run_b.moment[1] * pitch[1] + run_b.moment[2] * pitch[2])
+                / q;
         let dcm = (run_b.cm - cm_expected).abs();
         assert!(
             dcm <= bound / q,
@@ -6634,7 +6659,8 @@ fn test_tor_04_mvwryn1_b7idm8a_real_headless_runs_use_the_resolved_installation(
             case_writer::wizard_state::PatchRole::Freestream
         });
     }
-    case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard).unwrap();
+    let unit = app.geometry.length_units().map(Into::into);
+    case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard, unit).unwrap();
     // Unmeshed: the headless run meshes it with the installation it resolves.
     for entry in std::fs::read_dir(&case_dir).unwrap() {
         let path = entry.unwrap().path();

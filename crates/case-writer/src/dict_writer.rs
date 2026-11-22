@@ -1004,10 +1004,16 @@ mod tests {
         write_case(&dir, &off, M).unwrap();
         let control = read(&dir, "system/controlDict");
         assert!(!control.contains("type            forces;"), "{control}");
-        assert!(!control.contains("type            forceCoeffs;"), "{control}");
+        assert!(
+            !control.contains("type            forceCoeffs;"),
+            "{control}"
+        );
         assert!(!control.contains("walls_forces"), "{control}");
         assert!(!control.contains("forceCoeffs1"), "{control}");
-        assert!(control.contains("residuals1"), "other function objects kept: {control}");
+        assert!(
+            control.contains("residuals1"),
+            "other function objects kept: {control}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1090,7 +1096,11 @@ mod tests {
         let dir = meshed_case_dir("precision");
         write_case(&dir, &valid_state(), M).unwrap();
         let control = read(&dir, "system/controlDict");
-        assert_eq!(control.matches("writePrecision  12;").count(), 3, "{control}");
+        assert_eq!(
+            control.matches("writePrecision  12;").count(),
+            3,
+            "{control}"
+        );
         assert!(control.contains("writePrecision  12;\n"));
         assert_eq!(
             set_top_level_minimum("writePrecision 6;\nfunctions\n{\n}\n", "writePrecision", 12),

@@ -78,9 +78,17 @@ impl CoeffColumns {
     pub fn default_for(format: ForceCoeffsFileFormat) -> Self {
         match format {
             // Time Cm Cd Cl Cl(f) Cl(r)
-            ForceCoeffsFileFormat::OpenFoam11 => Self { cm: 1, cd: 2, cl: 3 },
+            ForceCoeffsFileFormat::OpenFoam11 => Self {
+                cm: 1,
+                cd: 2,
+                cl: 3,
+            },
             // Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw …
-            ForceCoeffsFileFormat::Esi => Self { cd: 1, cl: 4, cm: 7 },
+            ForceCoeffsFileFormat::Esi => Self {
+                cd: 1,
+                cl: 4,
+                cm: 7,
+            },
         }
     }
 }
@@ -102,9 +110,12 @@ fn parse_rows(text: &str, columns: &mut CoeffColumns) -> Vec<ForceCoeffSample> {
         }
         let cols: Vec<&str> = line.split_whitespace().collect();
         let value = |i: usize| cols.get(i).and_then(|c| c.parse::<f64>().ok());
-        let (Some(time), Some(cd), Some(cl), Some(cm)) =
-            (value(0), value(columns.cd), value(columns.cl), value(columns.cm))
-        else {
+        let (Some(time), Some(cd), Some(cl), Some(cm)) = (
+            value(0),
+            value(columns.cd),
+            value(columns.cl),
+            value(columns.cm),
+        ) else {
             continue;
         };
         samples.push(ForceCoeffSample {
@@ -273,7 +284,11 @@ mod tests {
         let text = "# Force and moment coefficients\n# pitchAxis         : (0.000000000000e+00 1.000000000000e+00 0.000000000000e+00)\n#\n# Time              \tCd                  \tCd(f)               \tCd(r)               \tCl                  \tCl(f)               \tCl(r)               \tCmPitch             \tCmRoll              \tCmYaw               \tCs                  \tCs(f)               \tCs(r)               \n1                   \t5.252110243266e-03\t2.642476765530e-03\t2.609633477737e-03\t-1.244528754655e-06\t5.249663877394e-04\t-5.262109164941e-04\t5.255886521167e-04\t1.642164389647e-05\t1.374327798826e-03\t-1.648e-04\t1e-3\t2e-3\t3e-3\n";
         assert_eq!(
             CoeffColumns::from_header(text.lines().nth(3).unwrap()),
-            Some(CoeffColumns { cd: 1, cl: 4, cm: 7 })
+            Some(CoeffColumns {
+                cd: 1,
+                cl: 4,
+                cm: 7
+            })
         );
         let samples = parse_force_coeffs_text(text, ForceCoeffsFileFormat::Esi);
         assert_eq!(samples.len(), 1);

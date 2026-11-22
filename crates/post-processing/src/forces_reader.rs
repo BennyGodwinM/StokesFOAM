@@ -960,7 +960,11 @@ mod tests {
             let mag = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             assert!((c.drag - f[0]).abs() <= 1e-9 * mag(f), "{}", row.patch);
             assert!((c.lift - f[2]).abs() <= 1e-9 * mag(f), "{}", row.patch);
-            assert!((c.pitching_moment - m[1]).abs() <= 1e-9 * mag(m), "{}", row.patch);
+            assert!(
+                (c.pitching_moment - m[1]).abs() <= 1e-9 * mag(m),
+                "{}",
+                row.patch
+            );
         }
         assert_eq!(b.rows.last().unwrap().patch, "Total");
         let _ = std::fs::remove_dir_all(&case_dir);

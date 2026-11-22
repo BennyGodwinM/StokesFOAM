@@ -172,7 +172,10 @@ mod tests {
     #[test]
     fn test_functions_entry_names_lists_top_level_entries_only() {
         let text = "application simpleFoam;\nfunctions\n{\n    wing_forces\n    {\n        type forces;\n        nested\n        {\n        }\n    }\n    forceCoeffs1\n    {\n        type forceCoeffs;\n    }\n}\n";
-        assert_eq!(functions_entry_names(text), vec!["wing_forces", "forceCoeffs1"]);
+        assert_eq!(
+            functions_entry_names(text),
+            vec!["wing_forces", "forceCoeffs1"]
+        );
         assert!(functions_entry_names("application simpleFoam;\n").is_empty());
     }
 
