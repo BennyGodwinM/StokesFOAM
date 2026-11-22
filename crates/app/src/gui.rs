@@ -1651,6 +1651,9 @@ impl StokesFoamApp {
     /// Empty and Populated states. The tab itself is gated behind `self.case_setup.solved`.
     fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
         let mut history_action = None;
+        if let Some(notice) = self.run_monitoring.residual_notice() {
+            ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
         match self.run_monitoring.state {
             RunScreenState::Empty => {
                 if RunMonitoring::render_empty_state(ui).clicked() {

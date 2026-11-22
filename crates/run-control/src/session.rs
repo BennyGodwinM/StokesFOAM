@@ -176,6 +176,9 @@ pub struct RunSession {
     /// request could not be written, or the solver did not finish in time) — what happened
     /// instead and what it means for resuming.
     pub final_write_note: Option<String>,
+    /// Epic 5VCJdAl review (no silent fallback): set once the solver's `Time = …` lines turn
+    /// out unreadable — no residual samples can be recorded and convergence cannot be detected.
+    pub residual_notice: Option<String>,
     /// The `controlDict` `stopAt` line as it was before `stopAt writeNow;` replaced it (`None`
     /// when there was none), restored once the solver has stopped.
     original_stop_at: Option<Option<String>>,
@@ -356,6 +359,7 @@ impl RunSession {
             converged_criterion_name: None,
             final_write_timeout: FINAL_WRITE_TIMEOUT,
             final_write_note: None,
+            residual_notice: None,
             original_stop_at: None,
         })
     }
@@ -433,6 +437,7 @@ impl RunSession {
             self.log_text.push('\n');
         }
         let finished = self.accumulator.feed(&lines);
+        self.check_residual_format();
         self.samples.extend(finished);
         self.poll_force_coeffs();
         let exited = match self.backend.try_wait() {
@@ -484,6 +489,21 @@ impl RunSession {
         } else {
             self.status = RunStatus::Converged;
             RunEvent::Converged
+        }
+    }
+
+    /// Says so — once, in the log and on screen — when the solver prints `Time = …` lines this
+    /// parser cannot read, rather than recording nothing silently.
+    fn check_residual_format(&mut self) {
+        if self.residual_notice.is_some() {
+            return;
+        }
+        if let Some(value) = self.accumulator.unreadable_time_format() {
+            tracing::warn!("residuals could not be read: unrecognised time format '{value}'");
+            self.residual_notice = Some(format!(
+                "Residuals could not be read from this solver's output (unrecognised time \
+                 format '{value}'). Convergence cannot be detected."
+            ));
         }
     }
 
@@ -602,6 +622,7 @@ impl RunSession {
             self.log_text.push('\n');
         }
         let finished = self.accumulator.feed(&lines);
+        self.check_residual_format();
         progressed |= !finished.is_empty();
         self.samples.extend(finished);
         progressed |= self.poll_force_coeffs();
@@ -728,6 +749,32 @@ mod tests {
 
     fn v11() -> OpenFoamInstallation {
         OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11)
+    }
+
+    /// Epic 5VCJdAl review (no silent fallback): a solver printing `Time = 12 CAD` gets a notice,
+    /// not an empty plot that looks like nothing happened.
+    #[test]
+    fn test_unreadable_time_format_gives_a_notice() {
+        let dir = unique_dir("cad");
+        let backend = StubBackend::new()
+            .with_output(vec![
+                "Time = 12 CAD".to_string(),
+                "smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.1, No Iterations 3".to_string(),
+                "ExecutionTime = 0.1 s  ClockTime = 0 s".to_string(),
+            ])
+            .with_exit_code(0);
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert!(session.samples().is_empty());
+        assert_eq!(
+            session.residual_notice.as_deref(),
+            Some(
+                "Residuals could not be read from this solver's output (unrecognised time format \
+                 '12 CAD'). Convergence cannot be detected."
+            )
+        );
     }
 
     /// (launched program, args) of every start the stub saw.

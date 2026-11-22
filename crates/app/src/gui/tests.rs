@@ -6172,3 +6172,34 @@ fn test_tor_04_mvwryn1_b7idm8a_real_headless_runs_use_the_resolved_installation(
     eprintln!("{report}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Epic 5VCJdAl review (no silent fallback): a solver whose `Time = …` lines cannot be read as
+/// iterations (an engine solver's `Time = 12 CAD`) gets a visible notice on Run & Monitoring
+/// (S-04) saying residuals cannot be read and convergence cannot be detected.
+#[test]
+fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
+    let (dir, _, _, mut app, ctx) = s04_app("cad-notice");
+    queue_stub_backends(
+        &mut app,
+        vec![StubBackend::new()
+            .with_output(vec![
+                "Time = 12 CAD".to_string(),
+                "smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.1, \
+                 No Iterations 3"
+                    .to_string(),
+            ])
+            .with_keeps_running()],
+    );
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Residuals could not be read from this solver's output (unrecognised time format \
+           '12 CAD'). Convergence cannot be detected.",
+        ],
+    );
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
