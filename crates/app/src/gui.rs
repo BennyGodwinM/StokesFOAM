@@ -49,6 +49,9 @@ const STOP_MENU_TEXT: &str = "Stop";
 const RUN_ACCELERATOR: (Option<Modifiers>, Code) = (None, Code::F5);
 const STOP_ACCELERATOR: (Option<Modifiers>, Code) = (Some(Modifiers::SHIFT), Code::F5);
 
+/// TOR-01-pjmjYL8: File > Quit.
+const QUIT_MENU_TEXT: &str = "Quit";
+
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
 /// `update()` routes via `muda::MenuEvent`.
 struct NativeMenu {
@@ -58,6 +61,7 @@ struct NativeMenu {
     export_report_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
+    quit_id: muda::MenuId,
 }
 
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
@@ -96,7 +100,11 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = file_menu.append(&export_report_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
     let _ = file_menu.append(&PredefinedMenuItem::close_window(Some("Close")));
-    let _ = file_menu.append(&PredefinedMenuItem::quit(Some("Quit")));
+    // Issue #50: not `PredefinedMenuItem::quit` — on Windows that only posts WM_QUIT, which
+    // winit's event loop ignores, so the app kept running. A plain item, routed by
+    // `handle_menu_event` to the same clean-exit path as File > Close.
+    let quit_item = MenuItem::new(QUIT_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&quit_item);
 
     let edit_menu = Submenu::new("Edit", true);
     let _ = edit_menu.append(&PredefinedMenuItem::undo(Some("Undo")));
@@ -144,6 +152,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         export_report_id: export_report_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
+        quit_id: quit_item.id().clone(),
     }
 }
 
@@ -887,17 +896,7 @@ impl StokesFoamApp {
 
         let modal_open = self.any_modal_open();
         while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-            if event.id == self.native_menu.about_id {
-                self.show_about = true;
-            } else if event.id == self.native_menu.open_project_id && !modal_open {
-                self.open_existing_project();
-            } else if event.id == self.native_menu.export_report_id && !modal_open {
-                self.export_report_command();
-            } else if event.id == self.native_menu.run_id && !modal_open {
-                self.run_command();
-            } else if event.id == self.native_menu.stop_id && !modal_open {
-                self.stop_command();
-            }
+            self.handle_menu_event(ctx, &event.id, modal_open);
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
@@ -1920,6 +1919,29 @@ impl StokesFoamApp {
             return;
         };
         self.open_project_file(&path);
+    }
+
+    /// Routes one click on a custom native-menu item. While a modal dialog is open, only
+    /// About and Quit act.
+    ///
+    /// Issue #50 / TOR-01-pjmjYL8: Quit asks eframe to close the root viewport — the path
+    /// File > Close's WM_CLOSE also takes: eframe calls `save()` and then `on_exit()`, which
+    /// flushes queued project writes and releases the project lock, so the next launch sees a
+    /// clean exit.
+    fn handle_menu_event(&mut self, ctx: &egui::Context, id: &muda::MenuId, modal_open: bool) {
+        if *id == self.native_menu.quit_id {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if *id == self.native_menu.about_id {
+            self.show_about = true;
+        } else if *id == self.native_menu.open_project_id && !modal_open {
+            self.open_existing_project();
+        } else if *id == self.native_menu.export_report_id && !modal_open {
+            self.export_report_command();
+        } else if *id == self.native_menu.run_id && !modal_open {
+            self.run_command();
+        } else if *id == self.native_menu.stop_id && !modal_open {
+            self.stop_command();
+        }
     }
 }
 

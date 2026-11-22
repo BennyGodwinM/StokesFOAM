@@ -1069,6 +1069,94 @@ fn test_file_menu_has_open_project_with_ctrl_o() {
     assert_eq!(extensions, &["json"]);
 }
 
+/// Issue #50 / TOR-01-pjmjYL8: File > Quit is a plain item the app routes itself (muda's
+/// predefined Quit only posts WM_QUIT, which winit ignores on Windows), and choosing it asks
+/// eframe to close the root viewport — even while a modal dialog is open. Closing then runs the
+/// same exit hooks as File > Close: the state is saved and the project lock is released, so the
+/// next launch sees a clean exit and offers no recovery.
+#[test]
+fn test_file_quit_closes_through_the_clean_exit_path() {
+    {
+        // Built, inspected and dropped entirely under the native-menu lock (Win32 menu calls
+        // must not interleave with other tests'); released before the app builds its own.
+        let _menu_lock = lock_native_menu();
+        let native = build_native_menu_unlocked();
+        let file = native
+            .menu
+            .items()
+            .iter()
+            .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
+            .expect("File menu exists");
+        let file_items = file.items();
+        assert!(
+            file_items.iter().any(|i| i
+                .as_menuitem()
+                .is_some_and(|m| m.text() == QUIT_MENU_TEXT && m.id() == &native.quit_id)),
+            "File menu must contain a routed {QUIT_MENU_TEXT:?} item"
+        );
+        assert!(
+            !file_items.iter().any(|i| i
+                .as_predefined_menuitem()
+                .is_some_and(|p| p.text() == "Quit")),
+            "muda's predefined Quit does nothing on Windows"
+        );
+        drop(file_items);
+        drop(file);
+        drop(native);
+    }
+
+    let dir = unique_dir("quit");
+    let name = "Quit Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    let path = project_path(&dir, name);
+    assert!(
+        project_store::lock::was_unclean_shutdown(&path),
+        "lock held while open"
+    );
+
+    for modal_open in [false, true] {
+        let ctx = egui::Context::default();
+        let quit_id = app.native_menu.quit_id.clone();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_menu_event(ctx, &quit_id, modal_open)
+        });
+        let commands = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "Quit (modal_open={modal_open}) must close the window, got {commands:?}"
+        );
+    }
+
+    // What eframe runs when the root viewport closes, for Close and Quit alike.
+    #[derive(Default)]
+    struct Saved(Option<String>);
+    impl eframe::Storage for Saved {
+        fn get_string(&self, _key: &str) -> Option<String> {
+            self.0.clone()
+        }
+        fn set_string(&mut self, _key: &str, value: String) {
+            self.0 = Some(value);
+        }
+        fn flush(&mut self) {}
+    }
+    let mut saved = Saved::default();
+    eframe::App::save(&mut app, &mut saved);
+    eframe::App::on_exit(&mut app, None);
+    let state: PersistedState = serde_json::from_str(saved.0.as_deref().unwrap()).unwrap();
+    assert_eq!(state.last_project_name.as_deref(), Some(name));
+    assert!(
+        !project_store::lock::was_unclean_shutdown(&path),
+        "a clean exit releases the project lock"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// TOR-01-i2wX5oD / TOR-08-DCa18VD (mechanism half): calls the real
 /// `StokesFoamApp::do_undo`/`do_redo` — the exact functions `update()`'s Ctrl+Z/Ctrl+Shift+Z
 /// handlers call — against a real edit, exercising the `ProjectState`-snapshot undo/redo.
@@ -2419,7 +2507,11 @@ fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     assert_eq!(RUN_ACCELERATOR, (None, Code::F5));
     assert_eq!(STOP_ACCELERATOR, (Some(Modifiers::SHIFT), Code::F5));
 
-    // Building the app builds its own menu under the same (non-re-entrant) lock.
+    // Building the app builds its own menu under the same (non-re-entrant) lock. The inspected
+    // menu is destroyed first, while the lock is still held — destroying it after the release
+    // interleaved its Win32 calls with another test's inspection (an intermittent failure).
+    drop(run_menu);
+    drop(native);
     drop(menu_lock);
     let (dir, _, _, mut app, ctx) = s04_app("s04-f5");
     let backend = StubBackend::new().with_keeps_running();
