@@ -538,14 +538,14 @@
         "vision": [
           {
             "section": "§8 — Key Business Scenarios",
-            "paraphrase": "An unattended run must fail at start when no installation is chosen, whether none exists or several exist with none picked, rather than guessing a version and running anyway."
+            "paraphrase": "An unattended run with several installations present and none picked must fail at start rather than guess a version and run anyway."
           }
         ],
         "conops": [
           {
             "scenario": "S6",
             "step": 4,
-            "paraphrase": "With no installation chosen and none named on the command line, this is a setup error: the process exits with status 1, starts nothing, and follows the project exit-code convention."
+            "paraphrase": "With several installations found, none chosen, and no installation option given, this is a setup error: the process exits with status 1, starts nothing, and follows the project exit-code convention."
           }
         ],
         "claude_md": []
@@ -595,14 +595,14 @@
         "vision": [
           {
             "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "The MVP gates work before an expensive step, and the same principle applies to choosing an installation: meshing must not start while several installations exist and none has been picked."
+            "paraphrase": "The MVP gates work before an expensive step, and the same applies when several installations exist and none has been picked: meshing must not start."
           }
         ],
         "conops": [
           {
             "scenario": "S1",
             "step": 6,
-            "paraphrase": "When the engineer clicks Mesh with no installation chosen, meshing stays stopped and the screen points to Settings with an action to open it."
+            "paraphrase": "When the engineer clicks Mesh while several installations exist and none is picked, meshing stays stopped and the screen points to Settings with an action to open it."
           }
         ],
         "claude_md": []
@@ -657,14 +657,114 @@
         "vision": [
           {
             "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "The MVP solver family must not start a run on an unknown OpenFOAM installation, so a solver run is refused until one is chosen."
+            "paraphrase": "The MVP solver family must not start a run when no OpenFOAM installation exists at all, so a solver run is refused and the path to adding one is named."
           }
         ],
         "conops": [
           {
             "scenario": "S1",
             "step": 9,
-            "paraphrase": "When the engineer clicks Run with no installation chosen, no solver starts and the screen points to Settings with an action to open it."
+            "paraphrase": "When the engineer clicks Run and no installation exists in any distribution, no solver starts and the screen points to Settings with an action to add one."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-8860YfY",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§8 — Key Business Scenarios",
+            "paraphrase": "An overnight batch with no OpenFOAM installation anywhere must fail at start and say so, so an unattended run is never wasted on a missing installation."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S6",
+            "step": 4,
+            "paraphrase": "With no installation found in any distribution, this is a setup error: the process exits with status 1, starts nothing, and names the fix, per the project exit-code convention."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-oIYjuop",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "Meshing must be gated before the expensive step, so with no installation anywhere the mesher is refused and the screen names how to add one."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "When the engineer clicks Mesh and no installation exists in any distribution, meshing stays stopped and the screen points to Settings with an action to add one."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-Dlcn7iN",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "A solver run must not start on a guessed OpenFOAM version when several are installed, so the solver waits for an explicit choice."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "When the engineer clicks Run while several installations exist and none is picked, no solver starts and the screen points to Settings with an action to choose one."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-wjEjkTu",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§2 — Problem Statement",
+            "paraphrase": "Results are only useful if the engineer knows which solver produced them, so a chosen installation that has vanished must be named as missing rather than silently replaced by another version."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§3",
+            "step": null,
+            "paraphrase": "Every check that can catch a problem before it causes harm must report it with a specific message, so a missing installation is named instead of being quietly switched."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-GAvLFt0",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The MVP gates work before an expensive step, so a meshing or solver run must not start on a chosen installation that has been removed, and the way to choose another must be shown."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "When the engineer clicks Mesh and the chosen installation has been removed, meshing stays stopped and the screen offers an action to choose another."
+          },
+          {
+            "scenario": "S1",
+            "step": 9,
+            "paraphrase": "When the engineer clicks Run and the chosen installation has been removed, no solver starts and the same action to choose another is offered."
           }
         ],
         "claude_md": []

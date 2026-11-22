@@ -189,13 +189,21 @@ Scenario: [TOR-04-xubz6h0] The tool shall exit with code 2 and start nothing whe
     And the exit code should be 2
     And standard error should contain "Error: OpenFOAM installation 'Ubuntu:12' was not found. Use one of: Ubuntu:v2406, Ubuntu:11."
 
-Scenario: [TOR-04-LbVVre3] The tool shall exit with code 1 and start nothing when no OpenFOAM installation is chosen — none is found, or several are found and none was chosen — and no --openfoam option is given
+Scenario: [TOR-04-LbVVre3] The tool shall exit with code 1 and start nothing when several OpenFOAM installations are found, none is chosen, and no --openfoam option is given
     Given OpenFOAM v2406 and OpenFOAM 11 are installed in "Ubuntu" and neither is chosen in Settings > OpenFOAM (S-07)
     And a sweep script "sweep.toml" naming one base case
     When the Tool is Run with 'run-script sweep.toml --headless'
     Then no mesher or solver should start
     And the exit code should be 1
     And standard error should contain "Error: no OpenFOAM installation is chosen. Pass --openfoam <distribution>:<version>, or choose one in Settings > OpenFOAM."
+
+Scenario: [TOR-04-8860YfY] The tool shall exit with code 1 and start nothing when no OpenFOAM installation is found in any WSL2 distribution
+    Given no OpenFOAM installation exists in any WSL2 distribution
+    And a sweep script "sweep.toml" naming one base case
+    When the Tool is Run with 'run-script sweep.toml --headless'
+    Then no mesher or solver should start
+    And the exit code should be 1
+    And standard error should contain "Error: no OpenFOAM installation was found in any WSL2 distribution. Install OpenFOAM v2406 or OpenFOAM 11 in WSL2, then run again."
 
 Scenario: [TOR-04-uNb7Htu] The tool shall exit with code 1 and start nothing when the OpenFOAM installation chosen in Settings > OpenFOAM no longer exists
     Given OpenFOAM 11 at "/opt/openfoam11" in "Ubuntu" was chosen in Settings > OpenFOAM (S-07) and has since been removed from "Ubuntu"
@@ -225,14 +233,38 @@ Scenario: [TOR-04-egM57yq] The Settings > OpenFOAM screen shall show what is mis
     Then the screen should show "No OpenFOAM installation was found in WSL2 distribution 'Ubuntu'. Install OpenFOAM v2406 or OpenFOAM 11 in it, then choose Refresh."
     And the screen should show a "Refresh" button
 
-Scenario: [TOR-04-b66ezBU] The application shall not start meshing while no OpenFOAM installation is chosen — none is found, or several are found and none was chosen — and shall say how to choose one
+Scenario: [TOR-04-b66ezBU] The application shall not start meshing while several OpenFOAM installations are found and none is chosen, and shall say how to choose one
     Given OpenFOAM v2406 and OpenFOAM 11 are installed in "Ubuntu" and neither is chosen in Settings > OpenFOAM (S-07)
     When the user clicks "Mesh" on the Mesh Workspace (S-02)
     Then no mesher should start
     And the screen should show "No OpenFOAM installation is chosen. Open Settings > OpenFOAM to choose one." with an "Open Settings" action
 
-Scenario: [TOR-04-RwbAli4] The application shall not start a solver run while no OpenFOAM installation is chosen — none is found, or several are found and none was chosen — and shall say how to choose one
+Scenario: [TOR-04-oIYjuop] The application shall not start meshing while no OpenFOAM installation is found, and shall say how to add one
     Given no OpenFOAM installation exists in any WSL2 distribution
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then no mesher should start
+    And the screen should show "No OpenFOAM installation was found in WSL2. Open Settings > OpenFOAM to add one." with an "Open Settings" action
+
+Scenario: [TOR-04-Dlcn7iN] The application shall not start a solver run while several OpenFOAM installations are found and none is chosen, and shall say how to choose one
+    Given OpenFOAM v2406 and OpenFOAM 11 are installed in "Ubuntu" and neither is chosen in Settings > OpenFOAM (S-07)
     When the user clicks "Run" on Run & Monitoring (S-04)
     Then no solver should start
     And the screen should show "No OpenFOAM installation is chosen. Open Settings > OpenFOAM to choose one." with an "Open Settings" action
+
+Scenario: [TOR-04-RwbAli4] The application shall not start a solver run while no OpenFOAM installation is found, and shall say how to add one
+    Given no OpenFOAM installation exists in any WSL2 distribution
+    When the user clicks "Run" on Run & Monitoring (S-04)
+    Then no solver should start
+    And the screen should show "No OpenFOAM installation was found in WSL2. Open Settings > OpenFOAM to add one." with an "Open Settings" action
+
+Scenario: [TOR-04-wjEjkTu] The Settings > OpenFOAM screen shall name a chosen OpenFOAM installation that no longer exists as missing, and shall not switch the choice to another installation by itself
+    Given OpenFOAM 11 at "/opt/openfoam11" in "Ubuntu" was chosen in Settings > OpenFOAM (S-07) and has since been removed, while OpenFOAM v2406 is still installed in "Ubuntu"
+    When the application starts, or the user activates "Refresh" on Settings > OpenFOAM (S-07)
+    Then Settings > OpenFOAM (S-07) should show "The chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 is missing. Choose another installation."
+    And "OpenFOAM v2406" should not be shown as the chosen installation
+
+Scenario: [TOR-04-GAvLFt0] The application shall start neither meshing nor a solver run while the chosen OpenFOAM installation no longer exists, and shall say how to choose another
+    Given OpenFOAM 11 at "/opt/openfoam11" in "Ubuntu" was chosen in Settings > OpenFOAM (S-07) and has since been removed, while OpenFOAM v2406 is still installed in "Ubuntu"
+    When the user clicks "Mesh" on the Mesh Workspace (S-02), or "Run" on Run & Monitoring (S-04)
+    Then no mesher or solver should start
+    And the screen should show "The chosen OpenFOAM installation 'Ubuntu:11' is missing. Open Settings > OpenFOAM to choose another." with an "Open Settings" action

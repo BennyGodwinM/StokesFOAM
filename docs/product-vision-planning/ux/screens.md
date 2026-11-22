@@ -82,7 +82,7 @@ delete run).
 ### S-07 Settings > OpenFOAM
 - **loading:** "Looking for WSL2 distributions and OpenFOAM installations…" progress indicator
 - **empty:** "No WSL2 distribution was found. Install a WSL2 distribution such as Ubuntu and OpenFOAM in it, then choose Refresh." — or, per distribution, "No OpenFOAM installation was found in WSL2 distribution 'Ubuntu'. Install OpenFOAM v2406 or OpenFOAM 11 in it, then choose Refresh." / "Refresh" button
-- **error:** "That folder is not an OpenFOAM installation: it has no etc/bashrc. Choose the folder that contains etc/bashrc." or "That folder is not inside a WSL2 distribution. Choose a folder under \\wsl.localhost\<distribution>\." (after "Browse…") / "Browse…" button
+- **error:** "The chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 is missing. Choose another installation." (the saved choice no longer exists; nothing is chosen in its place) — or, after "Browse…", "That folder is not an OpenFOAM installation: it has no etc/bashrc. Choose the folder that contains etc/bashrc." / "That folder is not inside a WSL2 distribution. Choose a folder under \\wsl.localhost\<distribution>\." / installation choice and "Browse…" button
 - **populated:** Each WSL2 distribution with its OpenFOAM installations (version and Linux path), the chosen one marked; "Browse…", "Refresh" and "Save" buttons
 
 ## Flows
