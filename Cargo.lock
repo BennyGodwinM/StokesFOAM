@@ -3758,6 +3758,7 @@ dependencies = [
  "serde_json",
  "stub-backend",
  "toml",
+ "tracing",
  "wsl2-bridge",
 ]
 

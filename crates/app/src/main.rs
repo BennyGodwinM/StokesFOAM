@@ -8,7 +8,11 @@ fn main() {
     // `stokesfoam run-script <script> --headless`.
     if let Some(script) = &cli.headless {
         logging::init();
-        std::process::exit(cli::run_script(script, false));
+        let options = cli::HeadlessOptions {
+            openfoam: cli.openfoam.clone(),
+            ..cli::HeadlessOptions::default()
+        };
+        std::process::exit(cli::run_script(script, &options));
     }
 
     match cli.command {
@@ -22,11 +26,11 @@ fn main() {
         }
         Some(command @ Command::RunScript { .. }) => {
             logging::init();
-            let stub_backend = command.uses_stub_backend();
+            let options = command.headless_options().unwrap_or_default();
             let Command::RunScript { file, .. } = command else {
                 unreachable!("matched RunScript above");
             };
-            std::process::exit(cli::run_script(&file, stub_backend));
+            std::process::exit(cli::run_script(&file, &options));
         }
         None => {
             logging::init();

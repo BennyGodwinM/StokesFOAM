@@ -6004,3 +6004,231 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
         std::fs::write(evidence.join("summary.txt"), &report).unwrap();
     }
 }
+
+/// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-xubz6h0 / TOR-04-LbVVre3 / TOR-04-uNb7Htu, against
+/// the real solvers — a base case set up by the app (meshed and written by Case Setup, then its
+/// mesh removed so the headless run meshes it), run with `run-script sweep.toml --headless`:
+/// with OpenFOAM 11 chosen in the saved state and no option, the case's meshing log and solver
+/// log report "11"; with `--openfoam Ubuntu:v2406` they report v2406 (ESI's banner number
+/// "2406"). The real refusals exit as the TORs say, before anything starts.
+/// TOR-04-bUeOlDv (headless clause): with nothing chosen and exactly one installation detected,
+/// the run uses it and its meshing log header reports v2406. The unmeshed case is meshed by
+/// the shared mesher and passes the same quality gate as the GUI. Debug builds only: the
+/// single-installation scenario uses the debug-only fixture probe.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_tor_04_mvwryn1_b7idm8a_real_headless_runs_use_the_resolved_installation() {
+    // The base case: the app's own case definition (mesh with v2406, Case Setup write).
+    let (dir, case_dir, mut app, ctx, _) = s02_app("real-headless", 2);
+    app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.openfoam
+        .set_probe(Arc::new(wsl2_bridge::installation::WslProbe));
+    app.openfoam.choice.chosen = Some(v2406());
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    settle_detection(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    let deadline = std::time::Instant::now() + Duration::from_secs(900);
+    while app.mesh.state == MeshState::Loading {
+        frame(&ctx, &mut app, vec![]);
+        assert!(std::time::Instant::now() < deadline, "meshing timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(app
+        .mesh
+        .last_outcome
+        .as_ref()
+        .unwrap()
+        .stage_failed
+        .is_none());
+    let patches =
+        crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches).unwrap();
+    app.case_setup.start(
+        case_writer::wizard_state::SolverFamily::SteadyIncompressibleRans,
+        &patches,
+    );
+    let wizard = &mut app.case_setup.wizard;
+    wizard.inlet_velocity_text = "10".to_string();
+    wizard.turbulence_intensity_text = "5".to_string();
+    wizard.turbulence_length_scale_text = "0.1".to_string();
+    wizard.kinematic_viscosity_text = "1.5e-5".to_string();
+    wizard.reference_length_text = "1".to_string();
+    wizard.reference_area_text = "1".to_string();
+    for role in &mut wizard.patch_roles {
+        if role.constraint_type().is_some() {
+            continue;
+        }
+        let name = role.patch_name.to_lowercase();
+        role.role = Some(if name.contains("inlet") {
+            case_writer::wizard_state::PatchRole::Inlet
+        } else if name.contains("outlet") {
+            case_writer::wizard_state::PatchRole::Outlet
+        } else if name == "wing" || name == "fuselage" {
+            case_writer::wizard_state::PatchRole::Wall
+        } else {
+            case_writer::wizard_state::PatchRole::Freestream
+        });
+    }
+    case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard).unwrap();
+    // Unmeshed: the headless run meshes it with the installation it resolves.
+    for entry in std::fs::read_dir(&case_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("processor") {
+            std::fs::remove_dir_all(&path).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(case_dir.join("constant/polyMesh")).unwrap();
+    std::fs::create_dir_all(dir.join("project")).unwrap();
+
+    let banner = |log: &str| {
+        log.lines()
+            .find_map(|l| l.split("Version:").nth(1))
+            .and_then(|v| v.split_whitespace().next())
+            .map(str::to_string)
+    };
+    let state = dir.join("app-state.json");
+    let write_state = |chosen: Option<&wsl2_bridge::OpenFoamInstallation>| {
+        let choice = Choice {
+            chosen: chosen.cloned(),
+            added: Vec::new(),
+        };
+        std::fs::write(
+            &state,
+            serde_json::to_vec(&serde_json::json!({ "openfoam": choice })).unwrap(),
+        )
+        .unwrap();
+    };
+    let sweep = |stem: &str| {
+        let path = dir.join(format!("{stem}.toml"));
+        std::fs::write(
+            &path,
+            "project = \"project/Headless.stokesfoam.json\"\nbase_case = \"case\"\n\
+             concurrency = 1\n\n[[combinations]]\nend_time = 20\n",
+        )
+        .unwrap();
+        path
+    };
+    let options = |openfoam: Option<&str>| crate::cli::HeadlessOptions {
+        openfoam: openfoam.map(str::to_string),
+        app_state: Some(state.clone()),
+        ..crate::cli::HeadlessOptions::default()
+    };
+
+    let mut report = String::new();
+    for (stem, chosen, option, expected) in [
+        ("saved-11", Some(v11()), None, "11"),
+        ("option-v2406", Some(v11()), Some("Ubuntu:v2406"), "2406"),
+    ] {
+        write_state(chosen.as_ref());
+        let script = sweep(stem);
+        let code = crate::cli::run_script(script.to_str().unwrap(), &options(option));
+        assert_eq!(code, 0, "{stem}");
+        let variant = dir.join(format!("{stem}-variants/case-0001"));
+        let mesh_log = std::fs::read_to_string(variant.join("mesh.log")).expect("mesh.log");
+        let run_log = std::fs::read_to_string(variant.join("run.log")).expect("run.log");
+        assert_eq!(
+            banner(&mesh_log).as_deref(),
+            Some(expected),
+            "{stem} mesh.log"
+        );
+        assert_eq!(
+            banner(&run_log).as_deref(),
+            Some(expected),
+            "{stem} run.log"
+        );
+        report.push_str(&format!(
+            "{stem}: mesh.log Version {:?}, run.log Version {:?}, {}\n",
+            banner(&mesh_log),
+            banner(&run_log),
+            run_log
+                .lines()
+                .find(|l| l.starts_with("Exec"))
+                .unwrap_or_default()
+                .trim()
+        ));
+    }
+
+    // TOR-04-bUeOlDv (headless clause): nothing chosen, exactly one installation detected
+    // (v2406 — this machine has two, so detection is the fixture probe reporting only v2406),
+    // and the real run uses it: the case's meshing log header reports v2406.
+    write_state(None);
+    let script = sweep("single-v2406");
+    let single = crate::cli::HeadlessOptions {
+        stub_installations: Some("Ubuntu|v2406|/usr/lib/openfoam/openfoam2406".to_string()),
+        app_state: Some(state.clone()),
+        ..crate::cli::HeadlessOptions::default()
+    };
+    assert_eq!(
+        crate::cli::run_script(script.to_str().unwrap(), &single),
+        0,
+        "single-v2406"
+    );
+    let mesh_log =
+        std::fs::read_to_string(dir.join("single-v2406-variants/case-0001/mesh.log")).unwrap();
+    assert_eq!(
+        banner(&mesh_log).as_deref(),
+        Some("2406"),
+        "single-v2406 mesh.log"
+    );
+    report.push_str("single-v2406 (none chosen, one detected): mesh.log Version \"2406\"\n");
+
+    // The refusals against real WSL2: nothing is made or started.
+    write_state(None);
+    let script = sweep("unknown");
+    assert_eq!(
+        crate::cli::run_script(script.to_str().unwrap(), &options(Some("Ubuntu:12"))),
+        2
+    );
+    assert!(!dir.join("unknown-variants").exists());
+    let script = sweep("none-chosen");
+    assert_eq!(
+        crate::cli::run_script(script.to_str().unwrap(), &options(None)),
+        1
+    );
+    assert!(!dir.join("none-chosen-variants").exists());
+    write_state(Some(&wsl2_bridge::OpenFoamInstallation::new(
+        "Ubuntu",
+        "/opt/openfoam11-removed",
+        wsl2_bridge::OpenFoamVersion::V11,
+    )));
+    let script = sweep("missing");
+    assert_eq!(
+        crate::cli::run_script(script.to_str().unwrap(), &options(None)),
+        1
+    );
+    assert!(!dir.join("missing-variants").exists());
+    eprintln!("{report}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Epic 5VCJdAl review (no silent fallback): a solver whose `Time = …` lines cannot be read as
+/// iterations (an engine solver's `Time = 12 CAD`) gets a visible notice on Run & Monitoring
+/// (S-04) saying residuals cannot be read and convergence cannot be detected.
+#[test]
+fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
+    let (dir, _, _, mut app, ctx) = s04_app("cad-notice");
+    queue_stub_backends(
+        &mut app,
+        vec![StubBackend::new()
+            .with_output(vec![
+                "Time = 12 CAD".to_string(),
+                "smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.1, \
+                 No Iterations 3"
+                    .to_string(),
+            ])
+            .with_keeps_running()],
+    );
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Residuals could not be read from this solver's output (unrecognised time format \
+           '12 CAD'), so convergence on residuals cannot be detected.",
+        ],
+    );
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}

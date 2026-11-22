@@ -190,6 +190,9 @@ pub struct OpenFoamSettings {
     pub pending_added: Vec<OpenFoamInstallation>,
     /// A Browse… refusal or a folder-check failure, shown until the next action.
     pub notice: Option<String>,
+    /// Installations a folder check (Browse…) found this session. They count as present even
+    /// when listing the distributions failed (review fix), and are listed then.
+    pub verified: Vec<OpenFoamInstallation>,
     pub folder_picker: FolderPicker,
     return_focus: Option<egui::Id>,
     needs_initial_focus: bool,
@@ -210,6 +213,7 @@ impl OpenFoamSettings {
             checking_folder: false,
             open: false,
             notice: None,
+            verified: Vec::new(),
             folder_picker: Box::new(native_folder_picker),
             return_focus: None,
             needs_initial_focus: false,
@@ -267,6 +271,11 @@ impl OpenFoamSettings {
         self.worker = None;
         match result {
             WorkerResult::Listing(result) => {
+                // A detection that listed the distributions re-checked every added installation
+                // itself; what Browse… verified before is superseded by it.
+                if result.is_ok() {
+                    self.verified.clear();
+                }
                 self.detection = DetectionState::Done(result.map_err(|e| {
                     match e {
                         ProbeError::WslMissing => "WSL is not installed on this computer, so no \
@@ -330,6 +339,13 @@ impl OpenFoamSettings {
     /// did not find it.
     pub fn chosen_missing(&self) -> Option<&OpenFoamInstallation> {
         let chosen = self.choice.chosen.as_ref()?;
+        if self
+            .verified
+            .iter()
+            .any(|v| v.same_place(chosen) && v.version == chosen.version)
+        {
+            return None;
+        }
         match &self.detection {
             DetectionState::Done(Ok(listing)) if !listing.contains(chosen) => Some(chosen),
             DetectionState::Done(Err(_)) => Some(chosen),
@@ -466,6 +482,9 @@ impl OpenFoamSettings {
     /// installed — added to the listing itself, so once saved it is chosen and present (never
     /// "missing") without waiting for the next Refresh.
     fn add_to_listing(&mut self, installation: &OpenFoamInstallation) {
+        if !self.verified.iter().any(|v| v.same_place(installation)) {
+            self.verified.push(installation.clone());
+        }
         let DetectionState::Done(Ok(listing)) = &mut self.detection else {
             return;
         };
@@ -488,9 +507,28 @@ impl OpenFoamSettings {
     /// The distributions as listed on screen: only installations a probe has seen — detected at
     /// a standard location, re-checked where they were added, or just found with Browse….
     pub fn listed_distributions(&self) -> Vec<ListedDistribution> {
-        self.listing()
-            .map(|l| l.distributions.clone())
-            .unwrap_or_default()
+        if let Some(listing) = self.listing() {
+            return listing.distributions.clone();
+        }
+        // Listing the distributions failed: what Browse… found is still listed.
+        let mut distributions: Vec<ListedDistribution> = Vec::new();
+        for installation in &self.verified {
+            match distributions
+                .iter_mut()
+                .find(|d| d.name == installation.distribution)
+            {
+                Some(ListedDistribution {
+                    installations: Ok(list),
+                    ..
+                }) => list.push(installation.clone()),
+                Some(_) => {}
+                None => distributions.push(ListedDistribution {
+                    name: installation.distribution.clone(),
+                    installations: Ok(vec![installation.clone()]),
+                }),
+            }
+        }
+        distributions
     }
 
     /// Call before the frame runs (`eframe::App::raw_input_hook`) while the screen is open.
@@ -657,7 +695,7 @@ impl OpenFoamSettings {
 
 /// Detects the standard installations, then re-checks `extra` (added and chosen ones) where
 /// they are, merging the ones that still exist into their distribution.
-fn scan(
+pub fn scan(
     probe: &dyn InstallationProbe,
     extra: &[OpenFoamInstallation],
 ) -> Result<Listing, ProbeError> {

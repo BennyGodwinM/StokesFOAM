@@ -1,7 +1,7 @@
 # Epic 5VCJdAl: Settings > OpenFOAM — Choosing the OpenFOAM Installation
 
 **Phase:** 2 — First Solve
-**Status:** In Progress
+**Status:** Implemented — 2026-11-22
 **Dependencies:** Epic REIorbV (Mesh Generation & Quality Gate — the meshing runs this epic points at the chosen installation), Epic YptOlU9 (Run Control & Monitoring — interactive and `run-script --headless` runs), Epic KbcEj8T (Numerical Trust — the convergence-study runs)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-22
@@ -29,10 +29,15 @@ with the `incompressibleFluid` module for OpenFOAM 11).
 **Reference installs for development and validation:** WSL2 distribution `Ubuntu`, OpenFOAM v2406
 at `/usr/lib/openfoam/openfoam2406`, OpenFOAM 11 at `/opt/openfoam11`.
 
-**Validation (TOR-04-FYjFDY2) runs against the real solvers, not the stub backend:** the pitzDaily
-case set up once in the Case Setup Wizard is meshed and run on v2406 and on 11; each run's p and U
-must match that version's own tutorial run by hand (`incompressible/simpleFoam/pitzDaily`,
-`incompressibleFluid/pitzDaily`) at the same iteration within 1e-6 relative L2 norm.
+**Validation runs against the real solvers, not the stub backend.**
+- TOR-04-FYjFDY2 (it supersedes TOR-04-LTsOl3C, CR-uxbPk3r): a validated case set up once in the
+  Case Setup Wizard is meshed and run on v2406 and on 11. Each run's p and U must match the same
+  case run by hand with that version's own solver (`simpleFoam`, `foamRun -solver
+  incompressibleFluid`) at the same iteration, within 1e-6 relative L2 norm.
+- TOR-04-3mOGcaL: `run-script --headless --openfoam <distribution>:<version>` runs each version's
+  own pitzDaily tutorial (`incompressible/simpleFoam/pitzDaily` for v2406,
+  `incompressibleFluid/pitzDailySteady` for 11). Each run must match that tutorial run by hand with
+  that version's solver at the same iteration, within 1e-6 relative L2 norm.
 
 **Security (TOR-04-jhW5K1V):** every installation path, distribution name, and program reaches WSL2
 as separate `wsl.exe` arguments and, inside the fixed `bash -c` wrapper, as positional parameters
@@ -82,6 +87,7 @@ where it names v2406 only. The mesh and solver banners name the real cause rathe
 | TOR-04-RwbAli4 | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-wjEjkTu | `docs/requirements/04-run-control.feature.md` |
 | TOR-04-GAvLFt0 | `docs/requirements/04-run-control.feature.md` |
+| TOR-04-3mOGcaL | `docs/requirements/04-run-control.feature.md` |
 
 ## Screens
 
@@ -109,4 +115,4 @@ where it names v2406 only. The mesh and solver banners name the real cause rathe
 
 ### Tests
 - Unit/integration (stub backend): detection parsing, `\\wsl.localhost` path mapping and refusals, resolution order and exit codes for `--openfoam`, persistence across a relaunch through the real state file, auto-choice, the refusal texts, and S-07 states driven through `egui::Context` frames.
-- Real-solver validation (WSL2 `Ubuntu`, v2406 and 11 installed): TOR-04-FYjFDY2 (pitzDaily vs each version's hand-run tutorial, ≤ 1e-6 relative L2 at the same iteration), TOR-04-YpbpMsh / MVwrYN1 / b7idm8a (log headers), TOR-04-jhW5K1V (marker file absent, deleted before and after).
+- Real-solver validation (WSL2 `Ubuntu`, v2406 and 11 installed): TOR-04-FYjFDY2 (an app-written case vs the same case run by hand with each version's solver, ≤ 1e-6 relative L2 at the same iteration), TOR-04-3mOGcaL (headless pitzDaily tutorial on each version vs its hand run, ≤ 1e-6), TOR-04-YpbpMsh / MVwrYN1 / b7idm8a (log headers), TOR-04-jhW5K1V (marker file absent, deleted before and after).

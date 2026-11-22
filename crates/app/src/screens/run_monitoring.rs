@@ -444,6 +444,14 @@ impl RunMonitoring {
         self.run_status() == Some(RunStatus::Running)
     }
 
+    /// Epic 5VCJdAl review (no silent fallback): why no residuals can be shown for this run, when
+    /// the solver's time lines could not be read.
+    pub fn residual_notice(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.residual_notice.as_deref())
+    }
+
     pub fn samples(&self) -> &[run_control::residual::ResidualSample] {
         self.session.as_ref().map(|s| s.samples()).unwrap_or(&[])
     }
