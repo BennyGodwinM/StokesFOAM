@@ -898,7 +898,7 @@ pub(crate) mod test_window {
     const WS_EX_INVISIBLE_TEST: u32 = 0x0008_0000 | 0x0000_0080 | 0x0800_0000;
     const LWA_ALPHA: u32 = 0x0000_0002;
     const SW_HIDE: i32 = 0;
-    const SW_SHOWMINIMIZED: i32 = 2;
+    const SW_MINIMIZE: i32 = 6;
     const SW_SHOWMAXIMIZED: i32 = 3;
     const SW_RESTORE: i32 = 9;
     const SWP_NOZORDER_NOACTIVATE: u32 = 0x0004 | 0x0010;
@@ -948,10 +948,12 @@ pub(crate) mod test_window {
             Self { hwnd }
         }
 
-        /// Minimizes the window, as the title bar's Minimize button does.
+        /// Minimizes the window, as the title bar's Minimize button does (SC_MINIMIZE →
+        /// SW_MINIMIZE: the window is deactivated and the next one activated — unlike
+        /// SW_SHOWMINIMIZED, which would leave the minimized window active).
         pub(crate) fn minimize(&self) {
             // SAFETY: `hwnd` is a live window owned by this test.
-            unsafe { ShowWindow(self.hwnd, SW_SHOWMINIMIZED) };
+            unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
         }
 
         /// Moves and resizes the window, as a user dragging its frame does.
