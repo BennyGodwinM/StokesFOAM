@@ -80,6 +80,37 @@ impl LengthUnit {
     }
 }
 
+/// Issue #38 review: the comment line `write_case` puts in every `blockMeshDict` it writes —
+/// the case's own record that its lengths (and so the mesh `blockMesh`/`snappyHexMesh` build
+/// from it) are in metres. A case meshed before issue #38 has no such line: in a millimetre or
+/// inch project its mesh is in the geometry's unit, so reading it back as metres would put
+/// every highlighted cell 1000× (or 39.37×) off. OpenFOAM ignores the comment.
+pub const SI_LENGTHS_MARKER: &str =
+    "// StokesFOAM: every length in this case is in metres (converted from the project's unit).";
+
+/// Issue #38 review: whether the case's mesh can be read back as metres for a project in
+/// `unit`. A case `write_case` wrote carries `SI_LENGTHS_MARKER`; an older case without it is
+/// still SI in a metre project (it was written in the geometry's unit, which was metres) but
+/// not in a millimetre or inch project. `Err` names the problem; the caller adds the next step
+/// (re-mesh).
+pub fn check_case_lengths_are_si(case_dir: &Path, unit: LengthUnit) -> Result<(), String> {
+    if unit == LengthUnit::Metre {
+        return Ok(());
+    }
+    let path = case_dir.join("system/blockMeshDict");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {} ({e})", path.display()))?;
+    if text.lines().any(|l| l.trim() == SI_LENGTHS_MARKER) {
+        Ok(())
+    } else {
+        Err(
+            "this mesh was written before StokesFOAM converted lengths to metres, so it is not \
+             in the same units as the geometry"
+                .to_string(),
+        )
+    }
+}
+
 /// A patch name becomes a bareword in `snappyHexMeshDict` (`refinementSurfaces { <name> { ... } }`)
 /// with no quoting — an unchecked name containing `{`, `}`, `;`, or a newline could inject
 /// arbitrary dict syntax into the generated file. Patch names are user input (typed into the
@@ -420,12 +451,13 @@ fn block_mesh_dict_text(
     let z_max = m(bbox.max[2] as f64 + upstream);
 
     format!(
-        "{header}scale   1;\n\n\
+        "{header}{marker}\nscale   1;\n\n\
          vertices\n(\n    ({x_min} {y_min} {z_min})\n    ({x_max} {y_min} {z_min})\n    ({x_max} {y_max} {z_min})\n    ({x_min} {y_max} {z_min})\n    ({x_min} {y_min} {z_max})\n    ({x_max} {y_min} {z_max})\n    ({x_max} {y_max} {z_max})\n    ({x_min} {y_max} {z_max})\n);\n\n\
          blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({n} {n} {n}) simpleGrading (1 1 1)\n);\n\n\
          edges\n(\n);\n\n\
          boundary\n(\n    {domain}\n    {{\n        type patch;\n        faces\n        (\n            (0 1 2 3)\n            (4 5 6 7)\n            (0 1 5 4)\n            (1 2 6 5)\n            (2 3 7 6)\n            (3 0 4 7)\n        );\n    }}\n);\n",
         header = foam_file_header("blockMeshDict"),
+        marker = SI_LENGTHS_MARKER,
         domain = DOMAIN_PATCH_NAME,
     )
 }
