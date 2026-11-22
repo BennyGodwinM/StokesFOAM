@@ -276,14 +276,14 @@
         "vision": [
           {
             "section": "§9 — Design Direction",
-            "paraphrase": "The power-user design relies on a discoverable command surface, so Settings must open from the File menu and from any error prompt that names it. The menu entry carries no shortcut, since Windows has no standard one for Settings."
+            "paraphrase": "The power-user design relies on a discoverable command surface, so Settings must be reachable from the File menu. The entry shows no shortcut, since Windows has no standard one for Settings."
           }
         ],
         "conops": [
           {
             "scenario": "§4",
             "step": null,
-            "paraphrase": "A new user asks what to do next when something fails, so an error naming Settings should carry an action that opens it directly."
+            "paraphrase": "A user looking for the installation setting checks the File menu first, so the menu item should be there and say exactly what it opens."
           }
         ],
         "claude_md": []
@@ -424,14 +424,14 @@
         "vision": [
           {
             "section": "§3 — Target Users",
-            "paraphrase": "A new user with a single installation should not have to make a choice they cannot yet evaluate, so the app selects it and lets meshing start."
+            "paraphrase": "A new user with a single installation should not need to open Settings at all; detecting it at startup or on Refresh and choosing it lets meshing and headless runs simply work."
           }
         ],
         "conops": [
           {
             "scenario": "§6",
             "step": null,
-            "paraphrase": "The OpenFOAM process is reached through the WSL2 bridge, so when exactly one installation exists the bridge can use it without the engineer selecting it first."
+            "paraphrase": "When an installation is detected at startup or on Refresh, the WSL2 bridge can use it straight away, so the engineer does not have to visit Settings before meshing or a headless run."
           }
         ],
         "claude_md": []
@@ -462,14 +462,14 @@
         "vision": [
           {
             "section": "§2 — Problem Statement",
-            "paraphrase": "Mistakes that only surface after a solver starts waste time, so a folder that is not an installation or not inside WSL2 is rejected at selection, with the fix named."
+            "paraphrase": "Mistakes that only surface after a solver starts waste time, so a folder with no etc/bashrc is refused at selection, with the fix named."
           }
         ],
         "conops": [
           {
             "scenario": "§3",
             "step": null,
-            "paraphrase": "Anything that can be checked before an action starts must block with a specific, actionable message, so an invalid folder is refused and the next step is named."
+            "paraphrase": "Anything that can be checked before an action starts must block with a specific, actionable message, so a folder without etc/bashrc is refused and the fix is named."
           }
         ],
         "claude_md": []
@@ -481,14 +481,14 @@
         "vision": [
           {
             "section": "§6 — MVP Scope Summary",
-            "paraphrase": "The meshing wrappers take the installation path from user-chosen folders, so the path must reach the mesher as data and never be interpreted as shell commands."
+            "paraphrase": "The meshing wrappers receive a user-chosen installation path, so the path must reach the WSL2 shell literally and never be executed as commands, whatever the meshing outcome."
           }
         ],
         "conops": [
           {
             "scenario": "§6",
             "step": null,
-            "paraphrase": "The OpenFOAM process is started through the WSL2 bridge, so a folder name containing shell characters must be passed as an argument, not read as part of a command."
+            "paraphrase": "A folder name containing shell syntax must be passed through the WSL2 bridge as a literal argument, so no side effect can occur whether or not meshing succeeds."
           }
         ],
         "claude_md": []
@@ -538,7 +538,7 @@
         "vision": [
           {
             "section": "§8 — Key Business Scenarios",
-            "paraphrase": "An unattended run with no installation available must fail at start rather than silently mesh or solve with something else, which keeps the overnight batch trustworthy."
+            "paraphrase": "An unattended run must fail at start when no installation is chosen, whether none exists or several exist with none picked, rather than guessing a version and running anyway."
           }
         ],
         "conops": [
@@ -595,19 +595,76 @@
         "vision": [
           {
             "section": "§5 — Goals & Success Criteria (MVP)",
-            "paraphrase": "The MVP gates work before an expensive run, and the same principle applies to choosing an installation: meshing and solving must not start until one is chosen."
+            "paraphrase": "The MVP gates work before an expensive step, and the same principle applies to choosing an installation: meshing must not start while several installations exist and none has been picked."
           }
         ],
         "conops": [
           {
             "scenario": "S1",
             "step": 6,
-            "paraphrase": "When the engineer clicks Mesh without an installation chosen, the app stops there and points to Settings with an action to open it."
+            "paraphrase": "When the engineer clicks Mesh with no installation chosen, meshing stays stopped and the screen points to Settings with an action to open it."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-WPrADCJ",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§3 — Target Users",
+            "paraphrase": "A student or new user who hits a setup error needs a direct route to the fix, so every error naming Settings > OpenFOAM should carry an action that opens it."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§4",
+            "step": null,
+            "paraphrase": "A new user who is shown an error asks what to do next, so the error should carry an action that opens Settings directly."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-ADOwizv",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§3 — Target Users",
+            "paraphrase": "A new user may pick a Windows folder out of habit, so the screen refuses it and names the WSL2 network path form that is needed."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§6",
+            "step": null,
+            "paraphrase": "The OpenFOAM process runs only inside a WSL2 distribution, so a Windows-side folder cannot be used and the bridge needs a path under the distribution."
           },
+          {
+            "scenario": "§3",
+            "step": null,
+            "paraphrase": "A folder that fails a check made at entry must be refused with a specific, actionable message, so the engineer knows the path form to choose instead."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-04-RwbAli4",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§5 — Goals & Success Criteria (MVP)",
+            "paraphrase": "The MVP solver family must not start a run on an unknown OpenFOAM installation, so a solver run is refused until one is chosen."
+          }
+        ],
+        "conops": [
           {
             "scenario": "S1",
             "step": 9,
-            "paraphrase": "When the engineer clicks Run without an installation chosen, no solver starts and the same pointer to Settings is shown."
+            "paraphrase": "When the engineer clicks Run with no installation chosen, no solver starts and the screen points to Settings with an action to open it."
           }
         ],
         "claude_md": []
