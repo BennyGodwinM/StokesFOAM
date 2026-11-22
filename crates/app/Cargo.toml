@@ -26,6 +26,8 @@ numerical-trust = { path = "../numerical-trust" }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# No `persistence` feature: eframe's storage rewrites its file in place (not crash-safe). The
+# window state and last project live in the app's own atomic state file (`state_file.rs`).
 eframe = { version = "0.28", features = ["wgpu"] }
 egui = "0.28"
 egui_plot = "0.28"

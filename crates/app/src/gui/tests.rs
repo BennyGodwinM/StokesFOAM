@@ -91,38 +91,217 @@ fn test_exactly_one_heading_on_geometry_workspace() {
 
 /// TOR-01-vMMxqON: the persisted window state round-trips through serialization exactly,
 /// which is what `eframe`'s storage layer relies on to restore size/position/maximized
-/// state and the active tab across a relaunch.
+/// state and the active tab across a relaunch. (Clamping onto a visible display is
+/// `window_placement`'s, tested there against a real window.)
 #[test]
 fn test_restores_size_position_clamped() {
     let original = PersistedState {
-        window_pos: Some((120.0, 80.0)),
-        window_size: Some((1400.0, 900.0)),
-        maximized: true,
+        window: Some(window_placement::Placement {
+            normal: [120, 80, 1520, 980],
+            maximized: true,
+            dpi: 144,
+        }),
         active_tab: 3,
         last_project_dir: None,
         last_project_name: None,
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(restored.window_pos, original.window_pos);
-    assert_eq!(restored.window_size, original.window_size);
-    assert_eq!(restored.maximized, original.maximized);
+    assert_eq!(restored.window, original.window);
     assert_eq!(restored.active_tab, original.active_tab);
+}
 
-    // TOR-01-vMMxqON: an off-screen remembered position is clamped back onto the monitor.
-    let monitor_size = egui::vec2(1920.0, 1080.0);
-    let off_screen_pos = (-500.0, 5000.0);
-    let size = (800.0, 600.0);
-    let clamped = clamp_to_visible_display(off_screen_pos, size, Some(monitor_size));
-    assert!(clamped.0 >= 0.0 && clamped.0 + size.0 <= monitor_size.x);
-    assert!(clamped.1 >= 0.0 && clamped.1 + size.1 <= monitor_size.y);
-
-    // An on-screen position is left untouched.
-    let on_screen_pos = (100.0, 100.0);
-    assert_eq!(
-        clamp_to_visible_display(on_screen_pos, size, Some(monitor_size)),
-        on_screen_pos
+/// A real state file in a fresh temporary folder — the same type, files, and atomic writes the
+/// app uses under %APPDATA%.
+fn temp_state_file(label: &str) -> (PathBuf, StateFile) {
+    let dir = unique_dir(label);
+    let file = StateFile::at(
+        dir.join("app-data")
+            .join(crate::state_file::STATE_FILE_NAME),
     );
+    (dir, file)
+}
+
+/// A launch exactly as `new(cc)` does it, reading and saving `file`.
+fn launch_with(file: &StateFile) -> StokesFoamApp {
+    StokesFoamApp::from_state_file(Some(file.clone()), Mode::Dark, false, None)
+}
+
+/// A force-stop: `on_exit` never runs (the project lock stays), but writes already handed to the
+/// OS — the project writer's and the state saver's — complete.
+fn force_stop_launch(mut app: StokesFoamApp) {
+    app.writer.flush();
+    if let Some(saver) = &mut app.state_saver {
+        saver.flush();
+    }
+    drop(app);
+}
+
+/// Issue #46 / TOR-08-9pSr1Ek: the state is saved to the real state file on disk as soon as it
+/// changes — opening a project is recorded at once, not at exit — so a crash right after still
+/// leaves the project to recover.
+#[test]
+fn test_state_saved_to_disk_as_soon_as_it_changes() {
+    let (dir, file) = temp_state_file("saved-on-change");
+    let mut app = launch_with(&file);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        file.load::<PersistedState>(),
+        None,
+        "nothing changed, nothing written"
+    );
+
+    open_test_project(&mut app, &dir, "Saved Study");
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+    let saved: PersistedState = file.load().expect("state on disk");
+    assert_eq!(saved.last_project_name.as_deref(), Some("Saved Study"));
+    assert_eq!(saved.last_project_dir.as_deref(), Some(dir.as_path()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-01-vMMxqON / TOR-08-9pSr1Ek (issue #46), end to end against real Win32 windows and the
+/// real state file on disk: the app tracks a real window the user moved and then maximized and
+/// saves it; after a force-stop, `StokesFoamApp::from_state_file` (the whole body of `new(cc)`
+/// apart from the instance guard) reads it back, and the first frame with a fresh real window
+/// restores it — maximized, and un-maximizing returns to the moved-to rectangle. Frames that run
+/// before the real window exists record nothing, so the default creation rectangle never
+/// overwrites the saved one. The force-stopped project is offered for recovery.
+#[cfg(windows)]
+#[test]
+fn test_tor_01_vmmxqon_tor_08_9psr1ek_state_restores_through_the_state_file() {
+    use crate::window_placement::test_window::TestWindow;
+    let (dir, file) = temp_state_file("storage-path");
+    let name = "Storage Study";
+    let mut app = launch_with(&file);
+    open_test_project(&mut app, &dir, name);
+    app.active_tab = 2;
+
+    // The user moves the real window, then maximizes it.
+    let first = TestWindow::new();
+    app.hwnd = Some(first.hwnd);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    // The whole work area: restores exactly on any display with the app's 1024 x 768 minimum
+    // window size applied (see `test_rect_full`).
+    let (moved_to, moved_to_placement) = window_placement::test_rect_full();
+    first.set_rect(moved_to);
+    first.maximize();
+    frame(&ctx, &mut app, vec![]);
+    let tracked = app.window.expect("live placement tracked");
+    assert!(tracked.maximized);
+    assert_eq!(tracked.normal, moved_to_placement, "the moved-to rectangle");
+    force_stop_launch(app);
+    drop(first);
+
+    // Relaunch from the file on disk.
+    let mut app = launch_with(&file);
+    assert_eq!(app.active_tab, 2);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Recover Project? prompt opens"
+    );
+    assert_eq!(
+        app.pending_recovery,
+        Some((dir.clone(), name.to_string())),
+        "the force-stopped project is the one offered"
+    );
+    // A frame before the real window exists changes nothing that will be saved.
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.window, Some(tracked));
+
+    // The real window appears at its default rectangle; the first frame restores the placement.
+    let second = TestWindow::new();
+    app.hwnd = Some(second.hwnd);
+    frame(&ctx, &mut app, vec![]);
+    let restored = window_placement::read(second.hwnd).expect("placement");
+    assert_eq!(restored, tracked, "same normal rectangle, maximized");
+    second.restore();
+    assert_eq!(
+        second.rect(),
+        moved_to,
+        "un-maximizing returns to the moved-to rectangle"
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        app.window.map(|w| (w.normal, w.maximized)),
+        Some((tracked.normal, false))
+    );
+    drop(app);
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-08-9pSr1Ek (issue #46): while the Recover Project? prompt is waiting, no project is open —
+/// but a save in that time (here, triggered by switching tab) must still record the project
+/// awaiting recovery. Otherwise a second crash before the user answers erases the only record of
+/// it, and the next launch offers nothing to recover.
+#[test]
+fn test_tor_08_9psr1ek_pending_recovery_survives_a_second_crash() {
+    let (dir, file) = temp_state_file("second-crash");
+    let name = "Second Crash Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    file.write(&serde_json::to_vec(&persisted).unwrap())
+        .unwrap();
+
+    // Relaunch: the prompt is waiting; the state changes and is saved; a second force-stop.
+    let mut app = launch_with(&file);
+    assert!(app.geometry.recover_dialog_open);
+    app.active_tab = 1;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+    assert_eq!(
+        file.load::<PersistedState>().unwrap().active_tab,
+        1,
+        "saved"
+    );
+
+    // The third launch still offers to recover the same project.
+    let app = launch_with(&file);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Recover Project? prompt offered again"
+    );
+    assert_eq!(app.pending_recovery, Some((dir.clone(), name.to_string())));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #46 review: a state file damaged on disk (truncated or garbage) does not lose the
+/// crash record — the backup copy still offers recovery. With no usable copy at all, or no
+/// state file, the app starts with defaults and no prompt.
+#[test]
+fn test_damaged_state_file_still_offers_recovery() {
+    let (dir, file) = temp_state_file("damaged");
+    let name = "Damaged Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    file.write(&serde_json::to_vec(&persisted).unwrap())
+        .unwrap();
+    for damage in [&b""[..], &b"{\"window\":nu"[..]] {
+        std::fs::write(file.path(), damage).unwrap();
+        let app = launch_with(&file);
+        assert!(
+            app.geometry.recover_dialog_open,
+            "{damage:?}: recovery offered"
+        );
+        assert_eq!(app.pending_recovery, Some((dir.clone(), name.to_string())));
+        drop(app);
+    }
+
+    std::fs::write(file.backup_path(), b"also damaged").unwrap();
+    let app = launch_with(&file);
+    assert_eq!(app.active_tab, 0);
+    assert!(!app.geometry.recover_dialog_open);
+    drop(app);
+
+    let app = StokesFoamApp::from_state_file(None, Mode::Dark, false, None);
+    assert_eq!(app.active_tab, 0);
+    assert!(!app.geometry.recover_dialog_open);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// TOR-01-pjmjYL8: the native menu bar has the five standard menus, and Edit carries the
@@ -132,7 +311,8 @@ fn test_restores_size_position_clamped() {
 #[test]
 fn test_standard_menus_and_roles() {
     let _menu_lock = lock_native_menu();
-    let menu = build_native_menu_unlocked().menu;
+    let native = build_native_menu_unlocked();
+    let menu = &native.menu;
     let items = menu.items();
     let names: Vec<String> = items
         .iter()
@@ -169,7 +349,8 @@ fn test_standard_menus_and_roles() {
 #[test]
 fn test_menu_items_display_accelerators() {
     let _menu_lock = lock_native_menu();
-    let menu = build_native_menu_unlocked().menu;
+    let native = build_native_menu_unlocked();
+    let menu = &native.menu;
     let edit = menu
         .items()
         .iter()
@@ -203,11 +384,10 @@ fn unique_dir(label: &str) -> PathBuf {
 }
 
 /// Holds the native-menu lock for a whole test that builds and inspects a menu, so menus
-/// built by other tests' app constructions never interleave with the inspection.
-fn lock_native_menu() -> std::sync::MutexGuard<'static, ()> {
-    super::NATIVE_MENU_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+/// built or destroyed by other tests' apps never interleave with the inspection. Re-entrant on
+/// this thread: menus (and apps) dropped inside the locked section reuse it.
+fn lock_native_menu() -> Option<super::NativeMenuLock> {
+    super::lock_native_menus()
 }
 
 /// A fresh launch with nothing persisted.
@@ -1067,6 +1247,236 @@ fn test_file_menu_has_open_project_with_ctrl_o() {
     let (filter, extensions) = project_open_filter();
     assert_eq!(filter, "StokesFOAM project");
     assert_eq!(extensions, &["json"]);
+}
+
+/// Issue #50 / TOR-01-pjmjYL8: File > Quit is a plain item the app routes itself (muda's
+/// predefined Quit only posts WM_QUIT, which winit ignores on Windows).
+///
+/// Its click goes through the app's real `MenuRouter`, which posts WM_CLOSE to the window —
+/// tested against a real Win32 window whose message loop then destroys it, with no egui frame
+/// involved (so it works while minimized, when eframe skips repaints). Quit is never queued for
+/// a frame. WM_CLOSE is exactly what File > Close sends; eframe answers it by running `save()`
+/// then `on_exit()`, which record the last project and release the project lock — the next
+/// launch sees a clean exit.
+#[cfg(windows)]
+#[test]
+fn test_file_quit_closes_through_the_clean_exit_path() {
+    {
+        // Built, inspected and dropped entirely under the native-menu lock (Win32 menu calls
+        // must not interleave with other tests'); released before the app builds its own.
+        let _menu_lock = lock_native_menu();
+        let native = build_native_menu_unlocked();
+        let file = native
+            .menu
+            .items()
+            .iter()
+            .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
+            .expect("File menu exists");
+        let file_items = file.items();
+        assert!(
+            file_items.iter().any(|i| i
+                .as_menuitem()
+                .is_some_and(|m| m.text() == QUIT_MENU_TEXT && m.id() == &native.quit_id)),
+            "File menu must contain a routed {QUIT_MENU_TEXT:?} item"
+        );
+        assert!(
+            !file_items.iter().any(|i| i
+                .as_predefined_menuitem()
+                .is_some_and(|p| p.text() == "Quit")),
+            "muda's predefined Quit does nothing on Windows"
+        );
+        drop(file_items);
+        drop(file);
+        drop(native);
+    }
+
+    let (dir, file) = temp_state_file("quit");
+    let name = "Quit Study";
+    let mut app = launch_with(&file);
+    open_test_project(&mut app, &dir, name);
+    let path = project_path(&dir, name);
+    assert!(
+        project_store::lock::was_unclean_shutdown(&path),
+        "lock held while open"
+    );
+
+    // A click on Quit, as muda delivers it, through the router the app installs.
+    let window = crate::window_placement::test_window::TestWindow::new();
+    let hwnd = window.hwnd;
+    let ctx = egui::Context::default();
+    let router = app.menu_router(&ctx, Box::new(move || super::post_close_message(hwnd)));
+    router.route(muda::MenuEvent {
+        id: app.native_menu.quit_id.clone(),
+    });
+    assert!(
+        window.is_open(),
+        "closing happens in the window's own message loop"
+    );
+    window.pump_messages();
+    assert!(!window.is_open(), "WM_CLOSE closed the real window");
+    assert!(
+        app.menu_events.try_recv().is_err(),
+        "Quit never waits for a frame"
+    );
+
+    // What eframe runs when it receives WM_CLOSE, for Close and Quit alike: `on_exit`, which
+    // flushes the state file to disk and releases the project lock.
+    eframe::App::on_exit(&mut app, None);
+    let state: PersistedState = file.load().expect("state saved on disk");
+    assert_eq!(state.last_project_name.as_deref(), Some(name));
+    assert!(
+        !project_store::lock::was_unclean_shutdown(&path),
+        "a clean exit releases the project lock"
+    );
+    drop(app);
+
+    // Issue #50 review: Quit → relaunch restores the state — the same project reopens, with no
+    // Recover Project? prompt (it was a clean exit).
+    let app = launch_with(&file);
+    assert!(!app.geometry.recover_dialog_open, "clean exit: no recovery");
+    assert_eq!(app.open_project_name.as_deref(), Some(name));
+    assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #50: an idle window does not repaint on its own — the title is sent only when it
+/// changes — so a native-menu click must wake the UI itself. The router queues the click and
+/// requests a repaint; the next frame handles it. With a project open, the UI is also woken
+/// when the next 30-second autosave is due (TOR-08-EV9wIAO), so edits followed by inactivity
+/// are still autosaved.
+#[test]
+fn test_menu_clicks_wake_an_idle_window_and_are_handled_next_frame() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    let first = frame(&ctx, &mut app, vec![]);
+    let title_sent = |output: &egui::FullOutput| {
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Title(_)))
+    };
+    assert!(title_sent(&first), "the first frame sets the title");
+    let mut idle = first;
+    for _ in 0..5 {
+        idle = frame(&ctx, &mut app, vec![]);
+        assert!(!title_sent(&idle), "an unchanged title is not re-sent");
+    }
+    assert_eq!(
+        repaint_delay(&idle),
+        Duration::MAX,
+        "an idle window with no project schedules no repaint"
+    );
+    assert!(!ctx.has_requested_repaint());
+
+    // A click on About, delivered outside any frame as muda does.
+    let router = app.menu_router(&ctx, Box::new(|| panic!("only Quit closes")));
+    router.route(muda::MenuEvent {
+        id: app.native_menu.about_id.clone(),
+    });
+    assert!(ctx.has_requested_repaint(), "the click woke the UI");
+    assert!(
+        !app.show_about,
+        "handled in the next frame, not the menu handler"
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.show_about, "the woken frame handled the click");
+
+    // A project open: the next autosave is scheduled even with no input at all.
+    let dir = unique_dir("autosave-wake");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Wake Study");
+    let ctx = egui::Context::default();
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..5 {
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    let delay = repaint_delay(&output);
+    assert!(
+        delay <= project_store::autosave::AUTOSAVE_INTERVAL && delay > Duration::from_secs(20),
+        "woken for the next autosave, got {delay:?}"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #50 review: autosaving and scheduling the next autosave share one condition. With the
+/// Recover Project? dialog open — even with no recovery pending and a project open — neither
+/// runs, so no frame is scheduled for an autosave that would never happen (an overdue schedule
+/// would otherwise repaint nonstop).
+#[test]
+fn test_no_autosave_wakeups_while_the_recover_dialog_is_open() {
+    let dir = unique_dir("autosave-guard");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Guard Study");
+    app.geometry.recover_dialog_open = true;
+    assert!(app.pending_recovery.is_none());
+    assert!(!app.autosave_active());
+    // An autosave long overdue.
+    app.last_autosave = Instant::now() - Duration::from_secs(600);
+    let ctx = egui::Context::default();
+    // The dialog's own fade-in repaints for its first few frames; then nothing may.
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..12 {
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        repaint_delay(&output),
+        Duration::MAX,
+        "no wake-up scheduled while autosave is suspended"
+    );
+
+    // Dialog closed: autosave runs (overdue) and the next one is scheduled ~30 s out.
+    app.geometry.recover_dialog_open = false;
+    let output = frame(&ctx, &mut app, vec![]);
+    let delay = repaint_delay(&output);
+    assert!(
+        delay > Duration::from_secs(20) && delay <= project_store::autosave::AUTOSAVE_INTERVAL,
+        "{delay:?}"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #50 review: a project save that fails on the writer thread wakes the idle UI at once
+/// (an immediate repaint request, made from that thread with no other input), and the very next
+/// frame shows the failure on the project banner.
+#[test]
+fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
+    let dir = unique_dir("save-failure-wake");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Failing Study");
+    let ctx = egui::Context::default();
+    app.wake_on_write_failure(&ctx);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let immediate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let immediate = immediate.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay == Duration::ZERO {
+                immediate.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
+    std::fs::remove_dir_all(&dir).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
+    app.writer.flush();
+    assert!(
+        immediate.load(Ordering::SeqCst),
+        "the failure woke the UI from the writer thread"
+    );
+    assert!(app.project_banner.is_none(), "not shown until a frame runs");
+
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        app.project_banner.is_some(),
+        "the woken frame shows the failure"
+    );
+    drop(app);
 }
 
 /// TOR-01-i2wX5oD / TOR-08-DCa18VD (mechanism half): calls the real
@@ -2419,7 +2829,11 @@ fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     assert_eq!(RUN_ACCELERATOR, (None, Code::F5));
     assert_eq!(STOP_ACCELERATOR, (Some(Modifiers::SHIFT), Code::F5));
 
-    // Building the app builds its own menu under the same (non-re-entrant) lock.
+    // Building the app builds its own menu under the same (non-re-entrant) lock. The inspected
+    // menu is destroyed first, while the lock is still held — destroying it after the release
+    // interleaved its Win32 calls with another test's inspection (an intermittent failure).
+    drop(run_menu);
+    drop(native);
     drop(menu_lock);
     let (dir, _, _, mut app, ctx) = s04_app("s04-f5");
     let backend = StubBackend::new().with_keeps_running();
@@ -4064,6 +4478,7 @@ fn test_tor_04_pazj5rl_case_setup_solve_writes_force_coeffs_from_wizard_inputs()
     meshing::case_writer::write_case(
         &case_dir,
         &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+        meshing::case_writer::LengthUnit::Metre,
         &geometry::domain::DomainBox {
             upstream_chords: 2.0,
             downstream_chords: 4.0,

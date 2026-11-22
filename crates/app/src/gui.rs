@@ -22,9 +22,11 @@ use crate::screens::run_monitoring::{
     RunMonitoring, RunMonitoringEvent, ScreenState as RunScreenState,
 };
 use crate::single_instance;
+use crate::state_file::{StateFile, StateSaver};
 use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::ErrorBanner;
+use crate::window_placement;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -49,32 +51,112 @@ const STOP_MENU_TEXT: &str = "Stop";
 const RUN_ACCELERATOR: (Option<Modifiers>, Code) = (None, Code::F5);
 const STOP_ACCELERATOR: (Option<Modifiers>, Code) = (Some(Modifiers::SHIFT), Code::F5);
 
+/// TOR-01-pjmjYL8: File > Quit.
+const QUIT_MENU_TEXT: &str = "Quit";
+
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
-/// `update()` routes via `muda::MenuEvent`.
+/// `MenuRouter` routes.
 struct NativeMenu {
-    menu: Menu,
+    /// Destroyed only in `Drop`, under the test lock (see `lock_native_menus`).
+    menu: std::mem::ManuallyDrop<Menu>,
     about_id: muda::MenuId,
     open_project_id: muda::MenuId,
     export_report_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
+    quit_id: muda::MenuId,
+}
+
+impl Drop for NativeMenu {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        let _guard = lock_native_menus();
+        // SAFETY: `menu` is dropped exactly once, here, and never used afterwards.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.menu) };
+    }
 }
 
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
 /// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Undo are
 /// OS-handled and never need routing.
 fn build_native_menu() -> NativeMenu {
-    // Unit tests build and inspect native menus on parallel threads; the Win32 menu calls
-    // behind `muda` are not safe to interleave, so tests serialize every build and every
-    // inspection on one lock (see `tests::native_menu`).
+    // Unit tests build, inspect, and destroy native menus on parallel threads; the Win32 menu
+    // calls behind `muda` are not safe to interleave, so tests serialize every one of them on
+    // one lock.
     #[cfg(test)]
-    let _guard = NATIVE_MENU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = lock_native_menus();
     build_native_menu_unlocked()
 }
 
-/// Serializes native-menu construction and inspection in unit tests.
+/// Serializes native-menu construction, inspection, and destruction in unit tests.
 #[cfg(test)]
-pub(crate) static NATIVE_MENU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static NATIVE_MENU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// `true` while this thread holds `NATIVE_MENU_LOCK`, so a menu dropped inside a test's
+    /// own locked section does not deadlock re-taking it.
+    static HOLDS_NATIVE_MENU_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds `NATIVE_MENU_LOCK` for this thread until dropped.
+#[cfg(test)]
+pub(crate) struct NativeMenuLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for NativeMenuLock {
+    fn drop(&mut self) {
+        HOLDS_NATIVE_MENU_LOCK.with(|h| h.set(false));
+    }
+}
+
+/// Takes `NATIVE_MENU_LOCK` unless this thread already holds it (then `None`: the outer holder
+/// still covers this call).
+#[cfg(test)]
+pub(crate) fn lock_native_menus() -> Option<NativeMenuLock> {
+    if HOLDS_NATIVE_MENU_LOCK.with(|h| h.get()) {
+        return None;
+    }
+    let guard = NATIVE_MENU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    HOLDS_NATIVE_MENU_LOCK.with(|h| h.set(true));
+    Some(NativeMenuLock { _guard: guard })
+}
+
+/// Issue #50: routes each native-menu click the moment the window's menu handler receives it.
+/// `muda` handles menu clicks itself, outside `winit`, so a click alone never wakes the event
+/// loop: without this, a click waits unread until something else repaints the window.
+///
+/// Quit (TOR-01-pjmjYL8) posts WM_CLOSE straight to the window — exactly what File > Close
+/// sends — so it takes the same clean exit (eframe's `save()`, then `on_exit()`), needs no
+/// frame to run, and works even while the window is minimized, when eframe skips repaints.
+/// Every other item is queued for `ui_frame` and the UI is woken to handle it.
+struct MenuRouter {
+    quit_id: muda::MenuId,
+    events: std::sync::mpsc::Sender<muda::MenuEvent>,
+    wake: Box<dyn Fn() + Send + Sync>,
+    close_window: Box<dyn Fn() + Send + Sync>,
+}
+
+impl MenuRouter {
+    fn route(&self, event: muda::MenuEvent) {
+        if event.id == self.quit_id {
+            (self.close_window)();
+            return;
+        }
+        let _ = self.events.send(event);
+        (self.wake)();
+    }
+}
+
+/// Asks `hwnd` to close, as File > Close (muda's predefined Close Window) does. A minimized
+/// window is handled by the close hook every close goes through
+/// (`window_close::restore_minimized_on_close`, issue #66).
+#[cfg(windows)]
+fn post_close_message(hwnd: isize) {
+    crate::window_close::post_close(hwnd);
+}
 
 fn build_native_menu_unlocked() -> NativeMenu {
     let menu = Menu::new();
@@ -96,7 +178,11 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = file_menu.append(&export_report_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
     let _ = file_menu.append(&PredefinedMenuItem::close_window(Some("Close")));
-    let _ = file_menu.append(&PredefinedMenuItem::quit(Some("Quit")));
+    // Issue #50: not `PredefinedMenuItem::quit` — on Windows that only posts WM_QUIT, which
+    // winit's event loop ignores, so the app kept running. A plain item, routed by
+    // `handle_menu_event` to the same clean-exit path as File > Close.
+    let quit_item = MenuItem::new(QUIT_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&quit_item);
 
     let edit_menu = Submenu::new("Edit", true);
     let _ = edit_menu.append(&PredefinedMenuItem::undo(Some("Undo")));
@@ -138,12 +224,13 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = menu.append(&help_menu);
 
     NativeMenu {
-        menu,
+        menu: std::mem::ManuallyDrop::new(menu),
         about_id: about_item.id().clone(),
         open_project_id: open_project_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
+        quit_id: quit_item.id().clone(),
     }
 }
 
@@ -195,13 +282,13 @@ const WORKFLOW_TABS: [&str; 6] = [
     "History & Trust",
 ];
 
-/// Persisted across relaunches via `eframe`'s storage (TOR-01-vMMxqON): window size, position,
-/// maximized state, and the active workflow tab.
-#[derive(Serialize, Deserialize, Default, Clone)]
+/// Persisted across relaunches in the app's own crash-safe state file (`state_file`,
+/// TOR-01-vMMxqON): window size, position, maximized state, the active workflow tab, and the
+/// last project.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 struct PersistedState {
-    window_pos: Option<(f32, f32)>,
-    window_size: Option<(f32, f32)>,
-    maximized: bool,
+    /// The window's normal rectangle and maximized state, as Windows reports them.
+    window: Option<window_placement::Placement>,
     active_tab: usize,
     /// TOR-08-9pSr1Ek / TOR-08-YN7t1Kz: the project directory/name open at last exit —
     /// relaunch reopens it, or (if its lock file is still present) offers to recover it.
@@ -209,7 +296,8 @@ struct PersistedState {
     last_project_name: Option<String>,
 }
 
-const STORAGE_KEY: &str = "stokesfoam-window-state";
+/// The `eframe` app name.
+const APP_ID: &str = "stokesfoam";
 
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
@@ -260,15 +348,26 @@ struct StokesFoamApp {
     _instance_guard: Option<single_instance::InstanceGuard>,
     native_menu: NativeMenu,
     native_menu_attached: bool,
+    /// Issue #50: native-menu clicks `MenuRouter` queued for `ui_frame`, and the sending end
+    /// the router is given once the menu is attached to the real window.
+    menu_events: std::sync::mpsc::Receiver<muda::MenuEvent>,
+    menu_event_sender: std::sync::mpsc::Sender<muda::MenuEvent>,
+    /// The title last sent to the window — a title command is sent only when it changes, so an
+    /// idle window does not repaint every frame.
+    last_title: String,
     dock_state: DockState<String>,
-    /// TOR-01-vMMxqON: the window's live size/position/maximized state, read from
-    /// `egui`'s `ViewportInfo` each frame — `save()` persists these, not placeholders.
-    window_pos: Option<(f32, f32)>,
-    window_size: Option<(f32, f32)>,
-    maximized: bool,
-    /// Set once from `PersistedState` on startup; applied to the real viewport on the first
+    /// TOR-01-vMMxqON: the window's live placement, read from the real window each frame once
+    /// the saved one has been restored — `save()` persists this, not placeholders.
+    window: Option<window_placement::Placement>,
+    /// The real window, once it exists (the first frame); `None` in tests.
+    hwnd: Option<isize>,
+    /// Set once from `PersistedState` on startup; applied to the real window on the first
     /// frame, then cleared.
     pending_restore: Option<PersistedState>,
+    /// Saves the state to the state file (`None` in most tests: nothing is saved).
+    state_saver: Option<StateSaver>,
+    /// The state last handed to `state_saver` — nothing is re-saved until it changes.
+    last_saved_state: Option<PersistedState>,
     /// Makes the backend each solver run is driven through — the real WSL2 bridge; tests
     /// substitute the stub backend here and drive the very same screen code.
     solver_backend: SolverBackendFactory,
@@ -369,18 +468,50 @@ impl StokesFoamApp {
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
-        let persisted: PersistedState = cc
-            .storage
-            .and_then(|s| s.get_string(STORAGE_KEY))
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        Self::from_persisted(
-            persisted,
+        Self::from_state_file(
+            StateFile::in_app_data(),
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
         )
+    }
+
+    /// Everything `new` does with the state file: reads the state the previous run saved
+    /// (TOR-01-vMMxqON, TOR-08-9pSr1Ek), builds the app from it, and saves every later change
+    /// back to the same file. `None`: nothing is restored or saved.
+    fn from_state_file(
+        file: Option<StateFile>,
+        mode: Mode,
+        reduced_motion: bool,
+        instance_guard: Option<single_instance::InstanceGuard>,
+    ) -> Self {
+        let persisted: PersistedState = file.as_ref().and_then(|f| f.load()).unwrap_or_default();
+        let mut app = Self::from_persisted(persisted, mode, reduced_motion, instance_guard);
+        app.state_saver = file.and_then(|f| match StateSaver::new(f) {
+            Ok(saver) => Some(saver),
+            Err(err) => {
+                tracing::warn!("could not start the state saver ({err}); state will not be saved");
+                None
+            }
+        });
+        app
+    }
+
+    /// TOR-01-vMMxqON / TOR-08-9pSr1Ek: queues the state for saving whenever it changes — the
+    /// project just opened, the window just moved — so a crash a moment later still leaves it
+    /// recorded. The write itself happens off the UI thread.
+    fn save_state_if_changed(&mut self) {
+        let state = self.persisted_state();
+        if self.last_saved_state.as_ref() == Some(&state) {
+            return;
+        }
+        if let Some(saver) = &self.state_saver {
+            match serde_json::to_vec_pretty(&state) {
+                Ok(bytes) => saver.save(bytes),
+                Err(err) => tracing::warn!("could not encode the app state ({err})"),
+            }
+        }
+        self.last_saved_state = Some(state);
     }
 
     /// Builds the app exactly as a launch does from the state the previous run persisted —
@@ -409,6 +540,7 @@ impl StokesFoamApp {
         });
         let writer = BackgroundWriter::new()
             .expect("could not start the project writer thread (the OS refused a new thread)");
+        let (menu_event_sender, menu_events) = std::sync::mpsc::channel();
 
         let mut app = Self {
             mode,
@@ -439,11 +571,15 @@ impl StokesFoamApp {
             _instance_guard: instance_guard,
             native_menu: build_native_menu(),
             native_menu_attached: false,
+            menu_events,
+            menu_event_sender,
+            last_title: String::new(),
             dock_state: default_dock_layout(),
-            window_pos: persisted.window_pos,
-            window_size: persisted.window_size,
-            maximized: persisted.maximized,
+            window: persisted.window,
+            hwnd: None,
             pending_restore: None,
+            state_saver: None,
+            last_saved_state: Some(persisted.clone()),
             solver_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             mesh_backend: Box::new(|| Box::new(wsl2_bridge::Wsl2Bridge::new())),
             project_cores: crate::widgets::core_count::CoreCountField::detect(),
@@ -473,41 +609,52 @@ impl StokesFoamApp {
         app
     }
 
-    /// The state `save()` persists.
+    /// The state `save()` persists. TOR-08-9pSr1Ek: while the Recover Project? prompt is
+    /// waiting, the project awaiting recovery is recorded as the last project — so a second crash
+    /// before the user answers still leaves it to recover.
     fn persisted_state(&self) -> PersistedState {
+        let (last_project_dir, last_project_name) = match &self.pending_recovery {
+            Some((dir, name)) => (Some(dir.clone()), Some(name.clone())),
+            None => (
+                self.open_project_dir.clone(),
+                self.open_project_name.clone(),
+            ),
+        };
         PersistedState {
-            window_pos: self.window_pos,
-            window_size: self.window_size,
-            maximized: self.maximized,
+            window: self.window,
             active_tab: self.active_tab,
-            last_project_dir: self.open_project_dir.clone(),
-            last_project_name: self.open_project_name.clone(),
+            last_project_dir,
+            last_project_name,
         }
     }
 
-    /// TOR-01-vMMxqON: applies the persisted window size/position/maximized state to the real
-    /// viewport on the first frame — clamping the remembered position onto a visible display
-    /// if it would otherwise open off-screen.
-    fn apply_pending_restore(&mut self, ctx: &egui::Context) {
-        let Some(persisted) = self.pending_restore.take() else {
+    /// TOR-01-vMMxqON: on the first frame with a real window, restores the saved placement
+    /// (normal rectangle clamped onto a visible display, then maximized if it was), and from
+    /// then on records the window's live placement every frame. Nothing is recorded before
+    /// the restore, so the default creation rectangle can never overwrite the saved one.
+    fn sync_window_placement(&mut self) {
+        let Some(hwnd) = self.hwnd else {
             return;
         };
-        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
-        if let (Some(pos), Some(size)) = (persisted.window_pos, persisted.window_size) {
-            let clamped_pos = clamp_to_visible_display(pos, size, monitor_size);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped_pos.into()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+        if let Some(persisted) = self.pending_restore.take() {
+            if let Some(placement) = persisted.window {
+                // Never below the layout floor (UX Baseline): the same minimum the window has.
+                if !window_placement::apply(hwnd, placement, MIN_WINDOW_SIZE) {
+                    tracing::warn!("could not restore the window's last size and position");
+                }
+            }
         }
-        if persisted.maximized {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        if let Some(placement) = window_placement::read(hwnd) {
+            self.window = Some(placement);
         }
     }
 
-    /// Attaches the native menu bar to the real window HWND once it exists. `eframe`/`winit`
-    /// only exposes the handle after the window is created, so this runs on the first frame
-    /// rather than in `new()`.
+    /// Attaches the native menu bar to the real window HWND once it exists, and from then on
+    /// routes its clicks through `MenuRouter` (issue #50). `eframe`/`winit` only exposes the
+    /// handle after the window is created, so this runs on the first frame rather than in
+    /// `new()` — and no menu click is possible before it.
     #[cfg(windows)]
-    fn attach_native_menu_if_needed(&mut self, frame: &eframe::Frame) {
+    fn attach_native_menu_if_needed(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.native_menu_attached {
             return;
         }
@@ -517,13 +664,51 @@ impl StokesFoamApp {
                 let hwnd: isize = win32.hwnd.into();
                 let _ = self.native_menu.menu.init_for_hwnd(hwnd);
                 self.native_menu_attached = true;
+                self.hwnd = Some(hwnd);
+                // Issue #70 / TOR-01-4yTl4vG: the menu bar just took its height out of the client
+                // area — restore the 1024 x 768 minimum, and enforce it (menu bar included) on
+                // every user resize from now on.
+                crate::window_min_size::enforce_min_client(hwnd, MIN_WINDOW_SIZE);
+                crate::window_min_size::grow_to_min_client(hwnd, MIN_WINDOW_SIZE);
+                // Issue #66: taskbar Close / Alt+F4 / any WM_CLOSE works while minimized.
+                crate::window_close::restore_minimized_on_close(hwnd);
+                let router = self.menu_router(ctx, Box::new(move || post_close_message(hwnd)));
+                muda::MenuEvent::set_event_handler(Some(move |event| router.route(event)));
+                self.wake_on_write_failure(ctx);
             }
         }
     }
 
     #[cfg(not(windows))]
-    fn attach_native_menu_if_needed(&mut self, _frame: &eframe::Frame) {
-        self.native_menu_attached = true;
+    fn attach_native_menu_if_needed(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+        if !self.native_menu_attached {
+            self.native_menu_attached = true;
+            self.wake_on_write_failure(ctx);
+        }
+    }
+
+    /// A failed project save or autosave wakes the UI at once, so its banner
+    /// (`report_write_failures`) shows without waiting for other input — an idle window no
+    /// longer repaints on its own (issue #50).
+    fn wake_on_write_failure(&self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.writer.on_failure(move || ctx.request_repaint());
+    }
+
+    /// The router for this app's native menu: queues clicks for `ui_frame` and wakes `ctx`;
+    /// Quit runs `close_window`.
+    fn menu_router(
+        &self,
+        ctx: &egui::Context,
+        close_window: Box<dyn Fn() + Send + Sync>,
+    ) -> MenuRouter {
+        let ctx = ctx.clone();
+        MenuRouter {
+            quit_id: self.native_menu.quit_id.clone(),
+            events: self.menu_event_sender.clone(),
+            wake: Box::new(move || ctx.request_repaint()),
+            close_window,
+        }
     }
 
     fn screens(&self) -> Screens<'_> {
@@ -797,7 +982,7 @@ impl StokesFoamApp {
     /// with an empty one). Only a snapshot is taken here; serializing and writing happen on
     /// the writer thread, so the frame never waits on the disk.
     fn maybe_autosave_at(&mut self, now: Instant) {
-        if self.pending_recovery.is_some() || self.geometry.recover_dialog_open {
+        if !self.autosave_active() {
             return;
         }
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
@@ -814,6 +999,28 @@ impl StokesFoamApp {
         self.writer
             .write_recovery_segment(dir, name, state, self.recovery_generation);
         self.recovery_generation = self.recovery_generation.next();
+    }
+
+    /// The one condition both autosaving and scheduling the next autosave use: a project is open
+    /// and no Recover Project? decision is pending. Were the two to differ, a frame could be
+    /// scheduled for an autosave that never runs — and, overdue forever, repaint nonstop.
+    fn autosave_active(&self) -> bool {
+        self.open_project_dir.is_some()
+            && self.open_project_name.is_some()
+            && self.pending_recovery.is_none()
+            && !self.geometry.recover_dialog_open
+    }
+
+    /// TOR-08-EV9wIAO / TOR-08-jXiRL4l: with a project open, wakes the UI when the next autosave
+    /// is due. Autosave runs inside a frame, and an idle window no longer repaints on its own
+    /// (issue #50) — without this, edits followed by inactivity would never be autosaved.
+    fn schedule_next_autosave(&self, ctx: &egui::Context) {
+        if !self.autosave_active() {
+            return;
+        }
+        let due =
+            project_store::autosave::AUTOSAVE_INTERVAL.saturating_sub(self.last_autosave.elapsed());
+        ctx.request_repaint_after(due);
     }
 
     /// Surfaces failed background writes: logged (no paths) and shown on the project banner.
@@ -868,36 +1075,20 @@ impl StokesFoamApp {
         ctx: &egui::Context,
         wgpu_render_state: Option<&egui_wgpu::RenderState>,
     ) {
-        self.apply_pending_restore(ctx);
+        // TOR-01-vMMxqON: restore the saved window placement, then track the live one.
+        self.sync_window_placement();
 
-        // TOR-01-vMMxqON: track the window's live size/position/maximized state every frame
-        // so `save()` has real values to persist.
-        ctx.input(|i| {
-            let viewport = i.viewport();
-            if let Some(outer_rect) = viewport.outer_rect {
-                self.window_pos = Some((outer_rect.min.x, outer_rect.min.y));
-                self.window_size = Some((outer_rect.width(), outer_rect.height()));
-            }
-            if let Some(maximized) = viewport.maximized {
-                self.maximized = maximized;
-            }
-        });
-
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+        // Issue #50: only when the title changes — a viewport command requests a repaint, so
+        // sending it every frame kept an idle window repainting (and burning CPU) forever.
+        let title = self.window_title();
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
 
         let modal_open = self.any_modal_open();
-        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-            if event.id == self.native_menu.about_id {
-                self.show_about = true;
-            } else if event.id == self.native_menu.open_project_id && !modal_open {
-                self.open_existing_project();
-            } else if event.id == self.native_menu.export_report_id && !modal_open {
-                self.export_report_command();
-            } else if event.id == self.native_menu.run_id && !modal_open {
-                self.run_command();
-            } else if event.id == self.native_menu.stop_id && !modal_open {
-                self.stop_command();
-            }
+        while let Ok(event) = self.menu_events.try_recv() {
+            self.handle_menu_event(&event.id, modal_open);
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
@@ -936,6 +1127,7 @@ impl StokesFoamApp {
 
         self.report_write_failures();
         self.maybe_autosave_at(Instant::now());
+        self.schedule_next_autosave(ctx);
 
         // TOR-04-alxx3vv / TOR-04-TOXhzlQ: the active run is polled every frame whichever tab
         // is showing, so its plot, history record, and convergence never wait on S-04 being
@@ -965,7 +1157,9 @@ impl StokesFoamApp {
                             ui.add_enabled(false, egui::Label::new(*tab));
                             continue;
                         }
-                        if ui.add(egui::SelectableLabel::new(selected, *tab)).clicked() {
+                        if crate::widgets::selectable::selectable_label(ui, selected, *tab)
+                            .clicked()
+                        {
                             self.active_tab = i;
                         }
                     }
@@ -1111,6 +1305,10 @@ impl StokesFoamApp {
                     }
                 });
         }
+
+        // Last, so everything this frame changed (a project opened or recovered, the window
+        // moved) is what gets saved.
+        self.save_state_if_changed();
     }
 }
 
@@ -1207,24 +1405,6 @@ fn window_title_for_tab(tab: usize) -> String {
     format!("StokesFOAM — {}", page_heading_for_tab(tab))
 }
 
-/// TOR-01-vMMxqON: clamps a remembered window position back onto a visible display, given the
-/// window's size and the primary monitor's size (egui/eframe 0.28 exposes only the current
-/// monitor's size via `ViewportInfo::monitor_size`, not full multi-monitor enumeration — this
-/// clamps against that one monitor, anchored at the origin). A `None` monitor size (unknown,
-/// e.g. no window created yet) passes the position through unchanged.
-fn clamp_to_visible_display(
-    pos: (f32, f32),
-    size: (f32, f32),
-    monitor_size: Option<egui::Vec2>,
-) -> (f32, f32) {
-    let Some(monitor_size) = monitor_size else {
-        return pos;
-    };
-    let max_x = (monitor_size.x - size.0).max(0.0);
-    let max_y = (monitor_size.y - size.1).max(0.0);
-    (pos.0.clamp(0.0, max_x), pos.1.clamp(0.0, max_y))
-}
-
 /// TOR-01-xluKxx4: when reduced motion is on, zero out `egui`'s animation time so no transition
 /// plays longer than one frame — the exact mutation `update()` applies every frame, and what
 /// this crate's test calls directly instead of duplicating.
@@ -1278,26 +1458,22 @@ impl eframe::App for StokesFoamApp {
         self.history_trust.convergence.filter_modal_input(raw_input);
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // TOR-01-vMMxqON: persist the live values `update()` tracked from the real viewport
-        // each frame — not placeholders.
-        if let Ok(json) = serde_json::to_string(&self.persisted_state()) {
-            storage.set_string(STORAGE_KEY, json);
-        }
-    }
-
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
-    /// every queued save is finished first, then the lock file is removed: exactly what lets
-    /// the *next* launch tell a clean exit apart from an unclean one.
+    /// every queued save (project and app state) is finished first, then the lock file is
+    /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         self.writer.flush();
+        self.save_state_if_changed();
+        if let Some(saver) = &mut self.state_saver {
+            saver.flush();
+        }
         if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
             project_store::lock::release_lock(&project_file_path(dir, name));
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.attach_native_menu_if_needed(frame);
+        self.attach_native_menu_if_needed(ctx, frame);
         let wgpu_render_state = frame.wgpu_render_state().cloned();
         self.ui_frame(ctx, wgpu_render_state.as_ref());
     }
@@ -1715,6 +1891,8 @@ impl StokesFoamApp {
         // TOR-02-LHT4CV6: the material point set on the Geometry Workspace (S-01) is what the
         // Mesh Workspace (S-02) checks before meshing.
         self.mesh.material_point = self.geometry.material_point;
+        // Issue #38: the unit those lengths are in, so the case is written in metres.
+        self.mesh.length_unit = self.geometry.length_units().map(Into::into);
         let backend = (self.mesh_backend)();
         let case_rewritten =
             self.mesh
@@ -1921,6 +2099,34 @@ impl StokesFoamApp {
         };
         self.open_project_file(&path);
     }
+
+    /// Handles one click on a custom native-menu item that `MenuRouter` queued (Quit never is:
+    /// the router closes the window itself). While a modal dialog is open, only About acts.
+    fn handle_menu_event(&mut self, id: &muda::MenuId, modal_open: bool) {
+        if *id == self.native_menu.about_id {
+            self.show_about = true;
+        } else if *id == self.native_menu.open_project_id && !modal_open {
+            self.open_existing_project();
+        } else if *id == self.native_menu.export_report_id && !modal_open {
+            self.export_report_command();
+        } else if *id == self.native_menu.run_id && !modal_open {
+            self.run_command();
+        } else if *id == self.native_menu.stop_id && !modal_open {
+            self.stop_command();
+        }
+    }
+}
+
+/// The main window's options. TOR-01-vMMxqON: the window state is restored by
+/// `sync_window_placement` from `PersistedState` alone (with off-screen clamping); eframe is
+/// built without its `persistence` feature, so it never saves or restores anything itself.
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
+            .with_title("StokesFOAM"),
+        ..Default::default()
+    }
 }
 
 pub fn run() {
@@ -1932,15 +2138,9 @@ pub fn run() {
         return;
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
-            .with_title("StokesFOAM"),
-        ..Default::default()
-    };
     let _ = eframe::run_native(
-        "stokesfoam",
-        options,
+        APP_ID,
+        native_options(),
         Box::new(move |cc| {
             let egui_ctx = cc.egui_ctx.clone();
             single_instance::spawn_focus_listener(&mut instance_guard, move || {

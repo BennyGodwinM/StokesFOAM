@@ -37,6 +37,7 @@ delete run).
 | S-04 | Run & Monitoring | wireframes/S-04-run-monitoring.html | Start, watch, and control a solver run as a process independent of the GUI; review past and headless runs | Workflow bar "Run & Monitor" tab; "Solve" button on S-03 | "Run" button; "Stop" button; core-count select; Run History table row click | Live residual plot, run status, Run History table (incl. headless runs) | loading, empty, error, populated | S1.9, S1.10, S6.5 |
 | S-05 | Post-Processing | wireframes/S-05-post-processing.html | Inspect a finished run's fields and export a short report | Workflow bar "Post-Processing" tab; auto-opens when a run converges | "Add Cut Plane" button; point-pick in viewport; "Export Report…" button | Field value readout at a point, cut-plane view, report preview | loading, empty, error, populated | S1.11, S1.12 |
 | S-06 | History & Trust | wireframes/S-06-history-trust.html | Audit and roll back the change history, run a mesh-convergence/GCI study, and view a run's credibility record | Workflow bar "History & Trust" tab | "Suppress this change" button (per row); "New Convergence Study…" button; "View Credibility Record" button; "Attach to Report" button | Change-history table (old/new value, timestamp), dependency-conflict notice, GCI study results, credibility-record checklist | loading, empty, error, populated | S4.1, S4.2, S4.3, S4.4, S4.5, S4.6, S5.1, S5.2, S5.3, S5.4, S5.5 |
+| S-07 | Settings > OpenFOAM | — (no wireframe yet) | Choose the WSL2 distribution and the OpenFOAM installation (OpenFOAM v2406 or OpenFOAM 11) that meshing, runs, convergence studies and headless runs use | File > Settings…; "Open Settings" action on any error that names Settings > OpenFOAM | Installation choice (radio per installation); "Browse…" button (native folder dialog); "Refresh" button; "Save" button | WSL2 distributions, each with its detected OpenFOAM installations (version and Linux path), the chosen installation | loading, empty, error, populated | S1.6, S1.9, S6.1 |
 | S-APP | Application menu | — | Standard Windows application menu bar | Always visible | File, Edit, View, Help menus, each with standard roles and Windows accelerators; Help > About | — | n/a — not data-bearing | (all scenarios) |
 | S-WIN | Window | — | Main window chrome: size, position, docking layout, title | App launch / relaunch | Window resize, dock-panel drag | Remembered size/position/maximized state, docking layout, title with unsaved marker | n/a — not data-bearing | (all scenarios) |
 
@@ -77,6 +78,12 @@ delete run).
 - **empty:** "No changes recorded yet for this case." / informational text only
 - **error:** "Could not load the change history: the history log could not be read. Open the project folder to check for a lock file." / "Retry" button
 - **populated:** Change-history table with "Suppress this change" per row (dependency conflicts shown inline before confirming); GCI study setup/results; credibility-record checklist with any missing item marked "Not Done"
+
+### S-07 Settings > OpenFOAM
+- **loading:** "Looking for WSL2 distributions and OpenFOAM installations…" progress indicator
+- **empty:** "No WSL2 distribution was found. Install a WSL2 distribution such as Ubuntu and OpenFOAM in it, then choose Refresh." — or, per distribution, "No OpenFOAM installation was found in WSL2 distribution 'Ubuntu'. Install OpenFOAM v2406 or OpenFOAM 11 in it, then choose Refresh." / "Refresh" button
+- **error:** "The chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 is missing. Choose another installation." (the saved choice no longer exists; nothing is chosen in its place) — or, after "Browse…", "That folder is not an OpenFOAM installation: it has no etc/bashrc. Choose the folder that contains etc/bashrc." / "That folder is not inside a WSL2 distribution. Choose a folder under \\wsl.localhost\<distribution>\." / installation choice and "Browse…" button
+- **populated:** Each WSL2 distribution with its OpenFOAM installations (version and Linux path), the chosen one marked; "Browse…", "Refresh" and "Save" buttons
 
 ## Flows
 

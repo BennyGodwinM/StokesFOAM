@@ -8,7 +8,7 @@ use crate::widgets::error_banner::ErrorBanner;
 use geometry::domain::{DomainBox, MaterialPointProblem, RefinementBox};
 use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
-use meshing::case_writer::MeshSettings;
+use meshing::case_writer::{LengthUnit, MeshSettings};
 use meshing::layer_coverage::LayerCoverage;
 use meshing::poly_topology::{CellHighlight, PolyTopology};
 use meshing::quality_parser::QualityCheck;
@@ -138,6 +138,12 @@ pub struct MeshWorkspace {
     /// the Geometry Workspace (S-01); defaults to the origin, which is almost never a correct
     /// placement for real geometry, so a real project is expected to set this explicitly.
     pub material_point: [f32; 3],
+    /// Issue #38 / TOR-01-SSU1p1F: the project's length unit — the unit the geometry, the
+    /// refinement boxes, and the material point are in. The case is written in metres from it,
+    /// and the SI mesh read back (failed-cell highlight, Suggested Fix) is converted back to it.
+    /// Set from the project (`gui.rs`, `project_state.rs`); `None` (no project) blocks meshing
+    /// with a named next step — never a default unit.
+    pub length_unit: Option<LengthUnit>,
     /// TOR-02-beIdTso: the project's parallel core count — defaults to physical cores minus
     /// one, and is the same project value Run & Monitoring uses (TOR-04-RGQuJRC; `gui.rs`
     /// keeps the two screens' fields in step).
@@ -187,6 +193,7 @@ impl Default for MeshWorkspace {
             log_problem: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             material_point: [0.0, 0.0, 0.0],
+            length_unit: None,
             cores: CoreCountField::detect(),
             yplus_freestream_speed: String::new(),
             yplus_reference_length: String::new(),
@@ -222,6 +229,17 @@ impl MeshWorkspace {
             self.state = ScreenState::Error;
             return false;
         }
+        let Some(unit) = self.length_unit else {
+            self.error = Some(ErrorBanner::new(
+                "Cannot mesh: the project has no length unit, so the case could not be written \
+                 in metres.",
+                "Create a project with \"New Project\" on the Geometry Workspace (S-01) to choose \
+                 its unit, then click Mesh.",
+                "OK",
+            ));
+            self.state = ScreenState::Error;
+            return false;
+        };
         let Some(num_cores) = self.cores.value else {
             self.error = Some(ErrorBanner::new(
                 "Cannot mesh: the project has no core count.",
@@ -235,6 +253,7 @@ impl MeshWorkspace {
         if let Err(e) = meshing::case_writer::write_case(
             &self.case_dir,
             mesh,
+            unit,
             domain,
             refinement_boxes,
             patches,
@@ -371,7 +390,15 @@ impl MeshWorkspace {
         if let Some(t) = &self.topology {
             return Ok(Arc::clone(t));
         }
-        let t = Arc::new(PolyTopology::load(&self.case_dir)?);
+        // Issue #38: the mesh is in metres; the geometry it is drawn over and compared with is
+        // in the project's unit.
+        let unit = self.length_unit.ok_or_else(|| {
+            "the project's length unit is not known (no project is open)".to_string()
+        })?;
+        // Issue #38 review: a mm/inch case meshed before the SI fix is in the geometry's unit;
+        // converting it again would put every cell 1000× (or 39.37×) off — refuse instead.
+        meshing::case_writer::check_case_lengths_are_si(&self.case_dir, unit)?;
+        let t = Arc::new(PolyTopology::load(&self.case_dir)?.into_unit(unit));
         self.topology = Some(Arc::clone(&t));
         Ok(t)
     }
@@ -878,7 +905,9 @@ impl MeshWorkspace {
                 ui.end_row();
                 for (i, check) in checks.iter().enumerate() {
                     let selected = self.highlighted_check == Some(i);
-                    if ui.selectable_label(selected, &check.name).clicked() {
+                    if crate::widgets::selectable::selectable_label(ui, selected, &check.name)
+                        .clicked()
+                    {
                         action.row_clicked = Some(i);
                     }
                     // TOR-02-O3QQncJ: the measured value exactly as checkMesh printed it.
@@ -1199,9 +1228,11 @@ mod tests {
         ))
     }
 
+    /// A metre project's workspace (the fixtures' geometry is in metres).
     fn workspace() -> MeshWorkspace {
         MeshWorkspace {
             case_dir: unique_case_dir(),
+            length_unit: Some(LengthUnit::Metre),
             ..MeshWorkspace::default()
         }
     }
@@ -1355,6 +1386,7 @@ mod tests {
         let dir = unique_case_dir();
         let mut ws = MeshWorkspace {
             case_dir: dir.clone(),
+            length_unit: Some(LengthUnit::Metre),
             ..MeshWorkspace::default()
         };
         let now = Instant::now();
@@ -1738,6 +1770,195 @@ mod tests {
         assert!(
             text_list(&after).contains(&"Highlighting 2 failed cells in the viewport.".to_string())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #38 / TOR-02-Yo3vqyT: in a millimetre project the case (and so the mesh) is in
+    /// metres, but the geometry it is drawn over stays in millimetres — the highlighted cells
+    /// 3-4 (x in [3, 5] m in the SI mesh) are drawn at x in [3000, 5000] mm, on the geometry.
+    #[test]
+    fn test_issue_38_millimetre_project_highlight_is_drawn_in_millimetres() {
+        let mut ws = MeshWorkspace {
+            length_unit: Some(LengthUnit::Millimetre),
+            ..workspace()
+        };
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(&test_mesh(), &unit_domain(), &[], &named_patches(), || {
+            Box::new(failing_checkmesh_backend())
+        });
+        wait_for_run(&mut ws);
+        let skewness = ws
+            .checks()
+            .iter()
+            .position(|c| c.name.to_lowercase().contains("skew"))
+            .expect("a skewness check");
+        assert_eq!(ws.toggle_highlighted_check(skewness), vec![3, 4]);
+        let highlight = ws.highlight.clone().expect("cells highlighted");
+        assert!(!highlight.mesh.vertices.is_empty());
+        for v in &highlight.mesh.vertices {
+            assert!(
+                (3000.0..=5000.0).contains(&v[0]),
+                "vertex {v:?} is not in millimetres"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #38: with no project unit the case cannot be written in metres, so meshing is
+    /// blocked with the problem and the next step named — never a default unit — and no mesher
+    /// process starts.
+    #[test]
+    fn test_issue_38_begin_mesh_without_a_project_unit_is_blocked() {
+        let mut ws = MeshWorkspace {
+            length_unit: None,
+            ..workspace()
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let started_clone = started.clone();
+        let rewritten = ws.begin_mesh(&test_mesh(), &unit_domain(), &[], &named_patches(), {
+            move || {
+                started_clone.store(true, Ordering::Relaxed);
+                Box::new(StubBackend::new())
+            }
+        });
+        assert!(!rewritten, "no case file is written");
+        assert_eq!(ws.state, ScreenState::Error);
+        assert_eq!(
+            ws.error.as_ref().unwrap().display_text(),
+            "Cannot mesh: the project has no length unit, so the case could not be written in \
+             metres. Create a project with \"New Project\" on the Geometry Workspace (S-01) to \
+             choose its unit, then click Mesh."
+        );
+        assert!(!started.load(Ordering::Relaxed));
+        assert!(!ws.case_dir.join("system/blockMeshDict").exists());
+    }
+
+    /// TOR-02-yyvFKQN / issue #38: clicking Mesh in a millimetre project writes the case
+    /// blockMesh and snappyHexMesh run on in metres — the 1 mm geometry edge is 0.001 in the
+    /// STL and the background block — and stamps it as SI.
+    #[test]
+    fn test_tor_02_yyvfkqn_millimetre_project_mesh_case_is_written_in_metres() {
+        let mut ws = MeshWorkspace {
+            length_unit: Some(LengthUnit::Millimetre),
+            material_point: [-0.5, 0.5, 0.0],
+            ..workspace()
+        };
+        let dir = ws.case_dir.clone();
+        assert!(
+            ws.begin_mesh(&test_mesh(), &unit_domain(), &[], &named_patches(), || {
+                Box::new(StubBackend::new())
+            })
+        );
+        wait_for_run(&mut ws);
+        let stl = std::fs::read_to_string(dir.join("constant/triSurface/geometry.stl")).unwrap();
+        assert!(stl.contains("    vertex 0.001 0 0\n"), "{stl}");
+        let block = std::fs::read_to_string(dir.join("system/blockMeshDict")).unwrap();
+        assert!(
+            block.contains(meshing::case_writer::SI_LENGTHS_MARKER),
+            "{block}"
+        );
+        // 1 mm chord, 1 chord upstream/downstream: x from -1 mm to 2 mm.
+        assert!(block.contains("    (-0.001 -0.001 -0.001)\n"), "{block}");
+        assert!(block.contains("    (0.002 "), "{block}");
+        let snappy = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
+        assert!(
+            snappy.contains("    locationInMesh (-0.0005 0.0005 0);\n"),
+            "{snappy}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #38 review: a millimetre case meshed before the SI fix has its mesh in mm.
+    /// Reopened without re-meshing, its failed cells are not converted a second time (1000×
+    /// off): the highlight is refused, naming the problem and the next step. The same old case
+    /// in a metre project was already SI and still highlights.
+    #[test]
+    fn test_issue_38_pre_si_millimetre_case_refuses_highlight_and_asks_for_remesh() {
+        let mut ws = MeshWorkspace {
+            length_unit: Some(LengthUnit::Millimetre),
+            ..workspace()
+        };
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(&test_mesh(), &unit_domain(), &[], &named_patches(), || {
+            Box::new(failing_checkmesh_backend())
+        });
+        wait_for_run(&mut ws);
+        // The case as the pre-#38 writer left it: no SI stamp in blockMeshDict.
+        let block_path = dir.join("system/blockMeshDict");
+        let old = std::fs::read_to_string(&block_path)
+            .unwrap()
+            .replace(meshing::case_writer::SI_LENGTHS_MARKER, "");
+        std::fs::write(&block_path, old).unwrap();
+        let skewness = ws
+            .checks()
+            .iter()
+            .position(|c| c.name.to_lowercase().contains("skew"))
+            .expect("a skewness check");
+
+        // Reopened project (ProjectState::apply): same case and outcome, no cached topology.
+        let reopened = |unit| MeshWorkspace {
+            case_dir: dir.clone(),
+            length_unit: Some(unit),
+            last_outcome: ws.last_outcome.clone(),
+            ..MeshWorkspace::default()
+        };
+        let mut mm = reopened(LengthUnit::Millimetre);
+        assert_eq!(mm.toggle_highlighted_check(skewness), Vec::<usize>::new());
+        assert!(mm.highlight.is_none());
+        assert_eq!(
+            mm.highlight_problem.as_deref(),
+            Some(
+                "The mesh could not be read to highlight its cells: this mesh was written \
+                 before StokesFOAM converted lengths to metres, so it is not in the same units \
+                 as the geometry. Re-mesh, then try again."
+            )
+        );
+
+        let mut m = reopened(LengthUnit::Metre);
+        assert_eq!(m.toggle_highlighted_check(skewness), vec![3, 4]);
+        assert!(m.highlight_problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-02-tJ0k0k0 / issue #38 review: in a millimetre project Suggested Fix reads the SI
+    /// mesh back in millimetres, so the failing cells still sit at the geometry's sharp
+    /// features and the remedy is offered — the same result as the metre-project test below.
+    #[test]
+    fn test_tor_02_tj0k0k0_millimetre_project_suggested_fix_reads_mesh_back_in_millimetres() {
+        let ctx = egui::Context::default();
+        let mut ws = MeshWorkspace {
+            length_unit: Some(LengthUnit::Millimetre),
+            material_point: [-500.0, 500.0, 500.0],
+            ..workspace()
+        };
+        let dir = ws.case_dir.clone();
+        // A 1000 mm cube at [400, 1400] mm on each axis. The fixture's failing cells are
+        // [0, 2] m along x — [0, 2000] mm once read back in millimetres, beside the cube's edges
+        // (within one cell size). Read back unconverted they would sit at [0, 2] "mm", ~690 mm
+        // from any edge, and no remedy would be offered — so this test fails without the
+        // conversion.
+        let mut cube = unit_cube_mesh();
+        for v in &mut cube.vertices {
+            *v = v.map(|c| c * 1000.0 + 400.0);
+        }
+        let domain = DomainBox {
+            upstream_chords: 2.0,
+            downstream_chords: 2.0,
+        };
+        ws.begin_mesh(&cube, &domain, &[], &named_patches(), || {
+            Box::new(failing_checkmesh_backend())
+        });
+        wait_for_run(&mut ws);
+        assert_eq!(ws.state, ScreenState::Populated);
+        assert!(ws.suggested_fix.is_some(), "a remedy is computed");
+
+        let now = Instant::now();
+        screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        let (output, _) = screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        let texts = text_list(&output);
+        let remedy = "Non-orthogonal cells are at a sharp feature: add a refinement level at \
+                      sharp features (level 0 → 1).";
+        assert!(texts.contains(&remedy.to_string()), "{texts:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
