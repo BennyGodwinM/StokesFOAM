@@ -11,12 +11,17 @@
 //! A window minimized from the maximized state is recorded as maximized (Windows'
 //! `WPF_RESTORETOMAXIMIZED`), so it comes back maximized.
 //!
-//! Units: the rectangle is in physical pixels, as Windows stores placements. Restored onto a
-//! display with a different scale factor than the one it was saved on, the window keeps its
-//! pixel size (so it looks larger or smaller by the ratio of the two scales); position and
-//! maximized state are unaffected, and the rectangle is still clamped onto the display.
+//! Mixed DPI (issue #65): the rectangle is in physical pixels, as Windows stores placements, so
+//! the DPI the window had when it was saved is recorded with it. Restored onto a display with a
+//! different scale factor (another monitor, or the same monitor's scaling changed), the size is
+//! converted to that display's DPI — the window opens at the same size *as the user sees it* —
+//! keeping its top-left corner, then clamped onto the display. If moving the window onto that
+//! display makes it rescale itself (WM_DPICHANGED), the intended rectangle is put back.
 
 use serde::{Deserialize, Serialize};
+
+/// The DPI Windows calls 100% scale.
+pub const BASE_DPI: u32 = 96;
 
 /// The window's placement as Windows reports it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +31,23 @@ pub struct Placement {
     /// `SetWindowPlacement` takes).
     pub normal: [i32; 4],
     pub maximized: bool,
+    /// The window's DPI when the placement was read (96 = 100% scale). 0 = unknown (state saved
+    /// before issue #65): restored without conversion.
+    #[serde(default)]
+    pub dpi: u32,
+}
+
+/// Converts `rect`'s size from `from_dpi` to `to_dpi`, keeping its top-left corner — the same
+/// size as the user sees it on a display with another scale factor. Unknown (0) or equal DPIs
+/// leave it unchanged.
+pub fn scale_for_dpi(rect: [i32; 4], from_dpi: u32, to_dpi: u32) -> [i32; 4] {
+    if from_dpi == 0 || to_dpi == 0 || from_dpi == to_dpi {
+        return rect;
+    }
+    let scale = |len: i32| (len as f64 * to_dpi as f64 / from_dpi as f64).round() as i32;
+    let width = scale(rect[2] - rect[0]);
+    let height = scale(rect[3] - rect[1]);
+    [rect[0], rect[1], rect[0] + width, rect[1] + height]
 }
 
 /// Moves `rect` (left, top, right, bottom) so it lies inside `area`, shrinking it only when it
@@ -53,24 +75,34 @@ pub fn read(hwnd: isize) -> Option<Placement> {
     }
 }
 
-/// Restores `placement` onto the window — first clamped onto the work area of the display
-/// nearest to it, so a rectangle remembered from a display that is gone or rearranged opens
-/// fully visible. Returns `false` if Windows refused.
-pub fn apply(hwnd: isize, placement: Placement) -> bool {
+/// Grows `rect` (keeping its top-left corner) so it is at least `min_size` (width, height).
+pub fn grow_to(rect: [i32; 4], min_size: (i32, i32)) -> [i32; 4] {
+    let width = (rect[2] - rect[0]).max(min_size.0);
+    let height = (rect[3] - rect[1]).max(min_size.1);
+    [rect[0], rect[1], rect[0] + width, rect[1] + height]
+}
+
+/// Restores `placement` onto the window — its size converted to the DPI of the display nearest
+/// to it, grown to the window's minimum client size `min_client` (logical units, as given to
+/// `ViewportBuilder::with_min_inner_size`; Windows does not enforce a window's minimum on a
+/// programmatic placement), then clamped onto that display's work area. A rectangle remembered
+/// from a display that is gone, rearranged, or rescaled thus opens fully visible at the same
+/// apparent size, never below the layout floor. Returns `false` if Windows refused.
+pub fn apply(hwnd: isize, placement: Placement, min_client: (f32, f32)) -> bool {
     #[cfg(windows)]
     {
-        win32::apply(hwnd, placement)
+        win32::apply(hwnd, placement, min_client)
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, placement);
+        let _ = (hwnd, placement, min_client);
         false
     }
 }
 
 #[cfg(windows)]
 mod win32 {
-    use super::{clamp_into, Placement};
+    use super::{clamp_into, grow_to, scale_for_dpi, Placement, BASE_DPI};
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -124,6 +156,59 @@ mod win32 {
         fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
         fn MonitorFromPoint(point: Point, flags: u32) -> isize;
         fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn GetDpiForWindow(hwnd: isize) -> u32;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn GetMenu(hwnd: isize) -> isize;
+        fn AdjustWindowRectExForDpi(
+            rect: *mut Rect,
+            style: u32,
+            menu: i32,
+            ex_style: u32,
+            dpi: u32,
+        ) -> i32;
+    }
+
+    /// The outer size, in `dpi` pixels, of `hwnd` with a client area of `min_client` logical
+    /// units — its own frame, caption and menu bar included. (0, 0) if no minimum is set.
+    fn min_outer_size(hwnd: isize, min_client: (f32, f32), dpi: u32) -> (i32, i32) {
+        if min_client.0 <= 0.0 && min_client.1 <= 0.0 {
+            return (0, 0);
+        }
+        const GWL_STYLE: i32 = -16;
+        const GWL_EXSTYLE: i32 = -20;
+        let scale = dpi as f32 / BASE_DPI as f32;
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: (min_client.0 * scale).ceil() as i32,
+            bottom: (min_client.1 * scale).ceil() as i32,
+        };
+        // SAFETY: plain value arguments and a valid `rect` that outlives the call.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let has_menu = (GetMenu(hwnd) != 0) as i32;
+            AdjustWindowRectExForDpi(&mut rect, style, has_menu, ex_style, dpi);
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(monitor: isize, kind: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
+    }
+
+    /// `monitor`'s effective DPI (its scale factor), or 0 if Windows does not report it.
+    fn monitor_dpi(monitor: isize) -> u32 {
+        const MDT_EFFECTIVE_DPI: i32 = 0;
+        let (mut x, mut y) = (0u32, 0u32);
+        // SAFETY: both out-pointers are valid for the call.
+        if monitor == 0
+            || unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } != 0
+        {
+            return 0;
+        }
+        x
     }
 
     /// The work area (screen coordinates) of `monitor`, if Windows reports it.
@@ -168,6 +253,8 @@ mod win32 {
                     wp.show_cmd,
                     SW_SHOWMINIMIZED | SW_MINIMIZE | SW_SHOWMINNOACTIVE
                 ) && wp.flags & WPF_RESTORETOMAXIMIZED != 0),
+            // SAFETY: plain value argument; 0 for an invalid window.
+            dpi: unsafe { GetDpiForWindow(hwnd) },
         })
     }
 
@@ -200,14 +287,25 @@ mod win32 {
         work_area(primary).expect("a primary display")
     }
 
-    pub(super) fn apply(hwnd: isize, placement: Placement) -> bool {
+    pub(super) fn apply(hwnd: isize, placement: Placement, min_client: (f32, f32)) -> bool {
         let (ox, oy) = workspace_origin();
         let n = placement.normal;
         let screen = [n[0] + ox, n[1] + oy, n[2] + ox, n[3] + oy];
         let rect = from_array(screen);
         // SAFETY: `rect` is valid for the call.
         let nearest = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
-        let c = work_area(nearest).map_or(screen, |work| clamp_into(screen, work));
+        // Issue #65: the same apparent size on a display with another scale factor...
+        let target_dpi = match monitor_dpi(nearest) {
+            // SAFETY: plain value argument.
+            0 => unsafe { GetDpiForWindow(hwnd) },
+            dpi => dpi,
+        };
+        let scaled = scale_for_dpi(screen, placement.dpi, target_dpi);
+        // ... never below the window's minimum size — Windows does not enforce it on a
+        // programmatic placement, and converting to a lower scale can fall under it ...
+        let floored = grow_to(scaled, min_outer_size(hwnd, min_client, target_dpi));
+        // ... and fully on the display.
+        let c = work_area(nearest).map_or(floored, |work| clamp_into(floored, work));
         let wp = WindowPlacement {
             length: std::mem::size_of::<WindowPlacement>() as u32,
             flags: 0,
@@ -221,7 +319,28 @@ mod win32 {
             normal_position: from_array([c[0] - ox, c[1] - oy, c[2] - ox, c[3] - oy]),
         };
         // SAFETY: `wp` is a correctly sized, initialized WINDOWPLACEMENT that outlives the call.
-        unsafe { SetWindowPlacement(hwnd, &wp) != 0 }
+        if unsafe { SetWindowPlacement(hwnd, &wp) } == 0 {
+            return false;
+        }
+        // Moving onto a display with another DPI makes the window rescale itself
+        // (WM_DPICHANGED) after the size was already converted; put the intended rectangle back.
+        // Now on that display, it does not rescale again.
+        let intended = to_array(wp.normal_position);
+        if read(hwnd).is_some_and(|now| now.normal != intended) {
+            // SAFETY: as above.
+            return unsafe { SetWindowPlacement(hwnd, &wp) != 0 };
+        }
+        true
+    }
+
+    /// `monitor_dpi` of the display nearest `placement_rect` (placement coordinates).
+    #[cfg(test)]
+    pub(super) fn nearest_dpi(placement_rect: [i32; 4]) -> u32 {
+        let (ox, oy) = workspace_origin();
+        let r = placement_rect;
+        let rect = from_array([r[0] + ox, r[1] + oy, r[2] + ox, r[3] + oy]);
+        // SAFETY: `rect` is valid for the call.
+        monitor_dpi(unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) })
     }
 }
 
@@ -241,6 +360,16 @@ pub(crate) fn test_rect() -> ([i32; 4], [i32; 4]) {
         a[1] + placement[3],
     ];
     (screen, placement)
+}
+
+/// Test-only: the primary display's whole work area, as `(screen coordinates, placement
+/// coordinates)` — a window rectangle that restores exactly on any display even with the app's
+/// minimum size applied: where the minimum fits, the work area is at least that large; where it
+/// does not (a small CI desktop), the minimum is clamped back to exactly this work area.
+#[cfg(all(test, windows))]
+pub(crate) fn test_rect_full() -> ([i32; 4], [i32; 4]) {
+    let a = win32::primary_work_area();
+    (a, [0, 0, a[2] - a[0], a[3] - a[1]])
 }
 
 #[cfg(test)]
@@ -278,8 +407,9 @@ mod tests {
         let wanted = Placement {
             normal: inside,
             maximized: true,
+            dpi: 0,
         };
-        assert!(apply(hwnd, wanted));
+        assert!(apply(hwnd, wanted, NO_MINIMUM));
         let read_back = read(hwnd).expect("placement");
         assert!(read_back.maximized);
         assert_eq!(
@@ -294,8 +424,9 @@ mod tests {
         let off_screen = Placement {
             normal: [-40000, -40000, -40000 + width, -40000 + height],
             maximized: false,
+            dpi: 0,
         };
-        assert!(apply(hwnd, off_screen));
+        assert!(apply(hwnd, off_screen, NO_MINIMUM));
         let pulled = read(hwnd).expect("placement");
         let area = win32::nearest_work_area(off_screen.normal);
         assert!(
@@ -324,11 +455,151 @@ mod tests {
         let huge = Placement {
             normal: [-100, -100, 20000, 15000],
             maximized: false,
+            dpi: 0,
         };
-        assert!(apply(window.hwnd, huge));
+        assert!(apply(window.hwnd, huge, NO_MINIMUM));
         let fitted = read(window.hwnd).expect("placement");
         let area = win32::nearest_work_area(huge.normal);
         assert_eq!(fitted.normal, clamp_into(huge.normal, area), "{area:?}");
+    }
+
+    /// Issue #65: the size converts between scale factors, keeping the top-left corner; unknown
+    /// or equal DPIs leave the rectangle alone.
+    #[test]
+    fn test_scale_for_dpi() {
+        let r = [100, 50, 1100, 850]; // 1000 x 800
+        assert_eq!(
+            scale_for_dpi(r, 192, 96),
+            [100, 50, 600, 450],
+            "200% -> 100%"
+        );
+        assert_eq!(
+            scale_for_dpi(r, 96, 192),
+            [100, 50, 2100, 1650],
+            "100% -> 200%"
+        );
+        assert_eq!(
+            scale_for_dpi(r, 96, 144),
+            [100, 50, 1600, 1250],
+            "100% -> 150%"
+        );
+        assert_eq!(scale_for_dpi(r, 120, 120), r);
+        assert_eq!(scale_for_dpi(r, 0, 96), r, "unknown source DPI");
+        assert_eq!(scale_for_dpi(r, 96, 0), r, "unknown target DPI");
+    }
+
+    /// State saved before issue #65 has no `dpi`: it still loads, as unknown (no conversion).
+    #[test]
+    fn test_placement_without_dpi_still_loads() {
+        let old: Placement =
+            serde_json::from_str(r#"{"normal":[1,2,3,4],"maximized":true}"#).unwrap();
+        assert_eq!(old.dpi, 0);
+        assert_eq!(old.normal, [1, 2, 3, 4]);
+    }
+
+    /// Issue #65, against a real window: the placement records the window's DPI, and one saved
+    /// on a display at twice this display's scale (e.g. 200% vs 100%) is restored here at the
+    /// same apparent size — half the pixels — with its top-left corner kept. Saved at this
+    /// display's own DPI, it restores pixel-exact.
+    #[cfg(windows)]
+    #[test]
+    fn test_placement_saved_at_another_scale_restores_at_the_same_apparent_size() {
+        let window = test_window::TestWindow::new();
+        let (_, inside) = test_rect();
+        let here = win32::nearest_dpi(inside);
+        assert!(here >= BASE_DPI, "this display's DPI: {here}");
+
+        let same_scale = Placement {
+            normal: inside,
+            maximized: false,
+            dpi: here,
+        };
+        assert!(apply(window.hwnd, same_scale, NO_MINIMUM));
+        let read_back = read(window.hwnd).expect("placement");
+        assert_eq!(read_back.normal, inside, "same scale: pixel-exact");
+        assert_eq!(read_back.dpi, here, "the window's DPI is recorded");
+
+        let saved_at_double = Placement {
+            normal: inside,
+            maximized: false,
+            dpi: here * 2,
+        };
+        assert!(apply(window.hwnd, saved_at_double, NO_MINIMUM));
+        let restored = read(window.hwnd).expect("placement");
+        assert_eq!(restored.normal, scale_for_dpi(inside, here * 2, here));
+        assert_eq!(
+            restored.normal[2] - restored.normal[0],
+            ((inside[2] - inside[0]) as f64 / 2.0).round() as i32,
+            "half the pixels: the same apparent size"
+        );
+        assert_eq!(
+            (restored.normal[0], restored.normal[1]),
+            (inside[0], inside[1]),
+            "top-left corner kept"
+        );
+    }
+
+    /// No minimum window size — tests of placement alone.
+    const NO_MINIMUM: (f32, f32) = (0.0, 0.0);
+
+    /// Issue #65 / UX Baseline "Layout floor": converting to a lower scale can shrink the
+    /// rectangle below the window's minimum size, and Windows does not enforce a window's
+    /// minimum on a programmatic placement. On a real window, a placement that would end up a
+    /// quarter of its size is restored no smaller than the minimum client area (converted to this
+    /// display's pixels) — maximized or not.
+    #[cfg(windows)]
+    #[test]
+    fn test_restore_never_goes_below_the_minimum_client_size() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct ClientRect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetClientRect(hwnd: isize, rect: *mut ClientRect) -> i32;
+        }
+        let min_client = (700.0_f32, 500.0_f32);
+        for maximized in [false, true] {
+            let window = test_window::TestWindow::new();
+            let (_, inside) = test_rect();
+            let here = win32::nearest_dpi(inside);
+            // Saved at four times this scale: converted, it would be a quarter of the size.
+            let tiny_after_scaling = Placement {
+                normal: [inside[0], inside[1], inside[0] + 1200, inside[1] + 900],
+                maximized,
+                dpi: here * 4,
+            };
+            assert!(apply(window.hwnd, tiny_after_scaling, min_client));
+            let p = read(window.hwnd).expect("placement");
+            assert_eq!(p.maximized, maximized);
+            window.restore();
+            let mut client = ClientRect::default();
+            // SAFETY: live window owned by this test; `client` outlives the call.
+            unsafe { GetClientRect(window.hwnd, &mut client) };
+            let scale = here as f32 / BASE_DPI as f32;
+            let (min_w, min_h) = (
+                (min_client.0 * scale).ceil() as i32,
+                (min_client.1 * scale).ceil() as i32,
+            );
+            assert!(
+                client.right - client.left >= min_w && client.bottom - client.top >= min_h,
+                "maximized={maximized}: client {}x{} is below the {min_w} x {min_h} minimum",
+                client.right - client.left,
+                client.bottom - client.top
+            );
+        }
+    }
+
+    /// The floor only grows a rectangle that is too small, from its top-left corner.
+    #[test]
+    fn test_grow_to() {
+        assert_eq!(grow_to([10, 20, 110, 70], (300, 200)), [10, 20, 310, 220]);
+        assert_eq!(grow_to([10, 20, 510, 420], (300, 200)), [10, 20, 510, 420]);
+        assert_eq!(grow_to([10, 20, 110, 420], (300, 200)), [10, 20, 310, 420]);
     }
 
     /// A window minimized from maximized is recorded as maximized (WPF_RESTORETOMAXIMIZED) —
@@ -401,6 +672,18 @@ pub(crate) mod test_window {
     const SW_RESTORE: i32 = 9;
     const SWP_NOZORDER_NOACTIVATE: u32 = 0x0004 | 0x0010;
 
+    /// Issue #65: test windows are per-monitor DPI aware, as the app's own window is (winit
+    /// makes the app process so), so their placement and DPI are reported in real pixels.
+    fn per_monitor_dpi_aware_thread() {
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        }
+        // SAFETY: plain value argument; affects only windows this thread creates afterwards.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    }
+
     pub(crate) struct TestWindow {
         pub(crate) hwnd: isize,
     }
@@ -408,6 +691,7 @@ pub(crate) mod test_window {
     impl TestWindow {
         /// A hidden, fully transparent window at (100, 100), 640 x 480.
         pub(crate) fn new() -> Self {
+            per_monitor_dpi_aware_thread();
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             let title: Vec<u16> = "StokesFOAM placement test\0".encode_utf16().collect();
             // SAFETY: both strings are NUL-terminated and outlive the call.

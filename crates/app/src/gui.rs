@@ -542,7 +542,8 @@ impl StokesFoamApp {
         };
         if let Some(persisted) = self.pending_restore.take() {
             if let Some(placement) = persisted.window {
-                if !window_placement::apply(hwnd, placement) {
+                // Never below the layout floor (UX Baseline): the same minimum the window has.
+                if !window_placement::apply(hwnd, placement, MIN_WINDOW_SIZE) {
                     tracing::warn!("could not restore the window's last size and position");
                 }
             }
