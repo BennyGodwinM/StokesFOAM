@@ -33,7 +33,14 @@ impl SettingsChange {
     pub fn apply(&self, settings: &mut MeshSettings) {
         match *self {
             SettingsChange::FeatureRefinementLevel { to, .. } => {
-                settings.surface_level_max = to;
+                // Issue #55: levels are per surface region; raise every region still below the
+                // suggested level (and it becomes a user value, recorded as such).
+                for levels in &mut settings.surface_levels {
+                    if levels.max < to {
+                        levels.max = to;
+                        levels.derived = false;
+                    }
+                }
             }
         }
     }
@@ -138,7 +145,7 @@ pub fn suggest_fix(
     if near * 2 < non_ortho.failed_cells.len() {
         return None;
     }
-    let from = settings.surface_level_max;
+    let from = settings.surface_levels.iter().map(|l| l.max).min()?;
     // Already at the highest level StokesFOAM writes: there is no further refinement to suggest.
     if from >= crate::case_writer::MAX_SURFACE_LEVEL {
         return None;
@@ -157,6 +164,20 @@ pub fn suggest_fix(
 mod tests {
     use super::*;
     use stub_backend::fixtures;
+
+    /// The cube surface at level 0 everywhere (issue #55: levels are per surface region).
+    fn cube_settings() -> MeshSettings {
+        MeshSettings {
+            base_cell_size: Some(1.0),
+            surface_levels: vec![crate::case_writer::PatchLevels {
+                patch: crate::case_writer::UNNAMED_REGION.to_string(),
+                min: 0,
+                max: 0,
+                derived: true,
+            }],
+            ..MeshSettings::default()
+        }
+    }
 
     fn unit_cube() -> TriangleMesh {
         let vertices = vec![
@@ -208,6 +229,8 @@ mod tests {
             passed: false,
             failed_cells: cells,
             failed_cells_problem: None,
+            overridable_blocked: false,
+            problem: None,
         }]
     }
 
@@ -225,7 +248,7 @@ mod tests {
             &non_ortho_failing(vec![0, 1]),
             &unit_cube(),
             &topology(6),
-            &MeshSettings::default(),
+            &cube_settings(),
         )
         .expect("documented pattern");
         assert_eq!(
@@ -237,9 +260,10 @@ mod tests {
             "Non-orthogonal cells are at a sharp feature: add a refinement level at sharp \
              features (level 0 → 1)."
         );
-        let mut settings = MeshSettings::default();
+        let mut settings = cube_settings();
         fix.change.apply(&mut settings);
-        assert_eq!(settings.surface_level_max, 1);
+        assert_eq!(settings.surface_levels[0].max, 1);
+        assert!(!settings.surface_levels[0].derived);
     }
 
     /// Non-orthogonality failing far from any sharp feature is not the documented pattern.
@@ -250,7 +274,7 @@ mod tests {
                 &non_ortho_failing(vec![4, 5]),
                 &unit_cube(),
                 &topology(6),
-                &MeshSettings::default()
+                &cube_settings()
             ),
             None
         );
@@ -265,12 +289,7 @@ mod tests {
             ..QualityCheck::default()
         }];
         assert_eq!(
-            suggest_fix(
-                &checks,
-                &unit_cube(),
-                &topology(6),
-                &MeshSettings::default()
-            ),
+            suggest_fix(&checks, &unit_cube(), &topology(6), &cube_settings()),
             None
         );
     }

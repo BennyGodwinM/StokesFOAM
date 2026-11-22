@@ -1539,15 +1539,28 @@ impl StokesFoamApp {
     }
 
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8 / TOR-02-8ZWRzWX / TOR-02-O3QQncJ / TOR-02-Yo3vqyT /
-    /// TOR-02-tJ0k0k0 / TOR-02-U0wFzhR: the Mesh Workspace. The screen's own states are drawn
+    /// TOR-02-tJ0k0k0 / TOR-02-JUj2d4X: the Mesh Workspace. The screen's own states are drawn
     /// by `MeshWorkspace::render_screen`; this adds the 3D viewport (with the selected check's
     /// failed cells highlighted) above the Populated table, and carries out the actions that
-    /// need the geometry, the real backend, or the OS.
+    /// need the geometry, the real backend, or the OS. Issue #55: the resolution fields follow
+    /// the current geometry (TOR-02-uCWaKpo), and "Browse…" on a closed-surface zone opens the
+    /// native STL dialog (TOR-02-MJCfHfs).
     fn render_mesh_workspace(
         &mut self,
         ui: &mut egui::Ui,
         render_state: Option<&egui_wgpu::RenderState>,
     ) {
+        // Issue #55: the resolution fields show lengths in the project's unit (seen on screen:
+        // before this, the unit reached the Mesh Workspace only when a run started).
+        self.mesh.length_unit = self.geometry.length_units().map(Into::into);
+        if let Some(mesh) = &self.geometry.imported_mesh {
+            self.mesh.resolution.sync(
+                mesh,
+                &self.geometry.domain,
+                &self.geometry.patches,
+                &self.geometry.refinement_boxes,
+            );
+        }
         if self.mesh.state == MeshScreenState::Populated {
             if let Some(mesh) = &self.geometry.imported_mesh {
                 self.viewport.set_mesh(mesh);
@@ -1563,6 +1576,15 @@ impl StokesFoamApp {
         }
         if action.view_log {
             self.open_mesh_log();
+        }
+        if let Some(zone) = action.browse_zone {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Choose a closed surface for the refinement zone")
+                .add_filter("STL", &["stl", "STL"])
+                .pick_file()
+            {
+                self.mesh.resolution.set_zone_source(zone, path);
+            }
         }
         self.mesh.render_yplus_calculator(ui);
     }
@@ -1894,9 +1916,19 @@ impl StokesFoamApp {
         // Issue #38: the unit those lengths are in, so the case is written in metres.
         self.mesh.length_unit = self.geometry.length_units().map(Into::into);
         let backend = (self.mesh_backend)();
-        let case_rewritten =
-            self.mesh
-                .begin_mesh(&mesh, &domain, &refinement_boxes, &patches, move || backend);
+        // TOR-02-uCWaKpo: the run's resolution is recorded in the open project's history.
+        let project = self
+            .open_project_dir
+            .as_deref()
+            .zip(self.open_project_name.as_deref());
+        let case_rewritten = self.mesh.begin_mesh(
+            &mesh,
+            &domain,
+            &refinement_boxes,
+            &patches,
+            project,
+            move || backend,
+        );
         // Re-meshing replaces Case Setup's controlDict/fvSchemes/fvSolution with the meshing
         // versions, so the case is no longer solvable as written: Run & Monitor stays disabled
         // until the user runs Case Setup's "Solve" again (PR #56 review).

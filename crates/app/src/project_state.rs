@@ -200,7 +200,7 @@ impl ProjectState {
             return Err("patches are recorded but no mesh was imported".to_string());
         }
 
-        self.mesh.mesh_settings.validate()?;
+        self.mesh.mesh_settings.validate_stored()?;
 
         for rb in &self.geometry.refinement_boxes {
             if rb
@@ -287,7 +287,8 @@ impl ProjectState {
             mesh: MeshState {
                 last_outcome: mesh.last_outcome.clone(),
                 override_recorded: mesh.override_recorded,
-                mesh_settings: mesh.mesh_settings,
+                // Issue #55: the resolution fields as they stand, so an edit is saved.
+                mesh_settings: mesh.settings_for_save(),
                 material_point: mesh.material_point,
                 num_cores: mesh.cores.value,
             },
@@ -338,7 +339,7 @@ impl ProjectState {
 
         mesh.last_outcome = self.mesh.last_outcome.clone();
         mesh.override_recorded = self.mesh.override_recorded;
-        mesh.mesh_settings = self.mesh.mesh_settings;
+        mesh.restore_settings(&self.mesh.mesh_settings);
         mesh.material_point = self.mesh.material_point;
         // Issue #38: a restored mesh is in metres; its highlight converts back to this unit.
         mesh.length_unit = self.project.as_ref().map(|p| p.units.into());
@@ -396,7 +397,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         material_point: [f32; 3],
         last_outcome: &'a Option<MeshRunOutcome>,
         override_recorded: bool,
-        mesh_settings: &'a MeshSettings,
+        mesh_settings: MeshSettings,
         mesh_material_point: [f32; 3],
         mesh_num_cores: Option<u32>,
         wizard: &'a WizardState,
@@ -440,7 +441,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         material_point: geometry.material_point,
         last_outcome: &mesh.last_outcome,
         override_recorded: mesh.override_recorded,
-        mesh_settings: &mesh.mesh_settings,
+        mesh_settings: mesh.settings_for_save(),
         mesh_material_point: mesh.material_point,
         mesh_num_cores: mesh.cores.value,
         wizard: &case_setup.wizard,
@@ -535,6 +536,8 @@ pub(crate) mod tests {
                         passed: true,
                         failed_cells: vec![],
                         failed_cells_problem: None,
+                        overridable_blocked: false,
+                        problem: None,
                     }],
                     layer_coverage: vec![],
                     snappy_processes: Some(3),
@@ -542,14 +545,20 @@ pub(crate) mod tests {
                 }),
                 override_recorded: false,
                 mesh_settings: MeshSettings {
-                    surface_level_min: 2,
-                    surface_level_max: 4,
+                    base_cell_size: Some(0.5),
+                    surface_levels: vec![meshing::case_writer::PatchLevels {
+                        patch: "wing".to_string(),
+                        min: 2,
+                        max: 4,
+                        derived: false,
+                    }],
                     layers: meshing::case_writer::LayerSettings {
                         n_surface_layers: 5,
                         expansion_ratio: 1.1,
                         final_layer_thickness: 0.4,
                         min_thickness: 0.2,
                     },
+                    ..MeshSettings::default()
                 },
                 material_point: [0.25, 0.5, 0.0],
                 num_cores: Some(3),
@@ -692,11 +701,18 @@ pub(crate) mod tests {
     #[test]
     fn test_validate_rejects_out_of_range_mesh_settings() {
         let mut state = non_trivial_state();
-        state.mesh.mesh_settings.surface_level_max = u32::MAX;
+        state.mesh.mesh_settings.surface_levels[0].max = u32::MAX;
         assert!(state.validate().is_err());
         let mut state = non_trivial_state();
-        state.mesh.mesh_settings.surface_level_min = 3;
-        state.mesh.mesh_settings.surface_level_max = 1;
+        state.mesh.mesh_settings.surface_levels[0].min = 3;
+        state.mesh.mesh_settings.surface_levels[0].max = 1;
+        assert!(state.validate().is_err());
+        let mut state = non_trivial_state();
+        state.mesh.mesh_settings.base_cell_size = Some(-1.0);
+        assert!(state.validate().is_err());
+        let mut state = non_trivial_state();
+        state.mesh.mesh_settings.legacy_level_min = Some(3);
+        state.mesh.mesh_settings.legacy_level_max = Some(1);
         assert!(state.validate().is_err());
     }
 

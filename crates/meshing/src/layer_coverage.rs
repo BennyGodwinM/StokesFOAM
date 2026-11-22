@@ -22,6 +22,17 @@
 //! When the table is printed more than once, the last one — the final mesh — is used. Every
 //! other log line is skipped; a row that does not have exactly the five columns above ends the
 //! table rather than being misread.
+//!
+//! **ESI v2406's variant** (issue #55, seen on the real backend): the `layers` column is split
+//! into the requested and achieved counts, so the units line names them and each row has six
+//! columns. The achieved (`mesh`) count is the row's average layers:
+//!
+//! ```text
+//! patch faces        layers        overall thickness
+//!               target   mesh     [m]       [%]
+//! ----- -----    -----    ----     ---       ---
+//! wing 10352    3        2.61     0.00487   85.6
+//! ```
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayerCoverage {
@@ -44,10 +55,16 @@ fn is_summary_header(line: &str) -> bool {
     tokens == ["patch", "faces", "layers", "overall", "thickness"]
 }
 
-fn parse_row(line: &str) -> Option<LayerCoverage> {
+fn parse_row(line: &str, with_target: bool) -> Option<LayerCoverage> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    let [patch, faces, layers, thickness, percent] = tokens.as_slice() else {
-        return None;
+    let (patch, faces, layers, thickness, percent) = match (with_target, tokens.as_slice()) {
+        (false, [patch, faces, layers, thickness, percent]) => {
+            (patch, faces, layers, thickness, percent)
+        }
+        (true, [patch, faces, _target, layers, thickness, percent]) => {
+            (patch, faces, layers, thickness, percent)
+        }
+        _ => return None,
     };
     Some(LayerCoverage {
         patch: patch.to_string(),
@@ -66,18 +83,21 @@ pub fn parse_layer_addition_log(text: &str) -> Vec<LayerCoverage> {
     };
     let mut rows = Vec::new();
     let mut i = header + 1;
-    // The units line ("[m] [%]") and the dashed underline.
+    let mut with_target = false;
+    // The units line ("[m] [%]", or v2406's "target mesh [m] [%]") and the dashed underline.
     while i < lines.len() {
         let t = lines[i].trim();
-        if t.starts_with('[') || (!t.is_empty() && t.split_whitespace().all(|w| w.starts_with('-')))
-        {
+        if t.contains("[m]") {
+            with_target = t.split_whitespace().next() == Some("target");
+            i += 1;
+        } else if !t.is_empty() && t.split_whitespace().all(|w| w.starts_with('-')) {
             i += 1;
         } else {
             break;
         }
     }
     while i < lines.len() {
-        match parse_row(lines[i]) {
+        match parse_row(lines[i], with_target) {
             Some(row) => rows.push(row),
             None => break,
         }
@@ -143,6 +163,32 @@ Layer mesh : cells:52211  faces:163334  points:58102
                     thickness_m: 0.0215,
                 },
             ]
+        );
+    }
+
+    /// Issue #55: ESI v2406 prints the requested and achieved layer counts in two columns
+    /// (log taken from the real wing box run); the achieved count is the average layers.
+    #[test]
+    fn test_parses_v2406_target_mesh_layer_table() {
+        let log = "Mesh with layers : cells:899810  faces:2742659  points:943313
+
+                   patch faces        layers        overall thickness
+                                 target   mesh     [m]       [%]
+                   ----- -----    -----    ----     ---       ---
+                   wing 10352    3        2.61     0.00487   85.6    
+
+
+                   Doing final balancing
+";
+        assert_eq!(
+            parse_layer_addition_log(log),
+            vec![LayerCoverage {
+                patch: "wing".to_string(),
+                percent: 85.6,
+                faces: 10352,
+                average_layers: 2.61,
+                thickness_m: 0.00487,
+            }]
         );
     }
 

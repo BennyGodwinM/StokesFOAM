@@ -1,7 +1,11 @@
 pub mod case_writer;
+pub mod cell_level;
 pub mod layer_coverage;
+pub mod patch_faces;
 pub mod poly_topology;
 pub mod quality_parser;
+pub mod refinement_zone;
+pub mod resolution_defaults;
 pub mod runner;
 pub mod suggested_fix;
 pub mod yplus;

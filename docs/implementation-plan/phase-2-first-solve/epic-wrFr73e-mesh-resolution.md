@@ -1,7 +1,7 @@
 # Epic wrFr73e: Mesh Resolution — Base Cell Size, Surface Levels & Refinement Zones
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** Implemented — 2026-11-22
 **Dependencies:** Epic REIorbV (Mesh Generation & Quality Gate — the mesh pipeline, Mesh Check table, and override this epic changes), Epic 5SBgt9C (Geometry Import & Preparation — named patches, domain, and refinement boxes), Epic cWg5k62 (Geometry, Mesh & Run Depth — layer settings and the Layer Coverage report the validation reads)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-22
@@ -65,7 +65,9 @@ installation selection.
 the implementation, not requirement text:
 - Base cell size: the geometry's largest bounding-box extent ÷ 2.
 - Each named patch: the smallest Max level for which base ÷ 2^level ≤ that patch's smallest
-  bounding-box extent ÷ 10. Min level = Max level − 1 (at least 0).
+  bounding-box extent ÷ 10. Min level = Max level. (As built: the planned Min = Max − 1 would
+  leave flat faces at Min, since snappyHexMesh applies Max only at sharp features. For the wing
+  box that is 500 ÷ 32 = 15.6 mm, over the 10 mm limit, so Min equals Max.)
 
 For the wing box that gives a 500 mm base and level 6 (about 7.8 mm), which meets
 TOR-02-uCWaKpo's ≤ 10 mm. The default box-zone level is 2 (TOR-02-5mrbAla). `maxGlobalCells` /

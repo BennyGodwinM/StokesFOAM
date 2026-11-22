@@ -18,6 +18,40 @@ use wsl2_bridge::{Backend, BackendError};
 /// within one interval of the flag being set (TOR-02-eWkXWt8 allows 3 seconds).
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// Issue #55, seen on the real backend: in OpenFOAM 11, `reconstructParMesh` is a stub. It
+/// prints this notice and exits 0 without reconstructing anything, so `constant/polyMesh` keeps
+/// the blockMesh background and checkMesh checks a mesh without the body. When the notice
+/// appears, the stage runs `reconstructPar -constant`, which reconstructs the mesh there. ESI
+/// v2406's `reconstructParMesh` does the work itself and never prints this.
+pub const RECONSTRUCT_PAR_MESH_SUPERSEDED: &str =
+    "The reconstructParMesh utility has been superseded";
+
+/// Removes the previous run's mesh output from `case_dir`: `constant/polyMesh` and every
+/// `processor<N>` directory. Seen on real v2406 (issue #55 work): `snappyHexMesh -overwrite`
+/// leaves `cellLevel`/`pointLevel` in `constant/polyMesh`, and blockMesh does not remove them.
+/// The next run's snappyHexMesh then aborts with "Number of cells in mesh … does not equal size
+/// of cellLevel", so every re-mesh failed. Only these generated directories under the case
+/// folder are touched; the dicts and `constant/triSurface` written by `write_case` stay.
+pub fn clear_previous_mesh(case_dir: &Path) -> std::io::Result<()> {
+    let poly_mesh = case_dir.join("constant").join("polyMesh");
+    if poly_mesh.is_dir() {
+        std::fs::remove_dir_all(&poly_mesh)?;
+    }
+    if let Ok(entries) = std::fs::read_dir(case_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_processor = name
+                .strip_prefix("processor")
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            if is_processor && entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MeshStage {
     BlockMesh,
@@ -236,6 +270,17 @@ pub fn run_mesh_sequence_with_progress(
             Vec::new(),
         );
     }
+    if let Err(e) = clear_previous_mesh(case_dir) {
+        return MeshRunOutcome::failed(
+            MeshStage::BlockMesh,
+            FailureCause::Setup(format!(
+                "Mesh generation could not start: the previous mesh could not be cleared ({e}). \
+                 Close any program using the case folder and try again."
+            )),
+            format!("could not clear the previous mesh: {e}\n"),
+            Vec::new(),
+        );
+    }
 
     let mut log_text = String::new();
     let mut checks = Vec::new();
@@ -250,98 +295,144 @@ pub fn run_mesh_sequence_with_progress(
         on_stage(stage);
         log_text.push_str(&format!("=== {} ===\n", stage.program()));
 
-        let start_result = match stage {
-            MeshStage::SnappyHexMesh => {
-                log_text.push_str(&format!(
-                    "Running snappyHexMesh in parallel on {num_cores} processes\n"
-                ));
+        // OpenFOAM 11: `reconstructParMesh` only points to `reconstructPar` (see
+        // `RECONSTRUCT_PAR_MESH_SUPERSEDED`), so the stage then runs `reconstructPar -constant`.
+        let mut reconstruct_fallback = false;
+        loop {
+            let start_result = if reconstruct_fallback {
                 backend.start(
                     distribution,
-                    "mpirun",
+                    "reconstructPar",
                     &[
-                        "-np".to_string(),
-                        num_cores.to_string(),
-                        "snappyHexMesh".to_string(),
-                        "-parallel".to_string(),
-                        "-overwrite".to_string(),
+                        "-constant".to_string(),
                         "-case".to_string(),
                         case_dir_arg.clone(),
                     ],
                 )
-            }
-            MeshStage::CheckMesh => backend.start(
-                distribution,
-                "checkMesh",
-                &[
-                    "-allGeometry".to_string(),
-                    "-case".to_string(),
-                    case_dir_arg.clone(),
-                ],
-            ),
-            MeshStage::ReconstructParMesh => backend.start(
-                distribution,
-                "reconstructParMesh",
-                &[
-                    "-constant".to_string(),
-                    "-case".to_string(),
-                    case_dir_arg.clone(),
-                ],
-            ),
-            _ => backend.start(
-                distribution,
-                stage.program(),
-                &["-case".to_string(), case_dir_arg.clone()],
-            ),
-        };
-        if let Err(e) = start_result {
-            let cause = match e {
-                BackendError::Unreachable { distribution } => {
-                    FailureCause::DistributionUnreachable { distribution }
+            } else {
+                match stage {
+                    MeshStage::SnappyHexMesh => {
+                        log_text.push_str(&format!(
+                            "Running snappyHexMesh in parallel on {num_cores} processes\n"
+                        ));
+                        backend.start(
+                            distribution,
+                            "mpirun",
+                            &[
+                                "-np".to_string(),
+                                num_cores.to_string(),
+                                "snappyHexMesh".to_string(),
+                                "-parallel".to_string(),
+                                "-overwrite".to_string(),
+                                "-case".to_string(),
+                                case_dir_arg.clone(),
+                            ],
+                        )
+                    }
+                    // `-force`: a re-mesh (Re-mesh, Apply and Re-mesh, a new core count) finds the last
+                    // run's processor directories, and without it decomposePar refuses with "Case is
+                    // already decomposed … use the -force option" (seen on real v2406, issue #55 work).
+                    MeshStage::DecomposePar => backend.start(
+                        distribution,
+                        "decomposePar",
+                        &[
+                            "-force".to_string(),
+                            "-case".to_string(),
+                            case_dir_arg.clone(),
+                        ],
+                    ),
+                    MeshStage::CheckMesh => backend.start(
+                        distribution,
+                        "checkMesh",
+                        &[
+                            "-allGeometry".to_string(),
+                            "-case".to_string(),
+                            case_dir_arg.clone(),
+                        ],
+                    ),
+                    MeshStage::ReconstructParMesh => backend.start(
+                        distribution,
+                        "reconstructParMesh",
+                        &[
+                            "-constant".to_string(),
+                            "-case".to_string(),
+                            case_dir_arg.clone(),
+                        ],
+                    ),
+                    _ => backend.start(
+                        distribution,
+                        stage.program(),
+                        &["-case".to_string(), case_dir_arg.clone()],
+                    ),
                 }
-                BackendError::ProcessError(message) => FailureCause::CouldNotStart(message),
             };
-            log_text.push_str(&format!(
-                "StokesFOAM: {} could not start\n",
-                stage.program()
-            ));
-            return MeshRunOutcome::failed(stage, cause, log_text, checks);
-        }
-
-        let exit_code = loop {
-            if cancelled.load(Ordering::Relaxed) {
-                let _ = backend.cancel();
-                let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
-                    &log_text,
-                    MeshStage::SnappyHexMesh,
-                ));
-                let snappy_processes = snappy_processes(&log_text);
-                return MeshRunOutcome {
-                    stage_failed: None,
-                    failure_cause: None,
-                    log_text,
-                    checks,
-                    layer_coverage,
-                    snappy_processes,
-                    cancelled: true,
+            if let Err(e) = start_result {
+                let cause = match e {
+                    BackendError::Unreachable { distribution } => {
+                        FailureCause::DistributionUnreachable { distribution }
+                    }
+                    BackendError::ProcessError(message) => FailureCause::CouldNotStart(message),
                 };
+                log_text.push_str(&format!(
+                    "StokesFOAM: {} could not start\n",
+                    stage.program()
+                ));
+                return MeshRunOutcome::failed(stage, cause, log_text, checks);
             }
+
+            let exit_code = loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    let _ = backend.cancel();
+                    let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
+                        &log_text,
+                        MeshStage::SnappyHexMesh,
+                    ));
+                    let snappy_processes = snappy_processes(&log_text);
+                    return MeshRunOutcome {
+                        stage_failed: None,
+                        failure_cause: None,
+                        log_text,
+                        checks,
+                        layer_coverage,
+                        snappy_processes,
+                        cancelled: true,
+                    };
+                }
+                for line in backend.poll_output() {
+                    log_text.push_str(&line);
+                    log_text.push('\n');
+                }
+                match backend.try_wait() {
+                    Some(Ok(code)) => break code,
+                    Some(Err(_)) => break -1,
+                    None => std::thread::sleep(POLL_INTERVAL),
+                }
+            };
             for line in backend.poll_output() {
                 log_text.push_str(&line);
                 log_text.push('\n');
             }
-            match backend.try_wait() {
-                Some(Ok(code)) => break code,
-                Some(Err(_)) => break -1,
-                None => std::thread::sleep(POLL_INTERVAL),
-            }
-        };
-        for line in backend.poll_output() {
-            log_text.push_str(&line);
-            log_text.push('\n');
-        }
 
-        if exit_code != 0 {
-            return MeshRunOutcome::failed(stage, FailureCause::ExitedWithError, log_text, checks);
+            if exit_code != 0 {
+                return MeshRunOutcome::failed(
+                    stage,
+                    FailureCause::ExitedWithError,
+                    log_text,
+                    checks,
+                );
+            }
+            if stage == MeshStage::ReconstructParMesh
+                && !reconstruct_fallback
+                && stage_log(&log_text, stage).contains(RECONSTRUCT_PAR_MESH_SUPERSEDED)
+            {
+                log_text.push_str(
+                "StokesFOAM: this OpenFOAM's reconstructParMesh does not reconstruct the mesh; \
+                 running reconstructPar -constant\n",
+            );
+                reconstruct_fallback = true;
+                continue;
+            }
+            break;
         }
 
         if stage == MeshStage::CheckMesh {
@@ -431,6 +522,81 @@ mod tests {
                 "{program}: {args:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #55 (seen on real OpenFOAM 11): when `reconstructParMesh` only prints that it has
+    /// been superseded, the stage then runs `reconstructPar -constant` so the mesh the quality
+    /// check reads is the reconstructed one; v2406's `reconstructParMesh` (no notice) runs alone.
+    #[test]
+    fn test_openfoam_11_reconstruct_par_mesh_stub_falls_back_to_reconstruct_par() {
+        let dir = unique_case_dir("recon11");
+        std::fs::create_dir_all(&dir).unwrap();
+        let notice = vec![
+            "The reconstructParMesh utility has been superseded and replaced by the more"
+                .to_string(),
+            "general reconstructPar.".to_string(),
+        ];
+        let mut backend = StubBackend::new().with_program_output("reconstructParMesh", notice);
+        let outcome = run_mesh_sequence(&mut backend, "Ubuntu", &dir, 2, &AtomicBool::new(false));
+        assert_eq!(outcome.stage_failed, None);
+        let programs: Vec<&str> = backend
+            .programs_started
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        assert_eq!(
+            programs,
+            [
+                "blockMesh",
+                "decomposePar",
+                "mpirun",
+                "reconstructParMesh",
+                "reconstructPar",
+                "checkMesh"
+            ]
+        );
+        assert_eq!(backend.programs_started[4].1[0], "-constant");
+        // A re-mesh finds the last run's processor directories: decomposePar is told to replace
+        // them.
+        assert_eq!(backend.programs_started[1].1[0], "-force");
+        let mut v2406 = StubBackend::new();
+        run_mesh_sequence(&mut v2406, "Ubuntu", &dir, 2, &AtomicBool::new(false));
+        assert!(!v2406
+            .programs_started
+            .iter()
+            .any(|(p, _)| p == "reconstructPar"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Re-mesh (seen on real v2406): the previous run's `constant/polyMesh` (with its stale
+    /// `cellLevel`) and `processor<N>` folders are cleared before blockMesh; the dicts, the
+    /// surface STL, and any other folder stay.
+    #[test]
+    fn test_clear_previous_mesh_removes_only_generated_mesh_output() {
+        let dir = unique_case_dir("clear");
+        for sub in [
+            "constant/polyMesh",
+            "constant/triSurface",
+            "processor0/constant",
+            "processor12",
+            "processorX",
+            "system",
+        ] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("constant/polyMesh/cellLevel"), "stale").unwrap();
+        std::fs::write(dir.join("constant/triSurface/geometry.stl"), "solid").unwrap();
+        std::fs::write(dir.join("system/controlDict"), "dict").unwrap();
+        clear_previous_mesh(&dir).unwrap();
+        assert!(!dir.join("constant/polyMesh").exists());
+        assert!(!dir.join("processor0").exists());
+        assert!(!dir.join("processor12").exists());
+        assert!(dir.join("processorX").exists(), "not a processor<N> folder");
+        assert!(dir.join("constant/triSurface/geometry.stl").exists());
+        assert!(dir.join("system/controlDict").exists());
+        // Nothing to clear is fine.
+        clear_previous_mesh(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4486,7 +4486,10 @@ fn test_tor_04_pazj5rl_case_setup_solve_writes_force_coeffs_from_wizard_inputs()
         &[],
         &geometry::patch::PatchSet::default(),
         [-1.0, 0.5, 0.5],
-        &meshing::case_writer::MeshSettings::default(),
+        &meshing::resolution_defaults::default_settings(
+            &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+            &geometry::patch::PatchSet::default(),
+        ),
     )
     .unwrap();
     app.mesh.case_dir = case_dir.clone();

@@ -330,7 +330,7 @@ by `case-writer` (decision 56), not by `meshing`, so `meshing` stays the owner o
 **Decision:** `crates/app/src/change_log.rs` appends one JSON line per override to
 `<project_dir>/<name>.history.jsonl`. `crates/change-history` (Epic notBBDU) is not built here.
 
-**Rationale:** TOR-02-U0wFzhR requires the override to be "record[ed] in the change history," but
+**Rationale:** TOR-02-JUj2d4X requires the override to be "record[ed] in the change history," but
 the rich store is explicitly Epic notBBDU's (Phase 3), which depends on OD4mavv, which depends on
 this epic — building it here would create a backwards dependency. This matches `CLAUDE.md`'s
 already-stated Storage convention ("a JSON/TOML change-history log", PHY-35/PRJ-01); Epic
