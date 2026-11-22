@@ -27,6 +27,90 @@ const BACKGROUND_CELLS_PER_AXIS: u32 = 20;
 /// `constant/polyMesh/boundary` exists yet to read the real patch list from.
 pub const DOMAIN_PATCH_NAME: &str = "domain";
 
+/// Issue #38: the length unit the geometry's coordinates (the imported STL, the refinement
+/// boxes, the material point) are in — the project's unit (TOR-01-SSU1p1F). OpenFOAM reads
+/// every length in metres, so the case writer converts each coordinate it writes with
+/// `to_metres`; nothing OpenFOAM reads is left in the geometry's own unit. There is no default:
+/// the caller names the unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LengthUnit {
+    Millimetre,
+    Metre,
+    Inch,
+}
+
+impl LengthUnit {
+    /// The exact metres per one of this unit (1 in = 0.0254 m by definition).
+    pub fn metres_per_unit(self) -> f64 {
+        match self {
+            LengthUnit::Millimetre => 1e-3,
+            LengthUnit::Metre => 1.0,
+            LengthUnit::Inch => 0.0254,
+        }
+    }
+
+    /// `value` (in this unit) in metres. Millimetres divide by 1000 rather than multiply by
+    /// 1e-3, so a whole number of millimetres converts to the correctly rounded metre value
+    /// (1000 mm × 100 mm → exactly the `0.1` a metre project writes).
+    pub fn to_metres(self, value: f64) -> f64 {
+        match self {
+            LengthUnit::Millimetre => value / 1000.0,
+            LengthUnit::Metre => value,
+            LengthUnit::Inch => value * 0.0254,
+        }
+    }
+
+    /// `value` (in this unit) as the metre value the case files carry: converted in `f64`, then
+    /// written at `f32` precision — the precision the geometry's coordinates are stored in
+    /// (`TriangleMesh` is `f32`), so no digit past what the geometry holds is written. Same
+    /// physical geometry ⇒ same case text in every unit (a 100 mm edge and a 0.1 m edge both
+    /// write `0.1`).
+    pub fn to_written_metres(self, value: f64) -> f32 {
+        self.to_metres(value) as f32
+    }
+
+    /// `metres` converted back to this unit — how a coordinate read from the SI mesh
+    /// (`constant/polyMesh/points`) is placed over the geometry, which stays in its own unit.
+    pub fn from_metres(self, metres: f64) -> f64 {
+        match self {
+            LengthUnit::Millimetre => metres * 1000.0,
+            LengthUnit::Metre => metres,
+            LengthUnit::Inch => metres / 0.0254,
+        }
+    }
+}
+
+/// Issue #38 review: the comment line `write_case` puts in every `blockMeshDict` it writes —
+/// the case's own record that its lengths (and so the mesh `blockMesh`/`snappyHexMesh` build
+/// from it) are in metres. A case meshed before issue #38 has no such line: in a millimetre or
+/// inch project its mesh is in the geometry's unit, so reading it back as metres would put
+/// every highlighted cell 1000× (or 39.37×) off. OpenFOAM ignores the comment.
+pub const SI_LENGTHS_MARKER: &str =
+    "// StokesFOAM: every length in this case is in metres (converted from the project's unit).";
+
+/// Issue #38 review: whether the case's mesh can be read back as metres for a project in
+/// `unit`. A case `write_case` wrote carries `SI_LENGTHS_MARKER`; an older case without it is
+/// still SI in a metre project (it was written in the geometry's unit, which was metres) but
+/// not in a millimetre or inch project. `Err` names the problem; the caller adds the next step
+/// (re-mesh).
+pub fn check_case_lengths_are_si(case_dir: &Path, unit: LengthUnit) -> Result<(), String> {
+    if unit == LengthUnit::Metre {
+        return Ok(());
+    }
+    let path = case_dir.join("system/blockMeshDict");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {} ({e})", path.display()))?;
+    if text.lines().any(|l| l.trim() == SI_LENGTHS_MARKER) {
+        Ok(())
+    } else {
+        Err(
+            "this mesh was written before StokesFOAM converted lengths to metres, so it is not \
+             in the same units as the geometry"
+                .to_string(),
+        )
+    }
+}
+
 /// A patch name becomes a bareword in `snappyHexMeshDict` (`refinementSurfaces { <name> { ... } }`)
 /// with no quoting — an unchecked name containing `{`, `}`, `;`, or a newline could inject
 /// arbitrary dict syntax into the generated file. Patch names are user input (typed into the
@@ -190,8 +274,13 @@ fn face_owners<'a>(
 
 /// Writes `mesh` as an ASCII STL with one `solid` per named patch (and `UNNAMED_REGION` for the
 /// rest) — snappyHexMesh reads each solid as a surface region, which `snappyHexMeshDict` names
-/// as that patch.
-fn write_patch_stl(mesh: &TriangleMesh, patches: &PatchSet, path: &Path) -> std::io::Result<()> {
+/// as that patch. Each vertex is written in metres (`unit.to_metres`, issue #38).
+fn write_patch_stl(
+    mesh: &TriangleMesh,
+    patches: &PatchSet,
+    unit: LengthUnit,
+    path: &Path,
+) -> std::io::Result<()> {
     use std::io::Write;
     let (owner, _) = face_owners(mesh, patches);
     let mut solids: Vec<(String, Vec<usize>)> = Vec::new();
@@ -211,8 +300,8 @@ fn write_patch_stl(mesh: &TriangleMesh, patches: &PatchSet, path: &Path) -> std:
         for &face in faces {
             writeln!(out, "facet normal 0 0 0\n  outer loop")?;
             for i in mesh.triangles[face] {
-                let v = mesh.vertices[i as usize];
-                writeln!(out, "    vertex {} {} {}", v[0], v[1], v[2])?;
+                let [x, y, z] = mesh.vertices[i as usize].map(|c| unit.to_written_metres(c as f64));
+                writeln!(out, "    vertex {x} {y} {z}")?;
             }
             writeln!(out, "  endloop\nendfacet")?;
         }
@@ -221,13 +310,17 @@ fn write_patch_stl(mesh: &TriangleMesh, patches: &PatchSet, path: &Path) -> std:
     out.flush()
 }
 
-/// Writes the meshing case. Every length — the STL, the background block, the refinement
-/// boxes, and `locationInMesh` (the validated material point) — is written in the geometry's own
-/// unit with `blockMeshDict`'s `scale 1`, so all of them share one coordinate system; the
-/// material point is never converted on its own. `material_point` must be finite.
+/// Writes the meshing case. `mesh`, `refinement_boxes`, and `material_point` are in `unit` (the
+/// project's length unit); issue #38: every length OpenFOAM reads — the STL's vertices, the
+/// background block's vertices, the refinement boxes, and `locationInMesh` — is converted with
+/// the same `unit.to_metres` and written in metres under `blockMeshDict`'s `scale 1`, so the case
+/// is SI (forces, coefficients, and y+ all assume it) and every length still shares one
+/// coordinate system. `material_point` must be finite.
+#[allow(clippy::too_many_arguments)]
 pub fn write_case(
     case_dir: &Path,
     mesh: &TriangleMesh,
+    unit: LengthUnit,
     domain: &DomainBox,
     refinement_boxes: &[RefinementBox],
     patches: &PatchSet,
@@ -274,7 +367,7 @@ pub fn write_case(
     std::fs::write(case_dir.join("system/fvSolution"), fv_solution_text())?;
     std::fs::write(
         case_dir.join("system/blockMeshDict"),
-        block_mesh_dict_text(&bbox, upstream, downstream),
+        block_mesh_dict_text(&bbox, upstream, downstream, unit),
     )?;
     let (_, wall_patches) = face_owners(mesh, patches);
     let has_unnamed_faces = face_owners(mesh, patches).0.contains(&None);
@@ -286,12 +379,14 @@ pub fn write_case(
             has_unnamed_faces,
             material_point,
             settings,
+            unit,
         ),
     )?;
 
     write_patch_stl(
         mesh,
         patches,
+        unit,
         &case_dir.join("constant/triSurface/geometry.stl"),
     )?;
 
@@ -340,25 +435,29 @@ fn block_mesh_dict_text(
     bbox: &geometry::mesh::BoundingBox,
     upstream: f64,
     downstream: f64,
+    unit: LengthUnit,
 ) -> String {
     let n = BACKGROUND_CELLS_PER_AXIS;
     // Expand the mesh's own bounding box upstream/downstream along X (the chord axis) and give
     // Y/Z a flat margin equal to the upstream distance, so the domain box fully contains the
-    // geometry plus its named clearance.
-    let x_min = bbox.min[0] as f64 - upstream;
-    let x_max = bbox.max[0] as f64 + downstream;
-    let y_min = bbox.min[1] as f64 - upstream;
-    let y_max = bbox.max[1] as f64 + upstream;
-    let z_min = bbox.min[2] as f64 - upstream;
-    let z_max = bbox.max[2] as f64 + upstream;
+    // geometry plus its named clearance. Computed in the geometry's unit, then each vertex
+    // coordinate is converted to metres (issue #38) — `scale 1` means OpenFOAM reads it as is.
+    let m = |v: f64| unit.to_written_metres(v);
+    let x_min = m(bbox.min[0] as f64 - upstream);
+    let x_max = m(bbox.max[0] as f64 + downstream);
+    let y_min = m(bbox.min[1] as f64 - upstream);
+    let y_max = m(bbox.max[1] as f64 + upstream);
+    let z_min = m(bbox.min[2] as f64 - upstream);
+    let z_max = m(bbox.max[2] as f64 + upstream);
 
     format!(
-        "{header}scale   1;\n\n\
+        "{header}{marker}\nscale   1;\n\n\
          vertices\n(\n    ({x_min} {y_min} {z_min})\n    ({x_max} {y_min} {z_min})\n    ({x_max} {y_max} {z_min})\n    ({x_min} {y_max} {z_min})\n    ({x_min} {y_min} {z_max})\n    ({x_max} {y_min} {z_max})\n    ({x_max} {y_max} {z_max})\n    ({x_min} {y_max} {z_max})\n);\n\n\
          blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({n} {n} {n}) simpleGrading (1 1 1)\n);\n\n\
          edges\n(\n);\n\n\
          boundary\n(\n    {domain}\n    {{\n        type patch;\n        faces\n        (\n            (0 1 2 3)\n            (4 5 6 7)\n            (0 1 5 4)\n            (1 2 6 5)\n            (2 3 7 6)\n            (3 0 4 7)\n        );\n    }}\n);\n",
         header = foam_file_header("blockMeshDict"),
+        marker = SI_LENGTHS_MARKER,
         domain = DOMAIN_PATCH_NAME,
     )
 }
@@ -375,19 +474,15 @@ fn snappy_hex_mesh_dict_text(
     has_unnamed_faces: bool,
     material_point: [f32; 3],
     settings: &MeshSettings,
+    unit: LengthUnit,
 ) -> String {
+    // Issue #38: every coordinate below is converted from the geometry's unit to metres.
+    let m = |v: f64| unit.to_written_metres(v);
     let mut boxes = String::new();
     for (i, rb) in refinement_boxes.iter().enumerate() {
-        let min = [
-            rb.center[0] - rb.half_extents[0],
-            rb.center[1] - rb.half_extents[1],
-            rb.center[2] - rb.half_extents[2],
-        ];
-        let max = [
-            rb.center[0] + rb.half_extents[0],
-            rb.center[1] + rb.half_extents[1],
-            rb.center[2] + rb.half_extents[2],
-        ];
+        let (c, h) = (rb.center.map(f64::from), rb.half_extents.map(f64::from));
+        let min = [m(c[0] - h[0]), m(c[1] - h[1]), m(c[2] - h[2])];
+        let max = [m(c[0] + h[0]), m(c[1] + h[1]), m(c[2] + h[2])];
         boxes.push_str(&format!(
             "    refinementBox{i}\n    {{\n        type searchableBox;\n        min ({} {} {});\n        max ({} {} {});\n    }}\n",
             min[0], min[1], min[2], max[0], max[1], max[2],
@@ -414,7 +509,7 @@ fn snappy_hex_mesh_dict_text(
         ));
     }
     let layers = settings.layers;
-    let [px, py, pz] = material_point;
+    let [px, py, pz] = material_point.map(|p| m(p as f64));
 
     format!(
         "{header}castellatedMesh true;\nsnap            true;\naddLayers       true;\n\n\
@@ -515,6 +610,242 @@ mod tests {
     use super::*;
     use geometry::domain::DomainBox;
 
+    /// A closed axis-aligned box `size` long, its min corner at the origin, all faces named
+    /// `body`.
+    fn box_geometry(size: [f32; 3]) -> (TriangleMesh, PatchSet) {
+        let [a, b, c] = size;
+        let mesh = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [a, 0.0, 0.0],
+                [a, b, 0.0],
+                [0.0, b, 0.0],
+                [0.0, 0.0, c],
+                [a, 0.0, c],
+                [a, b, c],
+                [0.0, b, c],
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        };
+        let mut patches = PatchSet::default();
+        patches.name_patch(&(0..12).collect::<Vec<_>>(), "body");
+        (mesh, patches)
+    }
+
+    /// One project's geometry, all in `unit`: box size, one refinement box (center,
+    /// half-extents), and the material point.
+    struct UnitCase {
+        unit: LengthUnit,
+        size: [f32; 3],
+        refinement: ([f32; 3], [f32; 3]),
+        material_point: [f32; 3],
+    }
+
+    /// The files OpenFOAM reads lengths from, as written for `case` (CR stripped: git's
+    /// autocrlf may check the golden files out with CRLF).
+    fn written_length_files(case: &UnitCase, label: &str) -> Vec<(&'static str, String)> {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-si-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mesh, patches) = box_geometry(case.size);
+        write_case(
+            &dir,
+            &mesh,
+            case.unit,
+            &DomainBox {
+                upstream_chords: 5.0,
+                downstream_chords: 10.0,
+            },
+            &[RefinementBox {
+                center: case.refinement.0,
+                half_extents: case.refinement.1,
+            }],
+            &patches,
+            case.material_point,
+            &MeshSettings::default(),
+        )
+        .expect("write_case");
+        let files = [
+            "system/blockMeshDict",
+            "system/snappyHexMeshDict",
+            "constant/triSurface/geometry.stl",
+        ]
+        .map(|f| {
+            let text = std::fs::read_to_string(dir.join(f)).expect(f);
+            (f, text.replace('\r', ""))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        files.to_vec()
+    }
+
+    /// Compares `files` with `crates/meshing/tests/golden/issue-38/<golden>/`. Run with
+    /// `STOKESFOAM_BLESS_GOLDEN=1` to (re)write the golden files after an intended change.
+    fn assert_matches_golden(files: &[(&str, String)], golden: &str) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden/issue-38")
+            .join(golden);
+        for (name, text) in files {
+            let path = root.join(name.rsplit('/').next().unwrap());
+            if std::env::var_os("STOKESFOAM_BLESS_GOLDEN").is_some() {
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(&path, text).unwrap();
+            }
+            let expected = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("golden file {}: {e}", path.display()))
+                .replace('\r', "");
+            assert_eq!(
+                text,
+                &expected,
+                "{name} differs from golden {}",
+                path.display()
+            );
+        }
+    }
+
+    const MM_BOX: UnitCase = UnitCase {
+        unit: LengthUnit::Millimetre,
+        size: [1000.0, 100.0, 200.0],
+        refinement: ([500.0, 50.0, 100.0], [600.0, 100.0, 150.0]),
+        material_point: [-2000.0, 50.0, 100.0],
+    };
+    const M_BOX: UnitCase = UnitCase {
+        unit: LengthUnit::Metre,
+        size: [1.0, 0.1, 0.2],
+        refinement: ([0.5, 0.05, 0.1], [0.6, 0.1, 0.15]),
+        material_point: [-2.0, 0.05, 0.1],
+    };
+    const IN_BOX: UnitCase = UnitCase {
+        unit: LengthUnit::Inch,
+        size: [40.0, 4.0, 8.0],
+        refinement: ([20.0, 2.0, 4.0], [24.0, 4.0, 6.0]),
+        material_point: [-80.0, 2.0, 4.0],
+    };
+    /// `IN_BOX` in metres (1 in = 0.0254 m).
+    const M_BOX_OF_IN: UnitCase = UnitCase {
+        unit: LengthUnit::Metre,
+        size: [1.016, 0.1016, 0.2032],
+        refinement: ([0.508, 0.0508, 0.1016], [0.6096, 0.1016, 0.1524]),
+        material_point: [-2.032, 0.0508, 0.1016],
+    };
+
+    /// Issue #38 / TOR-01-SSU1p1F: a millimetre project's 1000 × 100 × 200 mm box writes every
+    /// length OpenFOAM reads in metres — the background block spans -5 … 11 m in x (5 and 10
+    /// chords of 1 m), the STL's far corner is (1 0.1 0.2), and the refinement box and
+    /// `locationInMesh` are in metres — matching the golden case.
+    #[test]
+    fn test_issue_38_millimetre_project_writes_si_case_golden() {
+        let files = written_length_files(&MM_BOX, "mm");
+        let block = &files[0].1;
+        assert!(block.contains("scale   1;"), "{block}");
+        assert!(block.contains("    (-5 -5 -5)\n"), "{block}");
+        assert!(block.contains("    (11 5.1 5.2)\n"), "{block}");
+        let snappy = &files[1].1;
+        assert_eq!(snappy_entry(snappy, "locationInMesh"), "(-2 0.05 0.1)");
+        assert!(snappy.contains("min (-0.1 -0.05 -0.05);"), "{snappy}");
+        assert!(snappy.contains("max (1.1 0.15 0.25);"), "{snappy}");
+        assert!(files[2].1.contains("    vertex 1 0.1 0.2\n"));
+        assert_matches_golden(&files, "box-1000x100x200mm");
+    }
+
+    /// Same physical geometry, two unit systems ⇒ the same SI case: every non-numeric token
+    /// identical, every number equal to within the geometry's own storage precision. The
+    /// geometry is `f32` (`TriangleMesh`), so 0.6 m is held as 0.600000024 m while 600 mm is
+    /// exact; 4 f32 ulps relative is the tightest bound the inputs themselves support.
+    fn assert_same_si_case(a: &[(&str, String)], b: &[(&str, String)]) {
+        assert_eq!(a.len(), b.len());
+        for ((name_a, text_a), (name_b, text_b)) in a.iter().zip(b) {
+            assert_eq!(name_a, name_b);
+            let tokens = |s: &str| -> Vec<String> {
+                s.split(|c: char| c.is_whitespace() || "();{}".contains(c))
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
+            let (ta, tb) = (tokens(text_a), tokens(text_b));
+            assert_eq!(ta.len(), tb.len(), "{name_a}: token count");
+            for (x, y) in ta.iter().zip(&tb) {
+                match (x.parse::<f64>(), y.parse::<f64>()) {
+                    (Ok(p), Ok(q)) => {
+                        let tol = 4.0 * f32::EPSILON as f64 * p.abs().max(q.abs());
+                        assert!((p - q).abs() <= tol, "{name_a}: {x} vs {y}");
+                    }
+                    _ => assert_eq!(x, y, "{name_a}"),
+                }
+            }
+        }
+    }
+
+    /// Issue #38: the same box modelled in a metre project (1 × 0.1 × 0.2 m) writes the same
+    /// SI case as the millimetre project, and its own golden case.
+    #[test]
+    fn test_issue_38_metre_project_writes_the_same_si_case_golden() {
+        let mm = written_length_files(&MM_BOX, "mm-vs-m");
+        let m = written_length_files(&M_BOX, "m");
+        assert_same_si_case(&mm, &m);
+        assert!(m[2].1.contains("    vertex 1 0.1 0.2\n"));
+        assert_matches_golden(&m, "box-1x0.1x0.2m");
+    }
+
+    /// Issue #38: an inch project's 40 × 4 × 8 in box writes metres (1 in = 0.0254 m: the far
+    /// corner is (1.016 0.1016 0.2032)) — the same case as the box modelled in metres, and the
+    /// golden case.
+    #[test]
+    fn test_issue_38_inch_project_writes_si_case_golden() {
+        let inch = written_length_files(&IN_BOX, "in");
+        assert!(inch[2].1.contains("    vertex 1.016 0.1016 0.2032\n"));
+        assert_eq!(
+            snappy_entry(&inch[1].1, "locationInMesh"),
+            "(-2.032 0.0508 0.1016)"
+        );
+        let m = written_length_files(&M_BOX_OF_IN, "m-of-in");
+        assert_same_si_case(&inch, &m);
+        assert_matches_golden(&inch, "box-40x4x8in");
+    }
+
+    /// Issue #38: the unit conversions are exact definitions, and back-conversion recovers the
+    /// geometry's unit (the overlay of SI mesh points on the geometry).
+    #[test]
+    fn test_issue_38_length_unit_round_trips() {
+        assert_eq!(LengthUnit::Millimetre.to_metres(100.0), 0.1);
+        assert_eq!(LengthUnit::Metre.to_metres(0.1), 0.1);
+        assert_eq!(LengthUnit::Inch.to_metres(1.0), 0.0254);
+        assert_eq!(LengthUnit::Millimetre.metres_per_unit(), 1e-3);
+        assert_eq!(LengthUnit::Inch.metres_per_unit(), 0.0254);
+        for unit in [LengthUnit::Millimetre, LengthUnit::Metre, LengthUnit::Inch] {
+            for v in [-2000.0, 0.0, 0.5, 39.37, 1234.5] {
+                let back = unit.from_metres(unit.to_metres(v));
+                assert!(
+                    (back - v).abs() <= 1e-9 * v.abs().max(1.0),
+                    "{unit:?} {v} -> {back}"
+                );
+            }
+        }
+    }
+
+    /// The value of the single `key value;` line in `text`.
+    fn snappy_entry(text: &str, key: &str) -> String {
+        text.lines()
+            .map(str::trim)
+            .find_map(|l| l.strip_prefix(key))
+            .map(|rest| rest.trim().trim_end_matches(';').to_string())
+            .unwrap_or_else(|| panic!("no {key} in {text}"))
+    }
+
     #[test]
     fn test_mesh_settings_validate_bounds_levels() {
         let ok = MeshSettings {
@@ -569,6 +900,7 @@ mod tests {
         write_case(
             &dir,
             &mesh,
+            LengthUnit::Metre,
             &domain,
             &refinement_boxes,
             &patches,
@@ -615,6 +947,7 @@ mod tests {
         let result = write_case(
             &dir,
             &mesh,
+            LengthUnit::Metre,
             &domain,
             &[],
             &patches,
@@ -639,6 +972,7 @@ mod tests {
                 surface_level_max: 1,
                 ..Default::default()
             },
+            LengthUnit::Metre,
         );
         assert!(text.contains("            level (0 1);\n"));
         assert!(text.contains("    resolveFeatureAngle 30;\n"));
@@ -701,6 +1035,7 @@ mod tests {
         write_case(
             &dir,
             &mesh,
+            LengthUnit::Metre,
             &DomainBox {
                 upstream_chords: 5.0,
                 downstream_chords: 10.0,
@@ -784,8 +1119,17 @@ mod tests {
                 layers,
                 ..Default::default()
             };
-            let err = write_case(&dir, &mesh, &domain, &[], &patches, point, &settings)
-                .expect_err("must be refused");
+            let err = write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Metre,
+                &domain,
+                &[],
+                &patches,
+                point,
+                &settings,
+            )
+            .expect_err("must be refused");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
             assert!(!dir.join("system/snappyHexMeshDict").exists());
         }
@@ -809,7 +1153,7 @@ mod tests {
             min: [0.0, 0.0, 0.0],
             max: [1.0, 1.0, 1.0],
         };
-        let original = block_mesh_dict_text(&bbox, 1.0, 2.0);
+        let original = block_mesh_dict_text(&bbox, 1.0, 2.0, LengthUnit::Metre);
         assert!(original.contains("(20 20 20)"));
 
         let r1 = rescale_block_mesh_cells(&original, std::f64::consts::SQRT_2).unwrap();
@@ -844,6 +1188,7 @@ mod tests {
         write_case(
             &dir,
             &test_mesh(),
+            LengthUnit::Metre,
             &DomainBox {
                 upstream_chords: 10.0,
                 downstream_chords: 20.0,
