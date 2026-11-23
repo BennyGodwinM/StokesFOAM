@@ -25,6 +25,12 @@ pub const CHECKMESH_FAIL_3: &str = include_str!("../fixtures/checkMesh-fail-3.tx
 pub const CHECKMESH_ALLGEOMETRY_SNAPPY_V2406: &str =
     include_str!("../fixtures/checkMesh-allGeometry-snappy-v2406.txt");
 
+/// Issue #81 review: real `checkMesh -allGeometry` output (v2406, WSL2) of a bad mesh: a
+/// blockMesh hex block sheared 80.5 degrees. Non-orthogonality 80.5, `***Max skewness = 6`,
+/// and the advisory `***Cells with small determinant` (minimum 0); "Failed 2 mesh checks.".
+pub const CHECKMESH_ALLGEOMETRY_SHEARED_V2406: &str =
+    include_str!("../fixtures/checkMesh-allGeometry-sheared-v2406.txt");
+
 /// Issue #81: the same case on OpenFOAM 11 (243 concave cells, "Failed 1 mesh checks.").
 pub const CHECKMESH_ALLGEOMETRY_SNAPPY_OF11: &str =
     include_str!("../fixtures/checkMesh-allGeometry-snappy-of11.txt");

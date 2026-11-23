@@ -123,6 +123,30 @@ fn assert_good_mesh_passes(
         .checks
         .iter()
         .any(|c| c.name == OTHER_CHECKMESH_FAILURES));
+    // The four -allGeometry advisories stay visible as non-gating rows, concave cells past
+    // its threshold (issue #81 review).
+    let advisory: Vec<&str> = outcome
+        .checks
+        .iter()
+        .filter(|c| c.advisory.is_some())
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(
+        advisory,
+        [
+            "Face tets",
+            "Cell determinant",
+            "Concave cells",
+            "Interpolation weight"
+        ],
+        "{version} {what}"
+    );
+    let concave = outcome
+        .checks
+        .iter()
+        .find(|c| c.name == "Concave cells")
+        .unwrap();
+    assert_eq!(concave.advisory, Some(true), "{version} {what}: {concave:?}");
     let mut bridge = Wsl2Bridge::for_installation(installation);
     let (code, plain) = run(&mut bridge, "checkMesh", &["-case", &wsl_path(dir)]);
     std::fs::write(dir.join("log.checkMesh.plain"), &plain).unwrap();
@@ -393,6 +417,13 @@ fn real_issue_81_a_bad_mesh_still_fails_the_gate_on_both_versions() {
             "{version}: sheared mesh passed non-orthogonality: {checks:?}"
         );
         assert!(checks.iter().any(|c| !c.passed));
+        // Its zero cell determinant shows as an advisory past its threshold, without deciding
+        // the verdict (the named rows do).
+        let det = checks
+            .iter()
+            .find(|c| c.name == "Cell determinant")
+            .expect("Cell determinant row");
+        assert_eq!(det.advisory, Some(true), "{version}: {det:?}");
         println!(
             "{version} sheared block: gate fails, non-orthogonality {} (limit {})",
             non_ortho.value_text, non_ortho.limit
