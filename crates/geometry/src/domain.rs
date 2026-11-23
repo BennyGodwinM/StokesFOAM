@@ -16,13 +16,40 @@ impl DomainBox {
     pub fn dimensions(&self, chord: f64) -> (f64, f64) {
         (self.upstream_chords * chord, self.downstream_chords * chord)
     }
+
+    /// Issue #83 review (Forms, no silent fallback): the problem with the "Upstream (chords)"
+    /// value, if any, naming the fix. A zero, negative, or non-finite value would invert or
+    /// collapse the domain.
+    pub fn upstream_problem(&self) -> Option<String> {
+        chords_problem("Upstream (chords)", self.upstream_chords)
+    }
+
+    /// The problem with the "Downstream (chords)" value, if any, naming the fix.
+    pub fn downstream_problem(&self) -> Option<String> {
+        chords_problem("Downstream (chords)", self.downstream_chords)
+    }
 }
+
+fn chords_problem(field: &str, value: f64) -> Option<String> {
+    (!(value.is_finite() && value >= 0.0)).then(|| {
+        format!("{field} must be a number of 0 or more. Enter 0 or a positive number of chords.")
+    })
+}
+
+/// The axis names, in order, used in field labels and messages.
+pub const AXES: [&str; 3] = ["X", "Y", "Z"];
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RefinementBox {
     pub center: [f32; 3],
     pub half_extents: [f32; 3],
 }
+
+/// Issue #83: the margin "Add Refinement Box" leaves around the body, in chords (the body's
+/// X extent, as for the domain): this much upstream (−X) and on every side (±Y, ±Z)…
+pub const REFINEMENT_BOX_MARGIN_CHORDS: f32 = 0.5;
+/// …and this much downstream (+X), so the box also covers the near wake.
+pub const REFINEMENT_BOX_WAKE_CHORDS: f32 = 1.5;
 
 impl RefinementBox {
     /// A refinement box sized directly from the mesh's own bounding box.
@@ -32,6 +59,233 @@ impl RefinementBox {
             center: bbox.center(),
             half_extents: bbox.half_extents(),
         }
+    }
+
+    /// Issue #83 (TOR-01-uyJdbzz): the box "Add Refinement Box" creates. A box exactly the
+    /// size of a closed body holds no fluid cell (snappyHexMesh removes every cell inside the
+    /// body), so this one is the body's bounds plus `REFINEMENT_BOX_MARGIN_CHORDS` upstream and
+    /// on every side and `REFINEMENT_BOX_WAKE_CHORDS` downstream, clipped to the domain
+    /// (`DomainBox::world_bounds`) so it never asks for refinement outside the mesh.
+    ///
+    /// The wake is always placed along **+X**: the domain is laid out the same way (upstream
+    /// along −X, downstream along +X), and Case Setup's flow direction is not used here.
+    ///
+    /// `None` when the domain has a problem (`DomainBox::upstream_problem` /
+    /// `downstream_problem`), or when clipping leaves no positive extent on some axis. A box
+    /// is never produced inverted or empty.
+    pub fn around_body(mesh: &TriangleMesh, domain: &DomainBox) -> Option<Self> {
+        if domain.upstream_problem().is_some() || domain.downstream_problem().is_some() {
+            return None;
+        }
+        let bbox = mesh.bounding_box();
+        let chord = bbox.extent(0);
+        let margin = REFINEMENT_BOX_MARGIN_CHORDS * chord;
+        let wake = REFINEMENT_BOX_WAKE_CHORDS * chord;
+        let (domain_min, domain_max) = domain.world_bounds(mesh);
+        let mut min = [
+            bbox.min[0] - margin,
+            bbox.min[1] - margin,
+            bbox.min[2] - margin,
+        ];
+        let mut max = [
+            bbox.max[0] + wake,
+            bbox.max[1] + margin,
+            bbox.max[2] + margin,
+        ];
+        for a in 0..3 {
+            min[a] = min[a].max(domain_min[a]);
+            max[a] = max[a].min(domain_max[a]);
+            // Also refuses NaN bounds (`partial_cmp` is `None`).
+            if min[a].partial_cmp(&max[a]) != Some(std::cmp::Ordering::Less) {
+                return None;
+            }
+        }
+        Some(Self::from_bounds(min, max))
+    }
+
+    /// Issue #83 review (Forms, no silent fallback): the problem with box `number`'s
+    /// half-size on `axis` (0..3), if any, naming the fix. A half-size that is zero, negative,
+    /// or not a finite number would give a box that refines nothing or is inverted.
+    pub fn half_size_problem(&self, number: usize, axis: usize) -> Option<String> {
+        let v = self.half_extents[axis];
+        (!(v.is_finite() && v > 0.0)).then(|| {
+            format!(
+                "Box {number} half-size {} must be a number greater than 0. Enter a positive \
+                 size.",
+                AXES[axis]
+            )
+        })
+    }
+
+    /// The problem with box `number`'s centre on `axis`, if any: it must be a finite number.
+    pub fn centre_problem(&self, number: usize, axis: usize) -> Option<String> {
+        (!self.center[axis].is_finite()).then(|| {
+            format!(
+                "Box {number} centre {} must be a finite number. Enter a coordinate.",
+                AXES[axis]
+            )
+        })
+    }
+
+    /// The first problem with box `number` (1-based), if any.
+    pub fn problem(&self, number: usize) -> Option<String> {
+        (0..3).find_map(|a| {
+            self.centre_problem(number, a)
+                .or_else(|| self.half_size_problem(number, a))
+        })
+    }
+
+    /// Issue #83 review: whether any part of the box lies outside `domain` around `mesh` —
+    /// the part outside refines nothing.
+    pub fn leaves_domain(&self, mesh: &TriangleMesh, domain: &DomainBox) -> bool {
+        let (min, max) = self.bounds();
+        let (domain_min, domain_max) = domain.world_bounds(mesh);
+        (0..3).any(|a| min[a] < domain_min[a] || max[a] > domain_max[a])
+    }
+
+    /// The box with the given (min, max) corners.
+    pub fn from_bounds(min: [f32; 3], max: [f32; 3]) -> Self {
+        Self {
+            center: [0, 1, 2].map(|a| (min[a] + max[a]) / 2.0),
+            half_extents: [0, 1, 2].map(|a| (max[a] - min[a]) / 2.0),
+        }
+    }
+
+    /// The box's (min, max) corners.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (
+            [0, 1, 2].map(|a| self.center[a] - self.half_extents[a]),
+            [0, 1, 2].map(|a| self.center[a] + self.half_extents[a]),
+        )
+    }
+}
+
+#[cfg(test)]
+mod refinement_box_tests {
+    use super::*;
+
+    fn wing_box() -> TriangleMesh {
+        let (x, y, z) = (1000.0f32, 100.0f32, 200.0f32);
+        TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [x, 0.0, 0.0],
+                [x, y, 0.0],
+                [0.0, y, 0.0],
+                [0.0, 0.0, z],
+                [x, 0.0, z],
+                [x, y, z],
+                [0.0, y, z],
+            ],
+            triangles: vec![[0, 1, 2], [4, 5, 6]],
+        }
+    }
+
+    /// Issue #83: the added box is the body's bounds plus 0.5 chord upstream and on every side
+    /// and 1.5 chords downstream, so it holds fluid all around the body and in its wake.
+    #[test]
+    fn test_issue_83_box_encloses_fluid_around_the_body_and_its_wake() {
+        let domain = DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        let (min, max) = RefinementBox::around_body(&wing_box(), &domain)
+            .unwrap()
+            .bounds();
+        let expect_min = [-500.0, -500.0, -500.0];
+        let expect_max = [2500.0, 600.0, 700.0];
+        for a in 0..3 {
+            assert!((min[a] - expect_min[a]).abs() < 1e-3, "min {min:?}");
+            assert!((max[a] - expect_max[a]).abs() < 1e-3, "max {max:?}");
+        }
+    }
+
+    /// Issue #83: a domain tighter than the margins clips the box to the domain.
+    #[test]
+    fn test_issue_83_box_is_clipped_to_the_domain() {
+        let domain = DomainBox {
+            upstream_chords: 0.25,
+            downstream_chords: 1.0,
+        };
+        let mesh = wing_box();
+        let (domain_min, domain_max) = domain.world_bounds(&mesh);
+        let (min, max) = RefinementBox::around_body(&mesh, &domain).unwrap().bounds();
+        for a in 0..3 {
+            assert!(min[a] >= domain_min[a] - 1e-3 && max[a] <= domain_max[a] + 1e-3);
+        }
+        assert!((min[0] - -250.0).abs() < 1e-3, "{min:?}");
+        assert!((max[0] - 2000.0).abs() < 1e-3, "{max:?}");
+        assert!((max[1] - 350.0).abs() < 1e-3, "{max:?}");
+    }
+
+    /// Issue #83 review: a half-size of 0, a negative value, infinity, or NaN is a named
+    /// problem (no silent clamping), and so is a non-finite centre; a valid box has none.
+    #[test]
+    fn test_issue_83_invalid_half_size_or_centre_is_a_named_problem() {
+        let ok = RefinementBox {
+            center: [1.0, 2.0, 3.0],
+            half_extents: [1.0, 1.0, 1.0],
+        };
+        assert_eq!(ok.problem(1), None);
+        for bad in [0.0, -2.0, f32::INFINITY, f32::NAN] {
+            let mut b = ok;
+            b.half_extents[1] = bad;
+            assert_eq!(
+                b.half_size_problem(1, 1).as_deref(),
+                Some("Box 1 half-size Y must be a number greater than 0. Enter a positive size."),
+                "{bad}"
+            );
+            assert_eq!(b.problem(1), b.half_size_problem(1, 1));
+        }
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut b = ok;
+            b.center[2] = bad;
+            assert_eq!(
+                b.problem(2).as_deref(),
+                Some("Box 2 centre Z must be a finite number. Enter a coordinate.")
+            );
+        }
+    }
+
+    /// Issue #83 review: a domain chord value of 0, a negative value, infinity, or NaN is a
+    /// named problem, and no box is added around the body for it (never an inverted box).
+    #[test]
+    fn test_issue_83_invalid_domain_is_a_named_problem_and_adds_no_box() {
+        for bad in [-1.0, f64::INFINITY, f64::NAN] {
+            let domain = DomainBox {
+                upstream_chords: bad,
+                downstream_chords: 20.0,
+            };
+            assert_eq!(
+                domain.upstream_problem().as_deref(),
+                Some(
+                    "Upstream (chords) must be a number of 0 or more. Enter 0 or a positive number \
+                     of chords."
+                ),
+                "{bad}"
+            );
+            assert_eq!(RefinementBox::around_body(&wing_box(), &domain), None);
+            let domain = DomainBox {
+                upstream_chords: 10.0,
+                downstream_chords: bad,
+            };
+            assert!(domain.downstream_problem().is_some(), "{bad}");
+            assert_eq!(RefinementBox::around_body(&wing_box(), &domain), None);
+        }
+    }
+
+    /// Issue #83 review: a box moved partly outside the domain is reported as leaving it.
+    #[test]
+    fn test_issue_83_box_leaving_the_domain_is_detected() {
+        let domain = DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        let mesh = wing_box();
+        let mut b = RefinementBox::around_body(&mesh, &domain).unwrap();
+        assert!(!b.leaves_domain(&mesh, &domain));
+        b.center[0] = -12_000.0;
+        assert!(b.leaves_domain(&mesh, &domain));
     }
 }
 

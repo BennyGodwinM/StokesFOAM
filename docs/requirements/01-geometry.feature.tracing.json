@@ -544,7 +544,7 @@
       }
     },
     {
-      "id": "TOR-01-gjbVCHn",
+      "id": "TOR-01-puC1MPt",
       "traces_to": {
         "vision": [
           {
@@ -560,7 +560,8 @@
           }
         ],
         "claude_md": []
-      }
+      },
+      "rationale": "Supersedes TOR-01-gjbVCHn (CR-BPGlP17): the wrap fills the voxel interior (issue #44), so the 2 mm bound applies to the wrapped surface's deviation from the original and the reverse deviation is reported separately."
     },
     {
       "id": "TOR-01-15Ha9W0",

@@ -2356,6 +2356,13 @@ impl StokesFoamApp {
         if case_rewritten {
             self.case_setup.solved = false;
         }
+        // Issue #83 review: Mesh was refused for an invalid S-01 domain or refinement-box
+        // value. Go to the Geometry Workspace with that field focused, where its message is
+        // shown next to it. The S-02 banner stays for when the user comes back.
+        if let Some(field) = self.mesh.s01_focus.take() {
+            self.geometry.focus_request = Some(field);
+            self.active_tab = 0;
+        }
     }
 
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: one project core count — whichever screen's field the
