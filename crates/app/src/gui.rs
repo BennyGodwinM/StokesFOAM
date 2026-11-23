@@ -945,7 +945,8 @@ impl StokesFoamApp {
         } else {
             self.deferred_save = None;
             self.last_state_edit_at = None;
-            self.append_pending_state_history();
+            // A failed write is reported by the next frame's flush, not mid-edit.
+            self.append_pending_state_history(false);
             self.save_project_file(after);
         }
     }
@@ -1213,9 +1214,12 @@ impl StokesFoamApp {
     const STATE_EDIT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// Whether an edit may still be going on: a mouse button is down (a drag) or a text field
-    /// has focus (a value being typed).
+    /// has focus (a value being typed). A focused `TextEdit` publishes where its caret is
+    /// (`PlatformOutput::ime`) in the frame it is drawn; a focused button does not — it is not
+    /// a value being typed — so `Context::wants_keyboard_input`, true for either, is not used.
+    /// Read after the frame's widgets ran.
     fn interaction_in_progress(ctx: &egui::Context) -> bool {
-        ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input()
+        ctx.input(|i| i.pointer.any_down()) || ctx.output(|o| o.ime.is_some())
     }
 
     /// Writes the queued edits (and the saved state waiting for them) when the interaction that
@@ -1239,7 +1243,7 @@ impl StokesFoamApp {
     /// action, and the edits are written ahead of the next ones.
     fn flush_state_history(&mut self) {
         self.last_state_edit_at = None;
-        self.append_pending_state_history();
+        self.append_pending_state_history(true);
         // The state whose save waited for these entries goes to disk right after them, so a
         // crash never leaves the saved project ahead of its change history.
         if let Some(state) = self.deferred_save.take() {
@@ -1248,7 +1252,9 @@ impl StokesFoamApp {
     }
 
     /// Appends the queued state edits to the change history file (see `flush_state_history`).
-    fn append_pending_state_history(&mut self) {
+    /// A failed write keeps the entries queued; `report` shows the banner now, otherwise the
+    /// next frame's flush retries and shows it.
+    fn append_pending_state_history(&mut self, report: bool) {
         if self.pending_state_edits.is_empty() {
             return;
         }
@@ -1265,12 +1271,15 @@ impl StokesFoamApp {
             }
             Err(e) => {
                 tracing::error!("change history: edits could not be recorded: {e}");
-                self.project_banner = Some(ErrorBanner::new(
-                    format!("The change history could not be saved ({e})."),
-                    "Check the project folder is writable and the disk is not full; the edits \
-                     will be saved with your next change.",
-                    "Dismiss",
-                ));
+                if report {
+                    self.project_banner = Some(ErrorBanner::new(
+                        format!("The change history could not be saved ({e})."),
+                        "Check the project folder is writable and the disk is not full; the edits \n                         will be saved with your next change.",
+                        "Dismiss",
+                    ));
+                } else {
+                    self.last_state_edit_at = Some(self.now());
+                }
                 self.pending_state_edits.requeue(entries);
             }
         }

@@ -8672,7 +8672,21 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     // Alpha's file is exactly what it was, and its queued change history was written to it.
     assert_eq!(std::fs::read(&alpha_file).unwrap(), alpha_bytes);
     let alpha_log = change_history::ChangeLog::load(&dir, alpha).unwrap();
-    assert_eq!(alpha_log.entries().len(), 1, "{:?}", alpha_log.entries());
+    // Its queued Case Setup change, and (issue #49) its own domain edit: both in Alpha's log.
+    assert_eq!(
+        alpha_log
+            .entries()
+            .iter()
+            .filter(|e| e.kind != crate::state_history::PROJECT_EDIT_KIND)
+            .count(),
+        1,
+        "{:?}",
+        alpha_log.entries()
+    );
+    assert!(alpha_log
+        .entries()
+        .iter()
+        .any(|e| e.field.as_deref() == Some("Domain downstream (chords)")));
 
     // An edit made now lands in Beta's file.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
@@ -8697,10 +8711,28 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     assert!(!app.undo.can_undo());
     assert_eq!(app.geometry.project.as_ref().unwrap().name, beta);
     assert_eq!(app.geometry.domain, GeometryWorkspace::default().domain);
-    // Beta's history holds none of Alpha's edits.
-    assert!(change_history::ChangeLog::load(&dir, beta)
-        .map(|log| log.entries().is_empty())
-        .unwrap_or(true));
+    // Beta's history holds none of Alpha's edits (its downstream distance 20 -> 22); it holds
+    // only Beta's own (issue #49): the 20 -> 31 edit, then the undo of it, 31 -> 20.
+    let beta_edits: Vec<(String, String)> = change_history::ChangeLog::load(&dir, beta)
+        .map(|log| {
+            log.entries()
+                .iter()
+                .map(|e| {
+                    (
+                        e.old_value.clone().unwrap_or_default(),
+                        e.new_value.clone().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        beta_edits,
+        vec![
+            ("20".to_string(), "31".to_string()),
+            ("31".to_string(), "20".to_string())
+        ]
+    );
     // Alpha's Run History was swapped for Beta's (empty) one.
     assert!(app.run_monitoring.history.records.is_empty());
     drop(app);
@@ -8761,6 +8793,10 @@ fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
     );
     // Its saves still go to its own file.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    // The dialog's name field still has focus, so the save waits for that edit's history entry
+    // (written when focus ends, or after the 5 s fallback).
+    app.clock_offset += Duration::from_secs(6);
+    frame(&ctx, &mut app, vec![]);
     app.writer.flush();
     let (state, _) = project_store::autosave::load_stamped::<ProjectState>(&file).unwrap();
     assert_eq!(state.geometry.domain.downstream_chords, 33.0);
