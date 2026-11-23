@@ -1829,7 +1829,7 @@ impl StokesFoamApp {
                     ui.set_max_width(ABOUT_DIALOG_WIDTH);
                     ui.label(about_dialog_version_text());
                     ui.label(format!("Theme: {:?} (follows system)", self.mode));
-                    // INT-20 / TOR-01-RtqU4xu: the OpenFOAM licence notice.
+                    // INT-20 / TOR-01-6mzIe5M: the OpenFOAM licence notice.
                     for line in ABOUT_OPENFOAM_NOTICE {
                         ui.add(egui::Label::new(line).wrap());
                     }
@@ -1944,15 +1944,16 @@ fn about_dialog_version_text() -> String {
 /// The width the About dialog's text wraps at — inside the 1024 x 768 minimum window.
 const ABOUT_DIALOG_WIDTH: f32 = 440.0;
 
-/// INT-20 / TOR-01-RtqU4xu: what the About dialog says about OpenFOAM — its licence, that it
-/// runs as a separate program, and that StokesFOAM is not endorsed (CLAUDE.md "Important
-/// Reminders").
-const ABOUT_OPENFOAM_NOTICE: [&str; 3] = [
+/// INT-20 / TOR-01-6mzIe5M: what the About dialog says about OpenFOAM — its licence (version 3
+/// or later), that it runs as a separate program, that StokesFOAM is not endorsed, and whose
+/// trademark the name is (CLAUDE.md "Important Reminders").
+const ABOUT_OPENFOAM_NOTICE: [&str; 4] = [
     "StokesFOAM runs OpenFOAM, which is licensed under the GNU General Public License, version 3 \
-     (GPL-3.0).",
+     or later (GPL-3.0-or-later).",
     "OpenFOAM runs as a separate program that StokesFOAM starts; it is not linked into \
      StokesFOAM.",
     "StokesFOAM is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation.",
+    "OpenFOAM® is a registered trademark of OpenCFD Ltd.",
 ];
 
 /// TOR-01-x9cOO3y: the single page heading shown in the central panel for a given workflow-bar
