@@ -798,7 +798,8 @@ fn real_issue_83_added_refinement_box_refines_fluid_cells_on_both_versions() {
     let base = 250.0;
     let sizes = achieved(base);
     let (mesh, _, domain) = wing_box();
-    let s01_box = RefinementBox::around_body(&mesh, &domain);
+    let s01_box =
+        RefinementBox::around_body(&mesh, &domain).expect("the fixture domain holds the box");
     let (bmin, bmax) = s01_box_bounds(&s01_box);
     let (body_min, body_max) = ([0.0, 0.0, 0.0], [1000.0, 100.0, 200.0]);
     for (version, installation) in installations() {
@@ -820,12 +821,21 @@ fn real_issue_83_added_refinement_box_refines_fluid_cells_on_both_versions() {
                 inside_box && !inside_body
             })
             .collect();
-        assert!(
-            in_box.len() > 100,
-            "{version}: only {} fluid cells in the added box",
-            in_box.len()
+        // Issue #83 review: the exact level-2 fluid-cell count (the same on both versions) and
+        // the claimed edge lengths, not just "more than 100".
+        assert_eq!(
+            in_box.len(),
+            15232,
+            "{version}: fluid cells in the added box"
         );
         let want = sizes.map(|v| v / 4.0);
+        for (a, claimed) in [62.5, 62.0370, 62.3457].into_iter().enumerate() {
+            assert!(
+                (want[a] - claimed).abs() < 1e-3,
+                "{version}: axis {a} base/4 is {} mm, claimed {claimed} mm",
+                want[a]
+            );
+        }
         for &c in &in_box {
             assert_eq!(levels[c], 2, "{version}: box cell {c}");
             assert_size(&bounds[c], want, &format!("{version} box cell {c}"));

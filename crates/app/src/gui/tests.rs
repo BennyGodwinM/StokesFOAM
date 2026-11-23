@@ -6990,7 +6990,7 @@ fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
         &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note()
     ));
     press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
-    let bounds = "From (-0.50, -0.50, -0.50) to (2.50, 1.50, 1.50) m";
+    let bounds = "From (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5) m";
     let output = frames_until_visible(
         &ctx,
         &mut app,
@@ -7010,8 +7010,74 @@ fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
     frames_until_visible(
         &ctx,
         &mut app,
-        &["From (0.50, -0.50, -0.50) to (3.50, 1.50, 1.50) m"],
+        &["From (0.5, -0.5, -0.5) to (3.5, 1.5, 1.5) m"],
     );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #83 review (Forms, no silent fallback): on S-01 a box half-size of 0, a negative
+/// value, infinity, or NaN is not clamped. The field keeps the value and the problem and fix
+/// are shown next to it. A box moved partly out of the domain shows a warning by its centre
+/// fields. A domain chord value that is not greater than 0 shows its problem next to its
+/// field, and "Add Refinement Box" then adds no box and says why.
+#[test]
+fn test_issue_83_s01_invalid_box_and_domain_values_are_named_not_clamped() {
+    use crate::screens::geometry_workspace::GeometryWorkspace;
+    let dir = unique_dir("issue-83-invalid");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.geometry.add_refinement_box();
+    let good = app.geometry.refinement_boxes[0];
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    frames_until_visible(&ctx, &mut app, &["Box 1 half-size X"]);
+
+    let problem = "Box 1 half-size X must be a number greater than 0. Enter a positive size.";
+    for bad in [0.0f32, -2.0, f32::INFINITY, f32::NAN] {
+        app.geometry.refinement_boxes[0] = good;
+        app.geometry.refinement_boxes[0].half_extents[0] = bad;
+        frames_until_visible(&ctx, &mut app, &[problem]);
+        // Never clamped into a valid size. (egui's DragValue itself turns NaN into infinity,
+        // which is just as invalid and still shows the problem.)
+        let kept = app.geometry.refinement_boxes[0].half_extents[0];
+        assert!(
+            kept.to_bits() == bad.to_bits() || (bad.is_nan() && kept.is_infinite()),
+            "{bad} was changed to {kept}"
+        );
+        assert!(
+            app.geometry.refinement_boxes[0]
+                .half_size_problem(1, 0)
+                .is_some(),
+            "{bad} -> {kept} must stay a named problem"
+        );
+    }
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.refinement_boxes[0].center[0] = -1.0e6;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[GeometryWorkspace::box_leaves_domain_warning(1).as_str()],
+    );
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.domain.upstream_chords = -1.0;
+    let upstream = "Upstream (chords) must be a number greater than 0. Enter a positive number of \
+                    chords.";
+    let output = frames_until_visible(&ctx, &mut app, &[upstream]);
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    frames_until_visible(&ctx, &mut app, &[&format!("No box was added. {upstream}")]);
+    assert_eq!(app.geometry.refinement_boxes.len(), 1, "no box was added");
+
     WINDOW_SIZE.with(|s| s.set(SCREEN));
     let _ = std::fs::remove_dir_all(&dir);
 }
