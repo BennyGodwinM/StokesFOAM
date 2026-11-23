@@ -196,6 +196,20 @@ impl ConvergenceStudy {
     }
 }
 
+/// Issue #40: which study, if any, the credibility record of a run cites for mesh convergence
+/// — and, when none, why not (`StudyStore::mesh_study_for_run`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeshStudy<'a> {
+    /// The latest completed study that covers the run.
+    Covers(&'a ConvergenceStudy),
+    /// No completed study of the run's case.
+    NoStudy,
+    /// The case's latest completed study covers another run (named).
+    OtherRun(&'a str),
+    /// The case's latest completed study was saved before studies recorded their run.
+    Unbound,
+}
+
 /// Every study recorded for a project, in `<project>.convergence.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StudyStore {
@@ -233,6 +247,26 @@ impl StudyStore {
         }
     }
 
+    /// Issue #40: what the credibility record of run `run_id` (a run of `base_case`) cites for
+    /// mesh convergence — the latest completed study covering it, else why there is none.
+    pub fn mesh_study_for_run(&self, base_case: &Path, run_id: &str) -> MeshStudy<'_> {
+        if let Some(study) = self.latest_completed_for_run(base_case, run_id) {
+            return MeshStudy::Covers(study);
+        }
+        match self
+            .studies
+            .iter()
+            .rev()
+            .find(|s| s.base_case == base_case && s.is_complete())
+        {
+            Some(s) => match &s.run_id {
+                Some(other) => MeshStudy::OtherRun(other),
+                None => MeshStudy::Unbound,
+            },
+            None => MeshStudy::NoStudy,
+        }
+    }
+
     /// Issue #40: the latest completed study of `base_case` that covers run `run_id` — the one
     /// the credibility record of that run cites.
     pub fn latest_completed_for_run(
@@ -250,15 +284,108 @@ impl StudyStore {
     }
 }
 
-/// Issue #40: the run a study of `base_case` started now covers — the latest run in `runs`
-/// that solved `base_case` (its `mesh-0` is that case and mesh as they are). `None` when no
-/// recorded run solved it.
-pub fn covered_run(runs: &run_control::history::RunHistory, base_case: &Path) -> Option<String> {
-    runs.records
+/// Issue #40: why a convergence study cannot be bound to a run of its base case — each names
+/// the problem; `next_action` names what the user does about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoverRefusal {
+    /// No recorded run solved the base case.
+    NoRun,
+    /// The latest run of the base case did not finish successfully.
+    RunNotFinished { run_id: String, status: String },
+    /// The base case has no mesh (`constant/polyMesh`).
+    NoMesh,
+    /// The base case was meshed again after its latest run started.
+    ReMeshed { run_id: String },
+}
+
+impl std::fmt::Display for CoverRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoverRefusal::NoRun => write!(f, "this case has not been run yet"),
+            CoverRefusal::RunNotFinished { run_id, status } => write!(
+                f,
+                "the latest run of this case ({run_id}) did not finish successfully ({status})"
+            ),
+            CoverRefusal::NoMesh => write!(f, "this case has no mesh (constant/polyMesh)"),
+            CoverRefusal::ReMeshed { run_id } => write!(
+                f,
+                "this case was re-meshed after its latest run ({run_id}), so no run used the \
+                 current mesh"
+            ),
+        }
+    }
+}
+
+impl CoverRefusal {
+    pub fn next_action(&self) -> &'static str {
+        match self {
+            CoverRefusal::NoMesh => {
+                "Generate the mesh on the Mesh Workspace (S-02), run the case on Run & \
+                 Monitoring (S-04), then start the study again."
+            }
+            CoverRefusal::NoRun => {
+                "Run the base case on Run & Monitoring (S-04) first, then start the study again."
+            }
+            CoverRefusal::RunNotFinished { .. } | CoverRefusal::ReMeshed { .. } => {
+                "Run the base case again on Run & Monitoring (S-04) until it finishes, then \
+                 start the study again."
+            }
+        }
+    }
+}
+
+/// The mesh files only mesh generation writes (`blockMesh`, `snappyHexMesh`, and the
+/// `reconstructPar -constant` of a parallel mesh). A parallel solve's own `reconstructPar`
+/// leaves them alone — though OpenFOAM 11's adds `constant/polyMesh/cellProc`, so the whole
+/// folder's newest file is not a mesh time.
+const MESH_FILES: [&str; 5] = ["points", "faces", "owner", "neighbour", "boundary"];
+
+/// When the base case's current mesh was written: its newest `MESH_FILES` modification time,
+/// as the same fixed-format UTC RFC 3339 text runs record (`YYYY-MM-DDTHH:MM:SSZ`, ordered as
+/// text). `None` when the case has no mesh.
+fn mesh_written_at(case_dir: &Path) -> Option<String> {
+    let mesh = case_dir.join("constant").join("polyMesh");
+    MESH_FILES
+        .iter()
+        .filter_map(|f| std::fs::metadata(mesh.join(f)).ok()?.modified().ok())
+        .max()
+        .map(change_history::rfc3339_from_system_time)
+}
+
+/// Issue #40: the run a study of `base_case` started now covers — the latest run in `runs` that
+/// solved `base_case`, whose case and current mesh `mesh-0` copies as they are. Refused (named,
+/// with the next action) when no run solved it, when that latest run did not finish
+/// successfully (Converged, or Finished: exited 0 without meeting its criteria), when the case
+/// has no mesh, or when the case was meshed again after that run started — a study must never be
+/// bound to a run of another mesh.
+pub fn covered_run(
+    runs: &run_control::history::RunHistory,
+    base_case: &Path,
+) -> Result<String, CoverRefusal> {
+    use run_control::history::RunStatusRecord;
+    let run = runs
+        .records
         .iter()
         .rev()
         .find(|r| r.case_dir.as_deref() == Some(base_case))
-        .map(|r| r.id.clone())
+        .ok_or(CoverRefusal::NoRun)?;
+    if !matches!(
+        run.status,
+        RunStatusRecord::Converged | RunStatusRecord::Finished
+    ) {
+        return Err(CoverRefusal::RunNotFinished {
+            run_id: run.id.clone(),
+            status: run.status.label().to_string(),
+        });
+    }
+    let meshed_at = mesh_written_at(base_case).ok_or(CoverRefusal::NoMesh)?;
+    // Same second counts as before the run: the mesh is always written before the run starts.
+    if meshed_at > run.started_at {
+        return Err(CoverRefusal::ReMeshed {
+            run_id: run.id.clone(),
+        });
+    }
+    Ok(run.id.clone())
 }
 
 fn contains_shell_metacharacters(s: &str) -> bool {
@@ -1113,33 +1240,102 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Issue #40: a study started now covers the latest run that solved its base case — never a
-    /// run of another case, nor one with no recorded case.
+    /// Issue #40: a study started now covers the latest run that solved its base case on its
+    /// current mesh — never a run of another case or with no recorded case — and is refused,
+    /// named, when there is no such run, when that run failed, was stopped or is still running,
+    /// when the case has no mesh, or when the case was re-meshed after the run started. A file
+    /// the run's own parallel reconstruct adds to `constant/polyMesh` (OpenFOAM 11's `cellProc`)
+    /// is not a re-mesh.
     #[test]
-    fn test_issue_40_covered_run_is_the_latest_run_of_the_base_case() {
+    fn test_issue_40_covered_run_is_the_latest_finished_run_on_the_current_mesh() {
         use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
-        let run = |id: &str, case: Option<&str>| RunRecord {
+        use std::time::{Duration, SystemTime};
+        let root = unique_dir("covered-run");
+        let base = root.join("case");
+        let mesh = base.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&mesh).unwrap();
+        let now = SystemTime::now();
+        let hour_ago = now - Duration::from_secs(3600);
+        let set_time = |file: &str, time: SystemTime| {
+            let path = mesh.join(file);
+            if !path.exists() {
+                std::fs::write(&path, "x").unwrap();
+            }
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        for file in MESH_FILES {
+            set_time(file, hour_ago);
+        }
+        let at = |t: SystemTime| change_history::rfc3339_from_system_time(t);
+        let run = |id: &str, case: Option<&Path>, status: RunStatusRecord| RunRecord {
             id: id.to_string(),
-            started_at: "2026-11-22T10:00:00Z".to_string(),
-            status: RunStatusRecord::Converged,
+            started_at: at(now - Duration::from_secs(1800)),
+            status,
             source: RunSource::Interactive,
             log_path: None,
             locked: false,
-            case_dir: case.map(PathBuf::from),
+            case_dir: case.map(Path::to_path_buf),
             final_iteration: None,
         };
-        let base = Path::new("proj/case");
+        let other = root.join("other");
         let mut runs = RunHistory {
             records: vec![
-                run("run-1", Some("proj/case")),
-                run("run-2", Some("proj/case")),
-                run("run-3", Some("proj/other")),
-                run("run-4", None),
+                run("run-1", Some(&base), RunStatusRecord::Converged),
+                run("run-2", Some(&base), RunStatusRecord::Converged),
+                run("run-3", Some(&other), RunStatusRecord::Failed),
+                run("run-4", None, RunStatusRecord::Failed),
             ],
         };
-        assert_eq!(covered_run(&runs, base).as_deref(), Some("run-2"));
-        runs.records.retain(|r| r.case_dir.as_deref() != Some(base));
-        assert_eq!(covered_run(&runs, base), None);
+        assert_eq!(covered_run(&runs, &base), Ok("run-2".to_string()));
+        // OpenFOAM 11's reconstructPar of a parallel run writes cellProc after the run started.
+        set_time("cellProc", now);
+        assert_eq!(covered_run(&runs, &base), Ok("run-2".to_string()));
+        // Exited 0 without meeting its criteria still used this mesh.
+        runs.records[1].status = RunStatusRecord::Finished;
+        assert_eq!(covered_run(&runs, &base), Ok("run-2".to_string()));
+
+        for (status, label) in [
+            (RunStatusRecord::Failed, "Failed"),
+            (RunStatusRecord::Stopped, "Stopped"),
+            (RunStatusRecord::Running, "Running"),
+        ] {
+            runs.records[1].status = status;
+            let refusal = covered_run(&runs, &base).unwrap_err();
+            assert_eq!(
+                refusal,
+                CoverRefusal::RunNotFinished {
+                    run_id: "run-2".to_string(),
+                    status: runs.records[1].status.label().to_string(),
+                }
+            );
+            assert!(refusal.to_string().contains("(run-2)"), "{refusal}");
+            assert!(refusal.to_string().contains(label), "{refusal}");
+            assert!(refusal.next_action().contains("Run & Monitoring (S-04)"));
+        }
+        runs.records[1].status = RunStatusRecord::Converged;
+
+        // Re-meshed after the run: refused, even though the run converged.
+        set_time("points", now);
+        let refusal = covered_run(&runs, &base).unwrap_err();
+        assert_eq!(
+            refusal,
+            CoverRefusal::ReMeshed {
+                run_id: "run-2".to_string()
+            }
+        );
+        assert!(refusal.to_string().contains("re-meshed"), "{refusal}");
+
+        std::fs::remove_dir_all(&mesh).unwrap();
+        assert_eq!(covered_run(&runs, &base), Err(CoverRefusal::NoMesh));
+        runs.records
+            .retain(|r| r.case_dir.as_deref() != Some(base.as_path()));
+        assert_eq!(covered_run(&runs, &base), Err(CoverRefusal::NoRun));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Issue #40: the store finds the latest completed study of the case covering a given run;

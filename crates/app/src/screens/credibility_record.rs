@@ -121,8 +121,9 @@ impl CredibilityPanel {
         else {
             return;
         };
-        // Issue #40: only a study that covers this run counts for its mesh convergence.
-        let study = studies.latest_completed_for_run(base_case, &run.id);
+        // Issue #40: only a study that covers this run counts for its mesh convergence; else
+        // the item says why none does.
+        let study = studies.mesh_study_for_run(base_case, &run.id);
         match build_record(run, study, &self.bases()) {
             Ok(record) => {
                 self.record = Some(record);
@@ -277,7 +278,9 @@ impl CredibilityPanel {
                     ui.label(item.kind.label());
                     match &item.status {
                         ItemStatus::Done(detail) => ui.label(detail),
-                        ItemStatus::NotDone => ui.colored_label(error_color, item.status.text()),
+                        ItemStatus::NotDone | ItemStatus::NotDoneBecause(_) => {
+                            ui.colored_label(error_color, item.status.text())
+                        }
                     };
                     ui.end_row();
                 }
@@ -436,20 +439,45 @@ pub(crate) mod tests {
         panel.visible = true;
         assert_eq!(panel.selected_run.as_deref(), Some("run-2"));
         let record = panel.record.clone().unwrap();
+        let other_run =
+            "Not Done — the latest convergence study of this case covers run run-1, not this run";
         assert_eq!(
-            record.item(ItemKind::MeshConvergence).status,
-            ItemStatus::NotDone,
+            record.item(ItemKind::MeshConvergence).status.text(),
+            other_run,
             "the study covers run-1, not run-2"
         );
         assert!(record.item(ItemKind::IterativeConvergence).status.is_done());
-        assert!(!render_text(&mut panel, &studies, &base).contains("Done — "));
+        let text = render_text(&mut panel, &studies, &base);
+        assert!(!text.lines().any(|l| l.starts_with("Done — ")), "{text}");
+        assert!(text.contains(other_run), "the card says why: {text}");
 
         panel.selected_run = Some("run-1".to_string());
         panel.rebuild(&studies, &base);
         let record = panel.record.clone().unwrap();
         assert!(record.item(ItemKind::MeshConvergence).status.is_done());
         let text = render_text(&mut panel, &studies, &base);
-        assert!(text.contains("Done — "), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("Done — ")), "{text}");
+
+        // A study file saved by an earlier version (no run recorded) covers no run — and the
+        // card says so, with what to do.
+        let mut legacy = StudyStore::default();
+        legacy.upsert(completed_2_to_1_study(&base, &[OutputQuantity::Cd]));
+        panel.rebuild(&legacy, &base);
+        let text = render_text(&mut panel, &legacy, &base);
+        assert!(
+            text.contains(
+                "Not Done — the latest convergence study was saved by an earlier StokesFOAM \
+                 version that did not record its run; start a new study"
+            ),
+            "{text}"
+        );
+        // No study at all.
+        panel.rebuild(&StudyStore::default(), &base);
+        let text = render_text(&mut panel, &StudyStore::default(), &base);
+        assert!(
+            text.contains("Not Done — no completed convergence study for this case"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
