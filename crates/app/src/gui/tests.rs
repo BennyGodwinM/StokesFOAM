@@ -9225,3 +9225,120 @@ fn test_issue_125_clip_probe_catches_a_deliberately_clipped_label() {
     let kinds: Vec<Clip> = clipped_texts(&elided).into_iter().map(|(k, _)| k).collect();
     assert!(kinds.contains(&Clip::Elided), "{kinds:?}");
 }
+
+/// Opens Help > About the way the native menu does: a click delivered outside any frame, handled
+/// by the next one.
+fn open_about(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullOutput {
+    let id = app.native_menu.about_id.clone();
+    app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
+    frame(ctx, app, vec![]);
+    assert!(app.show_about, "Help > About opened the dialog");
+    frame(ctx, app, vec![])
+}
+
+const ABOUT_LICENCE_LINE: &str =
+    "StokesFOAM runs OpenFOAM, which is licensed under the GNU General Public License, version 3 \
+     (GPL-3.0).";
+const ABOUT_SEPARATE_LINE: &str =
+    "OpenFOAM runs as a separate program that StokesFOAM starts; it is not linked into \
+     StokesFOAM.";
+const ABOUT_NOT_ENDORSED_LINE: &str =
+    "StokesFOAM is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation.";
+
+/// TOR-01-RtqU4xu (INT-20, issue #52) — Given the application is open, When the user chooses
+/// Help > About, Then the dialog names OpenFOAM and its licence (GPL-3.0), states that OpenFOAM
+/// runs as a separate program and is not linked into StokesFOAM, and states that StokesFOAM is
+/// not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation — all of it readable
+/// (none clipped) in the 1024 x 768 minimum window, next to the version it showed before
+/// (TOR-01-uC0G9EH).
+#[test]
+fn test_tor_01_rtqu4xu_about_names_the_openfoam_licence_separate_program_and_no_endorsement() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let output = open_about(&ctx, &mut app);
+    for line in [
+        "About StokesFOAM",
+        &about_dialog_version_text(),
+        ABOUT_LICENCE_LINE,
+        ABOUT_SEPARATE_LINE,
+        ABOUT_NOT_ENDORSED_LINE,
+        "Close",
+    ] {
+        assert!(
+            painted(&output, line),
+            "{line:?} in {:?}",
+            text_list(&output)
+        );
+    }
+    // Nothing in it is cut, elided or run out of the dialog, at the minimum window and a tall one.
+    let mut problems = Vec::new();
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "About",
+        ABOUT_NOT_ENDORSED_LINE,
+        &mut problems,
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+    // The lines themselves carry the three facts the requirement asks for.
+    assert!(ABOUT_LICENCE_LINE.contains("OpenFOAM") && ABOUT_LICENCE_LINE.contains("GPL-3.0"));
+    assert!(ABOUT_SEPARATE_LINE.contains("separate program"));
+    assert!(ABOUT_SEPARATE_LINE.contains("not linked"));
+    assert!(ABOUT_NOT_ENDORSED_LINE.contains("OpenCFD Ltd"));
+    assert!(ABOUT_NOT_ENDORSED_LINE.contains("OpenFOAM Foundation"));
+}
+
+/// Issue #52 (UX Baseline "Keyboard & focus") — Given the About dialog is open, Then focus is on
+/// "Close"; When the user presses Escape, Then the dialog closes; And with the dialog opened
+/// again, "Close" closes it.
+#[test]
+fn test_issue_52_about_takes_focus_and_escape_closes_it() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let output = open_about(&ctx, &mut app);
+    let close = rect_of(&output, "Close");
+    let focused = focused_rect(&ctx).expect("focus is in the dialog");
+    assert!(
+        focused.contains(close.center()),
+        "focus is on Close: {focused:?} vs {close:?}"
+    );
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.show_about, "Escape closed it");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(!painted(&output, "About StokesFOAM"));
+
+    let output = open_about(&ctx, &mut app);
+    click(&ctx, &mut app, &output, "Close");
+    assert!(!app.show_about, "Close closed it");
+}
+
+/// Issue #52 — Escape in the About dialog closes only the About dialog, even over Settings >
+/// OpenFOAM (which Escape also closes when it is the one on top).
+#[test]
+fn test_issue_52_escape_in_about_leaves_settings_open() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    app.openfoam.open_screen(None);
+    frame(&ctx, &mut app, vec![]);
+    open_about(&ctx, &mut app);
+    assert!(app.openfoam.open && app.show_about);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.show_about, "About closed");
+    assert!(app.openfoam.open, "Settings stays open");
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.openfoam.open, "the next Escape closes Settings");
+}
