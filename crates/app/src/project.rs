@@ -94,16 +94,148 @@ pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> 
         units,
     };
     let path = dir.join(format!("{name}.stokesfoam.json"));
-    if path.exists() {
-        return Err(std::io::Error::new(
+    let already_exists = || {
+        std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!("a project named '{name}' already exists in this folder"),
-        ));
+        )
+    };
+    if path.exists() {
+        return Err(already_exists());
+    }
+    // Issue #149: a project of this name that was deleted can leave its lock, recovery data,
+    // histories and analysis files behind. They are keyed on the name alone, so a new project
+    // would pick them up (a stale lock, a recovery prompt, someone else's change history).
+    let leftovers = leftover_file_names(dir, name);
+    if !leftovers.is_empty() {
+        return Err(std::io::Error::other(format!(
+            "files left by an earlier project named '{name}' are still in this folder: {}; clear \
+             them or choose another name",
+            leftovers.join(", ")
+        )));
     }
     let json = serde_json::to_string_pretty(&project)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    project_store::atomic_write::atomic_write(&path, json.as_bytes())?;
+    // Issue #149: the name is reserved and written in one step. `create_new` fails if the file
+    // appeared since the check above, so a project made in between is never replaced (a
+    // temp-file rename silently replaced it). The file is tiny; a crash mid-write leaves a
+    // truncated file that the next Create refuses as an existing name.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                already_exists()
+            } else {
+                e
+            }
+        })?;
+    use std::io::Write;
+    if let Err(e) = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
+}
+
+/// Issue #149: the files keyed on project `name` that already sit in `dir` — what an earlier
+/// project of that name left behind (its lock, recovery data, change history, run history,
+/// convergence studies, credibility record).
+pub fn leftover_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    use project_store::autosave::{segment_path, Generation};
+    if name_problem(name).is_some() {
+        return Vec::new();
+    }
+    let name = name.trim();
+    // A project that exists owns its files: they are not leftovers.
+    if dir.join(format!("{name}.stokesfoam.json")).exists() {
+        return Vec::new();
+    }
+    let project_file = dir.join(format!("{name}.stokesfoam.json"));
+    [
+        project_store::lock::lock_path(&project_file),
+        segment_path(dir, name, Generation::A),
+        segment_path(dir, name, Generation::B),
+        change_history::history_path(dir, name),
+        change_history::behind_marker_path(dir, name),
+        run_control::history::history_file_for_project(dir, name),
+        numerical_trust::study::StudyStore::path(dir, name),
+        numerical_trust::credibility::CredibilityStore::path(dir, name),
+    ]
+    .into_iter()
+    .filter(|path| path.exists())
+    .collect()
+}
+
+/// `leftover_files`, by file name only — never the folder, which a message must not show.
+pub fn leftover_file_names(dir: &Path, name: &str) -> Vec<String> {
+    leftover_files(dir, name)
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|file| file.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Issue #149 review: removes the files an earlier project of this name left behind, so the name
+/// can be used again. Returns how many were removed. A lock file a live process holds (the
+/// project is open in a window) is not removed, and neither is anything that cannot be: the
+/// error names every file left and why (by name, never by path), and the rest are still removed.
+pub fn clear_leftovers(dir: &Path, name: &str) -> Result<usize, String> {
+    // Never for a name that is not a plain project name (`..\x` would reach out of the folder),
+    // and never for a project that exists: its history, runs and recovery data are its own.
+    if let Some(problem) = name_problem(name) {
+        return Err(format!(
+            "'{}' is not a usable project name: {problem}",
+            name.trim()
+        ));
+    }
+    let name = name.trim();
+    if dir.join(format!("{name}.stokesfoam.json")).exists() {
+        return Err(format!(
+            "a project named '{name}' exists in this folder, so its files are not leftovers"
+        ));
+    }
+    // A project open in any window — this one or another — holds its lock: its files are in use.
+    match project_store::lock::is_held(&dir.join(format!("{name}.stokesfoam.json"))) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(format!(
+                "'{name}' is open in a StokesFOAM window; close it there before clearing its files"
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "it could not be checked whether '{name}' is open in a window ({e})"
+            ))
+        }
+    }
+    let mut removed = 0;
+    let mut left: Vec<String> = Vec::new();
+    for path in leftover_files(dir, name) {
+        let file = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => removed += 1,
+            Err(e) => left.push(format!("{file} ({e})")),
+        }
+    }
+    if left.is_empty() {
+        Ok(removed)
+    } else {
+        Err(format!("could not remove {}", left.join(", ")))
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +297,130 @@ mod tests {
         }
         // A different name is still created.
         assert!(create(&dir, "Keep Me Too", Units::Meters).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149: creating is exclusive. Sixteen threads create the same project at the same
+    /// moment: exactly one wins, the others get `AlreadyExists`, and the file holds the winner's
+    /// own content — never a blend, never a later thread's replacement (an exists-check followed
+    /// by a temp-file rename let several of them "succeed", the last one replacing the rest).
+    #[test]
+    fn test_issue_149_create_is_exclusive_under_a_race() {
+        let dir =
+            std::env::temp_dir().join(format!("stokesfoam-test-149-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..20 {
+            let name = format!("Race {round}");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let handles: Vec<_> = (0..16)
+                .map(|i| {
+                    let (dir, name, barrier) = (dir.clone(), name.clone(), barrier.clone());
+                    let units = [Units::Millimeters, Units::Meters, Units::Inches][i % 3];
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        (units, create(&dir, &name, units))
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let winners: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).collect();
+            assert_eq!(winners.len(), 1, "round {round}: exactly one create wins");
+            for (_, result) in results.iter().filter(|(_, r)| r.is_err()) {
+                assert_eq!(
+                    result.as_ref().unwrap_err().kind(),
+                    std::io::ErrorKind::AlreadyExists,
+                    "round {round}"
+                );
+            }
+            let stored: Project = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(format!("{name}.stokesfoam.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                stored.units, winners[0].0,
+                "round {round}: the winner's content"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149: files an earlier project of the same name left behind — its lock, recovery
+    /// data, change history, run history, studies or credibility record — are keyed on the name
+    /// alone, so a new project would inherit them. Creating is refused, naming each kind (never
+    /// a path), nothing is created, and once they are gone it works.
+    #[test]
+    fn test_issue_149_create_refuses_a_name_with_leftover_files() {
+        use project_store::autosave::{segment_path, Generation};
+        let dir =
+            std::env::temp_dir().join(format!("stokesfoam-test-149-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Left Behind";
+        let project_file = dir.join(format!("{name}.stokesfoam.json"));
+        let leftovers = [
+            (project_store::lock::lock_path(&project_file), "lock file"),
+            (segment_path(&dir, name, Generation::B), "recovery data"),
+            (change_history::history_path(&dir, name), "change history"),
+            (
+                run_control::history::history_file_for_project(&dir, name),
+                "run history",
+            ),
+            (
+                numerical_trust::study::StudyStore::path(&dir, name),
+                "convergence studies",
+            ),
+            (
+                numerical_trust::credibility::CredibilityStore::path(&dir, name),
+                "credibility record",
+            ),
+        ];
+        for (path, kind) in &leftovers {
+            std::fs::write(path, "x").unwrap();
+            let err = create(&dir, name, Units::Meters).unwrap_err();
+            let text = err.to_string();
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                text.contains("files left by an earlier project named 'Left Behind'")
+                    && text.contains(&file),
+                "{kind}: {text}"
+            );
+            assert!(!text.contains(&*dir.to_string_lossy()), "no path: {text}");
+            assert!(!project_file.exists(), "{kind}: nothing was created");
+            std::fs::remove_file(path).unwrap();
+        }
+        // All of them at once are all named.
+        for (path, _) in &leftovers {
+            std::fs::write(path, "x").unwrap();
+        }
+        let text = create(&dir, name, Units::Meters).unwrap_err().to_string();
+        for (path, kind) in &leftovers {
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(text.contains(&file), "{kind}: {text}");
+        }
+        assert_eq!(leftover_files(&dir, name).len(), leftovers.len());
+        // A project open in a window — its project file gone, its lock held — is not cleared at
+        // all: its files are in use, so not one of them is removed.
+        std::fs::remove_file(project_store::lock::lock_path(&project_file)).unwrap();
+        let held = project_store::lock::acquire_lock(&project_file).unwrap();
+        let before = leftover_files(&dir, name).len();
+        assert!(before >= leftovers.len(), "{before}");
+        let problem = clear_leftovers(&dir, name).unwrap_err();
+        assert!(
+            problem.contains("is open in a StokesFOAM window")
+                && !problem.contains(&*dir.to_string_lossy()),
+            "{problem}"
+        );
+        assert_eq!(leftover_files(&dir, name).len(), before, "nothing removed");
+        held.release();
+        assert!(clear_leftovers(&dir, name).unwrap() > 0);
+        assert!(leftover_files(&dir, name).is_empty());
+        assert_eq!(clear_leftovers(&dir, name), Ok(0), "nothing left to clear");
+        for (path, _) in &leftovers {
+            std::fs::write(path, "x").unwrap();
+        }
+        assert_eq!(clear_leftovers(&dir, name), Ok(leftovers.len()));
+        assert!(create(&dir, name, Units::Meters).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

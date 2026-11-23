@@ -16,6 +16,14 @@ openfoam.chosen
 openfoam.chosen.distribution
 openfoam.chosen.path
 openfoam.chosen.version
+unrecorded_history
+unrecorded_history[]
+unrecorded_history[].earlier_session
+unrecorded_history[].edits
+unrecorded_history[].edits[]
+unrecorded_history[].project_dir
+unrecorded_history[].project_name
+unrecorded_history[].total_edits
 window
 window.dpi
 window.maximized
