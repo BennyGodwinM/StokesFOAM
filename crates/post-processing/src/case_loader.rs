@@ -8,6 +8,7 @@
 
 use crate::field_reader::{self, ResultFields};
 use crate::poly_mesh::{self, strip_comments, PolyMesh};
+use crate::PostProcessingError;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,6 +32,12 @@ pub struct LoadedCase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaseLoadError {
+    /// Issue #153: the case's mesh or result files are compressed (`.gz`), which StokesFOAM does
+    /// not read.
+    Compressed,
+    /// Issue #153: a file layout StokesFOAM does not read (a binary field type it does not know,
+    /// or binary faces that are not a faceCompactList).
+    UnsupportedLayout,
     /// No time directory past `0` exists (and no decomposed results either).
     NoResults,
     /// Results exist only inside `processor*` directories — a decomposed parallel run that
@@ -45,6 +52,32 @@ pub enum CaseLoadError {
     Incomplete,
     /// The user cancelled the load.
     Cancelled,
+}
+
+/// Issue #153: a `.gz` copy of a mesh or result file with no plain one is a named refusal, not a
+/// "mesh missing" or "incomplete" report.
+fn compressed_case_files(mesh_dir: &Path, time_dir: &Path) -> Option<CaseLoadError> {
+    let names = [
+        (mesh_dir, "points"),
+        (mesh_dir, "faces"),
+        (mesh_dir, "owner"),
+        (mesh_dir, "neighbour"),
+        (time_dir, "U"),
+        (time_dir, "p"),
+    ];
+    names
+        .iter()
+        .any(|(dir, name)| crate::foam_files::compressed_sibling(&dir.join(name)).is_some())
+        .then_some(CaseLoadError::Compressed)
+}
+
+/// The refusal a named unsupported-file message maps to.
+fn unsupported(message: &str) -> CaseLoadError {
+    if message.contains("compressed (.gz)") {
+        CaseLoadError::Compressed
+    } else {
+        CaseLoadError::UnsupportedLayout
+    }
 }
 
 fn has_processor_dirs(case_dir: &Path) -> bool {
@@ -112,6 +145,9 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
 
     check(cancel)?;
     let mesh_dir = case_dir.join("constant").join("polyMesh");
+    if let Some(error) = compressed_case_files(&mesh_dir, &time_dir) {
+        return Err(error);
+    }
     if !mesh_dir.join("faces").is_file() {
         return Err(if has_processor_dirs(case_dir) {
             CaseLoadError::DecomposedOnly
@@ -119,12 +155,16 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
             CaseLoadError::MeshMissing
         });
     }
-    let poly_mesh =
-        poly_mesh::load_poly_mesh(case_dir).map_err(|_| CaseLoadError::MeshUnreadable)?;
+    let poly_mesh = poly_mesh::load_poly_mesh(case_dir).map_err(|e| match e {
+        PostProcessingError::Unsupported(message) => unsupported(&message),
+        _ => CaseLoadError::MeshUnreadable,
+    })?;
 
     check(cancel)?;
-    let fields =
-        field_reader::read_result_fields(&time_dir).map_err(|_| CaseLoadError::Incomplete)?;
+    let fields = field_reader::read_result_fields(&time_dir).map_err(|e| match e {
+        PostProcessingError::Unsupported(message) => unsupported(&message),
+        _ => CaseLoadError::Incomplete,
+    })?;
     fields
         .validate_against_cell_count(poly_mesh.cell_centers.len())
         .map_err(|_| CaseLoadError::Incomplete)?;
@@ -167,27 +207,82 @@ mod tests {
         dir
     }
 
+    /// Every real OpenFOAM mesh and field file starts with a `FoamFile` header.
+    const FOAM_HEADER: &str = "FoamFile
+{
+    format ascii;
+    class dictionary;
+    object x;
+}
+";
+
     fn write_one_cell_mesh(case_dir: &Path, first_point: &str) {
         let dir = case_dir.join("constant").join("polyMesh");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("points"),
-            format!("8\n(\n{first_point}\n(1 0 0)\n(1 1 0)\n(0 1 0)\n(0 0 1)\n(1 0 1)\n(1 1 1)\n(0 1 1)\n)\n"),
+            format!("{FOAM_HEADER}8\n(\n{first_point}\n(1 0 0)\n(1 1 0)\n(0 1 0)\n(0 0 1)\n(1 0 1)\n(1 1 1)\n(0 1 1)\n)\n"),
         )
         .unwrap();
-        std::fs::write(dir.join("faces"), "1\n(\n4(0 1 2 3)\n)\n").unwrap();
-        std::fs::write(dir.join("owner"), "1\n(\n0\n)\n").unwrap();
-        std::fs::write(dir.join("neighbour"), "0\n(\n)\n").unwrap();
+        std::fs::write(
+            dir.join("faces"),
+            format!("{FOAM_HEADER}1\n(\n4(0 1 2 3)\n)\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("owner"), format!("{FOAM_HEADER}1\n(\n0\n)\n")).unwrap();
+        std::fs::write(dir.join("neighbour"), format!("{FOAM_HEADER}0\n(\n)\n")).unwrap();
     }
 
     fn write_fields(time_dir: &Path) {
         std::fs::create_dir_all(time_dir).unwrap();
-        std::fs::write(time_dir.join("p"), "internalField uniform 1;\n").unwrap();
-        std::fs::write(time_dir.join("U"), "internalField uniform (1 0 0);\n").unwrap();
+        std::fs::write(
+            time_dir.join("p"),
+            format!("{FOAM_HEADER}internalField uniform 1;\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            time_dir.join("U"),
+            format!("{FOAM_HEADER}internalField uniform (1 0 0);\n"),
+        )
+        .unwrap();
     }
 
     fn load(case_dir: &Path) -> Result<LoadedCase, CaseLoadError> {
         load_case(case_dir, &AtomicBool::new(false))
+    }
+
+    /// Issue #153: a case whose mesh files (or result fields) exist only as `.gz` is the named
+    /// `Compressed` refusal, not "mesh missing" or "incomplete"; a binary field of a type this
+    /// reader does not know is the named `UnsupportedLayout`; a case with plain files is read.
+    #[test]
+    fn test_issue_153_compressed_and_unsupported_cases_are_named() {
+        let case_dir = unique_dir("gz");
+        write_one_cell_mesh(&case_dir, "(0 0 0)");
+        write_fields(&case_dir.join("1000"));
+        assert!(load(&case_dir).is_ok());
+
+        // The mesh's `faces` replaced by a compressed copy only.
+        let faces = case_dir.join("constant/polyMesh/faces");
+        std::fs::rename(&faces, case_dir.join("constant/polyMesh/faces.gz")).unwrap();
+        assert_eq!(load(&case_dir), Err(CaseLoadError::Compressed));
+        std::fs::rename(case_dir.join("constant/polyMesh/faces.gz"), &faces).unwrap();
+
+        // A result field replaced by a compressed copy only.
+        let p = case_dir.join("1000/p");
+        std::fs::rename(&p, case_dir.join("1000/p.gz")).unwrap();
+        assert_eq!(load(&case_dir), Err(CaseLoadError::Compressed));
+        std::fs::rename(case_dir.join("1000/p.gz"), &p).unwrap();
+
+        // A binary p of a type the reader does not know.
+        let mut bytes =
+            b"FoamFile\n{\n    format binary;\n    class volSymmTensorField;\n    object p;\n}\n\
+             dimensions [0 0 0 0 0 0 0];\ninternalField nonuniform List<symmTensor> \n1\n("
+                .to_vec();
+        bytes.extend([0u8; 48]);
+        bytes.extend(b")\n;\n");
+        std::fs::write(&p, bytes).unwrap();
+        assert_eq!(load(&case_dir), Err(CaseLoadError::UnsupportedLayout));
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 
     #[test]
