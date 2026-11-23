@@ -135,6 +135,10 @@ pub enum RunEvent {
 /// — a single-core run never leaves `Solving`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
+    /// Issue #79: a previous parallel run left results in `processor<N>` that were never
+    /// reconstructed (it was stopped). `reconstructPar -latestTime` brings its last time to the
+    /// case root before the `processor<N>` folders are replaced, so a resume continues from it.
+    RecoveringResults,
     Decomposing,
     Solving,
     /// TOR-04-vLvHbD1: a monitored quantity converged; `stopAt writeNow;` was written into the
@@ -287,6 +291,101 @@ fn restore_stop_at_line(case_dir: &Path, original: Option<String>) -> Result<(),
     std::fs::write(&path, out).map_err(|e| format!("system/controlDict could not be written ({e})"))
 }
 
+/// Whether `name` is a `processor<N>` folder of a decomposed case (the uncollated layout
+/// `decomposePar` writes) — `processor0`, `processor12`, never `processorX`.
+fn is_processor_dir_name(name: &str) -> bool {
+    name.strip_prefix("processor")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Every `processor<N>` folder directly under `case_dir`.
+fn processor_dirs(case_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(case_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| is_processor_dir_name(&e.file_name().to_string_lossy()) && e.path().is_dir())
+        .map(|e| e.path())
+        .collect()
+}
+
+/// The latest time directory directly under `dir` (a folder whose name is a number, e.g. `0`,
+/// `0.5`, `1e-05`, `300`), with its name as written.
+fn latest_time_dir(dir: &Path) -> Option<(f64, String)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let value = name.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some((value, name))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// Issue #79: the latest time a previous parallel run wrote only inside its `processor<N>`
+/// folders — newer than every time directory at the case root, and past the initial time — or
+/// `None` when the `processor<N>` folders hold nothing that is not already at the root (the
+/// mesh-only folders a parallel snappyHexMesh leaves, or a run that was reconstructed).
+pub fn unreconstructed_latest_time(case_dir: &Path) -> Option<String> {
+    let (value, name) = processor_dirs(case_dir)
+        .iter()
+        .filter_map(|p| latest_time_dir(p))
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let root = latest_time_dir(case_dir).map(|(v, _)| v);
+    (value > 0.0 && root.is_none_or(|root| value > root)).then_some(name)
+}
+
+/// Issue #79: removes every `processor<N>` folder of `case_dir` ahead of a parallel solve's
+/// `decomposePar`. A parallel snappyHexMesh leaves its own `processor<N>` meshes behind:
+/// `decomposePar` without `-force` refuses to run over them, and on real OpenFOAM 11 even
+/// `decomposePar -force` refuses ("Processor meshes exist but have no addressing"), so they are
+/// deleted outright. Only `processor<N>` folders are touched — the case root's mesh, fields and
+/// time directories stay. Results a stopped parallel run left only in these folders are
+/// reconstructed first (`Stage::RecoveringResults`), so nothing unreconstructed is lost.
+fn remove_processor_dirs(case_dir: &Path) -> std::io::Result<()> {
+    for dir in processor_dirs(case_dir) {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    Ok(())
+}
+
+/// TOR-04-RGQuJRC: writes `decomposeParDict` for `num_cores`, clears the case's old
+/// `processor<N>` folders (issue #79), and starts `decomposePar -force`.
+fn start_decompose(
+    backend: &mut dyn Backend,
+    distribution: &str,
+    case_dir: &Path,
+    case_dir_arg: &str,
+    num_cores: u32,
+) -> Result<(), BackendError> {
+    case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores).map_err(|e| {
+        BackendError::ProcessError(format!(
+            "could not write system/decomposeParDict ({e}). Check the project folder is \
+             writable, then try again."
+        ))
+    })?;
+    remove_processor_dirs(case_dir).map_err(|e| {
+        BackendError::ProcessError(format!(
+            "could not remove the case's old processor folders before decomposing ({e}). Close \
+             any program using the case folder, then try again."
+        ))
+    })?;
+    // `-force` as well: the folders are already gone, so it only matters if another process
+    // recreated one in between.
+    backend.start(
+        distribution,
+        "decomposePar",
+        &[
+            "-force".to_string(),
+            "-case".to_string(),
+            case_dir_arg.to_string(),
+        ],
+    )
+}
+
 impl RunSession {
     /// TOR-04-g5MAzhl: a backend whose `start` fails (e.g. `BackendError::Unreachable`) never
     /// produces a `RunSession` — the caller surfaces the error directly, the same shape REIorbV
@@ -317,21 +416,35 @@ impl RunSession {
         let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
             .map_err(|e| BackendError::ProcessError(e.to_string()))?;
 
+        let mut log_text = String::new();
         let stage = if num_cores > 1 {
-            case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores).map_err(
-                |e| {
-                    BackendError::ProcessError(format!(
-                        "could not write system/decomposeParDict ({e}). Check the project \
-                         folder is writable, then try again."
-                    ))
-                },
-            )?;
-            backend.start(
-                distribution,
-                "decomposePar",
-                &["-case".to_string(), case_dir_arg.clone()],
-            )?;
-            Stage::Decomposing
+            if let Some(time) = unreconstructed_latest_time(case_dir) {
+                // Issue #79: a stopped parallel run's last time exists only in `processor<N>`,
+                // which the decomposition replaces — bring it to the case root first.
+                log_text.push_str(&format!(
+                    "Reconstructing time {time}, which the previous parallel run left only in \
+                     the processor folders\n"
+                ));
+                backend.start(
+                    distribution,
+                    "reconstructPar",
+                    &[
+                        "-latestTime".to_string(),
+                        "-case".to_string(),
+                        case_dir_arg.clone(),
+                    ],
+                )?;
+                Stage::RecoveringResults
+            } else {
+                start_decompose(
+                    backend.as_mut(),
+                    distribution,
+                    case_dir,
+                    &case_dir_arg,
+                    num_cores,
+                )?;
+                Stage::Decomposing
+            }
         } else {
             let mut args = solver.args.clone();
             args.extend(["-case".to_string(), case_dir_arg.clone()]);
@@ -352,7 +465,7 @@ impl RunSession {
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
             force_coeffs_tail: ForceCoeffsTail::default(),
-            log_text: String::new(),
+            log_text,
             status: RunStatus::Running,
             failure: None,
             convergence_criterion: None,
@@ -531,6 +644,7 @@ impl RunSession {
         }
 
         match self.stage {
+            Stage::RecoveringResults => self.poll_recovering_results(),
             Stage::Decomposing => self.poll_decomposing(),
             Stage::Reconstructing => self.poll_reconstructing(),
             Stage::Solving => self.poll_solving(),
@@ -558,6 +672,33 @@ impl RunSession {
         for line in self.backend.poll_output() {
             self.log_text.push_str(&line);
             self.log_text.push('\n');
+        }
+    }
+
+    /// Issue #79: once the previous run's last time is reconstructed at the case root, the old
+    /// `processor<N>` folders are replaced by a fresh decomposition.
+    fn poll_recovering_results(&mut self) -> RunEvent {
+        self.drain_output_into_log();
+        match self.backend.try_wait() {
+            Some(Ok(0)) => match start_decompose(
+                self.backend.as_mut(),
+                &self.distribution,
+                &self.case_dir,
+                &self.case_dir_arg,
+                self.num_cores,
+            ) {
+                Ok(()) => {
+                    self.stage = Stage::Decomposing;
+                    RunEvent::Progress
+                }
+                Err(e) => self.fail(RunFailure::from_start_error(e)),
+            },
+            Some(Ok(code)) => self.fail(RunFailure::ProgramExited {
+                program: "reconstructPar".to_string(),
+                code,
+            }),
+            Some(Err(_)) => self.unreachable(),
+            None => RunEvent::NoChange,
         }
     }
 
@@ -1107,6 +1248,124 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
 
         assert!(dir.join("1000").exists(), "final time dir reconstructed");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes an empty file at `case_dir/relative`, creating its folders.
+    fn touch(case_dir: &Path, relative: &str) {
+        let path = case_dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    /// Issue #79 / TOR-04-RGQuJRC: a 6-core parallel mesh left `processor0..processor5` with its
+    /// own processor meshes. A 2-core solve removes them all before `decomposePar -force` runs
+    /// (OpenFOAM 11 refuses even `-force` over snappyHexMesh's processor meshes), keeps the case
+    /// root's mesh and fields, and runs through to the reconstruct.
+    #[test]
+    fn test_issue_79_parallel_solve_replaces_a_parallel_mesh_runs_processor_folders() {
+        let dir = unique_dir("issue-79-mesh-leftovers");
+        touch(&dir, "constant/polyMesh/owner");
+        touch(&dir, "0/U");
+        for i in 0..6 {
+            touch(&dir, &format!("processor{i}/constant/polyMesh/owner"));
+            touch(&dir, &format!("processor{i}/0/U"));
+        }
+        touch(&dir, "processorX/keep");
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(2, "1000");
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished, "{:?}", session.failure);
+        let observations = obs.lock().unwrap().clone();
+        let programs: Vec<&str> = observations.iter().map(|o| o.program.as_str()).collect();
+        assert_eq!(programs, ["decomposePar", "simpleFoam", "reconstructPar"]);
+        assert_eq!(observations[0].args[0], "-force");
+        assert_eq!(
+            observations[0].processor_dirs, 0,
+            "the mesh run's processor folders are gone before decomposePar starts"
+        );
+        for i in 2..6 {
+            assert!(!dir.join(format!("processor{i}")).exists(), "processor{i}");
+        }
+        assert!(
+            dir.join("constant/polyMesh/owner").is_file(),
+            "root mesh kept"
+        );
+        assert!(dir.join("0/U").is_file(), "root fields kept");
+        assert!(
+            dir.join("processorX/keep").is_file(),
+            "not a processor<N> folder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: a stopped parallel run left time 37 only inside its processor folders. The
+    /// next parallel run reconstructs that time at the case root (`reconstructPar -latestTime`)
+    /// before replacing the processor folders, so the resume continues from it.
+    #[test]
+    fn test_issue_79_stopped_parallel_results_are_reconstructed_before_decomposing() {
+        let dir = unique_dir("issue-79-stopped-run");
+        touch(&dir, "0/U");
+        for i in 0..2 {
+            touch(&dir, &format!("processor{i}/0/U"));
+            touch(&dir, &format!("processor{i}/37/U"));
+        }
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(2, "37");
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 2).unwrap();
+        assert!(session.log_text().contains("Reconstructing time 37"));
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished, "{:?}", session.failure);
+        let observations = obs.lock().unwrap().clone();
+        let programs: Vec<&str> = observations.iter().map(|o| o.program.as_str()).collect();
+        assert_eq!(
+            programs,
+            [
+                "reconstructPar",
+                "decomposePar",
+                "foamRun",
+                "reconstructPar"
+            ]
+        );
+        assert_eq!(observations[0].args[0], "-latestTime");
+        assert_eq!(observations[0].processor_dirs, 2, "reconstructed from them");
+        assert_eq!(observations[1].processor_dirs, 0, "then replaced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: which processor-folder times count as not yet reconstructed.
+    #[test]
+    fn test_unreconstructed_latest_time() {
+        let dir = unique_dir("issue-79-times");
+        assert_eq!(unreconstructed_latest_time(&dir), None, "no case folder");
+        touch(&dir, "0/U");
+        touch(&dir, "processor0/constant/polyMesh/owner");
+        touch(&dir, "processor0/0/U");
+        assert_eq!(
+            unreconstructed_latest_time(&dir),
+            None,
+            "mesh-only leftovers"
+        );
+        touch(&dir, "processor0/0.5/U");
+        touch(&dir, "processor1/0.25/U");
+        assert_eq!(unreconstructed_latest_time(&dir).as_deref(), Some("0.5"));
+        touch(&dir, "0.5/U");
+        assert_eq!(
+            unreconstructed_latest_time(&dir),
+            None,
+            "already at the root"
+        );
+        touch(&dir, "processor3/1e+01/U");
+        assert_eq!(unreconstructed_latest_time(&dir).as_deref(), Some("1e+01"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
