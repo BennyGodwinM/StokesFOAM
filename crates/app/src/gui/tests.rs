@@ -10076,3 +10076,139 @@ fn test_issue_52_escape_in_about_leaves_settings_open() {
     );
     assert!(!app.openfoam.open, "the next Escape closes Settings");
 }
+
+/// Issue #149 — Given project "Alpha" has change-history edits queued that cannot be written (its
+/// history file is unwritable), When the user creates a new project, or opens another one, Then
+/// the switch is refused with a named error and nothing changes: Alpha stays the open project,
+/// its edits stay queued, and the other project's file and change history are untouched. Once the
+/// problem is fixed the same actions work, Alpha's edits land in Alpha's log, and none in the new
+/// project's.
+#[test]
+fn test_issue_149_a_failed_history_flush_refuses_the_switch_and_never_leaks() {
+    let dir = unique_dir("switch-history-leak");
+    let (alpha, beta, gamma) = ("Alpha Study", "Beta Study", "Gamma Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let beta_file = project_file_path(&dir, beta);
+    let gamma_file = project_file_path(&dir, gamma);
+
+    // Gamma exists already, to be opened.
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, gamma);
+    other.writer.flush();
+    drop(other);
+    assert!(gamma_file.is_file());
+
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    open_test_project(&mut app, &dir, alpha);
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+    });
+    app.writer.flush();
+    // Alpha's history can no longer be written: a folder stands where its file would be.
+    let alpha_log = change_history::history_path(&dir, alpha);
+    let _ = std::fs::remove_file(&alpha_log);
+    std::fs::create_dir_all(&alpha_log).unwrap();
+    // Two edits are now queued for it: a Case Setup field and a domain value.
+    app.with_undo_snapshot(|app| {
+        assert_eq!(
+            app.case_setup
+                .wizard
+                .apply_history_field("Inlet velocity (m/s)", "7.5"),
+            Ok(true)
+        );
+        app.geometry.domain.downstream_chords = 41.0;
+    });
+    app.case_setup.commit_edits();
+    app.writer.flush();
+    let alpha_bytes = std::fs::read(&alpha_file).unwrap();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+
+    // 1. New Project "Beta" is refused.
+    app.geometry.new_project_name = beta.to_string();
+    // The failed write puts a banner on screen, which moves the buttons: let it settle.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, alpha);
+    assert!(
+        !beta_file.exists(),
+        "the refused project's file was removed"
+    );
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner
+            .problem
+            .contains("Could not create project 'Beta Study'")
+            && banner.problem.contains("change history of 'Alpha Study'"),
+        "{}",
+        banner.problem
+    );
+    assert!(banner.next_action.contains("Nothing was changed"));
+    assert!(!app.pending_state_edits.is_empty(), "the edits stay queued");
+
+    // 2. Open "Gamma" is refused.
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner
+            .problem
+            .contains("Could not open project 'Gamma Study'")
+            && banner.problem.contains("change history of 'Alpha Study'"),
+        "{}",
+        banner.problem
+    );
+    assert!(
+        !change_history::history_path(&dir, gamma).exists(),
+        "Gamma's log was not touched"
+    );
+    assert_eq!(std::fs::read(&alpha_file).unwrap(), alpha_bytes);
+
+    // 3. The problem is fixed: Open now works — Alpha's edits go to Alpha's log, none to
+    // Gamma's.
+    std::fs::remove_dir_all(&alpha_log).unwrap();
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    app.writer.flush();
+    let alpha_entries = change_history::ChangeLog::load(&dir, alpha).unwrap();
+    let fields: Vec<_> = alpha_entries
+        .entries()
+        .iter()
+        .filter_map(|e| e.field.clone())
+        .collect();
+    assert!(
+        fields.iter().any(|f| f == "Inlet velocity (m/s)")
+            && fields.iter().any(|f| f == "Domain downstream (chords)"),
+        "Alpha's own log holds Alpha's edits: {fields:?}"
+    );
+    let gamma_fields: Vec<_> = change_history::ChangeLog::load(&dir, gamma)
+        .map(|log| {
+            log.entries()
+                .iter()
+                .filter_map(|e| e.field.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !gamma_fields
+            .iter()
+            .any(|f| f == "Inlet velocity (m/s)" || f == "Domain downstream (chords)"),
+        "nothing of Alpha's in Gamma's log: {gamma_fields:?}"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

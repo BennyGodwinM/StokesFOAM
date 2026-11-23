@@ -1319,6 +1319,39 @@ impl StokesFoamApp {
         }
     }
 
+    /// Issue #149: before the app leaves the open project for another, writes the change-history
+    /// edits still queued for it — the state edits, then Case Setup's, committed or left over from
+    /// an earlier failed write — to *its own* log, and then the project save that waited for them.
+    /// On a failed write it stops with every unwritten entry still queued, so the caller refuses
+    /// the switch: nothing is lost, and nothing can be appended to the next project's log.
+    fn settle_open_project_history(&mut self) -> std::io::Result<()> {
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return Ok(());
+        };
+        let state_edits = self.pending_state_edits.take();
+        if !state_edits.is_empty() {
+            if let Err(e) = change_history::append_entries(&dir, &name, &state_edits) {
+                self.pending_state_edits.requeue(state_edits);
+                return Err(e);
+            }
+        }
+        let case_edits = self.case_setup.take_all_history();
+        if !case_edits.is_empty() {
+            if let Err(e) = change_history::append_entries(&dir, &name, &case_edits) {
+                self.case_setup.requeue_pending_history(case_edits);
+                return Err(e);
+            }
+        }
+        self.last_state_edit_at = None;
+        if let Some(state) = self.deferred_save.take() {
+            self.save_project_file(state);
+        }
+        Ok(())
+    }
+
     /// Issue #98: clears S-02/S-04 refusals once a usable installation is chosen and no
     /// detection is running (see the call in `ui_frame`). If Settings > OpenFOAM is open, its
     /// "Open Settings" invoker is about to disappear, so focus goes to the restored Mesh/Run
@@ -1422,6 +1455,29 @@ impl StokesFoamApp {
                 "Use File > Open Project… to choose a different file.",
                 "Dismiss",
             ));
+        }
+        // Issue #149: leaving another open project: its queued change-history edits go to its
+        // own log first, or the open is refused with that project untouched (they would
+        // otherwise be written to this project's log with the next flush).
+        let leaving_other = self.open_project_dir.is_some()
+            && (self.open_project_dir.as_deref() != Some(dir)
+                || self.open_project_name.as_deref() != Some(name));
+        if leaving_other {
+            if let Err(e) = self.settle_open_project_history() {
+                let current = self.open_project_name.clone().unwrap_or_default();
+                tracing::error!(
+                    "open refused: the open project's change history could not be written: {e}"
+                );
+                return Err(ErrorBanner::new(
+                    format!(
+                        "Could not open project '{name}': the change history of '{current}' \
+                         could not be saved ({e})."
+                    ),
+                    "Check the project folder is writable and the disk is not full, then open the \
+                     project again. Nothing was changed.",
+                    "Dismiss",
+                ));
+            }
         }
         self.apply_state(&state);
         // A loaded state is the starting point for change recording, not an edit.
@@ -2647,7 +2703,8 @@ impl StokesFoamApp {
             self.open_existing_project();
         }
 
-        let had_project_before = self.geometry.project.is_some();
+        let project_before = self.geometry.project.clone();
+        let had_project_before = project_before.is_some();
         if self.geometry.new_project_dialog_open {
             egui::Window::new("New Project")
                 .collapsible(false)
@@ -2674,7 +2731,7 @@ impl StokesFoamApp {
         } else if created {
             // Issue #138: a project was already open — switch to the new one as Open does.
             if let Some(project) = self.geometry.project.clone() {
-                self.switch_to_new_project(project);
+                self.switch_to_new_project(project, project_before);
             }
         }
     }
@@ -2685,9 +2742,34 @@ impl StokesFoamApp {
     /// and its lock released and the new project locked (`open_project`), the screens start from
     /// a fresh project state, and the undo stack starts over — so nothing more is ever saved to
     /// the old project's file, and undo cannot reach back into it.
-    fn switch_to_new_project(&mut self, project: crate::project::Project) {
-        // Written under the still-open project's name, before anything changes.
-        self.flush_case_history();
+    fn switch_to_new_project(
+        &mut self,
+        project: crate::project::Project,
+        previous: Option<crate::project::Project>,
+    ) {
+        // Issue #149: written under the still-open project's name, before anything changes —
+        // or the switch is refused, and the open project stays exactly as it was.
+        if let Err(e) = self.settle_open_project_history() {
+            let current = self.open_project_name.clone().unwrap_or_default();
+            // The dialog already made the new project's file and named it on S-01: undo both.
+            self.geometry.project = previous;
+            let _ =
+                std::fs::remove_file(project_file_path(&self.geometry.project_dir, &project.name));
+            tracing::error!(
+                "new project refused: the open project's change history could not be written: {e}"
+            );
+            self.project_banner = Some(ErrorBanner::new(
+                format!(
+                    "Could not create project '{}': the change history of '{current}' could not \
+                     be saved ({e}).",
+                    project.name
+                ),
+                "Check the project folder is writable and the disk is not full, then create the \
+                 project again. Nothing was changed.",
+                "Dismiss",
+            ));
+            return;
+        }
         let name = project.name.clone();
         let fresh = ProjectState {
             project: Some(project),
