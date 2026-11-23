@@ -9182,8 +9182,9 @@ fn test_issue_49_a_slowly_typed_value_is_one_entry_written_on_focus_loss() {
 }
 
 /// Issue #49 review (UX Baseline "Keyboard & focus") — Given the change history holds an entry
-/// that cannot be suppressed (a geometry edit), When History & Trust is shown, Then what its "—"
-/// means is written out on screen (not only in a hover tip).
+/// that cannot be suppressed (a geometry edit), When History & Trust is shown, Then its row says
+/// "Not suppressible yet" and offers no Suppress button, And what that means is written out
+/// on screen (not only in a hover tip).
 #[test]
 fn test_issue_49_the_dash_is_explained_on_screen() {
     let dir = unique_dir("issue49-legend");
@@ -9207,6 +9208,19 @@ fn test_issue_49_the_dash_is_explained_on_screen() {
         &output,
         crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND
     ));
+    // The row itself says so in words, and offers no Suppress action that would do nothing.
+    let row = row_rect(&output, 1).expect("row #1");
+    let cells = row_texts(&output, row);
+    assert_eq!(cells[1], "Domain upstream (chords)", "{cells:?}");
+    assert_eq!(
+        cells[4],
+        crate::screens::history_trust::NOT_SUPPRESSIBLE_YET,
+        "{cells:?}"
+    );
+    assert!(
+        !painted(&output, SUPPRESS_BUTTON),
+        "no Suppress button for an entry that cannot be suppressed"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

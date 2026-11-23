@@ -36,10 +36,16 @@ pub const EMPTY_STATE_TEXT: &str = "No changes recorded yet for this case.";
 /// The row action that opens the suppress flow (TOR-06-iTPXv3J / TOR-06-XJQfbcf).
 pub const SUPPRESS_BUTTON: &str = "Suppress this change";
 
-/// Issue #49 review: shown under the table when a row's Actions cell reads "—".
+/// The Actions cell of a geometry, patch, mesh-setting or core-count entry (issue #49): it says
+/// in words that the entry cannot be suppressed (yet).
+pub const NOT_SUPPRESSIBLE_YET: &str = "Not suppressible yet";
+
+/// Issue #49: shown under the table when a row's Actions cell reads "—" or "Not suppressible
+/// yet".
 pub const UNSUPPRESSIBLE_LEGEND: &str =
-    "— means the entry cannot be suppressed: only Case Setup values can be, because the case is \
-     rebuilt from them.";
+    "Entries marked \"—\" or \"Not suppressible yet\" cannot be suppressed: only Case Setup values \
+     can be, because the case is rebuilt from them. Rolling back geometry and mesh-setting edits \
+     is not available yet.";
 /// The row action that undoes a suppression.
 pub const RESTORE_BUTTON: &str = "Restore this change";
 /// TOR-06-yOALijI: the conflict dialog's resolving action.
@@ -374,7 +380,12 @@ impl HistoryTrust {
                         // or a suppression/restoration record: the replay rebuilds Case Setup
                         // values only, so there is nothing of this entry to leave out of it.
                         any_unsuppressible = true;
-                        ui.label("—").on_hover_text(
+                        let cell = if entry.kind == crate::state_history::PROJECT_EDIT_KIND {
+                            NOT_SUPPRESSIBLE_YET
+                        } else {
+                            "—"
+                        };
+                        ui.label(cell).on_hover_text(
                             "Only Case Setup values can be suppressed: the case is rebuilt from \
                              them.",
                         );
