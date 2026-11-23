@@ -642,7 +642,7 @@ const DOCK_SEPARATOR_WIDTH: f32 = 5.0;
 /// the rounded gutter at every scale (the rounded edge is never more than half a physical pixel
 /// from the exact one, so the zone, trimmed by half a pixel a side, always lies inside it). The
 /// gutter is 5 points, so the zone stays about 4 points wide. The other half of "does not reach
-/// into the panels" is `INTERACT_RADIUS`: egui snaps a press within 5 points of a small
+/// into the panels" is `set_interact_radius`: egui snaps a press within 5 points of a small
 /// click-and-drag widget (the separator) over the panel background under the pointer.
 fn dock_style(ui_style: &egui::Style, pixels_per_point: f32) -> egui_dock::Style {
     let mut dock_style = egui_dock::Style::from_egui(ui_style);
@@ -1759,7 +1759,6 @@ impl StokesFoamApp {
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
-        apply_interact_radius(ctx);
         self.apply_theme(ctx);
 
         // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
@@ -2211,17 +2210,79 @@ fn visuals_are_ours(ctx: &egui::Context, mode: Mode) -> bool {
         && visuals.error_fg_color == theme::color32(mode.tokens().error)
 }
 
-/// Issue #123: how far from a widget a press still goes to it, in points. egui's default is 5: a
-/// small click-and-drag widget within that distance of the pointer wins over the big drag
-/// background the pointer is on, so a press 4 pt inside a panel grabbed the dock separator beside
-/// it instead of the panel. A desktop mouse needs no help hitting a widget, so a press goes to
-/// the widget under the pointer.
-const INTERACT_RADIUS: f32 = 0.0;
+/// Issue #123: egui lets a press within `interact_radius` (5 points) of a small click-and-drag
+/// widget go to that widget instead of the big drag background under the pointer. For the dock
+/// separator that means a press up to 5 points inside a panel grabs the gutter beside it (and
+/// starts no box selection or panel drag). The radius is therefore 0 only where it does harm: a
+/// press inside a dock panel's body within `GUTTER_REACH` of a gutter. Everywhere else egui's
+/// default stays, so small controls (checkboxes, sliders, tab close buttons) keep their snap.
+const GUTTER_REACH: f32 = 5.0;
 
-/// Sets `INTERACT_RADIUS` (only when it differs, so an idle frame does not rewrite the style).
-fn apply_interact_radius(ctx: &egui::Context) {
-    if ctx.style().interaction.interact_radius != INTERACT_RADIUS {
-        ctx.style_mut(|style| style.interaction.interact_radius = INTERACT_RADIUS);
+/// Whether `pos` is inside a panel's body (not its tab bar) and within `GUTTER_REACH` of a gutter,
+/// by the rectangles egui_dock laid out last frame.
+fn inside_a_panel_beside_a_gutter(dock: &DockState<String>, pos: egui::Pos2) -> bool {
+    use egui_dock::Node;
+    let mut in_a_body = false;
+    let mut beside_a_gutter = false;
+    for node in dock.main_surface().iter() {
+        match node {
+            Node::Leaf { viewport, .. } => in_a_body |= viewport.contains(pos),
+            Node::Horizontal { rect, fraction } => {
+                let x = rect.min.x + rect.width() * fraction;
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(x - DOCK_SEPARATOR_WIDTH / 2.0, rect.min.y),
+                    egui::pos2(x + DOCK_SEPARATOR_WIDTH / 2.0, rect.max.y),
+                );
+                beside_a_gutter |= band.distance_to_pos(pos) <= GUTTER_REACH;
+            }
+            Node::Vertical { rect, fraction } => {
+                let y = rect.min.y + rect.height() * fraction;
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x, y - DOCK_SEPARATOR_WIDTH / 2.0),
+                    egui::pos2(rect.max.x, y + DOCK_SEPARATOR_WIDTH / 2.0),
+                );
+                beside_a_gutter |= band.distance_to_pos(pos) <= GUTTER_REACH;
+            }
+            Node::Empty => {}
+        }
+    }
+    in_a_body && beside_a_gutter
+}
+
+/// Sets egui's snap radius for this frame's hit test (it reads the style as the frame begins, so
+/// this runs from `raw_input_hook`): 0 inside a panel beside a gutter, egui's default elsewhere.
+/// The position is the press origin while a button is down, else the pointer's latest position.
+fn set_interact_radius(
+    ctx: &egui::Context,
+    dock: &DockState<String>,
+    on_dock_tab: bool,
+    raw: &egui::RawInput,
+) {
+    let pointer = raw
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(*pos),
+            _ => None,
+        })
+        .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    let position = ctx
+        .input(|i| {
+            i.pointer
+                .any_down()
+                .then(|| i.pointer.press_origin())
+                .flatten()
+        })
+        .or(pointer);
+    let wanted = if on_dock_tab && position.is_some_and(|p| inside_a_panel_beside_a_gutter(dock, p))
+    {
+        0.0
+    } else {
+        egui::Style::default().interaction.interact_radius
+    };
+    if ctx.style().interaction.interact_radius != wanted {
+        ctx.style_mut(|style| style.interaction.interact_radius = wanted);
     }
 }
 
@@ -2267,7 +2328,8 @@ extern "system" {
 impl eframe::App for StokesFoamApp {
     /// Keyboard & focus: while a modal dialog is open, Tab is handled by the dialog itself so
     /// focus can never leave it.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        set_interact_radius(ctx, &self.dock_state, self.active_tab == 0, raw_input);
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);

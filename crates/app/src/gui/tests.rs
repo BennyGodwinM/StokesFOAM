@@ -11054,7 +11054,10 @@ fn test_issue_123_box_select_into_a_dock_gutter_selects_and_does_not_resize_the_
 #[test]
 fn test_issue_123_the_grab_zone_stays_inside_the_gutter() {
     let (dir, mut app, ctx) = dock_app("issue123-zone");
-    for ppp in [1.0_f32, 1.5, 2.0] {
+    for (ppp, inset) in [1.0_f32, 1.25, 1.5, 1.75, 2.0]
+        .into_iter()
+        .flat_map(|p| [0.25_f32, 3.0].map(move |i| (p, i)))
+    {
         ctx.set_pixels_per_point(ppp);
         for (i, fractions) in [
             [0.7123_f32, 0.2371, 0.7219],
@@ -11074,22 +11077,22 @@ fn test_issue_123_the_grab_zone_stays_inside_the_gutter() {
             let starts = [
                 (
                     "Model Tree, right edge",
-                    egui::pos2(tree.max.x - 0.25, tree.center().y),
+                    egui::pos2(tree.max.x - inset, tree.center().y),
                     egui::vec2(-60.0, 0.0),
                 ),
                 (
                     "Viewport, left edge",
-                    egui::pos2(viewport.min.x + 0.25, viewport.center().y),
+                    egui::pos2(viewport.min.x + inset, viewport.center().y),
                     egui::vec2(60.0, 0.0),
                 ),
                 (
                     "Viewport, right edge",
-                    egui::pos2(viewport.max.x - 0.25, viewport.center().y),
+                    egui::pos2(viewport.max.x - inset, viewport.center().y),
                     egui::vec2(-60.0, 0.0),
                 ),
                 (
                     "Properties, left edge",
-                    egui::pos2(properties.min.x + 0.25, properties.center().y),
+                    egui::pos2(properties.min.x + inset, properties.center().y),
                     egui::vec2(60.0, 0.0),
                 ),
                 (
@@ -11103,7 +11106,7 @@ fn test_issue_123_the_grab_zone_stays_inside_the_gutter() {
                 assert_eq!(
                 dock_fractions(&app),
                 before,
-                "at {ppp} pixels per point, split set {i}: a drag from the {name} ({from:?}) resized the panels"
+                "at {ppp} pixels per point, a press {inset} pt inside, split set {i}: a drag from the {name} ({from:?}) resized the panels"
             );
             }
         }
@@ -11300,4 +11303,41 @@ fn test_issue_151_mesh_log_message_names_the_file_that_was_written() {
         !message.contains("issue-151"),
         "no absolute path: {message}"
     );
+}
+
+/// Issue #123 (review): the snap radius is scoped, not global. A control that is not beside a
+/// dock gutter keeps egui's 5 pt snap: a press 3 pt below a dock tab's close button (in the panel
+/// body, far from any gutter) still closes the tab, and a press 3 pt above a checkbox still
+/// toggles it. A global radius of 0 would fail both.
+#[test]
+fn test_issue_123_controls_away_from_a_gutter_keep_their_snap() {
+    // The Model Tree tab's close button sits at the right end of its tab; 3 pt under the tab bar.
+    let (dir, mut app, ctx) = dock_app("issue123-snap-close");
+    let tree = dock_panel(&app, "Model Tree");
+    let near_close = egui::pos2(tree.min.x + 92.0, tree.min.y + 24.0 + 3.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(near_close)]);
+    frame(&ctx, &mut app, vec![pointer(near_close, true)]);
+    frame(&ctx, &mut app, vec![pointer(near_close, false)]);
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        app.dock_state.find_tab(&"Model Tree".to_string()).is_none(),
+        "a press 3 pt off the close button, away from every gutter, closed the tab"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    // S-04's "Stop on monitored quantity" checkbox.
+    let (dir, _name, _case, mut app, ctx) = s04_app("issue123-snap-checkbox");
+    frame(&ctx, &mut app, vec![]);
+    let output = frame(&ctx, &mut app, vec![]);
+    let label = rect_of(&output, "Stop on monitored quantity");
+    let before = app.run_monitoring.convergence_enabled;
+    let above = egui::pos2(label.center().x, label.min.y - 3.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(above)]);
+    frame(&ctx, &mut app, vec![pointer(above, true)]);
+    frame(&ctx, &mut app, vec![pointer(above, false)]);
+    assert_ne!(
+        app.run_monitoring.convergence_enabled, before,
+        "a press 3 pt above the checkbox toggled it"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
