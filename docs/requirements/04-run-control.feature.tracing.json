@@ -166,19 +166,19 @@
       }
     },
     {
-      "id": "TOR-04-S1KOUGW",
+      "id": "TOR-04-dOtQK8Z",
       "traces_to": {
         "vision": [
           {
             "section": "§8 — Key Business Scenarios",
-            "paraphrase": "The overnight scenario separates a finished batch from a broken invocation, so the exit status reflects setup problems and not solver convergence."
+            "paraphrase": "The overnight scenario needs the exit status to separate a finished batch from one with a failed, timed-out or cancelled case and from a broken invocation, so automation sees a stopped case while solver convergence does not change the status."
           }
         ],
         "conops": [
           {
             "scenario": "S6",
             "step": 4,
-            "paraphrase": "The process succeeds when all cases finish, even unconverged ones, and fails only for invocation or setup errors."
+            "paraphrase": "The process succeeds when all cases finish, even unconverged ones; it exits 1 when a case failed, timed out or was cancelled, and 2 on an invalid invocation."
           }
         ],
         "claude_md": []

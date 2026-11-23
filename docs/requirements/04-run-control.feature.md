@@ -64,13 +64,25 @@ Scenario: [TOR-04-UKZ58Gn] The tool shall respect the configured concurrency lim
     Then no more than 2 cases should run at once
     And the 19 non-failing cases should still complete
 
-Scenario: [TOR-04-S1KOUGW] The tool shall exit 0 when every headless case ran to completion regardless of convergence, and exit non-zero only on an invocation or setup error
+Scenario: [TOR-04-dOtQK8Z] The tool shall exit 0 when every headless case ran to completion regardless of convergence, exit 1 when any case failed, timed out or was cancelled, and exit 2 on an invalid invocation
     Given a sweep script where all cases run to completion but 2 do not converge
     When the Tool is Run with 'run-script sweep.toml --headless'
     Then the exit code should be 0
+    Given a sweep script where one case fails, for example because its mesh fails
+    When the Tool is Run with 'run-script sweep.toml --headless'
+    Then the exit code should be 1
+    Given a sweep script where one case times out
+    When the Tool is Run with 'run-script sweep.toml --headless'
+    Then the exit code should be 1
+    Given a sweep script where one case is cancelled
+    When the Tool is Run with 'run-script sweep.toml --headless'
+    Then the exit code should be 1
     Given a sweep script whose file does not exist
     When the Tool is Run with 'run-script missing.toml --headless'
-    Then the exit code should be non-zero
+    Then the exit code should be 2
+    Given an unrecognised flag
+    When the Tool is Run with 'run-script sweep.toml --headless --bogus-flag'
+    Then the exit code should be 2
 
 
 # --------------------------------------------------------------------------------------------------
