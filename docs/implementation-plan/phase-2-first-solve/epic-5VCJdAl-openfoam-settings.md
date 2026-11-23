@@ -1,7 +1,7 @@
 # Epic 5VCJdAl: Settings > OpenFOAM — Choosing the OpenFOAM Installation
 
 **Phase:** 2 — First Solve
-**Status:** Implemented — 2026-11-22
+**Status:** Complete — 2026-11-22
 **Dependencies:** Epic REIorbV (Mesh Generation & Quality Gate — the meshing runs this epic points at the chosen installation), Epic YptOlU9 (Run Control & Monitoring — interactive and `run-script --headless` runs), Epic KbcEj8T (Numerical Trust — the convergence-study runs)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-22
