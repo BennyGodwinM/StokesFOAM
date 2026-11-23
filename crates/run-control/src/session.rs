@@ -128,6 +128,9 @@ pub enum RunEvent {
     Converged,
     FinishedNotConverged,
     Failed(RunFailure),
+    /// Issue #101: a stopped run's process has really ended (see `RunSession::cancel`); the run
+    /// is now `Stopped` and may be resumed.
+    Stopped,
     NoChange,
 }
 
@@ -143,6 +146,27 @@ enum Stage {
         requested_at: std::time::Instant,
     },
     Reconstructing,
+    /// Issue #101: the process was asked to stop at `since` and has not ended yet. Nothing else
+    /// may run on the case until it has, so the run stays `Running` here; `forced_at` is set
+    /// once it was killed for not stopping within `stop_timeout`.
+    Stopping {
+        since: std::time::Instant,
+        forced_at: Option<std::time::Instant>,
+        then: AfterStop,
+    },
+}
+
+/// Issue #101: what a run does once the process it stopped has really ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterStop {
+    /// The user stopped it (`cancel`): the run is `Stopped` and resumable.
+    Stopped,
+    /// TOR-04-vLvHbD1: the solver did not finish its final write in time and was stopped: the
+    /// converged run carries on as `after_final_write` says (a parallel run reconstructs).
+    FinalWriteTimedOut,
+    /// TOR-04-vLvHbD1: the final write could not be requested, so the solver was stopped: the
+    /// run is `Converged` and resumable.
+    ConvergedWithoutFinalWrite,
 }
 
 pub struct RunSession {
@@ -176,6 +200,12 @@ pub struct RunSession {
     /// request could not be written, or the solver did not finish in time) — what happened
     /// instead and what it means for resuming.
     pub final_write_note: Option<String>,
+    /// Issue #101: how long a stopped process gets to end after it was asked to stop, before it
+    /// (and every process it started) is killed (`STOP_TIMEOUT` by default).
+    pub stop_timeout: std::time::Duration,
+    /// Issue #101: set when a stop did not go cleanly (the process had to be killed, or the case
+    /// could not be made resumable) — what happened and the next action.
+    pub stop_note: Option<String>,
     /// Epic 5VCJdAl review (no silent fallback): set once the solver's `Time = …` lines turn
     /// out unreadable — no residual samples can be recorded and convergence cannot be detected.
     pub residual_notice: Option<String>,
@@ -229,6 +259,14 @@ pub fn ensure_resumable(case_dir: &Path) -> Result<(), String> {
 /// for (`stopAt writeNow;`) before it is stopped instead. The solver acts on the request at its
 /// next time step, so this covers one slow iteration plus writing every field.
 pub const FINAL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Issue #101: how long a process asked to stop (Stop, or a final write that timed out) gets to end
+/// by itself — finishing its time step, `mpirun` ending its ranks — before it is killed.
+pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Issue #101: how long after the kill the run waits for the process to be reported ended,
+/// before it stops waiting and says the process may still be running.
+pub const FORCE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn is_stop_at_line(line: &str) -> bool {
     line.strip_prefix("stopAt")
@@ -373,6 +411,8 @@ impl RunSession {
             convergence_criterion: None,
             converged_criterion_name: None,
             final_write_timeout: FINAL_WRITE_TIMEOUT,
+            stop_timeout: STOP_TIMEOUT,
+            stop_note: None,
             final_write_note: None,
             residual_notice: None,
             original_stop_at: None,
@@ -428,14 +468,13 @@ impl RunSession {
                 };
             }
             Err(e) => {
-                // The request could not be made: stop the process instead, and say so.
-                let _ = self.backend.cancel();
+                // The request could not be made: stop the process instead, and say so. Issue
+                // #101: the run is Converged only once the process has really ended.
                 self.final_write_note = Some(format!(
                     "The final write could not be requested ({e}), so the solver was stopped \
                      instead; it resumes from its last written time directory."
                 ));
-                let _ = ensure_resumable(&self.case_dir);
-                self.status = RunStatus::Converged;
+                let _ = self.begin_stopping(AfterStop::ConvergedWithoutFinalWrite);
             }
         }
         true
@@ -469,13 +508,14 @@ impl RunSession {
                 return self.unreachable();
             }
             None if requested_at.elapsed() >= self.final_write_timeout => {
-                let _ = self.backend.cancel();
                 self.final_write_note = Some(format!(
                     "The solver did not finish its final write within {} s, so it was stopped; \
                      it resumes from its last written time directory.",
                     self.final_write_timeout.as_secs()
                 ));
-                false
+                // Issue #101: nothing is reconstructed until the process has really ended.
+                let _ = self.begin_stopping(AfterStop::FinalWriteTimedOut);
+                return RunEvent::Progress;
             }
             None => return RunEvent::NoChange,
         };
@@ -484,6 +524,13 @@ impl RunSession {
                 self.samples.push(last);
             }
         }
+        self.after_final_write()
+    }
+
+    /// TOR-04-vLvHbD1: once the solver has ended after its final write (or after being stopped
+    /// for not finishing it), restores `stopAt`, makes the case resumable, and — for a parallel
+    /// run — reconstructs the final time; a serial run is then Converged.
+    fn after_final_write(&mut self) -> RunEvent {
         self.restore_stop_at();
         if let Err(e) = ensure_resumable(&self.case_dir) {
             self.final_write_note = Some(e);
@@ -550,6 +597,11 @@ impl RunSession {
             Stage::Reconstructing => self.poll_reconstructing(),
             Stage::Solving => self.poll_solving(),
             Stage::FinalWrite { requested_at } => self.poll_final_write(requested_at),
+            Stage::Stopping {
+                since,
+                forced_at,
+                then,
+            } => self.poll_stopping(since, forced_at, then),
         }
     }
 
@@ -705,15 +757,21 @@ impl RunSession {
         }
     }
 
-    /// TOR-04-J9U9MFT: stops the solver process (on the real backend, the Linux process inside
-    /// the distribution — see `Wsl2Bridge::cancel`) and leaves the case resumable: the time
-    /// directories already written stay on disk, and `system/controlDict` is made to start
-    /// from `latestTime` (`ensure_resumable`). The run is Stopped either way; an `Err` names
-    /// what could not be done and the next action.
+    /// TOR-04-J9U9MFT / issue #101: asks the running process to stop (on the real backend,
+    /// SIGTERM to the Linux process inside the distribution — see `Wsl2Bridge::cancel`) and
+    /// returns at once. The run stays `Running` in its Stopping stage (`is_stopping`,
+    /// `stage_text` "Stopping the solver") until `poll` sees the process really end — then it
+    /// is `Stopped` (`RunEvent::Stopped`) and the case resumable: the time directories already
+    /// written stay on disk, and `system/controlDict` starts from `latestTime`
+    /// (`ensure_resumable`). A process that has not ended within `stop_timeout` is killed with
+    /// everything it started (`Backend::force_stop`), and `stop_note` says so. An `Err` names
+    /// a signal that could not be sent and the next action; the run is still stopping.
     pub fn cancel(&mut self) -> Result<(), String> {
-        let cancel_result = self.backend.cancel();
-        self.status = RunStatus::Stopped;
+        if self.status != RunStatus::Running || self.is_stopping() {
+            return Ok(());
+        }
         self.restore_stop_at();
+        let cancel_result = self.begin_stopping(AfterStop::Stopped);
         cancel_result.map_err(|e| {
             let detail = match e {
                 BackendError::Unreachable { distribution } => {
@@ -725,8 +783,89 @@ impl RunSession {
                 "the solver could not be stopped cleanly ({detail}). Run 'wsl --shutdown' in \
                  a terminal to end it, then click Resume."
             )
-        })?;
-        ensure_resumable(&self.case_dir)
+        })
+    }
+
+    /// Issue #101: whether the run is waiting for a process it stopped to end. Nothing else may
+    /// run on the case (Resume, Re-solve, a re-mesh) until it has.
+    pub fn is_stopping(&self) -> bool {
+        self.status == RunStatus::Running && matches!(self.stage, Stage::Stopping { .. })
+    }
+
+    /// Issue #101: asks the current process to stop and enters the Stopping stage; a signal
+    /// that could not be sent escalates to `force_stop` at once.
+    fn begin_stopping(&mut self, then: AfterStop) -> Result<(), BackendError> {
+        let now = std::time::Instant::now();
+        let result = self.backend.cancel();
+        let forced_at = if result.is_err() {
+            let _ = self.backend.force_stop();
+            Some(now)
+        } else {
+            None
+        };
+        self.log_text
+            .push_str("StokesFOAM: stopping the solver; waiting for it to end\n");
+        self.stage = Stage::Stopping {
+            since: now,
+            forced_at,
+            then,
+        };
+        result
+    }
+
+    /// Issue #101: waits for the stopped process to end. Past `stop_timeout` it is killed with
+    /// everything it started; if even that is not reported within `FORCE_STOP_GRACE`, the run
+    /// stops waiting and says the process may still be running.
+    fn poll_stopping(
+        &mut self,
+        since: std::time::Instant,
+        forced_at: Option<std::time::Instant>,
+        then: AfterStop,
+    ) -> RunEvent {
+        self.drain_output_into_log();
+        if self.backend.try_wait().is_none() {
+            match forced_at {
+                None if since.elapsed() >= self.stop_timeout => {
+                    let _ = self.backend.force_stop();
+                    self.stop_note = Some(format!(
+                        "The solver did not stop within {} s, so it was ended without finishing \
+                         its time step; it resumes from its last complete time directory.",
+                        self.stop_timeout.as_secs()
+                    ));
+                    self.stage = Stage::Stopping {
+                        since,
+                        forced_at: Some(std::time::Instant::now()),
+                        then,
+                    };
+                    return RunEvent::Progress;
+                }
+                Some(at) if at.elapsed() >= FORCE_STOP_GRACE => {
+                    self.stop_note = Some(
+                        "The solver could not be confirmed stopped and may still be running. \
+                         Run 'wsl --shutdown' in a terminal to end it before running this case \
+                         again."
+                            .to_string(),
+                    );
+                }
+                _ => return RunEvent::NoChange,
+            }
+        }
+        self.drain_output_into_log();
+        match then {
+            AfterStop::Stopped => {
+                self.status = RunStatus::Stopped;
+                if let Err(e) = ensure_resumable(&self.case_dir) {
+                    self.stop_note = Some(e);
+                }
+                RunEvent::Stopped
+            }
+            AfterStop::ConvergedWithoutFinalWrite => {
+                let _ = ensure_resumable(&self.case_dir);
+                self.status = RunStatus::Converged;
+                RunEvent::Converged
+            }
+            AfterStop::FinalWriteTimedOut => self.after_final_write(),
+        }
     }
 
     /// Issue #84 / UX Baseline "Progress feedback": what a running parallel run is doing while
@@ -740,6 +879,7 @@ impl RunSession {
         match self.stage {
             Stage::Decomposing => Some("Decomposing the case"),
             Stage::Reconstructing => Some("Reconstructing the final time"),
+            Stage::Stopping { .. } => Some("Stopping the solver"),
             Stage::Solving | Stage::FinalWrite { .. } => None,
         }
     }
@@ -953,13 +1093,26 @@ mod tests {
         )
         .unwrap();
 
-        let backend = StubBackend::new().with_keeps_running();
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_exit_after_cancel_polls(2);
         let running = backend.running_flag();
         let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 1)
             .expect("stub backend should start");
         assert!(running.load(std::sync::atomic::Ordering::SeqCst));
 
         assert_eq!(session.cancel(), Ok(()));
+        // Issue #101: not Stopped (and not resumable) until the process has really ended.
+        for _ in 0..2 {
+            assert!(session.is_stopping());
+            assert_eq!(session.status, RunStatus::Running);
+            assert_eq!(session.stage_text(), Some("Stopping the solver"));
+            assert!(running.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(session.poll(), RunEvent::NoChange);
+        }
+        assert_eq!(session.poll(), RunEvent::Stopped);
+        assert!(!session.is_stopping());
+        assert_eq!(session.stop_note, None);
         assert_eq!(session.status, RunStatus::Stopped);
         assert!(!running.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
@@ -971,6 +1124,76 @@ mod tests {
             "application     simpleFoam;\nstartFrom       latestTime;\nendTime         1000;\n"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: a process that ignores the stop request is ended (with everything it
+    /// started) once `stop_timeout` passes; the run is then Stopped and the note says the last
+    /// time step was not finished.
+    #[test]
+    fn test_issue_101_a_process_that_does_not_stop_is_killed_after_the_timeout() {
+        let dir = unique_dir("cancel-ignored");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_ignores_cancel();
+        let running = backend.running_flag();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 1).unwrap();
+        session.stop_timeout = std::time::Duration::from_millis(50);
+        assert_eq!(session.cancel(), Ok(()));
+        assert_eq!(
+            session.poll(),
+            RunEvent::NoChange,
+            "still within the timeout"
+        );
+        assert!(running.load(std::sync::atomic::Ordering::SeqCst));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(session.poll(), RunEvent::Progress, "killed");
+        assert!(!running.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(session.poll(), RunEvent::Stopped);
+        let note = session.stop_note.clone().expect("says so");
+        assert!(note.contains("did not stop within 0 s"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: a parallel converged run whose solver missed its final write is stopped, and
+    /// `reconstructPar` starts only once the stopped solver has ended — never while it may still
+    /// be writing the processor folders.
+    #[test]
+    fn test_issue_101_final_write_timeout_reconstructs_only_after_the_solver_ended() {
+        let dir = converging_case("monitored-timeout-parallel");
+        let backend = StubBackend::new()
+            .with_keeps_running_program("simpleFoam")
+            .with_exit_after_cancel_polls(3)
+            .with_simulated_decomposition(2, "101");
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        session.convergence_criterion = Some(cd_criterion());
+        session.final_write_timeout = std::time::Duration::ZERO;
+        let mut polls = 0;
+        while !session.is_stopping() {
+            session.poll();
+            polls += 1;
+            assert!(polls < 20, "never stopped the solver");
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                obs.lock().unwrap().len(),
+                2,
+                "no reconstruct while stopping"
+            );
+            session.poll();
+        }
+        assert_eq!(session.poll(), RunEvent::Progress, "reconstructing");
+        let programs: Vec<String> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.program.clone())
+            .collect();
+        assert_eq!(programs, ["decomposePar", "simpleFoam", "reconstructPar"]);
+        assert_eq!(session.poll(), RunEvent::Converged);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1379,6 +1602,9 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         session.final_write_timeout = std::time::Duration::ZERO;
 
         assert_eq!(session.poll(), RunEvent::Progress);
+        // Issue #101: the solver is asked to stop, and the run is Converged once it has ended.
+        assert_eq!(session.poll(), RunEvent::Progress);
+        assert!(session.is_stopping());
         assert_eq!(session.poll(), RunEvent::Converged);
         assert!(
             !running.load(std::sync::atomic::Ordering::SeqCst),

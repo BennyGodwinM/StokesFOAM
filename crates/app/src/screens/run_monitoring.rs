@@ -381,6 +381,20 @@ impl RunMonitoring {
                 self.finish_run(RunStatusRecord::Failed);
                 RunMonitoringEvent::None
             }
+            // Issue #101: the stopped solver has really ended — only now is the run Stopped
+            // (and Resume offered).
+            RunEvent::Stopped => {
+                if let Some(note) = session.stop_note.clone() {
+                    self.run_message = Some(ErrorBanner::new(
+                        format!("The run was stopped, but not cleanly: {note}"),
+                        "Click Resume to continue from the last written time.",
+                        "Dismiss",
+                    ));
+                }
+                self.state = ScreenState::Populated;
+                self.finish_run(RunStatusRecord::Stopped);
+                RunMonitoringEvent::None
+            }
             RunEvent::NoChange => RunMonitoringEvent::None,
         }
     }
@@ -416,27 +430,33 @@ impl RunMonitoring {
         self.save_history();
     }
 
-    /// TOR-04-J9U9MFT: stops the in-flight run — the solver process ends, the time directories
-    /// it wrote stay, and the case is left to resume from the latest one (`startFrom
-    /// latestTime;`). The screen shows the stopped run with Resume. Anything that kept the
-    /// stop from being clean is shown with its next action.
+    /// TOR-04-J9U9MFT / issue #101: stops the in-flight run — the solver is asked to stop, and
+    /// the screen shows "Stopping the solver…" with a spinner (Stop disabled, Run and Re-run
+    /// refused, since the run is still in flight) until the process has really ended. `poll`
+    /// then records it Stopped: the time directories it wrote stay, the case resumes from the
+    /// latest one (`startFrom latestTime;`), and Resume appears. Anything that kept the stop
+    /// from being clean is shown with its next action.
     pub fn stop(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };
-        if session.status != RunStatus::Running {
+        if session.status != RunStatus::Running || session.is_stopping() {
             return;
         }
         if let Err(problem) = session.cancel() {
             tracing::error!("run could not be stopped cleanly");
             self.run_message = Some(ErrorBanner::new(
-                format!("The run was stopped, but {problem}"),
+                format!("The run is stopping, but {problem}"),
                 "Fix that, then click Resume.",
                 "Dismiss",
             ));
         }
         self.state = ScreenState::Populated;
-        self.finish_run(RunStatusRecord::Stopped);
+    }
+
+    /// Issue #101: whether a stopped run is still waiting for its solver to end.
+    pub fn is_stopping(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.is_stopping())
     }
 
     /// Whether a solver run is in flight.
@@ -619,7 +639,11 @@ impl RunMonitoring {
         }
         match self.run_status() {
             Some(RunStatus::Running) => {
-                if ui.button(STOP_BUTTON).clicked() {
+                // Issue #101: Stop is not offered again while the solver is already stopping.
+                if ui
+                    .add_enabled(!self.is_stopping(), egui::Button::new(STOP_BUTTON))
+                    .clicked()
+                {
                     action.stop_clicked = true;
                 }
             }
@@ -1148,6 +1172,10 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert_eq!(screen.state, ScreenState::Loading);
 
         screen.stop();
+        // Issue #101: Stopping until the solver has ended, then Stopped.
+        assert_eq!(screen.status_text(), "Status: Stopping the solver…");
+        assert!(screen.is_running() && screen.is_stopping());
+        screen.poll();
         assert_eq!(screen.history.records[0].status, RunStatusRecord::Stopped);
         assert_eq!(screen.state, ScreenState::Populated);
         assert!(screen.run_message.is_none());
@@ -1326,6 +1354,8 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         );
         assert!(screen.is_running());
         screen.stop();
+        assert_eq!(screen.status_text(), "Status: Stopping the solver…");
+        screen.poll();
         assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
         assert_eq!(screen.stage_text(), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1365,7 +1395,15 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             || Box::new(backend),
         );
 
-        let event = screen.poll();
+        // No controlDict, so no final write can be requested: the solver is stopped instead
+        // (issue #101: Converged once it has ended).
+        let mut event = screen.poll();
+        for _ in 0..3 {
+            if event == RunMonitoringEvent::Converged {
+                break;
+            }
+            event = screen.poll();
+        }
         assert_eq!(event, RunMonitoringEvent::Converged);
         assert_eq!(screen.converged_criterion_name(), Some("Cd".to_string()));
 

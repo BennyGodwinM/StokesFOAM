@@ -37,9 +37,18 @@ pub trait Backend {
     /// code. `Some(Err(_))` if waiting on the process itself failed.
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>>;
 
-    /// Kills the running process. A later `try_wait` reports it as exited (not necessarily with
-    /// a meaningful code) once the OS has reaped it.
+    /// Asks the running process to stop and returns at once. Issue #101: the process may still
+    /// be finishing (writing a time step, `mpirun` ending its ranks) when this returns. A later
+    /// `try_wait` reports it as exited (not necessarily with a meaningful code) only once it has
+    /// really ended, so a caller that must not touch the case before then polls `try_wait`.
     fn cancel(&mut self) -> Result<(), BackendError>;
+
+    /// Issue #101: ends the process and everything it started without letting it finish, for a
+    /// process that did not stop after `cancel`. A later `try_wait` reports it as exited.
+    /// Backends whose `cancel` already ends the process at once need not override this.
+    fn force_stop(&mut self) -> Result<(), BackendError> {
+        self.cancel()
+    }
 }
 
 /// TOR-02-beIdTso / TOR-04-RGQuJRC: the default parallel core count for both parallel meshing
@@ -304,6 +313,43 @@ pub fn kill_process_argv(distribution: &str, pid: u32) -> Vec<String> {
     ]
 }
 
+/// Issue #101: the exact argv (after `wsl.exe`) that sends SIGKILL to every process in the
+/// session of Linux process `pid`: `-d <distribution> --exec pkill -KILL -s <pid>`. The wrapper
+/// runs as `wsl.exe --exec bash`, so its process (and the program it `exec`s) leads its own
+/// session, and an `mpirun`'s ranks belong to that session too (each in its own process group,
+/// so a process-group kill would miss them). As with `kill_process_argv`, the id is a number
+/// and `--exec` runs `pkill` directly with no shell.
+pub fn kill_session_argv(distribution: &str, pid: u32) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "pkill".to_string(),
+        "-KILL".to_string(),
+        "-s".to_string(),
+        pid.to_string(),
+    ]
+}
+
+/// Runs `wsl.exe argv` without waiting: the child is reaped on a background thread, so the
+/// caller (the UI thread) never blocks on it. Returns the error text if it could not start.
+fn spawn_detached_wsl(argv: Vec<String>) -> Result<(), String> {
+    let mut command = Command::new("wsl.exe");
+    for a in argv {
+        command.arg(a);
+    }
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// `$0` for the wrapper script (bash uses it in its own error messages).
 pub const OPENFOAM_ENV_SCRIPT_NAME: &str = "stokesfoam-openfoam";
 
@@ -344,6 +390,9 @@ pub struct Wsl2Bridge {
     distribution: String,
     /// The Linux id of the current program, once the wrapper script has reported it.
     linux_pid: Arc<Mutex<Option<u32>>>,
+    /// Issue #101: `cancel` was called before the wrapper reported the Linux id; the SIGTERM is
+    /// sent as soon as the id arrives (checked on every `poll_output`/`try_wait`).
+    term_pending: bool,
 }
 
 impl Wsl2Bridge {
@@ -357,6 +406,18 @@ impl Wsl2Bridge {
             openfoam_bashrc: installation.bashrc(),
             distribution: installation.distribution.clone(),
             linux_pid: Arc::new(Mutex::new(None)),
+            term_pending: false,
+        }
+    }
+
+    /// Issue #101: sends the SIGTERM a `cancel` deferred, once the Linux id is known.
+    fn send_pending_term(&mut self) {
+        if !self.term_pending {
+            return;
+        }
+        if let Some(pid) = *self.linux_pid.lock().unwrap() {
+            self.term_pending = false;
+            let _ = spawn_detached_wsl(kill_process_argv(&self.distribution, pid));
         }
     }
 
@@ -394,6 +455,7 @@ impl Backend for Wsl2Bridge {
         // A fresh cell per process: a late reader thread of the previous program can never
         // report its id as this one's.
         self.linux_pid = Arc::new(Mutex::new(None));
+        self.term_pending = false;
 
         // Reading stdout/stderr on their own threads into a shared buffer is what lets
         // `poll_output` be non-blocking — without it, the UI thread would stall waiting on the
@@ -431,11 +493,13 @@ impl Backend for Wsl2Bridge {
     }
 
     fn poll_output(&mut self) -> Vec<String> {
+        self.send_pending_term();
         let mut guard = self.output.lock().unwrap();
         guard.drain(..).collect()
     }
 
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
+        self.send_pending_term();
         let child = self.child.as_mut()?;
         match child.try_wait() {
             // TOR-04-g5MAzhl: `wsl.exe` itself failing (not the program it ran) means the
@@ -451,39 +515,55 @@ impl Backend for Wsl2Bridge {
         }
     }
 
-    /// TOR-04-J9U9MFT: killing `wsl.exe` alone leaves the Linux program running inside the
-    /// distribution, so the program itself is sent SIGTERM first (by the id the wrapper script
-    /// reported — see `OPENFOAM_ENV_SCRIPT`), through its own `wsl.exe --exec kill` argument
-    /// list. That kill is reaped on a background thread so the UI thread never waits on it.
+    /// TOR-04-J9U9MFT / issue #101: sends the Linux program itself SIGTERM (by the id the
+    /// wrapper script reported — see `OPENFOAM_ENV_SCRIPT`) through its own `wsl.exe --exec
+    /// kill` argument list, reaped on a background thread so the UI thread never waits on it.
+    /// `wsl.exe` is left running: because the wrapper `exec`s the program, `wsl.exe` exits when
+    /// the program does, so `try_wait` reports the real end of the solver (for `mpirun`, after
+    /// its ranks have ended — measured on real v2406, about 1 s). Killing `wsl.exe` here, as
+    /// before, made `try_wait` report "exited" while the solver was still writing time
+    /// directories. If the id has not arrived yet, the SIGTERM goes out as soon as it does.
     fn cancel(&mut self) -> Result<(), BackendError> {
+        if self.child.is_none() {
+            return Ok(());
+        }
+        let pid = *self.linux_pid.lock().unwrap();
+        match pid {
+            Some(pid) => {
+                spawn_detached_wsl(kill_process_argv(&self.distribution, pid)).map_err(|e| {
+                    BackendError::ProcessError(format!(
+                        "could not signal the solver inside the WSL2 distribution: {e}"
+                    ))
+                })
+            }
+            None => {
+                self.term_pending = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Issue #101: SIGKILL to the program's whole Linux session (`kill_session_argv`, which
+    /// reaches every `mpirun` rank), then `wsl.exe` itself is killed, so `try_wait` reports the
+    /// run as ended.
+    fn force_stop(&mut self) -> Result<(), BackendError> {
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
+        self.term_pending = false;
         let pid = *self.linux_pid.lock().unwrap();
-        let mut kill_error = None;
-        if let Some(pid) = pid {
-            let mut kill = Command::new("wsl.exe");
-            for a in kill_process_argv(&self.distribution, pid) {
-                kill.arg(a);
-            }
-            kill.stdout(Stdio::null()).stderr(Stdio::null());
-            match kill.spawn() {
-                Ok(mut kill_child) => {
-                    std::thread::spawn(move || {
-                        let _ = kill_child.wait();
-                    });
-                }
-                Err(e) => kill_error = Some(e.to_string()),
-            }
-        }
+        let signal_result = match pid {
+            Some(pid) => spawn_detached_wsl(kill_session_argv(&self.distribution, pid)),
+            None => Ok(()),
+        };
         let wsl_result = child
             .kill()
             .map_err(|e| BackendError::ProcessError(e.to_string()));
-        match kill_error {
-            Some(e) => Err(BackendError::ProcessError(format!(
-                "could not signal the solver inside the WSL2 distribution: {e}"
+        match signal_result {
+            Err(e) => Err(BackendError::ProcessError(format!(
+                "could not end the solver inside the WSL2 distribution: {e}"
             ))),
-            None => wsl_result,
+            Ok(()) => wsl_result,
         }
     }
 }
@@ -651,6 +731,16 @@ mod tests {
         assert_eq!(
             kill_process_argv("Ubuntu", 4242),
             vec!["-d", "Ubuntu", "--exec", "kill", "-TERM", "--", "4242"]
+        );
+    }
+
+    /// Issue #101: the escalation kills the program's whole Linux session (every `mpirun`
+    /// rank), as an argument list with no shell.
+    #[test]
+    fn test_kill_session_argv_kills_the_whole_session_without_a_shell() {
+        assert_eq!(
+            kill_session_argv("Ubuntu", 4242),
+            vec!["-d", "Ubuntu", "--exec", "pkill", "-KILL", "-s", "4242"]
         );
     }
 

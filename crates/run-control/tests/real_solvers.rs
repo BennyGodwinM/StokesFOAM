@@ -471,3 +471,180 @@ fn test_issue_84_real_reconstruct_rebuilds_only_the_new_final_time_on_both_versi
     }
     eprintln!("{report}");
 }
+
+/// Polls `session` until it is no longer Running (bounded); fails on a run failure.
+fn poll_until_done(session: &mut RunSession, label: &str, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while session.status == RunStatus::Running {
+        if let RunEvent::Failed(f) = session.poll() {
+            panic!("{label}: {f}\n{}", session.log_text());
+        }
+        assert!(Instant::now() < deadline, "{label}: timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Polls `session` until `n` residual samples have arrived.
+fn poll_until_samples(session: &mut RunSession, label: &str, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while session.samples().len() < n {
+        if let RunEvent::Failed(f) = session.poll() {
+            panic!("{label}: {f}\n{}", session.log_text());
+        }
+        assert_eq!(session.status, RunStatus::Running, "{label}");
+        assert!(Instant::now() < deadline, "{label}: no samples");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Every time directory in the case's processor folders and at its root.
+fn all_times(case: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let mut out = vec![("root".to_string(), time_dirs(case))];
+    for p in ["processor0", "processor1"] {
+        if case.join(p).is_dir() {
+            out.push((p.to_string(), time_dirs(&case.join(p))));
+        }
+    }
+    out
+}
+
+/// Whether any Linux process still has the case path on its command line (`pgrep -f`; the
+/// `pgrep` itself is never listed).
+fn solver_processes_left(installation: &OpenFoamInstallation, case_arg: &str) -> String {
+    let (code, out) = run_program(
+        installation,
+        "pgrep",
+        &["-a".to_string(), "-f".to_string(), case_arg.to_string()],
+    );
+    if code == 1 {
+        String::new()
+    } else {
+        format!("pgrep exit {code}: {out}")
+    }
+}
+
+/// Issue #101 on OpenFOAM v2406 and OpenFOAM 11 — each version's steady pitzDaily on 2 cores
+/// (`mpirun`), writing every iteration, stopped mid-run with the app's own Stop
+/// (`RunSession::cancel`):
+/// - the run shows the Stopping stage and becomes Stopped only once the solver has ended: at
+///   that moment no process of the case is left (`pgrep`), and no time directory appears in the
+///   case or its processor folders afterwards;
+/// - Resume started at once (no waiting) continues from the stopped run's last time;
+/// - a solver that has not ended within `stop_timeout` (here zero) is killed with all its
+///   `mpirun` ranks (`pkill -KILL -s`), and the run says so.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_101_real_stop_waits_for_the_solver_to_end_on_both_versions() {
+    let mut report = String::new();
+    for (installation, tutorial) in [
+        (
+            OpenFoamInstallation::new(
+                "Ubuntu",
+                "/usr/lib/openfoam/openfoam2406",
+                OpenFoamVersion::V2406,
+            ),
+            "/usr/lib/openfoam/openfoam2406/tutorials/incompressible/simpleFoam/pitzDaily",
+        ),
+        (
+            OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11),
+            "/opt/openfoam11/tutorials/incompressibleFluid/pitzDailySteady",
+        ),
+    ] {
+        let label = installation.version.label();
+        let dir = case_dir(&format!("stop-wait-{label}"));
+        prepare(&installation, tutorial, &dir);
+        let case = dir.join("case");
+        let case_arg = wsl2_bridge::windows_to_wsl_path(&case).unwrap();
+        remove_residual_control(&case);
+        let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+        let control = run_control::sweep::set_top_level_entry(&control, "endTime", "100000")
+            .and_then(|c| run_control::sweep::set_top_level_entry(&c, "writeInterval", "1"))
+            .expect("endTime and writeInterval set");
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+        let start = || {
+            RunSession::start(
+                &installation,
+                &case,
+                Box::new(Wsl2Bridge::for_installation(&installation)),
+                2,
+            )
+            .expect("the parallel run starts")
+        };
+
+        // Stop, and wait for the run itself to say Stopped.
+        let mut session = start();
+        poll_until_samples(&mut session, label, 20);
+        let asked = Instant::now();
+        assert_eq!(session.cancel(), Ok(()), "{label}");
+        assert!(session.is_stopping(), "{label}");
+        assert_eq!(session.stage_text(), Some("Stopping the solver"), "{label}");
+        poll_until_done(&mut session, label, Duration::from_secs(120));
+        let stop_secs = asked.elapsed().as_secs_f64();
+        assert_eq!(session.status, RunStatus::Stopped, "{label}");
+        assert_eq!(session.stop_note, None, "{label}: a clean stop");
+        let left = solver_processes_left(&installation, &case_arg);
+        assert!(
+            left.is_empty(),
+            "{label}: still running after Stopped: {left}"
+        );
+        let at_stop = all_times(&case);
+        std::thread::sleep(Duration::from_secs(15));
+        assert_eq!(all_times(&case), at_stop, "{label}: written after Stopped");
+        let stopped_at: u32 = at_stop
+            .iter()
+            .flat_map(|(_, t)| t.iter())
+            .filter_map(|t| t.parse().ok())
+            .max()
+            .expect("times written");
+
+        // Resume at once: it continues from the stopped run's last time.
+        let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+        assert!(control.contains("latestTime"), "{label}: resumable");
+        let control = run_control::sweep::set_top_level_entry(
+            &control,
+            "endTime",
+            &(stopped_at + 5).to_string(),
+        )
+        .unwrap();
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+        let mut resumed = start();
+        poll_until_done(&mut resumed, label, Duration::from_secs(600));
+        assert_eq!(resumed.status, RunStatus::Finished, "{label}");
+        assert_eq!(
+            resumed.samples().first().map(|s| s.iteration),
+            Some(stopped_at + 1),
+            "{label}: resumed from {stopped_at}"
+        );
+
+        // A solver that does not end within the stop timeout is killed with its ranks.
+        let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+        let control =
+            run_control::sweep::set_top_level_entry(&control, "endTime", "100000").unwrap();
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+        let mut killed = start();
+        poll_until_samples(&mut killed, label, 5);
+        killed.stop_timeout = Duration::ZERO;
+        let asked = Instant::now();
+        assert_eq!(killed.cancel(), Ok(()), "{label}");
+        poll_until_done(&mut killed, label, Duration::from_secs(120));
+        let kill_secs = asked.elapsed().as_secs_f64();
+        assert_eq!(killed.status, RunStatus::Stopped, "{label}");
+        let note = killed.stop_note.clone().unwrap_or_default();
+        assert!(note.contains("did not stop within 0 s"), "{label}: {note}");
+        let left = solver_processes_left(&installation, &case_arg);
+        assert!(
+            left.is_empty(),
+            "{label}: still running after the kill: {left}"
+        );
+
+        let line = format!(
+            "{label}: Stop -> Stopped in {stop_secs:.1} s, no process left, nothing written in \
+             the 15 s after; immediate Resume continued from {stopped_at} + 1; killed run \
+             Stopped in {kill_secs:.1} s with no process left\n"
+        );
+        eprint!("{line}");
+        report.push_str(&line);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    eprintln!("{report}");
+}

@@ -898,6 +898,10 @@ mod tests {
         fn cancel(&mut self) -> Result<(), wsl2_bridge::BackendError> {
             self.inner.cancel()
         }
+
+        fn force_stop(&mut self) -> Result<(), wsl2_bridge::BackendError> {
+            self.inner.force_stop()
+        }
     }
 }
 

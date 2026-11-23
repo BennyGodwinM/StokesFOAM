@@ -532,10 +532,19 @@ pub fn run_study(
             if cancelled.load(Ordering::Relaxed) {
                 // A solver that could not be stopped cleanly is still named in the failure, so
                 // the user knows to end it by hand before running anything else on the case.
-                let why = match session.cancel() {
+                let mut why = match session.cancel() {
                     Ok(()) => "the study was cancelled".to_string(),
                     Err(e) => format!("the study was cancelled, but {e}"),
                 };
+                // Issue #101: the study ends only once the stopped solver has really ended
+                // (bounded by the session's own stop timeout), so nothing runs on top of it.
+                while session.status == RunStatus::Running {
+                    session.poll();
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                if let Some(note) = &session.stop_note {
+                    why = format!("{why}; {note}");
+                }
                 return fail(study, i, why, on_update);
             }
             session.poll();
@@ -907,6 +916,9 @@ pub(crate) mod tests {
             Err(BackendError::ProcessError(
                 "the process did not exit".to_string(),
             ))
+        }
+        fn force_stop(&mut self) -> Result<(), BackendError> {
+            self.0.force_stop()
         }
     }
 

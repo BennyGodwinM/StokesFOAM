@@ -38,6 +38,15 @@ pub struct StubBackend {
     delay_polls: usize,
     polls_so_far: usize,
     cancelled: bool,
+    /// Issue #101: how many `try_wait` calls after `cancel` still report "running" (the
+    /// process finishing its time step), and whether it ignores `cancel` until `force_stop`.
+    exit_after_cancel_polls: usize,
+    /// Issue #101: programs (by the OpenFOAM program actually run) that keep running until
+    /// cancelled, whatever `after_output` says for the others.
+    keep_running_programs: Vec<String>,
+    ignores_cancel: bool,
+    polls_since_cancel: usize,
+    force_stopped: bool,
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: every `(program, args)` this backend has been started
     /// with, in call order — lets a fast test assert the exact parallel-run sequence (e.g.
     /// "snappyHexMesh ran with 4 processes") without a real OpenFOAM/mpirun installation.
@@ -116,6 +125,11 @@ impl StubBackend {
             delay_polls: 0,
             polls_so_far: 0,
             cancelled: false,
+            exit_after_cancel_polls: 0,
+            keep_running_programs: Vec::new(),
+            ignores_cancel: false,
+            polls_since_cancel: 0,
+            force_stopped: false,
             programs_started: Vec::new(),
             simulate_decomposition: None,
             after_output: AfterOutput::Exit,
@@ -128,6 +142,27 @@ impl StubBackend {
             current_parallel: false,
             current_program: String::new(),
         }
+    }
+
+    /// Issue #101: after `cancel`, the process takes `polls` more `try_wait` calls to end (a
+    /// real solver finishes its time step and `mpirun` ends its ranks first); its running flag
+    /// stays up until then.
+    pub fn with_exit_after_cancel_polls(mut self, polls: usize) -> Self {
+        self.exit_after_cancel_polls = polls;
+        self
+    }
+
+    /// Issue #101: `program` (e.g. `simpleFoam`, also when run under `mpirun`) keeps running
+    /// until cancelled; other programs exit as configured.
+    pub fn with_keeps_running_program(mut self, program: &str) -> Self {
+        self.keep_running_programs.push(program.to_string());
+        self
+    }
+
+    /// Issue #101: the process ignores `cancel` (SIGTERM) and only ends on `force_stop`.
+    pub fn with_ignores_cancel(mut self) -> Self {
+        self.ignores_cancel = true;
+        self
     }
 
     /// TOR-04-J9U9MFT: once the configured output is used up the run keeps going ("still
@@ -442,6 +477,8 @@ impl Backend for StubBackend {
         };
         self.polls_so_far = 0;
         self.cancelled = false;
+        self.polls_since_cancel = 0;
+        self.force_stopped = false;
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -462,6 +499,13 @@ impl Backend for StubBackend {
 
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
         if self.cancelled {
+            if !self.force_stopped
+                && (self.ignores_cancel || self.polls_since_cancel < self.exit_after_cancel_polls)
+            {
+                self.polls_since_cancel += 1;
+                return None;
+            }
+            self.running.store(false, Ordering::SeqCst);
             return Some(Ok(-1));
         }
         let still_producing = match &self.output_per_poll {
@@ -483,6 +527,9 @@ impl Backend for StubBackend {
             self.running.store(false, Ordering::SeqCst);
             return Some(Ok(0));
         }
+        if self.keep_running_programs.contains(&self.current_program) {
+            return None;
+        }
         let result = match self.after_output {
             AfterOutput::KeepRunning => return None,
             AfterOutput::Exit => Ok(self.current_exit_code),
@@ -496,6 +543,15 @@ impl Backend for StubBackend {
 
     fn cancel(&mut self) -> Result<(), BackendError> {
         self.cancelled = true;
+        if self.exit_after_cancel_polls == 0 && !self.ignores_cancel {
+            self.running.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn force_stop(&mut self) -> Result<(), BackendError> {
+        self.cancelled = true;
+        self.force_stopped = true;
         self.running.store(false, Ordering::SeqCst);
         Ok(())
     }

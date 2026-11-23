@@ -2829,7 +2829,10 @@ fn test_solver_crash_mid_run_names_its_exit_code_and_the_log() {
 #[test]
 fn test_loading_state_offers_cancel_after_10_s_and_cancel_stops_the_run() {
     let (dir, _, _, mut app, ctx) = s04_app("s04-cancel");
-    let slow = StubBackend::new().with_keeps_running();
+    // The solver takes a few polls to end after it is asked to stop (issue #101).
+    let slow = StubBackend::new()
+        .with_keeps_running()
+        .with_exit_after_cancel_polls(5);
     let alive = slow.running_flag();
     queue_stub_backends(&mut app, vec![slow]);
     let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
@@ -2840,6 +2843,18 @@ fn test_loading_state_offers_cancel_after_10_s_and_cancel_stops_the_run() {
     app.clock_offset = Duration::from_secs(11);
     let output = frames_until_visible(&ctx, &mut app, &["Starting solver…", "Cancel"]);
     press_and_release(&ctx, &mut app, &output, "Cancel");
+    // Issue #101: S-04 shows the stop in progress until the solver has ended.
+    assert!(app.run_monitoring.is_stopping());
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(painted(&output, "Status: Stopping the solver…"));
+    assert!(alive.load(Ordering::SeqCst), "not ended yet");
+    assert!(
+        !painted(&output, RESUME_BUTTON),
+        "no Resume while the solver is stopping"
+    );
+    frames_until(&ctx, &mut app, "the stopped solver ending", |app| {
+        !app.run_monitoring.is_running()
+    });
     assert!(!alive.load(Ordering::SeqCst), "Cancel stopped the solver");
     assert!(!app.run_monitoring.is_running());
     let output = frame(&ctx, &mut app, vec![]);
