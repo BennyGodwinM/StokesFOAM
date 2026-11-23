@@ -212,6 +212,9 @@ fn real_headless_sweep_divides_mesh_cores_between_concurrent_cases() {
     for (version, installation) in installations() {
         let base = write_wing_case(version, "headless-sweep-cores/wing", 2000.0, 1);
         let folder = base.parent().unwrap().to_path_buf();
+        // A rerun starts clean: the sweep refuses to overwrite an earlier run's variants.
+        let _ = std::fs::remove_dir_all(folder.join("sweep-variants"));
+        let _ = std::fs::remove_dir_all(folder.join("project"));
         std::fs::create_dir_all(folder.join("project")).unwrap();
         let mut sweep = "project = \"project/Wing.stokesfoam.json\"\nbase_case = \"wing\"\n\
                          concurrency = 4\n"
