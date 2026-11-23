@@ -928,7 +928,7 @@ fn test_tor_08_jxirl4l_recover_after_100_edits_loses_at_most_60s() {
     assert!(app.recovery_banner.is_none());
     assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
     assert!(
-        project_store::lock::was_unclean_shutdown(&project_path(&dir, name)),
+        project_store::lock::is_held(&project_path(&dir, name)),
         "the recovered project's lock is re-taken"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1127,7 +1127,7 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     // Then zero differences.
     assert_eq!(app.full_project_state(), before);
     assert!(
-        project_store::lock::was_unclean_shutdown(&path),
+        project_store::lock::is_held(&path),
         "the reopened project's lock is re-taken"
     );
 
@@ -1390,10 +1390,7 @@ fn test_file_quit_closes_through_the_clean_exit_path() {
     let mut app = launch_with(&file);
     open_test_project(&mut app, &dir, name);
     let path = project_path(&dir, name);
-    assert!(
-        project_store::lock::was_unclean_shutdown(&path),
-        "lock held while open"
-    );
+    assert!(project_store::lock::is_held(&path), "lock held while open");
 
     // A click on Quit, as muda delivers it, through the router the app installs.
     let window = crate::window_placement::test_window::TestWindow::new();
@@ -9107,7 +9104,7 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     app.case_setup.commit_edits();
     app.writer.flush();
     let alpha_bytes = std::fs::read(&alpha_file).unwrap();
-    assert!(project_store::lock::was_unclean_shutdown(&alpha_file));
+    assert!(project_store::lock::is_held(&alpha_file));
     assert!(app.undo.can_undo(), "Alpha has undoable edits");
 
     // The user creates Beta from the New Project dialog.
@@ -9122,7 +9119,7 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     // The app switched: Beta is the open project, locked; Alpha's lock is released.
     assert_eq!(app.open_project_name.as_deref(), Some(beta));
     assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
-    assert!(project_store::lock::was_unclean_shutdown(&beta_file));
+    assert!(project_store::lock::is_held(&beta_file));
     assert!(
         !project_store::lock::was_unclean_shutdown(&alpha_file),
         "Alpha's lock is released"
@@ -9249,10 +9246,7 @@ fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
         crate::project::Units::Meters,
         "still the open project, not the refused one"
     );
-    assert!(
-        project_store::lock::was_unclean_shutdown(&file),
-        "still locked"
-    );
+    assert!(project_store::lock::is_held(&file), "still locked");
     // Its saves still go to its own file.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
     // The dialog's name field still has focus, so the save waits for that edit's history entry
@@ -10244,5 +10238,101 @@ fn test_issue_149_new_project_dialog_refuses_a_name_with_leftover_files() {
     assert!(app.geometry.new_project_dialog_open);
     assert!(app.geometry.project.is_none());
     assert!(!project_file_path(&dir, name).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 — Given project "Gamma" is open in another StokesFOAM window (its lock is held),
+/// When this window opens it — File > Open, or a relaunch that reopens its last project — Then it
+/// is refused with a named error and nothing changes: the window's own project stays open and
+/// locked, no recovery is offered for a project that is not stale, and Gamma's file is not
+/// read into this window. Once the other window lets go it opens, and its lock is this window's:
+/// a third window is refused in turn. A project whose holder was killed is stale: recovery.
+#[test]
+fn test_issue_149_a_project_open_in_another_window_is_not_opened() {
+    let dir = unique_dir("lock-elsewhere");
+    let (alpha, gamma) = ("Alpha Study", "Gamma Study");
+    let (alpha_file, gamma_file) = (
+        project_file_path(&dir, alpha),
+        project_file_path(&dir, gamma),
+    );
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, gamma);
+    other.writer.flush();
+    eframe::App::on_exit(&mut other, None);
+    drop(other);
+    assert!(gamma_file.is_file() && !project_store::lock::lock_path(&gamma_file).exists());
+
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, alpha);
+    app.writer.flush();
+    assert!(project_store::lock::is_held(&alpha_file));
+
+    // "Another window" holds Gamma.
+    let elsewhere = project_store::lock::acquire_lock(&gamma_file).unwrap();
+    app.open_project_file(&gamma_file);
+    assert_eq!(
+        app.open_project_name.as_deref(),
+        Some(alpha),
+        "nothing changed"
+    );
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, alpha);
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner
+            .problem
+            .contains("Could not open project 'Gamma Study'")
+            && banner.problem.contains("open in another StokesFOAM window"),
+        "{}",
+        banner.problem
+    );
+    assert!(banner.next_action.contains("Nothing was changed"));
+    assert!(
+        project_store::lock::is_held(&alpha_file),
+        "Alpha's lock is still ours"
+    );
+
+    // A relaunch that reopens Gamma is refused the same way, with no recovery offered.
+    let persisted = PersistedState {
+        last_project_dir: Some(dir.clone()),
+        last_project_name: Some(gamma.to_string()),
+        ..PersistedState::default()
+    };
+    let relaunched = relaunch(persisted.clone());
+    assert!(relaunched.open_project_name.is_none());
+    assert!(
+        !relaunched.geometry.recover_dialog_open,
+        "a held project is not stale"
+    );
+    assert!(relaunched
+        .project_banner
+        .as_ref()
+        .is_some_and(|b| b.problem.contains("open in another StokesFOAM window")));
+    drop(relaunched);
+
+    // The other window lets go: it opens, and the lock is now this window's.
+    elsewhere.release();
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(project_store::lock::is_held(&gamma_file));
+    assert!(matches!(
+        project_store::lock::acquire_lock(&gamma_file),
+        Err(project_store::lock::LockError::HeldElsewhere { .. })
+    ));
+    assert!(
+        !project_store::lock::lock_path(&alpha_file).exists(),
+        "Alpha's lock was released"
+    );
+
+    // This window is killed: its lock is stale, and a relaunch offers recovery.
+    app.writer.flush();
+    drop(app);
+    assert!(project_store::lock::was_unclean_shutdown(&gamma_file));
+    let relaunched = relaunch(persisted);
+    assert!(
+        relaunched.geometry.recover_dialog_open,
+        "a stale lock offers recovery"
+    );
+    drop(relaunched);
     let _ = std::fs::remove_dir_all(&dir);
 }

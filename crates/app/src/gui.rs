@@ -407,6 +407,9 @@ struct StokesFoamApp {
     /// where the lock file, recovery segments, and `<name>.stokesfoam.json` all live), and when
     /// autosave last ran.
     open_project_dir: Option<PathBuf>,
+    /// Issue #149: the exclusive lock on the open project (`project_store::lock`), held until the
+    /// project is left or the app exits cleanly; the OS drops it with the process however that ends.
+    project_lock: Option<project_store::lock::ProjectLock>,
     open_project_name: Option<String>,
     /// TOR-08-9pSr1Ek: the project an unclean shutdown left behind, while the "Recover
     /// Project?" dialog decides its fate. Nothing is saved or autosaved meanwhile.
@@ -678,6 +681,7 @@ impl StokesFoamApp {
             last_fingerprint: 0,
             reduced_motion,
             open_project_dir: None,
+            project_lock: None,
             open_project_name: None,
             pending_recovery: None,
             last_autosave: Instant::now(),
@@ -1396,19 +1400,45 @@ impl StokesFoamApp {
         if let (Some(old_dir), Some(old_name)) = (&self.open_project_dir, &self.open_project_name) {
             if (old_dir, old_name) != (&dir, &name) {
                 self.writer.flush();
-                project_store::lock::release_lock(&project_file_path(old_dir, old_name));
+                if let Some(old_lock) = self.project_lock.take() {
+                    old_lock.release();
+                }
             }
         }
-        if let Err(e) = project_store::lock::acquire_lock(&project_file_path(&dir, &name)) {
-            tracing::error!("project lock could not be written: {e}");
-            self.project_banner = Some(ErrorBanner::new(
-                format!(
-                    "Crash protection is off for this project: its lock file could not be \
-                     written ({e})."
-                ),
-                "Check the project folder is writable, then reopen the project.",
-                "Dismiss",
-            ));
+        // Issue #149: the lock is taken exclusively (and kept until this project is left). A
+        // project another window has open is refused before this point, when it is opened
+        // (`load_project`); getting here with it held means it was taken meanwhile.
+        let project_path = project_file_path(&dir, &name);
+        let already_held = self
+            .project_lock
+            .as_ref()
+            .is_some_and(|lock| lock.project_path() == project_path);
+        if !already_held {
+            match project_store::lock::acquire_lock(&project_path) {
+                Ok(lock) => self.project_lock = Some(lock),
+                Err(e @ project_store::lock::LockError::HeldElsewhere { .. }) => {
+                    tracing::error!("project lock is held by another window: {e}");
+                    self.project_banner = Some(ErrorBanner::new(
+                        format!(
+                            "This project is open in another StokesFOAM window: {e}. Changes made \
+                             in both windows would overwrite each other."
+                        ),
+                        "Close the project in one of the windows.",
+                        "Dismiss",
+                    ));
+                }
+                Err(e) => {
+                    tracing::error!("project lock could not be written: {e}");
+                    self.project_banner = Some(ErrorBanner::new(
+                        format!(
+                            "Crash protection is off for this project: its lock file could not be \
+                             written ({e})."
+                        ),
+                        "Check the project folder is writable, then reopen the project.",
+                        "Dismiss",
+                    ));
+                }
+            }
         }
         if let Err(problem) = self
             .run_monitoring
@@ -1434,6 +1464,22 @@ impl StokesFoamApp {
     /// banner names the problem and the next action.
     fn load_project(&mut self, dir: &Path, name: &str) -> Result<(), ErrorBanner> {
         let path = project_file_path(dir, name);
+        // Issue #149: a project another window holds open is not opened here — two windows
+        // saving the same file would overwrite each other. (A lock this window holds is its own.)
+        let ours = self
+            .project_lock
+            .as_ref()
+            .is_some_and(|lock| lock.project_path() == path);
+        if !ours && project_store::lock::is_held(&path) {
+            tracing::warn!("open refused: the project is open in another window");
+            return Err(ErrorBanner::new(
+                format!(
+                    "Could not open project '{name}': it is open in another StokesFOAM window."
+                ),
+                "Close it in that window, or open a different project. Nothing was changed.",
+                "Dismiss",
+            ));
+        }
         let state = match project_store::autosave::load_stamped::<ProjectState>(&path) {
             Ok((state, _)) => state,
             Err(e) => {
@@ -2090,8 +2136,8 @@ impl eframe::App for StokesFoamApp {
         if let Some(saver) = &mut self.state_saver {
             saver.flush();
         }
-        if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
-            project_store::lock::release_lock(&project_file_path(dir, name));
+        if let Some(lock) = self.project_lock.take() {
+            lock.release();
         }
     }
 
@@ -2801,7 +2847,7 @@ impl StokesFoamApp {
         match choice {
             RecoverChoice::Discarded => {
                 tracing::info!("recovery discarded");
-                project_store::lock::release_lock(&project_path);
+                project_store::lock::clear_stale_lock(&project_path);
             }
             RecoverChoice::Recovered => {
                 let outcome =
@@ -2842,7 +2888,7 @@ impl StokesFoamApp {
                         let problem = unrecoverable
                             .unwrap_or_else(|| "Nothing could be recovered.".to_string());
                         tracing::error!("recovery failed: {problem}");
-                        project_store::lock::release_lock(&project_path);
+                        project_store::lock::clear_stale_lock(&project_path);
                         self.recovery_banner = Some(ErrorBanner::new(
                             problem,
                             "Use File > Open Project… to open another project, or click New \
