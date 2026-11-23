@@ -49,15 +49,17 @@ fn shipped_source(path: &Path) -> String {
         let Some(first) = lines.get(i) else { break };
         let first = first.trim_end();
         i += 1;
-        let is_module =
-            first.trim_start().starts_with("mod ") || first.trim_start().starts_with("pub mod ");
+        let item = first.trim_start();
+        let is_module = item.starts_with("mod ")
+            || item.starts_with("pub mod ")
+            || (item.starts_with("pub(") && item.contains(") mod "));
         if is_module && first.ends_with('{') {
             // An inline test module runs to the end of the file: a `}` at column 0 can sit inside
             // a multi-line string, so the module's own closing brace cannot be found by looking.
             break;
         }
-        if first.ends_with(';') || first.ends_with('}') {
-            continue; // `mod tests;`, `use ...;`, `fn f() {}`
+        if first.ends_with(';') || first.ends_with('}') || first.ends_with(',') {
+            continue; // `mod tests;`, `use ...;`, `fn f() {}`, a struct field or match arm
         }
         while i < lines.len() {
             let line = lines[i];
@@ -146,5 +148,75 @@ fn test_issue_151_no_shipped_message_embeds_an_absolute_path() {
          name), never a whole path. Name it with foam_files::case_relative or file_name(), or \
          mark a non-message use with `// path-ok: <reason>`:\n{}",
         offenders.join("\n")
+    );
+}
+
+/// #173 review round 2: a `#[cfg(test)]` struct field hides only that field, not the shipped code
+/// after it, and a gated `pub(crate) mod` block is recognised as a module.
+#[test]
+fn test_issue_151_gated_field_hides_only_itself() {
+    let dir = std::env::temp_dir().join(format!("sf-guard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sample.rs");
+    std::fs::write(
+        &file,
+        "struct S {\n    a: u32,\n    #[cfg(test)]\n    saves_queued: usize,\n    b: u32,\n}\n\nimpl S {\n    fn shipped(&self) -> String {\n        format!(\"after\")\n    }\n}\n",
+    )
+    .unwrap();
+    let kept = shipped_source(&file);
+    assert!(!kept.contains("saves_queued"), "{kept}");
+    assert!(
+        kept.contains("b: u32") && kept.contains("fn shipped"),
+        "{kept}"
+    );
+    std::fs::write(
+        &file,
+        "fn before() {}\n#[cfg(test)]\npub(crate) mod helpers {\n    fn h() {}\n}\n",
+    )
+    .unwrap();
+    let kept = shipped_source(&file);
+    assert!(
+        kept.contains("fn before") && !kept.contains("fn h"),
+        "{kept}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #173 review round 2: the scan really covers the shipped code at the end of `gui.rs` and
+/// `widgets/core_count.rs`, past their first `#[cfg(test)]` items.
+#[test]
+fn test_issue_151_scan_reaches_the_end_of_gui_rs() {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let gui = shipped_source(&app.join("gui.rs"));
+    assert!(
+        gui.contains("fn render_project_buttons_and_new_project_dialog"),
+        "the scan stops before the end of gui.rs"
+    );
+    let full_lines = std::fs::read_to_string(app.join("gui.rs"))
+        .unwrap()
+        .lines()
+        .count();
+    assert!(
+        gui.lines().count() * 10 >= full_lines * 9,
+        "the scan keeps only {} of {full_lines} lines of gui.rs",
+        gui.lines().count()
+    );
+    let core = std::fs::read_to_string(app.join("widgets/core_count.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let core_kept = shipped_source(&app.join("widgets/core_count.rs"));
+    let last_shipped_fn = core
+        .split("#[cfg(test)]\nmod")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|l| l.trim_start().starts_with("pub fn ") || l.trim_start().starts_with("fn "))
+        .last()
+        .map(str::trim)
+        .unwrap()
+        .to_string();
+    assert!(
+        core_kept.contains(&last_shipped_fn),
+        "missing {last_shipped_fn}"
     );
 }
