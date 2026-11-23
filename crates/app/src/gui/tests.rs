@@ -9973,21 +9973,23 @@ fn open_about(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullOutput 
 
 const ABOUT_LICENCE_LINE: &str =
     "StokesFOAM runs OpenFOAM, which is licensed under the GNU General Public License, version 3 \
-     (GPL-3.0).";
+     or later (GPL-3.0-or-later).";
+const ABOUT_TRADEMARK_LINE: &str = "OpenFOAM® is a registered trademark of OpenCFD Ltd.";
 const ABOUT_SEPARATE_LINE: &str =
     "OpenFOAM runs as a separate program that StokesFOAM starts; it is not linked into \
      StokesFOAM.";
 const ABOUT_NOT_ENDORSED_LINE: &str =
     "StokesFOAM is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation.";
 
-/// TOR-01-RtqU4xu (INT-20, issue #52) — Given the application is open, When the user chooses
-/// Help > About, Then the dialog names OpenFOAM and its licence (GPL-3.0), states that OpenFOAM
+/// TOR-01-6mzIe5M (INT-20, issue #52 and the GPL "or later" follow-up; Change Record
+/// CR-LJln8Kn replaced the earlier wording) — Given the application is open, When the user chooses Help > About, Then the
+/// dialog names OpenFOAM and its licence (the GPL, version 3 or later), states that OpenFOAM
 /// runs as a separate program and is not linked into StokesFOAM, and states that StokesFOAM is
-/// not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation — all of it readable
-/// (none clipped) in the 1024 x 768 minimum window, next to the version it showed before
-/// (TOR-01-uC0G9EH).
+/// not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation — and says whose
+/// trademark OpenFOAM is — all of it readable (none clipped) in the 1024 x 768 minimum window,
+/// next to the version it showed before (TOR-01-uC0G9EH).
 #[test]
-fn test_tor_01_rtqu4xu_about_names_the_openfoam_licence_separate_program_and_no_endorsement() {
+fn test_tor_01_6mzie5m_about_names_the_openfoam_licence_separate_program_and_no_endorsement() {
     let mut app = test_app();
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
@@ -9998,6 +10000,7 @@ fn test_tor_01_rtqu4xu_about_names_the_openfoam_licence_separate_program_and_no_
         ABOUT_LICENCE_LINE,
         ABOUT_SEPARATE_LINE,
         ABOUT_NOT_ENDORSED_LINE,
+        ABOUT_TRADEMARK_LINE,
         "Close",
     ] {
         assert!(
@@ -10017,7 +10020,11 @@ fn test_tor_01_rtqu4xu_about_names_the_openfoam_licence_separate_program_and_no_
     );
     assert!(problems.is_empty(), "{problems:#?}");
     // The lines themselves carry the three facts the requirement asks for.
-    assert!(ABOUT_LICENCE_LINE.contains("OpenFOAM") && ABOUT_LICENCE_LINE.contains("GPL-3.0"));
+    assert!(ABOUT_LICENCE_LINE.contains("OpenFOAM"));
+    assert!(ABOUT_LICENCE_LINE.contains("version 3 or later"));
+    assert!(ABOUT_LICENCE_LINE.contains("GPL-3.0-or-later"));
+    assert!(ABOUT_TRADEMARK_LINE.contains("registered trademark"));
+    assert!(ABOUT_TRADEMARK_LINE.contains("OpenCFD Ltd"));
     assert!(ABOUT_SEPARATE_LINE.contains("separate program"));
     assert!(ABOUT_SEPARATE_LINE.contains("not linked"));
     assert!(ABOUT_NOT_ENDORSED_LINE.contains("OpenCFD Ltd"));
