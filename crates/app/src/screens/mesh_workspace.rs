@@ -96,6 +96,9 @@ pub struct MeshWorkspace {
     /// TOR-02-Yo3vqyT: which Mesh Check row is selected, if any — drives the viewport's
     /// highlighted cells.
     pub highlighted_check: Option<usize>,
+    /// Issue #83 review: the S-01 field a refused Mesh named, for gui.rs to switch to S-01 and
+    /// focus it (taken once), or `None`.
+    pub s01_focus: Option<crate::screens::geometry_workspace::S01Field>,
     /// TOR-02-Yo3vqyT: the viewport geometry for exactly the selected check's failed cells.
     pub highlight: Option<CellHighlight>,
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
@@ -114,6 +117,10 @@ pub struct MeshWorkspace {
     meshed_geometry: Option<TriangleMesh>,
     /// TOR-02-tJ0k0k0: the documented remedy for the last run's failure pattern, if any.
     pub suggested_fix: Option<SuggestedFix>,
+    /// Issue #62: why no Suggested Fix could be worked out for a failing mesh, when the mesh
+    /// could not be read back (a pre-SI case, or one with no blockMeshDict). The card then shows
+    /// this instead of vanishing without a word.
+    pub suggested_fix_problem: Option<String>,
 
     /// TOR-02-hE7TqDN / TOR-02-JUj2d4X: true once a justified override has been recorded for
     /// the current run — a fresh `begin_mesh` call clears this, so an override never silently
@@ -192,6 +199,7 @@ impl Default for MeshWorkspace {
             current_stage: Arc::new(Mutex::new(None)),
             last_outcome: None,
             highlighted_check: None,
+            s01_focus: None,
             highlight: None,
             highlight_problem: None,
             topology: None,
@@ -199,6 +207,7 @@ impl Default for MeshWorkspace {
             resolution: ResolutionPanel::default(),
             meshed_geometry: None,
             suggested_fix: None,
+            suggested_fix_problem: None,
             override_recorded: false,
             override_dialog_open: false,
             override_justification: String::new(),
@@ -258,6 +267,18 @@ impl MeshWorkspace {
         project: Option<(&std::path::Path, &str)>,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
     ) -> bool {
+        // Issue #83 review: an invalid S-01 domain or refinement-box value is named first, with
+        // the field's own message (an invalid chord would otherwise read as "material point
+        // outside the domain", and an invalid box as an unwritable folder). `s01_focus` tells
+        // gui.rs which S-01 field to focus.
+        if let Some((field, problem)) =
+            crate::screens::geometry_workspace::first_invalid_s01_field(domain, refinement_boxes)
+        {
+            self.error = Some(Self::s01_field_banner(&problem));
+            self.state = ScreenState::Error;
+            self.s01_focus = Some(field);
+            return false;
+        }
         if let Some(banner) = Self::check_material_point(mesh, domain, self.material_point) {
             self.error = Some(banner);
             self.state = ScreenState::Error;
@@ -358,6 +379,7 @@ impl MeshWorkspace {
         self.highlight_problem = None;
         self.topology = None;
         self.suggested_fix = None;
+        self.suggested_fix_problem = None;
         self.log_problem = None;
         self.meshed_geometry = Some(mesh.clone());
         // A fresh flag (and stage cell) per run — see `mesh_cancelled`.
@@ -480,12 +502,23 @@ impl MeshWorkspace {
 
     /// TOR-02-tJ0k0k0: runs the documented rule table against the finished run.
     fn compute_suggested_fix(&mut self) -> Option<SuggestedFix> {
+        self.suggested_fix_problem = None;
         let geometry = self.meshed_geometry.clone()?;
         let checks = self.checks().to_vec();
         if checks.iter().all(|c| c.passed) {
             return None;
         }
-        let topology = self.topology().ok()?;
+        let topology = match self.topology() {
+            Ok(topology) => topology,
+            Err(e) => {
+                // Issue #62: the same explanation the highlight path gives, not silence.
+                self.suggested_fix_problem = Some(format!(
+                    "No Suggested Fix could be worked out: the mesh could not be read: {e}. \
+                     Re-mesh, then try again."
+                ));
+                return None;
+            }
+        };
         meshing::suggested_fix::suggest_fix(&checks, &geometry, &topology, &self.mesh_settings)
     }
 
@@ -626,6 +659,18 @@ impl MeshWorkspace {
 
     /// TOR-02-LHT4CV6: the exact banner to show (and block meshing with) when the material
     /// point is placed wrong — checked before any case is written or mesher process started.
+    /// Issue #83 review: the banner for an invalid S-01 domain or refinement-box value. The
+    /// problem carries the field's own message; the next action points to S-01, where the
+    /// field is focused.
+    pub fn s01_field_banner(field_problem: &str) -> ErrorBanner {
+        ErrorBanner::new(
+            format!("Cannot mesh: {field_problem}"),
+            "Correct it under Domain & Refinement on the Geometry Workspace (S-01); the field is \
+             selected there. Then click Mesh.",
+            "OK",
+        )
+    }
+
     pub fn check_material_point(
         mesh: &TriangleMesh,
         domain: &DomainBox,
@@ -1210,6 +1255,13 @@ impl MeshWorkspace {
             ui.label(format!("snappyHexMesh log: nProcs {n}"));
         }
 
+        if let Some(problem) = &self.suggested_fix_problem {
+            ui.separator();
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Suggested Fix").strong());
+                ui.label(problem.as_str());
+            });
+        }
         if let Some(fix) = &self.suggested_fix {
             let remedy = fix.remedy.clone();
             ui.separator();
@@ -2385,6 +2437,93 @@ pub(crate) mod tests {
         let mut m = reopened(LengthUnit::Metre);
         assert_eq!(m.toggle_highlighted_check(skewness), vec![3, 4]);
         assert!(m.highlight_problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #62: a failing mesh whose case cannot be read back in a millimetre project (a case
+    /// meshed before the SI fix, or an imported mesh with no blockMeshDict) used to lose its
+    /// Suggested Fix card without a word. The card now shows the same explanation the highlight
+    /// path gives, naming what is wrong and the next step; a metre project is unaffected.
+    #[test]
+    fn test_issue_62_suggested_fix_explains_a_case_it_cannot_read_back() {
+        let ctx = egui::Context::default();
+        let mut ws = MeshWorkspace {
+            length_unit: Some(LengthUnit::Millimetre),
+            ..workspace()
+        };
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(failing_checkmesh_backend()),
+        );
+        wait_for_run(&mut ws);
+        let block_path = dir.join("system/blockMeshDict");
+        let stamped = std::fs::read_to_string(&block_path).unwrap();
+        // A project reopened without re-meshing: same case and outcome, nothing cached.
+        let reopened = |unit| MeshWorkspace {
+            case_dir: dir.clone(),
+            length_unit: Some(unit),
+            state: ScreenState::Populated,
+            last_outcome: ws.last_outcome.clone(),
+            meshed_geometry: ws.meshed_geometry.clone(),
+            ..MeshWorkspace::default()
+        };
+
+        for (what, case, expected) in [
+            (
+                "a pre-SI case",
+                Some(stamped.replace(meshing::case_writer::SI_LENGTHS_MARKER, "")),
+                "No Suggested Fix could be worked out: the mesh could not be read: this mesh was \
+                 written before StokesFOAM converted lengths to metres, so it is not in the same \
+                 units as the geometry. Re-mesh, then try again.",
+            ),
+            (
+                "an imported mesh with no blockMeshDict",
+                None,
+                "No Suggested Fix could be worked out: the mesh could not be read: this mesh has \
+                 no system/blockMeshDict, so it cannot be confirmed to be in metres, which a mm \
+                 project needs to place it over the geometry (it is an imported mesh, or \
+                 StokesFOAM did not write it). Re-mesh, then try again.",
+            ),
+        ] {
+            match case {
+                Some(text) => std::fs::write(&block_path, text).unwrap(),
+                None => std::fs::remove_file(&block_path).unwrap(),
+            }
+            let mut mm = reopened(LengthUnit::Millimetre);
+            mm.suggested_fix = mm.compute_suggested_fix();
+            assert!(mm.suggested_fix.is_none(), "{what}");
+            assert_eq!(
+                mm.suggested_fix_problem.as_deref(),
+                Some(expected),
+                "{what}"
+            );
+            let now = Instant::now();
+            screen_frame(&ctx, &mut mm, vec![], now, &dir);
+            let (output, _) = screen_frame(&ctx, &mut mm, vec![], now, &dir);
+            let texts = text_list(&output);
+            assert!(
+                texts.contains(&"Suggested Fix".to_string()),
+                "{what}: {texts:?}"
+            );
+            assert!(texts.contains(&expected.to_string()), "{what}: {texts:?}");
+            assert!(!texts.contains(&"Apply and Re-mesh".to_string()), "{what}");
+        }
+
+        // A metre project needs no stamp: an old or missing file is no problem there.
+        let mut m = reopened(LengthUnit::Metre);
+        std::fs::write(
+            &block_path,
+            stamped.replace(meshing::case_writer::SI_LENGTHS_MARKER, ""),
+        )
+        .unwrap();
+        m.suggested_fix = m.compute_suggested_fix();
+        assert!(m.suggested_fix_problem.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

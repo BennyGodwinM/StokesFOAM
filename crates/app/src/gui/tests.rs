@@ -711,42 +711,89 @@ fn force_stopped_mid_edit(dir: &Path, name: &str, active_tab: usize) -> Persiste
 /// TOR-08-9pSr1Ek — Given the application was force-stopped mid-edit, When the application is
 /// relaunched, Then a "Recover Project?" prompt is visible within 3 seconds — on every
 /// workflow tab the previous run was showing, not only the Geometry tab.
+///
+/// Issue #130: checked so that machine load cannot fail it, yet a late prompt still does.
+/// - The prompt is decided while the app is constructed (`from_persisted`), before any frame:
+///   it never waits on a background job or a timer.
+/// - It is painted within `MAX_FRAMES` frames — the frames egui needs to size a new window.
+///   A prompt deferred to a later frame, or behind a timer, fails here whatever the load.
+/// - The app's own work — construction plus those frames, not the test's set-up — takes under
+///   3 s. Measured up to `ATTEMPTS` times per tab, so a load spike on a busy test machine
+///   passes on a retry, while a prompt that is really late fails every attempt.
 #[test]
 fn test_tor_08_9psr1ek_recover_prompt_visible_within_3s_on_every_tab() {
+    const MAX_FRAMES: usize = 2;
+    const ATTEMPTS: usize = 3;
+    let budget = std::time::Duration::from_secs(3);
+    let wanted = [
+        RECOVER_DIALOG_TITLE,
+        RECOVER_DIALOG_BODY,
+        "Discard",
+        "Recover",
+    ];
     for tab in 0..WORKFLOW_TABS.len() {
-        let dir = unique_dir("recover-prompt");
-        let name = "Crash Study";
-        let persisted = force_stopped_mid_edit(&dir, name, tab);
+        let mut timings = Vec::new();
+        for attempt in 1..=ATTEMPTS {
+            let dir = unique_dir("recover-prompt");
+            let name = "Crash Study";
+            let persisted = force_stopped_mid_edit(&dir, name, tab);
 
-        // When the application is relaunched.
-        let relaunched_at = Instant::now();
-        let mut app = relaunch(persisted);
-        let ctx = egui::Context::default();
-        let output = frames_until_visible(
-            &ctx,
-            &mut app,
-            &[
-                RECOVER_DIALOG_TITLE,
-                RECOVER_DIALOG_BODY,
-                "Discard",
-                "Recover",
-            ],
-        );
-        // Then visible within 3 seconds.
-        assert!(
-            relaunched_at.elapsed() < std::time::Duration::from_secs(3),
-            "tab {tab}: prompt took {:?}",
-            relaunched_at.elapsed()
-        );
-        assert_eq!(app.active_tab, tab);
-        assert!(app.any_modal_open(), "the prompt is modal");
-        // Wireframe button order: Discard, then Recover.
-        assert!(rect_of(&output, "Discard").min.x < rect_of(&output, "Recover").min.x);
-        // The safe option (Recover) has focus.
-        frame(&ctx, &mut app, vec![]);
-        let (_, recover_id) = app.geometry.recover_button_ids.unwrap();
-        assert_eq!(ctx.memory(|m| m.focused()), Some(recover_id), "tab {tab}");
-        let _ = std::fs::remove_dir_all(&dir);
+            // When the application is relaunched: its construction, as `StokesFoamApp::new`.
+            let started = Instant::now();
+            let mut app = StokesFoamApp::from_persisted(persisted, Mode::Dark, false, None);
+            let mut app_time = started.elapsed();
+            assert!(
+                app.pending_recovery.is_some() && app.geometry.recover_dialog_open,
+                "tab {tab}: the unclean shutdown is detected while the app is constructed"
+            );
+            // The test's own set-up (not the app's work): settle the fixture installation
+            // detection, as `relaunch` does, so no background result wakes a frame.
+            settle_detection(&mut app);
+            if app.openfoam.choice.chosen.is_none() {
+                app.openfoam.choice.chosen = Some(v2406());
+            }
+
+            // Then the prompt is painted within MAX_FRAMES frames.
+            let ctx = egui::Context::default();
+            let frames_started = Instant::now();
+            let mut shown = None;
+            for n in 1..=MAX_FRAMES {
+                let output = frame(&ctx, &mut app, vec![]);
+                let painted = text_list(&output);
+                if wanted.iter().all(|w| painted.iter().any(|p| p == w)) {
+                    shown = Some(output);
+                    break;
+                }
+                assert!(
+                    n < MAX_FRAMES,
+                    "tab {tab}: prompt not painted within {MAX_FRAMES} frames"
+                );
+            }
+            let output = shown.expect("the prompt is painted");
+            app_time += frames_started.elapsed();
+
+            assert_eq!(app.active_tab, tab);
+            assert!(app.any_modal_open(), "the prompt is modal");
+            // Wireframe button order: Discard, then Recover.
+            assert!(rect_of(&output, "Discard").min.x < rect_of(&output, "Recover").min.x);
+            // The safe option (Recover) has focus.
+            frame(&ctx, &mut app, vec![]);
+            let (_, recover_id) = app.geometry.recover_button_ids.unwrap();
+            assert_eq!(ctx.memory(|m| m.focused()), Some(recover_id), "tab {tab}");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Then visible within 3 seconds.
+            timings.push(app_time);
+            if app_time < budget {
+                break;
+            }
+            assert!(
+                attempt < ATTEMPTS,
+                "tab {tab}: the prompt took over {budget:?} on every one of {ATTEMPTS} \
+                 relaunches: {timings:?}"
+            );
+        }
     }
 }
 
@@ -3764,14 +3811,14 @@ fn independent_point_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
     segment(a, b).min(segment(b, c)).min(segment(c, a))
 }
 
-/// Independent (test-only) Hausdorff distance between two triangle meshes: brute force over
-/// every triangle, each sampled on a barycentric lattice of `per_edge_*` subdivisions.
-fn independent_hausdorff(
+/// Independent (test-only) deviations between two triangle meshes, `(a to b, b to a)`: brute
+/// force over every triangle, each sampled on a barycentric lattice of `per_edge_*` subdivisions.
+fn independent_deviations(
     a: &geometry::mesh::TriangleMesh,
     b: &geometry::mesh::TriangleMesh,
     per_edge_a: usize,
     per_edge_b: usize,
-) -> f64 {
+) -> (f64, f64) {
     fn corners(m: &geometry::mesh::TriangleMesh, t: &[u32; 3]) -> [[f64; 3]; 3] {
         t.map(|i| {
             let v = m.vertices[i as usize];
@@ -3806,17 +3853,19 @@ fn independent_hausdorff(
             }
             worst
         };
-    one_way(a, b, per_edge_a).max(one_way(b, a, per_edge_b))
+    (one_way(a, b, per_edge_a), one_way(b, a, per_edge_b))
 }
 
-/// TOR-01-gjbVCHn — Given an imported STL of two overlapping parts with gaps which still has 3
+/// TOR-01-puC1MPt: Given an imported STL of two overlapping parts with gaps which still has 3
 /// open-edge loops after "Repair", When the user clicks "Wrap Surface" on S-01, sets the wrap
 /// resolution to 2 mm, and confirms, Then the watertight check reports 0 open-edge loops for
-/// the wrapped surface, And the panel reports the largest deviation, And it is no greater than
-/// 2 mm and equals an independent point-to-surface measurement (a brute-force sampler and
-/// distance written here) within 1 percent.
+/// the wrapped surface, And the panel reports the largest deviation of the wrapped surface from
+/// the original, labelled as such, And the largest deviation of the original from the wrapped
+/// surface, labelled separately, And the first is no greater than 2 mm, And each equals an
+/// independent point-to-surface measurement (a brute-force sampler and distance written here)
+/// within 1 percent.
 #[test]
-fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_independent() {
+fn test_tor_01_puc1mpt_wrap_surface_2mm_watertight_and_both_deviations_match_independent() {
     let dir = unique_dir("s01-wrap");
     let mut app = test_app();
     project_in(
@@ -3867,26 +3916,61 @@ fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_indepen
         "{:?}",
         text_list(&output)
     );
-    // And the panel reports the largest deviation (in mm).
-    let prefix = "Wrapped surface: 0 open-edge loops · largest deviation ";
-    let report = text_list(&output)
-        .into_iter()
-        .find(|t| t.starts_with(prefix))
-        .expect("the deviation report line");
-    let reported_mm: f64 = report
-        .trim_start_matches(prefix)
-        .trim_end_matches(" mm")
-        .parse()
-        .expect("a number of mm");
-    // And it is at most 2 mm, and equals an independent measurement within 1 percent.
-    assert!(reported_mm <= 2.0, "{reported_mm} mm");
-    let independent_mm = independent_hausdorff(&wrapped, &original, 8, 24); // mesh unit = mm
-    let relative = (reported_mm - independent_mm).abs() / independent_mm;
-    assert!(
-        relative <= 0.01,
-        "reported {reported_mm} mm vs independent {independent_mm} mm ({:.3}%)",
-        relative * 100.0
+    // And the panel reports the largest deviation of the wrapped surface from the original,
+    // labelled as such, and (separately labelled) the original's from the wrapped surface (mm).
+    let mm_after = |output: &egui::FullOutput, prefix: &str| -> f64 {
+        text_list(output)
+            .into_iter()
+            .find(|t| t.starts_with(prefix))
+            .unwrap_or_else(|| panic!("the report line {prefix:?}"))
+            .trim_start_matches(prefix)
+            .split(" mm")
+            .next()
+            .unwrap()
+            .parse()
+            .expect("a number of mm")
+    };
+    let wrapped_to_original_mm = mm_after(
+        &output,
+        "Wrapped surface: 0 open-edge loops · largest deviation of the wrapped surface from the \
+         original ",
     );
+    let original_to_wrapped_mm = mm_after(
+        &output,
+        "Largest deviation of the original surface from the wrapped surface: ",
+    );
+    // The wrapped surface's deviation is at most 2 mm; the original's is reported, not bounded
+    // (the overlapping parts' buried walls are farther from the one remaining surface).
+    // The original's line explains itself on screen (2.86 mm against a 2 mm resolution).
+    assert!(
+        text_list(&output)
+            .into_iter()
+            .any(|t| t.ends_with(crate::screens::geometry_workspace::WRAP_ORIGINAL_HINT)),
+        "the hint on the original-to-wrapped line"
+    );
+    assert!(wrapped_to_original_mm <= 2.0, "{wrapped_to_original_mm} mm");
+    assert!(original_to_wrapped_mm > 2.0, "{original_to_wrapped_mm} mm");
+    // And each equals an independent measurement within 1 percent.
+    let (independent_w2o, independent_o2w) = independent_deviations(&wrapped, &original, 8, 40); // mesh unit = mm
+    for (name, reported, independent) in [
+        (
+            "wrapped to original",
+            wrapped_to_original_mm,
+            independent_w2o,
+        ),
+        (
+            "original to wrapped",
+            original_to_wrapped_mm,
+            independent_o2w,
+        ),
+    ] {
+        let relative = (reported - independent).abs() / independent;
+        assert!(
+            relative <= 0.01,
+            "{name}: reported {reported} mm vs independent {independent} mm ({:.3}%)",
+            relative * 100.0
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7309,6 +7393,123 @@ fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Issue #83 (TOR-01-uyJdbzz): on S-01, "Add Refinement Box" adds a box around the body with
+/// room for fluid: the screen states how it is sized, shows its bounds (the unit cube plus 0.5
+/// upstream and on each side and 1.5 downstream, in the project's unit), and offers labelled
+/// centre and half-size fields for each axis. Editing the box's centre moves the bounds shown.
+#[test]
+fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
+    let dir = unique_dir("issue-83-box");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Add Refinement Box"]);
+    assert!(painted(
+        &output,
+        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note()
+    ));
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    let bounds = "From (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5) m";
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Refinement box 1",
+            bounds,
+            "Box 1 centre X",
+            "Box 1 centre Y",
+            "Box 1 centre Z",
+            "Box 1 half-size X",
+            "Box 1 half-size Y",
+            "Box 1 half-size Z",
+        ],
+    );
+    assert!(painted(&output, bounds));
+    app.geometry.refinement_boxes[0].center[0] += 1.0;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &["From (0.5, -0.5, -0.5) to (3.5, 1.5, 1.5) m"],
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #83 review (Forms, no silent fallback): on S-01 a box half-size of 0, a negative
+/// value, infinity, or NaN is not clamped. The field keeps the value and the problem and fix
+/// are shown next to it. A box moved partly out of the domain shows a warning by its centre
+/// fields. A domain chord value that is not greater than 0 shows its problem next to its
+/// field, and "Add Refinement Box" then adds no box and says why.
+#[test]
+fn test_issue_83_s01_invalid_box_and_domain_values_are_named_not_clamped() {
+    use crate::screens::geometry_workspace::GeometryWorkspace;
+    let dir = unique_dir("issue-83-invalid");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.geometry.add_refinement_box();
+    let good = app.geometry.refinement_boxes[0];
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    frames_until_visible(&ctx, &mut app, &["Box 1 half-size X"]);
+
+    let problem = "Box 1 half-size X must be a number greater than 0. Enter a positive size.";
+    for bad in [0.0f32, -2.0, f32::INFINITY, f32::NAN] {
+        app.geometry.refinement_boxes[0] = good;
+        app.geometry.refinement_boxes[0].half_extents[0] = bad;
+        frames_until_visible(&ctx, &mut app, &[problem]);
+        // Never clamped into a valid size. (egui's DragValue itself turns NaN into infinity,
+        // which is just as invalid and still shows the problem.)
+        let kept = app.geometry.refinement_boxes[0].half_extents[0];
+        assert!(
+            kept.to_bits() == bad.to_bits() || (bad.is_nan() && kept.is_infinite()),
+            "{bad} was changed to {kept}"
+        );
+        assert!(
+            app.geometry.refinement_boxes[0]
+                .half_size_problem(1, 0)
+                .is_some(),
+            "{bad} -> {kept} must stay a named problem"
+        );
+    }
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.refinement_boxes[0].center[0] = -1.0e6;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[GeometryWorkspace::box_leaves_domain_warning(1).as_str()],
+    );
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.domain.upstream_chords = -1.0;
+    let upstream = "Upstream (chords) must be a number of 0 or more. Enter 0 or a positive number \
+                    of chords.";
+    let output = frames_until_visible(&ctx, &mut app, &[upstream]);
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    frames_until_visible(&ctx, &mut app, &[&format!("No box was added. {upstream}")]);
+    assert_eq!(app.geometry.refinement_boxes.len(), 1, "no box was added");
+
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Presses Ctrl+Z (`shift`: Ctrl+Shift+Z) as one real keyboard frame.
 fn press_undo_keys(ctx: &egui::Context, app: &mut StokesFoamApp, shift: bool) {
     let modifiers = if shift {
@@ -8581,4 +8782,265 @@ fn press_and_release_at(ctx: &egui::Context, app: &mut StokesFoamApp, pos: egui:
     frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
     frame(ctx, app, vec![pointer(pos, true)]);
     frame(ctx, app, vec![pointer(pos, false)]);
+}
+
+/// Issue #138 — Given project "Alpha" is open with edits made, When the user creates project
+/// "Beta" with New Project and then makes an edit, Then the app has switched to Beta exactly as
+/// Open does: Alpha's saves were finished and its lock released, Beta is locked, an edit lands
+/// in Beta's file and Alpha's file is unchanged, undo cannot reach back into Alpha, and each
+/// project's change history holds only its own edits. Drives the real New Project dialog.
+#[test]
+fn test_issue_138_new_project_while_another_is_open_switches_projects() {
+    let dir = unique_dir("new-project-switch");
+    let (alpha, beta) = ("Alpha Study", "Beta Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let beta_file = project_file_path(&dir, beta);
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    open_test_project(&mut app, &dir, alpha);
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+        app.geometry.domain.downstream_chords = 22.0;
+    });
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    // One Case Setup edit is committed and still queued for Alpha's change history.
+    app.with_undo_snapshot(|app| {
+        assert_eq!(
+            app.case_setup
+                .wizard
+                .apply_history_field("Inlet velocity (m/s)", "7.5"),
+            Ok(true)
+        );
+    });
+    app.run_monitoring
+        .history
+        .records
+        .push(run_control::history::RunRecord {
+            id: "run-alpha".to_string(),
+            started_at: "2026-11-22T10:00:00Z".to_string(),
+            status: run_control::history::RunStatusRecord::Converged,
+            source: run_control::history::RunSource::Interactive,
+            log_path: None,
+            locked: false,
+            case_dir: None,
+            final_iteration: None,
+        });
+    app.case_setup.commit_edits();
+    app.writer.flush();
+    let alpha_bytes = std::fs::read(&alpha_file).unwrap();
+    assert!(project_store::lock::was_unclean_shutdown(&alpha_file));
+    assert!(app.undo.can_undo(), "Alpha has undoable edits");
+
+    // The user creates Beta from the New Project dialog.
+    app.geometry.new_project_name = beta.to_string();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    app.writer.flush();
+
+    // The app switched: Beta is the open project, locked; Alpha's lock is released.
+    assert_eq!(app.open_project_name.as_deref(), Some(beta));
+    assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
+    assert!(project_store::lock::was_unclean_shutdown(&beta_file));
+    assert!(
+        !project_store::lock::was_unclean_shutdown(&alpha_file),
+        "Alpha's lock is released"
+    );
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, beta);
+    // Beta starts from a fresh project, not Alpha's edits; nothing to undo yet.
+    assert_eq!(app.geometry.domain, GeometryWorkspace::default().domain);
+    assert!(!app.undo.can_undo(), "Alpha's undo history is not Beta's");
+    // Alpha's file is exactly what it was, and its queued change history was written to it.
+    assert_eq!(std::fs::read(&alpha_file).unwrap(), alpha_bytes);
+    let alpha_log = change_history::ChangeLog::load(&dir, alpha).unwrap();
+    assert_eq!(alpha_log.entries().len(), 1, "{:?}", alpha_log.entries());
+
+    // An edit made now lands in Beta's file.
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
+    app.writer.flush();
+    let (beta_state, _) =
+        project_store::autosave::load_stamped::<ProjectState>(&beta_file).unwrap();
+    assert_eq!(beta_state.project.as_ref().unwrap().name, beta);
+    assert_eq!(beta_state.geometry.domain.downstream_chords, 31.0);
+    assert_eq!(
+        std::fs::read(&alpha_file).unwrap(),
+        alpha_bytes,
+        "Alpha is untouched"
+    );
+    let (alpha_state, _) =
+        project_store::autosave::load_stamped::<ProjectState>(&alpha_file).unwrap();
+    assert_eq!(alpha_state.geometry.domain.downstream_chords, 22.0);
+
+    // Undo stops at Beta's own start: one undo returns Beta to its fresh state, not Alpha's.
+    assert!(app.undo.can_undo());
+    app.do_undo();
+    app.writer.flush();
+    assert!(!app.undo.can_undo());
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, beta);
+    assert_eq!(app.geometry.domain, GeometryWorkspace::default().domain);
+    // Beta's history holds none of Alpha's edits.
+    assert!(change_history::ChangeLog::load(&dir, beta)
+        .map(|log| log.entries().is_empty())
+        .unwrap_or(true));
+    // Alpha's Run History was swapped for Beta's (empty) one.
+    assert!(app.run_monitoring.history.records.is_empty());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #138 (data loss) — Given a project named "Alpha Study" exists (open, with saved
+/// edits), When the user creates a new project with the same name in the New Project dialog,
+/// Then nothing is written over it: the dialog stays open with a message at the name field that
+/// names the problem and both ways out, the project file is byte-for-byte unchanged, the app is
+/// still on Alpha, and Alpha's saves still go to its own file. The same for a project that is
+/// on disk but not open.
+#[test]
+fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
+    let dir = unique_dir("new-project-existing-name");
+    let name = "Alpha Study";
+    let file = project_file_path(&dir, name);
+    let message = format!(
+        "A project named '{name}' already exists. Choose a different name, or open it with \
+         Open Project…."
+    );
+
+    // 1. The project is open, with saved edits.
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    open_test_project(&mut app, &dir, name);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 22.0);
+    app.writer.flush();
+    let before = std::fs::read(&file).unwrap();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    app.geometry.new_project_name = name.to_string();
+    app.geometry.new_project_units = crate::project::Units::Inches;
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frames_until_visible(&ctx, &mut app, &[&message]);
+    app.writer.flush();
+    assert!(
+        app.geometry.new_project_dialog_open,
+        "the dialog stays open"
+    );
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the project is untouched"
+    );
+    assert_eq!(app.open_project_name.as_deref(), Some(name));
+    assert_eq!(
+        app.geometry.project.as_ref().unwrap().units,
+        crate::project::Units::Meters,
+        "still the open project, not the refused one"
+    );
+    assert!(
+        project_store::lock::was_unclean_shutdown(&file),
+        "still locked"
+    );
+    // Its saves still go to its own file.
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    app.writer.flush();
+    let (state, _) = project_store::autosave::load_stamped::<ProjectState>(&file).unwrap();
+    assert_eq!(state.geometry.domain.downstream_chords, 33.0);
+    drop(app);
+
+    // 2. The project is on disk, but no project is open.
+    let before = std::fs::read(&file).unwrap();
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    app.geometry.new_project_name = name.to_string();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frames_until_visible(&ctx, &mut app, &[&message]);
+    assert!(app.geometry.project.is_none() && app.open_project_name.is_none());
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the project is untouched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #83 review: Mesh on S-02 with an invalid S-01 refinement-box half-size or domain
+/// chord value is refused with the field's own message (not "the case files could not be
+/// written", and not "material point outside the domain"), starts no process, writes no case,
+/// switches to the Geometry Workspace, and moves focus to the first invalid field there.
+#[test]
+fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_focuses_it() {
+    for (label, invalid_box) in [("box", true), ("chord", false)] {
+        let (dir, case_dir, mut app, ctx, observations) = s02_app(&format!("issue-83-{label}"), 1);
+        app.geometry.domain = geometry::domain::DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        app.geometry.add_refinement_box();
+        // The chord case also puts the material point outside the (inverted) domain: the
+        // chord problem must still be the one named.
+        let expected = if invalid_box {
+            app.geometry.refinement_boxes[0].half_extents[1] = 0.0;
+            "Box 1 half-size Y must be a number greater than 0. Enter a positive size."
+        } else {
+            app.geometry.domain.downstream_chords = -1.0;
+            app.geometry.material_point = [1.0e6, 0.5, 0.5];
+            "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of \
+             chords."
+        };
+        app.start_mesh_run();
+        assert_eq!(app.mesh.state, MeshState::Error, "{label}");
+        let banner = app.mesh.error.as_ref().expect("a banner").display_text();
+        assert!(
+            banner.starts_with(&format!("Cannot mesh: {expected}")),
+            "{label}: {banner}"
+        );
+        assert!(
+            banner.contains("Geometry Workspace (S-01)"),
+            "{label}: {banner}"
+        );
+        assert!(!banner.contains("written"), "{label}: {banner}");
+        assert!(
+            observations.lock().unwrap().is_empty(),
+            "{label}: no process started"
+        );
+        assert!(
+            !case_dir.join("system/snappyHexMeshDict").exists(),
+            "{label}: no case written"
+        );
+        // Focus moves to the first invalid S-01 field: the Geometry tab, and the field.
+        assert_eq!(app.active_tab, 0, "{label}");
+        let want = if invalid_box {
+            crate::screens::geometry_workspace::S01Field::BoxHalfSize { index: 0, axis: 1 }
+        } else {
+            crate::screens::geometry_workspace::S01Field::Downstream
+        };
+        assert_eq!(app.geometry.focus_request, Some(want), "{label}");
+        WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.geometry.focus_request, None,
+            "{label}: focus was applied"
+        );
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(
+            painted(&output, expected),
+            "{label}: shown next to the field"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
