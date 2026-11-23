@@ -207,6 +207,26 @@ struct GeometryContext {
     boxes: Vec<([f64; 3], [f64; 3])>,
 }
 
+/// A per-frame check of whether the geometry changed, costing O(patches) rather than a pass
+/// over every triangle: the mesh's address and sizes, and each patch's name and face count.
+/// (A replaced mesh has a new address; an edit changes a size or a patch.) The surface regions
+/// follow from it — the named patches with faces, plus the unnamed region when the patches
+/// hold fewer faces than the mesh.
+type GeometryProbe = (usize, usize, usize, Vec<(String, usize)>);
+
+fn geometry_probe(mesh: &TriangleMesh, patches: &PatchSet) -> GeometryProbe {
+    (
+        mesh as *const TriangleMesh as usize,
+        mesh.vertices.len(),
+        mesh.triangles.len(),
+        patches
+            .patches
+            .iter()
+            .map(|p| (p.name.clone(), p.face_indices.len()))
+            .collect(),
+    )
+}
+
 /// Formats a length without a trailing ".0" for whole numbers.
 pub fn format_length(v: f64) -> String {
     format!("{v}")
@@ -238,6 +258,9 @@ pub struct ResolutionPanel {
     /// A pre-issue-#55 project's single user-set level pair, applied to each surface once.
     legacy_levels: Option<(u32, u32)>,
     context: Option<GeometryContext>,
+    /// The bounding box and surface regions last computed, with the probe they were computed
+    /// at, so an unchanged geometry costs no pass over its triangles (50 ms frame budget).
+    geometry_cache: Option<(GeometryProbe, geometry::mesh::BoundingBox, Vec<String>)>,
 }
 
 impl ResolutionPanel {
@@ -278,6 +301,7 @@ impl ResolutionPanel {
             focus: None,
             legacy_levels: settings.legacy_levels(),
             context: None,
+            geometry_cache: None,
         }
     }
 
@@ -292,8 +316,16 @@ impl ResolutionPanel {
         patches: &PatchSet,
         boxes: &[RefinementBox],
     ) {
-        let bbox = mesh.bounding_box();
-        let regions = surface_regions(mesh, patches);
+        let probe = geometry_probe(mesh, patches);
+        let (bbox, regions) = match &self.geometry_cache {
+            Some((cached, bbox, regions)) if *cached == probe => (*bbox, regions.clone()),
+            _ => {
+                let bbox = mesh.bounding_box();
+                let regions = surface_regions(mesh, patches);
+                self.geometry_cache = Some((probe, bbox, regions.clone()));
+                (bbox, regions)
+            }
+        };
         let key = (
             mesh.triangles.len(),
             [
@@ -481,7 +513,26 @@ impl ResolutionPanel {
                     ),
                 )
             })?;
-            let radius = draft.radius.trim().parse::<f64>().unwrap_or(0.0);
+            // A box has no radius; a sphere or cylinder radius that is not a number is named as
+            // such, not read as 0 (which would show "must be greater than 0").
+            let radius = match draft.kind {
+                ZoneKind::Sphere | ZoneKind::Cylinder => draft
+                    .radius
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
+                        (
+                            ResolutionField::ZoneRadius(i),
+                            format!(
+                                "Radius of zone '{name}' must be a number. Enter a positive \
+                                 radius."
+                            ),
+                        )
+                    })?,
+                _ => 0.0,
+            };
             let p = |o: usize| [coords[o], coords[o + 1], coords[o + 2]];
             let shape = match draft.kind {
                 ZoneKind::Box => ZoneShape::Box {
@@ -1067,6 +1118,24 @@ pub(crate) mod tests {
                 "Refinement level for zone 'Box 1' must be from 0 to 10. Enter a level from 0 \
                  to 10."
                     .to_string()
+            ))
+        );
+    }
+
+    /// TOR-02-vxorSeC (PR #86 review): a radius that is not a number is named as such, not
+    /// read as 0 and reported as "must be greater than 0".
+    #[test]
+    fn test_tor_02_vxorsec_radius_not_a_number() {
+        let mut panel = synced();
+        panel.add_zone(ZoneKind::Sphere);
+        panel.zones[0].coordinates = ["500", "50", "100"].map(String::from).to_vec();
+        panel.zones[0].radius = "abc".to_string();
+        panel.zones[0].level = "3".to_string();
+        assert_eq!(
+            panel.parse(LayerSettings::default(), true),
+            Err((
+                ResolutionField::ZoneRadius(0),
+                "Radius of zone 'Sphere 1' must be a number. Enter a positive radius.".to_string()
             ))
         );
     }

@@ -27,6 +27,11 @@ pub struct Cli {
 pub enum Command {
     /// Run one or more cases with no GUI (automation mode). TOR-04-QSCqMYm / TOR-04-UKZ58Gn /
     /// TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn.
+    ///
+    /// A case the app wrote that has no mesh yet is meshed before its solver runs. Meshing
+    /// replaces the case's mesh: it deletes the case's `constant/polyMesh` folder and every
+    /// `processor<N>` folder, including the results of a parallel run that were never
+    /// reconstructed.
     RunScript {
         /// Path to a sweep/script file describing the cases to run.
         file: String,
@@ -455,6 +460,10 @@ fn stub_sweep(
 /// in the resolved installation), its whole log written to `<case>/mesh.log`. The mesh must then pass the same
 /// quality gate the GUI applies (`MeshRunOutcome::passes_quality_gate`), or the case fails —
 /// naming the failing stage or check — and its solver never starts.
+///
+/// Meshing first clears the case's previous mesh (`runner::clear_previous_mesh`): the
+/// `constant/polyMesh` folder and every `processor<N>` folder, including a parallel run's
+/// unreconstructed results. The `run-script` help says so.
 pub fn headless_mesh(
     case_dir: &std::path::Path,
     installation: &wsl2_bridge::OpenFoamInstallation,
@@ -507,7 +516,13 @@ pub fn headless_mesh(
         ));
     }
     if !outcome.passes_quality_gate() {
-        return Err(match outcome.first_failed_check() {
+        // A failure no override can clear (Named patches, TOR-02-JUj2d4X) is the one to fix
+        // first, so it is named ahead of any other failed check.
+        let blocking = outcome
+            .checks
+            .iter()
+            .find(|c| !c.passed && c.overridable_blocked);
+        return Err(match blocking.or_else(|| outcome.first_failed_check()) {
             // A check with its own problem text (Named patches) names the patch and the fix.
             Some(check) if check.problem.is_some() => format!(
                 "the mesh failed the quality check '{}' (see mesh.log): {}",
@@ -736,6 +751,12 @@ mod tests {
     fn test_tor_02_eiousox_headless_mesh_fails_a_zero_face_named_patch() {
         use stub_backend::fixtures;
         let dir = unmeshed_case("named-patches");
+        // Written by the app: its blockMeshDict carries the SI marker.
+        std::fs::write(
+            dir.join("system/blockMeshDict"),
+            format!("{}\n", meshing::case_writer::SI_LENGTHS_MARKER),
+        )
+        .unwrap();
         std::fs::write(
             dir.join("constant/triSurface/geometry.stl"),
             "solid wing\nendsolid wing\n",
@@ -754,6 +775,52 @@ mod tests {
             why.contains(&meshing::patch_faces::zero_faces_problem("wing")),
             "{why}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-02-JUj2d4X: when other checks fail too, the headless error names the Named patches
+    /// failure (which no override can clear) rather than the first failed checkMesh check.
+    #[test]
+    fn test_tor_02_juj2d4x_headless_names_the_non_overridable_failure_first() {
+        let dir = unmeshed_case("named-patches-first");
+        std::fs::write(
+            dir.join("system/blockMeshDict"),
+            format!("{}\n", meshing::case_writer::SI_LENGTHS_MARKER),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("constant/triSurface/geometry.stl"),
+            "solid wing\nendsolid wing\n",
+        )
+        .unwrap();
+        let mut backend = failing_checkmesh();
+        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        assert!(
+            why.starts_with("the mesh failed the quality check 'Named patches' (see mesh.log): "),
+            "{why}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR #86 review: a prepared motorBike-style snappy case (its own `.obj`, no
+    /// `geometry.stl`) meshes and passes the gate headless — nothing is named on S-01, so no
+    /// Named patches check applies, as in the GUI.
+    #[test]
+    fn test_tor_04_mvwryn1_prepared_snappy_case_without_geometry_stl_passes() {
+        use stub_backend::fixtures;
+        let dir = unmeshed_case("motorbike");
+        std::fs::remove_file(dir.join("constant/triSurface/geometry.stl")).unwrap();
+        std::fs::write(
+            dir.join("constant/triSurface/motorBike.obj"),
+            "o motorBike\n",
+        )
+        .unwrap();
+        let mut backend = stub_backend::StubBackend::new()
+            .with_exit_code(0)
+            .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
+            .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
+        let log = headless_mesh(&dir, &v11(), &mut backend).expect("passes the gate");
+        assert_eq!(log, Some(dir.join("mesh.log")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

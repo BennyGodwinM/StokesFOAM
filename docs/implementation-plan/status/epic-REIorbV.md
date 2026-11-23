@@ -13,3 +13,4 @@ verified:
   TOR-02-tJ0k0k0: 51e233587217
   TOR-02-hE7TqDN: d76cbdf307ef
   TOR-02-U0wFzhR: 40e86e87f431
+# Note (2026-11-22): TOR-02-U0wFzhR was superseded by TOR-02-JUj2d4X in CR-v5kztRF; this epic keeps it as the anchor it was verified against. JUj2d4X is delivered by Epic wrFr73e.

@@ -330,8 +330,7 @@ pub fn run_mesh_sequence_with_progress(
         let start_result = match stage {
             MeshStage::SnappyHexMesh => {
                 log_text.push_str(&format!(
-                    "Running snappyHexMesh in parallel on {num_cores} processes
-"
+                    "Running snappyHexMesh in parallel on {num_cores} processes\n"
                 ));
                 backend.start(
                     distribution,

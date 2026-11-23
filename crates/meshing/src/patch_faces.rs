@@ -160,10 +160,24 @@ pub fn named_patches_check(case_dir: &Path, named: &[String]) -> Option<QualityC
 /// back from the case itself: one `solid` per named patch in `constant/triSurface/geometry.stl`,
 /// leaving out `UNNAMED_REGION` (faces no patch names). A headless run has no S-01 state, so it
 /// takes the names from here for the same "Named patches" check the Mesh Workspace applies.
+///
+/// A case the app did not write (its `blockMeshDict` lacks `SI_LENGTHS_MARKER`, e.g. a prepared
+/// motorBike-style case with its own `.obj`), or one with no `geometry.stl`, has no patches named
+/// on S-01: the result is empty and no Named patches check applies, as in the GUI with nothing
+/// named. Only a `geometry.stl` that exists and cannot be read is an error.
 pub fn named_patches_in_case(case_dir: &Path) -> Result<Vec<String>, String> {
+    let block_mesh_dict = case_dir.join("system/blockMeshDict");
+    let app_written = std::fs::read_to_string(&block_mesh_dict)
+        .is_ok_and(|t| t.contains(crate::case_writer::SI_LENGTHS_MARKER));
+    if !app_written {
+        return Ok(Vec::new());
+    }
     let path = case_dir.join("constant/triSurface/geometry.stl");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {} ({e})", path.display()))?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {} ({e})", path.display())),
+    };
     let mut names = Vec::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -189,6 +203,12 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(dir.join("constant/triSurface")).unwrap();
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(
+            dir.join("system/blockMeshDict"),
+            format!("{}\n", crate::case_writer::SI_LENGTHS_MARKER),
+        )
+        .unwrap();
         std::fs::write(
             dir.join("constant/triSurface/geometry.stl"),
             "solid wing\nendsolid wing\nsolid geometry\nendsolid geometry\nsolid tail\nendsolid tail\n",
@@ -198,8 +218,37 @@ mod tests {
             named_patches_in_case(&dir).unwrap(),
             vec!["wing".to_string(), "tail".to_string()]
         );
+        // An app-written case whose geometry.stl is gone: nothing named, no error.
+        std::fs::remove_file(dir.join("constant/triSurface/geometry.stl")).unwrap();
+        assert_eq!(named_patches_in_case(&dir).unwrap(), Vec::<String>::new());
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(named_patches_in_case(&dir).is_err());
+    }
+
+    /// PR #86 review: a prepared snappy case the app did not write (no SI marker, its own
+    /// `.obj`, no geometry.stl) has no S-01 named patches, so no Named patches check applies.
+    #[test]
+    fn test_tor_02_eiousox_case_not_written_by_the_app_has_no_named_patches() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-named-patches-foreign-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("constant/triSurface")).unwrap();
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/blockMeshDict"), "// a tutorial's dict\n").unwrap();
+        std::fs::write(
+            dir.join("constant/triSurface/motorBike.obj"),
+            "o motorBike\n",
+        )
+        .unwrap();
+        assert_eq!(named_patches_in_case(&dir).unwrap(), Vec::<String>::new());
+        // Even a geometry.stl with solids in a foreign case is not S-01 naming.
+        std::fs::write(
+            dir.join("constant/triSurface/geometry.stl"),
+            "solid wing\nendsolid wing\n",
+        )
+        .unwrap();
+        assert_eq!(named_patches_in_case(&dir).unwrap(), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A boundary file in the form OpenFOAM v2406's snappyHexMesh writes.

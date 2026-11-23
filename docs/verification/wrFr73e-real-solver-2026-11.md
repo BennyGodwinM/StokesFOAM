@@ -92,3 +92,13 @@ The defaults mesh also fails "Other checkMesh checks" (concave cells under `-all
   that option; both write the same `cellLevel` field with the `writeFlags (scalarLevels)`
   snappyHexMeshDict entry. The measured quantity is unchanged (reword candidate:
   `/peak-workflow:capture-requirements TOR-02-lPT1Yub`).
+
+## Headless meshing (PR #86 review)
+
+Suite: `crates/app/tests/real_headless_mesh.rs` (`cargo test -p app --test real_headless_mesh -- --ignored --test-threads=1 --nocapture`), running `cli::headless_mesh` on the wing box written by `write_case`. 3/3 pass on v2406 and OpenFOAM 11 (520 s).
+
+| Case | v2406 | OpenFOAM 11 |
+|---|---|---|
+| Base 250 mm, `wing` 5/5 | `wing` 10,352 faces; Named patches passes; the gate fails only on "Other checkMesh checks" (2 failed, the concave cells of issue #81) | `wing` 10,352 faces; Named patches passes; "Other checkMesh checks" (1 failed, issue #81) |
+| Base 20000 mm, `wing` 0/0 | Fails with "the mesh failed the quality check 'Named patches' (see mesh.log): Patch 'wing' has 0 faces: …" | Same |
+| The same case with the SI marker removed (a case the app did not write) | Meshes and passes the gate; no Named patches check | Same |

@@ -31,6 +31,11 @@ Workspace (S-02).
 | TOR-02-hE7TqDN | `docs/requirements/02-meshing.feature.md` |
 | TOR-02-U0wFzhR | `docs/requirements/02-meshing.feature.md` |
 
+> **Note (2026-11-22):** TOR-02-U0wFzhR was superseded by TOR-02-JUj2d4X in CR-v5kztRF
+> (`docs/requirements/changes/2026-11-22-v5kztRF.toml`): a failed "Named patches" check cannot
+> be overridden. This epic was verified against U0wFzhR and keeps it as its historical anchor;
+> JUj2d4X is delivered by Epic wrFr73e (mesh resolution).
+
 ## Screens
 
 | Screen | Wireframe | States this epic delivers |
