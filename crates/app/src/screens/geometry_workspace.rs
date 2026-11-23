@@ -138,6 +138,12 @@ pub struct GeometryWorkspace {
 
     /// Units selected in the "New Project" dialog alongside the name.
     pub new_project_units: Units,
+    /// The folder the "New Project" dialog creates project files in (the user's Documents
+    /// folder; a test points it at a scratch folder).
+    pub project_dir: std::path::PathBuf,
+    /// Issue #138: set when the "New Project" dialog has just created a project file;
+    /// `gui.rs` takes it (`take_project_created`) and switches the app to that project.
+    pub project_just_created: bool,
     /// The project file created from the "New Project" dialog, once one has been.
     pub project: Option<project::Project>,
 
@@ -225,6 +231,8 @@ impl Default for GeometryWorkspace {
             error: None,
             import_started_at: None,
             new_project_units: Units::Millimeters,
+            project_dir: Self::default_project_dir(),
+            project_just_created: false,
             project: None,
             imported_mesh: None,
             imported_file_name: None,
@@ -336,7 +344,14 @@ impl GeometryWorkspace {
             name: self.new_project_name.trim().to_string(),
             units: self.new_project_units,
         });
+        self.project_just_created = true;
         Ok(())
+    }
+
+    /// Issue #138: `true` once, after the dialog has created a project file — the signal for the
+    /// app to switch to that project (flush and release the open one, lock the new one).
+    pub fn take_project_created(&mut self) -> bool {
+        std::mem::take(&mut self.project_just_created)
     }
 
     /// TOR-01-SSU1p1F: the unit every length on this screen is interpreted in — the project's
@@ -895,13 +910,24 @@ impl GeometryWorkspace {
             });
         ui.horizontal(|ui| {
             if ui.button("Create").clicked() && self.submit_new_project() {
-                match self.create_project_file(&Self::default_project_dir()) {
+                match self.create_project_file(&self.project_dir.clone()) {
                     Ok(()) => ui.memory_mut(|m| m.request_focus(return_focus_to)),
                     Err(e) => {
                         self.new_project_dialog_open = true;
-                        self.new_project_name_error = Some(format!(
-                            "Could not create the project file ({e}). Choose a different name."
-                        ));
+                        // Issue #138: a name already used by a project in this folder is named
+                        // as such, with both ways out; nothing is written over that project.
+                        self.new_project_name_error =
+                            Some(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                format!(
+                                "A project named '{}' already exists. Choose a different name, \
+                                 or open it with Open Project….",
+                                self.new_project_name.trim()
+                            )
+                            } else {
+                                format!(
+                                "Could not create the project file ({e}). Choose a different name."
+                            )
+                            });
                         self.new_project_focus_name_field = true;
                     }
                 }
