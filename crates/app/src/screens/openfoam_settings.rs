@@ -175,6 +175,9 @@ pub struct SettingsAction {
     /// "General settings…" was pressed (issue #73): the shell closes this screen and opens
     /// Settings > General (S-08).
     pub open_general: bool,
+    /// The control that opened this screen, passed on to S-08 so that closing it returns focus
+    /// there (UX Baseline "Keyboard & focus").
+    pub invoker: Option<egui::Id>,
 }
 
 pub struct OpenFoamSettings {
@@ -622,8 +625,10 @@ impl OpenFoamSettings {
             action.choice_changed = true;
         }
         if general {
+            // Hands the invoker over to Settings > General, which gives it focus when closed.
             action.open_general = true;
-            self.close_screen(ctx);
+            action.invoker = self.return_focus.take();
+            self.open = false;
         } else if close {
             self.close_screen(ctx);
         }

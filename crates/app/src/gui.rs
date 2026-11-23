@@ -9,7 +9,7 @@
 
 use crate::project_state::{run_history_file_name, ProjectState, Screens, ScreensMut};
 use crate::screens::case_setup_wizard::CaseSetupWizard;
-use crate::screens::general_settings::{GeneralSettings, GeneralSettingsScreen, ThemeChoice};
+use crate::screens::general_settings::{GeneralSettings, GeneralSettingsScreen};
 use crate::screens::geometry_workspace::{
     new_project_open_button_id, GeometryWorkspace, RecoverChoice, ScreenState, MIN_WINDOW_SIZE,
     RETRY_LABEL,
@@ -376,9 +376,6 @@ fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation:
 /// The `eframe` app name.
 const APP_ID: &str = "stokesfoam";
 
-/// Issue #73: how often the Windows dark/light setting is read while the theme follows it.
-const SYSTEM_MODE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
-
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
 }
@@ -387,13 +384,9 @@ struct StokesFoamApp {
     mode: Mode,
     /// Issue #73: the colours last applied to the window (`None` until the first frame).
     applied_mode: Option<Mode>,
-    /// What Windows is set to now, read at most every `SYSTEM_MODE_POLL` and only while the
-    /// theme is "Follow system". Tests give it a fixed or scripted value.
-    system_mode: Box<dyn Fn() -> Mode>,
-    /// Whether `system_mode` is polled (the real app) or fixed (tests, unless one polls).
-    poll_system_mode: bool,
-    last_system_poll: Option<Instant>,
-    /// The last system theme read (`apply_theme`).
+    /// What Windows is set to: read once at startup (`Mode::follow_system`), then whatever eframe
+    /// last reported (`note_system_theme`) — Windows tells winit when the setting changes, and
+    /// the window wakes for it, so nothing polls.
     system_seen: Mode,
     active_tab: usize,
     geometry: GeometryWorkspace,
@@ -604,16 +597,12 @@ impl StokesFoamApp {
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
-        let mut app = Self::from_state_file(
+        Self::from_state_file(
             StateFile::in_app_data(),
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
-        );
-        // The real app follows Windows live (`apply_theme`).
-        app.system_mode = Box::new(Mode::follow_system);
-        app.poll_system_mode = true;
-        app
+        )
     }
 
     /// Everything `new` does with the state file: reads the state the previous run saved
@@ -739,12 +728,9 @@ impl StokesFoamApp {
                 persisted.openfoam.clone(),
             ),
             general: GeneralSettingsScreen::new(persisted.general),
-            // Tests (and anything not the real app) follow a fixed system theme: the `mode` this
-            // is built with. `new` swaps in the live Windows setting.
-            system_mode: Box::new(move || mode),
-            poll_system_mode: false,
+            // The system theme as of startup is the `mode` this is built with (`new` reads
+            // Windows); eframe's reports replace it (`note_system_theme`).
             system_seen: mode,
-            last_system_poll: None,
             applied_mode: None,
             project_cores: crate::widgets::core_count::CoreCountField::detect(),
             log_opener: Box::new(open_in_notepad),
@@ -1570,35 +1556,28 @@ impl StokesFoamApp {
     }
 
     /// Issue #73 (TOR-01-6l9iSS9, TOR-01-gyEHbsC; BAS-12, UIX-23): draws with the colours the
-    /// theme setting asks for — Dark, Light, or, following the system, what Windows is set to,
-    /// read every `SYSTEM_MODE_POLL` (so a change shows well within a second, with no restart).
-    /// eframe's own system-theme following is switched off (`native_options`): it would swap in
-    /// plain egui colours and drop ours.
+    /// theme setting asks for — Dark, Light, or, following the system, what Windows is set to.
+    ///
+    /// Event-driven, no polling (so an idle window sleeps): Windows reports a change of its
+    /// dark/light setting to winit (`WM_SETTINGCHANGE` → `ThemeChanged`), which wakes the window
+    /// and which eframe stores in `frame.info().system_theme` (`note_system_theme`) — and answers
+    /// by resetting the visuals to plain egui's, whatever the theme setting. So the colours are
+    /// applied again whenever the wanted ones change *or* the visuals on the context are no
+    /// longer ours (`visuals_are_ours`).
     fn apply_theme(&mut self, ctx: &egui::Context) {
-        let follow = self.general.saved.theme == ThemeChoice::FollowSystem;
-        if self.poll_system_mode {
-            if follow {
-                let now = self.now();
-                let due = self
-                    .last_system_poll
-                    .is_none_or(|at| now.saturating_duration_since(at) >= SYSTEM_MODE_POLL);
-                if due {
-                    self.last_system_poll = Some(now);
-                    self.system_seen = (self.system_mode)();
-                }
-                ctx.request_repaint_after(SYSTEM_MODE_POLL);
-            } else {
-                // Read again at once if the theme is switched back to following the system.
-                self.last_system_poll = None;
-            }
-        } else {
-            self.system_seen = (self.system_mode)();
-        }
         let wanted = self.general.saved.theme.mode(self.system_seen);
-        if self.applied_mode != Some(wanted) {
+        if self.applied_mode != Some(wanted) || !visuals_are_ours(ctx, wanted) {
             ctx.set_visuals(theme::egui_visuals(wanted.tokens(), wanted));
             self.mode = wanted;
             self.applied_mode = Some(wanted);
+        }
+    }
+
+    /// What eframe knows of the system theme this frame (`frame.info().system_theme`, set at
+    /// startup and on every `ThemeChanged`); `None` leaves what was seen before.
+    fn note_system_theme(&mut self, reported: Option<eframe::Theme>) {
+        if let Some(theme) = reported {
+            self.system_seen = mode_from_theme(theme);
         }
     }
 
@@ -1933,12 +1912,13 @@ impl StokesFoamApp {
         // S-07 is drawn over whichever tab is open. A changed choice is saved below.
         let settings_action = self.openfoam.render(ctx);
         if settings_action.open_general {
-            self.general.open_screen();
+            self.general.open_screen(settings_action.invoker);
         }
-        // Issue #73: Settings > General (S-08), the page beside Settings > OpenFOAM.
+        // Issue #73: Settings > General (S-08), the page beside Settings > OpenFOAM. Each hands
+        // the control that opened the pages to the other, so closing either returns focus to it.
         let general_action = self.general.render(ctx);
         if general_action.open_openfoam {
-            self.openfoam.open_screen(None);
+            self.openfoam.open_screen(general_action.invoker);
         }
 
         // Last, so everything this frame changed (a project opened or recovered, the window
@@ -2057,6 +2037,23 @@ fn window_title_for_tab(tab: usize) -> String {
 /// TOR-01-xluKxx4: when reduced motion is on, zero out `egui`'s animation time so no transition
 /// plays longer than one frame — the exact mutation `update()` applies every frame, and what
 /// this crate's test calls directly instead of duplicating.
+/// The colours eframe's system theme names.
+fn mode_from_theme(theme: eframe::Theme) -> Mode {
+    match theme {
+        eframe::Theme::Dark => Mode::Dark,
+        eframe::Theme::Light => Mode::Light,
+    }
+}
+
+/// Whether the visuals on `ctx` are the app's own for `mode` (`theme::egui_visuals`): eframe
+/// resets them to plain egui's when Windows changes its theme, which this sees (the panel
+/// colour is ours, or it is not).
+fn visuals_are_ours(ctx: &egui::Context, mode: Mode) -> bool {
+    let visuals = ctx.style().visuals.clone();
+    visuals.panel_fill == theme::color32(mode.tokens().fill)
+        && visuals.error_fg_color == theme::color32(mode.tokens().error)
+}
+
 fn apply_reduced_motion(ctx: &egui::Context, reduced_motion: bool) {
     if reduced_motion {
         ctx.style_mut(|style| style.animation_time = 0.0);
@@ -2126,6 +2123,7 @@ impl eframe::App for StokesFoamApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.attach_native_menu_if_needed(ctx, frame);
+        self.note_system_theme(frame.info().system_theme);
         let wgpu_render_state = frame.wgpu_render_state().cloned();
         self.ui_frame(ctx, wgpu_render_state.as_ref());
     }
@@ -2901,8 +2899,10 @@ fn native_options() -> eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
             .with_title("StokesFOAM"),
-        // Issue #73: the app applies the theme itself (`StokesFoamApp::apply_theme`).
-        follow_system_theme: false,
+        // Issue #73: eframe reports the Windows dark/light setting (and its changes) to the app
+        // (`StokesFoamApp::note_system_theme`); the app draws its own colours over eframe's
+        // plain reset (`StokesFoamApp::apply_theme`).
+        follow_system_theme: true,
         ..Default::default()
     }
 }

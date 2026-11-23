@@ -71,8 +71,11 @@ impl ThemeChoice {
     }
 }
 
-/// The settings S-08 keeps (BAS-12). `autosave_seconds` is always in 1..=60.
+/// The settings S-08 keeps (BAS-12). `autosave_seconds` is always in 1..=60. A stored block that
+/// lacks a field (an older file, a hand edit) keeps the default for that field, so the others
+/// still load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeneralSettings {
     pub theme: ThemeChoice,
     pub default_unit: Units,
@@ -122,8 +125,12 @@ pub fn parse_autosave_seconds(text: &str) -> Result<u32, String> {
 pub struct GeneralAction {
     /// "Save" stored new settings — apply and persist them.
     pub saved: bool,
-    /// "OpenFOAM settings…" was pressed: the shell closes this screen and opens S-07.
+    /// "OpenFOAM settings…" was pressed: the shell closes this screen and opens S-07, handing it
+    /// `invoker`.
     pub open_openfoam: bool,
+    /// The control that opened the pages, passed on to S-07 so closing it returns focus there
+    /// (UX Baseline "Keyboard & focus").
+    pub invoker: Option<egui::Id>,
 }
 
 pub struct GeneralSettingsScreen {
@@ -137,6 +144,8 @@ pub struct GeneralSettingsScreen {
     focus_interval: bool,
     needs_initial_focus: bool,
     modal_focus: ModalFocus,
+    /// The control that opened the settings pages: focus goes back to it when they close.
+    return_focus: Option<egui::Id>,
 }
 
 impl GeneralSettingsScreen {
@@ -152,6 +161,7 @@ impl GeneralSettingsScreen {
             focus_interval: false,
             needs_initial_focus: false,
             modal_focus: ModalFocus::default(),
+            return_focus: None,
         }
     }
 
@@ -160,9 +170,11 @@ impl GeneralSettingsScreen {
         egui::Id::new("general_settings_autosave_interval")
     }
 
-    /// Opens the screen on the stored values.
-    pub fn open_screen(&mut self) {
+    /// Opens the screen on the stored values; `invoker` (the control that opened the settings
+    /// pages, if an egui control did) gets focus back when they close.
+    pub fn open_screen(&mut self, invoker: Option<egui::Id>) {
         self.open = true;
+        self.return_focus = invoker;
         self.pending_theme = self.saved.theme;
         self.pending_unit = self.saved.default_unit;
         self.interval_text = self.saved.autosave_seconds.to_string();
@@ -300,10 +312,15 @@ impl GeneralSettingsScreen {
             action.saved = true;
         }
         if openfoam {
+            // Hands the invoker over to Settings > OpenFOAM, which gives it focus when closed.
             action.open_openfoam = true;
+            action.invoker = self.return_focus.take();
             self.open = false;
         } else if close {
             self.open = false;
+            if let Some(id) = self.return_focus.take() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
         }
         action
     }
@@ -331,7 +348,7 @@ mod tests {
     #[test]
     fn test_save_refuses_a_bad_interval_and_keeps_every_stored_setting() {
         let mut screen = GeneralSettingsScreen::new(GeneralSettings::default());
-        screen.open_screen();
+        screen.open_screen(None);
         screen.pending_theme = ThemeChoice::Light;
         screen.pending_unit = Units::Inches;
         screen.interval_text = "0".into();

@@ -10142,44 +10142,184 @@ fn test_tor_01_6l9iss9_the_theme_applies_without_a_restart_and_survives_a_restar
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Whether the visuals on the context are the app's own colours for `mode`.
+fn visuals_are(ctx: &egui::Context, mode: Mode) -> bool {
+    ctx.style().visuals.panel_fill == crate::theme::color32(mode.tokens().fill)
+}
+
+/// What eframe does when Windows changes its dark/light setting: it stores the new system theme
+/// (`frame.info().system_theme`, which the app reads through `note_system_theme`) and resets the
+/// context's visuals to plain egui's.
+fn windows_switches_to(ctx: &egui::Context, app: &mut StokesFoamApp, theme: eframe::Theme) {
+    app.note_system_theme(Some(theme));
+    ctx.set_visuals(theme.egui_visuals());
+}
+
 /// TOR-01-gyEHbsC — Given the theme is "Follow system" and Windows is in dark mode, When Windows
-/// is switched to light mode, Then within 1 second the application draws in the light theme;
-/// And when Windows is switched back, within 1 second it draws dark again. (A fixed theme does
-/// not move.)
+/// is switched to light mode, Then the application draws in the light theme in the very next
+/// frame (it is woken by Windows' own change event, within a second), And when Windows is
+/// switched back it draws dark again — and an idle window sleeps: nothing polls. A theme chosen
+/// in Settings does not move, but still gets its own colours back after eframe's reset.
 #[test]
-fn test_tor_01_gyehbsc_follow_system_tracks_windows_within_a_second() {
-    let windows = std::sync::Arc::new(std::sync::Mutex::new(Mode::Dark));
+fn test_tor_01_gyehbsc_follow_system_tracks_windows_changes_without_polling() {
     let mut app = test_app();
-    let source = std::sync::Arc::clone(&windows);
-    app.system_mode = Box::new(move || *source.lock().unwrap());
-    app.poll_system_mode = true;
     assert_eq!(app.general.saved.theme, ThemeChoice::FollowSystem);
     let ctx = egui::Context::default();
     let output = frame(&ctx, &mut app, vec![]);
-    assert!(drawn_dark(&ctx));
-    assert!(
-        repaint_delay(&output) <= Duration::from_millis(500),
-        "the window wakes to look again: {:?}",
+    assert!(drawn_dark(&ctx) && visuals_are(&ctx, Mode::Dark));
+    // Idle: no frame is asked for, so the window sleeps until Windows (or the user) wakes it.
+    // (The first frames after startup still lay themselves out.)
+    let mut idle = frame(&ctx, &mut app, vec![]);
+    for _ in 0..4 {
+        idle = frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        repaint_delay(&idle),
+        Duration::MAX,
+        "an idle window schedules no repaint (first frame {:?})",
         repaint_delay(&output)
     );
 
-    *windows.lock().unwrap() = Mode::Light;
-    app.clock_offset += Duration::from_millis(600);
+    windows_switches_to(&ctx, &mut app, eframe::Theme::Light);
+    assert!(
+        !visuals_are(&ctx, Mode::Light),
+        "eframe's reset left plain egui colours"
+    );
     frame(&ctx, &mut app, vec![]);
-    assert!(!drawn_dark(&ctx), "Windows went light");
-    *windows.lock().unwrap() = Mode::Dark;
-    app.clock_offset += Duration::from_millis(600);
+    assert!(
+        !drawn_dark(&ctx) && visuals_are(&ctx, Mode::Light),
+        "Windows went light: the app's light colours"
+    );
+    windows_switches_to(&ctx, &mut app, eframe::Theme::Dark);
     frame(&ctx, &mut app, vec![]);
-    assert!(drawn_dark(&ctx), "Windows went dark again");
+    assert!(
+        drawn_dark(&ctx) && visuals_are(&ctx, Mode::Dark),
+        "Windows went dark again: the app's dark colours"
+    );
 
-    // A theme chosen in Settings does not follow Windows, and is not polled.
-    app.general.saved.theme = ThemeChoice::Light;
-    *windows.lock().unwrap() = Mode::Dark;
-    app.clock_offset += Duration::from_millis(600);
+    // A repeated report of the same theme still resets the visuals: ours come back.
+    windows_switches_to(&ctx, &mut app, eframe::Theme::Dark);
     frame(&ctx, &mut app, vec![]);
-    assert!(!drawn_dark(&ctx));
-    // eframe's own system-theme following is off: it would swap our colours for plain egui's.
-    assert!(!native_options().follow_system_theme);
+    assert!(visuals_are(&ctx, Mode::Dark));
+
+    // A theme chosen in Settings does not follow Windows, and survives eframe's reset.
+    app.general.saved.theme = ThemeChoice::Light;
+    windows_switches_to(&ctx, &mut app, eframe::Theme::Dark);
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        !drawn_dark(&ctx) && visuals_are(&ctx, Mode::Light),
+        "Light stays Light"
+    );
+    // With nothing reported (no event yet), what was seen before stands.
+    app.note_system_theme(None);
+    frame(&ctx, &mut app, vec![]);
+    assert!(visuals_are(&ctx, Mode::Light));
+    // eframe follows the Windows setting and reports it: the app applies its colours over it.
+    assert!(native_options().follow_system_theme);
+}
+
+/// Issue #73 review — the pages hand the control that opened Settings to each other, so that
+/// closing either returns focus to it (UX Baseline "Keyboard & focus"): from a banner's "Open
+/// Settings" → Settings > OpenFOAM → General settings… → Close, and → OpenFOAM settings… → Close.
+#[test]
+fn test_issue_73_closing_the_settings_pages_returns_focus_to_what_opened_them() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue73-focus", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    let invoker = rect_of(&output, "Open Settings");
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    assert!(app.openfoam.open);
+
+    // S-07 -> S-08 -> Close: focus is on the banner's "Open Settings".
+    let output = shown(
+        &ctx,
+        &mut app,
+        &[crate::screens::general_settings::GENERAL_PAGE_LABEL],
+    );
+    click(
+        &ctx,
+        &mut app,
+        &output,
+        crate::screens::general_settings::GENERAL_PAGE_LABEL,
+    );
+    shown(&ctx, &mut app, &[GENERAL_TITLE]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.general.open && !app.openfoam.open);
+    let focused = focused_rect(&ctx).expect("focus went somewhere");
+    assert!(
+        focused.contains(invoker.center()),
+        "focus is back on Open Settings: {focused:?} vs {invoker:?}"
+    );
+
+    // S-07 -> S-08 -> S-07 -> Close: the same.
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    let output = shown(
+        &ctx,
+        &mut app,
+        &[crate::screens::general_settings::GENERAL_PAGE_LABEL],
+    );
+    click(
+        &ctx,
+        &mut app,
+        &output,
+        crate::screens::general_settings::GENERAL_PAGE_LABEL,
+    );
+    let output = shown(&ctx, &mut app, &[GENERAL_TITLE]);
+    click(
+        &ctx,
+        &mut app,
+        &output,
+        crate::screens::general_settings::OPENFOAM_PAGE_LABEL,
+    );
+    shown(
+        &ctx,
+        &mut app,
+        &[crate::screens::openfoam_settings::SETTINGS_TITLE],
+    );
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.general.open && !app.openfoam.open);
+    let focused = focused_rect(&ctx).expect("focus went somewhere");
+    assert!(
+        focused.contains(invoker.center()),
+        "focus is back on Open Settings after the round trip: {focused:?} vs {invoker:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #73 review — a stored `general` block that lacks fields still loads: the others keep
+/// what was saved and the missing ones their defaults; a state file with no block at all loads
+/// the defaults.
+#[test]
+fn test_issue_73_a_general_block_with_a_field_missing_still_loads() {
+    let state: PersistedState = serde_json::from_str(
+        r#"{"window":null,"active_tab":0,"general":{"theme":"Light","autosave_seconds":45}}"#,
+    )
+    .expect("a block with the unit missing loads");
+    assert_eq!(state.general.theme, ThemeChoice::Light);
+    assert_eq!(state.general.autosave_seconds, 45);
+    assert_eq!(
+        state.general.default_unit,
+        GeneralSettings::default().default_unit
+    );
+    let none: PersistedState =
+        serde_json::from_str(r#"{"window":null,"active_tab":0}"#).expect("no block loads");
+    assert_eq!(none.general, GeneralSettings::default());
+    let empty: PersistedState =
+        serde_json::from_str(r#"{"window":null,"active_tab":0,"general":{}}"#).unwrap();
+    assert_eq!(empty.general, GeneralSettings::default());
 }
 
 /// TOR-01-9BmPO3r — Given the user sets "Default unit for new projects" to "in" in Settings >
