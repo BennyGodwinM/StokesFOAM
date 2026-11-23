@@ -417,6 +417,17 @@ struct StokesFoamApp {
     recovery_banner: Option<ErrorBanner>,
     /// A failed open/save/autosave/lock: the problem and the next action.
     project_banner: Option<ErrorBanner>,
+    /// Issue #49 / TOR-06-euXu5ZG: edits outside Case Setup not yet written to the change
+    /// history, and when the last one was made (they are written once edits pause).
+    pending_state_edits: crate::state_history::PendingEdits,
+    last_state_edit_at: Option<Instant>,
+    /// Issue #49 review: a mouse button is down or a text field has focus — an edit may still
+    /// be going on (a drag, a typed value), so its history entry and its project-file save are
+    /// held back and written together when it ends (`flush_settled_state_history`).
+    interaction_active: bool,
+    /// The project state whose save waits for its change-history entries (see above): history
+    /// and state are always written together, so after a crash they agree.
+    deferred_save: Option<ProjectState>,
     /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
     /// step clears it (and nothing else).
     undo_refusal: Option<ErrorBanner>,
@@ -671,6 +682,10 @@ impl StokesFoamApp {
             writer,
             recovery_banner: None,
             project_banner: None,
+            pending_state_edits: Default::default(),
+            last_state_edit_at: None,
+            interaction_active: false,
+            deferred_save: None,
             undo_refusal: None,
             case_files_as_written: None,
             case_activity: None,
@@ -919,9 +934,22 @@ impl StokesFoamApp {
         let after = self.current_project_state();
         let before = std::mem::replace(&mut self.last_snapshot, after.clone());
         self.last_fingerprint = fingerprint;
+        // Issue #49 / TOR-06-euXu5ZG: the edit's fields, old and new, for the change history.
+        self.record_state_edits(&before, &after);
         self.undo.push(before);
-        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick.
-        self.save_project_file(after);
+        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick. While a drag
+        // or a typed value is still going on, the save waits for the edit's history entry (one
+        // per edit, written when it ends) so the saved project and its history agree after a
+        // crash (issue #49 review); anything else is saved at once, after earlier entries.
+        if self.interaction_active && !self.pending_state_edits.is_empty() {
+            self.deferred_save = Some(after);
+        } else {
+            self.deferred_save = None;
+            self.last_state_edit_at = None;
+            // A failed write is reported by the next frame's flush, not mid-edit.
+            self.append_pending_state_history(false);
+            self.save_project_file(after);
+        }
     }
 
     /// Queues an atomic save of `state` to the open project's file on the background writer.
@@ -977,6 +1005,7 @@ impl StokesFoamApp {
         direction: UndoDirection,
     ) -> Result<(), Box<ProjectState>> {
         let setup_before = crate::case_files::setup_stamp(&self.mesh.case_dir);
+        let before = self.current_project_state();
         match self.reconcile_case_files(target.clone(), direction) {
             Ok(target) => {
                 // A refusal shown by an earlier step no longer holds once a step succeeds.
@@ -996,6 +1025,12 @@ impl StokesFoamApp {
                 // An undone Case Setup value is still an edit to the case: recorded like any
                 // other.
                 self.case_setup.commit_edits();
+                // Issue #49: so is an undone geometry, mesh-setting or core-count value; it is
+                // written at once, as its own step, after anything made before it. Only a step
+                // that was applied is recorded (a refused one changed nothing).
+                self.flush_state_history();
+                self.record_state_edits(&before, &target);
+                self.flush_state_history();
                 self.resync_snapshot();
                 self.save_project_file(target);
                 Ok(())
@@ -1160,6 +1195,98 @@ impl StokesFoamApp {
         }
     }
 
+    /// Issue #49 / TOR-06-euXu5ZG: queues the change-history entries for going from `before` to
+    /// `after` (geometry, patches, domain, refinement boxes, material point, mesh settings, core
+    /// count). Only an open project has a change history to record them in.
+    fn record_state_edits(&mut self, before: &ProjectState, after: &ProjectState) {
+        if self.open_project_dir.is_none() {
+            return;
+        }
+        let entries = crate::state_history::changes(before, after, &change_history::now_rfc3339());
+        if !entries.is_empty() {
+            self.pending_state_edits.push(entries);
+            self.last_state_edit_at = Some(self.now());
+        }
+    }
+
+    /// The fallback for an interaction that stays open without editing (a text field left
+    /// focused, a button held): its queued edit is written after this long with no further edit.
+    /// The normal end of an edit is the mouse release or the field losing focus.
+    const STATE_EDIT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Whether an edit may still be going on: a mouse button is down (a drag) or a text field
+    /// has focus (a value being typed). A focused `TextEdit` publishes where its caret is
+    /// (`PlatformOutput::ime`) in the frame it is drawn; a focused button does not — it is not
+    /// a value being typed — so `Context::wants_keyboard_input`, true for either, is not used.
+    /// Read after the frame's widgets ran.
+    fn interaction_in_progress(ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.pointer.any_down()) || ctx.output(|o| o.ime.is_some())
+    }
+
+    /// Writes the queued edits (and the saved state waiting for them) when the interaction that
+    /// made them ends — the mouse released, the field no longer focused — so a slow drag or slow
+    /// typing is one entry; after `STATE_EDIT_FALLBACK` otherwise. Keeps frames coming until
+    /// then (an idle window does not repaint by itself).
+    fn flush_settled_state_history(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.last_state_edit_at else {
+            return;
+        };
+        let waited = self.now().saturating_duration_since(at);
+        if !Self::interaction_in_progress(ctx) || waited >= Self::STATE_EDIT_FALLBACK {
+            self.flush_state_history();
+        } else {
+            ctx.request_repaint_after(Self::STATE_EDIT_FALLBACK - waited);
+        }
+    }
+
+    /// Issue #49: appends the queued edits to the change history (one all-or-nothing append),
+    /// as `flush_case_history` does for Case Setup's: a failed write is shown with the next
+    /// action, and the edits are written ahead of the next ones.
+    fn flush_state_history(&mut self) {
+        self.last_state_edit_at = None;
+        self.append_pending_state_history(true);
+        // The state whose save waited for these entries goes to disk right after them, so a
+        // crash never leaves the saved project ahead of its change history.
+        if let Some(state) = self.deferred_save.take() {
+            self.save_project_file(state);
+        }
+    }
+
+    /// Appends the queued state edits to the change history file (see `flush_state_history`).
+    /// A failed write keeps the entries queued; `report` shows the banner now, otherwise the
+    /// next frame's flush retries and shows it.
+    fn append_pending_state_history(&mut self, report: bool) {
+        if self.pending_state_edits.is_empty() {
+            return;
+        }
+        let entries = self.pending_state_edits.take();
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return;
+        };
+        match change_history::append_entries(&dir, &name, &entries) {
+            Ok(()) => {
+                tracing::info!("change history: {} edit(s) recorded", entries.len());
+            }
+            Err(e) => {
+                tracing::error!("change history: edits could not be recorded: {e}");
+                if report {
+                    self.project_banner = Some(ErrorBanner::new(
+                        format!("The change history could not be saved ({e})."),
+                        "Check the project folder is writable and the disk is not full; the edits \
+                         will be saved with your next change.",
+                        "Dismiss",
+                    ));
+                } else {
+                    self.last_state_edit_at = Some(self.now());
+                }
+                self.pending_state_edits.requeue(entries);
+            }
+        }
+    }
+
     /// TOR-06-euXu5ZG: appends the Case Setup's committed field edits to the project's change
     /// history (one all-or-nothing append). A failed write is logged and shown with the next
     /// action; the edits stay queued and are written ahead of the next committed edit, never
@@ -1169,6 +1296,8 @@ impl StokesFoamApp {
         if entries.is_empty() {
             return;
         }
+        // Issue #49: edits made before these Case Setup ones are written first, in order.
+        self.flush_state_history();
         let (dir, name) = self.project_dir_and_name();
         match change_history::append_entries(&dir, &name, &entries) {
             Ok(()) => {
@@ -1226,6 +1355,8 @@ impl StokesFoamApp {
     /// autosave, and the next launch's crash check know where to look), acquires its lock file,
     /// and loads its Run History.
     fn open_project(&mut self, dir: PathBuf, name: String) {
+        // Issue #49: edits not yet written belong to the project they were made in.
+        self.flush_state_history();
         if let (Some(old_dir), Some(old_name)) = (&self.open_project_dir, &self.open_project_name) {
             if (old_dir, old_name) != (&dir, &name) {
                 self.writer.flush();
@@ -1329,6 +1460,11 @@ impl StokesFoamApp {
     /// the writer thread, so the frame never waits on the disk.
     fn maybe_autosave_at(&mut self, now: Instant) {
         if !self.autosave_active() {
+            return;
+        }
+        // An edit still going on has not reached the change history: a recovery segment now
+        // would put the recovered project ahead of its history. It is autosaved a moment later.
+        if self.deferred_save.is_some() {
             return;
         }
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
@@ -1612,6 +1748,7 @@ impl StokesFoamApp {
             }
             self.previous_tab = Some(active_tab);
             // Written before the History & Trust log is re-read below.
+            self.flush_state_history();
             self.flush_case_history();
         }
         self.with_undo_snapshot(|app| {
@@ -1664,8 +1801,11 @@ impl StokesFoamApp {
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
             }
             app.sync_project_core_count();
+            // Issue #49 review: read after this frame's widgets ran, for the next edit's save.
+            app.interaction_active = Self::interaction_in_progress(ctx);
         });
         self.flush_case_history();
+        self.flush_settled_state_history(ctx);
         self.track_case_file_writes();
 
         // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
@@ -1852,6 +1992,7 @@ impl eframe::App for StokesFoamApp {
     /// every queued save (project and app state) is finished first, then the lock file is
     /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.flush_state_history();
         self.writer.flush();
         self.save_state_if_changed();
         if let Some(saver) = &mut self.state_saver {

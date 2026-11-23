@@ -1095,7 +1095,19 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     let before = app.full_project_state();
     assert!(before.state.case_setup.wizard.solver_family.is_some());
     assert!(before.state.geometry.imported_mesh.is_some());
-    assert_eq!(before.change_history.len(), 1);
+    // The override, after the edits that built the case (issue #49 records those too).
+    assert_eq!(
+        before
+            .change_history
+            .iter()
+            .filter(|e| e.kind == "mesh_quality_override")
+            .count(),
+        1
+    );
+    assert!(before
+        .change_history
+        .iter()
+        .any(|e| e.kind == crate::state_history::PROJECT_EDIT_KIND));
     assert_eq!(before.run_history.records.len(), 1);
 
     // When the user saves it and closes the application.
@@ -1134,7 +1146,18 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     assert!(app.project_banner.is_none());
     let mut expected = before;
     expected.state.geometry.domain.downstream_chords = 30.0;
-    assert_eq!(app.full_project_state(), expected);
+    let mut reopened = app.full_project_state();
+    // Issue #49: that edit is in the change history too, after everything before it.
+    let last = reopened.change_history.pop().expect("the downstream edit");
+    assert_eq!(
+        (
+            last.field.as_deref(),
+            last.old_value.as_deref(),
+            last.new_value.as_deref()
+        ),
+        (Some("Domain downstream (chords)"), Some("20"), Some("30"))
+    );
+    assert_eq!(reopened, expected);
     eframe::App::on_exit(&mut app, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -8542,6 +8565,132 @@ fn cube_with_one_hole_stl() -> String {
     format!("{}{}", &cube[..start], &cube[end..])
 }
 
+/// Issue #49 / TOR-06-euXu5ZG — Given a project, When the user imports a geometry, names a
+/// patch, drags the domain's upstream distance (several frames, one edit), adds a refinement
+/// box, moves the material point, changes the core count, and undoes the last edit (Edit > Undo),
+/// Then the History & Trust table lists each of them, in order, with its field, old value, new
+/// value and time, And the change history file on disk holds exactly those entries.
+#[test]
+fn test_issue_49_geometry_mesh_and_core_count_edits_are_recorded_in_order() {
+    let dir = unique_dir("issue49-history");
+    let name = "Edits Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    app.mesh.cores.set(2);
+    app.sync_project_core_count();
+    app.resync_snapshot();
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    let ctx = egui::Context::default();
+    let settle = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+        app.clock_offset += Duration::from_secs(1);
+        frame(ctx, app, vec![]);
+    };
+
+    // The window's first frame (entering the first tab) has run before the user edits.
+    frame(&ctx, &mut app, vec![]);
+    let upstream_before = app.geometry.domain.upstream_chords;
+    app.with_undo_snapshot(|app| app.geometry.import_from_path(&stl));
+    app.with_undo_snapshot(|app| {
+        app.geometry.patches.name_patch(&[0, 1], "wing");
+    });
+    // A drag: the mouse is down for all four values; the next frame, with it released, writes
+    // the one entry (see `test_issue_49_a_drag_is_one_entry_written_on_release`).
+    for upstream in [2.5, 3.0, 3.5, 4.0] {
+        app.interaction_active = true;
+        app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = upstream);
+    }
+    frame(&ctx, &mut app, vec![]);
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| {
+        app.geometry
+            .refinement_boxes
+            .push(geometry::domain::RefinementBox {
+                center: [0.5, 0.5, 0.5],
+                half_extents: [1.0, 1.0, 1.0],
+            })
+    });
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.geometry.material_point = [-2.0, 0.5, 0.5]);
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.mesh.cores.set(3));
+    settle(&ctx, &mut app);
+    app.do_undo();
+    assert_eq!(
+        app.mesh.cores.value,
+        Some(2),
+        "Undo restored the core count"
+    );
+
+    let expected: Vec<(&str, String, String)> = vec![
+        (
+            "Geometry",
+            "—".into(),
+            "cube.stl · 12 triangles · 0 open-edge loops".into(),
+        ),
+        ("Patch 'wing'", "—".into(), "2 faces".into()),
+        (
+            "Domain upstream (chords)",
+            format!("{upstream_before}"),
+            "4".into(),
+        ),
+        (
+            "Refinement box 1",
+            "—".into(),
+            "centre (0.5, 0.5, 0.5), half-extents (1, 1, 1)".into(),
+        ),
+        (
+            "Material point",
+            "(0, 0, 0)".into(),
+            "(-2, 0.5, 0.5)".into(),
+        ),
+        ("Core count", "2".into(), "3".into()),
+        ("Core count", "3".into(), "2".into()),
+    ];
+    let on_disk = change_history::ChangeLog::load(&dir, name).unwrap();
+    let recorded: Vec<(String, String, String)> = on_disk
+        .entries()
+        .iter()
+        .map(|e| {
+            (
+                e.field.clone().unwrap_or_default(),
+                e.old_value.clone().unwrap_or_default(),
+                e.new_value.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let expected_owned: Vec<(String, String, String)> = expected
+        .iter()
+        .map(|(f, o, n)| (f.to_string(), o.clone(), n.clone()))
+        .collect();
+    assert_eq!(recorded, expected_owned);
+    let times: Vec<&str> = on_disk
+        .entries()
+        .iter()
+        .map(|e| e.timestamp.as_str())
+        .collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
+
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["7 changes recorded"]);
+    let mut last_y = f32::MIN;
+    for (index, (field, old, new)) in expected.iter().enumerate() {
+        let n = index as u64 + 1;
+        let row = row_rect(&output, n).unwrap_or_else(|| panic!("row #{n} not painted"));
+        assert!(row.center().y > last_y, "row #{n} is in order");
+        last_y = row.center().y;
+        let cells = row_texts(&output, row);
+        assert_eq!(cells[1], *field, "row #{n}: {cells:?}");
+        assert_eq!(cells[2], format!("{old} → {new}"), "row #{n}: {cells:?}");
+        assert_eq!(
+            cells[3],
+            shown_time(&on_disk.entries()[index].timestamp),
+            "row #{n}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #100 (TOR-02-5mrbAla): on the Mesh Workspace (S-02), the Box zone row's bounds follow
 /// the S-01 box. Moving or resizing the box (same box count, same geometry) shows the new
 /// bounds on the next frame.
@@ -8985,7 +9134,21 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     // Alpha's file is exactly what it was, and its queued change history was written to it.
     assert_eq!(std::fs::read(&alpha_file).unwrap(), alpha_bytes);
     let alpha_log = change_history::ChangeLog::load(&dir, alpha).unwrap();
-    assert_eq!(alpha_log.entries().len(), 1, "{:?}", alpha_log.entries());
+    // Its queued Case Setup change, and (issue #49) its own domain edit: both in Alpha's log.
+    assert_eq!(
+        alpha_log
+            .entries()
+            .iter()
+            .filter(|e| e.kind != crate::state_history::PROJECT_EDIT_KIND)
+            .count(),
+        1,
+        "{:?}",
+        alpha_log.entries()
+    );
+    assert!(alpha_log
+        .entries()
+        .iter()
+        .any(|e| e.field.as_deref() == Some("Domain downstream (chords)")));
 
     // An edit made now lands in Beta's file.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
@@ -9010,10 +9173,28 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     assert!(!app.undo.can_undo());
     assert_eq!(app.geometry.project.as_ref().unwrap().name, beta);
     assert_eq!(app.geometry.domain, GeometryWorkspace::default().domain);
-    // Beta's history holds none of Alpha's edits.
-    assert!(change_history::ChangeLog::load(&dir, beta)
-        .map(|log| log.entries().is_empty())
-        .unwrap_or(true));
+    // Beta's history holds none of Alpha's edits (its downstream distance 20 -> 22); it holds
+    // only Beta's own (issue #49): the 20 -> 31 edit, then the undo of it, 31 -> 20.
+    let beta_edits: Vec<(String, String)> = change_history::ChangeLog::load(&dir, beta)
+        .map(|log| {
+            log.entries()
+                .iter()
+                .map(|e| {
+                    (
+                        e.old_value.clone().unwrap_or_default(),
+                        e.new_value.clone().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        beta_edits,
+        vec![
+            ("20".to_string(), "31".to_string()),
+            ("31".to_string(), "20".to_string())
+        ]
+    );
     // Alpha's Run History was swapped for Beta's (empty) one.
     assert!(app.run_monitoring.history.records.is_empty());
     drop(app);
@@ -9074,6 +9255,10 @@ fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
     );
     // Its saves still go to its own file.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    // The dialog's name field still has focus, so the save waits for that edit's history entry
+    // (written when focus ends, or after the 5 s fallback).
+    app.clock_offset += Duration::from_secs(6);
+    frame(&ctx, &mut app, vec![]);
     app.writer.flush();
     let (state, _) = project_store::autosave::load_stamped::<ProjectState>(&file).unwrap();
     assert_eq!(state.geometry.domain.downstream_chords, 33.0);
@@ -9166,6 +9351,216 @@ fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_f
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The state-edit entries in the change history file on disk, as (field, old, new).
+fn recorded_state_edits(dir: &Path, name: &str) -> Vec<(String, String, String)> {
+    change_history::ChangeLog::load(dir, name)
+        .map(|log| {
+            log.entries()
+                .iter()
+                .filter(|e| e.kind == crate::state_history::PROJECT_EDIT_KIND)
+                .map(|e| {
+                    (
+                        e.field.clone().unwrap_or_default(),
+                        e.old_value.clone().unwrap_or_default(),
+                        e.new_value.clone().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The project state as the project file on disk holds it now (what a crash would leave).
+fn saved_project_state(app: &mut StokesFoamApp, dir: &Path, name: &str) -> ProjectState {
+    app.writer.flush();
+    project_store::autosave::load_stamped::<ProjectState>(&project_path(dir, name))
+        .expect("the project file")
+        .0
+}
+
+/// Issue #49 review — Given the mouse is held down on a drag (S-01's domain distance moves
+/// three times, a slow drag, 3 s between values), Then nothing of the drag is in the change
+/// history and the saved project is still as it was — a crash now leaves history and state in
+/// agreement — And on the mouse release the history gets exactly one entry (first old value,
+/// last new value) and the project file the last value, written together.
+#[test]
+fn test_issue_49_a_slow_drag_is_one_entry_written_on_release_and_agrees_with_the_saved_state() {
+    let dir = unique_dir("issue49-drag");
+    let name = "Drag Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let before = app.geometry.domain.upstream_chords;
+    let away = egui::pos2(1200.0, 880.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(away)]);
+    frame(&ctx, &mut app, vec![pointer(away, true)]);
+    assert!(app.interaction_active, "the mouse is down");
+    for step in 1..=3 {
+        app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = before + step as f64);
+        app.clock_offset += Duration::from_secs(3);
+        frame(&ctx, &mut app, vec![]);
+    }
+    // A crash here: the saved project and its history still agree (neither has the drag).
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name)
+            .geometry
+            .domain
+            .upstream_chords,
+        before
+    );
+    assert!(recorded_state_edits(&dir, name).is_empty());
+
+    frame(&ctx, &mut app, vec![pointer(away, false)]);
+    assert_eq!(
+        recorded_state_edits(&dir, name),
+        vec![(
+            "Domain upstream (chords)".to_string(),
+            format!("{before}"),
+            format!("{}", before + 3.0)
+        )],
+        "one entry for the whole drag"
+    );
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name)
+            .geometry
+            .domain
+            .upstream_chords,
+        before + 3.0
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #49 review — the fallback: a mouse held down with no further edit for 5 seconds writes
+/// the queued entry and the saved state (so an interaction that never ends loses nothing).
+#[test]
+fn test_issue_49_an_interaction_that_never_ends_is_written_after_the_fallback() {
+    let dir = unique_dir("issue49-fallback");
+    let name = "Fallback Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let before = app.geometry.domain.upstream_chords;
+    let away = egui::pos2(1200.0, 880.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(away)]);
+    frame(&ctx, &mut app, vec![pointer(away, true)]);
+    app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = before + 1.0);
+    app.clock_offset += Duration::from_secs(4);
+    frame(&ctx, &mut app, vec![]);
+    assert!(recorded_state_edits(&dir, name).is_empty(), "not yet");
+    app.clock_offset += Duration::from_secs(2);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(recorded_state_edits(&dir, name).len(), 1);
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name)
+            .geometry
+            .domain
+            .upstream_chords,
+        before + 1.0
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #49 review — Given a core count typed slowly in the S-04 field (3, then, 3 s later, 30),
+/// Then the history has nothing while the field has focus, And one entry, "Core count" 1 → 30,
+/// the moment it loses focus.
+#[test]
+fn test_issue_49_a_slowly_typed_value_is_one_entry_written_on_focus_loss() {
+    let (dir, name, _case_dir, mut app, ctx) = s04_app("issue49-typed");
+    app.interaction_active = false;
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    let field = ctx
+        .read_response(run_core_count_field_id())
+        .expect("the core count field")
+        .rect;
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(field.center())],
+    );
+    frame(&ctx, &mut app, vec![pointer(field.center(), true)]);
+    frame(&ctx, &mut app, vec![pointer(field.center(), false)]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::A, egui::Modifiers::COMMAND)],
+    );
+    frame(&ctx, &mut app, vec![egui::Event::Text("3".to_string())]);
+    app.clock_offset += Duration::from_secs(3);
+    frame(&ctx, &mut app, vec![egui::Event::Text("0".to_string())]);
+    app.clock_offset += Duration::from_secs(1);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.run_monitoring.cores.value, Some(30));
+    assert!(app.interaction_active, "the field has focus");
+    assert!(recorded_state_edits(&dir, name).is_empty(), "still typing");
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name).run.num_cores,
+        Some(1),
+        "the saved project agrees with its history"
+    );
+
+    // Focus moves away: a click on empty window area.
+    let away = egui::pos2(1200.0, 880.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(away)]);
+    frame(&ctx, &mut app, vec![pointer(away, true)]);
+    frame(&ctx, &mut app, vec![pointer(away, false)]);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        recorded_state_edits(&dir, name),
+        vec![("Core count".to_string(), "1".to_string(), "30".to_string())]
+    );
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name).run.num_cores,
+        Some(30)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #49 review (UX Baseline "Keyboard & focus") — Given the change history holds an entry
+/// that cannot be suppressed (a geometry edit), When History & Trust is shown, Then its row says
+/// "Not suppressible yet" and offers no Suppress button, And what that means is written out
+/// on screen (not only in a hover tip).
+#[test]
+fn test_issue_49_the_dash_is_explained_on_screen() {
+    let dir = unique_dir("issue49-legend");
+    let name = "Legend Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords += 1.0);
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &[
+            "1 changes recorded",
+            crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND,
+        ],
+    );
+    assert!(painted(
+        &output,
+        crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND
+    ));
+    // The row itself says so in words, and offers no Suppress action that would do nothing.
+    let row = row_rect(&output, 1).expect("row #1");
+    let cells = row_texts(&output, row);
+    assert_eq!(cells[1], "Domain upstream (chords)", "{cells:?}");
+    assert_eq!(
+        cells[4],
+        crate::screens::history_trust::NOT_SUPPRESSIBLE_YET,
+        "{cells:?}"
+    );
+    assert!(
+        !painted(&output, SUPPRESS_BUTTON),
+        "no Suppress button for an entry that cannot be suppressed"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Issue #125 (#131 re-review) — Given a focus request for an S-01 field is pending while a
