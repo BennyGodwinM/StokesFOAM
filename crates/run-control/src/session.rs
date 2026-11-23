@@ -743,11 +743,20 @@ impl RunSession {
         let solver = installation.version.solver_command();
         // Defense in depth (shared with `meshing::runner` via `wsl2_bridge`): a case path
         // carrying shell metacharacters is refused before anything starts.
-        let raw = case_dir.to_string_lossy();
+        let raw = case_dir.to_string_lossy(); // path-ok: a character check; the message names no path
         if wsl2_bridge::contains_shell_metacharacters(&raw) {
+            // Issue #151: name the one folder to rename, never the whole path.
+            let folder = case_dir
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .find(|part| wsl2_bridge::contains_shell_metacharacters(part))
+                .unwrap_or_else(|| "the case folder".to_string());
             return Err(BackendError::ProcessError(format!(
-                "case path '{raw}' contains characters that are not safe to pass to the WSL2 \
-                 distribution; rename the project folder and try again."
+                "the folder '{folder}' in the case's path contains characters that are not safe \
+                 to pass to the WSL2 distribution; rename it and try again."
             )));
         }
         // The solver runs inside WSL2, which sees the case at its `/mnt/<drive>/...` path.

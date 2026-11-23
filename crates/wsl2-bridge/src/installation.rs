@@ -479,7 +479,7 @@ pub struct NotInWsl;
 /// (`< > : " | ? *` and `\`) as U+F000 + the character; they are mapped back, so the path is
 /// exactly the Linux one. Any other folder is refused.
 pub fn wsl_unc_to_distro_path(folder: &std::path::Path) -> Result<(String, String), NotInWsl> {
-    let raw = folder.to_string_lossy().replace('/', "\\");
+    let raw = folder.to_string_lossy().replace('/', "\\"); // path-ok: parsed here, never shown
     let rest = if let Some(r) = raw.strip_prefix(r"\\?\UNC\") {
         r.to_string()
     } else if let Some(r) = raw.strip_prefix(r"\\") {

@@ -542,6 +542,7 @@ fn prepare_study_files(
     cancelled: &AtomicBool,
 ) -> io::Result<[PathBuf; 3]> {
     check(cancelled)?;
+    // path-ok: a character check on the text; the message names no path
     if contains_shell_metacharacters(&study_dir.to_string_lossy()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
