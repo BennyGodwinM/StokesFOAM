@@ -162,9 +162,10 @@ pub fn named_patches_check(case_dir: &Path, named: &[String]) -> Option<QualityC
 /// takes the names from here for the same "Named patches" check the Mesh Workspace applies.
 ///
 /// A case the app did not write (its `blockMeshDict` lacks `SI_LENGTHS_MARKER`, e.g. a prepared
-/// motorBike-style case with its own `.obj`), or one with no `geometry.stl`, has no patches named
-/// on S-01: the result is empty and no Named patches check applies, as in the GUI with nothing
-/// named. Only a `geometry.stl` that exists and cannot be read is an error.
+/// motorBike-style case with its own `.obj`) has no patches named on S-01: the result is empty
+/// and no Named patches check applies, as in the GUI with nothing named. A case the app did
+/// write always has `geometry.stl`; if it is missing or unreadable that is an error, never "no
+/// names" (no silent fallback).
 pub fn named_patches_in_case(case_dir: &Path) -> Result<Vec<String>, String> {
     let block_mesh_dict = case_dir.join("system/blockMeshDict");
     let app_written = std::fs::read_to_string(&block_mesh_dict)
@@ -173,11 +174,12 @@ pub fn named_patches_in_case(case_dir: &Path) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     let path = case_dir.join("constant/triSurface/geometry.stl");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("could not read {} ({e})", path.display())),
-    };
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "could not read {} ({e}), which every case the app writes has",
+            path.display()
+        )
+    })?;
     let mut names = Vec::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -218,9 +220,11 @@ mod tests {
             named_patches_in_case(&dir).unwrap(),
             vec!["wing".to_string(), "tail".to_string()]
         );
-        // An app-written case whose geometry.stl is gone: nothing named, no error.
+        // PR #86 re-review: an app-written case (SI marker) whose geometry.stl is gone is an
+        // error naming the file, never "nothing named".
         std::fs::remove_file(dir.join("constant/triSurface/geometry.stl")).unwrap();
-        assert_eq!(named_patches_in_case(&dir).unwrap(), Vec::<String>::new());
+        let why = named_patches_in_case(&dir).unwrap_err();
+        assert!(why.contains("geometry.stl"), "{why}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

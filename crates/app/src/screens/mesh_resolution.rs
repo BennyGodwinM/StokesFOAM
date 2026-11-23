@@ -208,17 +208,16 @@ struct GeometryContext {
 }
 
 /// A per-frame check of whether the geometry changed, costing O(patches) rather than a pass
-/// over every triangle: the mesh's address and sizes, and each patch's name and face count.
-/// (A replaced mesh has a new address; an edit changes a size or a patch.) The surface regions
-/// follow from it — the named patches with faces, plus the unnamed region when the patches
-/// hold fewer faces than the mesh.
-type GeometryProbe = (usize, usize, usize, Vec<(String, usize)>);
+/// over every triangle: the Geometry Workspace's `mesh_revision` (bumped on every import,
+/// repair, wrap, project load, recovery, and undo/redo, so a replacement mesh with the same
+/// counts still has a new revision), and each patch's name and face count (patch edits do not
+/// bump the revision). The surface regions follow from these — the named patches with faces,
+/// plus the unnamed region when the patches hold fewer faces than the mesh.
+type GeometryProbe = (u64, Vec<(String, usize)>);
 
-fn geometry_probe(mesh: &TriangleMesh, patches: &PatchSet) -> GeometryProbe {
+fn geometry_probe(mesh_revision: u64, patches: &PatchSet) -> GeometryProbe {
     (
-        mesh as *const TriangleMesh as usize,
-        mesh.vertices.len(),
-        mesh.triangles.len(),
+        mesh_revision,
         patches
             .patches
             .iter()
@@ -309,6 +308,9 @@ impl ResolutionPanel {
     /// derived are re-derived (base cell size from the geometry; levels from the geometry and the
     /// current base cell size), rows follow the surface regions, and each S-01 box has a level
     /// field. A value the user set is never changed.
+    ///
+    /// This always reads the whole geometry (the bounding box and the surface regions); the
+    /// per-frame caller uses `sync_cached` with the Geometry Workspace's mesh revision.
     pub fn sync(
         &mut self,
         mesh: &TriangleMesh,
@@ -316,13 +318,45 @@ impl ResolutionPanel {
         patches: &PatchSet,
         boxes: &[RefinementBox],
     ) {
-        let probe = geometry_probe(mesh, patches);
-        let (bbox, regions) = match &self.geometry_cache {
-            Some((cached, bbox, regions)) if *cached == probe => (*bbox, regions.clone()),
-            _ => {
+        self.sync_inner(mesh, None, domain, patches, boxes);
+    }
+
+    /// `sync` for every frame (50 ms frame budget): the pass over the triangles runs only when
+    /// `mesh_revision` (`GeometryWorkspace::mesh_revision`) or a patch changed since the last
+    /// call.
+    pub fn sync_cached(
+        &mut self,
+        mesh: &TriangleMesh,
+        mesh_revision: u64,
+        domain: &DomainBox,
+        patches: &PatchSet,
+        boxes: &[RefinementBox],
+    ) {
+        self.sync_inner(mesh, Some(mesh_revision), domain, patches, boxes);
+    }
+
+    fn sync_inner(
+        &mut self,
+        mesh: &TriangleMesh,
+        mesh_revision: Option<u64>,
+        domain: &DomainBox,
+        patches: &PatchSet,
+        boxes: &[RefinementBox],
+    ) {
+        let probe = mesh_revision.map(|r| geometry_probe(r, patches));
+        let cached = match (&probe, &self.geometry_cache) {
+            (Some(probe), Some((at, bbox, regions))) if at == probe => {
+                Some((*bbox, regions.clone()))
+            }
+            _ => None,
+        };
+        let (bbox, regions) = match cached {
+            Some(hit) => hit,
+            None => {
                 let bbox = mesh.bounding_box();
                 let regions = surface_regions(mesh, patches);
-                self.geometry_cache = Some((probe, bbox, regions.clone()));
+                // A full read with no revision cannot vouch for later frames: drop the cache.
+                self.geometry_cache = probe.map(|p| (p, bbox, regions.clone()));
                 (bbox, regions)
             }
         };
@@ -1048,6 +1082,39 @@ pub(crate) mod tests {
         panel.base_derived = false;
         let [x, y, z] = panel.achieved_cell_size().unwrap();
         assert_eq!(format!("{x:.1} {y:.1} {z:.1}"), "250.0 248.1 249.4");
+    }
+
+    /// PR #86 re-review: a re-imported mesh with the same vertex/triangle counts and patches but
+    /// different coordinates (here the wing box scaled ×2) has a new `mesh_revision`, so the
+    /// per-frame `sync_cached` re-reads it: the bounding box, the derived base, and the achieved
+    /// sizes follow the new geometry.
+    #[test]
+    fn test_tor_02_ucwakpo_same_counts_new_revision_recomputes_geometry() {
+        let (mesh, patches, domain) = wing_box();
+        let mut panel = ResolutionPanel::default();
+        panel.sync_cached(&mesh, 1, &domain, &patches, &[]);
+        assert_eq!(panel.base, "500");
+        let before = panel.achieved_cell_size().unwrap();
+
+        let mut scaled = mesh.clone();
+        for v in &mut scaled.vertices {
+            for c in v.iter_mut() {
+                *c *= 2.0;
+            }
+        }
+        assert_eq!(scaled.vertices.len(), mesh.vertices.len());
+        assert_eq!(scaled.triangles.len(), mesh.triangles.len());
+        panel.sync_cached(&scaled, 2, &domain, &patches, &[]);
+        assert_eq!(panel.base, "1000");
+        let after = panel.achieved_cell_size().unwrap();
+        assert_ne!(before, after);
+        let (domain_min, domain_max) = panel.domain().unwrap();
+        let (want_min, want_max) = domain_bounds(&scaled, &domain);
+        assert_eq!((domain_min, domain_max), (want_min, want_max));
+
+        // The plain `sync` (used by Mesh) always reads the geometry, whatever the cache holds.
+        panel.sync(&mesh, &domain, &patches, &[]);
+        assert_eq!(panel.base, "500");
     }
 
     /// A user-set value survives a re-sync; a derived one follows the geometry and base.

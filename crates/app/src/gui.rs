@@ -1617,8 +1617,9 @@ impl StokesFoamApp {
         // before this, the unit reached the Mesh Workspace only when a run started).
         self.mesh.length_unit = self.geometry.length_units().map(Into::into);
         if let Some(mesh) = &self.geometry.imported_mesh {
-            self.mesh.resolution.sync(
+            self.mesh.resolution.sync_cached(
                 mesh,
+                self.geometry.mesh_revision,
                 &self.geometry.domain,
                 &self.geometry.patches,
                 &self.geometry.refinement_boxes,
