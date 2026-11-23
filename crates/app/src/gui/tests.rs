@@ -10336,3 +10336,122 @@ fn test_issue_149_a_project_open_in_another_window_is_not_opened() {
     drop(relaunched);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #149 (#128 review) — Given an edit whose change-history entry cannot be written, Then the
+/// project file is not saved ahead of it: history first, and the save waits. The edit stays in
+/// memory (and queued), a banner says why, and as soon as the history can be written — on the
+/// next frame's retry, on the next edit, or at exit — the entry goes to the log and then the
+/// project is saved with the edit.
+#[test]
+fn test_issue_149_a_failed_history_write_holds_the_project_save() {
+    let dir = unique_dir("history-first");
+    let name = "History First";
+    let file = project_file_path(&dir, name);
+    let log = change_history::history_path(&dir, name);
+    let saved_chords = || -> f64 {
+        let (state, _) = project_store::autosave::load_stamped::<ProjectState>(&file).unwrap();
+        state.geometry.domain.downstream_chords
+    };
+    let logged_chords = || -> Vec<String> {
+        change_history::ChangeLog::load(&dir, name)
+            .map(|l| {
+                l.entries()
+                    .iter()
+                    .filter(|e| e.field.as_deref() == Some("Domain downstream (chords)"))
+                    .filter_map(|e| e.new_value.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.writer.flush();
+    assert_eq!(saved_chords(), 20.0);
+    let ctx = egui::Context::default();
+
+    // 1. The history file is unwritable (a folder stands where it would be): the edit is made.
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 41.0);
+    app.writer.flush();
+    assert_eq!(
+        saved_chords(),
+        20.0,
+        "the project is not saved ahead of its history"
+    );
+    assert!(app.deferred_save.is_some(), "the save waits");
+    assert!(
+        !app.pending_state_edits.is_empty(),
+        "the entry stays queued"
+    );
+    assert_eq!(
+        app.geometry.domain.downstream_chords, 41.0,
+        "the edit is kept in memory"
+    );
+    // The next frame's retry fails too, and says so.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    app.writer.flush();
+    assert_eq!(saved_chords(), 20.0);
+    let banner = app.project_banner.clone().expect("a named banner");
+    assert!(
+        banner
+            .problem
+            .contains("The change history could not be saved")
+            && banner
+                .problem
+                .contains("so the project is not saved either"),
+        "{}",
+        banner.problem
+    );
+
+    // 2. The problem goes away and the user edits again: history first, then the project.
+    std::fs::remove_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 42.0);
+    app.writer.flush();
+    assert_eq!(
+        logged_chords(),
+        vec!["42".to_string()],
+        "one merged entry, 20 → 42"
+    );
+    assert_eq!(
+        saved_chords(),
+        42.0,
+        "then the project, with the latest edit"
+    );
+    assert!(app.deferred_save.is_none() && app.pending_state_edits.is_empty());
+
+    // 3. A failure that is fixed before the retry frame: the retry writes both.
+    let _ = std::fs::remove_file(&log);
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 43.0);
+    app.writer.flush();
+    assert_eq!(saved_chords(), 42.0);
+    std::fs::remove_dir_all(&log).unwrap();
+    // The failed write set the retry for the next frame.
+    frame(&ctx, &mut app, vec![]);
+    app.writer.flush();
+    assert_eq!(
+        saved_chords(),
+        43.0,
+        "the retry saved the project after its history"
+    );
+    assert!(
+        std::fs::read_to_string(&log).unwrap().contains("\"43\""),
+        "and its entry is in the log"
+    );
+
+    // 4. At exit, a held save is tried once more.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 44.0);
+    std::fs::remove_dir_all(&log).unwrap();
+    eframe::App::on_exit(&mut app, None);
+    assert_eq!(
+        saved_chords(),
+        44.0,
+        "the exit wrote the history, then the project"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

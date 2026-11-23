@@ -953,9 +953,14 @@ impl StokesFoamApp {
         } else {
             self.deferred_save = None;
             self.last_state_edit_at = None;
-            // A failed write is reported by the next frame's flush, not mid-edit.
-            self.append_pending_state_history(false);
-            self.save_project_file(after);
+            // A failed write is reported by the next frame's flush, not mid-edit. Issue #149:
+            // history first, and the save only once it is written — the saved project is never
+            // ahead of its change history. A failed write holds the save for the retry.
+            if self.append_pending_state_history(false) {
+                self.save_project_file(after);
+            } else {
+                self.deferred_save = Some(after);
+            }
         }
     }
 
@@ -1251,45 +1256,55 @@ impl StokesFoamApp {
     /// action, and the edits are written ahead of the next ones.
     fn flush_state_history(&mut self) {
         self.last_state_edit_at = None;
-        self.append_pending_state_history(true);
+        let written = self.append_pending_state_history(true);
         // The state whose save waited for these entries goes to disk right after them, so a
-        // crash never leaves the saved project ahead of its change history.
-        if let Some(state) = self.deferred_save.take() {
-            self.save_project_file(state);
+        // crash never leaves the saved project ahead of its change history. Issue #149: if they
+        // could not be written, the save keeps waiting — for the next flush (the next edit, or
+        // the exit) — rather than going ahead of them.
+        if written {
+            if let Some(state) = self.deferred_save.take() {
+                self.save_project_file(state);
+            }
         }
     }
 
     /// Appends the queued state edits to the change history file (see `flush_state_history`).
     /// A failed write keeps the entries queued; `report` shows the banner now, otherwise the
-    /// next frame's flush retries and shows it.
-    fn append_pending_state_history(&mut self, report: bool) {
+    /// next frame's flush retries and shows it. Returns whether nothing is left waiting — the
+    /// edits were written (or there were none).
+    fn append_pending_state_history(&mut self, report: bool) -> bool {
         if self.pending_state_edits.is_empty() {
-            return;
+            return true;
         }
         let entries = self.pending_state_edits.take();
         let (Some(dir), Some(name)) = (
             self.open_project_dir.clone(),
             self.open_project_name.clone(),
         ) else {
-            return;
+            return true;
         };
         match change_history::append_entries(&dir, &name, &entries) {
             Ok(()) => {
                 tracing::info!("change history: {} edit(s) recorded", entries.len());
+                true
             }
             Err(e) => {
                 tracing::error!("change history: edits could not be recorded: {e}");
                 if report {
                     self.project_banner = Some(ErrorBanner::new(
-                        format!("The change history could not be saved ({e})."),
+                        format!(
+                            "The change history could not be saved ({e}), so the project is not \
+                             saved either: its file never gets ahead of its history."
+                        ),
                         "Check the project folder is writable and the disk is not full; the edits \
-                         will be saved with your next change.",
+                         and the project will be saved with your next change.",
                         "Dismiss",
                     ));
                 } else {
                     self.last_state_edit_at = Some(self.now());
                 }
                 self.pending_state_edits.requeue(entries);
+                false
             }
         }
     }
