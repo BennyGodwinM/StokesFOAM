@@ -123,6 +123,70 @@ impl ChangeEntry {
     }
 }
 
+/// The kind of the entry `note_unsaved_edits` appends (issue #149). Like the meta kinds it
+/// records something about the log itself: never replayed, never suppressible.
+pub const RECOVERY_NOTE_KIND: &str = "recovery_note";
+
+/// Issue #149 (#128 review): a history entry is written *before* the project file that holds its
+/// edit is saved, so a crash between the two leaves the log one edit ahead of the project it
+/// belongs to. When a project is opened or recovered, `saved_at_unix_ns` is when the project it
+/// got was saved: every entry of `kind` recorded in a later second than that — and after the last
+/// recovery note, so one crash is noted once — was never saved, and one `RECOVERY_NOTE_KIND`
+/// entry saying so, with what each edit was, is appended. Earlier entries are left as they are
+/// (suppressions refer to entries by their position, so none is ever removed). Entries made in
+/// the very second of the save are taken as saved. Returns how many unsaved entries were noted.
+pub fn note_unsaved_edits(
+    project_dir: &Path,
+    project_name: &str,
+    saved_at_unix_ns: u64,
+    kind: &str,
+) -> io::Result<usize> {
+    let log = ChangeLog::load(project_dir, project_name)?;
+    let saved_second = rfc3339_from_system_time(
+        std::time::UNIX_EPOCH + std::time::Duration::from_nanos(saved_at_unix_ns),
+    );
+    let since_last_note = log
+        .entries()
+        .iter()
+        .rposition(|e| e.kind == RECOVERY_NOTE_KIND)
+        .map_or(0, |at| at + 1);
+    let unsaved: Vec<&ChangeEntry> = log.entries()[since_last_note..]
+        .iter()
+        .filter(|e| e.kind == kind && e.timestamp.as_str() > saved_second.as_str())
+        .collect();
+    if unsaved.is_empty() {
+        return Ok(0);
+    }
+    const LISTED: usize = 5;
+    let mut listed: Vec<String> = unsaved
+        .iter()
+        .take(LISTED)
+        .map(|e| e.description.clone())
+        .collect();
+    if unsaved.len() > LISTED {
+        listed.push(format!("and {} more", unsaved.len() - LISTED));
+    }
+    let note = ChangeEntry {
+        timestamp: now_rfc3339(),
+        kind: RECOVERY_NOTE_KIND.to_string(),
+        description: format!(
+            "{} recorded after the project was last saved ({saved_second}) {} not in the project \
+             as it was opened, because it stopped before saving {}: {}",
+            count_text(unsaved.len(), "edit", "edits"),
+            if unsaved.len() == 1 { "is" } else { "are" },
+            if unsaved.len() == 1 { "it" } else { "them" },
+            listed.join("; ")
+        ),
+        ..ChangeEntry::default()
+    };
+    append_entries(project_dir, project_name, &[note])?;
+    Ok(unsaved.len())
+}
+
+fn count_text(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// An RFC 3339 (UTC) timestamp. Hand-rolled (no new dependency for one timestamp): converts
 /// seconds since the Unix epoch to a proleptic-Gregorian year/month/day via the standard
 /// civil-from-days algorithm (Howard Hinnant's `chrono`-style `civil_from_days`), which is
@@ -525,6 +589,189 @@ mod tests {
         let ts = now_rfc3339();
         assert_eq!(ts.len(), "2024-01-01T00:00:00Z".len());
         assert!(ts.ends_with('Z'));
+    }
+
+    fn timed(kind: &str, field: &str, new: &str, timestamp: &str) -> ChangeEntry {
+        ChangeEntry {
+            timestamp: timestamp.to_string(),
+            kind: kind.to_string(),
+            description: format!("{field}: → {new}"),
+            field: Some(field.to_string()),
+            new_value: Some(new.to_string()),
+            ..ChangeEntry::default()
+        }
+    }
+
+    /// The project's save stamp, as nanoseconds since the epoch, for `2026-11-23T10:00:30Z`.
+    fn stamp_10_00_30() -> u64 {
+        1_795_428_030_000_000_000
+    }
+
+    /// Issue #149 (#128 review): a crash between the history append and the project save leaves
+    /// the log ahead of the project. Opening it notes exactly the entries of the project-edit
+    /// kind recorded after the save — one recovery note, listing them — and leaves every other
+    /// entry alone (suppressions refer to entries by position, so none is removed). A repeat open
+    /// of the same state notes nothing again; a later crash is noted again.
+    #[test]
+    fn test_issue_149_note_unsaved_edits_marks_what_the_project_never_got() {
+        assert_eq!(
+            rfc3339_from_system_time(
+                std::time::UNIX_EPOCH + std::time::Duration::from_nanos(stamp_10_00_30())
+            ),
+            "2026-11-23T10:00:30Z"
+        );
+        let dir = unique_dir("note-unsaved");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Crash Study";
+        append_entries(
+            &dir,
+            name,
+            &[
+                timed(
+                    "project_edit",
+                    "Domain upstream (chords)",
+                    "5",
+                    "2026-11-23T10:00:10Z",
+                ),
+                // Same second as the save: taken as saved.
+                timed("project_edit", "Core count", "4", "2026-11-23T10:00:30Z"),
+                // After the save, but a Case Setup edit: its history is written after its save.
+                timed(
+                    FIELD_EDIT_KIND,
+                    "Inlet velocity (m/s)",
+                    "9",
+                    "2026-11-23T10:00:41Z",
+                ),
+                // The crash: written to the log, never saved.
+                timed(
+                    "project_edit",
+                    "Domain downstream (chords)",
+                    "30",
+                    "2026-11-23T10:00:40Z",
+                ),
+                timed(
+                    "project_edit",
+                    "Material point",
+                    "(1, 0, 0)",
+                    "2026-11-23T10:00:44Z",
+                ),
+            ],
+        )
+        .unwrap();
+        let before = ChangeLog::load(&dir, name).unwrap();
+
+        assert_eq!(
+            note_unsaved_edits(&dir, name, stamp_10_00_30(), "project_edit").unwrap(),
+            2
+        );
+        let log = ChangeLog::load(&dir, name).unwrap();
+        assert_eq!(log.entries().len(), before.entries().len() + 1);
+        assert_eq!(&log.entries()[..before.entries().len()], before.entries());
+        let note = log.entries().last().unwrap();
+        assert_eq!(note.kind, RECOVERY_NOTE_KIND);
+        assert!(!note.is_suppressible());
+        assert!(
+            note.description.starts_with("2 edits recorded after the project was last saved (2026-11-23T10:00:30Z) are not in the project"),
+            "{}",
+            note.description
+        );
+        assert!(note.description.contains("Domain downstream (chords)"));
+        assert!(note.description.contains("Material point"));
+        assert!(
+            !note.description.contains("Core count"),
+            "saved in its own second"
+        );
+
+        // The same state opened again: nothing new to note.
+        assert_eq!(
+            note_unsaved_edits(&dir, name, stamp_10_00_30(), "project_edit").unwrap(),
+            0
+        );
+        assert_eq!(
+            ChangeLog::load(&dir, name).unwrap().entries().len(),
+            log.entries().len()
+        );
+
+        // Another crash, later: noted once more, and only its own entry.
+        append_entries(
+            &dir,
+            name,
+            &[timed(
+                "project_edit",
+                "Core count",
+                "8",
+                "2026-11-23T10:05:00Z",
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            note_unsaved_edits(
+                &dir,
+                name,
+                stamp_10_00_30() + 60_000_000_000,
+                "project_edit"
+            )
+            .unwrap(),
+            1
+        );
+        let last = ChangeLog::load(&dir, name).unwrap();
+        assert!(last
+            .entries()
+            .last()
+            .unwrap()
+            .description
+            .starts_with("1 edit recorded"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149: nothing to note for a project with no history, an all-saved one, or more than
+    /// the list shows (the note names five and counts the rest).
+    #[test]
+    fn test_issue_149_note_unsaved_edits_edge_cases() {
+        let dir = unique_dir("note-edges");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            note_unsaved_edits(&dir, "None", 1, "project_edit").unwrap(),
+            0
+        );
+        assert!(
+            !history_path(&dir, "None").exists(),
+            "no log is made for nothing"
+        );
+        append_entries(
+            &dir,
+            "Saved",
+            &[timed(
+                "project_edit",
+                "Core count",
+                "4",
+                "2026-11-23T09:00:00Z",
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            note_unsaved_edits(&dir, "Saved", stamp_10_00_30(), "project_edit").unwrap(),
+            0
+        );
+        let many: Vec<ChangeEntry> = (0..8)
+            .map(|i| {
+                timed(
+                    "project_edit",
+                    &format!("Field {i}"),
+                    "1",
+                    "2026-11-23T11:00:00Z",
+                )
+            })
+            .collect();
+        append_entries(&dir, "Many", &many).unwrap();
+        assert_eq!(
+            note_unsaved_edits(&dir, "Many", stamp_10_00_30(), "project_edit").unwrap(),
+            8
+        );
+        let note = ChangeLog::load(&dir, "Many").unwrap();
+        let note = note.entries().last().unwrap();
+        assert!(note.description.contains("8 edits") && note.description.ends_with("and 3 more"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn unique_dir(label: &str) -> std::path::PathBuf {

@@ -10455,3 +10455,91 @@ fn test_issue_149_a_failed_history_write_holds_the_project_save() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #149 (#128 review) — Given the app stopped between writing an edit's change-history
+/// entry and saving the project (the log is one edit ahead of the project), When the project is
+/// opened — or recovered after the crash — Then one recovery note in the log says that edit is not
+/// in the project, naming it; the entries before it are untouched; opening the same project
+/// again does not note it twice.
+#[test]
+fn test_issue_149_a_history_entry_the_project_never_got_is_noted() {
+    let ahead = |dir: &std::path::Path, name: &str, new: &str| {
+        // An entry stamped a minute after the project's save: the history append that a crash
+        // then kept the project save from following.
+        let later = change_history::rfc3339_from_system_time(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+        );
+        let entry = change_history::ChangeEntry {
+            timestamp: later,
+            kind: crate::state_history::PROJECT_EDIT_KIND.to_string(),
+            description: format!("Domain downstream (chords): 20 → {new}"),
+            field: Some("Domain downstream (chords)".to_string()),
+            old_value: Some("20".to_string()),
+            new_value: Some(new.to_string()),
+            ..change_history::ChangeEntry::default()
+        };
+        change_history::append_entries(dir, name, &[entry]).unwrap();
+    };
+    let notes = |dir: &std::path::Path, name: &str| -> Vec<String> {
+        change_history::ChangeLog::load(dir, name)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|e| e.kind == change_history::RECOVERY_NOTE_KIND)
+            .map(|e| e.description.clone())
+            .collect()
+    };
+
+    // 1. Open: a clean copy of the project, and a log that is one edit ahead.
+    let dir = unique_dir("history-ahead-open");
+    let name = "Ahead Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 25.0);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let entries_before = change_history::ChangeLog::load(&dir, name)
+        .unwrap()
+        .entries()
+        .len();
+    ahead(&dir, name, "99");
+    assert!(notes(&dir, name).is_empty());
+    let mut app = test_app();
+    app.open_project_file(&project_file_path(&dir, name));
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    let found = notes(&dir, name);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("1 edit recorded after the project was last saved")
+            && found[0].contains("Domain downstream (chords)"),
+        "{}",
+        found[0]
+    );
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(
+        log.entries().len(),
+        entries_before + 2,
+        "the entry and the note, nothing else"
+    );
+    // Opened again: the same state, noted once.
+    app.open_project_file(&project_file_path(&dir, name));
+    assert_eq!(notes(&dir, name).len(), 1);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    // 2. Recover: the crash, then "Recover".
+    let dir = unique_dir("history-ahead-recover");
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    ahead(&dir, name, "77");
+    let (app, _ctx, _) = relaunch_and_click_recover(persisted);
+    assert!(app.recovery_banner.is_none(), "{:?}", app.recovery_banner);
+    let found = notes(&dir, name);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("Domain downstream (chords)"),
+        "{}",
+        found[0]
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

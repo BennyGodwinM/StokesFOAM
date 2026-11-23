@@ -1371,6 +1371,25 @@ impl StokesFoamApp {
         Ok(())
     }
 
+    /// Issue #149: a project was opened or recovered from a copy saved at `saved_at_unix_ns`; the
+    /// change history may hold edits made after it (the history of an edit is written before the
+    /// project is, so a crash in between leaves the log ahead). One recovery note in the log marks
+    /// them, so they are not mistaken for part of the project.
+    fn note_unsaved_history(&self, dir: &Path, name: &str, saved_at_unix_ns: u64) {
+        match change_history::note_unsaved_edits(
+            dir,
+            name,
+            saved_at_unix_ns,
+            crate::state_history::PROJECT_EDIT_KIND,
+        ) {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(
+                "change history: {n} edit(s) recorded after the last save are noted as not in the project"
+            ),
+            Err(e) => tracing::error!("change history: unsaved edits could not be noted: {e}"),
+        }
+    }
+
     /// Issue #98: clears S-02/S-04 refusals once a usable installation is chosen and no
     /// detection is running (see the call in `ui_frame`). If Settings > OpenFOAM is open, its
     /// "Open Settings" invoker is about to disappear, so focus goes to the restored Mesh/Run
@@ -1495,8 +1514,8 @@ impl StokesFoamApp {
                 "Dismiss",
             ));
         }
-        let state = match project_store::autosave::load_stamped::<ProjectState>(&path) {
-            Ok((state, _)) => state,
+        let (state, saved_at) = match project_store::autosave::load_stamped::<ProjectState>(&path) {
+            Ok(found) => found,
             Err(e) => {
                 tracing::error!("project file could not be read: {e}");
                 return Err(ErrorBanner::new(
@@ -1546,6 +1565,8 @@ impl StokesFoamApp {
         self.open_project(dir.to_path_buf(), name.to_string());
         self.undo = project_store::undo::UndoStack::new();
         self.resync_snapshot();
+        // Issue #149: edits the history got but the project never did (a crash between the two).
+        self.note_unsaved_history(dir, name, saved_at);
         tracing::info!("project opened");
         Ok(())
     }
@@ -2867,6 +2888,7 @@ impl StokesFoamApp {
             RecoverChoice::Recovered => {
                 let outcome =
                     project_store::autosave::recover::<ProjectState>(&dir, &name, &project_path);
+                let recovered_at = outcome.recovered_at_unix_ns;
                 let mut unrecoverable = outcome.unrecoverable;
                 // A recovered save is still untrusted disk content (damaged, or hand-edited) —
                 // validated the same way a loaded project file is, before `apply` indexes it.
@@ -2885,6 +2907,10 @@ impl StokesFoamApp {
                         tracing::info!("project recovered");
                         self.apply_state(&state);
                         self.case_setup.rebaseline_history();
+                        // Issue #149: edits the history got but the recovered copy never did.
+                        if let Some(saved_at) = recovered_at {
+                            self.note_unsaved_history(&dir, &name, saved_at);
+                        }
                         self.open_project(dir, name);
                         self.undo = project_store::undo::UndoStack::new();
                         self.resync_snapshot();
