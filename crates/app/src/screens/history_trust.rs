@@ -364,10 +364,13 @@ impl HistoryTrust {
                     ui.label(shown_time(&entry.timestamp))
                         .on_hover_text(format!("{} (UTC)", entry.timestamp));
                     if !entry.is_suppressible() {
-                        // A mesh-quality override or a suppression/restoration record: there
-                        // is no field value to leave out of the replay.
-                        ui.label("—")
-                            .on_hover_text("Only field edits can be suppressed.");
+                        // A mesh run, an override, a geometry or mesh-setting edit (issue #49),
+                        // or a suppression/restoration record: the replay rebuilds Case Setup
+                        // values only, so there is nothing of this entry to leave out of it.
+                        ui.label("—").on_hover_text(
+                            "Only Case Setup values can be suppressed: the case is rebuilt from \
+                             them.",
+                        );
                     } else {
                         let suppressed = self.log.is_suppressed(id);
                         let response = ui

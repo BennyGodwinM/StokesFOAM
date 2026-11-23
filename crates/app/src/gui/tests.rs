@@ -1048,7 +1048,19 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     let before = app.full_project_state();
     assert!(before.state.case_setup.wizard.solver_family.is_some());
     assert!(before.state.geometry.imported_mesh.is_some());
-    assert_eq!(before.change_history.len(), 1);
+    // The override, after the edits that built the case (issue #49 records those too).
+    assert_eq!(
+        before
+            .change_history
+            .iter()
+            .filter(|e| e.kind == "mesh_quality_override")
+            .count(),
+        1
+    );
+    assert!(before
+        .change_history
+        .iter()
+        .any(|e| e.kind == crate::state_history::PROJECT_EDIT_KIND));
     assert_eq!(before.run_history.records.len(), 1);
 
     // When the user saves it and closes the application.
@@ -1087,7 +1099,18 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     assert!(app.project_banner.is_none());
     let mut expected = before;
     expected.state.geometry.domain.downstream_chords = 30.0;
-    assert_eq!(app.full_project_state(), expected);
+    let mut reopened = app.full_project_state();
+    // Issue #49: that edit is in the change history too, after everything before it.
+    let last = reopened.change_history.pop().expect("the downstream edit");
+    assert_eq!(
+        (
+            last.field.as_deref(),
+            last.old_value.as_deref(),
+            last.new_value.as_deref()
+        ),
+        (Some("Domain downstream (chords)"), Some("20"), Some("30"))
+    );
+    assert_eq!(reopened, expected);
     eframe::App::on_exit(&mut app, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -7142,4 +7165,127 @@ fn cube_with_one_hole_stl() -> String {
     let start = cube.find("facet normal").unwrap();
     let end = cube.find("endfacet\n").unwrap() + "endfacet\n".len();
     format!("{}{}", &cube[..start], &cube[end..])
+}
+
+/// Issue #49 / TOR-06-euXu5ZG — Given a project, When the user imports a geometry, names a
+/// patch, drags the domain's upstream distance (several frames, one edit), adds a refinement
+/// box, moves the material point, changes the core count, and undoes the last edit (Edit > Undo),
+/// Then the History & Trust table lists each of them, in order, with its field, old value, new
+/// value and time, And the change history file on disk holds exactly those entries.
+#[test]
+fn test_issue_49_geometry_mesh_and_core_count_edits_are_recorded_in_order() {
+    let dir = unique_dir("issue49-history");
+    let name = "Edits Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    app.mesh.cores.set(2);
+    app.sync_project_core_count();
+    app.resync_snapshot();
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    let ctx = egui::Context::default();
+    let settle = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+        app.clock_offset += Duration::from_secs(1);
+        frame(ctx, app, vec![]);
+    };
+
+    // The window's first frame (entering the first tab) has run before the user edits.
+    frame(&ctx, &mut app, vec![]);
+    let upstream_before = app.geometry.domain.upstream_chords;
+    app.with_undo_snapshot(|app| app.geometry.import_from_path(&stl));
+    app.with_undo_snapshot(|app| {
+        app.geometry.patches.name_patch(&[0, 1], "wing");
+    });
+    for upstream in [2.5, 3.0, 3.5, 4.0] {
+        app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = upstream);
+        frame(&ctx, &mut app, vec![]);
+    }
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| {
+        app.geometry
+            .refinement_boxes
+            .push(geometry::domain::RefinementBox {
+                center: [0.5, 0.5, 0.5],
+                half_extents: [1.0, 1.0, 1.0],
+            })
+    });
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.geometry.material_point = [-2.0, 0.5, 0.5]);
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.mesh.cores.set(3));
+    settle(&ctx, &mut app);
+    app.do_undo();
+    assert_eq!(
+        app.mesh.cores.value,
+        Some(2),
+        "Undo restored the core count"
+    );
+
+    let expected: Vec<(&str, String, String)> = vec![
+        (
+            "Geometry",
+            "—".into(),
+            "cube.stl · 12 triangles · 0 open-edge loops".into(),
+        ),
+        ("Patch 'wing'", "—".into(), "2 faces".into()),
+        (
+            "Domain upstream (chords)",
+            format!("{upstream_before}"),
+            "4".into(),
+        ),
+        (
+            "Refinement box 1",
+            "—".into(),
+            "centre (0.5, 0.5, 0.5), half-extents (1, 1, 1)".into(),
+        ),
+        (
+            "Material point",
+            "(0, 0, 0)".into(),
+            "(-2, 0.5, 0.5)".into(),
+        ),
+        ("Core count", "2".into(), "3".into()),
+        ("Core count", "3".into(), "2".into()),
+    ];
+    let on_disk = change_history::ChangeLog::load(&dir, name).unwrap();
+    let recorded: Vec<(String, String, String)> = on_disk
+        .entries()
+        .iter()
+        .map(|e| {
+            (
+                e.field.clone().unwrap_or_default(),
+                e.old_value.clone().unwrap_or_default(),
+                e.new_value.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let expected_owned: Vec<(String, String, String)> = expected
+        .iter()
+        .map(|(f, o, n)| (f.to_string(), o.clone(), n.clone()))
+        .collect();
+    assert_eq!(recorded, expected_owned);
+    let times: Vec<&str> = on_disk
+        .entries()
+        .iter()
+        .map(|e| e.timestamp.as_str())
+        .collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
+
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["7 changes recorded"]);
+    let mut last_y = f32::MIN;
+    for (index, (field, old, new)) in expected.iter().enumerate() {
+        let n = index as u64 + 1;
+        let row = row_rect(&output, n).unwrap_or_else(|| panic!("row #{n} not painted"));
+        assert!(row.center().y > last_y, "row #{n} is in order");
+        last_y = row.center().y;
+        let cells = row_texts(&output, row);
+        assert_eq!(cells[1], *field, "row #{n}: {cells:?}");
+        assert_eq!(cells[2], format!("{old} → {new}"), "row #{n}: {cells:?}");
+        assert_eq!(
+            cells[3],
+            shown_time(&on_disk.entries()[index].timestamp),
+            "row #{n}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

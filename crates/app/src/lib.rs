@@ -6,6 +6,7 @@ pub mod project_state;
 pub mod screens;
 pub mod single_instance;
 pub mod state_file;
+pub mod state_history;
 pub mod test_support;
 pub mod theme;
 pub mod viewport;

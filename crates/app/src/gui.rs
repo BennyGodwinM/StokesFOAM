@@ -380,6 +380,10 @@ struct StokesFoamApp {
     recovery_banner: Option<ErrorBanner>,
     /// A failed open/save/autosave/lock: the problem and the next action.
     project_banner: Option<ErrorBanner>,
+    /// Issue #49 / TOR-06-euXu5ZG: edits outside Case Setup not yet written to the change
+    /// history, and when the last one was made (they are written once edits pause).
+    pending_state_edits: crate::state_history::PendingEdits,
+    last_state_edit_at: Option<Instant>,
     _instance_guard: Option<single_instance::InstanceGuard>,
     native_menu: NativeMenu,
     native_menu_attached: bool,
@@ -623,6 +627,8 @@ impl StokesFoamApp {
             writer,
             recovery_banner: None,
             project_banner: None,
+            pending_state_edits: Default::default(),
+            last_state_edit_at: None,
             _instance_guard: instance_guard,
             native_menu: build_native_menu(),
             native_menu_attached: false,
@@ -830,12 +836,15 @@ impl StokesFoamApp {
     /// open project's own files hold them.
     #[cfg(test)]
     fn full_project_state(&self) -> crate::project_state::FullProjectState {
-        let change_history = match (&self.open_project_dir, &self.open_project_name) {
+        let mut change_history = match (&self.open_project_dir, &self.open_project_name) {
             (Some(dir), Some(name)) => change_history::ChangeLog::load(dir, name)
                 .map(|log| log.entries().to_vec())
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
+        // Issue #49: edits made but not yet written (they are written when edits pause, and
+        // on exit) are part of the project's history all the same.
+        change_history.extend(self.pending_state_edits.entries().iter().cloned());
         crate::project_state::FullProjectState {
             state: self.current_project_state(),
             change_history,
@@ -866,6 +875,8 @@ impl StokesFoamApp {
         let after = self.current_project_state();
         let before = std::mem::replace(&mut self.last_snapshot, after.clone());
         self.last_fingerprint = fingerprint;
+        // Issue #49 / TOR-06-euXu5ZG: the edit's fields, old and new, for the change history.
+        self.record_state_edits(&before, &after);
         self.undo.push(before);
         // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick.
         self.save_project_file(after);
@@ -889,10 +900,15 @@ impl StokesFoamApp {
     fn do_undo(&mut self) {
         self.sync_project_core_count();
         let current = self.current_project_state();
-        if let Some(previous) = self.undo.undo(current) {
+        if let Some(previous) = self.undo.undo(current.clone()) {
             self.apply_state(&previous);
             // An undone Case Setup value is still an edit to the case: recorded like any other.
             self.case_setup.commit_edits();
+            // Issue #49: so is an undone geometry, mesh-setting or core-count value — written
+            // at once, as its own step.
+            self.flush_state_history();
+            self.record_state_edits(&current, &previous);
+            self.flush_state_history();
             self.resync_snapshot();
             self.save_project_file(previous);
         }
@@ -901,11 +917,78 @@ impl StokesFoamApp {
     fn do_redo(&mut self) {
         self.sync_project_core_count();
         let current = self.current_project_state();
-        if let Some(next) = self.undo.redo(current) {
+        if let Some(next) = self.undo.redo(current.clone()) {
             self.apply_state(&next);
             self.case_setup.commit_edits();
+            self.flush_state_history();
+            self.record_state_edits(&current, &next);
+            self.flush_state_history();
             self.resync_snapshot();
             self.save_project_file(next);
+        }
+    }
+
+    /// Issue #49 / TOR-06-euXu5ZG: queues the change-history entries for going from `before` to
+    /// `after` (geometry, patches, domain, refinement boxes, material point, mesh settings, core
+    /// count). Only an open project has a change history to record them in.
+    fn record_state_edits(&mut self, before: &ProjectState, after: &ProjectState) {
+        if self.open_project_dir.is_none() {
+            return;
+        }
+        let entries = crate::state_history::changes(before, after, &change_history::now_rfc3339());
+        if !entries.is_empty() {
+            self.pending_state_edits.push(entries);
+            self.last_state_edit_at = Some(self.now());
+        }
+    }
+
+    /// How long edits must pause before they are written (a drag or a typed value is one
+    /// entry, not one per frame).
+    const STATE_EDIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(800);
+
+    /// Writes the queued edits once they have settled, and keeps frames coming until then (an
+    /// idle window does not repaint by itself).
+    fn flush_settled_state_history(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.last_state_edit_at else {
+            return;
+        };
+        let waited = self.now().saturating_duration_since(at);
+        if waited >= Self::STATE_EDIT_SETTLE {
+            self.flush_state_history();
+        } else {
+            ctx.request_repaint_after(Self::STATE_EDIT_SETTLE - waited);
+        }
+    }
+
+    /// Issue #49: appends the queued edits to the change history (one all-or-nothing append),
+    /// as `flush_case_history` does for Case Setup's: a failed write is shown with the next
+    /// action, and the edits are written ahead of the next ones.
+    fn flush_state_history(&mut self) {
+        self.last_state_edit_at = None;
+        if self.pending_state_edits.is_empty() {
+            return;
+        }
+        let entries = self.pending_state_edits.take();
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return;
+        };
+        match change_history::append_entries(&dir, &name, &entries) {
+            Ok(()) => {
+                tracing::info!("change history: {} edit(s) recorded", entries.len());
+            }
+            Err(e) => {
+                tracing::error!("change history: edits could not be recorded: {e}");
+                self.project_banner = Some(ErrorBanner::new(
+                    format!("The change history could not be saved ({e})."),
+                    "Check the project folder is writable and the disk is not full; the edits \
+                     will be saved with your next change.",
+                    "Dismiss",
+                ));
+                self.pending_state_edits.requeue(entries);
+            }
         }
     }
 
@@ -918,6 +1001,8 @@ impl StokesFoamApp {
         if entries.is_empty() {
             return;
         }
+        // Issue #49: edits made before these Case Setup ones are written first, in order.
+        self.flush_state_history();
         let (dir, name) = self.project_dir_and_name();
         match change_history::append_entries(&dir, &name, &entries) {
             Ok(()) => {
@@ -947,6 +1032,8 @@ impl StokesFoamApp {
     /// autosave, and the next launch's crash check know where to look), acquires its lock file,
     /// and loads its Run History.
     fn open_project(&mut self, dir: PathBuf, name: String) {
+        // Issue #49: edits not yet written belong to the project they were made in.
+        self.flush_state_history();
         if let (Some(old_dir), Some(old_name)) = (&self.open_project_dir, &self.open_project_name) {
             if (old_dir, old_name) != (&dir, &name) {
                 self.writer.flush();
@@ -1312,6 +1399,7 @@ impl StokesFoamApp {
             }
             self.previous_tab = Some(active_tab);
             // Written before the History & Trust log is re-read below.
+            self.flush_state_history();
             self.flush_case_history();
         }
         self.with_undo_snapshot(|app| {
@@ -1366,6 +1454,7 @@ impl StokesFoamApp {
             app.sync_project_core_count();
         });
         self.flush_case_history();
+        self.flush_settled_state_history(ctx);
 
         // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
         self.geometry.render_recover_modal(ctx);
@@ -1551,6 +1640,7 @@ impl eframe::App for StokesFoamApp {
     /// every queued save (project and app state) is finished first, then the lock file is
     /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.flush_state_history();
         self.writer.flush();
         self.save_state_if_changed();
         if let Some(saver) = &mut self.state_saver {
