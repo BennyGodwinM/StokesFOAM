@@ -1,0 +1,553 @@
+//! Real-solver validation for Epic wrFr73e (issue #55). The wing box reference case
+//! (`docs/requirements/fixtures/wing-box.md`) is meshed on real OpenFOAM v2406 and OpenFOAM 11
+//! in WSL2 `Ubuntu`, with the case written by StokesFOAM's own `case_writer::write_case` and
+//! run by its own `runner::run_mesh_sequence`. Nothing here is mocked.
+//!
+//! These tests need WSL2 with both OpenFOAM installs, so they are `#[ignore]`d in the normal
+//! suite. Run them with:
+//!
+//! ```text
+//! cargo test -p meshing --test real_solver_wing_box -- --ignored --test-threads=1 --nocapture
+//! ```
+//!
+//! Scratch cases go under `target/real-solver/<version>/<test>/`. Cell sizes at a surface are
+//! measured on the castellated mesh (`snap false; addLayers false;`, run serially with
+//! `snappyHexMesh -overwrite` with `writeFlags (scalarLevels)`) from the `cellLevel` field, before snapping moves any
+//! vertex.
+
+use geometry::domain::{DomainBox, RefinementBox};
+use geometry::mesh::TriangleMesh;
+use geometry::patch::{Patch, PatchSet};
+use meshing::case_writer::{
+    background_cells, domain_bounds, write_case, LengthUnit, MeshSettings, PatchLevels,
+};
+use meshing::patch_faces::{named_patches_check, read_boundary};
+use meshing::poly_topology::PolyTopology;
+use meshing::refinement_zone::{RefinementZone, ZoneShape};
+use meshing::runner::{run_mesh_sequence, POLL_INTERVAL};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use wsl2_bridge::{Backend, OpenFoamInstallation, OpenFoamVersion, Wsl2Bridge};
+
+const DISTRIBUTION: &str = "Ubuntu";
+
+/// The two reference installations (Epic 5VCJdAl's `OpenFoamInstallation`), each with the
+/// short name its scratch folders use.
+fn installations() -> [(&'static str, OpenFoamInstallation); 2] {
+    [
+        (
+            "v2406",
+            OpenFoamInstallation::new(
+                DISTRIBUTION,
+                "/usr/lib/openfoam/openfoam2406",
+                OpenFoamVersion::V2406,
+            ),
+        ),
+        (
+            "of11",
+            OpenFoamInstallation::new(DISTRIBUTION, "/opt/openfoam11", OpenFoamVersion::V11),
+        ),
+    ]
+}
+const MATERIAL_POINT: [f32; 3] = [-5000.0, 50.0, 100.0];
+
+fn wing_box() -> (TriangleMesh, PatchSet, DomainBox) {
+    let (x, y, z) = (1000.0f32, 100.0f32, 200.0f32);
+    let mesh = TriangleMesh {
+        vertices: vec![
+            [0.0, 0.0, 0.0],
+            [x, 0.0, 0.0],
+            [x, y, 0.0],
+            [0.0, y, 0.0],
+            [0.0, 0.0, z],
+            [x, 0.0, z],
+            [x, y, z],
+            [0.0, y, z],
+        ],
+        triangles: vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ],
+    };
+    let patches = PatchSet {
+        patches: vec![Patch {
+            name: "wing".to_string(),
+            face_indices: (0..12).collect(),
+        }],
+    };
+    let domain = DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    (mesh, patches, domain)
+}
+
+fn wing_settings(base: f64, min: u32, max: u32) -> MeshSettings {
+    MeshSettings {
+        base_cell_size: Some(base),
+        surface_levels: vec![PatchLevels {
+            patch: "wing".to_string(),
+            min,
+            max,
+            derived: false,
+        }],
+        ..MeshSettings::default()
+    }
+}
+
+fn scratch(version: &str, test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/real-solver")
+        .join(version)
+        .join(test);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn write(dir: &Path, settings: &MeshSettings, boxes: &[RefinementBox]) {
+    let (mesh, patches, domain) = wing_box();
+    write_case(
+        dir,
+        &mesh,
+        LengthUnit::Millimetre,
+        &domain,
+        boxes,
+        &patches,
+        MATERIAL_POINT,
+        settings,
+    )
+    .expect("write_case");
+}
+
+/// Runs one program to completion; returns its exit code and output.
+fn run(bridge: &mut Wsl2Bridge, program: &str, args: &[&str]) -> (i32, String) {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    bridge
+        .start(DISTRIBUTION, program, &args)
+        .unwrap_or_else(|e| panic!("{program} could not start: {e:?}"));
+    let mut log = String::new();
+    loop {
+        for line in bridge.poll_output() {
+            log.push_str(&line);
+            log.push('\n');
+        }
+        if let Some(code) = bridge.try_wait() {
+            for line in bridge.poll_output() {
+                log.push_str(&line);
+                log.push('\n');
+            }
+            return (code.unwrap_or(-1), log);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn wsl_path(dir: &Path) -> String {
+    wsl2_bridge::windows_to_wsl_path(dir).expect("case dir is on a Windows drive")
+}
+
+/// The castellated mesh of the case in `dir`: snapping and layers switched off, run serially
+/// with `writeFlags (scalarLevels)`. Returns the snappyHexMesh log.
+fn castellate(bridge: &mut Wsl2Bridge, dir: &Path) -> String {
+    let dict_path = dir.join("system/snappyHexMeshDict");
+    let dict = std::fs::read_to_string(&dict_path).unwrap();
+    let dict = dict
+        .replace("snap            true;", "snap            false;")
+        .replace("addLayers       true;", "addLayers       false;")
+        // Writes cellLevel/pointLevel. Neither v2406 nor OpenFOAM 11 has a -writeLevel option;
+        // both take this snappyHexMeshDict entry.
+        .replace(
+            "mergeTolerance 1e-6;",
+            "mergeTolerance 1e-6;
+writeFlags (scalarLevels);",
+        );
+    std::fs::write(&dict_path, dict).unwrap();
+    let case = wsl_path(dir);
+    let (code, log) = run(bridge, "blockMesh", &["-case", &case]);
+    assert_eq!(code, 0, "blockMesh failed:\n{log}");
+    let (code, log) = run(bridge, "snappyHexMesh", &["-overwrite", "-case", &case]);
+    assert_eq!(code, 0, "snappyHexMesh failed:\n{log}");
+    log
+}
+
+/// Each cell's axis-aligned bounds, in millimetres (the mesh is written in metres).
+fn cell_bounds(topology: &PolyTopology, n_cells: usize) -> Vec<([f64; 3], [f64; 3])> {
+    let mut bounds = vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); n_cells];
+    for (f, face) in topology.faces.iter().enumerate() {
+        let mut cells = vec![topology.owner[f]];
+        if let Some(&n) = topology.neighbour.get(f) {
+            cells.push(n);
+        }
+        for c in cells {
+            for &p in face {
+                for a in 0..3 {
+                    let v = topology.points[p][a] * 1000.0;
+                    bounds[c].0[a] = bounds[c].0[a].min(v);
+                    bounds[c].1[a] = bounds[c].1[a].max(v);
+                }
+            }
+        }
+    }
+    bounds
+}
+
+/// The `cellLevel` field `writeFlags (scalarLevels)` wrote (with `-overwrite`, in the start time).
+fn cell_levels(dir: &Path, n_cells: usize) -> Vec<u32> {
+    for time in ["0", "constant"] {
+        if let Ok(levels) = meshing::cell_level::read_cell_level(dir, time, n_cells) {
+            return levels;
+        }
+    }
+    panic!("no cellLevel field under {}", dir.display());
+}
+
+/// The cells owning `wing`'s boundary faces.
+fn wing_cells(dir: &Path, topology: &PolyTopology) -> Vec<usize> {
+    let boundary = read_boundary(dir).unwrap();
+    let wing = boundary
+        .iter()
+        .find(|p| p.name == "wing")
+        .expect("wing patch in boundary");
+    let mut cells: Vec<usize> = (wing.start_face..wing.start_face + wing.n_faces)
+        .map(|f| topology.owner[f])
+        .collect();
+    cells.sort_unstable();
+    cells.dedup();
+    cells
+}
+
+fn achieved(base: f64) -> [f64; 3] {
+    let (mesh, _, domain) = wing_box();
+    let (min, max) = domain_bounds(&mesh, &domain);
+    background_cells(min, max, base).unwrap().1
+}
+
+fn assert_size(bounds: &([f64; 3], [f64; 3]), want: [f64; 3], what: &str) {
+    for a in 0..3 {
+        let got = bounds.1[a] - bounds.0[a];
+        let err = (got - want[a]).abs() / want[a];
+        assert!(
+            err < 0.01,
+            "{what}: axis {a} edge {got:.4} mm vs {:.4} mm ({:.3}% off)",
+            want[a],
+            err * 100.0
+        );
+    }
+}
+
+/// TOR-02-lPT1Yub / TOR-02-92ZLqEt: base 250 mm and `wing` at Min/Max level 5. Every cell that
+/// owns a `wing` face in the castellated mesh is at level 5 in `cellLevel`, with edges within
+/// 1% of 7.8125 / 7.7546 / 7.7932 mm.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_tor_02_lpt1yub_wing_level_5_castellated_cell_size() {
+    let base = 250.0;
+    let target = achieved(base).map(|s| s / 32.0);
+    for (version, installation) in installations() {
+        let dir = scratch(version, "lpt1yub");
+        write(&dir, &wing_settings(base, 5, 5), &[]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        castellate(&mut bridge, &dir);
+        let topology = PolyTopology::load(&dir).unwrap();
+        let n_cells = topology.n_cells();
+        let block = std::fs::read_to_string(dir.join("system/blockMeshDict")).unwrap();
+        assert!(block.contains("(124 81 81)"));
+        let levels = cell_levels(&dir, n_cells);
+        let bounds = cell_bounds(&topology, n_cells);
+        let cells = wing_cells(&dir, &topology);
+        assert!(!cells.is_empty(), "{version}: wing has faces");
+        for &c in &cells {
+            assert_eq!(levels[c], 5, "{version}: cell {c} level");
+            assert_size(&bounds[c], target, &format!("{version} wing cell {c}"));
+        }
+        println!(
+            "{version}: castellated mesh {n_cells} cells; {} cells own wing faces, all level 5, \
+             edges within 1% of {:.4}/{:.4}/{:.4} mm",
+            cells.len(),
+            target[0],
+            target[1],
+            target[2]
+        );
+    }
+}
+
+/// TOR-02-uCWaKpo: the geometry-derived defaults (base 500 mm, `wing` 6/6) resolve the wing:
+/// every castellated cell owning a `wing` face is at most 10 mm on every axis.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_tor_02_ucwakpo_defaults_resolve_wing_at_most_10mm() {
+    let (mesh, patches, _) = wing_box();
+    let settings = meshing::resolution_defaults::default_settings(&mesh, &patches);
+    assert_eq!(settings.base_cell_size, Some(500.0));
+    let level = settings.surface_levels[0].max;
+    for (version, installation) in installations() {
+        let dir = scratch(version, "ucwakpo");
+        write(&dir, &settings, &[]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        castellate(&mut bridge, &dir);
+        let topology = PolyTopology::load(&dir).unwrap();
+        let n_cells = topology.n_cells();
+        let levels = cell_levels(&dir, n_cells);
+        let bounds = cell_bounds(&topology, n_cells);
+        let cells = wing_cells(&dir, &topology);
+        assert!(!cells.is_empty(), "{version}: wing has faces");
+        let mut largest = 0.0f64;
+        for &c in &cells {
+            assert!(
+                levels[c] >= level,
+                "{version}: cell {c} level {}",
+                levels[c]
+            );
+            for a in 0..3 {
+                let edge = bounds[c].1[a] - bounds[c].0[a];
+                largest = largest.max(edge);
+                assert!(
+                    edge <= 10.0,
+                    "{version}: cell {c} edge {edge:.3} mm > 10 mm"
+                );
+            }
+        }
+        println!(
+            "{version}: defaults base 500 mm, wing {level}/{level}: {} wing cells, largest edge \
+             {largest:.4} mm (≤ 10 mm)",
+            cells.len()
+        );
+    }
+}
+
+/// The full app pipeline (blockMesh, decomposePar, snappyHexMesh -parallel with layers,
+/// reconstructParMesh, checkMesh) at base 250 mm / `wing` 5/5: `wing` has faces, the Named
+/// patches check passes (TOR-02-EioUsOx), and the layer report is populated for `wing`.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_full_pipeline_wing_has_faces_and_layer_report() {
+    for (version, installation) in installations() {
+        let dir = scratch(version, "pipeline");
+        write(&dir, &wing_settings(250.0, 5, 5), &[]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        let outcome =
+            run_mesh_sequence(&mut bridge, &installation, &dir, 4, &AtomicBool::new(false));
+        std::fs::write(dir.join("stokesfoam-mesh.log"), &outcome.log_text).unwrap();
+        assert_eq!(
+            outcome.stage_failed, None,
+            "{version}: {:?}\n{}",
+            outcome.failure_cause, outcome.log_text
+        );
+        let boundary = read_boundary(&dir).unwrap();
+        let wing = boundary.iter().find(|p| p.name == "wing").expect("wing");
+        assert!(wing.n_faces > 0, "{version}: wing faces");
+        let check = named_patches_check(&dir, &["wing".to_string()]).unwrap();
+        assert!(check.passed, "{version}: {:?}", check.problem);
+        let layers = outcome
+            .layer_coverage
+            .iter()
+            .find(|l| l.patch == "wing")
+            .unwrap_or_else(|| {
+                panic!("{version}: no wing layer row: {:?}", outcome.layer_coverage)
+            });
+        println!(
+            "{version}: boundary {:?}; layer report wing: {} faces, {} average layers, {}% of \
+             requested thickness; checks: {}",
+            boundary
+                .iter()
+                .map(|p| format!("{}={}", p.name, p.n_faces))
+                .collect::<Vec<_>>(),
+            layers.faces,
+            layers.average_layers,
+            layers.percent,
+            outcome
+                .checks
+                .iter()
+                .map(|c| format!("{}:{}", c.name, if c.passed { "pass" } else { "FAIL" }))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
+/// TOR-02-MJCfHfs / TOR-02-5mrbAla: base 250 mm, `wing` at level 0, the four fixture zones, and
+/// one S-01 box around the wing at level 3. Castellated cells whose centres lie inside each zone
+/// measure the achieved size ÷ 2^level within 1%; cells more than 1000 mm from every zone and
+/// from the wing measure the achieved base size.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_tor_02_mjcfhfs_zones_refine_to_their_levels() {
+    let base = 250.0;
+    let sizes = achieved(base);
+    // An S-01 refinement box around the wing with room for fluid cells. The box "Add Refinement
+    // Box" creates is exactly the body's bounds, which holds no fluid cells to measure.
+    let s01_box = RefinementBox {
+        center: [500.0, 50.0, 100.0],
+        half_extents: [1500.0, 1000.0, 1000.0],
+    };
+    for (version, installation) in installations() {
+        let dir = scratch(version, "zones");
+        // The closed-surface zone: a closed 2000 mm cube centred on (14000, 0, 0) mm.
+        let cube_stl = dir.join("cube-zone.stl");
+        let mut cube = wing_box().0;
+        for v in &mut cube.vertices {
+            *v = [
+                13000.0 + v[0] * 2.0,
+                -1000.0 + v[1] * 20.0,
+                -1000.0 + v[2] * 10.0,
+            ];
+        }
+        geometry::stl::write(&cube, &cube_stl).unwrap();
+        let zones = vec![
+            RefinementZone {
+                shape: ZoneShape::Box {
+                    min: [3000.0, -1000.0, -1000.0],
+                    max: [5000.0, 1000.0, 1000.0],
+                },
+                level: 2,
+            },
+            RefinementZone {
+                shape: ZoneShape::Sphere {
+                    centre: [-3000.0, 0.0, 0.0],
+                    radius: 1000.0,
+                },
+                level: 3,
+            },
+            RefinementZone {
+                shape: ZoneShape::Cylinder {
+                    point1: [8000.0, 0.0, 0.0],
+                    point2: [10000.0, 0.0, 0.0],
+                    radius: 800.0,
+                },
+                level: 2,
+            },
+            RefinementZone {
+                shape: ZoneShape::ClosedSurface {
+                    source: cube_stl.clone(),
+                },
+                level: 1,
+            },
+        ];
+        let mut settings = wing_settings(base, 0, 0);
+        settings.zones = zones.clone();
+        settings.geometry_box_levels = vec![Some(3)];
+        write(&dir, &settings, &[s01_box]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        castellate(&mut bridge, &dir);
+        let topology = PolyTopology::load(&dir).unwrap();
+        let n_cells = topology.n_cells();
+        let levels = cell_levels(&dir, n_cells);
+        let bounds = cell_bounds(&topology, n_cells);
+        let surface = geometry::stl::parse(&cube_stl).unwrap();
+        let centre = |c: usize| [0, 1, 2].map(|a| (bounds[c].0[a] + bounds[c].1[a]) / 2.0);
+        let mut summary = Vec::new();
+        for (i, zone) in zones.iter().enumerate() {
+            let s = (i == 3).then_some(&surface);
+            let inside: Vec<usize> = (0..n_cells)
+                .filter(|&c| zone.contains(centre(c), s))
+                .collect();
+            assert!(!inside.is_empty(), "{version}: zone {i} has cells");
+            let want = sizes.map(|v| v / f64::from(1u32 << zone.level));
+            for &c in &inside {
+                assert_eq!(levels[c], zone.level, "{version}: zone {i} cell {c}");
+                assert_size(&bounds[c], want, &format!("{version} zone {i} cell {c}"));
+            }
+            summary.push(format!("zone{i} L{}: {} cells", zone.level, inside.len()));
+        }
+        // The S-01 box around the wing at level 3 (TOR-02-5mrbAla), away from the wing surface.
+        let (bmin, bmax) = (s01_box_bounds(&s01_box).0, s01_box_bounds(&s01_box).1);
+        let in_box: Vec<usize> = (0..n_cells)
+            .filter(|&c| {
+                let p = centre(c);
+                (0..3).all(|a| p[a] >= bmin[a] && p[a] <= bmax[a])
+            })
+            .collect();
+        assert!(!in_box.is_empty(), "{version}: S-01 box has cells");
+        let want = sizes.map(|v| v / 8.0);
+        for &c in &in_box {
+            assert_eq!(levels[c], 3, "{version}: S-01 box cell {c}");
+            assert_size(&bounds[c], want, &format!("{version} S-01 box cell {c}"));
+        }
+        summary.push(format!("S-01 box L3: {} cells", in_box.len()));
+        // Far from every zone and the wing: the base size.
+        let mut regions: Vec<([f64; 3], [f64; 3])> = zones
+            .iter()
+            .enumerate()
+            .map(|(i, z)| z.bounds((i == 3).then_some(&surface)).unwrap())
+            .collect();
+        regions.push(s01_box_bounds(&s01_box));
+        let far: Vec<usize> = (0..n_cells)
+            .filter(|&c| {
+                let p = centre(c);
+                regions.iter().all(|(lo, hi)| {
+                    let d2: f64 = (0..3)
+                        .map(|a| (lo[a] - p[a]).max(0.0).max(p[a] - hi[a]).powi(2))
+                        .sum();
+                    d2.sqrt() > 1000.0
+                })
+            })
+            .collect();
+        assert!(!far.is_empty());
+        for &c in &far {
+            assert_eq!(levels[c], 0, "{version}: far cell {c}");
+            assert_size(&bounds[c], sizes, &format!("{version} far cell {c}"));
+        }
+        summary.push(format!("{} far cells at base size", far.len()));
+        println!(
+            "{version}: {n_cells} castellated cells; {}",
+            summary.join("; ")
+        );
+    }
+}
+
+fn s01_box_bounds(b: &RefinementBox) -> ([f64; 3], [f64; 3]) {
+    let (c, h) = (b.center.map(f64::from), b.half_extents.map(f64::from));
+    (
+        [c[0] - h[0], c[1] - h[1], c[2] - h[2]],
+        [c[0] + h[0], c[1] + h[1], c[2] + h[2]],
+    )
+}
+
+/// TOR-02-EioUsOx: base 20000 mm and `wing` at level 0, so no cell resolves the wing. The full
+/// pipeline's mesh has no `wing` faces, and the Named patches check fails with the TOR's text.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_tor_02_eiousox_unresolved_wing_fails_named_patches() {
+    for (version, installation) in installations() {
+        let dir = scratch(version, "eiousox");
+        write(&dir, &wing_settings(20000.0, 0, 0), &[]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        let outcome =
+            // 4 cores: a 1-core run is a separate known problem (`mpirun -np 1 … -parallel`
+            // aborts on v2406).
+            run_mesh_sequence(&mut bridge, &installation, &dir, 4, &AtomicBool::new(false));
+        std::fs::write(dir.join("stokesfoam-mesh.log"), &outcome.log_text).unwrap();
+        let boundary = read_boundary(&dir);
+        let check = named_patches_check(&dir, &["wing".to_string()]).unwrap();
+        println!(
+            "{version}: stage_failed {:?}; boundary {:?}; Named patches passed={} problem={:?}",
+            outcome.stage_failed,
+            boundary.as_ref().map(|b| b
+                .iter()
+                .map(|p| format!("{}={}", p.name, p.n_faces))
+                .collect::<Vec<_>>()),
+            check.passed,
+            check.problem
+        );
+        assert!(!check.passed, "{version}: the gate must fail");
+        assert_eq!(
+            check.problem.as_deref(),
+            Some(
+                "Patch 'wing' has 0 faces: the mesh does not resolve this surface. Reduce the \
+                 base cell size or raise the refinement level for 'wing' on the Mesh Workspace \
+                 (S-02), then mesh again."
+            )
+        );
+    }
+}

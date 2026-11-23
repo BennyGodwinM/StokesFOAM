@@ -1,7 +1,7 @@
 # Epic wrFr73e: Mesh Resolution — Base Cell Size, Surface Levels & Refinement Zones
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** Implemented — 2026-11-22
 **Dependencies:** Epic REIorbV (Mesh Generation & Quality Gate — the mesh pipeline, Mesh Check table, and override this epic changes), Epic 5SBgt9C (Geometry Import & Preparation — named patches, domain, and refinement boxes), Epic cWg5k62 (Geometry, Mesh & Run Depth — layer settings and the Layer Coverage report the validation reads)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-22
@@ -65,12 +65,32 @@ installation selection.
 the implementation, not requirement text:
 - Base cell size: the geometry's largest bounding-box extent ÷ 2.
 - Each named patch: the smallest Max level for which base ÷ 2^level ≤ that patch's smallest
-  bounding-box extent ÷ 10. Min level = Max level − 1 (at least 0).
+  bounding-box extent ÷ 10. Min level = Max level. (As built: the planned Min = Max − 1 would
+  leave flat faces at Min, since snappyHexMesh applies Max only at sharp features. For the wing
+  box that is 500 ÷ 32 = 15.6 mm, over the 10 mm limit, so Min equals Max.)
 
 For the wing box that gives a 500 mm base and level 6 (about 7.8 mm), which meets
 TOR-02-uCWaKpo's ≤ 10 mm. The default box-zone level is 2 (TOR-02-5mrbAla). `maxGlobalCells` /
 `maxLocalCells` must be raised above the current 2 000 000 / 1 000 000 if the reference meshes
 need it, and the change stated in the handoff.
+
+**Near-surface refinement (as built; part of TOR-02-uCWaKpo and TOR-02-lPT1Yub).** The surface
+levels are reached through snappyHexMesh's surface refinement. On real v2406 that alone lost the
+100 mm wing at the 500 mm default base: it found the wing at level 1, then marked 0 cells at
+level 2, because the children's centre-to-centre segments missed the thin body. So, with the
+surface levels, StokesFOAM also writes a graded `mode distance` refinement on the geometry
+surface: level k within one parent-cell size (base ÷ 2^(k−1)), for k up to the lowest surface Min
+level (`case_writer::near_surface_refinement`).
+
+This is how the surface levels the user sets are reached. It is what makes TOR-02-uCWaKpo's
+"defaults that resolve every named patch" and TOR-02-lPT1Yub's "surface cells at level L" hold
+on a real mesh. It is not MSH-12's user-configurable distance shells, which stay deferred to
+#76. It is never applied unseen:
+- S-02 lists it under the surface levels as "Near-surface refinement (added automatically so the
+  surface levels are reached): level 6 within 15.625 mm, …", recomputed as the fields change;
+- each run's change-history entry records it with the base cell size and levels.
+
+With every surface at level 0, nothing is added.
 
 **Security:** zone names, STL paths, and patch names reach `snappyHexMeshDict` only through the
 existing `is_valid_openfoam_word` check, or as validated numbers. A closed-surface zone's STL is

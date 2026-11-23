@@ -3,6 +3,7 @@
 //! (Epic REIorbV). Mirrors `GeometryWorkspace`'s background-thread-plus-channel pattern for its
 //! own Loading state.
 
+use crate::screens::mesh_resolution::{ResolutionAction, ResolutionPanel};
 use crate::widgets::core_count::CoreCountField;
 use crate::widgets::error_banner::ErrorBanner;
 use geometry::domain::{DomainBox, MaterialPointProblem, RefinementBox};
@@ -98,15 +99,18 @@ pub struct MeshWorkspace {
     /// The last run's `constant/polyMesh` topology, read on first need.
     topology: Option<Arc<PolyTopology>>,
 
-    /// TOR-02-tJ0k0k0: the snappyHexMesh settings the next run writes; a Suggested Fix changes
-    /// these before re-meshing.
+    /// TOR-02-tJ0k0k0: the snappyHexMesh settings the last run wrote (resolution from
+    /// `resolution`, layers edited here); a Suggested Fix changes these before re-meshing.
     pub mesh_settings: MeshSettings,
+    /// Issue #55 (Epic wrFr73e): the base cell size, surface levels, and refinement zones, as
+    /// editable fields with geometry-derived defaults.
+    pub resolution: ResolutionPanel,
     /// The geometry the last run meshed (what the sharp-feature rule inspects).
     meshed_geometry: Option<TriangleMesh>,
     /// TOR-02-tJ0k0k0: the documented remedy for the last run's failure pattern, if any.
     pub suggested_fix: Option<SuggestedFix>,
 
-    /// TOR-02-hE7TqDN / TOR-02-U0wFzhR: true once a justified override has been recorded for
+    /// TOR-02-hE7TqDN / TOR-02-JUj2d4X: true once a justified override has been recorded for
     /// the current run — a fresh `begin_mesh` call clears this, so an override never silently
     /// covers a later, different mesh.
     pub override_recorded: bool,
@@ -179,6 +183,7 @@ impl Default for MeshWorkspace {
             highlight_problem: None,
             topology: None,
             mesh_settings: MeshSettings::default(),
+            resolution: ResolutionPanel::default(),
             meshed_geometry: None,
             suggested_fix: None,
             override_recorded: false,
@@ -216,6 +221,17 @@ impl MeshWorkspace {
     /// Returns `true` once it has (re)written the case's files, so the caller knows a case that
     /// Case Setup already wrote no longer holds the solver's dicts (PR #56 review: re-meshing
     /// replaces `controlDict`, `fvSchemes`, and `fvSolution` with their meshing versions).
+    ///
+    /// Issue #55 (Epic wrFr73e), before anything is written or started:
+    /// - the resolution fields are parsed (TOR-02-YcWdTQp, TOR-02-vxorSeC: an invalid field
+    ///   shows its problem and fix next to it, takes focus, and nothing starts);
+    /// - meshing is blocked when the domain does not enclose every named patch (TOR-02-nR3Jm1M).
+    ///
+    /// Once the case is written, the run's resolution is recorded in the change history under
+    /// `project` (directory, name), each value marked as a geometry-derived default or a user
+    /// value (TOR-02-uCWaKpo). After the run, the background thread adds the "Named patches"
+    /// check (TOR-02-EioUsOx).
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_mesh(
         &mut self,
         mesh: &TriangleMesh,
@@ -223,10 +239,32 @@ impl MeshWorkspace {
         refinement_boxes: &[RefinementBox],
         patches: &PatchSet,
         installation: &OpenFoamInstallation,
+        project: Option<(&std::path::Path, &str)>,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
     ) -> bool {
         if let Some(banner) = Self::check_material_point(mesh, domain, self.material_point) {
             self.error = Some(banner);
+            self.state = ScreenState::Error;
+            return false;
+        }
+        self.resolution
+            .sync(mesh, domain, patches, refinement_boxes);
+        let Some(settings) = self.resolution.parse_for_mesh(self.mesh_settings.layers) else {
+            // TOR-02-YcWdTQp: the problem is shown next to its field; nothing starts.
+            return false;
+        };
+        if let Some(patch) = meshing::case_writer::patch_outside_domain(mesh, patches, domain) {
+            self.error = Some(ErrorBanner::new(
+                format!(
+                    "Cannot mesh: patch '{patch}' lies on or outside the domain boundary, so the \
+                     mesh would not contain it."
+                ),
+                format!(
+                    "Set the upstream and downstream distances above 0 on the Geometry \
+                     Workspace (S-01) so the domain encloses '{patch}'."
+                ),
+                "OK",
+            ));
             self.state = ScreenState::Error;
             return false;
         }
@@ -251,6 +289,7 @@ impl MeshWorkspace {
             return false;
         };
 
+        self.mesh_settings = settings;
         if let Err(e) = meshing::case_writer::write_case(
             &self.case_dir,
             mesh,
@@ -271,6 +310,32 @@ impl MeshWorkspace {
             return true;
         }
 
+        // TOR-02-uCWaKpo: the run's resolution, each value tagged with where it came from.
+        if let Some((project_dir, project_name)) = project {
+            if let Err(e) = change_history::append_entry(
+                project_dir,
+                project_name,
+                &change_history::ChangeEntry {
+                    timestamp: change_history::now_rfc3339(),
+                    kind: "mesh_resolution".to_string(),
+                    description: ResolutionPanel::history_description(
+                        &self.mesh_settings,
+                        unit.label(),
+                    ),
+                    ..Default::default()
+                },
+            ) {
+                self.error = Some(ErrorBanner::new(
+                    format!("Could not start meshing: the run's resolution could not be recorded in the change history ({e})."),
+                    "Check the project folder is writable, then click Mesh again.",
+                    "OK",
+                ));
+                self.state = ScreenState::Error;
+                return true;
+            }
+        }
+        let named_patches = meshing::case_writer::named_patches_with_faces(mesh, patches);
+
         self.override_recorded = false;
         self.highlighted_check = None;
         self.highlight = None;
@@ -286,14 +351,14 @@ impl MeshWorkspace {
         let current_stage = Arc::clone(&self.current_stage);
         let case_dir = self.case_dir.clone();
         self.installation = Some(installation.clone());
-        let distribution = installation.distribution.clone();
+        let run_installation = installation.clone();
 
         let (tx, rx) = mpsc::channel();
         self.mesh_thread = Some(std::thread::spawn(move || {
             let mut backend = make_backend();
-            let outcome = run_mesh_sequence_with_progress(
+            let mut outcome = run_mesh_sequence_with_progress(
                 &mut *backend,
-                &distribution,
+                &run_installation,
                 &case_dir,
                 num_cores,
                 &cancelled,
@@ -303,6 +368,14 @@ impl MeshWorkspace {
                     }
                 },
             );
+            // TOR-02-EioUsOx: every patch named on S-01 must end up with faces in the mesh.
+            if outcome.stage_failed.is_none() && !outcome.cancelled && !outcome.checks.is_empty() {
+                if let Some(check) =
+                    meshing::patch_faces::named_patches_check(&case_dir, &named_patches)
+                {
+                    outcome.checks.push(check);
+                }
+            }
             let _ = tx.send(outcome);
         }));
 
@@ -467,9 +540,21 @@ impl MeshWorkspace {
         }
     }
 
-    /// TOR-02-hE7TqDN: the Case Setup tab unlocks once the latest run passed every check, or an
-    /// override has been recorded for it. An empty or unreadable check table never unlocks it.
+    /// TOR-02-JUj2d4X / TOR-02-EioUsOx: a failed check that cannot be overridden (the "Named
+    /// patches" check) is failing on the latest run.
+    pub fn non_overridable_failure(&self) -> bool {
+        self.checks()
+            .iter()
+            .any(|c| c.overridable_blocked && !c.passed)
+    }
+
+    /// TOR-02-hE7TqDN / TOR-02-JUj2d4X: the Case Setup tab unlocks once the latest run passed
+    /// every check, or an override has been recorded for it — never while a check that cannot
+    /// be overridden fails. An empty or unreadable check table never unlocks it.
     pub fn case_setup_unlocked(&self) -> bool {
+        if self.non_overridable_failure() {
+            return false;
+        }
         if self.override_recorded {
             return true;
         }
@@ -639,20 +724,31 @@ impl MeshWorkspace {
             return false;
         };
         fix.change.apply(&mut self.mesh_settings);
+        // The raised levels are user values now, shown in the resolution fields.
+        self.resolution.load_levels(&self.mesh_settings);
         true
     }
 
-    /// TOR-02-U0wFzhR: records the override with its justification, both unlocking Case Setup
+    /// TOR-02-JUj2d4X: records the override with its justification, both unlocking Case Setup
     /// and writing a change-history entry. Rejects an empty justification (Forms TOR: a
     /// validation error naming the fix, and focus moved to the field) rather than recording a
     /// meaningless one. A change-history write failure keeps the dialog open and shows the
-    /// problem and the next action.
+    /// problem and the next action. Refused outright while the "Named patches" check fails —
+    /// that failure cannot be overridden.
     pub fn submit_override(
         &mut self,
         project_dir: &std::path::Path,
         project_name: &str,
     ) -> Result<(), String> {
         self.override_write_error = None;
+        if self.non_overridable_failure() {
+            self.override_dialog_open = false;
+            return Err(
+                "A named patch has 0 faces, so this mesh cannot be overridden. \
+                        Re-mesh with a finer resolution."
+                    .to_string(),
+            );
+        }
         let justification = self.override_justification.trim();
         if justification.is_empty() {
             let err = "Enter a one-line justification before overriding.".to_string();
@@ -754,6 +850,33 @@ impl MeshWorkspace {
             "Parallel core count",
             egui::Id::new("mesh_core_count_field"),
         );
+    }
+
+    /// Issue #55: the "Mesh resolution" panel (base cell size, surface levels, zones), in the
+    /// project's length unit.
+    pub fn render_resolution(&mut self, ui: &mut egui::Ui) -> ResolutionAction {
+        let unit = self
+            .length_unit
+            .map(|u| u.label())
+            .unwrap_or("project unit");
+        ui.separator();
+        let action = self.resolution.ui(ui, unit);
+        ui.separator();
+        action
+    }
+
+    /// The settings a project save records: the resolution fields as they stand (if they
+    /// parse; otherwise the last run's), with the layer settings.
+    pub fn settings_for_save(&self) -> MeshSettings {
+        self.resolution
+            .parse(self.mesh_settings.layers, false)
+            .unwrap_or_else(|_| self.mesh_settings.clone())
+    }
+
+    /// Restores saved settings into the screen (project load, recovery, undo/redo).
+    pub fn restore_settings(&mut self, settings: &MeshSettings) {
+        self.mesh_settings = settings.clone();
+        self.resolution = ResolutionPanel::from_settings(settings);
     }
 
     /// TOR-02-u3UOhXx: the boundary-layer settings written for every wall patch — visible,
@@ -909,7 +1032,7 @@ impl MeshWorkspace {
         action
     }
 
-    /// TOR-02-O3QQncJ / TOR-02-Yo3vqyT / TOR-02-tJ0k0k0 / TOR-02-U0wFzhR: the Mesh Check table,
+    /// TOR-02-O3QQncJ / TOR-02-Yo3vqyT / TOR-02-tJ0k0k0 / TOR-02-JUj2d4X: the Mesh Check table,
     /// Suggested Fix card, and Override control. Row clicks select the highlighted check (and
     /// build its cell highlight), "Apply and Re-mesh" applies the fix's settings change and
     /// reports `apply_fix` so the caller starts the new run. Drawn disabled while the Override
@@ -965,6 +1088,12 @@ impl MeshWorkspace {
         if let Some(problem) = &self.highlight_problem {
             ui.colored_label(ui.visuals().error_fg_color, problem);
         }
+        // TOR-02-EioUsOx: a failed check StokesFOAM computes itself names its problem and fix.
+        for check in checks.iter().filter(|c| !c.passed) {
+            if let Some(problem) = &check.problem {
+                ui.colored_label(ui.visuals().error_fg_color, problem);
+            }
+        }
 
         // TOR-02-u3UOhXx: one row per wall patch from snappyHexMesh's layer-addition summary,
         // the percentage exactly as the log printed it; an explicit empty state otherwise.
@@ -1010,6 +1139,9 @@ impl MeshWorkspace {
         ui.separator();
         if self.case_setup_unlocked() {
             ui.label("Case Setup is unlocked.");
+        } else if self.non_overridable_failure() {
+            // TOR-02-JUj2d4X: no override is offered for a named patch with 0 faces.
+            ui.label("Case Setup stays locked until every named patch has faces in the mesh.");
         } else {
             let response = ui
                 .push_id("mesh_override_open_button", |ui| ui.button("Override…"))
@@ -1034,7 +1166,7 @@ impl MeshWorkspace {
         }
     }
 
-    /// TOR-02-U0wFzhR + UX Baseline (Keyboard & focus, Forms, Destructive actions): the modal
+    /// TOR-02-JUj2d4X + UX Baseline (Keyboard & focus, Forms, Destructive actions): the modal
     /// Override dialog. "Cancel" (the safe option) takes initial focus and Escape closes it;
     /// closing returns focus to "Override…". The labelled Justification field takes focus after
     /// a rejected submit. Submitting records the override under `project_dir`/`project_name`.
@@ -1149,6 +1281,9 @@ pub struct ScreenAction {
     pub start_mesh: bool,
     /// "View log" was clicked: open `view_log()`'s file.
     pub view_log: bool,
+    /// TOR-02-MJCfHfs: "Browse…" was clicked for this closed-surface zone: open a native STL
+    /// dialog and pass the file to `resolution.set_zone_source`.
+    pub browse_zone: Option<usize>,
 }
 
 impl MeshWorkspace {
@@ -1162,6 +1297,7 @@ impl MeshWorkspace {
                     action.start_mesh = true;
                 }
                 self.render_core_count_field(ui);
+                action.browse_zone = self.render_resolution(ui).browse_zone;
                 self.render_layer_settings(ui);
             }
             ScreenState::Loading => {
@@ -1186,6 +1322,7 @@ impl MeshWorkspace {
                 }
                 // Re-mesh uses these settings, so they stay editable here.
                 self.render_core_count_field(ui);
+                action.browse_zone = self.render_resolution(ui).browse_zone;
                 self.render_layer_settings(ui);
             }
             ScreenState::Populated => {
@@ -1193,7 +1330,13 @@ impl MeshWorkspace {
                     action.start_mesh = true;
                 }
                 ui.add_enabled_ui(!self.modal_open(), |ui| {
+                    // Issue #55: the resolution is editable here, so a new run with it must be
+                    // one click away (seen on screen: no way to mesh again otherwise).
+                    if ui.button(REMESH_LABEL).clicked() {
+                        action.start_mesh = true;
+                    }
                     self.render_core_count_field(ui);
+                    action.browse_zone = self.render_resolution(ui).browse_zone;
                     self.render_layer_settings(ui);
                 });
             }
@@ -1266,6 +1409,44 @@ pub(crate) mod tests {
     }
 
     /// A metre project's workspace (the fixtures' geometry is in metres).
+    /// `constant/polyMesh/boundary` as snappyHexMesh writes it for a mesh that contains the
+    /// named patch `wing` with `wing_faces` faces (TOR-02-EioUsOx reads it).
+    fn boundary_with_wing(wing_faces: usize) -> String {
+        format!(
+            "FoamFile
+{{
+    version     2.0;
+    format      ascii;
+    class       polyBoundaryMesh;
+    location    \"constant/polyMesh\";
+    object      boundary;
+}}
+
+             2
+(
+    domain
+    {{
+        type            patch;
+        nFaces          26;
+        startFace       5;
+    }}
+    wing
+    {{
+        type            wall;
+        inGroups        1(wall);
+        nFaces          {wing_faces};
+        startFace       31;
+    }}
+)
+"
+        )
+    }
+
+    /// A metre-project workspace with its own case folder. A run clears the folder's previous
+    /// mesh before blockMesh (`runner::clear_previous_mesh`), so a mesh boundary for the
+    /// "Named patches" check must come from the run itself: `failing_checkmesh_backend` writes
+    /// one with `wing` resolved. A plain `StubBackend` run leaves none, and its Named patches
+    /// row then fails as unreadable.
     fn workspace() -> MeshWorkspace {
         MeshWorkspace {
             case_dir: unique_case_dir(),
@@ -1289,6 +1470,12 @@ pub(crate) mod tests {
     /// (cell 5) checks.
     fn failing_checkmesh_backend() -> StubBackend {
         let mut files = fixtures::block_row_polymesh_files(6);
+        // The fixture's boundary holds only `domain`; this mesh also resolved `wing`.
+        for (path, text) in &mut files {
+            if path.ends_with("/boundary") {
+                *text = boundary_with_wing(120);
+            }
+        }
         files.push(fixtures::set_file("faceSet", "nonOrthoFaces", &[0]));
         files.push(fixtures::set_file("faceSet", "skewFaces", &[3]));
         files.push(fixtures::set_file("cellSet", "highAspectRatioCells", &[5]));
@@ -1437,6 +1624,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(StubBackend::new().with_delay_polls(10)),
         );
         assert_eq!(ws.state, ScreenState::Loading);
@@ -1505,6 +1693,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
         );
         let started = ws.mesh_started_at.expect("run started");
@@ -1570,6 +1759,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
         );
         let first_flag = Arc::clone(&ws.mesh_cancelled);
@@ -1581,6 +1771,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
         );
         assert!(
@@ -1617,6 +1808,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || {
                 Box::new(
                     StubBackend::new()
@@ -1673,6 +1865,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(StubBackend::forced_unreachable("Ubuntu")),
         );
         wait_for_run(&mut ws);
@@ -1708,6 +1901,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(failing_checkmesh_backend()),
         );
         wait_for_run(&mut ws);
@@ -1780,6 +1974,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || {
                 Box::new(
                     StubBackend::new().with_program_output("checkMesh", vec!["End".to_string()]),
@@ -1814,6 +2009,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(failing_checkmesh_backend()),
         );
         wait_for_run(&mut ws);
@@ -1877,6 +2073,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(failing_checkmesh_backend()),
         );
         wait_for_run(&mut ws);
@@ -1914,6 +2111,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             {
                 move || {
                     started_clone.store(true, Ordering::Relaxed);
@@ -1950,6 +2148,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || { Box::new(StubBackend::new()) }
         ));
         wait_for_run(&mut ws);
@@ -1988,6 +2187,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(failing_checkmesh_backend()),
         );
         wait_for_run(&mut ws);
@@ -2053,12 +2253,20 @@ pub(crate) mod tests {
             upstream_chords: 2.0,
             downstream_chords: 2.0,
         };
+        // The user has set every surface to level 0 (issue #55: levels are per surface).
+        ws.resolution.sync(&cube, &domain, &named_patches(), &[]);
+        for row in &mut ws.resolution.rows {
+            row.min = "0".to_string();
+            row.max = "0".to_string();
+            row.derived = false;
+        }
         ws.begin_mesh(
             &cube,
             &domain,
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(failing_checkmesh_backend()),
         );
         wait_for_run(&mut ws);
@@ -2126,16 +2334,27 @@ pub(crate) mod tests {
             upstream_chords: 2.0,
             downstream_chords: 2.0,
         };
+        // The user has set every surface to level 0 (issue #55: levels are per surface).
+        ws.resolution.sync(&cube, &domain, &named_patches(), &[]);
+        for row in &mut ws.resolution.rows {
+            row.min = "0".to_string();
+            row.max = "0".to_string();
+            row.derived = false;
+        }
         ws.begin_mesh(
             &cube,
             &domain,
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(failing_checkmesh_backend()),
         );
         let first_dict = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
-        assert!(first_dict.contains("            level (0 0);\n"));
+        assert!(
+            first_dict.contains("            level (0 0);\n"),
+            "{first_dict}"
+        );
         wait_for_run(&mut ws);
         assert_eq!(ws.state, ScreenState::Populated);
 
@@ -2151,7 +2370,13 @@ pub(crate) mod tests {
 
         let (_, action) = click_text(&ctx, &mut ws, &output, "Apply and Re-mesh", now, &dir);
         assert!(action.start_mesh, "Apply and Re-mesh triggers a new run");
-        assert_eq!(ws.mesh_settings.surface_level_max, 1);
+        assert!(ws.mesh_settings.surface_levels.iter().all(|l| l.max == 1));
+        // The raised level shows in the resolution fields as a user value.
+        assert!(ws
+            .resolution
+            .rows
+            .iter()
+            .all(|r| r.max == "1" && !r.derived));
         // gui.rs's start_mesh_run on that action:
         ws.begin_mesh(
             &cube,
@@ -2159,6 +2384,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(StubBackend::new()),
         );
         assert_eq!(ws.state, ScreenState::Loading);
@@ -2181,6 +2407,7 @@ pub(crate) mod tests {
             &[],
             &named_patches(),
             &test_install(),
+            None,
             || Box::new(failing_checkmesh_backend()),
         );
         wait_for_run(&mut ws);
@@ -2391,6 +2618,8 @@ pub(crate) mod tests {
             passed,
             failed_cells: vec![],
             failed_cells_problem: None,
+            overridable_blocked: false,
+            problem: None,
         }
     }
 
@@ -2412,7 +2641,7 @@ pub(crate) mod tests {
         assert!(!workspace.case_setup_unlocked(), "empty is never a pass");
     }
 
-    /// TOR-02-U0wFzhR: submitting a justified override unlocks Case Setup and writes exactly
+    /// TOR-02-JUj2d4X: submitting a justified override unlocks Case Setup and writes exactly
     /// one change-history entry naming the override and its justification.
     #[test]
     fn test_override_enables_case_setup_and_writes_change_log_entry() {
@@ -2441,7 +2670,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-02-U0wFzhR: an empty justification is rejected rather than recorded.
+    /// TOR-02-JUj2d4X: an empty justification is rejected rather than recorded.
     #[test]
     fn test_empty_justification_rejected() {
         let mut workspace = MeshWorkspace {
@@ -2475,6 +2704,7 @@ pub(crate) mod tests {
             &[],
             &PatchSet::default(),
             &test_install(),
+            None,
             move || {
                 started_clone.store(true, Ordering::Relaxed);
                 Box::new(StubBackend::new())
@@ -2511,6 +2741,7 @@ pub(crate) mod tests {
             &[],
             &PatchSet::default(),
             &test_install(),
+            None,
             move || {
                 started_clone.store(true, Ordering::Relaxed);
                 Box::new(StubBackend::new())
@@ -2587,3 +2818,8 @@ pub(crate) mod tests {
         assert_eq!(workspace.layer_coverage()[0].patch, "wing");
     }
 }
+
+/// Epic wrFr73e (issue #55): the mesh-resolution requirements on the wing box reference case.
+#[cfg(test)]
+#[path = "mesh_workspace_resolution_tests.rs"]
+mod resolution_tests;

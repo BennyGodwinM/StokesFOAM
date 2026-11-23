@@ -494,7 +494,7 @@ pub fn run_study(
             let mut backend = make_backend();
             let outcome = meshing::runner::run_mesh_sequence(
                 &mut *backend,
-                &installation.distribution,
+                installation,
                 &dir,
                 num_cores,
                 cancelled,

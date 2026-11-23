@@ -68,7 +68,19 @@ pub struct QualityCheck {
     /// unreadable), shown instead of silently highlighting nothing.
     #[serde(default)]
     pub failed_cells_problem: Option<String>,
+    /// TOR-02-JUj2d4X: a failure of this check cannot be overridden — Case Setup stays locked
+    /// and "Override…" is not offered until the mesh passes it (the "Named patches" check).
+    #[serde(default)]
+    pub overridable_blocked: bool,
+    /// The failure's problem and next action, shown on the Mesh Workspace (S-02) — set by
+    /// checks StokesFOAM computes itself (TOR-02-EioUsOx).
+    #[serde(default)]
+    pub problem: Option<String>,
 }
+
+/// TOR-02-EioUsOx: the row added for patches named on the Geometry Workspace that the mesh
+/// does not contain.
+pub const NAMED_PATCHES: &str = "Named patches";
 
 /// Which `constant/polyMesh/sets/` set `checkMesh` writes a check's offending entities to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +256,8 @@ pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityPa
                 passed: limit.passes(value),
                 failed_cells: Vec::new(),
                 failed_cells_problem: None,
+                overridable_blocked: false,
+                problem: None,
             });
             break;
         }
@@ -276,6 +290,8 @@ pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityPa
             passed: false,
             failed_cells: Vec::new(),
             failed_cells_problem: None,
+            overridable_blocked: false,
+            problem: None,
         });
     }
     Ok(found)

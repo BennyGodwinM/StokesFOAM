@@ -12,14 +12,16 @@
 //! Verification & Quality Gates); the tests here check the generator writes the expected
 //! *values* into the files.
 
+use crate::refinement_zone::{RefinementZone, ZoneShape, DEFAULT_BOX_ZONE_LEVEL};
 use geometry::domain::{DomainBox, RefinementBox};
 use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
 use std::path::Path;
 
-/// Background-block cell counts along each axis — fixed for now; a future epic can expose this
-/// as a user setting once case setup needs finer control over mesh resolution.
-const BACKGROUND_CELLS_PER_AXIS: u32 = 20;
+/// `nCellsBetweenLevels` in `snappyHexMeshDict` — the transition buffer (in cells of each
+/// level) between refinement levels. Pinned by the wing box reference case
+/// (`docs/requirements/fixtures/wing-box.md`, TOR-02-MJCfHfs).
+pub const N_CELLS_BETWEEN_LEVELS: u32 = 3;
 
 /// The single outer patch `blockMeshDict` writes for all six faces of the background domain box
 /// (`type patch`). Every boundary-condition field file needs an entry for it (Case Setup Wizard,
@@ -79,19 +81,57 @@ pub fn is_valid_openfoam_word(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// User-adjustable snappyHexMesh settings — the values a Suggested Fix (TOR-02-tJ0k0k0) changes
-/// before re-meshing, and the boundary-layer settings (TOR-02-u3UOhXx) shown on the Mesh
-/// Workspace.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+/// MSH-09 (TOR-02-lPT1Yub): one surface region's refinement levels —
+/// `refinementSurfaces { geometryShape { regions { <patch> { level (<min> <max>); } } } }`. `min`
+/// applies over the whole region, `max` where the surface feature angle exceeds
+/// `resolveFeatureAngle` (sharp features).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PatchLevels {
+    /// The named patch, or `UNNAMED_REGION` for faces no patch names.
+    pub patch: String,
+    pub min: u32,
+    pub max: u32,
+    /// TOR-02-uCWaKpo: still the geometry-derived default (shown labelled as such on S-02, and
+    /// recorded as such in the change history); `false` once the user has set it.
+    #[serde(default)]
+    pub derived: bool,
+}
+
+/// User-adjustable snappyHexMesh settings — the resolution (MSH-09/10, issue #55), the values a
+/// Suggested Fix (TOR-02-tJ0k0k0) changes before re-meshing, and the boundary-layer settings
+/// (TOR-02-u3UOhXx) shown on the Mesh Workspace. Every length is in the project's length unit.
+///
+/// There is no silent default resolution: `write_case` refuses settings with no base cell size
+/// or with a surface region that has no levels. The values the Mesh Workspace fills in from the
+/// geometry (`resolution_defaults`) are shown, labelled, and recorded before any run uses them.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MeshSettings {
-    /// `refinementSurfaces { geometryShape { level (<min> <max>); } }` — `min` is applied over
-    /// the whole surface, `max` where the surface feature angle exceeds `resolveFeatureAngle`
-    /// (i.e. at sharp features).
-    pub surface_level_min: u32,
-    pub surface_level_max: u32,
+    /// TOR-02-92ZLqEt: the global base (background) cell size.
+    #[serde(default)]
+    pub base_cell_size: Option<f64>,
+    /// TOR-02-uCWaKpo: `base_cell_size` is still the geometry-derived default.
+    #[serde(default)]
+    pub base_cell_size_derived: bool,
+    /// TOR-02-lPT1Yub: one entry per surface region written to the STL.
+    #[serde(default)]
+    pub surface_levels: Vec<PatchLevels>,
+    /// TOR-02-MJCfHfs: user-added refinement zones.
+    #[serde(default)]
+    pub zones: Vec<RefinementZone>,
+    /// TOR-02-5mrbAla: the level of each Geometry Workspace (S-01) refinement box, in the same
+    /// order; `None` = still the shown default (`DEFAULT_BOX_ZONE_LEVEL`).
+    #[serde(default)]
+    pub geometry_box_levels: Vec<Option<u32>>,
     /// TOR-02-u3UOhXx: boundary-layer addition on every wall patch (`addLayers true`).
     #[serde(default)]
     pub layers: LayerSettings,
+    /// Project files written before issue #55 held one level pair for every surface. Read so
+    /// the Mesh Workspace can carry those user-set levels over to each patch
+    /// (`MeshSettings::legacy_levels`); never written again.
+    #[serde(default, rename = "surface_level_min", skip_serializing)]
+    pub legacy_level_min: Option<u32>,
+    #[serde(default, rename = "surface_level_max", skip_serializing)]
+    pub legacy_level_max: Option<u32>,
 }
 
 /// TOR-02-u3UOhXx: the `addLayersControls` values written for every wall patch. Thicknesses
@@ -178,24 +218,247 @@ impl LayerSettings {
 /// corrupt or hand-edited project file and would make snappyHexMesh exhaust memory.
 pub const MAX_SURFACE_LEVEL: u32 = 10;
 
+/// The highest background cell count StokesFOAM will write along one axis. A base cell size so
+/// small that one axis needs more is a mistyped value (or a hand-edited project file), not a
+/// mesh any workstation could build.
+pub const MAX_BACKGROUND_CELLS_PER_AXIS: u64 = 5000;
+
+/// TOR-02-YcWdTQp: the base-cell-size message (shown next to the "Base cell size" field).
+pub const BASE_CELL_SIZE_PROBLEM: &str =
+    "Base cell size must be greater than 0. Enter a positive size.";
+
+/// TOR-02-YcWdTQp: the message for a level outside 0–`MAX_SURFACE_LEVEL`.
+pub fn level_range_problem(patch: &str) -> String {
+    format!(
+        "Refinement level for '{patch}' must be from 0 to {MAX_SURFACE_LEVEL}. Enter a level from \
+         0 to {MAX_SURFACE_LEVEL}."
+    )
+}
+
+/// TOR-02-YcWdTQp: the message for a Min level above the Max level.
+pub fn min_above_max_problem(patch: &str, max: u32) -> String {
+    format!("Min level for '{patch}' is above its Max level. Set a Min level of at most {max}.")
+}
+
 impl MeshSettings {
-    /// Rejects settings no valid project can hold: `min` above `max`, a level above
-    /// `MAX_SURFACE_LEVEL`, or an out-of-range layer setting.
+    /// Rejects settings no valid project can hold: no or a non-positive base cell size, a level
+    /// above `MAX_SURFACE_LEVEL`, `min` above `max`, an unmeshable zone level, or an
+    /// out-of-range layer setting. (Zone geometry is checked against the domain by
+    /// `RefinementZone::validate`, which needs it.)
     pub fn validate(&self) -> Result<(), String> {
-        if self.surface_level_max > MAX_SURFACE_LEVEL {
-            return Err(format!(
-                "the surface refinement level {} is above the maximum of {MAX_SURFACE_LEVEL}",
-                self.surface_level_max
-            ));
+        if self.base_cell_size.is_none() {
+            return Err(
+                "the mesh has no base cell size. Enter a base cell size on the Mesh \
+                        Workspace (S-02)."
+                    .to_string(),
+            );
         }
-        if self.surface_level_min > self.surface_level_max {
-            return Err(format!(
-                "the surface refinement level range ({} {}) has its minimum above its maximum",
-                self.surface_level_min, self.surface_level_max
-            ));
+        self.validate_stored()
+    }
+
+    /// `validate` for settings read from a project file: a project saved before issue #55 (or
+    /// before its geometry was imported) has no base cell size yet — the Mesh Workspace fills
+    /// one in, shown and labelled, before any run. Every value that is present is checked.
+    pub fn validate_stored(&self) -> Result<(), String> {
+        if let Some(b) = self.base_cell_size {
+            if !(b.is_finite() && b > 0.0) {
+                return Err(BASE_CELL_SIZE_PROBLEM.to_string());
+            }
+        }
+        if let (Some(min), Some(max)) = (self.legacy_level_min, self.legacy_level_max) {
+            if max > MAX_SURFACE_LEVEL || min > max {
+                return Err(format!(
+                    "the saved surface refinement level range ({min} {max}) is invalid"
+                ));
+            }
+        }
+        for levels in &self.surface_levels {
+            if levels.min > MAX_SURFACE_LEVEL || levels.max > MAX_SURFACE_LEVEL {
+                return Err(level_range_problem(&levels.patch));
+            }
+            if levels.min > levels.max {
+                return Err(min_above_max_problem(&levels.patch, levels.max));
+            }
+        }
+        for (i, zone) in self.zones.iter().enumerate() {
+            if zone.level > MAX_SURFACE_LEVEL {
+                return Err(crate::refinement_zone::level_problem(
+                    &crate::refinement_zone::display_name(&self.zones, i),
+                ));
+            }
+        }
+        for (i, level) in self.geometry_box_levels.iter().enumerate() {
+            if level.is_some_and(|l| l > MAX_SURFACE_LEVEL) {
+                return Err(crate::refinement_zone::level_problem(&format!(
+                    "Geometry box {}",
+                    i + 1
+                )));
+            }
         }
         self.layers.validate()
     }
+
+    /// The levels written for surface region `patch`, if the settings hold any.
+    pub fn levels_for(&self, patch: &str) -> Option<&PatchLevels> {
+        self.surface_levels.iter().find(|l| l.patch == patch)
+    }
+
+    /// A pre-issue-#55 project's single user-set level pair, if it had one.
+    pub fn legacy_levels(&self) -> Option<(u32, u32)> {
+        Some((self.legacy_level_min?, self.legacy_level_max?))
+    }
+
+    /// The level written for the S-01 refinement box `index`.
+    pub fn geometry_box_level(&self, index: usize) -> u32 {
+        self.geometry_box_levels
+            .get(index)
+            .copied()
+            .flatten()
+            .unwrap_or(DEFAULT_BOX_ZONE_LEVEL)
+    }
+}
+
+/// TOR-02-uCWaKpo / TOR-02-lPT1Yub (issue #55, seen on real v2406): the near-surface
+/// refinement StokesFOAM adds so the surface levels are reached. Each entry is (distance, level):
+/// cells whose centre is within the distance of the geometry surface are refined to the level.
+/// Distances are in the project's unit, finest level first.
+///
+/// Why it exists: snappyHexMesh finds a surface only where the segment between two
+/// neighbouring cell centres crosses it. After one split, a body thinner than the background
+/// cells (the 100 mm wing at a 500 mm base) can fall between every child segment; refinement
+/// then stops and the body is lost. One parent-cell size per level (base ÷ 2^(k−1) for level
+/// k), up to the lowest surface Min level, finds the surface at every level. The levels the
+/// user set are unchanged.
+///
+/// It is not hidden: the Mesh Workspace lists it under "Surface refinement" as added
+/// automatically, and each run's change-history entry records it. Empty when no surface asks
+/// for a level above 0.
+pub fn near_surface_refinement(settings: &MeshSettings) -> Vec<(f64, u32)> {
+    let Some(base) = settings.base_cell_size else {
+        return Vec::new();
+    };
+    let level_min = settings
+        .surface_levels
+        .iter()
+        .map(|l| l.min)
+        .min()
+        .unwrap_or(0);
+    (1..=level_min)
+        .rev()
+        .map(|k| (base / f64::from(1u32 << (k - 1)), k))
+        .collect()
+}
+
+/// The background domain box, in the project unit, exactly as `blockMeshDict` writes it: the
+/// geometry's bounding box expanded upstream/downstream along X (the chord axis), with a flat
+/// upstream-sized margin on Y and Z.
+pub fn domain_bounds(mesh: &TriangleMesh, domain: &DomainBox) -> ([f64; 3], [f64; 3]) {
+    let bbox = mesh.bounding_box();
+    let (upstream, downstream) = domain.dimensions(bbox.extent(0) as f64);
+    let lo = bbox.min.map(f64::from);
+    let hi = bbox.max.map(f64::from);
+    (
+        [lo[0] - upstream, lo[1] - upstream, lo[2] - upstream],
+        [hi[0] + downstream, hi[1] + upstream, hi[2] + upstream],
+    )
+}
+
+/// TOR-02-92ZLqEt: the background cell count along each axis — the domain length divided by
+/// the base cell size, rounded up — and the achieved cell size (length ÷ count), so no
+/// background cell edge is longer than `base`. `Err` names an unusable base size or domain.
+pub fn background_cells(
+    min: [f64; 3],
+    max: [f64; 3],
+    base: f64,
+) -> Result<([u32; 3], [f64; 3]), String> {
+    if !(base.is_finite() && base > 0.0) {
+        return Err(BASE_CELL_SIZE_PROBLEM.to_string());
+    }
+    let mut counts = [0u32; 3];
+    let mut sizes = [0.0f64; 3];
+    for a in 0..3 {
+        let length = max[a] - min[a];
+        if !(length.is_finite() && length > 0.0) {
+            return Err(format!(
+                "the domain has no length along {} — set the upstream and downstream distances \
+                 above 0 on the Geometry Workspace (S-01)",
+                ["X", "Y", "Z"][a]
+            ));
+        }
+        let n = (length / base).ceil().max(1.0);
+        if n > MAX_BACKGROUND_CELLS_PER_AXIS as f64 {
+            return Err(format!(
+                "a base cell size of {base} needs {n} background cells along {}, more than the \
+                 {MAX_BACKGROUND_CELLS_PER_AXIS} allowed. Enter a larger base cell size.",
+                ["X", "Y", "Z"][a]
+            ));
+        }
+        counts[a] = n as u32;
+        sizes[a] = length / n;
+    }
+    Ok((counts, sizes))
+}
+
+/// The surface regions `write_case` writes to the STL, in order: each named patch that owns at
+/// least one face, then `UNNAMED_REGION` when some faces have no patch. Each needs an entry in
+/// `MeshSettings::surface_levels`.
+pub fn surface_regions(mesh: &TriangleMesh, patches: &PatchSet) -> Vec<String> {
+    let (owner, used) = face_owners(mesh, patches);
+    let mut regions: Vec<String> = used.into_iter().map(str::to_string).collect();
+    if owner.contains(&None) {
+        regions.push(UNNAMED_REGION.to_string());
+    }
+    regions
+}
+
+/// The named patches that own at least one face — the patches the "Named patches" mesh check
+/// (TOR-02-EioUsOx) requires to end up with faces.
+pub fn named_patches_with_faces(mesh: &TriangleMesh, patches: &PatchSet) -> Vec<String> {
+    face_owners(mesh, patches)
+        .1
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// TOR-02-nR3Jm1M: the first patch named on the Geometry Workspace (S-01) whose faces are not
+/// strictly inside the domain box — such a patch would lie on or outside the domain boundary,
+/// so the mesh would not contain it.
+pub fn patch_outside_domain(
+    mesh: &TriangleMesh,
+    patches: &PatchSet,
+    domain: &DomainBox,
+) -> Option<String> {
+    let (dmin, dmax) = domain_bounds(mesh, domain);
+    let (owner, used) = face_owners(mesh, patches);
+    for name in used {
+        let mut inside = true;
+        for (face, o) in owner.iter().enumerate() {
+            let Some(pi) = o else { continue };
+            if patches.patches[*pi].name != name {
+                continue;
+            }
+            for &vi in &mesh.triangles[face] {
+                let v = mesh.vertices[vi as usize].map(f64::from);
+                if (0..3).any(|a| v[a] <= dmin[a] || v[a] >= dmax[a]) {
+                    inside = false;
+                }
+            }
+        }
+        if !inside {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// TOR-02-nR3Jm1M: the message shown when the domain does not enclose `patch`.
+pub fn patch_outside_domain_problem(patch: &str) -> String {
+    format!(
+        "Cannot mesh: patch '{patch}' lies on or outside the domain boundary, so the mesh would \
+         not contain it. Set the upstream and downstream distances above 0 on the Geometry \
+         Workspace (S-01) so the domain encloses '{patch}'."
+    )
 }
 
 /// The STL solid (snappyHexMesh surface region) holding faces no Geometry Workspace patch names.
@@ -203,7 +466,7 @@ pub const UNNAMED_REGION: &str = "geometry";
 
 /// Which named patch (if any) each triangle belongs to — a later naming of the same face wins,
 /// as it does on screen. Returns the patch names that own at least one face, in naming order.
-fn face_owners<'a>(
+pub(crate) fn face_owners<'a>(
     mesh: &TriangleMesh,
     patches: &'a PatchSet,
 ) -> (Vec<Option<usize>>, Vec<&'a str>) {
@@ -307,28 +570,58 @@ pub fn write_case(
         }
     }
 
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+
+    // Issue #55: no silent defaults — every surface region needs its own levels.
+    let regions = surface_regions(mesh, patches);
+    let mut region_levels = Vec::with_capacity(regions.len());
+    for region in &regions {
+        let levels = settings.levels_for(region).ok_or_else(|| {
+            invalid(format!(
+                "the mesh settings have no refinement levels for surface '{region}'. Set its Min \
+                 and Max level on the Mesh Workspace (S-02)."
+            ))
+        })?;
+        region_levels.push(levels.clone());
+    }
+
+    let (dmin, dmax) = domain_bounds(mesh, domain);
+    let base = settings
+        .base_cell_size
+        .expect("validate() rejects settings with no base cell size");
+    let (counts, _) = background_cells(dmin, dmax, base).map_err(invalid)?;
+
+    // TOR-02-vxorSeC: every zone checked against the domain before anything is written; a
+    // closed surface is loaded once here and re-written below.
+    let mut zone_surfaces = Vec::with_capacity(settings.zones.len());
+    for (i, zone) in settings.zones.iter().enumerate() {
+        let name = crate::refinement_zone::display_name(&settings.zones, i);
+        let surface = zone
+            .validate(&name, (dmin, dmax))
+            .map_err(|p| invalid(p.message))?;
+        zone_surfaces.push(surface);
+    }
+
     std::fs::create_dir_all(case_dir.join("system"))?;
     std::fs::create_dir_all(case_dir.join("constant/triSurface"))?;
-
-    let bbox = mesh.bounding_box();
-    let chord = bbox.extent(0) as f64;
-    let (upstream, downstream) = domain.dimensions(chord);
 
     std::fs::write(case_dir.join("system/controlDict"), control_dict_text())?;
     std::fs::write(case_dir.join("system/fvSchemes"), fv_schemes_text())?;
     std::fs::write(case_dir.join("system/fvSolution"), fv_solution_text())?;
     std::fs::write(
         case_dir.join("system/blockMeshDict"),
-        block_mesh_dict_text(&bbox, upstream, downstream, unit),
+        block_mesh_dict_text(dmin, dmax, counts, unit),
     )?;
-    let (_, wall_patches) = face_owners(mesh, patches);
-    let has_unnamed_faces = face_owners(mesh, patches).0.contains(&None);
+    let box_levels: Vec<u32> = (0..refinement_boxes.len())
+        .map(|i| settings.geometry_box_level(i))
+        .collect();
     std::fs::write(
         case_dir.join("system/snappyHexMeshDict"),
         snappy_hex_mesh_dict_text(
             refinement_boxes,
-            &wall_patches,
-            has_unnamed_faces,
+            &box_levels,
+            &settings.zones,
+            &region_levels,
             material_point,
             settings,
             unit,
@@ -341,6 +634,21 @@ pub fn write_case(
         unit,
         &case_dir.join("constant/triSurface/geometry.stl"),
     )?;
+    // A closed-surface zone's STL is re-written from the parsed triangles, in metres, under a
+    // generated name — never the user's file name or path.
+    for (i, surface) in zone_surfaces.iter().enumerate() {
+        if let Some(surface) = surface {
+            let mut si = surface.clone();
+            for v in &mut si.vertices {
+                *v = v.map(|c| unit.to_written_metres(c as f64));
+            }
+            geometry::stl::write(
+                &si,
+                &case_dir.join(format!("constant/triSurface/zone{i}.stl")),
+            )
+            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        }
+    }
 
     Ok(())
 }
@@ -383,29 +691,24 @@ fn fv_solution_text() -> String {
     format!("{}solvers\n{{\n}}\n", foam_file_header("fvSolution"))
 }
 
+/// The background block: the domain box (`domain_bounds`, project unit) split into `counts`
+/// cells (TOR-02-92ZLqEt). Each vertex coordinate is converted to metres (issue #38) — `scale 1`
+/// means OpenFOAM reads it as is.
 fn block_mesh_dict_text(
-    bbox: &geometry::mesh::BoundingBox,
-    upstream: f64,
-    downstream: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+    counts: [u32; 3],
     unit: LengthUnit,
 ) -> String {
-    let n = BACKGROUND_CELLS_PER_AXIS;
-    // Expand the mesh's own bounding box upstream/downstream along X (the chord axis) and give
-    // Y/Z a flat margin equal to the upstream distance, so the domain box fully contains the
-    // geometry plus its named clearance. Computed in the geometry's unit, then each vertex
-    // coordinate is converted to metres (issue #38) — `scale 1` means OpenFOAM reads it as is.
     let m = |v: f64| unit.to_written_metres(v);
-    let x_min = m(bbox.min[0] as f64 - upstream);
-    let x_max = m(bbox.max[0] as f64 + downstream);
-    let y_min = m(bbox.min[1] as f64 - upstream);
-    let y_max = m(bbox.max[1] as f64 + upstream);
-    let z_min = m(bbox.min[2] as f64 - upstream);
-    let z_max = m(bbox.max[2] as f64 + upstream);
+    let (x_min, y_min, z_min) = (m(min[0]), m(min[1]), m(min[2]));
+    let (x_max, y_max, z_max) = (m(max[0]), m(max[1]), m(max[2]));
+    let [nx, ny, nz] = counts;
 
     format!(
         "{header}{marker}\nscale   1;\n\n\
          vertices\n(\n    ({x_min} {y_min} {z_min})\n    ({x_max} {y_min} {z_min})\n    ({x_max} {y_max} {z_min})\n    ({x_min} {y_max} {z_min})\n    ({x_min} {y_min} {z_max})\n    ({x_max} {y_min} {z_max})\n    ({x_max} {y_max} {z_max})\n    ({x_min} {y_max} {z_max})\n);\n\n\
-         blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({n} {n} {n}) simpleGrading (1 1 1)\n);\n\n\
+         blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({nx} {ny} {nz}) simpleGrading (1 1 1)\n);\n\n\
          edges\n(\n);\n\n\
          boundary\n(\n    {domain}\n    {{\n        type patch;\n        faces\n        (\n            (0 1 2 3)\n            (4 5 6 7)\n            (0 1 5 4)\n            (1 2 6 5)\n            (2 3 7 6)\n            (3 0 4 7)\n        );\n    }}\n);\n",
         header = foam_file_header("blockMeshDict"),
@@ -420,40 +723,96 @@ fn block_mesh_dict_text(
 /// `addLayers true`), `locationInMesh` is the validated material point, and every keyword each
 /// phase requires in v2406 and OpenFOAM 11 is present (values beyond the user's settings follow
 /// the `incompressible/simpleFoam/motorBike` tutorial dict of both versions).
+#[allow(clippy::too_many_arguments)]
 fn snappy_hex_mesh_dict_text(
     refinement_boxes: &[RefinementBox],
-    wall_patches: &[&str],
-    has_unnamed_faces: bool,
+    box_levels: &[u32],
+    zones: &[RefinementZone],
+    region_levels: &[PatchLevels],
     material_point: [f32; 3],
     settings: &MeshSettings,
     unit: LengthUnit,
 ) -> String {
     // Issue #38: every coordinate below is converted from the geometry's unit to metres.
     let m = |v: f64| unit.to_written_metres(v);
-    let mut boxes = String::new();
+    let p3 = |p: [f64; 3]| format!("({} {} {})", m(p[0]), m(p[1]), m(p[2]));
+    let mut shapes = String::new();
+    let mut regions = String::new();
+    let add_region = |key: &str, level: u32, regions: &mut String| {
+        regions.push_str(&format!(
+            "        {key}\n        {{\n            mode inside;\n            levels ((1e15 {level}));\n        }}\n"
+        ));
+    };
+    // TOR-02-5mrbAla: each S-01 refinement box is a box zone with its own level.
     for (i, rb) in refinement_boxes.iter().enumerate() {
         let (c, h) = (rb.center.map(f64::from), rb.half_extents.map(f64::from));
-        let min = [m(c[0] - h[0]), m(c[1] - h[1]), m(c[2] - h[2])];
-        let max = [m(c[0] + h[0]), m(c[1] + h[1]), m(c[2] + h[2])];
-        boxes.push_str(&format!(
-            "    refinementBox{i}\n    {{\n        type searchableBox;\n        min ({} {} {});\n        max ({} {} {});\n    }}\n",
-            min[0], min[1], min[2], max[0], max[1], max[2],
+        let min = [c[0] - h[0], c[1] - h[1], c[2] - h[2]];
+        let max = [c[0] + h[0], c[1] + h[1], c[2] + h[2]];
+        let key = format!("geometryBox{i}");
+        shapes.push_str(&format!(
+            "    {key}\n    {{\n        type searchableBox;\n        min {};\n        max {};\n    }}\n",
+            p3(min),
+            p3(max)
         ));
+        add_region(&key, box_levels[i], &mut regions);
+    }
+    // TOR-02-MJCfHfs: user zones, under generated keys only.
+    for (i, zone) in zones.iter().enumerate() {
+        let key = format!("zone{i}");
+        let entry = match &zone.shape {
+            ZoneShape::Box { min, max } => format!(
+                "    {key}\n    {{\n        type searchableBox;\n        min {};\n        max {};\n    }}\n",
+                p3(*min),
+                p3(*max)
+            ),
+            ZoneShape::Sphere { centre, radius } => format!(
+                "    {key}\n    {{\n        type searchableSphere;\n        centre {};\n        radius {};\n    }}\n",
+                p3(*centre),
+                m(*radius)
+            ),
+            ZoneShape::Cylinder {
+                point1,
+                point2,
+                radius,
+            } => format!(
+                "    {key}\n    {{\n        type searchableCylinder;\n        point1 {};\n        point2 {};\n        radius {};\n    }}\n",
+                p3(*point1),
+                p3(*point2),
+                m(*radius)
+            ),
+            ZoneShape::ClosedSurface { .. } => format!(
+                "    {key}.stl\n    {{\n        type triSurfaceMesh;\n        name {key};\n    }}\n"
+            ),
+        };
+        shapes.push_str(&entry);
+        add_region(&key, zone.level, &mut regions);
     }
 
-    let mut walls: Vec<&str> = wall_patches.to_vec();
-    if has_unnamed_faces {
-        walls.push(UNNAMED_REGION);
+    // TOR-02-lPT1Yub: each surface region gets its own level pair. The surface-wide level is
+    // the lowest of them, so it never refines a region beyond what that region asked for.
+    let level_min = region_levels.iter().map(|l| l.min).min().unwrap_or(0);
+    let level_max = region_levels.iter().map(|l| l.max).min().unwrap_or(0);
+    // See `near_surface_refinement`: shown on S-02 and recorded with each run.
+    let shell = near_surface_refinement(settings);
+    if !shell.is_empty() {
+        let levels: Vec<String> = shell
+            .iter()
+            .map(|(d, k)| format!("({} {k})", m(*d)))
+            .collect();
+        regions.push_str(&format!(
+            "        geometryShape\n        {{\n            mode distance;\n            levels ({});\n        }}\n",
+            levels.join(" ")
+        ));
     }
-    let level_min = settings.surface_level_min;
-    let level_max = settings.surface_level_max;
     let mut region_names = String::new();
-    let mut region_levels = String::new();
+    let mut region_level_text = String::new();
     let mut layer_entries = String::new();
-    for wall in &walls {
+    for levels in region_levels {
+        let wall = &levels.patch;
         region_names.push_str(&format!("            {wall} {{ name {wall}; }}\n"));
-        region_levels.push_str(&format!(
-            "                {wall}\n                {{\n                    level ({level_min} {level_max});\n                    patchInfo {{ type wall; }}\n                }}\n"
+        region_level_text.push_str(&format!(
+            "                {wall}\n                {{\n                    level ({} {});\n                    patchInfo {{ type wall; }}\n                }}\n",
+            levels.min, levels.max
         ));
         layer_entries.push_str(&format!(
             "        {wall}\n        {{\n            nSurfaceLayers {};\n        }}\n",
@@ -465,13 +824,14 @@ fn snappy_hex_mesh_dict_text(
 
     format!(
         "{header}castellatedMesh true;\nsnap            true;\naddLayers       true;\n\n\
-         geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n        regions\n        {{\n{region_names}        }}\n    }}\n{boxes}}};\n\n\
-         castellatedMeshControls\n{{\n    maxLocalCells 1000000;\n    maxGlobalCells 2000000;\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels 3;\n    features\n    (\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_levels}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
+         geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n        regions\n        {{\n{region_names}        }}\n    }}\n{shapes}}};\n\n\
+         castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells 50000000;\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n    nFeatureSnapIter 10;\n    implicitFeatureSnap true;\n    explicitFeatureSnap false;\n    multiRegionFeatureSnap false;\n}};\n\n\
          addLayersControls\n{{\n    relativeSizes true;\n    layers\n    {{\n{layer_entries}    }}\n    expansionRatio {expansion};\n    finalLayerThickness {final_layer};\n    minThickness {min_thickness};\n    nGrow 0;\n    featureAngle 60;\n    slipFeatureAngle 30;\n    nRelaxIter 3;\n    nSmoothSurfaceNormals 1;\n    nSmoothNormals 3;\n    nSmoothThickness 10;\n    maxFaceThicknessRatio 0.5;\n    maxThicknessToMedialRatio 0.3;\n    minMedialAxisAngle 90;\n    minMedianAxisAngle 90;\n    nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}};\n\n\
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n    maxConcave 80;\n    minVol 1e-13;\n    minTetQuality 1e-15;\n    minArea -1;\n    minTwist 0.02;\n    minDeterminant 0.001;\n    minFaceWeight 0.05;\n    minVolRatio 0.01;\n    minTriangleTwist -1;\n    nSmoothScale 4;\n    errorReduction 0.75;\n}};\n\n\
          mergeTolerance 1e-6;\n",
         header = foam_file_header("snappyHexMeshDict"),
+        between = N_CELLS_BETWEEN_LEVELS,
         resolve_feature_angle = crate::suggested_fix::SHARP_FEATURE_ANGLE_DEG,
         expansion = layers.expansion_ratio,
         final_layer = layers.final_layer_thickness,
@@ -562,6 +922,18 @@ mod tests {
     use super::*;
     use geometry::domain::DomainBox;
 
+    /// The geometry-derived resolution the Mesh Workspace fills in (issue #55) — the settings a
+    /// project meshed with defaults writes.
+    fn settings_for(mesh: &TriangleMesh, patches: &PatchSet) -> MeshSettings {
+        let base = crate::resolution_defaults::default_base_cell_size(mesh);
+        MeshSettings {
+            base_cell_size: Some(base),
+            base_cell_size_derived: true,
+            surface_levels: crate::resolution_defaults::default_surface_levels(mesh, patches, base),
+            ..MeshSettings::default()
+        }
+    }
+
     /// A closed axis-aligned box `size` long, its min corner at the origin, all faces named
     /// `body`.
     fn box_geometry(size: [f32; 3]) -> (TriangleMesh, PatchSet) {
@@ -629,7 +1001,7 @@ mod tests {
             }],
             &patches,
             case.material_point,
-            &MeshSettings::default(),
+            &settings_for(&mesh, &patches),
         )
         .expect("write_case");
         let files = [
@@ -800,24 +1172,38 @@ mod tests {
 
     #[test]
     fn test_mesh_settings_validate_bounds_levels() {
-        let ok = MeshSettings {
-            surface_level_min: 0,
-            surface_level_max: MAX_SURFACE_LEVEL,
+        let with = |base: Option<f64>, min: u32, max: u32| MeshSettings {
+            base_cell_size: base,
+            surface_levels: vec![PatchLevels {
+                patch: "wing".to_string(),
+                min,
+                max,
+                derived: false,
+            }],
             ..Default::default()
         };
-        assert_eq!(ok.validate(), Ok(()));
-        let too_high = MeshSettings {
-            surface_level_min: 0,
-            surface_level_max: MAX_SURFACE_LEVEL + 1,
-            ..Default::default()
-        };
-        assert!(too_high.validate().is_err());
-        let inverted = MeshSettings {
-            surface_level_min: 2,
-            surface_level_max: 1,
-            ..Default::default()
-        };
-        assert!(inverted.validate().is_err());
+        assert_eq!(with(Some(250.0), 0, MAX_SURFACE_LEVEL).validate(), Ok(()));
+        // TOR-02-YcWdTQp: the exact texts S-02 shows next to the fields.
+        assert_eq!(
+            with(Some(250.0), 0, MAX_SURFACE_LEVEL + 1).validate(),
+            Err(
+                "Refinement level for 'wing' must be from 0 to 10. Enter a level from 0 to 10."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            with(Some(250.0), 6, 4).validate(),
+            Err(
+                "Min level for 'wing' is above its Max level. Set a Min level of at most 4."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            with(Some(0.0), 0, 1).validate(),
+            Err("Base cell size must be greater than 0. Enter a positive size.".to_string())
+        );
+        assert!(with(None, 0, 1).validate().is_err());
+        assert!(with(Some(f64::NAN), 0, 1).validate().is_err());
     }
 
     fn test_mesh() -> TriangleMesh {
@@ -857,20 +1243,23 @@ mod tests {
             &refinement_boxes,
             &patches,
             [-5.0, 0.5, 0.0],
-            &MeshSettings::default(),
+            &settings_for(&mesh, &patches),
         )
         .expect("write_case");
 
         let block_mesh_dict =
             std::fs::read_to_string(dir.join("system/blockMeshDict")).expect("blockMeshDict");
-        assert!(block_mesh_dict.contains(&format!(
-            "({BACKGROUND_CELLS_PER_AXIS} {BACKGROUND_CELLS_PER_AXIS} {BACKGROUND_CELLS_PER_AXIS})"
-        )));
+        // TOR-02-92ZLqEt: the 31 × 21 × 20 m domain at the derived 0.5 m base cell size.
+        assert!(block_mesh_dict.contains("(62 42 40)"), "{block_mesh_dict}");
 
         let snappy_dict = std::fs::read_to_string(dir.join("system/snappyHexMeshDict"))
             .expect("snappyHexMeshDict");
         assert!(snappy_dict.contains("geometry.stl"));
-        assert!(snappy_dict.contains("refinementBox0"));
+        // TOR-02-5mrbAla: the S-01 box is a zone at the shown default level 2.
+        assert!(snappy_dict.contains("    geometryBox0\n    {\n        type searchableBox;"));
+        assert!(snappy_dict.contains(
+            "        geometryBox0\n        {\n            mode inside;\n            levels ((1e15 2));"
+        ));
 
         assert!(dir.join("constant/triSurface/geometry.stl").exists());
 
@@ -904,7 +1293,7 @@ mod tests {
             &[],
             &patches,
             [-5.0, 0.5, 0.0],
-            &MeshSettings::default(),
+            &settings_for(&mesh, &PatchSet::default()),
         );
         assert!(result.is_err());
         assert!(!dir.join("system/snappyHexMeshDict").exists());
@@ -914,19 +1303,24 @@ mod tests {
     /// Suggested Fix changes.
     #[test]
     fn test_snappy_dict_reflects_mesh_settings() {
+        let levels = [PatchLevels {
+            patch: UNNAMED_REGION.to_string(),
+            min: 0,
+            max: 1,
+            derived: false,
+        }];
         let text = snappy_hex_mesh_dict_text(
             &[],
             &[],
-            true,
+            &[],
+            &levels,
             [0.0, 0.0, 0.0],
-            &MeshSettings {
-                surface_level_min: 0,
-                surface_level_max: 1,
-                ..Default::default()
-            },
+            &MeshSettings::default(),
             LengthUnit::Metre,
         );
         assert!(text.contains("            level (0 1);\n"));
+        assert!(text.contains("                    level (0 1);\n"));
+        assert!(text.contains("    nCellsBetweenLevels 3;\n"));
         assert!(text.contains("    resolveFeatureAngle 30;\n"));
     }
 
@@ -975,14 +1369,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (mesh, patches) = wing_fuselage();
         let settings = MeshSettings {
-            surface_level_min: 1,
-            surface_level_max: 2,
             layers: LayerSettings {
                 n_surface_layers: 4,
                 expansion_ratio: 1.15,
                 final_layer_thickness: 0.4,
                 min_thickness: 0.05,
             },
+            ..settings_for(&mesh, &patches)
         };
         write_case(
             &dir,
@@ -1069,7 +1462,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let settings = MeshSettings {
                 layers,
-                ..Default::default()
+                ..settings_for(&mesh, &patches)
             };
             let err = write_case(
                 &dir,
@@ -1101,11 +1494,12 @@ mod tests {
     /// 28.28 → 28), and a second √2 step (factor 2) gives 40³; nothing else in the dict changes.
     #[test]
     fn test_tor_07_nfsnsub_rescale_block_mesh_cells_by_root2_and_2() {
-        let bbox = geometry::mesh::BoundingBox {
-            min: [0.0, 0.0, 0.0],
-            max: [1.0, 1.0, 1.0],
-        };
-        let original = block_mesh_dict_text(&bbox, 1.0, 2.0, LengthUnit::Metre);
+        let original = block_mesh_dict_text(
+            [-1.0, -1.0, -1.0],
+            [3.0, 2.0, 2.0],
+            [20, 20, 20],
+            LengthUnit::Metre,
+        );
         assert!(original.contains("(20 20 20)"));
 
         let r1 = rescale_block_mesh_cells(&original, std::f64::consts::SQRT_2).unwrap();
@@ -1148,7 +1542,7 @@ mod tests {
             &[],
             &PatchSet::default(),
             [-5.0, 0.5, 0.0],
-            &MeshSettings::default(),
+            &settings_for(&test_mesh(), &PatchSet::default()),
         )
         .expect("write_case");
 
@@ -1171,5 +1565,303 @@ mod tests {
         assert!(solution.contains("object      fvSolution;"));
         assert!(solution.contains("solvers"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wing box reference case (docs/requirements/fixtures/wing-box.md): a closed box from
+    /// (0,0,0) to (1000,100,200) mm, every face named `wing`, in a domain of 10 chords upstream
+    /// and 20 downstream.
+    fn wing_box() -> (TriangleMesh, PatchSet, DomainBox) {
+        let (mesh, mut patches) = box_geometry([1000.0, 100.0, 200.0]);
+        patches.patches[0].name = "wing".to_string();
+        (
+            mesh,
+            patches,
+            DomainBox {
+                upstream_chords: 10.0,
+                downstream_chords: 20.0,
+            },
+        )
+    }
+
+    fn wing_settings(base: f64, min: u32, max: u32) -> MeshSettings {
+        MeshSettings {
+            base_cell_size: Some(base),
+            surface_levels: vec![PatchLevels {
+                patch: "wing".to_string(),
+                min,
+                max,
+                derived: false,
+            }],
+            ..MeshSettings::default()
+        }
+    }
+
+    fn write_wing_case(label: &str, settings: &MeshSettings) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-wing-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mesh, patches, domain) = wing_box();
+        write_case(
+            &dir,
+            &mesh,
+            LengthUnit::Millimetre,
+            &domain,
+            &[],
+            &patches,
+            [-5000.0, 50.0, 100.0],
+            settings,
+        )
+        .expect("write_case");
+        let snappy = std::fs::read_to_string(dir.join("system/snappyHexMeshDict"))
+            .unwrap()
+            .replace('\r', "");
+        (dir, snappy)
+    }
+
+    /// TOR-02-92ZLqEt: the wing box domain (31000 × 20100 × 20200 mm) at a 250 mm base cell size
+    /// gives ceil(L / 250) = 124 × 81 × 81 cells, an achieved size of 250.000 / 248.148 /
+    /// 249.383 mm, no edge longer than 250 mm, and that count in the written blockMeshDict.
+    #[test]
+    fn test_tor_02_92zlqet_wing_box_base_250mm_gives_124_81_81_cells() {
+        let (mesh, _, domain) = wing_box();
+        let (min, max) = domain_bounds(&mesh, &domain);
+        assert_eq!(min, [-10000.0, -10000.0, -10000.0]);
+        assert_eq!(max, [21000.0, 10100.0, 10200.0]);
+        let (counts, sizes) = background_cells(min, max, 250.0).unwrap();
+        assert_eq!(counts, [124, 81, 81]);
+        for (got, want) in sizes.iter().zip([250.000, 248.148, 249.383]) {
+            assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+            assert!(*got <= 250.0);
+        }
+        let (dir, _) = write_wing_case("92zl", &wing_settings(250.0, 5, 5));
+        let block = std::fs::read_to_string(dir.join("system/blockMeshDict")).unwrap();
+        assert!(block.contains("(124 81 81)"), "{block}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-02-YcWdTQp: a zero or non-finite base cell size is refused with the field's text.
+    #[test]
+    fn test_tor_02_ycwdtqp_background_cells_refuses_bad_base() {
+        for base in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                background_cells([0.0; 3], [1.0; 3], base),
+                Err("Base cell size must be greater than 0. Enter a positive size.".to_string())
+            );
+        }
+        assert!(background_cells([0.0; 3], [1.0e9; 3], 1.0).is_err());
+    }
+
+    /// TOR-02-lPT1Yub: `wing` at Min and Max level 5 is written as its own region level.
+    #[test]
+    fn test_tor_02_lpt1yub_region_levels_written_per_patch() {
+        let (dir, snappy) = write_wing_case("lpt1", &wing_settings(250.0, 5, 5));
+        assert!(snappy
+            .contains("                wing\n                {\n                    level (5 5);"));
+        // The graded near-surface shell that keeps a thin body from being lost between cell
+        // centres: one parent-cell size (in metres) per level, finest first.
+        assert!(
+            snappy.contains(
+                "        geometryShape\n        {\n            mode distance;\n            levels ((0.015625 5) (0.03125 4) (0.0625 3) (0.125 2) (0.25 1));\n        }"
+            ),
+            "{snappy}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // With every surface at level 0 there is nothing to grade: no shell.
+        let (dir, snappy) = write_wing_case("lpt1-l0", &wing_settings(250.0, 0, 0));
+        assert!(!snappy.contains("mode distance;"), "{snappy}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #55 — no silent defaults: a surface region with no levels is refused.
+    #[test]
+    fn test_write_case_refuses_region_without_levels() {
+        let (mesh, patches, domain) = wing_box();
+        let settings = MeshSettings {
+            base_cell_size: Some(250.0),
+            ..MeshSettings::default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-nolevels-{}",
+            std::process::id()
+        ));
+        let err = write_case(
+            &dir,
+            &mesh,
+            LengthUnit::Millimetre,
+            &domain,
+            &[],
+            &patches,
+            [-5000.0, 50.0, 100.0],
+            &settings,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("no refinement levels for surface 'wing'"));
+        assert!(!dir.join("system/snappyHexMeshDict").exists());
+    }
+
+    /// TOR-02-MJCfHfs: the four fixture zones are written as searchable shapes in metres, each
+    /// with its own `mode inside` level, under generated keys; the closed surface's STL is
+    /// re-written as `zone3.stl` in metres.
+    #[test]
+    fn test_tor_02_mjcfhfs_zone_dict_text_per_shape() {
+        let stl_dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-zone-stl-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&stl_dir).unwrap();
+        let (cube, _) = box_geometry([2000.0, 2000.0, 2000.0]);
+        let mut cube = cube;
+        for v in &mut cube.vertices {
+            *v = [v[0] + 13000.0, v[1] - 1000.0, v[2] - 1000.0];
+        }
+        let stl = stl_dir.join("user cube (1).stl");
+        geometry::stl::write(&cube, &stl).unwrap();
+
+        let mut settings = wing_settings(250.0, 0, 0);
+        settings.zones = vec![
+            RefinementZone {
+                shape: ZoneShape::Box {
+                    min: [3000.0, -1000.0, -1000.0],
+                    max: [5000.0, 1000.0, 1000.0],
+                },
+                level: 2,
+            },
+            RefinementZone {
+                shape: ZoneShape::Sphere {
+                    centre: [-3000.0, 0.0, 0.0],
+                    radius: 1000.0,
+                },
+                level: 3,
+            },
+            RefinementZone {
+                shape: ZoneShape::Cylinder {
+                    point1: [8000.0, 0.0, 0.0],
+                    point2: [10000.0, 0.0, 0.0],
+                    radius: 800.0,
+                },
+                level: 2,
+            },
+            RefinementZone {
+                shape: ZoneShape::ClosedSurface { source: stl },
+                level: 1,
+            },
+        ];
+        let (dir, snappy) = write_wing_case("zones", &settings);
+        for expected in [
+            "    zone0\n    {\n        type searchableBox;\n        min (3 -1 -1);\n        max (5 1 1);\n    }",
+            "    zone1\n    {\n        type searchableSphere;\n        centre (-3 0 0);\n        radius 1;\n    }",
+            "    zone2\n    {\n        type searchableCylinder;\n        point1 (8 0 0);\n        point2 (10 0 0);\n        radius 0.8;\n    }",
+            "    zone3.stl\n    {\n        type triSurfaceMesh;\n        name zone3;\n    }",
+        ] {
+            assert!(snappy.contains(expected), "missing {expected}\n{snappy}");
+        }
+        for (key, level) in [("zone0", 2), ("zone1", 3), ("zone2", 2), ("zone3", 1)] {
+            assert!(
+                snappy.contains(&format!(
+                    "        {key}\n        {{\n            mode inside;\n            levels ((1e15 {level}));"
+                )),
+                "{key}"
+            );
+        }
+        assert!(snappy.contains("    nCellsBetweenLevels 3;\n"));
+        // Security: the user's file name never reaches the case.
+        assert!(!snappy.contains("user cube"));
+        let zone_stl = std::fs::read_to_string(dir.join("constant/triSurface/zone3.stl")).unwrap();
+        assert!(zone_stl.contains("vertex 15 1 1"), "{zone_stl}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&stl_dir);
+    }
+
+    /// TOR-02-5mrbAla: an S-01 refinement box is written at its edited level (3), or at the
+    /// shown default 2 when the user has not edited it.
+    #[test]
+    fn test_tor_02_5mrbala_geometry_box_level_written() {
+        let (mesh, patches, domain) = wing_box();
+        let boxes = [RefinementBox::around_mesh(&mesh)];
+        for (levels, expected) in [(vec![], 2), (vec![Some(3)], 3)] {
+            let dir = std::env::temp_dir().join(format!(
+                "stokesfoam-case-writer-gbox-{expected}-{}",
+                std::process::id()
+            ));
+            let settings = MeshSettings {
+                geometry_box_levels: levels,
+                ..wing_settings(250.0, 0, 0)
+            };
+            write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Millimetre,
+                &domain,
+                &boxes,
+                &patches,
+                [-5000.0, 50.0, 100.0],
+                &settings,
+            )
+            .unwrap();
+            let snappy = std::fs::read_to_string(dir.join("system/snappyHexMeshDict"))
+                .unwrap()
+                .replace('\r', "");
+            assert!(snappy.contains(&format!(
+                "        geometryBox0\n        {{\n            mode inside;\n            levels ((1e15 {expected}));"
+            )));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// TOR-02-vxorSeC: an unmeshable zone stops `write_case` before anything is written.
+    #[test]
+    fn test_tor_02_vxorsec_write_case_refuses_bad_zone() {
+        let (mesh, patches, domain) = wing_box();
+        let mut settings = wing_settings(250.0, 0, 0);
+        settings.zones = vec![RefinementZone {
+            shape: ZoneShape::Box {
+                min: [30000.0, 0.0, 0.0],
+                max: [31000.0, 100.0, 100.0],
+            },
+            level: 2,
+        }];
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-badzone-{}",
+            std::process::id()
+        ));
+        let err = write_case(
+            &dir,
+            &mesh,
+            LengthUnit::Millimetre,
+            &domain,
+            &[],
+            &patches,
+            [-5000.0, 50.0, 100.0],
+            &settings,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("lies outside the domain"));
+        assert!(!dir.join("system/snappyHexMeshDict").exists());
+    }
+
+    /// TOR-02-nR3Jm1M: with the upstream distance at 0 chords, faces of `wing` lie on the domain
+    /// boundary; the fixture domain encloses it strictly.
+    #[test]
+    fn test_tor_02_nr3jm1m_patch_outside_domain() {
+        let (mesh, patches, domain) = wing_box();
+        assert_eq!(patch_outside_domain(&mesh, &patches, &domain), None);
+        let flush = DomainBox {
+            upstream_chords: 0.0,
+            downstream_chords: 20.0,
+        };
+        assert_eq!(
+            patch_outside_domain(&mesh, &patches, &flush).as_deref(),
+            Some("wing")
+        );
+        assert_eq!(
+            patch_outside_domain_problem("wing"),
+            "Cannot mesh: patch 'wing' lies on or outside the domain boundary, so the mesh would \
+             not contain it. Set the upstream and downstream distances above 0 on the Geometry \
+             Workspace (S-01) so the domain encloses 'wing'."
+        );
     }
 }

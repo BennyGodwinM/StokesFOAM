@@ -985,7 +985,13 @@ mod tests {
             &[],
             &PatchSet::default(),
             [-0.5, 0.5, 0.0],
-            &meshing::case_writer::MeshSettings::default(),
+            &meshing::resolution_defaults::default_settings(
+                &geometry::mesh::TriangleMesh {
+                    vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    triangles: vec![[0, 1, 2]],
+                },
+                &PatchSet::default(),
+            ),
         )
         .expect("meshing case files");
         for (relative, text) in stub_backend::fixtures::block_row_polymesh_files(2) {

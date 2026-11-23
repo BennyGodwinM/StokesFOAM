@@ -21,7 +21,7 @@ geometry
             body { name body; }
         }
     }
-    refinementBox0
+    geometryBox0
     {
         type searchableBox;
         min (-0.100000024 -0.05 -0.050000004);
@@ -31,8 +31,8 @@ geometry
 
 castellatedMeshControls
 {
-    maxLocalCells 1000000;
-    maxGlobalCells 2000000;
+    maxLocalCells 10000000;
+    maxGlobalCells 50000000;
     minRefinementCells 10;
     maxLoadUnbalance 0.10;
     nCellsBetweenLevels 3;
@@ -43,13 +43,13 @@ castellatedMeshControls
     {
         geometryShape
         {
-            level (0 0);
+            level (6 6);
             patchInfo { type wall; }
             regions
             {
                 body
                 {
-                    level (0 0);
+                    level (6 6);
                     patchInfo { type wall; }
                 }
             }
@@ -58,6 +58,16 @@ castellatedMeshControls
     resolveFeatureAngle 30;
     refinementRegions
     {
+        geometryBox0
+        {
+            mode inside;
+            levels ((1e15 2));
+        }
+        geometryShape
+        {
+            mode distance;
+            levels ((0.015625 6) (0.03125 5) (0.0625 4) (0.125 3) (0.25 2) (0.5 1));
+        }
     }
     locationInMesh (-2 0.05 0.1);
     allowFreeStandingZoneFaces true;
