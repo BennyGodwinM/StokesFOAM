@@ -19,6 +19,9 @@ use std::sync::{mpsc, Arc};
 /// TOR-08-9pSr1Ek: the crash-relaunch dialog's title and body, verbatim from the S-01
 /// wireframe.
 pub const RECOVER_DIALOG_TITLE: &str = "Recover Project?";
+/// Issue #146: the log line written when the Recover Project? prompt is first drawn; the system
+/// check (`tests/recover_prompt_system.rs`) reads it from the launched process's stderr.
+pub const RECOVER_PROMPT_PAINTED: &str = "Recover Project? prompt painted";
 pub const RECOVER_DIALOG_BODY: &str = "An unclean shutdown was detected. Recovering restores the \
                                        project to its state just before the crash.";
 
@@ -261,6 +264,9 @@ pub struct GeometryWorkspace {
     pub selected_faces: Vec<u32>,
     /// The preview's screen-to-model mapping from the last frame it was drawn.
     pub preview_transform: Option<PreviewTransform>,
+    /// Where the top-down preview was last painted: the box-select surface (issue #123 tests
+    /// start their drags on its edges).
+    pub preview_rect: Option<egui::Rect>,
     pub preview_drag_start: Option<egui::Pos2>,
     pub patches: PatchSet,
     pub patch_naming_dialog_open: bool,
@@ -342,6 +348,7 @@ impl Default for GeometryWorkspace {
             repair_started_at: None,
             selected_faces: Vec::new(),
             preview_transform: None,
+            preview_rect: None,
             preview_drag_start: None,
             patches: PatchSet::default(),
             patch_naming_dialog_open: false,
@@ -1398,6 +1405,12 @@ impl GeometryWorkspace {
             return;
         };
         if self.recover_needs_initial_focus {
+            // Issue #146: the frame that first draws the prompt says so, so a system check can
+            // time the launch to the prompt from outside the process (a log line on stderr).
+            tracing::info!(
+                "{RECOVER_PROMPT_PAINTED} ({})",
+                crate::gui::window_note(ctx)
+            );
             recover.request_focus();
             self.recover_needs_initial_focus = false;
         }
@@ -1744,6 +1757,7 @@ impl GeometryWorkspace {
             );
         }
         self.preview_transform = Some(transform);
+        self.preview_rect = Some(response.rect);
         if response.drag_stopped() {
             if let (Some(start), Some(end)) = (self.preview_drag_start.take(), current) {
                 self.box_select_screen(start, end);

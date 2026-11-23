@@ -9,7 +9,7 @@ use stub_backend::StubBackend;
 
 const SCREEN: egui::Vec2 = egui::vec2(1600.0, 2400.0);
 
-fn unique_dir(label: &str) -> PathBuf {
+pub(super) fn unique_dir(label: &str) -> PathBuf {
     use std::sync::atomic::AtomicU32;
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -46,7 +46,7 @@ fn stub_run(wing_faces: usize) -> StubBackend {
 
 /// A millimetre-project workspace for the wing box, its case folder holding a mesh boundary
 /// with `wing` at `wing_faces` faces after each stub run.
-fn wing_workspace(label: &str, wing_faces: usize) -> MeshWorkspace {
+pub(super) fn wing_workspace(label: &str, wing_faces: usize) -> MeshWorkspace {
     let ws = MeshWorkspace {
         case_dir: unique_dir(label),
         length_unit: Some(LengthUnit::Millimetre),
@@ -84,13 +84,16 @@ fn frame(ctx: &egui::Context, ws: &mut MeshWorkspace) -> (Vec<String>, ScreenAct
 }
 
 /// Two frames (grids lay out on the first and paint from the second).
-fn show(ctx: &egui::Context, ws: &mut MeshWorkspace) -> Vec<String> {
+pub(super) fn show(ctx: &egui::Context, ws: &mut MeshWorkspace) -> Vec<String> {
     frame(ctx, ws);
     frame(ctx, ws).0
 }
 
 /// Starts a run the way `gui.rs` does; returns whether a mesher process was started.
-fn click_mesh(ws: &mut MeshWorkspace, project: Option<(&std::path::Path, &str)>) -> bool {
+pub(super) fn click_mesh(
+    ws: &mut MeshWorkspace,
+    project: Option<(&std::path::Path, &str)>,
+) -> bool {
     let (mesh, patches, domain) = wing_box();
     let started = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&started);
@@ -113,7 +116,7 @@ fn click_mesh(ws: &mut MeshWorkspace, project: Option<(&std::path::Path, &str)>)
     started.load(Ordering::Relaxed)
 }
 
-fn finish(ws: &mut MeshWorkspace) {
+pub(super) fn finish(ws: &mut MeshWorkspace) {
     for _ in 0..1000 {
         if ws.poll_mesh() {
             return;
@@ -123,7 +126,7 @@ fn finish(ws: &mut MeshWorkspace) {
     panic!("mesh run did not finish");
 }
 
-fn sync(ws: &mut MeshWorkspace) {
+pub(super) fn sync(ws: &mut MeshWorkspace) {
     let (mesh, patches, domain) = wing_box();
     ws.resolution.sync(&mesh, &domain, &patches, &[]);
 }
@@ -198,13 +201,13 @@ fn test_tor_02_ucwakpo_defaults_shown_labelled_and_recorded() {
         "Mesh run resolution: base cell size 500 mm (geometry-derived default); 'wing' Min level \
          6 and Max level 6 (geometry-derived default); near-surface refinement added \
          automatically: level 6 within 15.625 mm, level 5 within 31.25 mm, level 4 within 62.5 \
-         mm, level 3 within 125 mm, level 2 within 250 mm, level 1 within 500 mm"
+         mm, level 3 within 125 mm, level 2 within 250 mm, level 1 within 500 mm; Refinement shells: off"
     );
     let _ = std::fs::remove_dir_all(&ws.case_dir);
     let _ = std::fs::remove_dir_all(&project);
 }
 
-fn assert_field_error(
+pub(super) fn assert_field_error(
     ctx: &egui::Context,
     ws: &mut MeshWorkspace,
     field: ResolutionField,

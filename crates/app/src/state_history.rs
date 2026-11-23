@@ -152,6 +152,16 @@ fn sections(state: &ProjectState) -> Vec<(String, Section)> {
             format!("{}–{}{derived}", levels.min, levels.max),
         ));
     }
+    out.push(scalar(
+        "Refinement shells",
+        match s.shells {
+            Some(sh) => format!(
+                "{} shells from {} (ratio {})",
+                sh.count, sh.inner_distance, sh.growth_ratio
+            ),
+            None => "off".to_string(),
+        },
+    ));
     out.push((
         "Refinement zone".to_string(),
         Section::List(s.zones.iter().map(zone_label).collect()),
