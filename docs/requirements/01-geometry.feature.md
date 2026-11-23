@@ -233,10 +233,10 @@ Scenario: [TOR-01-15Ha9W0] The Geometry Workspace shall reject a wrap resolution
 # About, Settings, and Layout
 # --------------------------------------------------------------------------------------------------
 
-Scenario: [TOR-01-RtqU4xu] The About dialog shall show the OpenFOAM licence, state that OpenFOAM runs as a separate program and is not linked into the application, and state that the application is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation
+Scenario: [TOR-01-6mzIe5M] The About dialog shall show the OpenFOAM licence, state that OpenFOAM runs as a separate program and is not linked into the application, and state that the application is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation
     Given the application is open
     When the user chooses Help > About
-    Then the About dialog should name OpenFOAM and its licence, the GNU General Public License version 3
+    Then the About dialog should name OpenFOAM and its licence, the GNU General Public License version 3 or later
     And it should state that OpenFOAM runs as a separate program and is not linked into StokesFOAM
     And it should state that StokesFOAM is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation
 
