@@ -434,12 +434,16 @@ impl MeshWorkspace {
         }
         if outcome.stage_failed.is_some() {
             self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
+            if let Some(banner) = &self.error {
+                tracing::error!("meshing: {}", banner.problem);
+            }
             self.last_outcome = Some(outcome);
             self.state = ScreenState::Error;
             return;
         }
         if outcome.checks.is_empty() {
             // H1: an empty check table is never a pass.
+            tracing::error!("meshing: checkMesh reported no quality checks");
             self.error = Some(ErrorBanner::new(
                 "Mesh quality could not be checked: checkMesh reported no quality checks.",
                 "See the log for checkMesh's output, then click Re-mesh.",
@@ -449,6 +453,11 @@ impl MeshWorkspace {
             self.state = ScreenState::Error;
             return;
         }
+        tracing::info!(
+            "meshing: finished; {} of {} quality checks passed",
+            outcome.checks.iter().filter(|c| c.passed).count(),
+            outcome.checks.len()
+        );
         self.last_outcome = Some(outcome);
         self.error = None;
         self.state = ScreenState::Populated;
