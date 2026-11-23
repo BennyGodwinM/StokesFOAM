@@ -3484,7 +3484,7 @@ fn test_tor_05_7bqk6wh_export_report_writes_case_values_and_metadata() {
     let first = std::fs::read_to_string(dir.join("report-1.txt")).expect("the report exists");
     assert!(first.contains("Point readout: no point picked on the cut plane.\n"));
     assert!(!first.contains("Point ("), "no fabricated point");
-    let written = format!("Report written to {}.", dir.join("report-1.txt").display());
+    let written = "Report written to report-1.txt in the folder you chose.".to_string();
     assert!(painted(&output, &written), "{:?}", text_list(&output));
 
     // Pick a point, then export again.
@@ -3641,11 +3641,11 @@ fn test_tor_05_ndyx1ws_half_written_time_directory_shows_error_and_retry_loads()
     let output = open_s05(&ctx, &mut app, &[RETRY_LABEL]);
     assert!(painted(
         &output,
-        "Could not read the result fields: the time directory is incomplete."
+        "Could not read the case: 1000/U is incomplete: the file is not in the time directory (OpenFOAM may not have written it yet)."
     ));
     assert!(painted(
         &output,
-        "Wait for the run to finish writing, then retry."
+        "Wait for the run to finish writing it, then retry."
     ));
 
     write_reference_case(&case_dir); // the solver finishes writing U.

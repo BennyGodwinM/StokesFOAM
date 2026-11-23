@@ -127,9 +127,11 @@ impl std::fmt::Display for FileError {
     }
 }
 
-/// `path` relative to the case: from its last `constant` or `system` folder
-/// (`constant/polyMesh/sets/skewFaces`), or `<time>/<field>` for a result field, or just the file
-/// name. Never an absolute path.
+/// `path` relative to the case: `constant/polyMesh/sets/skewFaces`, `system/controlDict`,
+/// `<time>/<field>` for a result field, or just the file name. Never an absolute path, and never
+/// a folder above the case: a case that sits under a folder called `system` or `constant`
+/// (`C:\system\wing\log.txt`) is not read as `system/wing/log.txt` — a `constant` or `system`
+/// folder is the case's own only when what follows it is a known OpenFOAM layout.
 pub fn case_relative(path: &Path) -> String {
     let parts: Vec<String> = path
         .components()
@@ -138,13 +140,49 @@ pub fn case_relative(path: &Path) -> String {
             _ => None,
         })
         .collect();
-    if let Some(i) = parts.iter().rposition(|p| p == "constant" || p == "system") {
-        return parts[i..].join("/");
-    }
-    if parts.len() >= 2 && parts[parts.len() - 2].parse::<f64>().is_ok() {
+    // The folders `constant` holds that StokesFOAM names files in.
+    const CONSTANT_FOLDERS: [&str; 4] = [
+        "polyMesh",
+        "triSurface",
+        "extendedFeatureEdgeMesh",
+        "geometry",
+    ];
+    let is_time = |s: &str| s.parse::<f64>().is_ok();
+    if parts.len() >= 2 && is_time(&parts[parts.len() - 2]) {
         return parts[parts.len() - 2..].join("/");
     }
+    if let Some(i) = parts.iter().rposition(|p| p == "constant" || p == "system") {
+        let after = &parts[i + 1..];
+        let own = if parts[i] == "system" {
+            after.len() == 1
+        } else {
+            after.len() == 1
+                || after
+                    .first()
+                    .is_some_and(|d| CONSTANT_FOLDERS.contains(&d.as_str()))
+        };
+        if own {
+            return parts[i..].join("/");
+        }
+    }
     parts.last().cloned().unwrap_or_default()
+}
+
+/// A parser's untyped `Incomplete` named for `path` (relative to the case) with `detail`; any
+/// other error passes through.
+pub(crate) fn name_incomplete(
+    error: crate::PostProcessingError,
+    path: &Path,
+    detail: &str,
+) -> crate::PostProcessingError {
+    match error {
+        crate::PostProcessingError::Incomplete => {
+            FileProblem::new(FileErrorKind::Incomplete, detail)
+                .for_file(path)
+                .into()
+        }
+        other => other,
+    }
 }
 
 /// How a file's numbers are stored.
@@ -832,6 +870,20 @@ mod tests {
         let p = Path::new(r"C:\Users\someone\proj\case\system\controlDict");
         assert_eq!(case_relative(p), "system/controlDict");
         assert_eq!(case_relative(Path::new(r"C:\x\y\points")), "points");
+        // A case under a folder called `system` or `constant` never shows that parent folder.
+        assert_eq!(
+            case_relative(Path::new(r"C:\system\wing\mesh.log")),
+            "mesh.log"
+        );
+        assert_eq!(
+            case_relative(Path::new(r"C:\constant\wing\log.txt")),
+            "log.txt"
+        );
+        assert_eq!(
+            case_relative(Path::new(r"C:\system\wing\constant\polyMesh\points")),
+            "constant/polyMesh/points"
+        );
+        assert_eq!(case_relative(Path::new(r"C:\system\wing\0.5\p")), "0.5/p");
     }
 
     /// Issue #112 review: a truncated binary file, and a count larger than the file, each give

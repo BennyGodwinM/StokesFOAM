@@ -49,19 +49,22 @@ pub enum CaseLoadError {
     DecomposedOnly,
     /// `constant/polyMesh` is absent.
     MeshMissing,
-    /// `constant/polyMesh` exists but is inconsistent (a face naming a point that does not exist,
-    /// an owner list shorter than the faces).
-    MeshUnreadable,
     /// TOR-05-NdYX1ws: the final time directory is missing `U`/`p`, or a field file is
     /// truncated, mistyped, or shorter than the mesh — it is still being written.
     Incomplete,
+    /// Issue #151: a mesh or result file that is still being written or ends early (the typed
+    /// `Incomplete` kind): the file relative to the case, and why.
+    IncompleteFile { file: String, detail: String },
+    /// Issue #151: a mesh or result file that could not be opened or read (a permission error, a
+    /// file in use): the file relative to the case, and the cause.
+    Unreadable { file: String, detail: String },
     /// The user cancelled the load.
     Cancelled,
 }
 
 /// Issue #151: the case-load error a file problem maps to, by its typed kind, never by message
-/// text. `None` for the kinds that mean "wait and retry" or "inconsistent", which the caller maps
-/// to `Incomplete` (fields) or `MeshUnreadable` (mesh).
+/// text. `None` only for an error that carries no file (the parsers' own `Incomplete`), which the caller maps
+/// to `Incomplete`.
 fn file_problem(error: &PostProcessingError) -> Option<CaseLoadError> {
     use crate::foam_files::FileErrorKind;
     let PostProcessingError::File(e) = error else {
@@ -74,7 +77,14 @@ fn file_problem(error: &PostProcessingError) -> Option<CaseLoadError> {
             file: e.file.clone(),
             detail: e.detail.clone(),
         }),
-        FileErrorKind::Incomplete | FileErrorKind::Unreadable => None,
+        FileErrorKind::Incomplete => Some(CaseLoadError::IncompleteFile {
+            file: e.file.clone(),
+            detail: e.detail.clone(),
+        }),
+        FileErrorKind::Unreadable => Some(CaseLoadError::Unreadable {
+            file: e.file.clone(),
+            detail: e.detail.clone(),
+        }),
     }
 }
 
@@ -171,14 +181,14 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
         });
     }
     let poly_mesh = poly_mesh::load_poly_mesh(case_dir)
-        .map_err(|e| file_problem(&e).unwrap_or(CaseLoadError::MeshUnreadable))?;
+        .map_err(|e| file_problem(&e).unwrap_or(CaseLoadError::Incomplete))?;
 
     check(cancel)?;
     let fields = field_reader::read_result_fields(&time_dir)
         .map_err(|e| file_problem(&e).unwrap_or(CaseLoadError::Incomplete))?;
     fields
-        .validate_against_cell_count(poly_mesh.cell_centers.len())
-        .map_err(|_| CaseLoadError::Incomplete)?;
+        .validate_against_cell_count(poly_mesh.cell_centers.len(), &time_dir)
+        .map_err(|e| file_problem(&e).unwrap_or(CaseLoadError::Incomplete))?;
 
     check(cancel)?;
     let nu = crate::derived_fields::read_case_kinematic_viscosity(case_dir);
@@ -343,12 +353,36 @@ mod tests {
 
         // A mesh with a NaN coordinate is damaged, not loaded.
         write_one_cell_mesh(&case_dir, "(nan 0 0)");
-        assert_eq!(load(&case_dir), Err(CaseLoadError::MeshUnreadable));
+        assert_eq!(
+            load(&case_dir),
+            Err(CaseLoadError::Damaged {
+                file: "constant/polyMesh".into(),
+                detail: "the points, faces, owner and neighbour files do not agree (a face names a point that does not exist, or an owner list does not match the faces)".into(),
+            })
+        );
 
         // A good mesh, but U not yet written: incomplete.
         write_one_cell_mesh(&case_dir, "(0 0 0)");
         std::fs::remove_file(case_dir.join("1000").join("U")).unwrap();
-        assert_eq!(load(&case_dir), Err(CaseLoadError::Incomplete));
+        match load(&case_dir) {
+            Err(CaseLoadError::IncompleteFile { file, detail }) => {
+                assert_eq!(file, "1000/U");
+                assert!(detail.contains("not in the time directory"), "{detail}");
+            }
+            other => panic!("expected IncompleteFile, got {:?}", other.err()),
+        }
+
+        // A field that cannot be opened (here a folder where the file should be; in the field a
+        // permission error) is Unreadable and named, not "incomplete".
+        std::fs::create_dir(case_dir.join("1000").join("U")).unwrap();
+        match load(&case_dir) {
+            Err(CaseLoadError::Unreadable { file, detail }) => {
+                assert_eq!(file, "1000/U");
+                assert!(!detail.is_empty());
+            }
+            other => panic!("expected Unreadable, got {:?}", other.err()),
+        }
+        std::fs::remove_dir(case_dir.join("1000").join("U")).unwrap();
 
         // Complete.
         write_fields(&case_dir.join("1000"));

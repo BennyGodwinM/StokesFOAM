@@ -27,6 +27,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation};
 
+/// A file or folder named in a message: its own name, never the path to it (issue #151) — the
+/// sweep file names the folder, so the name is enough to find it.
+fn short_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "the folder".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SweepError(pub String);
 
@@ -192,7 +201,7 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
             SweepError(format!(
                 "sweep file is invalid: project '{}' is not a StokesFOAM project file. Set \
                  project to the project's {PROJECT_FILE_SUFFIX} file, then try again.",
-                project.display()
+                short_name(&project)
             ))
         })?
         .to_string();
@@ -201,7 +210,7 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
         return Err(SweepError(format!(
             "sweep file is invalid: the project folder '{}' does not exist. Set project to an \
              existing project's {PROJECT_FILE_SUFFIX} file, then try again.",
-            project_dir.display()
+            short_name(&project_dir)
         )));
     }
     Ok(SweepFile {
@@ -301,7 +310,7 @@ fn apply_combination(variant_dir: &Path, combination: &toml::Table) -> Result<()
                 SweepError(format!(
                     "could not write {dictionary} in '{}' ({e}). Check the folder is writable \
                      and try again.",
-                    variant_dir.display()
+                    short_name(variant_dir)
                 ))
             })?;
             applied = true;
@@ -329,21 +338,21 @@ pub fn generate_case_variants(
     if !sweep.base_case.is_dir() {
         return Err(SweepError(format!(
             "the base case folder '{}' does not exist. Check the base case path and try again.",
-            sweep.base_case.display()
+            short_name(&sweep.base_case)
         )));
     }
     if output_dir.exists() {
         return Err(SweepError(format!(
             "the case variants folder '{}' already exists from an earlier sweep. Move or delete \
              it, then run the sweep again.",
-            output_dir.display()
+            short_name(output_dir)
         )));
     }
     let io_error = |e: std::io::Error| {
         SweepError(format!(
             "could not create the case variants in '{}' ({e}). Check the folder is writable \
              and try again.",
-            output_dir.display()
+            short_name(output_dir)
         ))
     };
     std::fs::create_dir_all(output_dir).map_err(io_error)?;

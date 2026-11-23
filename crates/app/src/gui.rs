@@ -2675,7 +2675,13 @@ impl StokesFoamApp {
             (self.log_opener)(&path).map_err(|e| {
                 ErrorBanner::new(
                     format!("Could not open the solver log of {} ({e}).", record.id),
-                    format!("Open {} in a text editor.", path.display()),
+                    format!(
+                        "Open {} (in the case's run folder) in a text editor.",
+                        path.file_name().map_or_else(
+                            || "the solver log".to_string(),
+                            |n| n.to_string_lossy().into_owned()
+                        )
+                    ),
                     "Dismiss",
                 )
             })
@@ -2799,8 +2805,7 @@ impl StokesFoamApp {
         #[cfg(windows)]
         if let Err(e) = std::process::Command::new("notepad").arg(&log_path).spawn() {
             self.mesh.log_problem = Some(format!(
-                "Could not open the log in Notepad ({e}). Open {} in a text editor.",
-                log_path.display()
+                "Could not open the log in Notepad ({e}). Open mesh.log in the case folder in a text editor."
             ));
         }
         #[cfg(not(windows))]

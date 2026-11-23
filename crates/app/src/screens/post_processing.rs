@@ -303,7 +303,7 @@ impl Default for PostProcessing {
 pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
     let (problem, next_action): (String, &str) = match error {
         CaseLoadError::Incomplete => (
-            "Could not read the result fields: the time directory is incomplete.".into(),
+            "Could not read the case: 1000/U is incomplete: the file is not in the time directory (OpenFOAM may not have written it yet).".into(),
             "Wait for the run to finish writing, then retry.",
         ),
         CaseLoadError::NoResults => (
@@ -322,9 +322,14 @@ pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
             "Could not read the mesh: the case has no constant/polyMesh.".into(),
             "Mesh the case on the Mesh tab, then retry.",
         ),
-        CaseLoadError::MeshUnreadable => (
-            "Could not read the mesh: constant/polyMesh is damaged or inconsistent.".into(),
-            "Re-run the mesher for this case, then retry.",
+        CaseLoadError::IncompleteFile { file, detail } => (
+            format!("Could not read the case: {file} is incomplete: {detail}."),
+            "Wait for the run to finish writing it, then retry.",
+        ),
+        CaseLoadError::Unreadable { file, detail } => (
+            format!("Could not read the case: {file} could not be opened ({detail})."),
+            "Check that the file exists and that you can read the case folder (no other program \
+             has it locked), then retry.",
         ),
         CaseLoadError::Compressed(file) => (
             format!(
@@ -859,7 +864,7 @@ impl PostProcessing {
         self.field_names()
             .into_iter()
             .map(|name| {
-                let unit = fields.unit(&name).to_string();
+                let unit = self.unit_of(&name);
                 let resolved = self.resolved_axes;
                 let text = if let Some(values) = fields.scalar_values(&name, n) {
                     derived_fields::reconstruct_scalar_at(point, cell, mesh, resolved, &values)
@@ -1000,7 +1005,12 @@ impl PostProcessing {
             Ok(()) => {
                 tracing::info!("post-processing: report written");
                 self.report_banner = None;
-                self.report_status = Some(format!("Report written to {}.", path.display()));
+                let name = path.file_name().map_or_else(
+                    || "the report".to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                self.report_status =
+                    Some(format!("Report written to {name} in the folder you chose."));
             }
             Err(banner) => {
                 self.report_status = None;
@@ -1898,6 +1908,42 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::fixtures::{self, linear_p, linear_u, KINEMATIC, PASCALS};
+
+    /// Issue #151: an unreadable or still-being-written file is named in the banner, with its
+    /// cause and the next action — not folded into "the time directory is incomplete".
+    #[test]
+    fn test_issue_151_unreadable_and_incomplete_files_are_named_in_the_banner() {
+        let unreadable = load_error_banner(CaseLoadError::Unreadable {
+            file: "1000/U".into(),
+            detail: "Access is denied. (os error 5)".into(),
+        });
+        assert!(
+            unreadable.problem.contains("1000/U"),
+            "{}",
+            unreadable.problem
+        );
+        assert!(
+            unreadable.problem.contains("Access is denied"),
+            "{}",
+            unreadable.problem
+        );
+        assert!(
+            !unreadable.problem.contains("incomplete"),
+            "{}",
+            unreadable.problem
+        );
+        assert!(unreadable.next_action.contains("read the case folder"));
+        let incomplete = load_error_banner(CaseLoadError::IncompleteFile {
+            file: "1000/p".into(),
+            detail: "it holds 3 values but the mesh has 4 cells".into(),
+        });
+        assert!(
+            incomplete.problem.contains("1000/p is incomplete"),
+            "{}",
+            incomplete.problem
+        );
+        assert!(incomplete.next_action.contains("Wait for the run"));
+    }
     use super::*;
     use std::sync::atomic::AtomicU32;
 
@@ -2196,8 +2242,9 @@ mod tests {
         let banner = screen.error.clone().expect("error banner should be set");
         assert_eq!(
             banner.display_text(),
-            "Could not read the result fields: the time directory is incomplete. Wait for the \
-             run to finish writing, then retry."
+            "Could not read the case: 500/U is incomplete: the file is not in the time \
+             directory (OpenFOAM may not have written it yet). Wait for the run to finish \
+             writing it, then retry."
         );
         assert_eq!(banner.action_label, "Retry");
 
@@ -2223,7 +2270,7 @@ mod tests {
         assert_eq!(screen.state, ScreenState::Error);
         assert_eq!(
             screen.error.as_ref().unwrap().problem,
-            "Could not read the result fields: the time directory is incomplete."
+            "Could not read the case: 1000/U is incomplete: the file is not in the time directory (OpenFOAM may not have written it yet)."
         );
         let _ = std::fs::remove_dir_all(&case_dir);
     }
@@ -2252,8 +2299,8 @@ mod tests {
         screen.wait_for_load();
         assert_eq!(
             screen.error.as_ref().unwrap().display_text(),
-            "Could not read the mesh: constant/polyMesh is damaged or inconsistent. Re-run the \
-             mesher for this case, then retry."
+            "Could not read the case: constant/polyMesh/owner is incomplete: the list is not \
+             closed with ')'. Wait for the run to finish writing it, then retry."
         );
 
         // Issue #151: a mesh file with no FoamFile header is damaged, named by its path inside

@@ -194,16 +194,22 @@ impl std::fmt::Display for WslPathError {
 /// apart needs the Windows drive-type API, which this pure function does not call; projects
 /// belong on a local drive.
 pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathError> {
-    let raw = path.to_string_lossy().into_owned();
+    let raw = path.to_string_lossy().into_owned(); // path-ok: parsed here; errors carry only the folder name
+                                                   // Issue #151: a message names the folder, never the whole path.
+    let name = raw
+        .rsplit(['\\', '/'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("the case folder")
+        .to_string();
     let mut s = raw.as_str();
     if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
         if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
-            return Err(WslPathError::NetworkPath(raw));
+            return Err(WslPathError::NetworkPath(name));
         }
         s = rest;
     }
     if s.starts_with(r"\\") || s.starts_with("//") {
-        return Err(WslPathError::NetworkPath(raw));
+        return Err(WslPathError::NetworkPath(name));
     }
     let bytes = s.as_bytes();
     let has_drive = bytes.len() >= 3
@@ -211,7 +217,7 @@ pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathErro
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
     if !has_drive {
-        return Err(WslPathError::NotAbsoluteDrivePath(raw));
+        return Err(WslPathError::NotAbsoluteDrivePath(name));
     }
     let drive = (bytes[0] as char).to_ascii_lowercase();
     let mut out = format!("/mnt/{drive}");
@@ -220,7 +226,7 @@ pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathErro
         out.push_str(part);
     }
     if contains_shell_metacharacters(&out) {
-        return Err(WslPathError::UnsafeCharacters(raw));
+        return Err(WslPathError::UnsafeCharacters(name));
     }
     Ok(out)
 }
@@ -574,6 +580,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(message.contains("Move the project to a local drive"));
+    }
+
+    /// Issue #151: the refusal names the folder, never the whole path (no user or server name).
+    #[test]
+    fn test_issue_151_path_errors_name_only_the_folder() {
+        for path in [
+            r"\fileserver\share\case",
+            r"C:cases\someone\case",
+            r"Users\someone\case",
+        ] {
+            let message = windows_to_wsl_path(std::path::Path::new(path))
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("'case'"), "{message}");
+            assert!(
+                !message.contains("someone") && !message.contains("fileserver"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
