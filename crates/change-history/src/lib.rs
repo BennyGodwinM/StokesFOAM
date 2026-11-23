@@ -191,15 +191,34 @@ pub fn behind_marker_path(project_dir: &Path, project_name: &str) -> std::path::
     project_dir.join(format!("{project_name}.history-behind.json"))
 }
 
-/// Writes (replacing any earlier one) the marker naming `entries` as missing from the history.
-/// Written through a temporary file and renamed, so a crash leaves the old marker or the new one.
+/// Adds `entries` to the marker naming what the history is missing, without dropping what an
+/// earlier marker already named (a session that could not apply it, then ended with the history
+/// still unwritable, must not lose its edits): the marker written holds the earlier entries and
+/// then the new ones, each once. A marker that cannot be read is kept aside under the same name
+/// with `.unreadable` added, never overwritten. Written through a temporary file and renamed, so
+/// a crash leaves the old marker or the new one.
 pub fn write_behind_marker(
     project_dir: &Path,
     project_name: &str,
     entries: &[ChangeEntry],
 ) -> io::Result<()> {
     let path = behind_marker_path(project_dir, project_name);
-    let json = serde_json::to_vec_pretty(entries)
+    let mut all = match read_behind_marker(project_dir, project_name) {
+        Ok(earlier) => earlier.unwrap_or_default(),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            let mut aside = path.clone().into_os_string();
+            aside.push(".unreadable");
+            std::fs::rename(&path, std::path::PathBuf::from(aside))?;
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        if !all.contains(entry) {
+            all.push(entry.clone());
+        }
+    }
+    let json = serde_json::to_vec_pretty(&all)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut temp = path.clone().into_os_string();
     temp.push(".tmp");
@@ -1237,6 +1256,37 @@ mod tests {
         // A marker that cannot be read is an error, never "nothing missing".
         std::fs::write(behind_marker_path(&dir, name), "not json").unwrap();
         assert!(read_behind_marker(&dir, name).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149 round 2: writing a marker adds to the one already there (each entry once, the
+    /// earlier ones first); a marker that cannot be read is kept aside, never overwritten.
+    #[test]
+    fn test_issue_149_a_new_behind_marker_keeps_the_earlier_ones_entries() {
+        let dir = unique_dir("marker-merge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Merge Study";
+        let e = |n: &str, at: &str| timed("project_edit", "Core count", n, at);
+        let first = [
+            e("1", "2026-11-23T10:00:01Z"),
+            e("2", "2026-11-23T10:00:02Z"),
+        ];
+        write_behind_marker(&dir, name, &first).unwrap();
+        let second = [
+            e("2", "2026-11-23T10:00:02Z"),
+            e("3", "2026-11-23T10:00:03Z"),
+        ];
+        write_behind_marker(&dir, name, &second).unwrap();
+        let all = read_behind_marker(&dir, name).unwrap().unwrap();
+        let news: Vec<_> = all.iter().filter_map(|x| x.new_value.as_deref()).collect();
+        assert_eq!(news, ["1", "2", "3"], "earlier first, each once");
+
+        std::fs::write(behind_marker_path(&dir, name), "garbage").unwrap();
+        write_behind_marker(&dir, name, &second).unwrap();
+        assert_eq!(read_behind_marker(&dir, name).unwrap().unwrap().len(), 2);
+        let mut aside = behind_marker_path(&dir, name).into_os_string();
+        aside.push(".unreadable");
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), "garbage");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

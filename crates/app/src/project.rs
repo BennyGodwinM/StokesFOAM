@@ -148,6 +148,14 @@ pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> 
 /// convergence studies, credibility record).
 pub fn leftover_files(dir: &Path, name: &str) -> Vec<PathBuf> {
     use project_store::autosave::{segment_path, Generation};
+    if name_problem(name).is_some() {
+        return Vec::new();
+    }
+    let name = name.trim();
+    // A project that exists owns its files: they are not leftovers.
+    if dir.join(format!("{name}.stokesfoam.json")).exists() {
+        return Vec::new();
+    }
     let project_file = dir.join(format!("{name}.stokesfoam.json"));
     [
         project_store::lock::lock_path(&project_file),
@@ -178,6 +186,20 @@ pub fn leftover_file_names(dir: &Path, name: &str) -> Vec<String> {
 /// project is open in a window) is not removed, and neither is anything that cannot be: the
 /// error names every file left and why (by name, never by path), and the rest are still removed.
 pub fn clear_leftovers(dir: &Path, name: &str) -> Result<usize, String> {
+    // Never for a name that is not a plain project name (`..\x` would reach out of the folder),
+    // and never for a project that exists: its history, runs and recovery data are its own.
+    if let Some(problem) = name_problem(name) {
+        return Err(format!(
+            "'{}' is not a usable project name: {problem}",
+            name.trim()
+        ));
+    }
+    let name = name.trim();
+    if dir.join(format!("{name}.stokesfoam.json")).exists() {
+        return Err(format!(
+            "a project named '{name}' exists in this folder, so its files are not leftovers"
+        ));
+    }
     let mut removed = 0;
     let mut left: Vec<String> = Vec::new();
     for path in leftover_files(dir, name) {

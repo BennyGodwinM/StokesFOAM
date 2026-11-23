@@ -357,6 +357,9 @@ struct PersistedState {
     /// interval, set in Settings > General.
     #[serde(default)]
     general: GeneralSettings,
+    /// Issue #149 review: see `UnrecordedHistory`.
+    #[serde(default)]
+    unrecorded_history: Vec<UnrecordedHistory>,
 }
 
 /// How installations are found: `wsl.exe` in the app. Unit tests never touch the machine's
@@ -453,6 +456,13 @@ struct StokesFoamApp {
     /// Issue #149: the project was saved ahead of its history (save anyway); the marker file
     /// naming what the history is missing is on disk until the history catches up.
     history_behind: bool,
+    /// Issue #149 review: why the history cannot be written (shown on the hold strip).
+    history_hold_reason: String,
+    /// Issue #149 review: the marker on disk also holds edits of an earlier session that could
+    /// not be added to the history when the project was opened.
+    marker_from_earlier_session: bool,
+    /// Issue #149 review: see `UnrecordedHistory`.
+    unrecorded_history: Vec<UnrecordedHistory>,
     /// Issue #149: set while the user-confirmed "save anyway and switch" runs.
     force_switch: bool,
     /// Issue #149: what the project banner's action does, kept with the banner it belongs to —
@@ -727,6 +737,9 @@ impl StokesFoamApp {
             deferred_save: None,
             history_hold: false,
             history_behind: false,
+            history_hold_reason: String::new(),
+            marker_from_earlier_session: false,
+            unrecorded_history: Vec::new(),
             force_switch: false,
             banner_action: None,
             switch_confirm: None,
@@ -794,8 +807,41 @@ impl StokesFoamApp {
                 }
             }
         }
+        app.note_unrecorded_history(&persisted.unrecorded_history);
         app.pending_restore = Some(persisted);
         app
+    }
+
+    /// Issue #149 review: edits the last session saved in a project but could neither add to its
+    /// change history nor record in a marker file, named on a banner. The list is not carried
+    /// forward: it is said once, as the app's state file is rewritten without it.
+    fn note_unrecorded_history(&mut self, unrecorded: &[UnrecordedHistory]) {
+        if unrecorded.is_empty() {
+            return;
+        }
+        let described: Vec<String> = unrecorded
+            .iter()
+            .map(|u| format!("'{}' ({})", u.project_name, u.edits.join("; ")))
+            .collect();
+        let problem = format!(
+            "The last session ended with edits saved in a project but missing from its change \
+             history, and the record of them could not be written: {}.",
+            described.join(", ")
+        );
+        tracing::warn!("{problem}");
+        let banner = match self.recovery_banner.take() {
+            Some(mut earlier) => {
+                earlier.problem = format!("{} {problem}", earlier.problem);
+                earlier
+            }
+            None => ErrorBanner::new(
+                problem,
+                "The project is newer than its change history: check the History & Trust \
+                 screen, and add what is missing by hand if you need the record complete.",
+                "Dismiss",
+            ),
+        };
+        self.recovery_banner = Some(banner);
     }
 
     /// The state `save()` persists. TOR-08-9pSr1Ek: while the Recover Project? prompt is
@@ -816,6 +862,7 @@ impl StokesFoamApp {
             last_project_name,
             openfoam: self.openfoam.choice.clone(),
             general: self.general.saved,
+            unrecorded_history: self.unrecorded_history.clone(),
         }
     }
 
@@ -1362,53 +1409,42 @@ impl StokesFoamApp {
     }
 
     /// Issue #149: the change history cannot be written, so the project save waits for it (the
-    /// saved project is never ahead of its history). Says so on a banner that stays until the
+    /// saved project is never ahead of its history). The window shows a strip, drawn from this
+    /// flag and not from the banner slot (which any other message can overwrite), until the
     /// history catches up or the user saves anyway; recovery copies keep being written meanwhile.
     fn hold_project_save(&mut self, error: &std::io::Error) {
         self.history_hold = true;
-        let banner = ErrorBanner::new(
-            format!(
-                "The change history could not be saved ({error}), so the project file is not \
-                 being updated: it never gets ahead of its history. Recovery copies are still \
-                 being written."
-            ),
-            "Make the project folder writable or free disk space and the edits are saved with \
-             your next change, or click Save project anyway to save the project now and record \
-             what the history is missing when it can be written.",
-            "Save project anyway",
-        );
-        // Shown whenever nothing else is: another banner (a refused switch, with its own action)
-        // is not replaced by every retry, and the hold's banner comes back once it is gone.
-        let hold_banner_showing = matches!(
-            &self.banner_action,
-            Some((shown, BannerAction::SaveProjectAnyway))
-                if self.project_banner.as_ref() == Some(shown)
-        );
-        if self.project_banner.is_none() || hold_banner_showing {
-            self.banner_action = Some((banner.clone(), BannerAction::SaveProjectAnyway));
-            self.project_banner = Some(banner);
-        }
+        self.history_hold_reason = error.to_string();
     }
 
     /// Issue #149: the change history was written: lifts the hold, and — when the project had
-    /// been saved ahead of it — removes the marker once nothing is left unwritten.
+    /// been saved ahead of it — settles the marker once nothing is left unwritten: removed when
+    /// this session's edits were all it held, applied first when it also holds edits of an
+    /// earlier session that could not be added when the project was opened.
     fn history_caught_up(&mut self) {
-        if self.history_hold {
-            self.history_hold = false;
-            if let Some((banner, BannerAction::SaveProjectAnyway)) = &self.banner_action {
-                if self.project_banner.as_ref() == Some(banner) {
-                    self.project_banner = None;
-                }
-                self.banner_action = None;
-            }
+        self.history_hold = false;
+        if !self.history_behind || !self.unwritten_history().is_empty() {
+            return;
         }
-        if self.history_behind && self.unwritten_history().is_empty() {
-            if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
-                if let Err(e) = change_history::clear_behind_marker(dir, name) {
-                    tracing::warn!("history marker could not be removed: {e}");
-                }
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return;
+        };
+        let settled = if self.marker_from_earlier_session {
+            change_history::reconcile_behind_marker(&dir, &name).map(|_| ())
+        } else {
+            change_history::clear_behind_marker(&dir, &name)
+        };
+        match settled {
+            Ok(()) => {
+                self.history_behind = false;
+                self.marker_from_earlier_session = false;
+                self.unrecorded_history
+                    .retain(|u| !(u.project_dir == dir && u.project_name == name));
             }
-            self.history_behind = false;
+            Err(e) => tracing::warn!("history marker could not be settled: {e}"),
         }
     }
 
@@ -1424,10 +1460,13 @@ impl StokesFoamApp {
     }
 
     /// Issue #149: saves the project although its change history could not be written, so work
-    /// is never lost to a history that cannot be. What the history is missing is written to a
+    /// is never lost to a history that cannot be. What the history is missing is added to a
     /// marker file beside the project (read, applied and removed the next time it is opened, or
-    /// removed once the history catches up). The project is saved even when the marker cannot be
-    /// written; that failure is returned (and shown), and the entries stay queued.
+    /// settled once the history catches up) — after the writer has put the project on disk, so a
+    /// crash in between never leaves a marker saying edits are in a project that lacks them.
+    /// A project that could not be saved is an error and nothing else changes. The project is
+    /// saved even when the marker cannot be written; that failure is returned and shown, and
+    /// kept in the app's state file for the next launch.
     fn save_project_anyway(&mut self) -> std::io::Result<()> {
         let (Some(dir), Some(name)) = (
             self.open_project_dir.clone(),
@@ -1440,13 +1479,23 @@ impl StokesFoamApp {
             .deferred_save
             .take()
             .unwrap_or_else(|| self.current_project_state());
+        self.save_project_file(state.clone());
+        self.writer.flush();
+        let reports = self.writer.drain_reports();
+        let save_failed = reports
+            .iter()
+            .any(|r| r.target == WriteTarget::ProjectFile && r.error.is_some());
+        self.show_write_reports(reports);
+        if save_failed {
+            self.deferred_save = Some(state);
+            return Err(std::io::Error::other("the project could not be saved"));
+        }
+        self.history_hold = false;
         let marker = if entries.is_empty() {
             Ok(())
         } else {
             change_history::write_behind_marker(&dir, &name, &entries)
         };
-        self.save_project_file(state);
-        self.history_hold = false;
         match &marker {
             Ok(()) if entries.is_empty() => {}
             Ok(()) => {
@@ -1471,6 +1520,17 @@ impl StokesFoamApp {
             }
             Err(e) => {
                 tracing::error!("history marker could not be written: {e}");
+                self.unrecorded_history
+                    .retain(|u| !(u.project_dir == dir && u.project_name == name));
+                self.unrecorded_history.push(UnrecordedHistory {
+                    project_dir: dir.clone(),
+                    project_name: name.clone(),
+                    edits: entries
+                        .iter()
+                        .take(10)
+                        .map(|e| e.description.clone())
+                        .collect(),
+                });
                 self.project_banner = Some(ErrorBanner::new(
                     format!(
                         "The project was saved, but its change history is behind and the record \
@@ -1597,6 +1657,9 @@ impl StokesFoamApp {
     /// a note and says which they were; a marker that cannot be applied stays for the next open,
     /// and is reported.
     fn reconcile_history_marker(&mut self, dir: &Path, name: &str) {
+        // What these flags say is about the project just opened.
+        self.history_behind = false;
+        self.marker_from_earlier_session = false;
         let banner =
             match change_history::reconcile_behind_marker(dir, name) {
                 Ok(missing) if missing.is_empty() => return,
@@ -1624,6 +1687,10 @@ impl StokesFoamApp {
                 }
                 Err(e) => {
                     tracing::error!("change history: the missing edits could not be added: {e}");
+                    // The marker stays on disk with the earlier session's edits: this session's
+                    // own marker adds to it, and a later write of the history applies it.
+                    self.history_behind = true;
+                    self.marker_from_earlier_session = true;
                     ErrorBanner::new(
                         format!(
                         "This project was saved while its change history could not be written, \
@@ -1927,7 +1994,13 @@ impl StokesFoamApp {
 
     /// Surfaces failed background writes: logged (no paths) and shown on the project banner.
     fn report_write_failures(&mut self) {
-        for report in self.writer.drain_reports() {
+        let reports = self.writer.drain_reports();
+        self.show_write_reports(reports);
+    }
+
+    /// Names each failed background write on the project banner.
+    fn show_write_reports(&mut self, reports: Vec<project_store::autosave::WriteReport>) {
+        for report in reports {
             let Some(error) = report.error else {
                 continue;
             };
@@ -2137,6 +2210,25 @@ impl StokesFoamApp {
                 })
             });
         });
+
+        // Issue #149 review: the held project save is shown for as long as it is held, drawn
+        // from the flag itself — a later message on the banner slot cannot hide it.
+        if self.history_hold {
+            egui::TopBottomPanel::top("history_hold_strip").show(ctx, |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, HISTORY_HOLD_TITLE);
+                    ui.label(format!(
+                        "The change history cannot be written ({}). Your edits are kept in \
+                         memory and recovery copies are still written; the project file is not \
+                         updated until the history can be, so it never gets ahead of it.",
+                        self.history_hold_reason
+                    ));
+                    if ui.button(SAVE_ANYWAY_LABEL).clicked() {
+                        let _ = self.save_project_anyway();
+                    }
+                });
+            });
+        }
 
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
         if self.recovery_banner.is_some() || self.project_banner.is_some() {
@@ -2538,12 +2630,23 @@ impl eframe::App for StokesFoamApp {
     }
 }
 
+/// Issue #149 review: edits saved in a project whose change history could not take them and
+/// whose marker file could not be written either. Kept in the app's own state file (another
+/// folder), so the next launch can still say that the history is behind, and by what.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct UnrecordedHistory {
+    project_dir: PathBuf,
+    project_name: String,
+    edits: Vec<String>,
+}
+
+/// Issue #149 review: the strip shown while the project save is held.
+const HISTORY_HOLD_TITLE: &str = "Project saves are held (change history unwritable)";
+const SAVE_ANYWAY_LABEL: &str = "Save project anyway";
+
 /// What a project banner's one action does, when it is more than "Dismiss" (issue #149).
 #[derive(Clone, Debug)]
 enum BannerAction {
-    /// The change history cannot be written and the project save is held: save the project now
-    /// anyway, and record what the history is missing in a marker file.
-    SaveProjectAnyway,
     /// A switch to another project was refused because the open project's change history could
     /// not be written: asks to save the open project as it is and switch.
     SaveAnywayAndSwitch(SwitchTarget),
@@ -3281,9 +3384,6 @@ impl StokesFoamApp {
     /// Issue #149: carries out a project banner's action.
     fn run_banner_action(&mut self, action: BannerAction) {
         match action {
-            BannerAction::SaveProjectAnyway => {
-                let _ = self.save_project_anyway();
-            }
             BannerAction::SaveAnywayAndSwitch(target) => {
                 self.switch_confirm = Some(target);
                 self.switch_confirm_needs_focus = true;
@@ -3338,7 +3438,11 @@ impl StokesFoamApp {
         self.force_switch = true;
         match target {
             SwitchTarget::Open { dir, name } => {
-                self.project_banner = self.load_project(&dir, &name).err();
+                // Only a failure is shown: the "saved, N edits not in the history" notice the
+                // switch itself raised stays.
+                if let Err(banner) = self.load_project(&dir, &name) {
+                    self.project_banner = Some(banner);
+                }
             }
             SwitchTarget::New { project } => {
                 let dir = self.geometry.project_dir.clone();

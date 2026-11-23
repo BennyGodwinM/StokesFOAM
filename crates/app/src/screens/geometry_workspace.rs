@@ -200,6 +200,9 @@ pub struct GeometryWorkspace {
     /// Issue #149 review: the names of the files an earlier project of this name left behind, when
     /// that is why creating it was refused; the dialog then offers "Clear leftovers…".
     pub new_project_leftovers: Vec<String>,
+    /// The name those files were found for. "Clear leftovers…" acts on this name only, never on
+    /// whatever the name field says by the time it is confirmed.
+    pub new_project_leftovers_for: String,
     /// Issue #149 review: the "Clear leftover files?" confirmation is open (Cancel is the default
     /// choice, Escape cancels it), and still has to take focus.
     pub clear_leftovers_confirm_open: bool,
@@ -314,6 +317,7 @@ impl Default for GeometryWorkspace {
             new_project_name: String::new(),
             new_project_name_error: None,
             new_project_leftovers: Vec::new(),
+            new_project_leftovers_for: String::new(),
             clear_leftovers_confirm_open: false,
             clear_leftovers_needs_focus: false,
             new_project_focus_name_field: false,
@@ -1168,6 +1172,16 @@ impl GeometryWorkspace {
         let name_field = ui.add(
             egui::TextEdit::singleline(&mut self.new_project_name).id(new_project_name_field_id()),
         );
+        // Issue #149 review: the leftovers belong to the name they were found for. Any edit of
+        // the name forgets them (and the confirmation, and the message about them), so nothing
+        // can be cleared for a name the user has since changed to.
+        if !self.new_project_leftovers.is_empty()
+            && self.new_project_name.trim() != self.new_project_leftovers_for
+        {
+            self.new_project_leftovers.clear();
+            self.clear_leftovers_confirm_open = false;
+            self.new_project_name_error = None;
+        }
         let is_invalid = self.new_project_name_error.is_some();
         if let Some(err) = &self.new_project_name_error {
             ui.colored_label(ui.visuals().error_fg_color, err);
@@ -1208,6 +1222,7 @@ impl GeometryWorkspace {
                             &self.project_dir,
                             self.new_project_name.trim(),
                         );
+                        self.new_project_leftovers_for = self.new_project_name.trim().to_string();
                         self.new_project_name_error =
                             Some(if e.kind() == std::io::ErrorKind::AlreadyExists {
                                 format!(
@@ -1253,7 +1268,7 @@ impl GeometryWorkspace {
                     "An earlier project named '{}' left these files in this folder. Clearing them \
                      deletes them for good — recovery copies, change and run history, studies and \
                      credibility record belonging to that name:",
-                    self.new_project_name.trim()
+                    self.new_project_leftovers_for
                 ));
                 for file in &self.new_project_leftovers {
                     ui.label(format!("  {file}"));
@@ -1274,7 +1289,8 @@ impl GeometryWorkspace {
             });
         if confirmed {
             self.clear_leftovers_confirm_open = false;
-            let name = self.new_project_name.trim().to_string();
+            // The name the files were found for, whatever the field says now.
+            let name = self.new_project_leftovers_for.clone();
             match project::clear_leftovers(&self.project_dir, &name) {
                 Ok(removed) => {
                     tracing::info!("{removed} leftover file(s) of '{name}' cleared");

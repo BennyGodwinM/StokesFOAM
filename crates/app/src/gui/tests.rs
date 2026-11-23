@@ -106,6 +106,7 @@ fn test_restores_size_position_clamped() {
         last_project_name: None,
         openfoam: OpenFoamChoice::default(),
         general: GeneralSettings::default(),
+        unrecorded_history: Vec::new(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -1557,21 +1558,20 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
         });
     }
 
-    // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
-    // First let the writer finish what opening the project queued (its first project-file
-    // save): under load it can still be writing — a temp file renamed into `dir` — while the
-    // folder is being deleted, and `remove_dir_all` then fails with "directory not empty".
-    // The app itself always flushes before it lets go of a project (`open_project`, `on_exit`).
+    // The project file can no longer be replaced (a folder stands in its place); the change
+    // history is fine, so the edit's save reaches the writer thread and fails there. First let
+    // the writer finish what opening the project queued (its first project-file save).
     app.writer.flush();
-    std::fs::remove_dir_all(&dir).unwrap();
+    let file = project_file_path(&dir, "Failing Study");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
     app.writer.flush();
     assert!(
         immediate.load(Ordering::SeqCst),
         "the failure woke the UI from the writer thread"
     );
-    // Issue #149: the failure was the change history's (the folder is gone), which holds the
-    // project save and says so at once; the woken frame keeps showing it.
+    assert!(app.project_banner.is_none(), "not shown until a frame runs");
     frame(&ctx, &mut app, vec![]);
     assert!(
         app.project_banner.is_some(),
@@ -10475,18 +10475,18 @@ fn test_issue_149_a_failed_history_write_holds_the_project_save() {
     }
     app.writer.flush();
     assert_eq!(saved_chords(), 20.0);
-    let banner = app.project_banner.clone().expect("a named banner");
+    // The hold is shown on its own strip (not the banner slot), with the reason and the action.
+    assert!(app.history_hold);
+    let strip = frame(&ctx, &mut app, vec![]);
+    let painted = text_list(&strip);
     assert!(
-        banner
-            .problem
-            .contains("The change history could not be saved")
-            && banner
-                .problem
-                .contains("so the project file is not being updated"),
-        "{}",
-        banner.problem
+        painted.iter().any(|t| t == HISTORY_HOLD_TITLE)
+            && painted.iter().any(|t| t == SAVE_ANYWAY_LABEL)
+            && painted
+                .iter()
+                .any(|t| t.contains("The change history cannot be written")),
+        "{painted:?}"
     );
-    assert_eq!(banner.action_label, "Save project anyway");
 
     // 2. The problem goes away and the user edits again: history first, then the project.
     std::fs::remove_dir_all(&log).unwrap();
@@ -11395,6 +11395,16 @@ fn test_issue_149_save_anyway_and_switch_asks_first_and_never_leaks() {
     );
     click(&ctx, &mut app, &dialog, "Save anyway and switch");
     assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    // The switch's own notice survives the switch (round 2).
+    let notice = app
+        .project_banner
+        .clone()
+        .expect("the saved-ahead notice stays");
+    assert!(
+        notice.problem.contains("not in its change history yet"),
+        "{}",
+        notice.problem
+    );
     app.writer.flush();
     assert_eq!(
         saved_chords_of(&alpha_file),
@@ -11587,6 +11597,302 @@ fn test_issue_149_a_legacy_bare_project_file_is_stamped_by_its_modification_time
     app.open_project_file(&before);
     assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
     assert_eq!(notes(&dir, "Legacy Before"), 0);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Issue #149 (round-2 review of PR #172) ----------------------------------------------------
+
+/// Issue #149 round 2 (HIGH) — "Clear leftovers…" acts only on the name its files were found for.
+/// "Aaa Study" is refused for its leftovers; the user then retypes "Wing Study", a live project.
+/// Retyping forgets the leftovers and closes the confirmation, so nothing of Wing Study's — or
+/// of Aaa Study's — is deleted by a later click.
+#[test]
+fn test_issue_149_clear_leftovers_never_acts_on_a_retyped_name() {
+    let dir = unique_dir("clear-retyped");
+    let (stale, live) = ("Aaa Study", "Wing Study");
+    // A live project with its own history, runs-side files and recovery data.
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, live);
+    other.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    other.writer.flush();
+    eframe::App::on_exit(&mut other, None);
+    drop(other);
+    let live_log = change_history::history_path(&dir, live);
+    assert!(live_log.exists() && project_file_path(&dir, live).exists());
+    let stale_log = change_history::history_path(&dir, stale);
+    std::fs::write(&stale_log, "{}\n").unwrap();
+
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    app.geometry.new_project_name = stale.to_string();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    frames_until_visible(&ctx, &mut app, &["Clear leftover files?"]);
+    assert!(app.geometry.clear_leftovers_confirm_open);
+    assert_eq!(app.geometry.new_project_leftovers_for, stale);
+
+    // The name is retyped while the confirmation is up.
+    app.geometry.new_project_name = live.to_string();
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        !app.geometry.clear_leftovers_confirm_open && app.geometry.new_project_leftovers.is_empty(),
+        "any edit of the name forgets the leftovers"
+    );
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        !text_list(&output).iter().any(|t| t == "Clear leftovers…"),
+        "no action is offered for the new name"
+    );
+    assert!(live_log.exists() && project_file_path(&dir, live).exists());
+    assert!(stale_log.exists(), "and nothing was deleted at all");
+
+    // Even a confirmation that somehow stays open acts on the name the files were found for.
+    app.geometry.new_project_name = stale.to_string();
+    app.geometry.new_project_leftovers = vec!["x".to_string()];
+    app.geometry.new_project_leftovers_for = stale.to_string();
+    app.geometry.new_project_dialog_open = true;
+    let output = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    let confirm = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Clear leftover files?", "Clear leftovers"],
+    );
+    click(&ctx, &mut app, &confirm, "Clear leftovers");
+    assert!(!stale_log.exists(), "the named leftover was cleared");
+    assert!(live_log.exists(), "the live project's history was not");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (HIGH) — `clear_leftovers` itself refuses a name that is not a plain
+/// project name (a path that reaches out of the folder) and a project that exists.
+#[test]
+fn test_issue_149_clear_leftovers_refuses_traversal_and_a_live_project() {
+    let outer = unique_dir("clear-traversal");
+    let dir = outer.join("projects");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A file the traversal would reach: `<dir>\..\x.history.jsonl`.
+    let reachable = outer.join("x.history.jsonl");
+    std::fs::write(&reachable, "{}\n").unwrap();
+    for bad in ["..\\x", "../x", "", "  ", "a/b", "C:\\x"] {
+        let problem = crate::project::clear_leftovers(&dir, bad).unwrap_err();
+        assert!(
+            problem.contains("not a usable project name"),
+            "{bad}: {problem}"
+        );
+        assert!(
+            crate::project::leftover_files(&dir, bad).is_empty(),
+            "{bad}"
+        );
+    }
+    assert!(reachable.exists(), "nothing outside the folder was touched");
+
+    // A project that exists: its files are its own.
+    crate::project::create(&dir, "Live Study", crate::project::Units::Meters).unwrap();
+    let log = change_history::history_path(&dir, "Live Study");
+    std::fs::write(&log, "{}\n").unwrap();
+    let problem = crate::project::clear_leftovers(&dir, "Live Study").unwrap_err();
+    assert!(problem.contains("exists in this folder"), "{problem}");
+    assert!(log.exists());
+    assert!(crate::project::leftover_files(&dir, "Live Study").is_empty());
+    let _ = std::fs::remove_dir_all(&outer);
+}
+
+/// Issue #149 round 2 (HIGH) — A second session that cannot apply the first one's marker and
+/// ends with the history still unwritable adds its edits to the marker; it does not replace it.
+/// Once the history works, every edit of both sessions reaches it.
+#[test]
+fn test_issue_149_a_second_session_adds_to_the_marker_instead_of_replacing_it() {
+    let dir = unique_dir("marker-two-sessions");
+    let name = "Two Sessions";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    eframe::App::on_exit(&mut app, None); // session 1: edit 20 → 41 is in the marker
+    drop(app);
+    assert_eq!(
+        change_history::read_behind_marker(&dir, name)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Session 2: the history still fails, so the marker is not applied; one more edit, then exit.
+    let mut app = test_app();
+    app.open_project_file(&file);
+    assert!(app.marker_from_earlier_session && app.history_behind);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 50.0);
+    app.writer.flush();
+    assert!(app.history_hold);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let marker = change_history::read_behind_marker(&dir, name)
+        .unwrap()
+        .unwrap();
+    let news: Vec<_> = marker
+        .iter()
+        .filter_map(|e| e.new_value.as_deref())
+        .collect();
+    assert_eq!(news, ["41", "50"], "both sessions' edits, in order");
+    assert_eq!(saved_chords_of(&file), 50.0);
+
+    // Session 3: the history works; both edits are added and named.
+    std::fs::remove_dir_all(&log).unwrap();
+    let mut app = test_app();
+    app.open_project_file(&file);
+    let banner = app.recovery_banner.clone().expect("named");
+    assert!(
+        banner.problem.contains("2 edits were saved"),
+        "{}",
+        banner.problem
+    );
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("\"41\"") && text.contains("\"50\""), "{text}");
+    assert!(!change_history::behind_marker_path(&dir, name).exists());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (HIGH) — Given the earlier session's marker could not be applied at open,
+/// When this session's history works again, Then the marker is applied (the earlier session's
+/// edits reach the history, with a note) rather than deleted.
+#[test]
+fn test_issue_149_an_unapplied_marker_is_applied_when_the_history_catches_up() {
+    let dir = unique_dir("marker-catch-up");
+    let name = "Catch Up";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let mut app = test_app();
+    app.open_project_file(&file);
+    assert!(app.marker_from_earlier_session);
+    std::fs::remove_dir_all(&log).unwrap(); // the history can be written now
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 60.0);
+    app.writer.flush();
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("\"41\"") && text.contains("\"60\""),
+        "the earlier session's edit was applied, not dropped: {text}"
+    );
+    assert!(!change_history::behind_marker_path(&dir, name).exists());
+    assert!(!app.history_behind && !app.marker_from_earlier_session);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (MEDIUM) — The marker is written only after the writer has put the project
+/// on disk. If the project could not be saved, nothing is written that says its edits are in it:
+/// "save anyway" fails, the save stays held, and no marker exists.
+#[test]
+fn test_issue_149_no_marker_is_written_when_the_project_could_not_be_saved() {
+    let dir = unique_dir("marker-after-save");
+    let name = "Marker After Save";
+    let (mut app, _ctx, file, _log) = project_with_unwritable_history(&dir, name);
+    // The project file can no longer be replaced: a folder stands in its place.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
+    assert!(app.save_project_anyway().is_err());
+    assert!(
+        !change_history::behind_marker_path(&dir, name).exists(),
+        "a marker would say the edit is in a project that does not have it"
+    );
+    assert!(app.history_hold, "the hold stays");
+    assert!(app.deferred_save.is_some(), "the save is still wanted");
+    assert!(!app.pending_state_edits.is_empty());
+    let banner = app
+        .project_banner
+        .clone()
+        .expect("the failed save is named");
+    assert!(
+        banner.problem.contains("The project could not be saved"),
+        "{}",
+        banner.problem
+    );
+    // The folder is fixed: it works, and then the marker is written.
+    std::fs::remove_dir_all(&file).unwrap();
+    app.save_project_anyway().unwrap();
+    assert!(change_history::behind_marker_path(&dir, name).exists());
+    assert_eq!(saved_chords_of(&file), 41.0);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (LOW) — When the marker cannot be written at exit either, the next launch
+/// still says that the project is newer than its history, and by which edits (the app's own state
+/// file, in another folder, carries it).
+#[test]
+fn test_issue_149_a_marker_that_could_not_be_written_is_raised_at_the_next_launch() {
+    let dir = unique_dir("marker-unwritable");
+    let name = "No Marker";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    std::fs::create_dir_all(change_history::behind_marker_path(&dir, name)).unwrap();
+    eframe::App::on_exit(&mut app, None);
+    let persisted = app.persisted_state();
+    drop(app);
+    assert_eq!(saved_chords_of(&file), 41.0, "the project was saved");
+    assert_eq!(persisted.unrecorded_history.len(), 1);
+    assert_eq!(persisted.unrecorded_history[0].project_name, name);
+
+    std::fs::remove_dir_all(change_history::behind_marker_path(&dir, name)).unwrap();
+    std::fs::remove_dir_all(&log).unwrap();
+    let app = relaunch(persisted);
+    let banner = app.recovery_banner.clone().expect("raised at the launch");
+    assert!(
+        banner.problem.contains("missing from its change history")
+            && banner.problem.contains("Domain downstream (chords)"),
+        "{}",
+        banner.problem
+    );
+    // Said once: the state it will persist no longer carries it.
+    assert!(app.persisted_state().unrecorded_history.is_empty());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (HIGH) — The hold's strip is drawn from the hold itself, so no other
+/// message can hide it: here a write failure puts its own banner in the banner slot, and the
+/// strip is still painted, with its action, until the hold clears.
+#[test]
+fn test_issue_149_another_banner_cannot_hide_the_hold_strip() {
+    let dir = unique_dir("hold-strip");
+    let name = "Strip Study";
+    let (mut app, ctx, _file, log) = project_with_unwritable_history(&dir, name);
+    app.project_banner = Some(ErrorBanner::new(
+        "The autosave could not be written: disk full.",
+        "Free some space.",
+        "Dismiss",
+    ));
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frame(&ctx, &mut app, vec![]);
+    let painted = text_list(&output);
+    assert!(
+        painted.iter().any(|t| t == HISTORY_HOLD_TITLE)
+            && painted.iter().any(|t| t == SAVE_ANYWAY_LABEL)
+            && painted
+                .iter()
+                .any(|t| t.contains("The autosave could not be written")),
+        "{painted:?}"
+    );
+    // Dismissing the other banner does not touch the strip either.
+    app.project_banner = None;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(text_list(&output).iter().any(|t| t == HISTORY_HOLD_TITLE));
+    // It goes when the hold clears.
+    std::fs::remove_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 42.0);
+    app.writer.flush();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(!app.history_hold);
+    assert!(!text_list(&output).iter().any(|t| t == HISTORY_HOLD_TITLE));
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
