@@ -538,16 +538,17 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
             "Log" => {
                 // Issue #53: the application's own log lines (what it writes to stderr), newest
                 // at the bottom.
-                let lines = crate::logging::recent_lines();
-                if lines.is_empty() {
+                // Issue #125: sized by the line count; only the rows on screen are copied.
+                let line_count = crate::logging::recent_line_count();
+                if line_count == 0 {
                     ui.label("StokesFOAM log output appears here.");
                 } else {
                     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
-                        .show_rows(ui, row_height, lines.len(), |ui, rows| {
-                            for line in &lines[rows] {
+                        .show_rows(ui, row_height, line_count, |ui, rows| {
+                            for line in crate::logging::recent_lines_in(rows) {
                                 ui.monospace(line);
                             }
                         });
