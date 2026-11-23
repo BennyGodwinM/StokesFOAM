@@ -7039,7 +7039,9 @@ fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
     let output = frames_until_visible(&ctx, &mut app, &["Add Refinement Box"]);
     assert!(painted(
         &output,
-        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note()
+        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note(
+            &app.geometry.domain
+        )
     ));
     press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
     let bounds = "From (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5) m";
@@ -8623,5 +8625,63 @@ fn test_issue_125_cannot_mesh_banner_clears_once_the_s01_field_is_valid() {
     assert_eq!(app.mesh.state, MeshState::Error);
     assert!(app.mesh.error.is_some());
     assert!(!app.mesh.clear_s01_field_banner());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #125 (#131 re-review) — Given Upstream is 0 chords, When the user looks at the note
+/// under "Add Refinement Box" and adds a box, Then the note says why that box gets no margin
+/// (and that Mesh is blocked until Upstream is above 0), and the box really is the body's
+/// bounds on the sides the domain does not leave room for. With Upstream above 0 the note is
+/// the plain one.
+#[test]
+fn test_issue_125_box_sizing_note_explains_a_zero_upstream_box() {
+    use crate::screens::geometry_workspace::GeometryWorkspace;
+    let dir = unique_dir("issue125-box-note");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+
+    // A usable domain: the plain note.
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    let plain = GeometryWorkspace::refinement_box_sizing_note(&app.geometry.domain);
+    assert!(!plain.contains("Upstream at 0"), "{plain}");
+    let output = frames_until_visible(&ctx, &mut app, &[&plain]);
+    assert!(!text_list(&output)
+        .iter()
+        .any(|t| t.contains("With Upstream at 0")));
+
+    // Upstream at 0: the note explains it, and the screen shows it.
+    app.geometry.domain.upstream_chords = 0.0;
+    let note = GeometryWorkspace::refinement_box_sizing_note(&app.geometry.domain);
+    assert!(note.starts_with(&plain), "the plain note comes first");
+    assert!(note.contains("With Upstream at 0 chords"), "{note}");
+    assert!(note.contains("no margin"), "{note}");
+    assert!(note.contains("Mesh is blocked"), "{note}");
+    assert!(!note.contains("Downstream at 0"), "{note}");
+    let output = frames_until_visible(&ctx, &mut app, &[&note, "Add Refinement Box"]);
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    frame(&ctx, &mut app, vec![]);
+    // The claim is true: the box is the body's own bounds in Y and Z (and at the upstream face).
+    assert_eq!(app.geometry.refinement_boxes.len(), 1);
+    let (box_min, box_max) = app.geometry.refinement_boxes[0].bounds();
+    let body = app.geometry.imported_mesh.as_ref().unwrap().bounding_box();
+    for axis in 0..3 {
+        assert_eq!(box_min[axis], body.min[axis], "min axis {axis}");
+    }
+    assert_eq!(box_max[1], body.max[1]);
+    assert_eq!(box_max[2], body.max[2]);
+
+    // Downstream at 0 as well: both reasons.
+    app.geometry.domain.downstream_chords = 0.0;
+    let both = GeometryWorkspace::refinement_box_sizing_note(&app.geometry.domain);
+    assert!(both.contains("With Upstream at 0") && both.contains("With Downstream at 0"));
     let _ = std::fs::remove_dir_all(&dir);
 }

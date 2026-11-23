@@ -935,16 +935,33 @@ impl GeometryWorkspace {
         ))
     }
 
-    /// Issue #83: the note under "Add Refinement Box" saying how a new box is sized.
-    pub fn refinement_box_sizing_note() -> String {
-        format!(
+    /// Issue #83: the note under "Add Refinement Box" saying how a new box is sized. Issue #125:
+    /// with Upstream (or Downstream) at 0 chords it also says why the box then has no margin
+    /// (or wake) — the domain, which clips the box, has no room there.
+    pub fn refinement_box_sizing_note(domain: &DomainBox) -> String {
+        let mut note = format!(
             "A new box covers the body plus {} chord upstream and on each side and {} chords \
              downstream for the wake, inside the domain. Downstream is always +X (as for the \
              domain); the flow direction set in Case Setup is not used. Edit its centre and \
              half-size below.",
             geometry::domain::REFINEMENT_BOX_MARGIN_CHORDS,
             geometry::domain::REFINEMENT_BOX_WAKE_CHORDS
-        )
+        );
+        if domain.upstream_chords == 0.0 {
+            note.push_str(
+                " With Upstream at 0 chords the domain ends at the body upstream and at its \
+                 sides, so a new box gets no margin there; Mesh is blocked while a named patch \
+                 lies on the domain boundary, so set Upstream above 0.",
+            );
+        }
+        if domain.downstream_chords == 0.0 {
+            note.push_str(
+                " With Downstream at 0 chords the domain ends at the body downstream, so a new \
+                 box gets no wake; Mesh is blocked while a named patch lies on the domain \
+                 boundary, so set Downstream above 0.",
+            );
+        }
+        note
     }
 
     /// Issue #83 review: the warning shown next to box `number`'s centre fields when part of
@@ -1507,7 +1524,7 @@ impl GeometryWorkspace {
         if let Some(problem) = &self.add_box_problem {
             ui.colored_label(error, problem);
         }
-        ui.label(Self::refinement_box_sizing_note());
+        ui.label(Self::refinement_box_sizing_note(&self.domain));
         self.render_refinement_boxes(ui);
 
         ui.separator();
