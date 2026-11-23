@@ -99,6 +99,10 @@ pub struct MeshWorkspace {
     /// Issue #83 review: the S-01 field a refused Mesh named, for gui.rs to switch to S-01 and
     /// focus it (taken once), or `None`.
     pub s01_focus: Option<crate::screens::geometry_workspace::S01Field>,
+    /// Issue #125: the "Cannot mesh" banner a refused Mesh raised for an invalid S-01 value, and
+    /// the state it replaced — so it can be dropped, and that state restored, once every S-01
+    /// value is valid again (`clear_s01_field_banner`), not only when the user dismisses it.
+    s01_banner: Option<(ErrorBanner, ScreenState)>,
     /// TOR-02-Yo3vqyT: the viewport geometry for exactly the selected check's failed cells.
     pub highlight: Option<CellHighlight>,
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
@@ -200,6 +204,7 @@ impl Default for MeshWorkspace {
             last_outcome: None,
             highlighted_check: None,
             s01_focus: None,
+            s01_banner: None,
             highlight: None,
             highlight_problem: None,
             topology: None,
@@ -274,7 +279,17 @@ impl MeshWorkspace {
         if let Some((field, problem)) =
             crate::screens::geometry_workspace::first_invalid_s01_field(domain, refinement_boxes)
         {
-            self.error = Some(Self::s01_field_banner(&problem));
+            let banner = Self::s01_field_banner(&problem);
+            if !self.showing_s01_field_banner() {
+                let replaced = match self.state {
+                    ScreenState::Populated => ScreenState::Populated,
+                    _ => ScreenState::Empty,
+                };
+                self.s01_banner = Some((banner.clone(), replaced));
+            } else if let Some((shown, _)) = &mut self.s01_banner {
+                *shown = banner.clone();
+            }
+            self.error = Some(banner);
             self.state = ScreenState::Error;
             self.s01_focus = Some(field);
             return false;
@@ -470,9 +485,12 @@ impl MeshWorkspace {
         self.disk_stamp = Some(crate::case_files::mesh_stamp(&self.case_dir));
         if outcome.stage_failed.is_some() {
             self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
-            if let Some(banner) = &self.error {
-                tracing::error!("meshing: {}", banner.problem);
-            }
+            // Issue #125: the log names the stage, the cause and the installation's key — never a
+            // path (the on-screen banner may name one: the user chose it).
+            tracing::error!(
+                "meshing: {}",
+                Self::failure_log_text(&outcome, self.installation.as_ref())
+            );
             self.last_outcome = Some(outcome);
             self.state = ScreenState::Error;
             return;
@@ -537,6 +555,39 @@ impl MeshWorkspace {
         let t = Arc::new(PolyTopology::load(&self.case_dir)?.into_unit(unit));
         self.topology = Some(Arc::clone(&t));
         Ok(t)
+    }
+
+    /// Issue #125: what a failed run writes to the log — `failure_banner`'s facts without any
+    /// path: an installation is named by its `<distribution>:<version>` key, and a cause whose
+    /// text can carry one (the backend's start error, a setup sentence) by its kind alone.
+    fn failure_log_text(
+        outcome: &MeshRunOutcome,
+        installation: Option<&OpenFoamInstallation>,
+    ) -> String {
+        let named = installation
+            .map(|i| format!("'{}'", i.key()))
+            .unwrap_or_else(|| "chosen".to_string());
+        let program = outcome
+            .stage_failed
+            .map(|s| s.program())
+            .unwrap_or("the mesher");
+        match outcome.cause().unwrap_or(FailureCause::ExitedWithError) {
+            FailureCause::ExitedWithError => format!("{program} exited with an error"),
+            FailureCause::OpenFoamMissing => {
+                format!("{program} could not start: the OpenFOAM installation {named} is missing")
+            }
+            FailureCause::ProgramMissing => {
+                format!("{program} was not found in the OpenFOAM installation {named}")
+            }
+            FailureCause::DistributionUnreachable { distribution } => format!(
+                "{program} could not start: WSL2 distribution '{distribution}' was not found"
+            ),
+            FailureCause::CouldNotStart(_) => format!("{program} could not start (process error)"),
+            FailureCause::Setup(_) => format!("{program}: the run could not be set up"),
+            FailureCause::QualityReportUnreadable(_) => {
+                "mesh quality could not be checked: the checkMesh report is unreadable".to_string()
+            }
+        }
     }
 
     /// TOR-02-8ZWRzWX: the exact message a failed run shows, naming the failing stage and the
@@ -1095,6 +1146,29 @@ impl MeshWorkspace {
         }
         self.error = Some(banner);
         self.state = ScreenState::Error;
+    }
+
+    /// Issue #125: whether the Error state still shows the banner a refused Mesh raised for an
+    /// invalid S-01 value (`begin_mesh`) — not one that has since been replaced by another.
+    pub fn showing_s01_field_banner(&self) -> bool {
+        self.state == ScreenState::Error
+            && self
+                .s01_banner
+                .as_ref()
+                .is_some_and(|(banner, _)| self.error.as_ref() == Some(banner))
+    }
+
+    /// Issue #125: the S-01 values are valid again, so the "Cannot mesh" banner that named one
+    /// no longer holds — it is dropped and the screen returns to the state it replaced (Empty
+    /// offers "Mesh", Populated "Re-mesh"). Returns whether a banner was cleared.
+    pub fn clear_s01_field_banner(&mut self) -> bool {
+        if !self.showing_s01_field_banner() {
+            return false;
+        }
+        let replaced = self.s01_banner.take().map(|(_, state)| state);
+        self.error = None;
+        self.state = replaced.unwrap_or(ScreenState::Empty);
+        true
     }
 
     /// Whether the Error state shows an OpenFOAM-installation refusal (`ErrorBanner::refusal`).
@@ -2894,6 +2968,70 @@ pub(crate) mod tests {
              'Ubuntu:11' at /opt/openfoam11. Reinstall that installation in full, or open Settings \
              > OpenFOAM to choose another, then click Re-mesh."
         );
+    }
+
+    /// Issue #125: the log line for a failed mesh run names the stage, the cause and the
+    /// installation's `<distribution>:<version>` key — never a path. An installation built from
+    /// source under a home folder, and a start error or setup sentence that carries the case
+    /// path, leave no path in what the workspace logs, though the on-screen banner may name one.
+    #[test]
+    fn test_issue_125_meshing_failure_log_line_has_no_path() {
+        let home = wsl2_bridge::OpenFoamInstallation::new(
+            "Ubuntu",
+            "/home/alice/OpenFOAM/OpenFOAM-v2406",
+            wsl2_bridge::OpenFoamVersion::V2406,
+        );
+        let outcome = |cause| MeshRunOutcome {
+            stage_failed: Some(MeshStage::BlockMesh),
+            failure_cause: Some(cause),
+            ..MeshRunOutcome::default()
+        };
+        for cause in [
+            FailureCause::ExitedWithError,
+            FailureCause::OpenFoamMissing,
+            FailureCause::ProgramMissing,
+            FailureCause::DistributionUnreachable {
+                distribution: "Ubuntu".to_string(),
+            },
+            FailureCause::CouldNotStart(r"case path C:\Users\alice\proj&co is unsafe".to_string()),
+            FailureCause::Setup("could not write /mnt/c/Users/alice/proj/system".to_string()),
+            FailureCause::QualityReportUnreadable("/mnt/c/Users/alice/log".to_string()),
+        ] {
+            let text = MeshWorkspace::failure_log_text(&outcome(cause.clone()), Some(&home));
+            for private in ["/home/alice", "alice", "OpenFOAM-v2406", "proj", "C:\\"] {
+                assert!(!text.contains(private), "{cause:?}: {text}");
+            }
+        }
+        assert_eq!(
+            MeshWorkspace::failure_log_text(&outcome(FailureCause::OpenFoamMissing), Some(&home)),
+            "blockMesh could not start: the OpenFOAM installation 'Ubuntu:v2406' is missing"
+        );
+        // The line the workspace really logs when such a run finishes (the shared Log buffer
+        // is read back for this test's own marker line).
+        let mut workspace = MeshWorkspace {
+            installation: Some(home.clone()),
+            case_dir: std::env::temp_dir().join(format!("stokesfoam-125-{}", std::process::id())),
+            ..MeshWorkspace::default()
+        };
+        tracing::subscriber::with_default(
+            crate::logging::subscriber(tracing_subscriber::EnvFilter::new("info")),
+            || workspace.finish_mesh(outcome(FailureCause::ProgramMissing)),
+        );
+        let logged = crate::logging::recent_lines()
+            .into_iter()
+            .rev()
+            .find(|l| l.contains("meshing: blockMesh was not found in the OpenFOAM installation"))
+            .expect("the failure was logged");
+        assert!(logged.starts_with("ERROR "), "{logged}");
+        assert!(logged.contains("'Ubuntu:v2406'"), "{logged}");
+        assert!(!logged.contains("/home/alice"), "{logged}");
+        // The banner is unchanged: it still names the path for the user.
+        assert!(MeshWorkspace::failure_banner(
+            &outcome(FailureCause::OpenFoamMissing),
+            Some(&home)
+        )
+        .problem
+        .contains("/home/alice/OpenFOAM/OpenFOAM-v2406"));
     }
 
     // ---- earlier behavior, kept -----------------------------------------------------------
