@@ -839,7 +839,11 @@ impl CaseSetupWizard {
                 ui.colored_label(ui.visuals().error_fg_color, &error.message);
             }
         }
-        let solve = ui.add_enabled(all_valid, egui::Button::new("Solve"));
+        let solve = crate::widgets::skippable::add_enabled_skippable(
+            ui,
+            all_valid,
+            egui::Button::new("Solve"),
+        );
         self.solve_button_id = Some(solve.id);
         solve.clicked() && all_valid
     }
