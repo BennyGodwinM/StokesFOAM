@@ -11492,7 +11492,7 @@ fn walk_the_tab_order(
     ctx: &egui::Context,
     backwards: bool,
     limit: usize,
-) -> Vec<egui::Rect> {
+) -> Vec<(egui::Rect, bool)> {
     let modifiers = if backwards {
         egui::Modifiers::SHIFT
     } else {
@@ -11505,10 +11505,14 @@ fn walk_the_tab_order(
     for _ in 0..limit {
         step_with(app, ctx, modifiers, vec![key(egui::Key::Tab, modifiers)]);
         step_with(app, ctx, modifiers, vec![]);
-        match focused_rect(ctx) {
+        let stop = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .map(|r| (r.rect, r.enabled()));
+        match stop {
             // Focus came back to the first stop: the walk went all the way round.
-            Some(rect) if stops.first() == Some(&rect) => break,
-            Some(rect) => stops.push(rect),
+            Some(stop) if stops.first() == Some(&stop) => break,
+            Some(stop) => stops.push(stop),
             // Focus left the screen (or was dropped).
             None => break,
         }
@@ -11520,23 +11524,41 @@ fn walk_the_tab_order(
 /// stops going backward, so no control is cut off from either direction. A disabled control that
 /// takes the focus and drops it (egui 0.28) ends the forward walk early and leaves the controls
 /// after it to the backward walk only.
-fn assert_the_tab_order_is_whole(label: &str, app: &mut StokesFoamApp, ctx: &egui::Context) {
+fn assert_the_tab_order_is_whole(
+    label: &str,
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    min_stops: usize,
+) {
     // A control is named by its top-left corner: its width can differ between the two walks (a
     // field is wider while it is being edited).
     let key_of = |r: &egui::Rect| format!("{:.0},{:.0}", r.min.x, r.min.y);
-    let mut forward: Vec<String> = walk_the_tab_order(app, ctx, false, 200)
-        .iter()
-        .map(key_of)
-        .collect();
-    let mut backward: Vec<String> = walk_the_tab_order(app, ctx, true, 200)
-        .iter()
-        .map(key_of)
-        .collect();
+    let forward_stops = walk_the_tab_order(app, ctx, false, 200);
+    let backward_stops = walk_the_tab_order(app, ctx, true, 200);
+    // A disabled control is drawn and announced but is never a stop.
+    for (rect, enabled) in forward_stops.iter().chain(&backward_stops) {
+        assert!(
+            *enabled,
+            "{label}: a disabled control at {rect:?} is a Tab stop"
+        );
+    }
+    let mut forward: Vec<String> = forward_stops.iter().map(|(r, _)| key_of(r)).collect();
+    let mut backward: Vec<String> = backward_stops.iter().map(|(r, _)| key_of(r)).collect();
+    eprintln!(
+        "TABSTOPS {label}: {} forward, {} backward",
+        forward.len(),
+        backward.len()
+    );
     assert!(
         forward.len() < 200 && backward.len() < 200,
         "{label}: a Tab walk that never ends"
     );
-    assert!(!forward.is_empty(), "{label}: Tab reaches something");
+    // A known minimum, so a trap that cuts both walks short the same way still fails.
+    assert!(
+        forward.len() >= min_stops,
+        "{label}: Tab reached {} controls, fewer than the {min_stops} this screen has",
+        forward.len()
+    );
     forward.sort();
     backward.sort();
     let only_backward: Vec<&String> = backward.iter().filter(|k| !forward.contains(k)).collect();
@@ -11565,7 +11587,9 @@ fn test_issue_177_tab_and_shift_tab_walk_every_screen_whole() {
         for _ in 0..3 {
             frame(&ctx, &mut app, vec![]);
         }
-        assert_the_tab_order_is_whole(&format!("empty, tab {tab}"), &mut app, &ctx);
+        // The stop counts the screens have today, less a margin of about a fifth.
+        let min_stops = [18, 18, 5, 7, 5, 6][tab];
+        assert_the_tab_order_is_whole(&format!("empty, tab {tab}"), &mut app, &ctx, min_stops);
     }
 
     // Populated: a meshed case, with Case Setup started (Solve disabled until every step is
@@ -11595,7 +11619,14 @@ fn test_issue_177_tab_and_shift_tab_walk_every_screen_whole() {
         for _ in 0..3 {
             frame(&ctx, &mut app, vec![]);
         }
-        assert_the_tab_order_is_whole(&format!("populated, tab {tab}"), &mut app, &ctx);
+        let min_stops = match tab {
+            0 => 36,
+            1 => 34,
+            3 => 7,
+            4 => 5,
+            _ => 6,
+        };
+        assert_the_tab_order_is_whole(&format!("populated, tab {tab}"), &mut app, &ctx, min_stops);
     }
     app.active_tab = 2;
     for step in 0..4 {
@@ -11607,6 +11638,7 @@ fn test_issue_177_tab_and_shift_tab_walk_every_screen_whole() {
             &format!("populated, Case Setup step {step}"),
             &mut app,
             &ctx,
+            [7, 12, 10, 5][step],
         );
     }
     app.active_tab = 0;
@@ -11614,7 +11646,54 @@ fn test_issue_177_tab_and_shift_tab_walk_every_screen_whole() {
     for _ in 0..3 {
         frame(&ctx, &mut app, vec![]);
     }
-    assert_the_tab_order_is_whole("populated, Geometry with a selection", &mut app, &ctx);
+    assert_the_tab_order_is_whole("populated, Geometry with a selection", &mut app, &ctx, 37);
     WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #177 (review): with a modal dialog open (the Recover Project? prompt), Tab and Shift+Tab
+/// stay inside it and focus is never lost; when it closes the dock's Tab order is whole again and
+/// reaches every gutter.
+#[test]
+fn test_issue_177_a_modal_keeps_tab_inside_it_and_gives_the_screen_back_on_close() {
+    let (dir, mut app, ctx) = dock_app("issue177-modal");
+    app.geometry.recover_dialog_open = true;
+    app.geometry.recover_needs_initial_focus = true;
+    for _ in 0..4 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let (discard, recover) = app
+        .geometry
+        .recover_button_ids
+        .expect("the prompt was drawn");
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+        for press in 0..8 {
+            step_with(
+                &mut app,
+                &ctx,
+                modifiers,
+                vec![key(egui::Key::Tab, modifiers)],
+            );
+            step_with(&mut app, &ctx, modifiers, vec![]);
+            let focused = ctx.memory(|m| m.focused());
+            assert!(
+                focused == Some(discard) || focused == Some(recover),
+                "{modifiers:?} press {press}: focus left the prompt ({focused:?})"
+            );
+        }
+    }
+    // Closed: the screen behind it is whole again, gutters included.
+    app.geometry.recover_dialog_open = false;
+    ctx.memory_mut(|m| m.stop_text_input());
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let (mut visited, presses) = tab_walk_gutters(&mut app, &ctx, false, 80);
+    visited.sort_unstable();
+    assert_eq!(
+        visited,
+        vec![0, 1, 2],
+        "after the prompt closed, Tab visited gutters {visited:?} in {presses} presses"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

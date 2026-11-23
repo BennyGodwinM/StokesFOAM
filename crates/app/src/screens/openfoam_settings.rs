@@ -597,6 +597,11 @@ impl OpenFoamSettings {
                     egui::Button::new(SAVE_LABEL),
                 );
                 let c = ui.button(CLOSE_LABEL);
+                // A button that went busy when pressed hands its focus to Close, the nearest
+                // control still enabled (and the safe one), not to nothing.
+                for busy_button in [&b, &r, &s] {
+                    crate::widgets::skippable::hand_focus_to(busy_button, &c);
+                }
                 let g = ui.button(crate::screens::general_settings::GENERAL_PAGE_LABEL);
                 order.extend([b.id, r.id, s.id, c.id, g.id]);
                 close_id = Some(c.id);
