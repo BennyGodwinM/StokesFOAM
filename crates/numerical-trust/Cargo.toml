@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 meshing = { path = "../meshing" }
 run-control = { path = "../run-control" }
+change-history = { path = "../change-history" }
 post-processing = { path = "../post-processing" }
 project-store = { path = "../project-store" }
 wsl2-bridge = { path = "../wsl2-bridge" }
