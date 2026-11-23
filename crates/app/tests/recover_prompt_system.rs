@@ -128,10 +128,28 @@ fn prompt_time(
                     return Some(at - started);
                 }
             }
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // #179 review: stderr closed, so the process has ended (or closed its stderr).
+                // Recorded, so the control test cannot read an ended process as "alive".
+                seen.push(STDERR_CLOSED.to_string());
+                break;
+            }
         }
     }
     None
+}
+
+/// What `prompt_time` records when the child's stderr closes before the wait ends.
+const STDERR_CLOSED: &str = "<stderr closed: the process ended>";
+
+/// #179 review: the `WxH` size on a window-state log line, if both sides are known.
+fn window_size(line: &str) -> Option<(f32, f32)> {
+    line.split(|c: char| c.is_whitespace() || c == ',')
+        .find_map(|token| {
+            let (w, h) = token.split_once('x')?;
+            Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+        })
 }
 
 /// The most CPU load (percent, all cores) the machine may be under when a launch is timed. The
@@ -200,9 +218,10 @@ fn assert_window_is_shown(seen: &[String]) {
         !line.contains("minimized: Some(true)"),
         "the window was minimized when the frame was drawn: {line}"
     );
+    let size = window_size(line);
     assert!(
-        !line.contains("0x0") && !line.contains("unknown size"),
-        "the window had no size when the frame was drawn: {line}"
+        size.is_some_and(|(w, h)| w > 0.0 && h > 0.0),
+        "the window had no size (or an unknown size) when the frame was drawn: {line}"
     );
 }
 
@@ -269,7 +288,8 @@ fn test_issue_146_a_clean_shutdown_shows_no_recover_prompt() {
     let alive = child
         .try_wait()
         .expect("the process can be queried")
-        .is_none();
+        .is_none()
+        && !seen.iter().any(|l| l == STDERR_CLOSED);
     force_stop(child, &app_data);
     assert!(
         time.is_none(),
@@ -285,4 +305,17 @@ fn test_issue_146_a_clean_shutdown_shows_no_recover_prompt() {
     );
     assert_window_is_shown(&seen);
     let _ = std::fs::remove_dir_all(app_data.parent().unwrap());
+}
+
+/// #179 review: the window-size check reads both sides, so `800x0` and `0x600` count as no size,
+/// and an unknown size is not mistaken for a real one.
+#[test]
+fn test_issue_146_window_size_reads_both_sides() {
+    let line = |s: &str| format!("first frame drawn; window minimized: Some(false), {s}");
+    assert_eq!(window_size(&line("1280x720")), Some((1280.0, 720.0)));
+    assert_eq!(window_size(&line("800x0")), Some((800.0, 0.0)));
+    assert_eq!(window_size(&line("unknown size")), None);
+    let has_size = |s: &str| window_size(&line(s)).is_some_and(|(w, h)| w > 0.0 && h > 0.0);
+    assert!(has_size("1280.5x720"));
+    assert!(!has_size("800x0") && !has_size("0x600") && !has_size("unknown size"));
 }
