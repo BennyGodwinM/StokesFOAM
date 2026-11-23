@@ -10560,3 +10560,115 @@ fn test_issue_73_general_settings_is_a_modal_dialog_that_pairs_with_settings_ope
     assert!(!app.general.open);
     assert_eq!(app.general.saved, GeneralSettings::default());
 }
+
+/// Issue #123 — a selection box that starts at the very edge of the 3D Viewport, next to a dock
+/// separator, selects faces; it does not grab the separator and resize the panels.
+#[test]
+fn test_issue_123_box_select_at_the_dock_edge_does_not_resize_the_panels() {
+    use egui_dock::Node;
+    let settle_frames = |ctx: &egui::Context, app: &mut StokesFoamApp, n: usize| {
+        for _ in 0..n {
+            frame(ctx, app, vec![]);
+        }
+    };
+    let dir = unique_dir("issue123");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Edge Study", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    settle_frames(&ctx, &mut app, 3);
+    let (surface, node, _) = app.dock_state.find_tab(&"3D Viewport".to_string()).unwrap();
+    let viewport = app.dock_state[surface][node].rect().expect("laid out");
+    let fractions = |app: &StokesFoamApp| -> Vec<f32> {
+        app.dock_state
+            .main_surface()
+            .iter()
+            .filter_map(|n| match n {
+                Node::Horizontal { fraction, .. } | Node::Vertical { fraction, .. } => {
+                    Some(*fraction)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let before = fractions(&app);
+    // The box starts at each of the viewport's edges, one pixel inside it, and is dragged inward.
+    let mid = viewport.center();
+    for (start, inward) in [
+        (
+            egui::pos2(viewport.min.x + 1.0, mid.y),
+            egui::vec2(60.0, 20.0),
+        ),
+        (
+            egui::pos2(viewport.max.x - 1.0, mid.y),
+            egui::vec2(-60.0, 20.0),
+        ),
+        (
+            egui::pos2(mid.x, viewport.min.y + 1.0),
+            egui::vec2(20.0, 60.0),
+        ),
+        (
+            egui::pos2(mid.x, viewport.max.y - 1.0),
+            egui::vec2(20.0, -60.0),
+        ),
+    ] {
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&ctx, &mut app, vec![pointer(start, true)]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start + inward * 0.5)],
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start + inward)],
+        );
+        frame(&ctx, &mut app, vec![pointer(start + inward, false)]);
+        settle_frames(&ctx, &mut app, 2);
+        assert_eq!(
+            fractions(&app),
+            before,
+            "a drag from {start:?} left the panels where they were"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #123 — the separator is still grabbed where it is drawn: dragging the gutter between the
+/// Model Tree and the 3D Viewport resizes them.
+#[test]
+fn test_issue_123_the_gutter_still_resizes_the_panels() {
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let rect_of_panel = |app: &StokesFoamApp, panel: &str| {
+        let (surface, node, _) = app.dock_state.find_tab(&panel.to_string()).unwrap();
+        app.dock_state[surface][node].rect().expect("laid out")
+    };
+    let tree = rect_of_panel(&app, "Model Tree");
+    let viewport = rect_of_panel(&app, "3D Viewport");
+    let gutter = egui::pos2((tree.max.x + viewport.min.x) / 2.0, tree.center().y);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(gutter)]);
+    frame(&ctx, &mut app, vec![pointer(gutter, true)]);
+    for step in 1..=4 {
+        let to = gutter + egui::vec2(10.0 * step as f32, 0.0);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+    }
+    frame(
+        &ctx,
+        &mut app,
+        vec![pointer(gutter + egui::vec2(40.0, 0.0), false)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        rect_of_panel(&app, "Model Tree").width() > tree.width() + 20.0,
+        "the Model Tree grew when its gutter was dragged right"
+    );
+}

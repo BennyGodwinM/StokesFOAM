@@ -536,6 +536,10 @@ fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
 
 /// TOR-01-vMMxqON (docking half): the model tree / 3D viewport / properties / log panel
 /// arrangement every later UI epic's screen composes into, via `egui_dock`.
+/// The gutter between docked panels, in points: wide enough to grab without a grab zone that
+/// reaches into the panels (issue #123).
+const DOCK_SEPARATOR_WIDTH: f32 = 5.0;
+
 fn default_dock_layout() -> DockState<String> {
     let mut state = DockState::new(vec!["3D Viewport".to_string()]);
     let surface = state.main_surface_mut();
@@ -1818,7 +1822,15 @@ impl StokesFoamApp {
                     if active_tab == 0 {
                         let mut dock_state =
                             std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
+                        // Issue #123: the grab zone of a separator is the gutter itself — it
+                        // does not reach into the panels beside it (the default zone reaches
+                        // `extra_interact_width` into them), so a selection box starting at a
+                        // panel's edge selects instead of resizing the panels.
+                        let mut dock_style = egui_dock::Style::from_egui(ui.style().as_ref());
+                        dock_style.separator.width = DOCK_SEPARATOR_WIDTH;
+                        dock_style.separator.extra_interact_width = 0.0;
                         DockArea::new(&mut dock_state)
+                            .style(dock_style)
                             .show_inside(ui, &mut GeometryDockViewer { app });
                         app.dock_state = dock_state;
                         return;
