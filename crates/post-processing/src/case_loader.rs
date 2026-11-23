@@ -49,12 +49,13 @@ pub enum CaseLoadError {
     DecomposedOnly,
     /// `constant/polyMesh` is absent.
     MeshMissing,
-    /// TOR-05-NdYX1ws: the final time directory is missing `U`/`p`, or a field file is
-    /// truncated, mistyped, or shorter than the mesh — it is still being written.
-    Incomplete,
-    /// Issue #151: a mesh or result file that is still being written or ends early (the typed
-    /// `Incomplete` kind): the file relative to the case, and why.
+    /// TOR-05-NdYX1ws, issue #151: a mesh or result file that is still being written, ends
+    /// early, or is missing from the final time directory (the typed `Incomplete` kind): the
+    /// file relative to the case, and why. Waiting for the run to finish fixes it.
     IncompleteFile { file: String, detail: String },
+    /// Issue #151 review: a result file that reads fine but does not match the mesh (a value
+    /// count that is not the cell count, a field of the wrong type). Waiting does not fix it.
+    Mismatched { file: String, detail: String },
     /// Issue #151: a mesh or result file that could not be opened or read (a permission error, a
     /// file in use): the file relative to the case, and the cause.
     Unreadable { file: String, detail: String },
@@ -63,28 +64,24 @@ pub enum CaseLoadError {
 }
 
 /// Issue #151: the case-load error a file problem maps to, by its typed kind, never by message
-/// text. `None` only for an error that carries no file (the parsers' own `Incomplete`), which the caller maps
-/// to `Incomplete`.
-fn file_problem(error: &PostProcessingError) -> Option<CaseLoadError> {
+/// text. An error that carries no file (the parsers' own untyped `Incomplete`) is named for
+/// `fallback_file`, what was being read — no case-load error is ever without a file name.
+fn file_problem(error: &PostProcessingError, fallback_file: &str) -> CaseLoadError {
     use crate::foam_files::FileErrorKind;
     let PostProcessingError::File(e) = error else {
-        return None;
+        return CaseLoadError::IncompleteFile {
+            file: fallback_file.to_string(),
+            detail: "it ends early or holds a value that cannot be read".into(),
+        };
     };
+    let (file, detail) = (e.file.clone(), e.detail.clone());
     match e.kind {
-        FileErrorKind::Compressed => Some(CaseLoadError::Compressed(e.file.clone())),
-        FileErrorKind::Unsupported => Some(CaseLoadError::UnsupportedLayout(e.file.clone())),
-        FileErrorKind::Damaged => Some(CaseLoadError::Damaged {
-            file: e.file.clone(),
-            detail: e.detail.clone(),
-        }),
-        FileErrorKind::Incomplete => Some(CaseLoadError::IncompleteFile {
-            file: e.file.clone(),
-            detail: e.detail.clone(),
-        }),
-        FileErrorKind::Unreadable => Some(CaseLoadError::Unreadable {
-            file: e.file.clone(),
-            detail: e.detail.clone(),
-        }),
+        FileErrorKind::Compressed => CaseLoadError::Compressed(file),
+        FileErrorKind::Unsupported => CaseLoadError::UnsupportedLayout(file),
+        FileErrorKind::Damaged => CaseLoadError::Damaged { file, detail },
+        FileErrorKind::Incomplete => CaseLoadError::IncompleteFile { file, detail },
+        FileErrorKind::Mismatched => CaseLoadError::Mismatched { file, detail },
+        FileErrorKind::Unreadable => CaseLoadError::Unreadable { file, detail },
     }
 }
 
@@ -180,15 +177,16 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
             CaseLoadError::MeshMissing
         });
     }
-    let poly_mesh = poly_mesh::load_poly_mesh(case_dir)
-        .map_err(|e| file_problem(&e).unwrap_or(CaseLoadError::Incomplete))?;
+    let poly_mesh =
+        poly_mesh::load_poly_mesh(case_dir).map_err(|e| file_problem(&e, "constant/polyMesh"))?;
 
     check(cancel)?;
-    let fields = field_reader::read_result_fields(&time_dir)
-        .map_err(|e| file_problem(&e).unwrap_or(CaseLoadError::Incomplete))?;
+    let time_label = format!("the {time_name} time directory");
+    let fields =
+        field_reader::read_result_fields(&time_dir).map_err(|e| file_problem(&e, &time_label))?;
     fields
         .validate_against_cell_count(poly_mesh.cell_centers.len(), &time_dir)
-        .map_err(|e| file_problem(&e).unwrap_or(CaseLoadError::Incomplete))?;
+        .map_err(|e| file_problem(&e, &time_label))?;
 
     check(cancel)?;
     let nu = crate::derived_fields::read_case_kinematic_viscosity(case_dir);
@@ -270,6 +268,41 @@ mod tests {
 
     fn load(case_dir: &Path) -> Result<LoadedCase, CaseLoadError> {
         load_case(case_dir, &AtomicBool::new(false))
+    }
+
+    /// Issue #151 review: a result file that disagrees with the mesh is the permanent
+    /// `Mismatched` error naming the file (not "incomplete, wait"), and a parser error that
+    /// carries no file is named for what was being read, never for a made-up file.
+    #[test]
+    fn test_issue_151_a_field_that_does_not_match_the_mesh_is_mismatched_not_incomplete() {
+        let case_dir = unique_dir("mismatch");
+        write_one_cell_mesh(&case_dir, "(0 0 0)");
+        write_fields(&case_dir.join("1000"));
+        // The mesh has 1 cell; `p` lists 3 values.
+        std::fs::write(
+            case_dir.join("1000").join("p"),
+            format!("{FOAM_HEADER}internalField nonuniform List<scalar>\n3\n(\n1\n2\n3\n)\n;\n"),
+        )
+        .unwrap();
+        match load(&case_dir) {
+            Err(CaseLoadError::Mismatched { file, detail }) => {
+                assert_eq!(file, "1000/p");
+                assert!(
+                    detail.contains("3 values but the mesh has 1 cells"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected Mismatched, got {:?}", other.err()),
+        }
+        let bare = file_problem(&PostProcessingError::Incomplete, "the 1000 time directory");
+        assert_eq!(
+            bare,
+            CaseLoadError::IncompleteFile {
+                file: "the 1000 time directory".into(),
+                detail: "it ends early or holds a value that cannot be read".into()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 
     /// Issue #153: a case whose mesh files (or result fields) exist only as `.gz` is the named

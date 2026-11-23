@@ -157,16 +157,16 @@ impl ResultFields {
         cell_count: usize,
         time_dir: &Path,
     ) -> Result<(), PostProcessingError> {
-        let incomplete = |name: &str, detail: String| {
+        let mismatch = |name: &str, detail: String| {
             PostProcessingError::from(
-                foam_files::FileProblem::new(foam_files::FileErrorKind::Incomplete, detail)
+                foam_files::FileProblem::new(foam_files::FileErrorKind::Mismatched, detail)
                     .for_file(&time_dir.join(name)),
             )
         };
         for (name, data) in &self.fields {
             if let FieldData::NonUniform(values) = data {
                 if values.len() != cell_count {
-                    return Err(incomplete(
+                    return Err(mismatch(
                         name,
                         format!(
                             "it holds {} values but the mesh has {cell_count} cells",
@@ -177,13 +177,13 @@ impl ResultFields {
             }
         }
         if self.vector_values("U", cell_count).is_none() {
-            return Err(incomplete(
+            return Err(mismatch(
                 "U",
                 "it is not a vector field of the mesh's cells".into(),
             ));
         }
         if self.scalar_values("p", cell_count).is_none() {
-            return Err(incomplete(
+            return Err(mismatch(
                 "p",
                 "it is not a scalar field of the mesh's cells".into(),
             ));
@@ -545,7 +545,7 @@ internalField   nonuniform List<vector>
         assert_eq!(fields.validate_against_cell_count(3, time), Ok(()));
         let named = |result: Result<(), PostProcessingError>| match result {
             Err(PostProcessingError::File(e)) => {
-                assert_eq!(e.kind, foam_files::FileErrorKind::Incomplete);
+                assert_eq!(e.kind, foam_files::FileErrorKind::Mismatched);
                 e
             }
             other => panic!("a named file error, got {other:?}"),

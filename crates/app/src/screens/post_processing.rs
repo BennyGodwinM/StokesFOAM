@@ -302,10 +302,6 @@ impl Default for PostProcessing {
 /// problem with one file names that file relative to the case, never an absolute path.
 pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
     let (problem, next_action): (String, &str) = match error {
-        CaseLoadError::Incomplete => (
-            "Could not read the case: 1000/U is incomplete: the file is not in the time directory (OpenFOAM may not have written it yet).".into(),
-            "Wait for the run to finish writing, then retry.",
-        ),
         CaseLoadError::NoResults => (
             "Could not read the result fields: the case has no result time directory (only \
              the initial conditions in 0)."
@@ -325,6 +321,12 @@ pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
         CaseLoadError::IncompleteFile { file, detail } => (
             format!("Could not read the case: {file} is incomplete: {detail}."),
             "Wait for the run to finish writing it, then retry.",
+        ),
+        // Permanent: waiting does not change a file that disagrees with the mesh.
+        CaseLoadError::Mismatched { file, detail } => (
+            format!("Could not use the result fields: {file} does not match the mesh: {detail}."),
+            "Run the case again on the current mesh, or check that constant/polyMesh is the mesh \
+             the case was run on, then retry.",
         ),
         CaseLoadError::Unreadable { file, detail } => (
             format!("Could not read the case: {file} could not be opened ({detail})."),
@@ -1943,6 +1945,21 @@ mod tests {
             incomplete.problem
         );
         assert!(incomplete.next_action.contains("Wait for the run"));
+        // A permanent mismatch must not tell the user to wait.
+        let mismatched = load_error_banner(CaseLoadError::Mismatched {
+            file: "1000/p".into(),
+            detail: "it holds 3 values but the mesh has 4 cells".into(),
+        });
+        assert!(
+            mismatched
+                .problem
+                .contains("1000/p does not match the mesh"),
+            "{}",
+            mismatched.problem
+        );
+        assert!(!mismatched.next_action.contains("Wait"));
+        assert!(mismatched.next_action.contains("Run the case again"));
+        assert!(mismatched.next_action.contains("constant/polyMesh"));
     }
     use super::*;
     use std::sync::atomic::AtomicU32;

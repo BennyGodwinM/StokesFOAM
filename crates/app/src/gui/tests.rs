@@ -10909,3 +10909,45 @@ fn test_issue_124_an_undrawn_layout_loads_and_an_out_of_range_active_tab_does_no
         "the default layout comes up"
     );
 }
+
+/// Issue #151 review: the banner for a Run History log that cannot be opened names the log by
+/// its path relative to the case (not a made-up "run folder"), and carries no absolute path.
+#[test]
+fn test_issue_151_run_log_banner_names_the_log_relative_to_the_case() {
+    let dir = unique_dir("issue-151-run-log");
+    let case_dir = dir.join("case");
+    std::fs::create_dir_all(case_dir.join("system")).unwrap();
+    std::fs::write(case_dir.join("system/controlDict"), "x").unwrap();
+    let banner = run_log_open_banner(
+        "run-3",
+        "access denied",
+        &case_dir.join("postProcessing").join("run-3.log"),
+    );
+    assert!(banner.problem.contains("run-3"), "{}", banner.problem);
+    assert_eq!(
+        banner.next_action,
+        "Open postProcessing/run-3.log in the case folder in a text editor."
+    );
+    assert!(!banner.next_action.contains("run folder"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #151 review: the Notepad-failure message for the mesh log names the file the GUI
+/// really writes (`mesh-run.log`), taken from the returned path — and the GUI's own writer
+/// still produces that name.
+#[test]
+fn test_issue_151_mesh_log_message_names_the_file_that_was_written() {
+    let written = unique_dir("issue-151-mesh-log")
+        .join("case")
+        .join(crate::screens::mesh_workspace::MESH_RUN_LOG_FILE);
+    let message = mesh_log_open_problem("not found", &written);
+    assert!(
+        message.contains("Open mesh-run.log in the case folder"),
+        "{message}"
+    );
+    assert!(!message.contains("mesh.log"), "{message}");
+    assert!(
+        !message.contains("issue-151"),
+        "no absolute path: {message}"
+    );
+}

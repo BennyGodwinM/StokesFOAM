@@ -175,8 +175,8 @@ impl std::fmt::Display for WslPathError {
             ),
             WslPathError::UnsafeCharacters(p) => write!(
                 f,
-                "the case folder '{p}' contains characters that are not safe to pass to the \
-                 WSL2 distribution. Rename the project folder and try again."
+                "the folder '{p}' in the case's path contains characters that are not safe to \
+                 pass to the WSL2 distribution. Rename that folder and try again."
             ),
         }
     }
@@ -226,7 +226,12 @@ pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathErro
         out.push_str(part);
     }
     if contains_shell_metacharacters(&out) {
-        return Err(WslPathError::UnsafeCharacters(name));
+        // Name the folder that holds the unsafe character: it may be above the case folder.
+        let folder = s[3..]
+            .split(['\\', '/'])
+            .find(|part| contains_shell_metacharacters(part))
+            .map_or(name, str::to_string);
+        return Err(WslPathError::UnsafeCharacters(folder));
     }
     Ok(out)
 }
@@ -599,6 +604,23 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// Issue #151 review: the unsafe character may be in a folder above the case folder; the
+    /// message names that folder, not the case folder and not the whole path.
+    #[test]
+    fn test_issue_151_unsafe_characters_name_the_offending_folder() {
+        let message = windows_to_wsl_path(std::path::Path::new(r"C:\my;proj\case"))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("'my;proj'"), "{message}");
+        assert!(!message.contains("'case'"), "{message}");
+        assert!(!message.contains("C:"), "{message}");
+        let in_case_folder = windows_to_wsl_path(std::path::Path::new(r"C:\users\me\ca$e"))
+            .unwrap_err()
+            .to_string();
+        assert!(in_case_folder.contains("'ca$e'"), "{in_case_folder}");
+        assert!(!in_case_folder.contains("users"), "{in_case_folder}");
     }
 
     #[test]

@@ -971,6 +971,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// Issue #151 review: every sweep message that names a file or folder names it by its own
+    /// name — the base case, the variants folder, the project file and its folder — and never by
+    /// a whole path, whatever folders it sits in.
+    #[test]
+    fn test_issue_151_sweep_messages_name_folders_not_paths() {
+        let base = base_case("issue-151-names");
+        let sweep_path = write_sweep_file(&base, 1, &["end_time = 5".to_string()]);
+        let mut sweep = parse_sweep_file(&sweep_path).unwrap();
+        let temp = std::env::temp_dir().to_string_lossy().into_owned();
+
+        // The variants folder already exists.
+        let variants = unique_dir("issue-151-variants");
+        std::fs::create_dir_all(&variants).unwrap();
+        let name = variants.file_name().unwrap().to_string_lossy().into_owned();
+        let err = generate_case_variants(&sweep, &variants).unwrap_err();
+        assert!(
+            err.0.contains(&format!("folder '{name}' already exists")),
+            "{err}"
+        );
+        assert!(!err.0.contains(&temp), "no absolute path: {err}");
+
+        // The base case is gone.
+        let gone = unique_dir("issue-151-gone");
+        let gone_name = gone.file_name().unwrap().to_string_lossy().into_owned();
+        sweep.base_case = gone;
+        let err = generate_case_variants(&sweep, &unique_dir("issue-151-out")).unwrap_err();
+        assert!(
+            err.0
+                .contains(&format!("base case folder '{gone_name}' does not exist")),
+            "{err}"
+        );
+        assert!(!err.0.contains(&temp), "no absolute path: {err}");
+
+        // The project line names something that is not a project file, then a missing folder.
+        let folder = sweep_path.parent().unwrap();
+        let original = std::fs::read_to_string(&sweep_path).unwrap();
+        for (project, expected) in [
+            (
+                "notes.txt",
+                "project 'notes.txt' is not a StokesFOAM project file",
+            ),
+            (
+                "elsewhere/Study.stokesfoam.json",
+                "the project folder 'elsewhere' does not exist",
+            ),
+        ] {
+            let text = original.replace("Study.stokesfoam.json", project);
+            std::fs::write(folder.join("sweep.toml"), text).unwrap();
+            let err = parse_sweep_file(&sweep_path).unwrap_err();
+            assert!(err.0.contains(expected), "{err}");
+            assert!(!err.0.contains(&temp), "no absolute path: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&variants);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     /// Item 12: a relative `base_case` resolves against the sweep file's own folder, not the
     /// current directory.
     #[test]

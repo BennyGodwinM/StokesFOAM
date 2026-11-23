@@ -37,6 +37,9 @@ pub enum FileErrorKind {
     Damaged,
     /// A list ends before its declared entries: OpenFOAM is probably still writing the file.
     Incomplete,
+    /// Issue #151 review: the file reads fine but does not match the mesh (a value count that is
+    /// not the cell count, a field of the wrong type). Waiting does not fix it, unlike `Incomplete`.
+    Mismatched,
     /// A layout this reader does not know (a binary list type, a bit width).
     Unsupported,
 }
@@ -58,6 +61,10 @@ impl FileErrorKind {
             }
             FileErrorKind::Incomplete => {
                 "OpenFOAM may still be writing it. Wait for the run to finish, then retry"
+            }
+            FileErrorKind::Mismatched => {
+                "The result fields do not match the mesh. Run the case again on the current mesh, \
+                 or check that constant/polyMesh is the mesh the case was run on, then retry"
             }
             FileErrorKind::Unsupported => {
                 "Set writeFormat ascii in system/controlDict and run the case again, then retry"
@@ -133,36 +140,68 @@ impl std::fmt::Display for FileError {
 /// (`C:\system\wing\log.txt`) is not read as `system/wing/log.txt` — a `constant` or `system`
 /// folder is the case's own only when what follows it is a known OpenFOAM layout.
 pub fn case_relative(path: &Path) -> String {
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    // The folders `constant` holds that StokesFOAM names files in.
-    const CONSTANT_FOLDERS: [&str; 4] = [
-        "polyMesh",
-        "triSurface",
-        "extendedFeatureEdgeMesh",
-        "geometry",
-    ];
-    let is_time = |s: &str| s.parse::<f64>().is_ok();
+    let parts_of = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    // The case is the nearest folder above the file that holds `system/controlDict`: everything
+    // below it is the case-relative path (`processor0/constant/polyMesh/points`,
+    // `constant/<region>/polyMesh/owner`, `0.orig/p`), whatever the folders are called.
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.join("system").join("controlDict").is_file() {
+            if let Ok(relative) = path.strip_prefix(ancestor) {
+                let parts = parts_of(relative);
+                if !parts.is_empty() {
+                    return parts.join("/");
+                }
+            }
+        }
+    }
+    // The case is not on disk (or the file is outside it): read the layout from the names.
+    let parts = parts_of(path);
+    let is_time = |s: &str| s.parse::<f64>().is_ok() || s == "0.orig";
+    let is_processor = |s: &str| {
+        s.strip_prefix("processor")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // `processorN/` in front of a case folder belongs to the case.
+    let with_processor = |i: usize| -> usize {
+        if i > 0 && is_processor(&parts[i - 1]) {
+            i - 1
+        } else {
+            i
+        }
+    };
     if parts.len() >= 2 && is_time(&parts[parts.len() - 2]) {
-        return parts[parts.len() - 2..].join("/");
+        let i = with_processor(parts.len() - 2);
+        return parts[i..].join("/");
     }
     if let Some(i) = parts.iter().rposition(|p| p == "constant" || p == "system") {
         let after = &parts[i + 1..];
+        // A `constant` folder holds the mesh (`polyMesh`, or `<region>/polyMesh`), the
+        // surfaces and the feature edges StokesFOAM names files in.
+        let in_constant = |d: &str| {
+            [
+                "polyMesh",
+                "triSurface",
+                "extendedFeatureEdgeMesh",
+                "geometry",
+            ]
+            .contains(&d)
+        };
         let own = if parts[i] == "system" {
             after.len() == 1
         } else {
             after.len() == 1
-                || after
-                    .first()
-                    .is_some_and(|d| CONSTANT_FOLDERS.contains(&d.as_str()))
+                || after.first().is_some_and(|d| in_constant(d))
+                || after.get(1).is_some_and(|d| in_constant(d))
         };
         if own {
-            return parts[i..].join("/");
+            return parts[with_processor(i)..].join("/");
         }
     }
     parts.last().cloned().unwrap_or_default()
@@ -884,6 +923,50 @@ mod tests {
             "constant/polyMesh/points"
         );
         assert_eq!(case_relative(Path::new(r"C:\system\wing\0.5\p")), "0.5/p");
+    }
+
+    /// Issue #151 review: every path inside the case keeps its case-relative path — multi-region
+    /// meshes, processor folders and `0.orig` — and only a path outside any case is the bare
+    /// file name.
+    #[test]
+    fn test_issue_151_case_relative_keeps_regions_processors_and_orig() {
+        for (case, expected) in [
+            (
+                r"C:\x\case\constant\fluid\polyMesh\points",
+                "constant/fluid/polyMesh/points",
+            ),
+            (
+                r"C:\x\case\processor0\constant\polyMesh\points",
+                "processor0/constant/polyMesh/points",
+            ),
+            (r"C:\x\case\processor3\1000\p", "processor3/1000/p"),
+            (r"C:\x\case\0.orig\p", "0.orig/p"),
+        ] {
+            assert_eq!(case_relative(Path::new(case)), expected, "{case}");
+        }
+        // On disk: the case is the nearest folder holding system/controlDict, whatever the
+        // folders above or inside it are called.
+        let case = std::env::temp_dir()
+            .join(format!("stokesfoam-casebase-{}", std::process::id()))
+            .join("system")
+            .join("wing");
+        std::fs::create_dir_all(case.join("system")).unwrap();
+        std::fs::write(case.join("system").join("controlDict"), "x").unwrap();
+        for relative in [
+            "constant/fluid/polyMesh/points",
+            "processor0/constant/polyMesh/points",
+            "0.orig/p",
+            "postProcessing/forces/0/force.dat",
+        ] {
+            assert_eq!(case_relative(&case.join(relative)), relative);
+        }
+        assert_eq!(case_relative(&case.join("mesh-run.log")), "mesh-run.log");
+        // Outside the case: the bare file name.
+        assert_eq!(
+            case_relative(Path::new(r"C:\elsewhere\notes.txt")),
+            "notes.txt"
+        );
+        std::fs::remove_dir_all(case.parent().unwrap().parent().unwrap()).ok();
     }
 
     /// Issue #112 review: a truncated binary file, and a count larger than the file, each give
