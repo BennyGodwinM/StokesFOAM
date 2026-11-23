@@ -200,3 +200,76 @@ Scenario: [TOR-02-nR3Jm1M] The Mesh Workspace shall block mesh generation when t
     When the user clicks "Mesh" on the Mesh Workspace (S-02)
     Then the Mesh Workspace (S-02) should show "Cannot mesh: patch 'wing' lies on or outside the domain boundary, so the mesh would not contain it. Set the upstream and downstream distances above 0 on the Geometry Workspace (S-01) so the domain encloses 'wing'."
     And no blockMesh or snappyHexMesh process should start
+
+
+# --------------------------------------------------------------------------------------------------
+# Distance Refinement Shells
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-02-ejYjM26] The Mesh Workspace shall offer distance-based refinement shells for the geometry surface, off by default, with a "Shell inner distance", a "Growth ratio", and a "Shell count" that the user sets, and shall show the chord, the geometry's X extent, that shell distances are measured against
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with no mesh setting changed by the user
+    When the user opens the Mesh Workspace (S-02)
+    Then the "Use refinement shells" checkbox should be unchecked and the text "Refinement shells: off" should be shown
+    And the text "Chord: 1000 mm (the geometry's X extent)" should be shown in the refinement shells section
+    When the user checks "Use refinement shells"
+    Then the section should show an empty "Shell inner distance" field in mm, an empty "Growth ratio" field, and an empty "Shell count" field, each with a label
+    And the shells apply to the geometry as a whole, with no shell field per named patch
+
+Scenario: [TOR-02-YpaSDLh] The Mesh Workspace shall list each refinement shell's distance, in mm and in chords, and level as the user sets the shell fields, counting down one level per shell from the surface's Max level, and shall keep the automatic near-surface refinement visible as a separate read-only row
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with a base cell size of 250 mm and a "Max level" of 5 for "wing"
+    When the user checks "Use refinement shells" and enters a "Shell inner distance" of 100 mm, a "Growth ratio" of 5, and a "Shell count" of 3
+    Then the shells list should show "Shell 1: within 100 mm (0.1 chord), level 4", "Shell 2: within 500 mm (0.5 chord), level 3", and "Shell 3: within 2500 mm (2.5 chords), level 2"
+    And the read-only row "Near-surface refinement (added automatically so the surface levels are reached)" should still be shown, with no editable field
+
+Scenario: [TOR-02-UBV5rQX] The Mesh Workspace shall write the refinement shells and the automatic near-surface refinement as one distance refinement entry for the geometry, whose level at each distance is the higher of the two
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with a base cell size of 250 mm, a "Min level" and "Max level" of 5 for "wing", and refinement shells with a "Shell inner distance" of 100 mm, a "Growth ratio" of 5, and a "Shell count" of 3
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then the generated system/snappyHexMeshDict should have exactly one refinementRegions entry for the geometry, with mode distance
+    And that entry's levels list should contain the pairs (0.1 4), (0.5 3), and (2.5 2), in metres
+    And at every distance in that list, the level should be the higher of the level the automatic near-surface refinement asks for at that distance and the level of the shell that reaches that distance
+
+Scenario: [TOR-02-xKYbvAw] The Mesh Workspace shall refine the cells around the geometry to the refinement shell levels, giving cell levels at 0.1, 0.5, and 1.0 chord from the surface that follow the levels the shells set within one refinement level
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with a base cell size of 250 mm, a "Min level" and "Max level" of 5 for "wing", and refinement shells with a "Shell inner distance" of 100 mm, a "Growth ratio" of 5, and a "Shell count" of 3
+    When the user clicks "Mesh" on the Mesh Workspace (S-02), on OpenFOAM v2406 and on OpenFOAM 11
+    Then in the castellated mesh, before snapping, every cell whose centre lies 90 to 110 mm (0.1 chord) from the "wing" surface should have a level in the cellLevel field written by snappyHexMesh -writeLevel that is within one of level 4
+    And every cell whose centre lies 450 to 550 mm (0.5 chord) from the "wing" surface should have a level within one of level 3
+    And every cell whose centre lies 900 to 1100 mm (1.0 chord) from the "wing" surface should have a level within one of level 2
+
+Scenario: [TOR-02-K2a4FJF] The Mesh Workspace shall reject an empty or invalid refinement shell setting with an error next to the field that names the problem and the fix, and start no mesh process
+    Given the Mesh Workspace (S-02) for the wing box reference case (docs/requirements/fixtures/wing-box.md) with a "Max level" of 4 for "wing" and "Use refinement shells" checked
+    When the user leaves the "Shell inner distance" empty and clicks "Mesh"
+    Then the text "Shell inner distance is empty. Enter a distance greater than 0." should be shown next to the "Shell inner distance" field
+    And focus should move to the "Shell inner distance" field
+    And no blockMesh or snappyHexMesh process should start
+    When the user enters a "Shell inner distance" of 0 mm and clicks "Mesh"
+    Then the text "Shell inner distance must be greater than 0. Enter a positive distance." should be shown next to the "Shell inner distance" field
+    And no blockMesh or snappyHexMesh process should start
+    When the user enters a "Shell inner distance" of 100 mm and a "Growth ratio" of 1 and clicks "Mesh"
+    Then the text "Growth ratio must be greater than 1. Enter a ratio above 1." should be shown next to the "Growth ratio" field
+    And no blockMesh or snappyHexMesh process should start
+    When the user enters a "Growth ratio" of 5 and a "Shell count" of 6 and clicks "Mesh"
+    Then the text "Shell count must be from 1 to 5. Enter a count from 1 to 5." should be shown next to the "Shell count" field
+    And no blockMesh or snappyHexMesh process should start
+    When the user enters a "Shell count" of 5 and clicks "Mesh"
+    Then the text "Shell count 5 needs 'wing' at a Max level of at least 5, because each shell is one level lower. Lower the shell count to 4 or raise the Max level for 'wing'." should be shown next to the "Shell count" field
+    And no blockMesh or snappyHexMesh process should start
+
+Scenario: [TOR-02-EOJS2ka] The Mesh Workspace shall refuse to mesh when the estimated cell count of the refinement shells exceeds the case's maximum cell count, naming the estimate, the limit, and the fix, and start no mesh process
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with a base cell size of 250 mm, a "Min level" and "Max level" of 5 for "wing", and refinement shells with a "Shell inner distance" of 3000 mm, a "Growth ratio" of 2, and a "Shell count" of 5
+    When the user clicks "Mesh" on the Mesh Workspace (S-02)
+    Then the Mesh Workspace (S-02) should show "Cannot mesh: the refinement shells would make about N cells, above this case's limit of 50000000 cells. Use fewer or thinner shells, or a coarser base cell size." where N is a number greater than 50000000
+    And no blockMesh or snappyHexMesh process should start
+
+Scenario: [TOR-02-nzsfaB6] The Mesh Workspace shall keep the refinement shell settings with the project, and shall open a project saved without any as "Refinement shells: off"
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with refinement shells with a "Shell inner distance" of 100 mm, a "Growth ratio" of 5, and a "Shell count" of 3
+    When the user saves the project, closes it, and opens it again, and opens the Mesh Workspace (S-02)
+    Then the "Use refinement shells" checkbox should be checked, and the fields should show 100 mm, 5, and 3
+    When the user opens a project that was saved before refinement shells existed
+    Then the "Use refinement shells" checkbox should be unchecked and the text "Refinement shells: off" should be shown
+
+Scenario: [TOR-02-WZVw1wj] The Mesh Workspace shall record the refinement shells a mesh run used, or that they were off, in the change history
+    Given the wing box reference case (docs/requirements/fixtures/wing-box.md) with refinement shells with a "Shell inner distance" of 100 mm, a "Growth ratio" of 5, and a "Shell count" of 3
+    When the user clicks "Mesh" on the Mesh Workspace (S-02) and the run finishes
+    Then the change history should contain an entry for the mesh run recording a shell inner distance of 100 mm, a growth ratio of 5, and 3 shells
+    When the user unchecks "Use refinement shells" and clicks "Mesh" again
+    Then the change history should contain an entry for that mesh run recording "Refinement shells: off"
