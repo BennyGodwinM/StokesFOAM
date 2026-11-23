@@ -1604,14 +1604,14 @@ impl StokesFoamApp {
         match &marker {
             Ok(None) if entries.is_empty() => {}
             Ok(set_aside) => {
-                let unreadable_note = set_aside
+                let aside_name = set_aside
                     .as_ref()
-                    .and_then(|path| path.file_name())
+                    .and_then(|path| path.file_name().map(|f| f.to_string_lossy().into_owned()));
+                let unreadable_note = aside_name
                     .map(|file| {
                         format!(
                             " An earlier marker of missing edits could not be read; it was set \
-                             aside as '{}' in the project folder.",
-                            file.to_string_lossy()
+                             aside as '{file}' in the project folder."
                         )
                     })
                     .unwrap_or_default();
