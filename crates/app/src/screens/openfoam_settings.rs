@@ -387,6 +387,13 @@ impl OpenFoamSettings {
         }
     }
 
+    /// Issue #98 review: the control that opened this screen is gone (a refusal's "Open
+    /// Settings" cleared while the screen was open), so closing it returns focus nowhere; the
+    /// caller gives focus to the control that replaced it.
+    pub fn forget_return_focus(&mut self) {
+        self.return_focus = None;
+    }
+
     pub fn close_screen(&mut self, ctx: &egui::Context) {
         self.open = false;
         if let Some(id) = self.return_focus.take() {

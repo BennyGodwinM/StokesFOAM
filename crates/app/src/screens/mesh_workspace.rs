@@ -137,6 +137,8 @@ pub struct MeshWorkspace {
     /// Issue #98: the state an OpenFOAM-installation refusal replaced — restored as soon as a
     /// usable installation is chosen (`clear_refusal`), so Mesh/Re-mesh is offered again.
     refused_from: Option<ScreenState>,
+    /// Issue #98 review: move focus to the restored Mesh/Re-mesh control (`focus_restored_control`).
+    focus_after_refusal: bool,
 
     pub case_dir: PathBuf,
 
@@ -200,6 +202,7 @@ impl Default for MeshWorkspace {
             pending_modal_tabs: Vec::new(),
             log_problem: None,
             refused_from: None,
+            focus_after_refusal: false,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             material_point: [0.0, 0.0, 0.0],
             length_unit: None,
@@ -1038,10 +1041,9 @@ impl MeshWorkspace {
         self.state = ScreenState::Error;
     }
 
-    /// Whether the Error state shows an OpenFOAM-installation refusal (the only banners whose
-    /// own action is "Open Settings").
+    /// Whether the Error state shows an OpenFOAM-installation refusal (`ErrorBanner::refusal`).
     pub fn showing_refusal(&self) -> bool {
-        self.state == ScreenState::Error && self.error.as_ref().is_some_and(|b| b.opens_settings())
+        self.state == ScreenState::Error && self.error.as_ref().is_some_and(ErrorBanner::is_refusal)
     }
 
     /// Issue #98 (TOR-04-YpbpMsh): a usable installation is now chosen, so a refusal shown
@@ -1054,6 +1056,20 @@ impl MeshWorkspace {
         self.error = None;
         self.state = self.refused_from.take().unwrap_or(ScreenState::Empty);
         true
+    }
+
+    /// Issue #98 review (UX Baseline "Keyboard & focus"): the restored Mesh/Re-mesh control takes
+    /// focus the first frame it can (once Settings > OpenFOAM, whose "Open Settings" invoker is
+    /// gone, has closed).
+    pub fn focus_restored_control(&mut self) {
+        self.focus_after_refusal = true;
+    }
+
+    fn take_restored_focus(&mut self, ui: &egui::Ui, control: &egui::Response) {
+        if self.focus_after_refusal && ui.is_enabled() {
+            control.request_focus();
+            self.focus_after_refusal = false;
+        }
     }
 
     /// TOR-02-8ZWRzWX: the Error state — the banner (problem, next action, and its own action,
@@ -1338,7 +1354,9 @@ impl MeshWorkspace {
         let mut action = ScreenAction::default();
         match self.state {
             ScreenState::Empty => {
-                if Self::render_empty_state(ui).clicked() {
+                let mesh_button = Self::render_empty_state(ui);
+                self.take_restored_focus(ui, &mesh_button);
+                if mesh_button.clicked() {
                     action.start_mesh = true;
                 }
                 self.render_core_count_field(ui);
@@ -1377,7 +1395,9 @@ impl MeshWorkspace {
                 ui.add_enabled_ui(!self.modal_open(), |ui| {
                     // Issue #55: the resolution is editable here, so a new run with it must be
                     // one click away (seen on screen: no way to mesh again otherwise).
-                    if ui.button(REMESH_LABEL).clicked() {
+                    let remesh = ui.button(REMESH_LABEL);
+                    self.take_restored_focus(ui, &remesh);
+                    if remesh.clicked() {
                         action.start_mesh = true;
                     }
                     self.render_core_count_field(ui);

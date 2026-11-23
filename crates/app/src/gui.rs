@@ -936,6 +936,32 @@ impl StokesFoamApp {
         }
     }
 
+    /// Issue #98: clears S-02/S-04 refusals once a usable installation is chosen and no
+    /// detection is running (see the call in `ui_frame`). If Settings > OpenFOAM is open, its
+    /// "Open Settings" invoker is about to disappear, so focus goes to the restored Mesh/Run
+    /// control when the screen closes instead (UX Baseline "Keyboard & focus").
+    fn clear_settled_refusals(&mut self, ctx: &egui::Context) {
+        if self.openfoam.is_busy() || self.openfoam.usable().is_err() {
+            return;
+        }
+        let cleared_mesh = self.mesh.clear_refusal();
+        let cleared_run = self.run_monitoring.clear_refusal();
+        if !(cleared_mesh || cleared_run) {
+            return;
+        }
+        tracing::info!("OpenFOAM installation chosen; Mesh/Run refusal cleared");
+        if self.openfoam.open {
+            self.openfoam.forget_return_focus();
+            if cleared_mesh {
+                self.mesh.focus_restored_control();
+            }
+            if cleared_run {
+                self.run_monitoring.focus_restored_control();
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn open_new_project_dialog(&mut self) {
         self.geometry.new_project_dialog_open = true;
         // Issue #53: a fresh dialog — an error from an earlier, cancelled attempt is not shown
@@ -1161,17 +1187,13 @@ impl StokesFoamApp {
 
         apply_reduced_motion(ctx, self.reduced_motion);
 
-        // Issue #98: a Mesh/Run refusal ("Open Settings") stops holding the moment a usable
-        // installation is chosen (Save in S-07, the automatic choice, Refresh) — clear it so
-        // S-02/S-04 offer Mesh/Run again without a relaunch.
-        if self.openfoam.usable().is_ok() {
-            let cleared_mesh = self.mesh.clear_refusal();
-            let cleared_run = self.run_monitoring.clear_refusal();
-            if cleared_mesh || cleared_run {
-                tracing::info!("OpenFOAM installation chosen; Mesh/Run refusal cleared");
-                ctx.request_repaint();
-            }
-        }
+        // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
+        // (Save in S-07, the automatic choice, Refresh) — clear it so S-02/S-04 offer Mesh/Run
+        // again without a relaunch. Never while a detection runs: until it settles, a chosen
+        // installation that is in fact missing still reads as usable (`chosen_missing` needs a
+        // finished listing), and a ChosenMissing refusal must not vanish on Open Settings or
+        // Refresh. It is decided again on the first frame after the detection settles.
+        self.clear_settled_refusals(ctx);
 
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {
@@ -1719,7 +1741,9 @@ impl StokesFoamApp {
         }
         match self.run_monitoring.state {
             RunScreenState::Empty => {
-                if RunMonitoring::render_empty_state(ui).clicked() {
+                let run_button = RunMonitoring::render_empty_state(ui);
+                self.run_monitoring.take_restored_focus(ui, &run_button);
+                if run_button.clicked() {
                     self.start_solver_run();
                 }
                 let settings_action = self.run_monitoring.render_run_settings(ui);

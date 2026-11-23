@@ -123,6 +123,8 @@ pub struct RunMonitoring {
     pub delete_confirm: Option<String>,
     delete_confirm_needs_initial_focus: bool,
     delete_focus: crate::widgets::modal::ModalFocus,
+    /// Issue #98 review: move focus to the restored Run control (`focus_restored_control`).
+    focus_after_refusal: bool,
 }
 
 impl Default for RunMonitoring {
@@ -151,6 +153,7 @@ impl Default for RunMonitoring {
             delete_confirm: None,
             delete_confirm_needs_initial_focus: true,
             delete_focus: crate::widgets::modal::ModalFocus::default(),
+            focus_after_refusal: false,
         }
     }
 }
@@ -214,16 +217,30 @@ impl RunMonitoring {
 
     /// Issue #98 (TOR-04-YpbpMsh): a usable installation is now chosen, so a refusal shown
     /// earlier no longer holds — it is dropped and the Empty state offers "Run" again (with the
-    /// run settings and Run History). Only a refusal's banner has "Open Settings" as its own
-    /// action; any other error stays. Returns whether a refusal was cleared.
+    /// run settings and Run History). Only a refusal (`ErrorBanner::refusal`) is cleared; any
+    /// other error stays. Returns whether a refusal was cleared.
     pub fn clear_refusal(&mut self) -> bool {
         let refused = self.state == ScreenState::Error
-            && self.error.as_ref().is_some_and(|b| b.opens_settings());
+            && self.error.as_ref().is_some_and(ErrorBanner::is_refusal);
         if refused {
             self.error = None;
             self.state = ScreenState::Empty;
         }
         refused
+    }
+
+    /// Issue #98 review (UX Baseline "Keyboard & focus"): the restored Run control takes focus
+    /// the first frame it can (once Settings > OpenFOAM has closed).
+    pub fn focus_restored_control(&mut self) {
+        self.focus_after_refusal = true;
+    }
+
+    /// Gives `control` (the restored Run button) the focus `focus_restored_control` asked for.
+    pub fn take_restored_focus(&mut self, ui: &egui::Ui, control: &egui::Response) {
+        if self.focus_after_refusal && ui.is_enabled() {
+            control.request_focus();
+            self.focus_after_refusal = false;
+        }
     }
 
     /// TOR-04-alxx3vv / TOR-04-g5MAzhl: starts the solver; on success enters Loading (until the
