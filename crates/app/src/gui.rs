@@ -566,6 +566,9 @@ struct StokesFoamApp {
     unrecorded_confirm_focus: crate::widgets::modal::ModalFocus,
     /// UX Baseline: the control that opened the discard confirmation, focused again on Cancel.
     unrecorded_confirm_return: Option<egui::Id>,
+    /// Issue #183: the workflow bar's open tab takes focus next frame (the control that had it
+    /// went away).
+    focus_active_tab: bool,
     /// Issue #149: set while the user-confirmed "save anyway and switch" runs.
     force_switch: bool,
     /// Issue #149: what the project banner's action does, kept with the banner it belongs to —
@@ -896,6 +899,7 @@ impl StokesFoamApp {
             unrecorded_confirm_needs_focus: false,
             unrecorded_confirm_focus: crate::widgets::modal::ModalFocus::default(),
             unrecorded_confirm_return: None,
+            focus_active_tab: false,
             force_switch: false,
             banner_action: None,
             switch_confirm: None,
@@ -2372,9 +2376,14 @@ impl StokesFoamApp {
                             crate::widgets::skippable::add_disabled_label(ui, *tab);
                             continue;
                         }
-                        if crate::widgets::selectable::selectable_label(ui, selected, *tab)
-                            .clicked()
-                        {
+                        let tab_response =
+                            crate::widgets::selectable::selectable_label(ui, selected, *tab);
+                        // Issue #183: the discard confirmation removed the button that opened it, so
+                        // focus goes to the nearest control that remains: the open screen's tab.
+                        if selected && std::mem::take(&mut self.focus_active_tab) {
+                            tab_response.request_focus();
+                        }
+                        if tab_response.clicked() {
                             self.active_tab = i;
                         }
                     }
@@ -3819,6 +3828,7 @@ impl StokesFoamApp {
             self.unrecorded_history.clear();
             self.unrecorded_confirm_open = false;
             self.unrecorded_confirm_return = None;
+            self.focus_active_tab = true;
         } else if cancelled {
             self.unrecorded_confirm_open = false;
             if let Some(id) = self.unrecorded_confirm_return.take() {
