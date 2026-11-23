@@ -24,6 +24,12 @@ pub struct RefinementBox {
     pub half_extents: [f32; 3],
 }
 
+/// Issue #83: the margin "Add Refinement Box" leaves around the body, in chords (the body's
+/// X extent, as for the domain): this much upstream (−X) and on every side (±Y, ±Z)…
+pub const REFINEMENT_BOX_MARGIN_CHORDS: f32 = 0.5;
+/// …and this much downstream (+X), so the box also covers the near wake.
+pub const REFINEMENT_BOX_WAKE_CHORDS: f32 = 1.5;
+
 impl RefinementBox {
     /// A refinement box sized directly from the mesh's own bounding box.
     pub fn around_mesh(mesh: &TriangleMesh) -> Self {
@@ -32,6 +38,107 @@ impl RefinementBox {
             center: bbox.center(),
             half_extents: bbox.half_extents(),
         }
+    }
+
+    /// Issue #83 (TOR-01-uyJdbzz): the box "Add Refinement Box" creates. A box exactly the
+    /// size of a closed body holds no fluid cell (snappyHexMesh removes every cell inside the
+    /// body), so this one is the body's bounds plus `REFINEMENT_BOX_MARGIN_CHORDS` upstream and
+    /// on every side and `REFINEMENT_BOX_WAKE_CHORDS` downstream, clipped to the domain
+    /// (`DomainBox::world_bounds`) so it never asks for refinement outside the mesh.
+    pub fn around_body(mesh: &TriangleMesh, domain: &DomainBox) -> Self {
+        let bbox = mesh.bounding_box();
+        let chord = bbox.extent(0);
+        let margin = REFINEMENT_BOX_MARGIN_CHORDS * chord;
+        let wake = REFINEMENT_BOX_WAKE_CHORDS * chord;
+        let (domain_min, domain_max) = domain.world_bounds(mesh);
+        let mut min = [
+            bbox.min[0] - margin,
+            bbox.min[1] - margin,
+            bbox.min[2] - margin,
+        ];
+        let mut max = [
+            bbox.max[0] + wake,
+            bbox.max[1] + margin,
+            bbox.max[2] + margin,
+        ];
+        for a in 0..3 {
+            min[a] = min[a].max(domain_min[a]);
+            max[a] = max[a].min(domain_max[a]);
+        }
+        Self::from_bounds(min, max)
+    }
+
+    /// The box with the given (min, max) corners.
+    pub fn from_bounds(min: [f32; 3], max: [f32; 3]) -> Self {
+        Self {
+            center: [0, 1, 2].map(|a| (min[a] + max[a]) / 2.0),
+            half_extents: [0, 1, 2].map(|a| (max[a] - min[a]) / 2.0),
+        }
+    }
+
+    /// The box's (min, max) corners.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (
+            [0, 1, 2].map(|a| self.center[a] - self.half_extents[a]),
+            [0, 1, 2].map(|a| self.center[a] + self.half_extents[a]),
+        )
+    }
+}
+
+#[cfg(test)]
+mod refinement_box_tests {
+    use super::*;
+
+    fn wing_box() -> TriangleMesh {
+        let (x, y, z) = (1000.0f32, 100.0f32, 200.0f32);
+        TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [x, 0.0, 0.0],
+                [x, y, 0.0],
+                [0.0, y, 0.0],
+                [0.0, 0.0, z],
+                [x, 0.0, z],
+                [x, y, z],
+                [0.0, y, z],
+            ],
+            triangles: vec![[0, 1, 2], [4, 5, 6]],
+        }
+    }
+
+    /// Issue #83: the added box is the body's bounds plus 0.5 chord upstream and on every side
+    /// and 1.5 chords downstream, so it holds fluid all around the body and in its wake.
+    #[test]
+    fn test_issue_83_box_encloses_fluid_around_the_body_and_its_wake() {
+        let domain = DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        let (min, max) = RefinementBox::around_body(&wing_box(), &domain).bounds();
+        let expect_min = [-500.0, -500.0, -500.0];
+        let expect_max = [2500.0, 600.0, 700.0];
+        for a in 0..3 {
+            assert!((min[a] - expect_min[a]).abs() < 1e-3, "min {min:?}");
+            assert!((max[a] - expect_max[a]).abs() < 1e-3, "max {max:?}");
+        }
+    }
+
+    /// Issue #83: a domain tighter than the margins clips the box to the domain.
+    #[test]
+    fn test_issue_83_box_is_clipped_to_the_domain() {
+        let domain = DomainBox {
+            upstream_chords: 0.25,
+            downstream_chords: 1.0,
+        };
+        let mesh = wing_box();
+        let (domain_min, domain_max) = domain.world_bounds(&mesh);
+        let (min, max) = RefinementBox::around_body(&mesh, &domain).bounds();
+        for a in 0..3 {
+            assert!(min[a] >= domain_min[a] - 1e-3 && max[a] <= domain_max[a] + 1e-3);
+        }
+        assert!((min[0] - -250.0).abs() < 1e-3, "{min:?}");
+        assert!((max[0] - 2000.0).abs() < 1e-3, "{max:?}");
+        assert!((max[1] - 350.0).abs() < 1e-3, "{max:?}");
     }
 }
 

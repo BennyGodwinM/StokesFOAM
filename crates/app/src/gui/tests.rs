@@ -6812,3 +6812,54 @@ fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
     app.run_monitoring.stop();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Issue #83 (TOR-01-uyJdbzz): on S-01, "Add Refinement Box" adds a box around the body with
+/// room for fluid: the screen states how it is sized, shows its bounds (the unit cube plus 0.5
+/// upstream and on each side and 1.5 downstream, in the project's unit), and offers labelled
+/// centre and half-size fields for each axis. Editing the box's centre moves the bounds shown.
+#[test]
+fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
+    let dir = unique_dir("issue-83-box");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Add Refinement Box"]);
+    assert!(painted(
+        &output,
+        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note()
+    ));
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    let bounds = "From (-0.50, -0.50, -0.50) to (2.50, 1.50, 1.50) m";
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Refinement box 1",
+            bounds,
+            "Box 1 centre X",
+            "Box 1 centre Y",
+            "Box 1 centre Z",
+            "Box 1 half-size X",
+            "Box 1 half-size Y",
+            "Box 1 half-size Z",
+        ],
+    );
+    assert!(painted(&output, bounds));
+    app.geometry.refinement_boxes[0].center[0] += 1.0;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &["From (0.50, -0.50, -0.50) to (3.50, 1.50, 1.50) m"],
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}

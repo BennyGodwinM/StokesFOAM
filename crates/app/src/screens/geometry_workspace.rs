@@ -765,11 +765,71 @@ impl GeometryWorkspace {
         }
     }
 
-    /// TOR-01-uyJdbzz: adds one refinement box sized from the imported mesh's bounding box.
-    /// A no-op when nothing has been imported.
+    /// TOR-01-uyJdbzz: adds one refinement box around the imported body. Issue #83: the box is
+    /// the body's bounds plus a margin (`geometry::domain::REFINEMENT_BOX_MARGIN_CHORDS`
+    /// upstream and on every side, `REFINEMENT_BOX_WAKE_CHORDS` downstream), clipped to the
+    /// domain, so it holds fluid cells to refine. A box the size of the body held none. The
+    /// screen shows its bounds and lets the user edit its centre and half-size. A no-op when
+    /// nothing has been imported.
     pub fn add_refinement_box(&mut self) {
         if let Some(mesh) = &self.imported_mesh {
-            self.refinement_boxes.push(RefinementBox::around_mesh(mesh));
+            self.refinement_boxes
+                .push(RefinementBox::around_body(mesh, &self.domain));
+        }
+    }
+
+    /// Issue #83: the text S-01 shows for refinement box `index` (0-based): its corners, in the
+    /// project's length unit when one is set.
+    pub fn refinement_box_bounds_text(&self, index: usize) -> Option<String> {
+        let rb = self.refinement_boxes.get(index)?;
+        let (min, max) = rb.bounds();
+        let units = self
+            .length_units()
+            .map(|u| format!(" {u}"))
+            .unwrap_or_default();
+        Some(format!(
+            "From ({:.2}, {:.2}, {:.2}) to ({:.2}, {:.2}, {:.2}){units}",
+            min[0], min[1], min[2], max[0], max[1], max[2]
+        ))
+    }
+
+    /// Issue #83: the note under "Add Refinement Box" saying how a new box is sized.
+    pub fn refinement_box_sizing_note() -> String {
+        format!(
+            "A new box covers the body plus {} chord upstream and on each side and {} chords \
+             downstream (the wake), inside the domain. Edit its centre and half-size below.",
+            geometry::domain::REFINEMENT_BOX_MARGIN_CHORDS,
+            geometry::domain::REFINEMENT_BOX_WAKE_CHORDS
+        )
+    }
+
+    /// Issue #83: each refinement box's bounds and its editable centre and half-size.
+    fn render_refinement_boxes(&mut self, ui: &mut egui::Ui) {
+        let speed = self
+            .imported_mesh
+            .as_ref()
+            .map(|m| (m.bounding_box().extent(0) as f64 * 0.01).max(1e-6))
+            .unwrap_or(0.01);
+        for i in 0..self.refinement_boxes.len() {
+            let bounds = self.refinement_box_bounds_text(i).unwrap_or_default();
+            let rb = &mut self.refinement_boxes[i];
+            ui.label(format!("Refinement box {}", i + 1));
+            for (title, values, positive) in [
+                ("centre", &mut rb.center, false),
+                ("half-size", &mut rb.half_extents, true),
+            ] {
+                ui.horizontal(|ui| {
+                    for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values.iter_mut()) {
+                        let label = ui.label(format!("Box {} {title} {axis}", i + 1));
+                        let mut drag = egui::DragValue::new(value).speed(speed);
+                        if positive {
+                            drag = drag.range(f32::MIN_POSITIVE..=f32::MAX);
+                        }
+                        ui.add(drag).labelled_by(label.id);
+                    }
+                });
+            }
+            ui.label(bounds);
         }
     }
 
@@ -1208,9 +1268,8 @@ impl GeometryWorkspace {
         if ui.button("Add Refinement Box").clicked() {
             self.add_refinement_box();
         }
-        for label in self.refinement_box_labels() {
-            ui.label(label);
-        }
+        ui.label(Self::refinement_box_sizing_note());
+        self.render_refinement_boxes(ui);
 
         ui.separator();
         ui.label("Material point (checked before meshing — TOR-02-LHT4CV6)");
@@ -1991,7 +2050,9 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
-    /// TOR-01-uyJdbzz: "Add Refinement Box" produces exactly one box sized from the mesh.
+    /// TOR-01-uyJdbzz: "Add Refinement Box" produces exactly one box around the mesh. Issue #83:
+    /// for the unit cube (chord 1) the box is the cube plus 0.5 upstream and on each side and
+    /// 1.5 downstream, (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5), and S-01 shows those bounds.
     #[test]
     fn test_add_refinement_box_after_import() {
         let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
@@ -2005,10 +2066,22 @@ endsolid cube
         screen.add_refinement_box();
 
         assert_eq!(screen.refinement_boxes.len(), 1);
-        let rb = screen.refinement_boxes[0];
-        for half_extent in rb.half_extents {
-            assert!((half_extent - 0.5).abs() < 0.01);
+        let (min, max) = screen.refinement_boxes[0].bounds();
+        let body = screen.imported_mesh.as_ref().unwrap().bounding_box();
+        let chord = body.extent(0);
+        for a in 0..3 {
+            assert!(
+                (min[a] - (body.min[a] - 0.5 * chord)).abs() < 0.01,
+                "{min:?}"
+            );
+            let margin = if a == 0 { 1.5 } else { 0.5 };
+            assert!(
+                (max[a] - (body.max[a] + margin * chord)).abs() < 0.01,
+                "{max:?}"
+            );
         }
+        let text = screen.refinement_box_bounds_text(0).unwrap();
+        assert!(text.starts_with("From ("), "{text}");
         assert!(
             screen
                 .geometry_tree_lines()
