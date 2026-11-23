@@ -9,6 +9,7 @@
 
 use crate::project_state::{run_history_file_name, ProjectState, Screens, ScreensMut};
 use crate::screens::case_setup_wizard::CaseSetupWizard;
+use crate::screens::general_settings::{GeneralSettings, GeneralSettingsScreen, ThemeChoice};
 use crate::screens::geometry_workspace::{
     new_project_open_button_id, GeometryWorkspace, RecoverChoice, ScreenState, MIN_WINDOW_SIZE,
     RETRY_LABEL,
@@ -352,6 +353,10 @@ struct PersistedState {
     /// added there with Browse… (also read by `run-script --headless`).
     #[serde(default)]
     openfoam: OpenFoamChoice,
+    /// Issue #73 (BAS-12): the theme, the default unit for new projects, and the autosave
+    /// interval, set in Settings > General.
+    #[serde(default)]
+    general: GeneralSettings,
 }
 
 /// How installations are found: `wsl.exe` in the app. Unit tests never touch the machine's
@@ -371,12 +376,25 @@ fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation:
 /// The `eframe` app name.
 const APP_ID: &str = "stokesfoam";
 
+/// Issue #73: how often the Windows dark/light setting is read while the theme follows it.
+const SYSTEM_MODE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
 }
 
 struct StokesFoamApp {
     mode: Mode,
+    /// Issue #73: the colours last applied to the window (`None` until the first frame).
+    applied_mode: Option<Mode>,
+    /// What Windows is set to now, read at most every `SYSTEM_MODE_POLL` and only while the
+    /// theme is "Follow system". Tests give it a fixed or scripted value.
+    system_mode: Box<dyn Fn() -> Mode>,
+    /// Whether `system_mode` is polled (the real app) or fixed (tests, unless one polls).
+    poll_system_mode: bool,
+    last_system_poll: Option<Instant>,
+    /// The last system theme read (`apply_theme`).
+    system_seen: Mode,
     active_tab: usize,
     geometry: GeometryWorkspace,
     mesh: MeshWorkspace,
@@ -467,6 +485,8 @@ struct StokesFoamApp {
     /// Epic 5VCJdAl: Settings > OpenFOAM (S-07) — the chosen installation every mesh, run and
     /// study uses.
     openfoam: OpenFoamSettings,
+    /// Issue #73: Settings > General (S-08) — theme, default unit, autosave interval.
+    general: GeneralSettingsScreen,
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: the project core count both screens last agreed on.
     project_cores: crate::widgets::core_count::CoreCountField,
     /// Opens a run's solver log in the OS text viewer (Notepad); tests record the path instead.
@@ -582,12 +602,16 @@ impl StokesFoamApp {
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
-        Self::from_state_file(
+        let mut app = Self::from_state_file(
             StateFile::in_app_data(),
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
-        )
+        );
+        // The real app follows Windows live (`apply_theme`).
+        app.system_mode = Box::new(Mode::follow_system);
+        app.poll_system_mode = true;
+        app
     }
 
     /// Everything `new` does with the state file: reads the state the previous run saved
@@ -711,6 +735,14 @@ impl StokesFoamApp {
                 default_installation_probe(),
                 persisted.openfoam.clone(),
             ),
+            general: GeneralSettingsScreen::new(persisted.general),
+            // Tests (and anything not the real app) follow a fixed system theme: the `mode` this
+            // is built with. `new` swaps in the live Windows setting.
+            system_mode: Box::new(move || mode),
+            poll_system_mode: false,
+            system_seen: mode,
+            last_system_poll: None,
+            applied_mode: None,
             project_cores: crate::widgets::core_count::CoreCountField::detect(),
             log_opener: Box::new(open_in_notepad),
             clock_offset: std::time::Duration::ZERO,
@@ -757,6 +789,7 @@ impl StokesFoamApp {
             last_project_dir,
             last_project_name,
             openfoam: self.openfoam.choice.clone(),
+            general: self.general.saved,
         }
     }
 
@@ -1346,6 +1379,8 @@ impl StokesFoamApp {
 
     fn open_new_project_dialog(&mut self) {
         self.geometry.new_project_dialog_open = true;
+        // Issue #73 (TOR-01-9BmPO3r): the unit set in Settings > General is preselected.
+        self.geometry.new_project_units = self.general.saved.default_unit;
         // Issue #53: a fresh dialog — an error from an earlier, cancelled attempt is not shown
         // against a field the user has not touched yet.
         self.geometry.new_project_name_error = None;
@@ -1470,7 +1505,10 @@ impl StokesFoamApp {
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
             return;
         };
-        if !project_store::autosave::should_autosave(self.last_autosave, now) {
+        // Issue #73 (TOR-08-UzI6Vgm): the interval is the one set in Settings > General.
+        if now.saturating_duration_since(self.last_autosave)
+            < self.general.saved.autosave_interval()
+        {
             return;
         }
         self.last_autosave = now;
@@ -1500,8 +1538,11 @@ impl StokesFoamApp {
         if !self.autosave_active() {
             return;
         }
-        let due =
-            project_store::autosave::AUTOSAVE_INTERVAL.saturating_sub(self.last_autosave.elapsed());
+        let due = self
+            .general
+            .saved
+            .autosave_interval()
+            .saturating_sub(self.last_autosave.elapsed());
         ctx.request_repaint_after(due);
     }
 
@@ -1525,9 +1566,43 @@ impl StokesFoamApp {
         }
     }
 
+    /// Issue #73 (TOR-01-6l9iSS9, TOR-01-gyEHbsC; BAS-12, UIX-23): draws with the colours the
+    /// theme setting asks for — Dark, Light, or, following the system, what Windows is set to,
+    /// read every `SYSTEM_MODE_POLL` (so a change shows well within a second, with no restart).
+    /// eframe's own system-theme following is switched off (`native_options`): it would swap in
+    /// plain egui colours and drop ours.
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let follow = self.general.saved.theme == ThemeChoice::FollowSystem;
+        if self.poll_system_mode {
+            if follow {
+                let now = self.now();
+                let due = self
+                    .last_system_poll
+                    .is_none_or(|at| now.saturating_duration_since(at) >= SYSTEM_MODE_POLL);
+                if due {
+                    self.last_system_poll = Some(now);
+                    self.system_seen = (self.system_mode)();
+                }
+                ctx.request_repaint_after(SYSTEM_MODE_POLL);
+            } else {
+                // Read again at once if the theme is switched back to following the system.
+                self.last_system_poll = None;
+            }
+        } else {
+            self.system_seen = (self.system_mode)();
+        }
+        let wanted = self.general.saved.theme.mode(self.system_seen);
+        if self.applied_mode != Some(wanted) {
+            ctx.set_visuals(theme::egui_visuals(wanted.tokens(), wanted));
+            self.mode = wanted;
+            self.applied_mode = Some(wanted);
+        }
+    }
+
     /// Keyboard & focus: any modal dialog open disables every other control.
     fn any_modal_open(&self) -> bool {
         self.openfoam.open
+            || self.general.open
             || self.mesh.modal_open()
             || self.geometry.recover_dialog_open
             || self.run_monitoring.modal_open()
@@ -1575,6 +1650,7 @@ impl StokesFoamApp {
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
+        self.apply_theme(ctx);
 
         // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
         // (Save in S-07, the automatic choice, Refresh) — clear it so S-02/S-04 offer Mesh/Run
@@ -1820,7 +1896,7 @@ impl StokesFoamApp {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label(about_dialog_version_text());
-                    ui.label(format!("Theme: {:?} (follows system)", self.mode));
+                    ui.label(format!("Theme: {}", self.general.saved.theme.label()));
                     if ui.button("Close").clicked() {
                         self.show_about = false;
                     }
@@ -1833,7 +1909,15 @@ impl StokesFoamApp {
             self.openfoam.open_screen(Some(invoker));
         }
         // S-07 is drawn over whichever tab is open. A changed choice is saved below.
-        let _ = self.openfoam.render(ctx);
+        let settings_action = self.openfoam.render(ctx);
+        if settings_action.open_general {
+            self.general.open_screen();
+        }
+        // Issue #73: Settings > General (S-08), the page beside Settings > OpenFOAM.
+        let general_action = self.general.render(ctx);
+        if general_action.open_openfoam {
+            self.openfoam.open_screen(None);
+        }
 
         // Last, so everything this frame changed (a project opened or recovered, the window
         // moved) is what gets saved.
@@ -1986,6 +2070,7 @@ impl eframe::App for StokesFoamApp {
         self.history_trust.filter_modal_input(raw_input);
         self.history_trust.convergence.filter_modal_input(raw_input);
         self.openfoam.filter_modal_input(raw_input);
+        self.general.filter_modal_input(raw_input);
     }
 
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
@@ -2780,6 +2865,8 @@ fn native_options() -> eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_min_inner_size([MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1])
             .with_title("StokesFOAM"),
+        // Issue #73: the app applies the theme itself (`StokesFoamApp::apply_theme`).
+        follow_system_theme: false,
         ..Default::default()
     }
 }

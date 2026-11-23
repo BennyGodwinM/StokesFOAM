@@ -105,6 +105,7 @@ fn test_restores_size_position_clamped() {
         last_project_dir: None,
         last_project_name: None,
         openfoam: OpenFoamChoice::default(),
+        general: GeneralSettings::default(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -9958,4 +9959,340 @@ fn test_issue_125_clip_probe_catches_a_deliberately_clipped_label() {
     });
     let kinds: Vec<Clip> = clipped_texts(&elided).into_iter().map(|(k, _)| k).collect();
     assert!(kinds.contains(&Clip::Elided), "{kinds:?}");
+}
+
+// ---- Issue #73: Settings > General (S-08) — theme, default unit, autosave interval -------------
+
+use crate::screens::general_settings::{
+    GeneralSettings, GeneralSettingsScreen, ThemeChoice, AUTOSAVE_ERROR, GENERAL_PAGE_LABEL,
+    GENERAL_TITLE,
+};
+
+/// Opens Settings > OpenFOAM, then Settings > General through its "General settings…" button.
+fn open_general_settings(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullOutput {
+    app.openfoam.open_screen(None);
+    let output = shown(
+        ctx,
+        app,
+        &[
+            crate::screens::openfoam_settings::SETTINGS_TITLE,
+            GENERAL_PAGE_LABEL,
+        ],
+    );
+    click(ctx, app, &output, GENERAL_PAGE_LABEL);
+    assert!(app.general.open && !app.openfoam.open);
+    shown(ctx, app, &[GENERAL_TITLE])
+}
+
+/// Whether the window is drawn with the dark colours.
+fn drawn_dark(ctx: &egui::Context) -> bool {
+    ctx.style().visuals.dark_mode
+}
+
+/// TOR-01-6l9iSS9 — Given Settings > General (S-08) is open and the theme is "Dark", When the
+/// user chooses "Light" and activates "Save", Then within 1 second the application draws in the
+/// light theme, with no restart, And after the user closes and relaunches the application,
+/// Settings > General shows "Light" and the application draws in the light theme.
+#[test]
+fn test_tor_01_6l9iss9_the_theme_applies_without_a_restart_and_survives_a_restart() {
+    let (dir, file) = temp_state_file("issue73-theme");
+    let mut app = launch_with(&file);
+    app.general.saved.theme = ThemeChoice::Dark;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert!(drawn_dark(&ctx));
+    let output = open_general_settings(&ctx, &mut app);
+    let output = click(&ctx, &mut app, &output, "Light");
+    let started = std::time::Instant::now();
+    click(&ctx, &mut app, &output, "Save");
+    assert!(!drawn_dark(&ctx), "the light theme is drawn");
+    assert_eq!(app.mode, Mode::Light);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    force_stop_launch(app);
+
+    let mut app = launch_with(&file);
+    assert_eq!(app.general.saved.theme, ThemeChoice::Light);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        !drawn_dark(&ctx),
+        "the light theme is drawn after a relaunch"
+    );
+    let output = open_general_settings(&ctx, &mut app);
+    assert_eq!(app.general.saved.theme, ThemeChoice::Light);
+    assert!(painted(&output, "Light"));
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// TOR-01-gyEHbsC — Given the theme is "Follow system" and Windows is in dark mode, When Windows
+/// is switched to light mode, Then within 1 second the application draws in the light theme;
+/// And when Windows is switched back, within 1 second it draws dark again. (A fixed theme does
+/// not move.)
+#[test]
+fn test_tor_01_gyehbsc_follow_system_tracks_windows_within_a_second() {
+    let windows = std::sync::Arc::new(std::sync::Mutex::new(Mode::Dark));
+    let mut app = test_app();
+    let source = std::sync::Arc::clone(&windows);
+    app.system_mode = Box::new(move || *source.lock().unwrap());
+    app.poll_system_mode = true;
+    assert_eq!(app.general.saved.theme, ThemeChoice::FollowSystem);
+    let ctx = egui::Context::default();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(drawn_dark(&ctx));
+    assert!(
+        repaint_delay(&output) <= Duration::from_millis(500),
+        "the window wakes to look again: {:?}",
+        repaint_delay(&output)
+    );
+
+    *windows.lock().unwrap() = Mode::Light;
+    app.clock_offset += Duration::from_millis(600);
+    frame(&ctx, &mut app, vec![]);
+    assert!(!drawn_dark(&ctx), "Windows went light");
+    *windows.lock().unwrap() = Mode::Dark;
+    app.clock_offset += Duration::from_millis(600);
+    frame(&ctx, &mut app, vec![]);
+    assert!(drawn_dark(&ctx), "Windows went dark again");
+
+    // A theme chosen in Settings does not follow Windows, and is not polled.
+    app.general.saved.theme = ThemeChoice::Light;
+    *windows.lock().unwrap() = Mode::Dark;
+    app.clock_offset += Duration::from_millis(600);
+    frame(&ctx, &mut app, vec![]);
+    assert!(!drawn_dark(&ctx));
+    // eframe's own system-theme following is off: it would swap our colours for plain egui's.
+    assert!(!native_options().follow_system_theme);
+}
+
+/// TOR-01-9BmPO3r — Given the user sets "Default unit for new projects" to "in" in Settings >
+/// General and saves, When the application is relaunched and the New Project dialog is opened,
+/// Then "in" is selected, And a project created earlier in "mm" still opens in "mm".
+#[test]
+fn test_tor_01_9bmpo3r_the_default_unit_is_preselected_after_a_restart() {
+    let (dir, file) = temp_state_file("issue73-unit");
+    // A project made earlier, in "mm", saved by the app itself.
+    let mut earlier = test_app();
+    project_in(
+        &mut earlier,
+        &dir,
+        "Old",
+        crate::project::Units::Millimeters,
+    );
+    eframe::App::on_exit(&mut earlier, None);
+    drop(earlier);
+    let old = project_file_path(&dir, "Old");
+    let mut app = launch_with(&file);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let output = open_general_settings(&ctx, &mut app);
+    let output = click(&ctx, &mut app, &output, "in");
+    click(&ctx, &mut app, &output, "Save");
+    assert_eq!(
+        app.general.saved.default_unit,
+        crate::project::Units::Inches
+    );
+    force_stop_launch(app);
+
+    let mut app = launch_with(&file);
+    assert_eq!(
+        app.general.saved.default_unit,
+        crate::project::Units::Inches
+    );
+    let ctx = egui::Context::default();
+    app.active_tab = 0;
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    assert!(app.geometry.new_project_dialog_open);
+    assert_eq!(
+        app.geometry.new_project_units,
+        crate::project::Units::Inches
+    );
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    assert!(painted(&output, "in"), "{:?}", text_list(&output));
+    // The project made earlier in "mm" is still in "mm".
+    app.geometry.new_project_dialog_open = false;
+    app.open_project_file(&old);
+    assert_eq!(
+        app.geometry.project.as_ref().map(|p| p.units),
+        Some(crate::project::Units::Millimeters)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// TOR-08-UzI6Vgm — Given the user sets the autosave interval to 45 seconds in Settings >
+/// General, saves, and relaunches, When the user edits the case, Then no autosave is written 20
+/// seconds on, And one is written by 46 seconds, And Settings > General still shows 45.
+#[test]
+fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_it() {
+    let (dir, file) = temp_state_file("issue73-autosave");
+    let mut app = launch_with(&file);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    open_general_settings(&ctx, &mut app);
+    type_into_field(
+        &ctx,
+        &mut app,
+        GeneralSettingsScreen::interval_field_id(),
+        "45",
+    );
+    let output = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &output, "Save");
+    assert_eq!(app.general.saved.autosave_seconds, 45);
+    force_stop_launch(app);
+
+    let mut app = launch_with(&file);
+    assert_eq!(app.general.saved.autosave_seconds, 45);
+    let project_dir = dir.join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    open_test_project(&mut app, &project_dir, "Auto Study");
+    let ctx = egui::Context::default();
+    let output = frame(&ctx, &mut app, vec![]);
+    app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 12.5);
+    let t0 = Instant::now();
+    app.last_autosave = t0;
+    let segment = project_store::autosave::segment_path(
+        &project_dir,
+        "Auto Study",
+        project_store::autosave::Generation::A,
+    );
+    app.maybe_autosave_at(t0 + Duration::from_secs(20));
+    app.writer.flush();
+    assert!(!segment.exists(), "not yet: the interval is 45 seconds");
+    // The window wakes for it at the set interval, not the 30 s default.
+    let mut settled = frame(&ctx, &mut app, vec![]);
+    for _ in 0..4 {
+        settled = frame(&ctx, &mut app, vec![]);
+    }
+    let delay = repaint_delay(&settled);
+    assert!(
+        delay > Duration::from_secs(30) && delay <= Duration::from_secs(45),
+        "{delay:?} (first frame {:?})",
+        repaint_delay(&output)
+    );
+    app.maybe_autosave_at(t0 + Duration::from_secs(46));
+    app.writer.flush();
+    assert!(segment.exists(), "written once 45 seconds have passed");
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// TOR-08-etZNIuv — Given Settings > General is open with an autosave interval of 30 seconds,
+/// When the user enters "0", and then "61", and activates "Save" each time, Then each time text
+/// next to the field names the problem and the range, And focus moves to the field, And the
+/// saved interval is still 30 seconds.
+#[test]
+fn test_tor_08_etznluv_a_bad_autosave_interval_is_refused_next_to_its_field() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    open_general_settings(&ctx, &mut app);
+    assert_eq!(app.general.saved.autosave_seconds, 30);
+    for bad in ["0", "61", "soon"] {
+        type_into_field(
+            &ctx,
+            &mut app,
+            GeneralSettingsScreen::interval_field_id(),
+            bad,
+        );
+        let output = frame(&ctx, &mut app, vec![]);
+        let output = click(&ctx, &mut app, &output, "Save");
+        assert!(
+            painted(&output, AUTOSAVE_ERROR),
+            "{bad:?}: {:?}",
+            text_list(&output)
+        );
+        assert!(AUTOSAVE_ERROR.contains("1 to 60"));
+        let field = ctx
+            .read_response(GeneralSettingsScreen::interval_field_id())
+            .expect("the field")
+            .rect;
+        let focused = focused_rect(&ctx).expect("focus is in the dialog");
+        assert!(
+            focused.contains(field.center()),
+            "{bad:?}: focus is on the field"
+        );
+        assert!(app.general.open, "the screen stays open");
+        assert_eq!(app.general.saved.autosave_seconds, 30, "{bad:?}");
+    }
+    // A good value is then saved and the problem goes.
+    type_into_field(
+        &ctx,
+        &mut app,
+        GeneralSettingsScreen::interval_field_id(),
+        "20",
+    );
+    let output = frame(&ctx, &mut app, vec![]);
+    let output = click(&ctx, &mut app, &output, "Save");
+    assert!(!painted(&output, AUTOSAVE_ERROR));
+    assert_eq!(app.general.saved.autosave_seconds, 20);
+}
+
+/// Issue #73 (UX Baseline) — Settings > General is a modal dialog like Settings > OpenFOAM:
+/// focus starts on "Close", Escape closes it, "OpenFOAM settings…" goes to Settings >
+/// OpenFOAM and "General settings…" comes back, and nothing in either is cut at the 1024 x 768
+/// minimum window or a tall one (with an error showing).
+#[test]
+fn test_issue_73_general_settings_is_a_modal_dialog_that_pairs_with_settings_openfoam() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let output = open_general_settings(&ctx, &mut app);
+    assert!(app.any_modal_open());
+    let close = rect_of(&output, "Close");
+    let focused = focused_rect(&ctx).expect("focus is in the dialog");
+    assert!(focused.contains(close.center()), "focus starts on Close");
+
+    // Page to page.
+    click(
+        &ctx,
+        &mut app,
+        &output,
+        crate::screens::general_settings::OPENFOAM_PAGE_LABEL,
+    );
+    assert!(app.openfoam.open && !app.general.open);
+    shown(
+        &ctx,
+        &mut app,
+        &[crate::screens::openfoam_settings::SETTINGS_TITLE],
+    );
+    // The S-07 "never leaves empty-handed" focus still goes to its Close button.
+    let mut problems = Vec::new();
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Settings > OpenFOAM",
+        crate::screens::openfoam_settings::SETTINGS_TITLE,
+        &mut problems,
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    let output = shown(&ctx, &mut app, &[GENERAL_PAGE_LABEL]);
+    click(&ctx, &mut app, &output, GENERAL_PAGE_LABEL);
+    shown(&ctx, &mut app, &[GENERAL_TITLE]);
+    type_into_field(
+        &ctx,
+        &mut app,
+        GeneralSettingsScreen::interval_field_id(),
+        "0",
+    );
+    let output = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &output, "Save");
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Settings > General",
+        GENERAL_TITLE,
+        &mut problems,
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    // Escape closes it, changing nothing.
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.general.open);
+    assert_eq!(app.general.saved, GeneralSettings::default());
 }

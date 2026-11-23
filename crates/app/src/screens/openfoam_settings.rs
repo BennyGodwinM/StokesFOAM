@@ -172,6 +172,9 @@ pub fn native_folder_picker() -> Option<PathBuf> {
 pub struct SettingsAction {
     /// The chosen installation changed (Save, or the automatic choice) — persist it.
     pub choice_changed: bool,
+    /// "General settings…" was pressed (issue #73): the shell closes this screen and opens
+    /// Settings > General (S-08).
+    pub open_general: bool,
 }
 
 pub struct OpenFoamSettings {
@@ -295,6 +298,7 @@ impl OpenFoamSettings {
                 }));
                 SettingsAction {
                     choice_changed: self.choose_single_installation(),
+                    ..SettingsAction::default()
                 }
             }
             WorkerResult::Folder {
@@ -558,6 +562,8 @@ impl OpenFoamSettings {
         let mut browse = false;
         let mut refresh = false;
         let mut save = false;
+        let mut general = false;
+        let mut close_id = None;
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         modal::backdrop(ctx, "openfoam_settings_backdrop");
         modal::dialog_window(SETTINGS_TITLE).show(ctx, |ui| {
@@ -576,7 +582,10 @@ impl OpenFoamSettings {
                 let r = ui.add_enabled(!busy, egui::Button::new(REFRESH_LABEL));
                 let s = ui.add_enabled(!busy, egui::Button::new(SAVE_LABEL));
                 let c = ui.button(CLOSE_LABEL);
-                order.extend([b.id, r.id, s.id, c.id]);
+                let g = ui.button(crate::screens::general_settings::GENERAL_PAGE_LABEL);
+                order.extend([b.id, r.id, s.id, c.id, g.id]);
+                close_id = Some(c.id);
+                general |= g.clicked();
                 if self.needs_initial_focus {
                     // The safe control first: closing changes nothing. Asked again until it
                     // holds (a new window's first frame only sizes itself).
@@ -595,9 +604,9 @@ impl OpenFoamSettings {
         self.modal_focus.cycle(ctx, &order);
         // Focus never leaves the dialog empty-handed: a re-layout (the list growing once
         // detection finishes) can drop it, so it goes back to the safe control.
-        if let Some(close_id) = order.last() {
+        if let Some(close_id) = close_id {
             if ctx.memory(|m| m.focused()).is_none() {
-                ctx.memory_mut(|m| m.request_focus(*close_id));
+                ctx.memory_mut(|m| m.request_focus(close_id));
             }
         }
         if browse {
@@ -612,7 +621,10 @@ impl OpenFoamSettings {
         if save && self.save() {
             action.choice_changed = true;
         }
-        if close {
+        if general {
+            action.open_general = true;
+            self.close_screen(ctx);
+        } else if close {
             self.close_screen(ctx);
         }
         action
