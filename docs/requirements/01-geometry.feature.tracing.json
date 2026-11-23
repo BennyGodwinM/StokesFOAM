@@ -580,6 +580,113 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-01-RtqU4xu",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The cross-cutting help concern sits in the MVP scope, and the About dialog is where product identity and third-party licence information reach the user."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "§8",
+            "step": null,
+            "paraphrase": "The licensing constraint requires OpenFOAM's GPL notice to appear in the About window, and this requirement sets the wording that keeps the separate-program arrangement visible."
+          }
+        ],
+        "claude_md": [
+          {
+            "section": "Tool Hygiene & Operability",
+            "line": "Version exposure",
+            "paraphrase": "The Help > About entry is the in-app place where product identity is shown, and this requirement extends that same dialog with the licence and non-endorsement statements."
+          }
+        ]
+      }
+    },
+    {
+      "id": "TOR-01-6l9iSS9",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§9 — Design Direction",
+            "paraphrase": "The design direction asks for a dark, light, and follow-system theme switch that takes effect in under a second, so the user-facing choice must apply without a restart."
+          }
+        ],
+        "conops": [],
+        "claude_md": [
+          {
+            "section": "UX Baseline",
+            "line": "Design system",
+            "paraphrase": "The theme token system must support dark, light, and follow-system modes, and this requirement exposes that choice in Settings and keeps it across launches."
+          }
+        ]
+      }
+    },
+    {
+      "id": "TOR-01-gyEHbsC",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§9 — Design Direction",
+            "paraphrase": "The same sub-second theme switch applies when the theme follows the operating system, so an OS mode change must repaint the application without a restart."
+          }
+        ],
+        "conops": [],
+        "claude_md": [
+          {
+            "section": "UX Baseline",
+            "line": "Design system",
+            "paraphrase": "The follow-system mode is one of the theme token modes the design system must provide, and this requirement ties that mode to the Windows dark or light setting."
+          }
+        ]
+      }
+    },
+    {
+      "id": "TOR-01-9BmPO3r",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Creating projects is core MVP project management, and a persistent default unit lets the New Project dialog start from the engineer's usual units."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 1,
+            "paraphrase": "The first-solve flow begins by naming a project and choosing its units, and this setting pre-selects that unit choice for each new project."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-01-2br2JLj",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§9 — Design Direction",
+            "paraphrase": "The design calls for a docking panel layout with a power-user emphasis, so keeping the arrangement the engineer built across launches protects that working setup."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S2",
+            "step": 5,
+            "paraphrase": "After a relaunch the workspace should reopen as the engineer left it, and this requirement applies that same restore-on-relaunch expectation to the panel layout."
+          }
+        ],
+        "claude_md": [
+          {
+            "section": "UX Baseline",
+            "line": "Desktop conventions — Window size, position, maximized state, and docking layout",
+            "paraphrase": "The window and docking layout must be restored on relaunch, and this requirement sets the per-panel position and size tolerance that the convention leaves to implementation."
+          }
+        ]
+      }
     }
   ],
   "coverage_gaps": [
