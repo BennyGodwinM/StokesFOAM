@@ -316,10 +316,9 @@ fn test_standard_menus_and_roles() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
     let menu = &native.menu;
-    let items = menu.items();
-    let names: Vec<String> = items
-        .iter()
-        .filter_map(|i| i.as_submenu().map(|s| s.text()))
+    let names: Vec<String> = menu_entries(menu)
+        .into_iter()
+        .filter_map(|(label, i)| i.as_submenu().map(|_| label))
         .collect();
     for expected in ["File", "Edit", "View", "Window", "Help"] {
         assert!(
@@ -328,14 +327,10 @@ fn test_standard_menus_and_roles() {
         );
     }
 
-    let edit = items
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "Edit").cloned())
-        .expect("Edit menu exists");
-    let edit_items = edit.items();
-    let predefined_texts: Vec<String> = edit_items
-        .iter()
-        .filter_map(|i| i.as_predefined_menuitem().map(|p| p.text()))
+    let edit = submenu_named(menu, "Edit").expect("Edit menu exists");
+    let predefined_texts: Vec<String> = submenu_entries(&edit)
+        .into_iter()
+        .filter_map(|(label, i)| i.as_predefined_menuitem().map(|_| label))
         .collect();
     for role in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
         assert!(
@@ -354,14 +349,10 @@ fn test_menu_items_display_accelerators() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
     let menu = &native.menu;
-    let edit = menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "Edit").cloned())
-        .expect("Edit menu exists");
-    let has_undo_with_accelerator = edit.items().iter().any(|item| {
+    let edit = submenu_named(menu, "Edit").expect("Edit menu exists");
+    let has_undo_with_accelerator = submenu_entries(&edit).iter().any(|(label, item)| {
         item.as_predefined_menuitem()
-            .map(|p| p.text().to_lowercase().contains("undo"))
+            .map(|_| label.to_lowercase().contains("undo"))
             .unwrap_or(false)
     });
     assert!(
@@ -1257,16 +1248,10 @@ fn test_delete_unlocked_run_confirms_with_safe_default_and_escape_cancels() {
 fn test_file_menu_has_open_project_with_ctrl_o() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let file = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-        .expect("File menu exists");
-    let has_open = file.items().iter().any(|i| {
-        i.as_menuitem().is_some_and(|m| {
-            m.text() == OPEN_PROJECT_MENU_TEXT && m.id() == &native.open_project_id
-        })
+    let file = submenu_named(&native.menu, "File").expect("File menu exists");
+    let has_open = submenu_entries(&file).iter().any(|(label, i)| {
+        i.as_menuitem()
+            .is_some_and(|m| label == OPEN_PROJECT_MENU_TEXT && m.id() == &native.open_project_id)
     });
     assert!(
         has_open,
@@ -1311,23 +1296,18 @@ fn test_file_quit_closes_through_the_clean_exit_path() {
         // must not interleave with other tests'); released before the app builds its own.
         let _menu_lock = lock_native_menu();
         let native = build_native_menu_unlocked();
-        let file = native
-            .menu
-            .items()
-            .iter()
-            .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-            .expect("File menu exists");
-        let file_items = file.items();
+        let file = submenu_named(&native.menu, "File").expect("File menu exists");
+        let file_items = submenu_entries(&file);
         assert!(
-            file_items.iter().any(|i| i
+            file_items.iter().any(|(label, i)| i
                 .as_menuitem()
-                .is_some_and(|m| m.text() == QUIT_MENU_TEXT && m.id() == &native.quit_id)),
+                .is_some_and(|m| label == QUIT_MENU_TEXT && m.id() == &native.quit_id)),
             "File menu must contain a routed {QUIT_MENU_TEXT:?} item"
         );
         assert!(
-            !file_items.iter().any(|i| i
-                .as_predefined_menuitem()
-                .is_some_and(|p| p.text() == "Quit")),
+            !file_items
+                .iter()
+                .any(|(label, i)| i.as_predefined_menuitem().is_some_and(|_| label == "Quit")),
             "muda's predefined Quit does nothing on Windows"
         );
         drop(file_items);
@@ -2853,16 +2833,10 @@ fn test_loading_state_offers_cancel_after_10_s_and_cancel_stops_the_run() {
 fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     let menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let run_menu = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "Run").cloned())
-        .expect("Run menu exists");
-    let items: Vec<(String, muda::MenuId)> = run_menu
-        .items()
-        .iter()
-        .filter_map(|i| i.as_menuitem().map(|m| (m.text(), m.id().clone())))
+    let run_menu = submenu_named(&native.menu, "Run").expect("Run menu exists");
+    let items: Vec<(String, muda::MenuId)> = submenu_entries(&run_menu)
+        .into_iter()
+        .filter_map(|(label, i)| i.as_menuitem().map(|m| (label, m.id().clone())))
         .collect();
     assert_eq!(
         items,
@@ -3513,16 +3487,10 @@ fn test_tor_05_7bqk6wh_report_write_failure_shows_banner() {
 fn test_file_menu_has_export_report_with_ctrl_e() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let file = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-        .expect("File menu exists");
-    assert!(file.items().iter().any(|i| {
-        i.as_menuitem().is_some_and(|m| {
-            m.text() == EXPORT_REPORT_MENU_TEXT && m.id() == &native.export_report_id
-        })
+    let file = submenu_named(&native.menu, "File").expect("File menu exists");
+    assert!(submenu_entries(&file).iter().any(|(label, i)| {
+        i.as_menuitem()
+            .is_some_and(|m| label == EXPORT_REPORT_MENU_TEXT && m.id() == &native.export_report_id)
     }));
     assert_eq!(EXPORT_REPORT_ACCELERATOR, (Modifiers::CONTROL, Code::KeyE));
     let ctx = egui::Context::default();
@@ -5499,14 +5467,104 @@ fn click_mesh_button(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::Full
 #[cfg(windows)]
 fn native_menu_strings(submenu: &muda::Submenu) -> Vec<String> {
     use muda::ContextMenu;
+    native_menu_strings_of(submenu.hpopupmenu())
+}
+
+/// Issue #91: every label a test checks is read here, into a buffer the test owns. muda
+/// 0.13.5's Windows `text()` points `GetMenuItemInfoW` at `Vec::with_capacity(..).as_mut_ptr()`
+/// on a temporary — a buffer freed before the label is decoded from it — so an allocation on any
+/// other test thread could overwrite the label mid-read ("File menu exists" failed about one
+/// run in six). `NATIVE_MENU_LOCK` cannot prevent that: the overwriting thread need not touch a
+/// menu at all. Never call muda's `text()` in tests.
+///
+/// `(label without its accelerator, item)` for every entry of a native menu, in order.
+#[cfg(windows)]
+fn native_entries(
+    hmenu: isize,
+    items: Vec<muda::MenuItemKind>,
+) -> Vec<(String, muda::MenuItemKind)> {
+    let labels = native_menu_strings_of(hmenu);
+    assert_eq!(
+        labels.len(),
+        items.len(),
+        "one native entry per muda item: {labels:?}"
+    );
+    labels
+        .into_iter()
+        .map(|l| l.split('\t').next().unwrap_or_default().to_string())
+        .zip(items)
+        .collect()
+}
+
+/// The menu bar's top-level entries (see `native_entries`).
+#[cfg(windows)]
+fn menu_entries(menu: &muda::Menu) -> Vec<(String, muda::MenuItemKind)> {
+    use muda::ContextMenu;
+    native_entries(menu.hpopupmenu(), menu.items())
+}
+
+/// A submenu's entries (see `native_entries`).
+#[cfg(windows)]
+fn submenu_entries(submenu: &muda::Submenu) -> Vec<(String, muda::MenuItemKind)> {
+    use muda::ContextMenu;
+    native_entries(submenu.hpopupmenu(), submenu.items())
+}
+
+/// The menu bar's submenu labelled `name`, found by its native label (see `native_entries`).
+#[cfg(windows)]
+fn submenu_named(menu: &muda::Menu, name: &str) -> Option<muda::Submenu> {
+    menu_entries(menu)
+        .into_iter()
+        .find(|(label, _)| label == name)
+        .and_then(|(_, item)| item.as_submenu().cloned())
+}
+
+/// Off Windows muda keeps the label itself; the shapes match the Windows helpers above.
+#[cfg(not(windows))]
+fn item_entries(items: Vec<muda::MenuItemKind>) -> Vec<(String, muda::MenuItemKind)> {
+    use muda::MenuItemKind as K;
+    items
+        .into_iter()
+        .map(|i| {
+            let text = match &i {
+                K::MenuItem(m) => m.text(),
+                K::Submenu(s) => s.text(),
+                K::Predefined(p) => p.text(),
+                K::Check(c) => c.text(),
+                K::Icon(c) => c.text(),
+            };
+            (text, i)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn menu_entries(menu: &muda::Menu) -> Vec<(String, muda::MenuItemKind)> {
+    item_entries(menu.items())
+}
+
+#[cfg(not(windows))]
+fn submenu_entries(submenu: &muda::Submenu) -> Vec<(String, muda::MenuItemKind)> {
+    item_entries(submenu.items())
+}
+
+#[cfg(not(windows))]
+fn submenu_named(menu: &muda::Menu, name: &str) -> Option<muda::Submenu> {
+    menu_entries(menu)
+        .into_iter()
+        .find(|(label, _)| label == name)
+        .and_then(|(_, item)| item.as_submenu().cloned())
+}
+
+#[cfg(windows)]
+fn native_menu_strings_of(hmenu: isize) -> Vec<String> {
     #[link(name = "user32")]
     extern "system" {
         fn GetMenuItemCount(menu: isize) -> i32;
         fn GetMenuStringW(menu: isize, item: u32, text: *mut u16, max: i32, flags: u32) -> i32;
     }
     const MF_BYPOSITION: u32 = 0x400;
-    let hmenu = submenu.hpopupmenu();
-    // SAFETY: `hmenu` is the live popup menu `submenu` owns; the buffer holds 256 u16s.
+    // SAFETY: `hmenu` is a live menu the caller's muda menu owns; the buffer holds 256 u16s.
     let count = unsafe { GetMenuItemCount(hmenu) };
     (0..count.max(0) as u32)
         .map(|i| {
@@ -5525,15 +5583,10 @@ fn native_menu_strings(submenu: &muda::Submenu) -> Vec<String> {
 fn test_tor_04_telvvgt_file_settings_opens_s07_without_accelerator() {
     let menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let file = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-        .expect("File menu exists");
-    assert!(file.items().iter().any(|i| i
+    let file = submenu_named(&native.menu, "File").expect("File menu exists");
+    assert!(submenu_entries(&file).iter().any(|(label, i)| i
         .as_menuitem()
-        .is_some_and(|m| m.text() == "Settings…" && m.id() == &native.settings_id)));
+        .is_some_and(|m| label == "Settings…" && m.id() == &native.settings_id)));
     #[cfg(windows)]
     {
         let labels = native_menu_strings(&file);
@@ -6811,4 +6864,59 @@ fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
     );
     app.run_monitoring.stop();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #91: menu labels read while other threads allocate and fill memory (what a parallel
+/// test run does) must always be the real labels. `labels` is the reader under test.
+#[cfg(windows)]
+fn labels_under_allocation_churn(
+    rounds: usize,
+    labels: impl Fn(&super::NativeMenu) -> Vec<String>,
+) -> Vec<Vec<String>> {
+    use std::sync::atomic::AtomicBool;
+    let _menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
+    let expected = labels(&native);
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for size in [6usize, 8, 10, 12, 14, 16, 24] {
+                        let v = vec![0x5Au8; size];
+                        std::hint::black_box(&v);
+                    }
+                }
+            })
+        })
+        .collect();
+    let wrong: Vec<Vec<String>> = (0..rounds)
+        .map(|_| labels(&native))
+        .filter(|seen| *seen != expected)
+        .collect();
+    stop.store(true, Ordering::Relaxed);
+    for t in churn {
+        t.join().unwrap();
+    }
+    wrong
+}
+
+/// Issue #91 — the menu-bar labels the native-menu tests look submenus up by read the same,
+/// every time, while four other threads allocate and fill memory.
+#[cfg(windows)]
+#[test]
+fn test_issue_91_native_menu_labels_hold_under_allocation_churn() {
+    let wrong = labels_under_allocation_churn(2_000, |native| {
+        menu_entries(&native.menu)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    });
+    assert!(
+        wrong.is_empty(),
+        "{} wrong reads, e.g. {:?}",
+        wrong.len(),
+        wrong.first()
+    );
 }
