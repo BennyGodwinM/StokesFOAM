@@ -7071,8 +7071,8 @@ fn test_issue_83_s01_invalid_box_and_domain_values_are_named_not_clamped() {
 
     app.geometry.refinement_boxes[0] = good;
     app.geometry.domain.upstream_chords = -1.0;
-    let upstream = "Upstream (chords) must be a number greater than 0. Enter a positive number of \
-                    chords.";
+    let upstream = "Upstream (chords) must be a number of 0 or more. Enter 0 or a positive number \
+                    of chords.";
     let output = frames_until_visible(&ctx, &mut app, &[upstream]);
     press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
     frames_until_visible(&ctx, &mut app, &[&format!("No box was added. {upstream}")]);
@@ -7650,4 +7650,72 @@ fn press_and_release_at(ctx: &egui::Context, app: &mut StokesFoamApp, pos: egui:
     frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
     frame(ctx, app, vec![pointer(pos, true)]);
     frame(ctx, app, vec![pointer(pos, false)]);
+}
+
+/// Issue #83 review: Mesh on S-02 with an invalid S-01 refinement-box half-size or domain
+/// chord value is refused with the field's own message (not "the case files could not be
+/// written", and not "material point outside the domain"), starts no process, writes no case,
+/// switches to the Geometry Workspace, and moves focus to the first invalid field there.
+#[test]
+fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_focuses_it() {
+    for (label, invalid_box) in [("box", true), ("chord", false)] {
+        let (dir, case_dir, mut app, ctx, observations) = s02_app(&format!("issue-83-{label}"), 1);
+        app.geometry.domain = geometry::domain::DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        app.geometry.add_refinement_box();
+        // The chord case also puts the material point outside the (inverted) domain: the
+        // chord problem must still be the one named.
+        let expected = if invalid_box {
+            app.geometry.refinement_boxes[0].half_extents[1] = 0.0;
+            "Box 1 half-size Y must be a number greater than 0. Enter a positive size."
+        } else {
+            app.geometry.domain.downstream_chords = -1.0;
+            app.geometry.material_point = [1.0e6, 0.5, 0.5];
+            "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of \
+             chords."
+        };
+        app.start_mesh_run();
+        assert_eq!(app.mesh.state, MeshState::Error, "{label}");
+        let banner = app.mesh.error.as_ref().expect("a banner").display_text();
+        assert!(
+            banner.starts_with(&format!("Cannot mesh: {expected}")),
+            "{label}: {banner}"
+        );
+        assert!(
+            banner.contains("Geometry Workspace (S-01)"),
+            "{label}: {banner}"
+        );
+        assert!(!banner.contains("written"), "{label}: {banner}");
+        assert!(
+            observations.lock().unwrap().is_empty(),
+            "{label}: no process started"
+        );
+        assert!(
+            !case_dir.join("system/snappyHexMeshDict").exists(),
+            "{label}: no case written"
+        );
+        // Focus moves to the first invalid S-01 field: the Geometry tab, and the field.
+        assert_eq!(app.active_tab, 0, "{label}");
+        let want = if invalid_box {
+            crate::screens::geometry_workspace::S01Field::BoxHalfSize { index: 0, axis: 1 }
+        } else {
+            crate::screens::geometry_workspace::S01Field::Downstream
+        };
+        assert_eq!(app.geometry.focus_request, Some(want), "{label}");
+        WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.geometry.focus_request, None,
+            "{label}: focus was applied"
+        );
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(
+            painted(&output, expected),
+            "{label}: shown next to the field"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

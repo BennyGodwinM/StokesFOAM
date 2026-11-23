@@ -31,8 +31,8 @@ impl DomainBox {
 }
 
 fn chords_problem(field: &str, value: f64) -> Option<String> {
-    (!(value.is_finite() && value > 0.0)).then(|| {
-        format!("{field} must be a number greater than 0. Enter a positive number of chords.")
+    (!(value.is_finite() && value >= 0.0)).then(|| {
+        format!("{field} must be a number of 0 or more. Enter 0 or a positive number of chords.")
     })
 }
 
@@ -251,7 +251,7 @@ mod refinement_box_tests {
     /// named problem, and no box is added around the body for it (never an inverted box).
     #[test]
     fn test_issue_83_invalid_domain_is_a_named_problem_and_adds_no_box() {
-        for bad in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        for bad in [-1.0, f64::INFINITY, f64::NAN] {
             let domain = DomainBox {
                 upstream_chords: bad,
                 downstream_chords: 20.0,
@@ -259,7 +259,7 @@ mod refinement_box_tests {
             assert_eq!(
                 domain.upstream_problem().as_deref(),
                 Some(
-                    "Upstream (chords) must be a number greater than 0. Enter a positive number \
+                    "Upstream (chords) must be a number of 0 or more. Enter 0 or a positive number \
                      of chords."
                 ),
                 "{bad}"

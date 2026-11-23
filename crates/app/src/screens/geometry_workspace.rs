@@ -79,6 +79,51 @@ pub fn significant(v: f64, figures: i32) -> String {
     }
 }
 
+/// Issue #83 review: an S-01 "Domain & Refinement" field, so a refusal elsewhere (Mesh on
+/// S-02) can move focus to the field it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S01Field {
+    Upstream,
+    Downstream,
+    /// Refinement box `index` (0-based) centre on `axis` (0..3).
+    BoxCentre {
+        index: usize,
+        axis: usize,
+    },
+    /// Refinement box `index` (0-based) half-size on `axis` (0..3).
+    BoxHalfSize {
+        index: usize,
+        axis: usize,
+    },
+}
+
+/// Issue #83 review: the first invalid S-01 domain or refinement-box field, in screen order,
+/// with the same message the field shows next to itself.
+pub fn first_invalid_s01_field(
+    domain: &DomainBox,
+    boxes: &[RefinementBox],
+) -> Option<(S01Field, String)> {
+    if let Some(p) = domain.upstream_problem() {
+        return Some((S01Field::Upstream, p));
+    }
+    if let Some(p) = domain.downstream_problem() {
+        return Some((S01Field::Downstream, p));
+    }
+    for (index, b) in boxes.iter().enumerate() {
+        for axis in 0..3 {
+            if let Some(p) = b.centre_problem(index + 1, axis) {
+                return Some((S01Field::BoxCentre { index, axis }, p));
+            }
+        }
+        for axis in 0..3 {
+            if let Some(p) = b.half_size_problem(index + 1, axis) {
+                return Some((S01Field::BoxHalfSize { index, axis }, p));
+            }
+        }
+    }
+    None
+}
+
 /// TOR-01-aTvQGp0: the watertight-check count as the panel reads it — "5 open-edge loops",
 /// "0 open-edge loops", and (issue #53) "1 open-edge loop".
 pub fn open_edge_loops_text(n: usize) -> String {
@@ -206,6 +251,9 @@ pub struct GeometryWorkspace {
     /// Issue #83 review: why the last "Add Refinement Box" added no box (shown next to the
     /// button), or `None`.
     pub add_box_problem: Option<String>,
+    /// Issue #83 review: the field to focus on the next frame (set when Mesh on S-02 refused an
+    /// invalid S-01 value), or `None`.
+    pub focus_request: Option<S01Field>,
 
     /// TOR-02-LHT4CV6: the material point the Mesh Workspace (S-02) checks before meshing.
     pub material_point: [f32; 3],
@@ -273,6 +321,7 @@ impl Default for GeometryWorkspace {
             },
             refinement_boxes: Vec::new(),
             add_box_problem: None,
+            focus_request: None,
             material_point: [0.0, 0.0, 0.0],
             wrap_dialog_open: false,
             wrap_resolution_mm: String::new(),
@@ -934,8 +983,18 @@ impl GeometryWorkspace {
                             &mut rb.center[axis]
                         };
                         let label = ui.label(format!("Box {number} {title} {name}"));
-                        ui.add(egui::DragValue::new(value).speed(speed))
+                        let response = ui
+                            .add(egui::DragValue::new(value).speed(speed))
                             .labelled_by(label.id);
+                        let field = if half_size {
+                            S01Field::BoxHalfSize { index: i, axis }
+                        } else {
+                            S01Field::BoxCentre { index: i, axis }
+                        };
+                        if self.focus_request == Some(field) {
+                            response.request_focus();
+                            self.focus_request = None;
+                        }
                     }
                 });
                 let rb = self.refinement_boxes[i];
@@ -1380,16 +1439,26 @@ impl GeometryWorkspace {
         let error = ui.visuals().error_fg_color;
         ui.horizontal(|ui| {
             let label = ui.label("Upstream (chords)");
-            ui.add(egui::DragValue::new(&mut self.domain.upstream_chords))
+            let response = ui
+                .add(egui::DragValue::new(&mut self.domain.upstream_chords))
                 .labelled_by(label.id);
+            if self.focus_request == Some(S01Field::Upstream) {
+                response.request_focus();
+                self.focus_request = None;
+            }
         });
         if let Some(problem) = self.domain.upstream_problem() {
             ui.colored_label(error, problem);
         }
         ui.horizontal(|ui| {
             let label = ui.label("Downstream (chords)");
-            ui.add(egui::DragValue::new(&mut self.domain.downstream_chords))
+            let response = ui
+                .add(egui::DragValue::new(&mut self.domain.downstream_chords))
                 .labelled_by(label.id);
+            if self.focus_request == Some(S01Field::Downstream) {
+                response.request_focus();
+                self.focus_request = None;
+            }
         });
         if let Some(problem) = self.domain.downstream_problem() {
             ui.colored_label(error, problem);

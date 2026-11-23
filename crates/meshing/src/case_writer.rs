@@ -1544,14 +1544,14 @@ mod tests {
                  (Domain & Refinement, Geometry Workspace S-01)",
             ));
         }
-        for bad in [0.0f64, -1.0, f64::NAN] {
+        for bad in [-1.0f64, f64::NAN] {
             cases.push((
                 DomainBox {
                     upstream_chords: 1.0,
                     downstream_chords: bad,
                 },
                 good_box,
-                "Downstream (chords) must be a number greater than 0. Enter a positive number of \
+                "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of \
                  chords. (Domain & Refinement, Geometry Workspace S-01)",
             ));
         }
