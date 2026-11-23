@@ -139,6 +139,9 @@ pub struct MeshWorkspace {
     pending_modal_tabs: Vec<bool>,
     /// "View log" could not write/open the log (problem + next action).
     pub log_problem: Option<String>,
+    /// Issue #57: the stamp of the mesh files when `last_outcome` was made
+    /// (`case_files::mesh_stamp`), saved with the project state.
+    pub disk_stamp: Option<u64>,
     /// Issue #98: the state an OpenFOAM-installation refusal replaced — restored as soon as a
     /// usable installation is chosen (`clear_refusal`), so Mesh/Re-mesh is offered again.
     refused_from: Option<ScreenState>,
@@ -206,6 +209,7 @@ impl Default for MeshWorkspace {
             override_button_id: None,
             pending_modal_tabs: Vec::new(),
             log_problem: None,
+            disk_stamp: None,
             refused_from: None,
             focus_after_refusal: false,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
@@ -440,6 +444,8 @@ impl MeshWorkspace {
             // clicking Cancel) is simply discarded.
             return;
         }
+        // Issue #57: whatever the run left at constant/polyMesh is what this outcome describes.
+        self.disk_stamp = Some(crate::case_files::mesh_stamp(&self.case_dir));
         if outcome.stage_failed.is_some() {
             self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
             if let Some(banner) = &self.error {

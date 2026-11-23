@@ -226,3 +226,38 @@ Scenario: [TOR-01-15Ha9W0] The Geometry Workspace shall reject a wrap resolution
     Then the text next to the wrap resolution field should read "Enter a wrap resolution greater than 0 mm."
     And focus should move to the wrap resolution field
     And the geometry should be unchanged
+
+# --------------------------------------------------------------------------------------------------
+# About, Settings, and Layout
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-01-RtqU4xu] The About dialog shall show the OpenFOAM licence, state that OpenFOAM runs as a separate program and is not linked into the application, and state that the application is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation
+    Given the application is open
+    When the user chooses Help > About
+    Then the About dialog should name OpenFOAM and its licence, the GNU General Public License version 3
+    And it should state that OpenFOAM runs as a separate program and is not linked into StokesFOAM
+    And it should state that StokesFOAM is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation
+
+Scenario: [TOR-01-6l9iSS9] The Settings > General screen shall let the user choose the theme Dark, Light, or Follow system, apply the choice with no restart, and keep it after a restart
+    Given Settings > General (S-08) is open and the theme is "Dark"
+    When the user chooses the theme "Light" and activates "Save"
+    Then within 1 second the application should draw in the light theme, with no restart
+    And after the user closes and relaunches the application, Settings > General should show the theme "Light" and the application should draw in the light theme
+
+Scenario: [TOR-01-gyEHbsC] The application shall follow the Windows dark or light mode while the theme is set to Follow system, with no restart
+    Given the theme in Settings > General (S-08) is "Follow system" and Windows is in dark mode
+    When Windows is switched to light mode
+    Then within 1 second the application should draw in the light theme
+    And when Windows is switched back to dark mode, within 1 second the application should draw in the dark theme
+
+Scenario: [TOR-01-9BmPO3r] The Settings > General screen shall set the default length unit for new projects, which the New Project dialog preselects, and keep it after a restart
+    Given the user sets "Default unit for new projects" to "in" in Settings > General (S-08) and activates "Save"
+    When the user closes and relaunches the application and opens the New Project dialog
+    Then the New Project dialog should have the unit "in" selected
+    And a project created earlier in "mm" should still open in "mm"
+
+Scenario: [TOR-01-2br2JLj] The application shall save the docking layout of its panels and restore it on the next start
+    Given 10 scripted moves have docked, resized, and tabbed the 3D Viewport, Model Tree, Properties, and Log panels on the Geometry Workspace (S-01)
+    When the user closes and relaunches the application
+    Then every panel should be in the same dock position as before the restart
+    And every panel should be within 1 pixel of its size and position before the restart

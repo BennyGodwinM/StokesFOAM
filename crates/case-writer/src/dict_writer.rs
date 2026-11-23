@@ -258,10 +258,12 @@ fn map_top_level_entry(text: &str, key: &str, mut f: impl FnMut(&str) -> String)
 /// follows the `;` — a trailing `// …` or `/* …` comment the user wrote, kept verbatim.
 fn split_top_level_line<'a>(line: &'a str, key: &str) -> (&'a str, &'a str) {
     let body = line.trim_start()[key.len()..].trim_end_matches(['\n', '\r']);
-    match body.find(';') {
+    // PR #127 review: a `;` (or comment opener) inside a quoted string — `#calc "6; 7"` — is
+    // part of the value, not its end.
+    match find_unquoted(body, ";") {
         Some(semi) => (body[..semi].trim(), body[semi + 1..].trim()),
         None => {
-            let comment = [body.find("//"), body.find("/*")]
+            let comment = [find_unquoted(body, "//"), find_unquoted(body, "/*")]
                 .into_iter()
                 .flatten()
                 .min()
@@ -269,6 +271,59 @@ fn split_top_level_line<'a>(line: &'a str, key: &str) -> (&'a str, &'a str) {
             (body[..comment].trim(), body[comment..].trim())
         }
     }
+}
+
+/// The byte offset of the first `pattern` in `text` that is not inside a `"…"` string
+/// (OpenFOAM strings escape a quote as `\"`).
+fn find_unquoted(text: &str, pattern: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if in_quotes {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if text[i..].starts_with(pattern) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// `text` with every `"…"` string removed — what is left is what OpenFOAM reads as syntax.
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('"') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        // Skip to the closing quote (honouring `\"`); an unclosed string swallows the rest.
+        let mut escaped = false;
+        let close = after.char_indices().find_map(|(i, c)| {
+            if escaped {
+                escaped = false;
+                None
+            } else if c == '\\' {
+                escaped = true;
+                None
+            } else if c == '"' {
+                Some(i)
+            } else {
+                None
+            }
+        });
+        match close {
+            Some(i) => rest = &after[i + 1..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `parts` that are not empty, joined by one space.
@@ -320,7 +375,7 @@ fn unescape_was(text: &str) -> String {
 /// Issue #97: whether a recorded previous `writePrecision` value may be written back — an
 /// integer, a `$macro` that is a single word (issue #108: `$prec`, `$:sub.prec`, `${prec}`),
 /// or a `#directive` (e.g. `#calc "6 + 2"`) that cannot end the entry early or open a comment:
-/// no `;`, newline, `{`, `}`, `//` or `/*`, and balanced quotes.
+/// no newline, no `;`, `{`, `}`, `//` or `/*` outside its quoted strings, and balanced quotes.
 /// Anything else — a corrupted record, or a value that was not valid to begin with — is never
 /// restored.
 fn restorable_value(value: &str) -> bool {
@@ -340,12 +395,16 @@ fn restorable_value(value: &str) -> bool {
             && !name.contains("//")
             && !name.contains("/*");
     }
-    // A `#directive` takes arguments (`#calc "$prec + 2"`), so it may hold spaces.
+    // A `#directive` takes arguments (`#calc "$prec + 2"`), so it may hold spaces — and, inside
+    // its quoted strings, a `;` (PR #127 review). Outside them it must not end the entry or
+    // open a comment or a dictionary.
+    let syntax = unquoted(value);
     value.starts_with('#')
         && value.len() > 1
-        && !value.contains([';', '\n', '\r', '{', '}'])
-        && !value.contains("//")
-        && !value.contains("/*")
+        && !value.contains(['\n', '\r'])
+        && !syntax.contains([';', '{', '}'])
+        && !syntax.contains("//")
+        && !syntax.contains("/*")
         && value.matches('"').count().is_multiple_of(2)
 }
 
@@ -1538,6 +1597,61 @@ mod tests {
         assert_eq!(
             commented,
             format!("writePrecision  12; {PRECISION_MARKER}6) // mine\n")
+        );
+    }
+
+    /// PR #127 review: a `;` inside quotes does not end the value — `writePrecision #calc
+    /// "a; b";` is raised with the whole `#calc` recorded and restored exactly, and a comment
+    /// after it stays a comment.
+    #[test]
+    fn test_pr127_quoted_semicolon_stays_in_the_value() {
+        let original = "writePrecision #calc \"6; 7\"; // pick one\nfunctions\n{\n}\n";
+        let raised = set_top_level_minimum(original, "writePrecision", 12);
+        assert_eq!(
+            raised.lines().next(),
+            Some(
+                format!("writePrecision  12; {PRECISION_MARKER}#calc \"6; 7\") // pick one")
+                    .as_str()
+            ),
+            "{raised}"
+        );
+        assert_eq!(
+            restore_write_precision(&raised),
+            "writePrecision  #calc \"6; 7\"; // pick one\nfunctions\n{\n}\n"
+        );
+        // A `;` outside the quotes still ends the entry.
+        assert_eq!(
+            split_top_level_line(
+                "writePrecision #calc \"6\"; writeFormat ascii;",
+                "writePrecision"
+            ),
+            ("#calc \"6\"", "writeFormat ascii;")
+        );
+    }
+
+    /// PR #127 review: when the entries moved off the line are themselves `writePrecision 8;`,
+    /// the first raise leaves that second (later, so OpenFOAM's) entry unmarked on its own line;
+    /// a second raise raises and marks it too — never a third line — and the restore gives both
+    /// values back on their own lines.
+    #[test]
+    fn test_pr127_moved_write_precision_on_a_second_raise() {
+        let original = "writePrecision 6; writePrecision 8;\n";
+        let once = set_top_level_minimum(original, "writePrecision", 12);
+        assert_eq!(
+            once,
+            format!("writePrecision  12; {PRECISION_MARKER}6)\nwritePrecision 8;\n")
+        );
+        let twice = set_top_level_minimum(&once, "writePrecision", 12);
+        assert_eq!(
+            twice,
+            format!(
+                "writePrecision  12; {PRECISION_MARKER}6)\nwritePrecision  12; {PRECISION_MARKER}8)\n"
+            )
+        );
+        assert_eq!(set_top_level_minimum(&twice, "writePrecision", 12), twice);
+        assert_eq!(
+            restore_write_precision(&twice),
+            "writePrecision  6;\nwritePrecision  8;\n"
         );
     }
 
