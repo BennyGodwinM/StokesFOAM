@@ -421,6 +421,159 @@
         ],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-02-ejYjM26",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Meshing control around the surface is in MVP scope; distance-based shells are the user's way to grade cell size outward from it, so they must be offered, off until chosen."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Before clicking Mesh on S-02 the engineer can set how fine the mesh is around the geometry; the shell fields and the chord they are measured against are part of that setup."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-YpaSDLh",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The engineer must see what refinement a mesh will get before spending the time to run it, including what the application adds on its own."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "The Mesh Workspace shows the resolution the run will use before the engineer clicks Mesh."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-UBV5rQX",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "snappyHexMesh wrapping is MVP scope, so what the user sets must be written into the case exactly, without silently overriding or being overridden by the automatic refinement."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Clicking Mesh runs blockMesh then snappyHexMesh from the case StokesFOAM wrote, so the written refinement entry decides the mesh."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-xKYbvAw",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Mesh resolution that follows what the engineer asked for is the reason to wrap snappyHexMesh; the shells must produce the cell levels they promise."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "The mesh produced by clicking Mesh is what the later quality check and solve rely on, so its cell sizes must match the settings."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-K2a4FJF",
+      "traces_to": {
+        "vision": [],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "A bad mesh setting is stopped before a mesh run starts rather than after it fails."
+          }
+        ],
+        "claude_md": [
+          {
+            "section": "UX Baseline",
+            "line": "Forms",
+            "paraphrase": "Each invalid shell field shows a text error next to it naming the problem and the fix, and focus moves to the first invalid field."
+          }
+        ]
+      }
+    },
+    {
+      "id": "TOR-02-EOJS2ka",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Shells multiply cells quickly; the engineer is protected from starting a mesh that cannot finish within the case's cell limit."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Clicking Mesh should not start a run the application can already tell will exceed the case limit."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-nzsfaB6",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "A project is the unit the engineer returns to; mesh settings, including shells, belong to it, and older projects must keep working unchanged."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Settings made before clicking Mesh are part of the project the engineer saves and reopens."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-02-WZVw1wj",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "The change history of a project must say what a mesh run used, so a result can be traced to its settings."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 6,
+            "paraphrase": "Each mesh run started from S-02 is recorded with the resolution it used."
+          }
+        ],
+        "claude_md": []
+      }
     }
   ],
   "coverage_gaps": []

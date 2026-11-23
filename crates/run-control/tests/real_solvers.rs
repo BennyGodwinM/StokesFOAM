@@ -786,13 +786,62 @@ fn test_issue_101_real_stop_waits_for_the_solver_to_end_on_both_versions() {
             .max()
             .expect("times written");
 
-        // A Resume of the parallel case over leftover processor folders is issue #79's area,
-        // not this one: the next run here starts from a clean decomposition.
+        // Resume at once: the old processor folders are archived (#79), the stopped run's last
+        // time is rebuilt at the root, and the run continues from it.
         let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
         assert!(control.contains("latestTime"), "{label}: resumable");
-        for p in ["processor0", "processor1"] {
-            let _ = std::fs::remove_dir_all(case.join(p));
-        }
+        let control = run_control::sweep::set_top_level_entry(
+            &control,
+            "endTime",
+            &(stopped_at + 5).to_string(),
+        )
+        .unwrap();
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+
+        // Stop during that resume reconstruct (stage RecoveringResults): it ends only once
+        // reconstructPar has, the half-written root time goes, nothing is archived, and the
+        // processor folders still hold the stopped run's last time.
+        let mut recovering = start();
+        assert_eq!(
+            recovering.stage_text(),
+            Some("Reconstructing the stopped run's last time"),
+            "{label}"
+        );
+        recovering.cancel().expect("stopping the recovery");
+        assert!(recovering.is_stopping(), "{label}");
+        poll_until_done(&mut recovering, label, Duration::from_secs(300));
+        assert_eq!(recovering.status, RunStatus::Stopped, "{label}");
+        let left = solver_processes_left(&installation, &case_arg);
+        assert!(left.is_empty(), "{label}: reconstructPar left: {left}");
+        let stopped_name = stopped_at.to_string();
+        assert!(
+            !case.join(run_control::session::RECONSTRUCT_MARKER).exists(),
+            "{label}: marker cleared"
+        );
+        assert!(
+            !case.join(&stopped_name).exists()
+                || post_processing::reconstruct_marker::time_folder_is_complete(
+                    &case,
+                    &stopped_name
+                ),
+            "{label}: a half-written root time {stopped_name} was left"
+        );
+        assert!(
+            case.join("processor0").join(&stopped_name).is_dir(),
+            "{label}: the processor copy is kept"
+        );
+        assert!(
+            !case.join(run_control::session::ARCHIVE_DIR).exists(),
+            "{label}"
+        );
+        let mut resumed = start();
+        poll_until_done(&mut resumed, label, Duration::from_secs(900));
+        assert_eq!(resumed.status, RunStatus::Finished, "{label}");
+        assert_eq!(
+            resumed.samples().first().map(|s| s.iteration),
+            Some(stopped_at + 1),
+            "{label}: resumed from {stopped_at}"
+        );
 
         // A solver that does not end within the stop timeout is killed with its ranks.
         let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
@@ -817,7 +866,8 @@ fn test_issue_101_real_stop_waits_for_the_solver_to_end_on_both_versions() {
 
         let line = format!(
             "{label}: Stop -> Stopped in {stop_secs:.1} s, no process left, nothing written in \
-             the 15 s after; last time {stopped_at}; killed run \
+             the 15 s after; a Stop during the resume reconstruct left no half-written time; an \
+             immediate Resume continued from {stopped_at} + 1; killed run \
              Stopped in {kill_secs:.1} s with no process left\n"
         );
         eprint!("{line}");

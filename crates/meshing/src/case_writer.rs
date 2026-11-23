@@ -52,8 +52,21 @@ pub fn check_case_lengths_are_si(case_dir: &Path, unit: LengthUnit) -> Result<()
         return Ok(());
     }
     let path = case_dir.join("system/blockMeshDict");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {} ({e})", path.display()))?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        // Issue #62: a case with a mesh but no blockMeshDict (an imported mesh, or one
+        // StokesFOAM did not write) has no record of its length unit: say what is missing, not
+        // just "could not read".
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "this mesh has no system/blockMeshDict, so it cannot be confirmed to be in \
+                 metres, which a {} project needs to place it over the geometry (it is an \
+                 imported mesh, or StokesFOAM did not write it)",
+                unit.label()
+            ));
+        }
+        Err(e) => return Err(format!("could not read {} ({e})", path.display())),
+    };
     if text.lines().any(|l| l.trim() == SI_LENGTHS_MARKER) {
         Ok(())
     } else {
@@ -960,6 +973,47 @@ fn find_hex_keyword(text: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use geometry::domain::DomainBox;
+
+    /// Issue #62: `check_case_lengths_are_si` says what is wrong for each case a millimetre or
+    /// inch project can meet: a case StokesFOAM wrote (fine), a pre-SI case (no stamp in its
+    /// blockMeshDict), and a mesh with no blockMeshDict at all (an imported mesh), which was
+    /// "could not read …" before. A metre project needs no stamp.
+    #[test]
+    fn test_issue_62_check_case_lengths_names_a_missing_block_mesh_dict() {
+        let dir = std::env::temp_dir().join(format!("stokesfoam-si-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+
+        // No blockMeshDict: metres still pass, mm and inch name what is missing.
+        assert_eq!(check_case_lengths_are_si(&dir, LengthUnit::Metre), Ok(()));
+        for (unit, label) in [(LengthUnit::Millimetre, "mm"), (LengthUnit::Inch, "in")] {
+            let message = check_case_lengths_are_si(&dir, unit).unwrap_err();
+            assert_eq!(
+                message,
+                format!(
+                    "this mesh has no system/blockMeshDict, so it cannot be confirmed to be in \
+                     metres, which a {label} project needs to place it over the geometry (it is \
+                     an imported mesh, or StokesFOAM did not write it)"
+                )
+            );
+            assert!(!message.contains("could not read"), "{message}");
+        }
+
+        // A pre-SI blockMeshDict (no stamp) is refused with its own message; a stamped one passes.
+        let path = dir.join("system/blockMeshDict");
+        std::fs::write(&path, "FoamFile {}\nconvertToMeters 1;\n").unwrap();
+        let old = check_case_lengths_are_si(&dir, LengthUnit::Millimetre).unwrap_err();
+        assert!(
+            old.starts_with("this mesh was written before StokesFOAM converted"),
+            "{old}"
+        );
+        std::fs::write(&path, format!("FoamFile {{}}\n{SI_LENGTHS_MARKER}\n")).unwrap();
+        assert_eq!(
+            check_case_lengths_are_si(&dir, LengthUnit::Millimetre),
+            Ok(())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The geometry-derived resolution the Mesh Workspace fills in (issue #55) — the settings a
     /// project meshed with defaults writes.

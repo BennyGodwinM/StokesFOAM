@@ -15,6 +15,57 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation, OpenFoamVersion};
 
+/// Issue #101: how long a cancelled mesher gets to end after SIGTERM before it is killed with
+/// everything it started (`Backend::force_stop`), and how long that kill is awaited.
+pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const FORCE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Issue #101: asks the running program to stop and waits until it has really ended (the
+/// bridge's wrapper `exec`s it, so `try_wait` reports the program, `mpirun` ranks included), so
+/// the caller never returns — and the next run never starts — while the mesher is still
+/// writing the case. One that has not ended within `timeout` is killed; a note in `log_text`
+/// says so, and if even that is not confirmed within `grace` the note says it may still run.
+fn stop_and_wait(
+    backend: &mut (impl Backend + ?Sized),
+    log_text: &mut String,
+    timeout: std::time::Duration,
+    grace: std::time::Duration,
+) {
+    let began = std::time::Instant::now();
+    let mut killed_at = None;
+    if backend.cancel().is_err() {
+        let _ = backend.force_stop();
+        killed_at = Some(std::time::Instant::now());
+    }
+    loop {
+        for line in backend.poll_output() {
+            log_text.push_str(&line);
+            log_text.push('\n');
+        }
+        if backend.try_wait().is_some() {
+            break;
+        }
+        match killed_at {
+            None if began.elapsed() >= timeout => {
+                let _ = backend.force_stop();
+                killed_at = Some(std::time::Instant::now());
+                log_text.push_str(&format!(
+                    "StokesFOAM: the mesher did not stop within {} s, so it was ended\n",
+                    timeout.as_secs()
+                ));
+            }
+            Some(at) if at.elapsed() >= grace => {
+                log_text.push_str(
+                    "StokesFOAM: the mesher could not be confirmed stopped and may still be \
+                     running. Run 'wsl --shutdown' in a terminal to end it before meshing again\n",
+                );
+                break;
+            }
+            _ => std::thread::sleep(POLL_INTERVAL),
+        }
+    }
+}
+
 /// How often a running stage is polled for output, exit, and cancellation. Cancel is honored
 /// within one interval of the flag being set (TOR-02-eWkXWt8 allows 3 seconds).
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -469,7 +520,7 @@ fn run_sequence(
 
         let exit_code = loop {
             if cancelled.load(Ordering::Relaxed) {
-                let _ = backend.cancel();
+                stop_and_wait(backend, &mut log_text, STOP_TIMEOUT, FORCE_STOP_GRACE);
                 let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
                     &log_text,
                     MeshStage::SnappyHexMesh,
@@ -814,6 +865,47 @@ mod tests {
         assert!(outcome.cancelled);
         assert_eq!(outcome.stage_failed, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: a cancelled run returns only once the mesher has ended — a mesher that takes
+    /// several polls to end after SIGTERM is waited for.
+    #[test]
+    fn test_issue_101_cancel_waits_for_the_mesher_to_end() {
+        let dir = unique_case_dir("cancel-waits");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_exit_after_cancel_polls(5);
+        let cancelled = AtomicBool::new(true);
+        let outcome = run_mesh_sequence(&mut backend, &v2406(), &dir, 1, &cancelled);
+        assert!(outcome.cancelled);
+        assert!(
+            backend.try_wait().is_some(),
+            "the process had ended when the run returned"
+        );
+        assert!(!outcome.log_text.contains("did not stop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: a mesher that ignores SIGTERM is killed after the timeout, the log says so,
+    /// and the run still returns only once it has ended.
+    #[test]
+    fn test_issue_101_a_mesher_that_ignores_the_stop_is_killed_and_the_log_says_so() {
+        let mut backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        backend
+            .start("Ubuntu", "snappyHexMesh", &[])
+            .expect("starts");
+        let mut log = String::new();
+        stop_and_wait(
+            &mut backend,
+            &mut log,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(log.contains("did not stop within 0 s"), "{log}");
+        assert!(backend.try_wait().is_some());
     }
 
     /// TOR-02-eWkXWt8: with a run in progress (a stage that would otherwise never finish),

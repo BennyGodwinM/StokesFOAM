@@ -12,6 +12,7 @@ use geometry::patch::PatchSet;
 use geometry::repair::RepairReport;
 use geometry::stl::StlError;
 use geometry::wrap::{WrapControl, WrapError, WrapReport};
+use meshing::case_writer::LengthUnit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -265,6 +266,9 @@ pub struct GeometryWorkspace {
     /// Issue #83 review: the field to focus on the next frame (set when Mesh on S-02 refused an
     /// invalid S-01 value), or `None`.
     pub focus_request: Option<S01Field>,
+    /// Issue #125: `gui.rs` sets this each frame — a modal dialog is open, so no field may take
+    /// focus (the dock's tab bodies are not disabled by the modal's `add_enabled_ui`).
+    pub modal_open: bool,
 
     /// TOR-02-LHT4CV6: the material point the Mesh Workspace (S-02) checks before meshing.
     pub material_point: [f32; 3],
@@ -335,6 +339,7 @@ impl Default for GeometryWorkspace {
             refinement_boxes: Vec::new(),
             add_box_problem: None,
             focus_request: None,
+            modal_open: false,
             material_point: [0.0, 0.0, 0.0],
             wrap_dialog_open: false,
             wrap_resolution_mm: String::new(),
@@ -378,12 +383,13 @@ pub struct PendingWrap {
 /// unit (the project unit — STL coordinates carry none of their own). A 2 mm wrap of a project
 /// in metres is 0.002 mesh units, never 2.
 pub fn wrap_resolution_in_mesh_units(resolution_mm: f64, units: Units) -> f64 {
-    (resolution_mm * 1e-3) / units.to_meters(1.0)
+    // Issue #62: through the one `LengthUnit` table, not a hand-written factor.
+    LengthUnit::from(units).from_metres(LengthUnit::Millimetre.to_metres(resolution_mm))
 }
 
 /// TOR-01-puC1MPt: a length in the mesh's own unit (the project unit), in millimetres.
 pub fn mesh_length_in_mm(length: f64, units: Units) -> f64 {
-    units.to_meters(length) * 1e3
+    LengthUnit::Millimetre.from_metres(LengthUnit::from(units).to_metres(length))
 }
 
 /// TOR-01-15Ha9W0: the stable id focus moves to on a rejected wrap resolution.
@@ -964,16 +970,33 @@ impl GeometryWorkspace {
         ))
     }
 
-    /// Issue #83: the note under "Add Refinement Box" saying how a new box is sized.
-    pub fn refinement_box_sizing_note() -> String {
-        format!(
+    /// Issue #83: the note under "Add Refinement Box" saying how a new box is sized. Issue #125:
+    /// with Upstream (or Downstream) at 0 chords it also says why the box then has no margin
+    /// (or wake) — the domain, which clips the box, has no room there.
+    pub fn refinement_box_sizing_note(domain: &DomainBox) -> String {
+        let mut note = format!(
             "A new box covers the body plus {} chord upstream and on each side and {} chords \
              downstream for the wake, inside the domain. Downstream is always +X (as for the \
              domain); the flow direction set in Case Setup is not used. Edit its centre and \
              half-size below.",
             geometry::domain::REFINEMENT_BOX_MARGIN_CHORDS,
             geometry::domain::REFINEMENT_BOX_WAKE_CHORDS
-        )
+        );
+        if domain.upstream_chords == 0.0 {
+            note.push_str(
+                " With Upstream at 0 chords the domain ends at the body upstream and at its \
+                 sides, so a new box gets no margin there; Mesh is blocked while a named patch \
+                 lies on the domain boundary, so set Upstream above 0.",
+            );
+        }
+        if domain.downstream_chords == 0.0 {
+            note.push_str(
+                " With Downstream at 0 chords the domain ends at the body downstream, so a new \
+                 box gets no wake; Mesh is blocked while a named patch lies on the domain \
+                 boundary, so set Downstream above 0.",
+            );
+        }
+        note
     }
 
     /// Issue #83 review: the warning shown next to box `number`'s centre fields when part of
@@ -989,6 +1012,12 @@ impl GeometryWorkspace {
     /// #83 review: values are not clamped. A half-size that is not greater than 0 (or any
     /// non-finite value) shows its problem and fix next to the field, and `write_case` refuses
     /// to mesh with it.
+    /// Issue #125: whether a pending S-01 focus request may be applied now — not while a modal
+    /// dialog is open or the UI is disabled; the request stays pending until it can be.
+    fn can_take_focus(&self, ui: &egui::Ui) -> bool {
+        ui.is_enabled() && !self.modal_open
+    }
+
     fn render_refinement_boxes(&mut self, ui: &mut egui::Ui) {
         let speed = self
             .imported_mesh
@@ -1024,7 +1053,9 @@ impl GeometryWorkspace {
                         } else {
                             S01Field::BoxCentre { index: i, axis }
                         };
-                        if self.focus_request == Some(field) {
+                        // Issue #125: kept while a modal disables the screen, so the focus is
+                        // given once it can be used, not lost.
+                        if self.focus_request == Some(field) && self.can_take_focus(ui) {
                             response.request_focus();
                             self.focus_request = None;
                         }
@@ -1046,6 +1077,15 @@ impl GeometryWorkspace {
                 }
             }
             ui.label(bounds);
+        }
+        // Issue #125: a request naming a box that is gone can never be met — dropped, rather
+        // than left pending to take focus the next time a box has that number.
+        if let Some(S01Field::BoxHalfSize { index, .. } | S01Field::BoxCentre { index, .. }) =
+            self.focus_request
+        {
+            if index >= self.refinement_boxes.len() {
+                self.focus_request = None;
+            }
         }
     }
 
@@ -1186,15 +1226,17 @@ impl GeometryWorkspace {
 
     /// Replaces the imported mesh (project load, recovery, undo/redo), bumping its revision.
     pub fn set_shared_mesh(&mut self, mesh: Option<Arc<TriangleMesh>>) {
-        // Issue #53: the wrap report and wrap notice describe the surface on screen. When
-        // undo/redo or a load puts another surface there, they no longer apply.
+        // Issue #53: the wrap notice describes the surface on screen. When undo/redo or a load
+        // puts another surface there, it no longer applies. Issue #125: surfaces are compared by
+        // identity — snapshots share one `Arc` per surface (`shared_mesh`), so the same surface
+        // is the same `Arc`, and no vertex is compared. (The wrap *report* is part of the
+        // restored state itself — `GeometryState::wrap_report` — so redo brings it back.)
         let same_surface = match (self.shared_mesh(), &mesh) {
-            (Some(current), Some(new)) => Arc::ptr_eq(&current, new) || *current == **new,
+            (Some(current), Some(new)) => Arc::ptr_eq(&current, new),
             (None, None) => true,
             _ => false,
         };
         if !same_surface {
-            self.wrap_report = None;
             self.wrap_problem = None;
         }
         self.mesh_revision += 1;
@@ -1489,7 +1531,7 @@ impl GeometryWorkspace {
             let response = ui
                 .add(egui::DragValue::new(&mut self.domain.upstream_chords))
                 .labelled_by(label.id);
-            if self.focus_request == Some(S01Field::Upstream) {
+            if self.focus_request == Some(S01Field::Upstream) && self.can_take_focus(ui) {
                 response.request_focus();
                 self.focus_request = None;
             }
@@ -1502,7 +1544,7 @@ impl GeometryWorkspace {
             let response = ui
                 .add(egui::DragValue::new(&mut self.domain.downstream_chords))
                 .labelled_by(label.id);
-            if self.focus_request == Some(S01Field::Downstream) {
+            if self.focus_request == Some(S01Field::Downstream) && self.can_take_focus(ui) {
                 response.request_focus();
                 self.focus_request = None;
             }
@@ -1533,7 +1575,7 @@ impl GeometryWorkspace {
         if let Some(problem) = &self.add_box_problem {
             ui.colored_label(error, problem);
         }
-        ui.label(Self::refinement_box_sizing_note());
+        ui.label(Self::refinement_box_sizing_note(&self.domain));
         self.render_refinement_boxes(ui);
 
         ui.separator();
@@ -1821,6 +1863,31 @@ endloop
 endfacet
 endsolid cube
 ";
+
+    /// Issue #125: putting a surface back (undo/redo, load) decides whether the wrap notice
+    /// still applies by the surface's identity — the same shared surface keeps it, any other
+    /// clears it — without comparing a single vertex.
+    #[test]
+    fn test_issue_125_set_shared_mesh_compares_surfaces_by_identity() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let surface = screen.shared_mesh().expect("an imported surface");
+
+        screen.wrap_problem = Some("a notice about this surface".to_string());
+        screen.set_shared_mesh(Some(surface.clone()));
+        assert_eq!(
+            screen.wrap_problem.as_deref(),
+            Some("a notice about this surface"),
+            "the same shared surface"
+        );
+        // An equal copy that is not the same shared surface is another surface to this check.
+        screen.set_shared_mesh(Some(Arc::new((*surface).clone())));
+        assert_eq!(screen.wrap_problem, None);
+        screen.wrap_problem = Some("a notice".to_string());
+        screen.set_shared_mesh(None);
+        assert_eq!(screen.wrap_problem, None, "no surface at all");
+    }
 
     /// TOR-01-YJ2wc3w: importing a real STL file populates the mesh, triangle count, and
     /// watertight-check result through the real import path (not a demo stub).

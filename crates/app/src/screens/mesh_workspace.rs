@@ -86,6 +86,10 @@ pub struct MeshWorkspace {
     /// than just abandoning its channel (TOR-02-eWkXWt8). A fresh flag per run: a quick re-mesh
     /// after Cancel can never un-cancel the previous run's still-stopping thread.
     mesh_cancelled: Arc<AtomicBool>,
+    /// Issue #101: Cancel was clicked and the mesher has not ended yet. The screen stays in
+    /// Loading ("Stopping the mesher…") until the run thread reports back, so no new run can
+    /// start on top of a process that is still writing the case.
+    mesh_stopping: bool,
     /// The background thread of the latest run (kept so a test can observe it stopping).
     mesh_thread: Option<std::thread::JoinHandle<()>>,
     /// TOR-02-yyvFKQN: the stage the background run is in, for the progress indicator.
@@ -99,6 +103,10 @@ pub struct MeshWorkspace {
     /// Issue #83 review: the S-01 field a refused Mesh named, for gui.rs to switch to S-01 and
     /// focus it (taken once), or `None`.
     pub s01_focus: Option<crate::screens::geometry_workspace::S01Field>,
+    /// Issue #125: the "Cannot mesh" banner a refused Mesh raised for an invalid S-01 value, and
+    /// the state it replaced — so it can be dropped, and that state restored, once every S-01
+    /// value is valid again (`clear_s01_field_banner`), not only when the user dismisses it.
+    s01_banner: Option<(ErrorBanner, ScreenState)>,
     /// TOR-02-Yo3vqyT: the viewport geometry for exactly the selected check's failed cells.
     pub highlight: Option<CellHighlight>,
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
@@ -117,6 +125,10 @@ pub struct MeshWorkspace {
     meshed_geometry: Option<TriangleMesh>,
     /// TOR-02-tJ0k0k0: the documented remedy for the last run's failure pattern, if any.
     pub suggested_fix: Option<SuggestedFix>,
+    /// Issue #62: why no Suggested Fix could be worked out for a failing mesh, when the mesh
+    /// could not be read back (a pre-SI case, or one with no blockMeshDict). The card then shows
+    /// this instead of vanishing without a word.
+    pub suggested_fix_problem: Option<String>,
 
     /// TOR-02-hE7TqDN / TOR-02-JUj2d4X: true once a justified override has been recorded for
     /// the current run — a fresh `begin_mesh` call clears this, so an override never silently
@@ -191,11 +203,13 @@ impl Default for MeshWorkspace {
             installation: None,
             pending_mesh: None,
             mesh_cancelled: Arc::new(AtomicBool::new(false)),
+            mesh_stopping: false,
             mesh_thread: None,
             current_stage: Arc::new(Mutex::new(None)),
             last_outcome: None,
             highlighted_check: None,
             s01_focus: None,
+            s01_banner: None,
             highlight: None,
             highlight_problem: None,
             topology: None,
@@ -203,6 +217,7 @@ impl Default for MeshWorkspace {
             resolution: ResolutionPanel::default(),
             meshed_geometry: None,
             suggested_fix: None,
+            suggested_fix_problem: None,
             override_recorded: false,
             override_dialog_open: false,
             override_justification: String::new(),
@@ -262,6 +277,10 @@ impl MeshWorkspace {
         project: Option<(&std::path::Path, &str)>,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
     ) -> bool {
+        // Issue #101: never start on top of a mesher that is still stopping.
+        if self.mesh_stopping {
+            return false;
+        }
         // Issue #83 review: an invalid S-01 domain or refinement-box value is named first, with
         // the field's own message (an invalid chord would otherwise read as "material point
         // outside the domain", and an invalid box as an unwritable folder). `s01_focus` tells
@@ -269,7 +288,17 @@ impl MeshWorkspace {
         if let Some((field, problem)) =
             crate::screens::geometry_workspace::first_invalid_s01_field(domain, refinement_boxes)
         {
-            self.error = Some(Self::s01_field_banner(&problem));
+            let banner = Self::s01_field_banner(&problem);
+            if !self.showing_s01_field_banner() {
+                let replaced = match self.state {
+                    ScreenState::Populated => ScreenState::Populated,
+                    _ => ScreenState::Empty,
+                };
+                self.s01_banner = Some((banner.clone(), replaced));
+            } else if let Some((shown, _)) = &mut self.s01_banner {
+                *shown = banner.clone();
+            }
+            self.error = Some(banner);
             self.state = ScreenState::Error;
             self.s01_focus = Some(field);
             return false;
@@ -374,6 +403,7 @@ impl MeshWorkspace {
         self.highlight_problem = None;
         self.topology = None;
         self.suggested_fix = None;
+        self.suggested_fix_problem = None;
         self.log_problem = None;
         self.meshed_geometry = Some(mesh.clone());
         // A fresh flag (and stage cell) per run — see `mesh_cancelled`.
@@ -424,11 +454,20 @@ impl MeshWorkspace {
         };
         match rx.try_recv() {
             Ok(outcome) => {
+                if self.mesh_stopping {
+                    // Cancelled: the mesher has ended, whatever the outcome says.
+                    self.end_stopping();
+                    return true;
+                }
                 self.finish_mesh(outcome);
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
             Err(mpsc::TryRecvError::Disconnected) => {
+                if self.mesh_stopping {
+                    self.end_stopping();
+                    return true;
+                }
                 self.pending_mesh = None;
                 self.mesh_started_at = None;
                 self.error = Some(ErrorBanner::new(
@@ -444,8 +483,26 @@ impl MeshWorkspace {
 
     /// TOR-02-eWkXWt8: stops the in-flight run. The background thread sees its (own) flag at
     /// its next poll and kills the running program.
+    ///
+    /// Issue #101: the screen stays in Loading, showing "Stopping the mesher…", until the run
+    /// thread has seen the mesher really end (it kills a mesher that ignores the stop); only
+    /// then does it return to Empty and allow a new run.
     pub fn cancel_mesh(&mut self) {
+        if self.pending_mesh.is_none() {
+            self.state = ScreenState::Empty;
+            return;
+        }
         self.mesh_cancelled.store(true, Ordering::Relaxed);
+        self.mesh_stopping = true;
+    }
+
+    /// Issue #101: whether Cancel was clicked and the mesher has not ended yet.
+    pub fn is_stopping(&self) -> bool {
+        self.mesh_stopping
+    }
+
+    fn end_stopping(&mut self) {
+        self.mesh_stopping = false;
         self.pending_mesh = None;
         self.mesh_started_at = None;
         self.state = ScreenState::Empty;
@@ -464,9 +521,12 @@ impl MeshWorkspace {
         self.disk_stamp = Some(crate::case_files::mesh_stamp(&self.case_dir));
         if outcome.stage_failed.is_some() {
             self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
-            if let Some(banner) = &self.error {
-                tracing::error!("meshing: {}", banner.problem);
-            }
+            // Issue #125: the log names the stage, the cause and the installation's key — never a
+            // path (the on-screen banner may name one: the user chose it).
+            tracing::error!(
+                "meshing: {}",
+                Self::failure_log_text(&outcome, self.installation.as_ref())
+            );
             self.last_outcome = Some(outcome);
             self.state = ScreenState::Error;
             return;
@@ -496,12 +556,23 @@ impl MeshWorkspace {
 
     /// TOR-02-tJ0k0k0: runs the documented rule table against the finished run.
     fn compute_suggested_fix(&mut self) -> Option<SuggestedFix> {
+        self.suggested_fix_problem = None;
         let geometry = self.meshed_geometry.clone()?;
         let checks = self.checks().to_vec();
         if checks.iter().all(|c| c.passed) {
             return None;
         }
-        let topology = self.topology().ok()?;
+        let topology = match self.topology() {
+            Ok(topology) => topology,
+            Err(e) => {
+                // Issue #62: the same explanation the highlight path gives, not silence.
+                self.suggested_fix_problem = Some(format!(
+                    "No Suggested Fix could be worked out: the mesh could not be read: {e}. \
+                     Re-mesh, then try again."
+                ));
+                return None;
+            }
+        };
         meshing::suggested_fix::suggest_fix(&checks, &geometry, &topology, &self.mesh_settings)
     }
 
@@ -520,6 +591,39 @@ impl MeshWorkspace {
         let t = Arc::new(PolyTopology::load(&self.case_dir)?.into_unit(unit));
         self.topology = Some(Arc::clone(&t));
         Ok(t)
+    }
+
+    /// Issue #125: what a failed run writes to the log — `failure_banner`'s facts without any
+    /// path: an installation is named by its `<distribution>:<version>` key, and a cause whose
+    /// text can carry one (the backend's start error, a setup sentence) by its kind alone.
+    fn failure_log_text(
+        outcome: &MeshRunOutcome,
+        installation: Option<&OpenFoamInstallation>,
+    ) -> String {
+        let named = installation
+            .map(|i| format!("'{}'", i.key()))
+            .unwrap_or_else(|| "chosen".to_string());
+        let program = outcome
+            .stage_failed
+            .map(|s| s.program())
+            .unwrap_or("the mesher");
+        match outcome.cause().unwrap_or(FailureCause::ExitedWithError) {
+            FailureCause::ExitedWithError => format!("{program} exited with an error"),
+            FailureCause::OpenFoamMissing => {
+                format!("{program} could not start: the OpenFOAM installation {named} is missing")
+            }
+            FailureCause::ProgramMissing => {
+                format!("{program} was not found in the OpenFOAM installation {named}")
+            }
+            FailureCause::DistributionUnreachable { distribution } => format!(
+                "{program} could not start: WSL2 distribution '{distribution}' was not found"
+            ),
+            FailureCause::CouldNotStart(_) => format!("{program} could not start (process error)"),
+            FailureCause::Setup(_) => format!("{program}: the run could not be set up"),
+            FailureCause::QualityReportUnreadable(_) => {
+                "mesh quality could not be checked: the checkMesh report is unreadable".to_string()
+            }
+        }
     }
 
     /// TOR-02-8ZWRzWX: the exact message a failed run shows, naming the failing stage and the
@@ -1061,7 +1165,10 @@ impl MeshWorkspace {
         if let Some(stage) = stage {
             ui.label(format!("Running {}", stage.program()));
         }
-        if Self::render_loading_state(ui, elapsed) {
+        if self.mesh_stopping {
+            ui.label("Stopping the mesher…");
+            ui.spinner();
+        } else if Self::render_loading_state(ui, elapsed) {
             self.cancel_mesh();
         }
     }
@@ -1078,6 +1185,29 @@ impl MeshWorkspace {
         }
         self.error = Some(banner);
         self.state = ScreenState::Error;
+    }
+
+    /// Issue #125: whether the Error state still shows the banner a refused Mesh raised for an
+    /// invalid S-01 value (`begin_mesh`) — not one that has since been replaced by another.
+    pub fn showing_s01_field_banner(&self) -> bool {
+        self.state == ScreenState::Error
+            && self
+                .s01_banner
+                .as_ref()
+                .is_some_and(|(banner, _)| self.error.as_ref() == Some(banner))
+    }
+
+    /// Issue #125: the S-01 values are valid again, so the "Cannot mesh" banner that named one
+    /// no longer holds — it is dropped and the screen returns to the state it replaced (Empty
+    /// offers "Mesh", Populated "Re-mesh"). Returns whether a banner was cleared.
+    pub fn clear_s01_field_banner(&mut self) -> bool {
+        if !self.showing_s01_field_banner() {
+            return false;
+        }
+        let replaced = self.s01_banner.take().map(|(_, state)| state);
+        self.error = None;
+        self.state = replaced.unwrap_or(ScreenState::Empty);
+        true
     }
 
     /// Whether the Error state shows an OpenFOAM-installation refusal (`ErrorBanner::refusal`).
@@ -1238,6 +1368,13 @@ impl MeshWorkspace {
             ui.label(format!("snappyHexMesh log: nProcs {n}"));
         }
 
+        if let Some(problem) = &self.suggested_fix_problem {
+            ui.separator();
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Suggested Fix").strong());
+                ui.label(problem.as_str());
+            });
+        }
         if let Some(fix) = &self.suggested_fix {
             let remedy = fix.remedy.clone();
             ui.separator();
@@ -1852,7 +1989,9 @@ pub(crate) mod tests {
             screen_frame(&ctx, &mut ws, vec![pointer(pos, true)], at_10s, &dir);
             let clicked_at = Instant::now();
             screen_frame(&ctx, &mut ws, vec![pointer(pos, false)], at_10s, &dir);
-            assert_eq!(ws.state, ScreenState::Empty);
+            // Issue #101: Cancel only asks; the screen says it is stopping until the run ends.
+            assert_eq!(ws.state, ScreenState::Loading);
+            assert!(ws.is_stopping());
             (ws.mesh_thread.take().expect("run thread"), clicked_at)
         };
         let (handle, clicked_at) = thread;
@@ -1863,6 +2002,10 @@ pub(crate) mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Once the run thread has ended the next frame returns the screen to Empty.
+        screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        assert_eq!(ws.state, ScreenState::Empty);
+        assert!(!ws.is_stopping());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1883,7 +2026,8 @@ pub(crate) mod tests {
         let first_flag = Arc::clone(&ws.mesh_cancelled);
         let first_thread = ws.mesh_thread.take().unwrap();
         ws.cancel_mesh();
-        ws.begin_mesh(
+        // Issue #101: a re-mesh is refused while the first mesher is still stopping.
+        assert!(!ws.begin_mesh(
             &test_mesh(),
             &unit_domain(),
             &[],
@@ -1891,20 +2035,35 @@ pub(crate) mod tests {
             &test_install(),
             None,
             || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
-        );
+        ));
         assert!(
             first_flag.load(Ordering::Relaxed),
             "first run stays cancelled"
-        );
-        assert!(
-            !ws.mesh_cancelled.load(Ordering::Relaxed),
-            "new run is live"
         );
         let t0 = Instant::now();
         while !first_thread.is_finished() {
             assert!(t0.elapsed() < Duration::from_secs(3));
             std::thread::sleep(Duration::from_millis(5));
         }
+        while !ws.poll_mesh() {
+            assert!(t0.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ws.state, ScreenState::Empty);
+        // Only now does a new run start, with its own live flag.
+        assert!(ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(StubBackend::new().with_delay_polls(usize::MAX)),
+        ));
+        assert!(
+            !ws.mesh_cancelled.load(Ordering::Relaxed),
+            "new run is live"
+        );
         ws.cancel_mesh();
         let _ = std::fs::remove_dir_all(&ws.case_dir);
     }
@@ -2416,6 +2575,93 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #62: a failing mesh whose case cannot be read back in a millimetre project (a case
+    /// meshed before the SI fix, or an imported mesh with no blockMeshDict) used to lose its
+    /// Suggested Fix card without a word. The card now shows the same explanation the highlight
+    /// path gives, naming what is wrong and the next step; a metre project is unaffected.
+    #[test]
+    fn test_issue_62_suggested_fix_explains_a_case_it_cannot_read_back() {
+        let ctx = egui::Context::default();
+        let mut ws = MeshWorkspace {
+            length_unit: Some(LengthUnit::Millimetre),
+            ..workspace()
+        };
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(failing_checkmesh_backend()),
+        );
+        wait_for_run(&mut ws);
+        let block_path = dir.join("system/blockMeshDict");
+        let stamped = std::fs::read_to_string(&block_path).unwrap();
+        // A project reopened without re-meshing: same case and outcome, nothing cached.
+        let reopened = |unit| MeshWorkspace {
+            case_dir: dir.clone(),
+            length_unit: Some(unit),
+            state: ScreenState::Populated,
+            last_outcome: ws.last_outcome.clone(),
+            meshed_geometry: ws.meshed_geometry.clone(),
+            ..MeshWorkspace::default()
+        };
+
+        for (what, case, expected) in [
+            (
+                "a pre-SI case",
+                Some(stamped.replace(meshing::case_writer::SI_LENGTHS_MARKER, "")),
+                "No Suggested Fix could be worked out: the mesh could not be read: this mesh was \
+                 written before StokesFOAM converted lengths to metres, so it is not in the same \
+                 units as the geometry. Re-mesh, then try again.",
+            ),
+            (
+                "an imported mesh with no blockMeshDict",
+                None,
+                "No Suggested Fix could be worked out: the mesh could not be read: this mesh has \
+                 no system/blockMeshDict, so it cannot be confirmed to be in metres, which a mm \
+                 project needs to place it over the geometry (it is an imported mesh, or \
+                 StokesFOAM did not write it). Re-mesh, then try again.",
+            ),
+        ] {
+            match case {
+                Some(text) => std::fs::write(&block_path, text).unwrap(),
+                None => std::fs::remove_file(&block_path).unwrap(),
+            }
+            let mut mm = reopened(LengthUnit::Millimetre);
+            mm.suggested_fix = mm.compute_suggested_fix();
+            assert!(mm.suggested_fix.is_none(), "{what}");
+            assert_eq!(
+                mm.suggested_fix_problem.as_deref(),
+                Some(expected),
+                "{what}"
+            );
+            let now = Instant::now();
+            screen_frame(&ctx, &mut mm, vec![], now, &dir);
+            let (output, _) = screen_frame(&ctx, &mut mm, vec![], now, &dir);
+            let texts = text_list(&output);
+            assert!(
+                texts.contains(&"Suggested Fix".to_string()),
+                "{what}: {texts:?}"
+            );
+            assert!(texts.contains(&expected.to_string()), "{what}: {texts:?}");
+            assert!(!texts.contains(&"Apply and Re-mesh".to_string()), "{what}");
+        }
+
+        // A metre project needs no stamp: an old or missing file is no problem there.
+        let mut m = reopened(LengthUnit::Metre);
+        std::fs::write(
+            &block_path,
+            stamped.replace(meshing::case_writer::SI_LENGTHS_MARKER, ""),
+        )
+        .unwrap();
+        m.suggested_fix = m.compute_suggested_fix();
+        assert!(m.suggested_fix_problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TOR-02-tJ0k0k0 / issue #38 review: in a millimetre project Suggested Fix reads the SI
     /// mesh back in millimetres, so the failing cells still sit at the geometry's sharp
     /// features and the remedy is offered — the same result as the metre-project test below.
@@ -2783,6 +3029,70 @@ pub(crate) mod tests {
              'Ubuntu:11' at /opt/openfoam11. Reinstall that installation in full, or open Settings \
              > OpenFOAM to choose another, then click Re-mesh."
         );
+    }
+
+    /// Issue #125: the log line for a failed mesh run names the stage, the cause and the
+    /// installation's `<distribution>:<version>` key — never a path. An installation built from
+    /// source under a home folder, and a start error or setup sentence that carries the case
+    /// path, leave no path in what the workspace logs, though the on-screen banner may name one.
+    #[test]
+    fn test_issue_125_meshing_failure_log_line_has_no_path() {
+        let home = wsl2_bridge::OpenFoamInstallation::new(
+            "Ubuntu",
+            "/home/alice/OpenFOAM/OpenFOAM-v2406",
+            wsl2_bridge::OpenFoamVersion::V2406,
+        );
+        let outcome = |cause| MeshRunOutcome {
+            stage_failed: Some(MeshStage::BlockMesh),
+            failure_cause: Some(cause),
+            ..MeshRunOutcome::default()
+        };
+        for cause in [
+            FailureCause::ExitedWithError,
+            FailureCause::OpenFoamMissing,
+            FailureCause::ProgramMissing,
+            FailureCause::DistributionUnreachable {
+                distribution: "Ubuntu".to_string(),
+            },
+            FailureCause::CouldNotStart(r"case path C:\Users\alice\proj&co is unsafe".to_string()),
+            FailureCause::Setup("could not write /mnt/c/Users/alice/proj/system".to_string()),
+            FailureCause::QualityReportUnreadable("/mnt/c/Users/alice/log".to_string()),
+        ] {
+            let text = MeshWorkspace::failure_log_text(&outcome(cause.clone()), Some(&home));
+            for private in ["/home/alice", "alice", "OpenFOAM-v2406", "proj", "C:\\"] {
+                assert!(!text.contains(private), "{cause:?}: {text}");
+            }
+        }
+        assert_eq!(
+            MeshWorkspace::failure_log_text(&outcome(FailureCause::OpenFoamMissing), Some(&home)),
+            "blockMesh could not start: the OpenFOAM installation 'Ubuntu:v2406' is missing"
+        );
+        // The line the workspace really logs when such a run finishes (the shared Log buffer
+        // is read back for this test's own marker line).
+        let mut workspace = MeshWorkspace {
+            installation: Some(home.clone()),
+            case_dir: std::env::temp_dir().join(format!("stokesfoam-125-{}", std::process::id())),
+            ..MeshWorkspace::default()
+        };
+        tracing::subscriber::with_default(
+            crate::logging::subscriber(tracing_subscriber::EnvFilter::new("info")),
+            || workspace.finish_mesh(outcome(FailureCause::ProgramMissing)),
+        );
+        let logged = crate::logging::recent_lines()
+            .into_iter()
+            .rev()
+            .find(|l| l.contains("meshing: blockMesh was not found in the OpenFOAM installation"))
+            .expect("the failure was logged");
+        assert!(logged.starts_with("ERROR "), "{logged}");
+        assert!(logged.contains("'Ubuntu:v2406'"), "{logged}");
+        assert!(!logged.contains("/home/alice"), "{logged}");
+        // The banner is unchanged: it still names the path for the user.
+        assert!(MeshWorkspace::failure_banner(
+            &outcome(FailureCause::OpenFoamMissing),
+            Some(&home)
+        )
+        .problem
+        .contains("/home/alice/OpenFOAM/OpenFOAM-v2406"));
     }
 
     // ---- earlier behavior, kept -----------------------------------------------------------
