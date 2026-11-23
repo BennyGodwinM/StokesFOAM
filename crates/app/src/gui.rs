@@ -1135,6 +1135,18 @@ impl StokesFoamApp {
 
         apply_reduced_motion(ctx, self.reduced_motion);
 
+        // Issue #98: a Mesh/Run refusal ("Open Settings") stops holding the moment a usable
+        // installation is chosen (Save in S-07, the automatic choice, Refresh) — clear it so
+        // S-02/S-04 offer Mesh/Run again without a relaunch.
+        if self.openfoam.usable().is_ok() {
+            let cleared_mesh = self.mesh.clear_refusal();
+            let cleared_run = self.run_monitoring.clear_refusal();
+            if cleared_mesh || cleared_run {
+                tracing::info!("OpenFOAM installation chosen; Mesh/Run refusal cleared");
+                ctx.request_repaint();
+            }
+        }
+
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {
                 let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
@@ -1996,8 +2008,7 @@ impl StokesFoamApp {
         let installation = match self.openfoam.usable() {
             Ok(installation) => installation,
             Err(refusal) => {
-                self.mesh.error = Some(refusal.banner());
-                self.mesh.state = MeshScreenState::Error;
+                self.mesh.show_refusal(refusal.banner());
                 return;
             }
         };

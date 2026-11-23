@@ -134,6 +134,9 @@ pub struct MeshWorkspace {
     pending_modal_tabs: Vec<bool>,
     /// "View log" could not write/open the log (problem + next action).
     pub log_problem: Option<String>,
+    /// Issue #98: the state an OpenFOAM-installation refusal replaced — restored as soon as a
+    /// usable installation is chosen (`clear_refusal`), so Mesh/Re-mesh is offered again.
+    refused_from: Option<ScreenState>,
 
     pub case_dir: PathBuf,
 
@@ -196,6 +199,7 @@ impl Default for MeshWorkspace {
             override_button_id: None,
             pending_modal_tabs: Vec::new(),
             log_problem: None,
+            refused_from: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             material_point: [0.0, 0.0, 0.0],
             length_unit: None,
@@ -1009,6 +1013,38 @@ impl MeshWorkspace {
         if Self::render_loading_state(ui, elapsed) {
             self.cancel_mesh();
         }
+    }
+
+    /// TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-GAvLFt0: Mesh was refused before any mesher
+    /// started (no usable OpenFOAM installation) — shown on the Error state with its "Open
+    /// Settings" action. The state it replaced is kept for `clear_refusal` (issue #98).
+    pub fn show_refusal(&mut self, banner: ErrorBanner) {
+        if !self.showing_refusal() {
+            self.refused_from = Some(match self.state {
+                ScreenState::Populated => ScreenState::Populated,
+                _ => ScreenState::Empty,
+            });
+        }
+        self.error = Some(banner);
+        self.state = ScreenState::Error;
+    }
+
+    /// Whether the Error state shows an OpenFOAM-installation refusal (the only banners whose
+    /// own action is "Open Settings").
+    pub fn showing_refusal(&self) -> bool {
+        self.state == ScreenState::Error && self.error.as_ref().is_some_and(|b| b.opens_settings())
+    }
+
+    /// Issue #98 (TOR-04-YpbpMsh): a usable installation is now chosen, so a refusal shown
+    /// earlier no longer holds — it is dropped and the screen returns to the state it replaced
+    /// (Empty offers "Mesh", Populated "Re-mesh"). Returns whether a refusal was cleared.
+    pub fn clear_refusal(&mut self) -> bool {
+        if !self.showing_refusal() {
+            return false;
+        }
+        self.error = None;
+        self.state = self.refused_from.take().unwrap_or(ScreenState::Empty);
+        true
     }
 
     /// TOR-02-8ZWRzWX: the Error state — the banner (problem, next action, and its own action,
@@ -2823,3 +2859,61 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "mesh_workspace_resolution_tests.rs"]
 mod resolution_tests;
+
+/// Issue #98: the refusal records and restores the state it replaced, and only a refusal clears.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn refusal() -> ErrorBanner {
+        ErrorBanner::open_settings(
+            "No OpenFOAM installation is chosen.",
+            "Open Settings > OpenFOAM to choose one.",
+        )
+    }
+
+    #[test]
+    fn test_issue_98_refusal_over_a_meshed_case_restores_populated_re_mesh() {
+        let mut ws = MeshWorkspace {
+            state: ScreenState::Populated,
+            ..MeshWorkspace::default()
+        };
+        ws.show_refusal(refusal());
+        // A second refused click must not forget the state the first one replaced.
+        ws.show_refusal(refusal());
+        assert!(ws.showing_refusal());
+        assert!(ws.clear_refusal());
+        assert_eq!(ws.state, ScreenState::Populated);
+        assert!(ws.error.is_none());
+        assert!(!ws.clear_refusal(), "nothing left to clear");
+    }
+
+    #[test]
+    fn test_issue_98_refusal_over_a_failed_run_returns_to_empty_mesh() {
+        let mut ws = MeshWorkspace {
+            state: ScreenState::Error,
+            error: Some(ErrorBanner::new(
+                "Mesh generation failed.",
+                "Try again.",
+                "View log",
+            )),
+            ..MeshWorkspace::default()
+        };
+        ws.show_refusal(refusal());
+        assert!(ws.clear_refusal());
+        assert_eq!(ws.state, ScreenState::Empty);
+    }
+
+    #[test]
+    fn test_issue_98_other_errors_are_never_cleared() {
+        let failure = ErrorBanner::new("Mesh generation failed.", "Try again.", "View log");
+        let mut ws = MeshWorkspace {
+            state: ScreenState::Error,
+            error: Some(failure.clone()),
+            ..MeshWorkspace::default()
+        };
+        assert!(!ws.clear_refusal());
+        assert_eq!(ws.state, ScreenState::Error);
+        assert_eq!(ws.error, Some(failure));
+    }
+}

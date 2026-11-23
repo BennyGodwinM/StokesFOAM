@@ -5858,6 +5858,92 @@ fn test_tor_04_gavlft0_run_refused_when_chosen_is_missing() {
     );
 }
 
+/// In S-07 (already open): chooses OpenFOAM 11, saves, and closes the screen with Escape.
+fn choose_v11_in_settings(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    let output = shown(ctx, app, &["OpenFOAM 11   /opt/openfoam11"]);
+    let output = click(ctx, app, &output, "OpenFOAM 11   /opt/openfoam11");
+    click(ctx, app, &output, "Save");
+    assert_eq!(app.openfoam.choice.chosen, Some(v11()));
+    frame(
+        ctx,
+        app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(ctx, app, vec![]);
+    assert!(!app.openfoam.open);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-b66ezBU) — Given "Mesh" was refused because no
+/// installation was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM through the
+/// banner's "Open Settings" action, Then S-02 drops the stale refusal at once and offers "Mesh"
+/// again, And that Mesh runs with OpenFOAM 11 — no relaunch.
+#[test]
+fn test_issue_98_mesh_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    let refusal = app.mesh.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_ne!(app.mesh.state, MeshState::Error);
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v11()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-Dlcn7iN) — Given "Run" was refused because no installation
+/// was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM, Then S-04 drops the
+/// stale refusal at once and offers "Run" again, And that Run starts a solver.
+#[test]
+fn test_issue_98_run_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-run");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    let refusal = app.run_monitoring.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_eq!(app.run_monitoring.state, RunScreenState::Empty);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the solver started");
+    assert_ne!(app.run_monitoring.state, RunScreenState::Error);
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 — a refusal that still holds (detection still finds several installations and none
+/// is chosen) is not cleared by closing Settings without choosing.
+#[test]
+fn test_issue_98_refusal_stays_while_still_unusable() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-stays", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.error.as_ref().unwrap().opens_settings());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// TOR-04-YpbpMsh — with OpenFOAM 11 chosen, meshing and the S-04 run both use it: each backend
 /// is made for /opt/openfoam11 (its bashrc is what the bridge sources) and the solver is
 /// `foamRun -solver incompressibleFluid`; with v2406 chosen instead, the convergence study is

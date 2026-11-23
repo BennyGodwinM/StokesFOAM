@@ -212,6 +212,20 @@ impl RunMonitoring {
         self.state = ScreenState::Error;
     }
 
+    /// Issue #98 (TOR-04-YpbpMsh): a usable installation is now chosen, so a refusal shown
+    /// earlier no longer holds — it is dropped and the Empty state offers "Run" again (with the
+    /// run settings and Run History). Only a refusal's banner has "Open Settings" as its own
+    /// action; any other error stays. Returns whether a refusal was cleared.
+    pub fn clear_refusal(&mut self) -> bool {
+        let refused = self.state == ScreenState::Error
+            && self.error.as_ref().is_some_and(|b| b.opens_settings());
+        if refused {
+            self.error = None;
+            self.state = ScreenState::Empty;
+        }
+        refused
+    }
+
     /// TOR-04-alxx3vv / TOR-04-g5MAzhl: starts the solver; on success enters Loading (until the
     /// first residual sample arrives), on failure (e.g. an unreachable WSL2 distribution) shows
     /// the named error directly, mirroring `MeshWorkspace::begin_mesh`'s own failure path.
@@ -1362,5 +1376,30 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         };
         assert!(screen.apply_convergence_criterion().is_err());
         assert!(screen.convergence_criterion.is_none());
+    }
+}
+
+/// Issue #98: only an installation refusal is cleared; a solver failure stays on screen.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn test_issue_98_run_refusal_clears_but_a_solver_failure_stays() {
+        let mut screen = RunMonitoring::default();
+        screen.show_refusal(ErrorBanner::open_settings(
+            "No OpenFOAM installation was found in WSL2.",
+            "Open Settings > OpenFOAM to add one.",
+        ));
+        assert!(screen.clear_refusal());
+        assert_eq!(screen.state, ScreenState::Empty);
+        assert!(screen.error.is_none());
+
+        let crash = ErrorBanner::solver_crashed("simpleFoam", 1);
+        screen.error = Some(crash.clone());
+        screen.state = ScreenState::Error;
+        assert!(!screen.clear_refusal());
+        assert_eq!(screen.state, ScreenState::Error);
+        assert_eq!(screen.error, Some(crash));
     }
 }
