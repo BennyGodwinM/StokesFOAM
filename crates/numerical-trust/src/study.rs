@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wsl2_bridge::Backend;
 
+/// A study's folder is `convergence-study-<id>` beside its base case (S-06 names it so).
+pub const STUDY_FOLDER_PREFIX: &str = "convergence-study-";
+
 /// How long `run_study` waits between polls of a running solver.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -436,11 +439,16 @@ pub fn prepare_study_cancellable(
     ratio: RefinementRatio,
     cancelled: &AtomicBool,
 ) -> io::Result<[PathBuf; 3]> {
-    // Issue #42: logged by the study folder's own name (`convergence-study-N`), not its path.
+    // Issue #42: logged by the study's id — the `N` of its `convergence-study-N` folder, the
+    // same identifier `run_study` logs — never by its path (another folder name as it is).
     let folder = study_dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+    let folder = folder
+        .strip_prefix(STUDY_FOLDER_PREFIX)
+        .map(str::to_string)
+        .unwrap_or(folder);
     tracing::info!(
         "Convergence study {folder}: preparing the meshes — copying the case and refining \
          its blockMeshDict cell counts by {:.4} and {:.4}",
@@ -500,7 +508,7 @@ fn prepare_study_files(
 fn is_solver_output_dir(name: &str) -> bool {
     name.starts_with("processor")
         || name == "postProcessing"
-        || name.starts_with("convergence-study-")
+        || name.starts_with(STUDY_FOLDER_PREFIX)
         || name.parse::<f64>().map(|t| t != 0.0).unwrap_or(false)
 }
 
@@ -702,15 +710,17 @@ pub fn run_study(
                 cancelled,
             );
             if outcome.cancelled || cancelled.load(Ordering::Relaxed) {
-                return fail(study, i, "the study was cancelled".to_string(), on_update);
-            }
-            if let Some(stage) = outcome.stage_failed {
                 return fail(
                     study,
                     i,
-                    format!("{name}: {} failed", stage.program()),
+                    "the study was cancelled".to_string(),
+                    StopLog::Cancelled,
                     on_update,
                 );
+            }
+            if let Some(stage) = outcome.stage_failed {
+                let why = format!("{name}: {} failed", stage.program());
+                return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
             }
         }
 
@@ -720,26 +730,41 @@ pub fn run_study(
         let mut session = match RunSession::start(installation, &dir, make_backend(), num_cores) {
             Ok(s) => s,
             Err(e) => {
-                let why = match e {
-                    wsl2_bridge::BackendError::Unreachable { distribution } => format!(
-                        "{name}: the solver could not start (WSL2 distribution '{distribution}' was not found)"
-                    ),
-                    wsl2_bridge::BackendError::ProcessError(msg) => {
-                        format!("{name}: the solver could not start ({msg})")
+                // The message a process error carries can hold the case path (an unsafe
+                // character, a path off a Windows drive): S-06 shows it; the log names only the
+                // case and the kind of error.
+                let (why, logged) = match e {
+                    wsl2_bridge::BackendError::Unreachable { distribution } => {
+                        let why = format!(
+                            "{name}: the solver could not start (WSL2 distribution \
+                             '{distribution}' was not found)"
+                        );
+                        (why.clone(), why)
                     }
+                    wsl2_bridge::BackendError::ProcessError(msg) => (
+                        format!("{name}: the solver could not start ({msg})"),
+                        format!("{name}: the solver could not start (process error)"),
+                    ),
                 };
-                return fail(study, i, why, on_update);
+                return fail(study, i, why, StopLog::Failed(logged), on_update);
             }
         };
         while session.status == RunStatus::Running {
             if cancelled.load(Ordering::Relaxed) {
                 // A solver that could not be stopped cleanly is still named in the failure, so
-                // the user knows to end it by hand before running anything else on the case.
-                let why = match session.cancel() {
-                    Ok(()) => "the study was cancelled".to_string(),
-                    Err(e) => format!("the study was cancelled, but {e}"),
+                // the user knows to end it by hand before running anything else on the case —
+                // and it is an ERROR in the log: a solver may still be running.
+                let (why, log) = match session.cancel() {
+                    Ok(()) => ("the study was cancelled".to_string(), StopLog::Cancelled),
+                    Err(e) => (
+                        format!("the study was cancelled, but {e}"),
+                        StopLog::Failed(format!(
+                            "{name}: the study was cancelled, but the solver could not be \
+                             stopped cleanly and may still be running"
+                        )),
+                    ),
                 };
-                return fail(study, i, why, on_update);
+                return fail(study, i, why, log, on_update);
             }
             session.poll();
             // Wait between polls, as the meshing runner does, rather than spinning a core for
@@ -748,21 +773,24 @@ pub fn run_study(
         }
         let _ = std::fs::write(dir.join("run.log"), session.log_text());
         if !matches!(session.status, RunStatus::Converged | RunStatus::Finished) {
-            return fail(
-                study,
-                i,
-                format!("{name}: the solver run failed"),
-                on_update,
-            );
+            let why = format!("{name}: the solver run failed");
+            return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
         }
 
+        // `read_cell_count` and `read_final_values` name the file, never its path.
         let cell_count = match read_cell_count(&dir) {
             Ok(n) => n,
-            Err(why) => return fail(study, i, format!("{name} {why}"), on_update),
+            Err(why) => {
+                let why = format!("{name} {why}");
+                return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
+            }
         };
         let values = match read_final_values(&dir) {
             Ok(v) => v,
-            Err(why) => return fail(study, i, format!("{name} {why}"), on_update),
+            Err(why) => {
+                let why = format!("{name} {why}");
+                return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
+            }
         };
         study.cases[i].cell_count = Some(cell_count);
         study.cases[i].final_values = Some(values);
@@ -808,18 +836,34 @@ pub fn run_study(
     on_update(study);
 }
 
-/// Records why the study stopped at case `index` — logged at WARN for a cancel (the user's own
-/// choice), at ERROR for anything else (issue #42).
+/// Issue #42: how a stopped study is logged — chosen by what happened, never by matching the
+/// message, and always with text that holds no path (Security Baseline). The study's own
+/// `failure`, shown to the user, may say more.
+enum StopLog {
+    /// The user cancelled and everything stopped: WARN.
+    Cancelled,
+    /// Anything else — a failed stage, or a cancel that left the solver running: ERROR, with
+    /// this path-free reason.
+    Failed(String),
+}
+
+/// Records why the study stopped at case `index` (`why`, shown on S-06) and logs it as `log`
+/// says (issue #42).
 fn fail(
     study: &mut ConvergenceStudy,
     index: usize,
     why: String,
+    log: StopLog,
     on_update: &mut dyn FnMut(&ConvergenceStudy),
 ) {
-    if why.starts_with("the study was cancelled") {
-        tracing::warn!("Convergence study {}: stopped — {why}", study.id);
-    } else {
-        tracing::error!("Convergence study {}: failed — {why}", study.id);
+    match log {
+        StopLog::Cancelled => tracing::warn!(
+            "Convergence study {}: stopped — the study was cancelled",
+            study.id
+        ),
+        StopLog::Failed(reason) => {
+            tracing::error!("Convergence study {}: failed — {reason}", study.id)
+        }
     }
     study.cases[index].status = CaseStatus::Failed(why.clone());
     study.failure = Some(why);
@@ -1192,29 +1236,46 @@ pub(crate) mod tests {
 
     /// Runs `f` with a plain-text `tracing` subscriber (no time, no colour) collecting every
     /// event this thread logs at DEBUG or above; returns the log text.
+    ///
+    /// One process-wide subscriber (installed once, the way the app installs its own) writes
+    /// each event into the emitting thread's capture buffer — so whether a callsite is enabled
+    /// never depends on which tests ran first on other threads (a thread-local `with_default`
+    /// subscriber raced tracing's callsite-interest cache and made these tests flaky). Events
+    /// on a thread that is not capturing are dropped.
     fn captured_log(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
+        use std::cell::RefCell;
+        thread_local! {
+            static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        }
+        struct ThreadCapture;
+        impl std::io::Write for ThreadCapture {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                CAPTURE.with(|c| {
+                    if let Some(out) = c.borrow_mut().as_mut() {
+                        out.extend_from_slice(buf);
+                    }
+                });
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        let sink = Sink::default();
-        let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .without_time()
-            .with_target(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let bytes = sink.0.lock().unwrap().clone();
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| ThreadCapture)
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in this test binary");
+        });
+        CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        f();
+        let bytes = CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
         String::from_utf8(bytes).unwrap()
     }
 
@@ -1265,15 +1326,11 @@ pub(crate) mod tests {
             );
             assert!(study.is_complete(), "{:?}", study.failure);
         });
+        logged(&log, "INFO", "Convergence study 1: preparing the meshes");
         logged(
             &log,
             "INFO",
-            "Convergence study convergence-study-1: preparing the meshes",
-        );
-        logged(
-            &log,
-            "INFO",
-            "convergence-study-1: the three case copies are ready",
+            "Convergence study 1: the three case copies are ready",
         );
         let start = logged(&log, "INFO", "Convergence study 1: started");
         for part in [
@@ -1399,8 +1456,74 @@ pub(crate) mod tests {
         logged(
             &log,
             "ERROR",
-            "Convergence study convergence-study-2: could not prepare the meshes — the case has \
+            "Convergence study 2: could not prepare the meshes — the case has \
              no readable system/blockMeshDict",
+        );
+
+        // Cancelled, but the solver could not be stopped: it may still be running — ERROR.
+        let log = captured_log(|| {
+            let mut s = study.clone();
+            let cancelled = AtomicBool::new(false);
+            let factory = || -> Box<dyn Backend + Send> {
+                Box::new(UnstoppableSolver(StubBackend::new().with_keeps_running()))
+            };
+            run_study(&mut s, &v2406(), 1, &factory, &cancelled, &mut |s| {
+                if s.cases[0].status == CaseStatus::Solving {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study 1: failed — mesh-0: the study was cancelled, but the solver could \
+             not be stopped cleanly and may still be running",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #42 (review): a solver start error whose message holds the case path — here a
+    /// path with a shell metacharacter, refused by `RunSession::start` — logs the case and the
+    /// kind of error only; the study's failure (shown on S-06) keeps the full message.
+    #[test]
+    fn test_issue_42_start_error_with_a_path_logs_no_path() {
+        let root = unique_dir("log-path");
+        let unsafe_dir = root.join("proj&co");
+        let cases: [PathBuf; 3] = ["mesh-0", "mesh-1", "mesh-2"].map(|n| unsafe_dir.join(n));
+        for case in &cases {
+            write_base_case(case, 1_000);
+        }
+        let mut study = ConvergenceStudy::new(
+            7,
+            &unsafe_dir.join("case"),
+            cases,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        let log = captured_log(|| {
+            let factory =
+                || -> Box<dyn Backend + Send> { Box::new(StubBackend::new().with_exit_code(0)) };
+            run_study(
+                &mut study,
+                &v2406(),
+                1,
+                &factory,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study 7: failed — mesh-0: the solver could not start (process error)",
+        );
+        assert!(!log.contains("proj&co"), "a path was logged:\n{log}");
+        assert!(!log.contains(root.to_string_lossy().as_ref()), "{log}");
+        let failure = study.failure.clone().unwrap_or_default();
+        assert!(
+            failure.contains("proj&co"),
+            "S-06 still names it: {failure}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
