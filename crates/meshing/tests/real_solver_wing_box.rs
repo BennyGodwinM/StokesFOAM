@@ -613,3 +613,79 @@ fn real_tor_02_eiousox_unresolved_wing_fails_named_patches() {
         );
     }
 }
+
+/// The cell count of the mesh at the case root, from the `nCells:` entry of the
+/// `constant/polyMesh/owner` header note both OpenFOAM versions write.
+fn root_cell_count(dir: &Path) -> usize {
+    let owner =
+        std::fs::read(dir.join("constant/polyMesh/owner")).expect("constant/polyMesh/owner");
+    let head = String::from_utf8_lossy(&owner[..owner.len().min(2000)]).into_owned();
+    let at = head.find("nCells:").expect("nCells: in the owner header") + "nCells:".len();
+    head[at..]
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|n| n.parse().ok())
+        .expect("a number after nCells:")
+}
+
+/// The blockMesh background's cell count for the wing box at `base`.
+fn background_cell_count(base: f64) -> usize {
+    let (mesh, _, domain) = wing_box();
+    let (min, max) = domain_bounds(&mesh, &domain);
+    let counts = background_cells(min, max, base).unwrap().0;
+    counts.iter().map(|&n| n as usize).product()
+}
+
+/// Issue #80: with a core count of 1, StokesFOAM's own runner meshes the wing box serially on
+/// real v2406 and OpenFOAM 11 — no decomposePar, no mpirun, no `-parallel`, no reconstruct —
+/// and the snappy mesh (with `wing` faces, more cells than the background) is at the case
+/// root, checked by checkMesh. Before the fix v2406 aborted `mpirun -np 1 snappyHexMesh
+/// -parallel`.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_issue_80_one_core_meshes_serially_on_both_versions() {
+    for (version, installation) in installations() {
+        let dir = scratch(version, "one-core");
+        write(&dir, &wing_settings(250.0, 2, 2), &[]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        let outcome =
+            run_mesh_sequence(&mut bridge, &installation, &dir, 1, &AtomicBool::new(false));
+        std::fs::write(dir.join("stokesfoam-mesh.log"), &outcome.log_text).unwrap();
+        assert_eq!(
+            outcome.stage_failed, None,
+            "{version}: {:?}\n{}",
+            outcome.failure_cause, outcome.log_text
+        );
+        assert!(!outcome.checks.is_empty(), "{version}: checkMesh report");
+        for absent in [
+            "=== decomposePar ===",
+            "=== reconstructParMesh ===",
+            "mpirun",
+        ] {
+            assert!(
+                !outcome.log_text.contains(absent),
+                "{version}: {absent} in a 1-core run"
+            );
+        }
+        let processor_dirs = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("processor"))
+            .count();
+        assert_eq!(processor_dirs, 0, "{version}: never decomposed");
+        let boundary = read_boundary(&dir).unwrap();
+        let wing = boundary.iter().find(|p| p.name == "wing").expect("wing");
+        assert!(wing.n_faces > 0, "{version}: wing faces");
+        let cells = root_cell_count(&dir);
+        let background = background_cell_count(250.0);
+        assert!(
+            cells > background,
+            "{version}: {cells} cells at the root vs {background} background cells"
+        );
+        println!(
+            "{version}: 1-core serial mesh, {cells} cells (background {background}), wing {} faces",
+            wing.n_faces
+        );
+    }
+}
