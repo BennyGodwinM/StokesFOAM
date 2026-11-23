@@ -3977,6 +3977,8 @@ fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
     });
 
     assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    let report_text = app.geometry.wrap_report_text().expect("the wrap report");
+    assert!(painted(&output, &report_text), "{:?}", text_list(&output));
     assert!(app.geometry.patches.patches.is_empty());
     assert!(
         painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES),
@@ -3997,9 +3999,22 @@ fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
         text_list(&output)
     );
     assert!(!painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES));
-    // Redo brings the wrapped surface back; its report is not invented for it.
-    app.do_redo();
-    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    // Issue #125: redo brings the wrapped surface back, and its report with it — and undo hides
+    // it again: the two are symmetric.
+    for round in 0..2 {
+        app.do_redo();
+        assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(
+            painted(&output, &report_text),
+            "round {round}: {:?}",
+            text_list(&output)
+        );
+        app.do_undo();
+        assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(!painted(&output, &report_text), "round {round}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

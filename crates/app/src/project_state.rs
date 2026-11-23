@@ -10,7 +10,7 @@
 //! the project file; `ProjectState` names them (`HistoryFiles`) and `FullProjectState` is the
 //! project state plus both histories as loaded from those files.
 
-use crate::project::Project;
+use crate::project::{Project, Units};
 use crate::screens::case_setup_wizard::{CaseSetupWizard, ScreenState as CaseScreenState};
 use crate::screens::geometry_workspace::{GeometryWorkspace, ScreenState as GeometryScreenState};
 use crate::screens::mesh_workspace::{MeshWorkspace, ScreenState as MeshScreenState};
@@ -20,6 +20,7 @@ use geometry::domain::{DomainBox, RefinementBox};
 use geometry::mesh::TriangleMesh;
 use geometry::patch::PatchSet;
 use geometry::repair::RepairReport;
+use geometry::wrap::WrapReport;
 use meshing::case_writer::MeshSettings;
 use meshing::runner::MeshRunOutcome;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,11 @@ pub struct GeometryState {
     pub imported_file_name: Option<String>,
     pub watertight_loop_count: usize,
     pub repair_report: Option<RepairReport>,
+    /// Issue #125: the last wrap's report with the project unit it was measured in — part of
+    /// the state so that Undo hides it with the wrapped surface and Redo brings it back with it.
+    /// Files saved before this field existed have none.
+    #[serde(default)]
+    pub wrap_report: Option<(WrapReport, Units)>,
     pub patches: PatchSet,
     pub domain: DomainBox,
     pub refinement_boxes: Vec<RefinementBox>,
@@ -288,6 +294,7 @@ impl ProjectState {
                 imported_file_name: geometry.imported_file_name.clone(),
                 watertight_loop_count: geometry.watertight_loop_count,
                 repair_report: geometry.repair_report,
+                wrap_report: geometry.wrap_report,
                 patches: geometry.patches.clone(),
                 domain: geometry.domain,
                 refinement_boxes: geometry.refinement_boxes.clone(),
@@ -334,6 +341,7 @@ impl ProjectState {
         geometry.imported_file_name = self.geometry.imported_file_name.clone();
         geometry.watertight_loop_count = self.geometry.watertight_loop_count;
         geometry.repair_report = self.geometry.repair_report;
+        geometry.wrap_report = self.geometry.wrap_report;
         geometry.patches = self.geometry.patches.clone();
         geometry.domain = self.geometry.domain;
         geometry.refinement_boxes = self.geometry.refinement_boxes.clone();
@@ -404,6 +412,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         imported_file_name: &'a Option<String>,
         watertight_loop_count: usize,
         repair_report: &'a Option<RepairReport>,
+        wrap_report: &'a Option<(WrapReport, Units)>,
         patch_names: Vec<&'a str>,
         domain: &'a DomainBox,
         refinement_boxes: &'a [RefinementBox],
@@ -445,6 +454,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         imported_file_name: &geometry.imported_file_name,
         watertight_loop_count: geometry.watertight_loop_count,
         repair_report: &geometry.repair_report,
+        wrap_report: &geometry.wrap_report,
         patch_names: geometry
             .patches
             .patches
@@ -529,6 +539,15 @@ pub(crate) mod tests {
                     volume_after: 1.001,
                     remaining_open_loops: 0,
                 }),
+                wrap_report: Some((
+                    WrapReport {
+                        largest_deviation: 0.25,
+                        wrapped_to_original: 0.25,
+                        original_to_wrapped: 0.125,
+                        ..WrapReport::default()
+                    },
+                    Units::Meters,
+                )),
                 patches,
                 domain: DomainBox {
                     upstream_chords: 10.0,
@@ -635,6 +654,27 @@ pub(crate) mod tests {
         let outcome = loaded.mesh.last_outcome.as_ref().unwrap();
         assert!(outcome.layer_coverage.is_empty());
         assert_eq!(loaded, original);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Issue #125: a project saved before the wrap report was part of the state (no
+    /// `wrap_report` key) still opens, with no report.
+    #[test]
+    fn test_project_saved_before_the_wrap_report_still_loads() {
+        let original = non_trivial_state();
+        assert!(original.geometry.wrap_report.is_some());
+        let mut json = serde_json::to_value(&original).unwrap();
+        let geometry = json["geometry"].as_object_mut().unwrap();
+        assert!(geometry.remove("wrap_report").is_some());
+        let path = unique_path("pre-wrap-report");
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let loaded: ProjectState = project_store::atomic_write::load_json(&path).unwrap();
+
+        assert_eq!(loaded.geometry.wrap_report, None);
+        let mut expected = original;
+        expected.geometry.wrap_report = None;
+        assert_eq!(loaded, expected);
         let _ = std::fs::remove_file(&path);
     }
 
