@@ -2,6 +2,7 @@
 //! ASCII `internalField` format — `uniform <value>;` or `nonuniform List<scalar|vector>\nN\n(...)\n;`.
 //! TOR-05-jOrfkkV / TOR-05-NdYX1ws.
 
+use crate::foam_files::{self, Cursor, Format};
 use crate::poly_mesh::{find_count_and_list_body, strip_comments};
 use crate::PostProcessingError;
 use std::collections::BTreeMap;
@@ -226,6 +227,103 @@ pub fn unit_label(dims: [f64; 7]) -> String {
         .join(" ")
 }
 
+/// Issue #153: how a failed read of a mesh or field file is reported. A list cut short is a file
+/// still being written (`Incomplete`, the screen says to wait and retry); anything else the reader
+/// names (a compressed `.gz` file, a layout it does not know) carries its own message and fix.
+pub(crate) fn classify(message: String) -> PostProcessingError {
+    if message.contains("still being written")
+        || message.contains("incomplete or unreadable")
+        || message.contains("has no FoamFile header")
+    {
+        PostProcessingError::Incomplete
+    } else {
+        PostProcessingError::Unsupported(message)
+    }
+}
+
+/// Issue #153: one result field file, in `format ascii;` or `format binary;`: its `internalField`
+/// and its `dimensions` (when it has them). A binary file is decoded as OpenFOAM writes it
+/// (`foam_files`): `uniform` values are still text, and a `nonuniform List<scalar|vector>` is its
+/// count, `(`, raw scalars in the header's `arch` size, `)`. Whatever follows `internalField` (the
+/// `boundaryField`) is not read.
+pub fn read_field_file(path: &Path) -> Result<(FieldData, Option<[f64; 7]>), PostProcessingError> {
+    let bytes = foam_files::read_bytes(path).map_err(classify)?;
+    let header = foam_files::parse_header(&bytes).map_err(classify)?;
+    match header.format {
+        Format::Ascii => {
+            let text = foam_files::text_of(&bytes).map_err(classify)?;
+            Ok((parse_field_file(text)?, parse_dimensions(text)))
+        }
+        Format::Binary {
+            scalar_bytes,
+            big_endian,
+            ..
+        } => parse_binary_field(&bytes, header.end, scalar_bytes, big_endian),
+    }
+}
+
+fn parse_binary_field(
+    bytes: &[u8],
+    start: usize,
+    scalar_bytes: usize,
+    big_endian: bool,
+) -> Result<(FieldData, Option<[f64; 7]>), PostProcessingError> {
+    const KEY: &[u8] = b"internalField";
+    let idx = foam_files::find(&bytes[start..], KEY)
+        .map(|i| start + i)
+        .ok_or(PostProcessingError::Incomplete)?;
+    let dimensions = parse_dimensions(&String::from_utf8_lossy(&bytes[start..idx]));
+    let mut cursor = Cursor {
+        bytes,
+        pos: idx + KEY.len(),
+    };
+    cursor.skip_blank();
+    let rest = &bytes[cursor.pos..];
+    if let Some(after) = rest.strip_prefix(b"uniform") {
+        let end = foam_files::find(after, b";").ok_or(PostProcessingError::Incomplete)?;
+        let value = parse_value(&String::from_utf8_lossy(&after[..end]))?;
+        return Ok((FieldData::Uniform(value), dimensions));
+    }
+    let Some(after) = rest.strip_prefix(b"nonuniform") else {
+        return Err(PostProcessingError::Incomplete);
+    };
+    cursor.pos += b"nonuniform".len();
+    cursor.skip_blank();
+    let word_end = bytes[cursor.pos..]
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .ok_or(PostProcessingError::Incomplete)?;
+    let word = String::from_utf8_lossy(&bytes[cursor.pos..cursor.pos + word_end]).into_owned();
+    let _ = after;
+    cursor.pos += word_end;
+    let components = match word.as_str() {
+        "List<scalar>" => 1,
+        "List<vector>" => 3,
+        other => {
+            return Err(PostProcessingError::Unsupported(format!(
+                "the field file holds a binary '{other}', which StokesFOAM does not read. Set \n                 writeFormat ascii in system/controlDict and run again"
+            )));
+        }
+    };
+    let data = cursor.list(components * scalar_bytes).map_err(classify)?;
+    let value = |chunk: &[u8]| foam_files::decode_scalar(chunk, big_endian);
+    let values = data
+        .chunks_exact(components * scalar_bytes)
+        .map(|entry| {
+            if components == 1 {
+                FieldValue::Scalar(value(entry))
+            } else {
+                FieldValue::Vector([
+                    value(&entry[..scalar_bytes]),
+                    value(&entry[scalar_bytes..2 * scalar_bytes]),
+                    value(&entry[2 * scalar_bytes..]),
+                ])
+            }
+        })
+        .collect();
+    Ok((FieldData::NonUniform(values), dimensions))
+}
+
 /// TOR-05-NdYX1ws: a missing `U` or `p` (`REQUIRED_FIELDS`), or any present field file that
 /// fails to parse (a truncated mid-write file), is `PostProcessingError::Incomplete` — never a
 /// panic, per the risk register's warning about reading solver output while it's still being
@@ -235,16 +333,17 @@ pub fn read_result_fields(time_dir: &Path) -> Result<ResultFields, PostProcessin
     for name in REQUIRED_FIELDS.iter().chain(OPTIONAL_FIELDS.iter()) {
         let path = time_dir.join(name);
         if !path.exists() {
+            if let Some(message) = foam_files::compressed_sibling(&path) {
+                return Err(PostProcessingError::Unsupported(message));
+            }
             if REQUIRED_FIELDS.contains(name) {
                 return Err(PostProcessingError::Incomplete);
             }
             continue;
         }
-        let text = std::fs::read_to_string(&path).map_err(|_| PostProcessingError::Incomplete)?;
-        result
-            .fields
-            .insert(name.to_string(), parse_field_file(&text)?);
-        let unit = parse_dimensions(&text)
+        let (data, dimensions) = read_field_file(&path)?;
+        result.fields.insert(name.to_string(), data);
+        let unit = dimensions
             .map(unit_label)
             .unwrap_or_else(|| UNITS_UNKNOWN.to_string());
         result.units.insert(name.to_string(), unit);
@@ -447,6 +546,165 @@ internalField   nonuniform List<vector>
         let fields = read_result_fields(&time_dir).unwrap();
         assert_eq!(fields.unit("p"), "Pa");
         assert_eq!(fields.unit("U"), UNITS_UNKNOWN);
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// A binary field file as OpenFOAM writes it: the header, the ascii `dimensions` and
+    /// `internalField` words, then the raw list; the `boundaryField` after it is not read.
+    fn binary_field(class: &str, arch: Option<&str>, internal: &[u8], dims: &str) -> Vec<u8> {
+        let arch = arch.map_or(String::new(), |a| format!("    arch        \"{a}\";\n"));
+        let mut out = format!(
+            "FoamFile\n{{\n    version     2.0;\n    format      binary;\n{arch}    class       \
+             {class};\n    object      x;\n}}\n\ndimensions      {dims};\n\ninternalField   "
+        )
+        .into_bytes();
+        out.extend(internal);
+        out.extend(b"\n\nboundaryField\n{\n    walls\n    {\n        type fixedValue;\n    }\n}\n");
+        out
+    }
+
+    /// Issue #153: binary `nonuniform` scalar and vector lists (OpenFOAM 11's header has no
+    /// `arch`), 32-bit scalars, big-endian, and a `uniform` value under a binary header read back
+    /// with their dimensions.
+    #[test]
+    fn test_issue_153_binary_field_files_read_in_every_layout() {
+        let dir = unique_dir("binary-fields");
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            read_field_file(&path)
+        };
+        let mut scalars = b"nonuniform List<scalar> \n3\n(".to_vec();
+        for v in [-142.3f64, 10.0, 5.5] {
+            scalars.extend(v.to_le_bytes());
+        }
+        scalars.extend(b")\n;");
+        let (data, dims) = read(
+            "p-of11",
+            &binary_field("volScalarField", None, &scalars, "[0 2 -2 0 0 0 0]"),
+        )
+        .unwrap();
+        assert_eq!(
+            data,
+            FieldData::NonUniform(vec![
+                FieldValue::Scalar(-142.3),
+                FieldValue::Scalar(10.0),
+                FieldValue::Scalar(5.5)
+            ])
+        );
+        assert_eq!(dims, Some([0.0, 2.0, -2.0, 0.0, 0.0, 0.0, 0.0]));
+
+        let mut vectors = b"nonuniform List<vector> \n2\n(".to_vec();
+        for v in [1.0f64, 2.0, 3.0, -4.0, 0.5, 6.0] {
+            vectors.extend(v.to_le_bytes());
+        }
+        vectors.extend(b")\n;");
+        let (data, _) = read(
+            "U-v2406",
+            &binary_field(
+                "volVectorField",
+                Some("LSB;label=32;scalar=64"),
+                &vectors,
+                "[0 1 -1 0 0 0 0]",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            data,
+            FieldData::NonUniform(vec![
+                FieldValue::Vector([1.0, 2.0, 3.0]),
+                FieldValue::Vector([-4.0, 0.5, 6.0])
+            ])
+        );
+
+        let mut single = b"nonuniform List<scalar> \n2\n(".to_vec();
+        for v in [0.25f32, -8.0] {
+            single.extend(v.to_be_bytes());
+        }
+        single.extend(b")\n;");
+        let (data, _) = read(
+            "p-msb-32",
+            &binary_field(
+                "volScalarField",
+                Some("MSB;label=32;scalar=32"),
+                &single,
+                "[0 2 -2 0 0 0 0]",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            data,
+            FieldData::NonUniform(vec![FieldValue::Scalar(0.25), FieldValue::Scalar(-8.0)])
+        );
+
+        let (data, _) = read(
+            "U-uniform",
+            &binary_field(
+                "volVectorField",
+                None,
+                b"uniform (1 0 0);",
+                "[0 1 -1 0 0 0 0]",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            data,
+            FieldData::Uniform(FieldValue::Vector([1.0, 0.0, 0.0]))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #153: what cannot be read is named, never guessed: a binary list of a type this
+    /// reader does not know, and a truncated binary list (a file still being written).
+    #[test]
+    fn test_issue_153_unreadable_binary_fields_are_named_or_incomplete() {
+        let dir = unique_dir("binary-fields-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("T");
+        let mut tensors = b"nonuniform List<symmTensor> \n1\n(".to_vec();
+        tensors.extend([0u8; 48]);
+        tensors.extend(b")\n;");
+        std::fs::write(
+            &path,
+            binary_field("volSymmTensorField", None, &tensors, "[0 0 0 0 0 0 0]"),
+        )
+        .unwrap();
+        match read_field_file(&path) {
+            Err(PostProcessingError::Unsupported(message)) => {
+                assert!(message.contains("List<symmTensor>"), "{message}");
+                assert!(message.contains("writeFormat ascii"), "{message}");
+            }
+            other => panic!("expected a named refusal, got {other:?}"),
+        }
+
+        let mut cut = b"nonuniform List<scalar> \n5\n(".to_vec();
+        cut.extend(1.0f64.to_le_bytes());
+        // Five values declared, one present, and the file ends there (still being written).
+        let full = binary_field("volScalarField", None, &cut, "[0 0 0 0 0 0 0]");
+        let cut_end = full.windows(cut.len()).position(|w| w == cut).unwrap() + cut.len();
+        std::fs::write(&path, &full[..cut_end]).unwrap();
+        assert_eq!(read_field_file(&path), Err(PostProcessingError::Incomplete));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #153: a result field that exists only as `p.gz` is refused with the named
+    /// compressed error, even for an optional field, never skipped as absent.
+    #[test]
+    fn test_issue_153_compressed_result_field_is_refused() {
+        let case_dir = unique_dir("gz-field");
+        let time_dir = case_dir.join("100");
+        std::fs::create_dir_all(&time_dir).unwrap();
+        std::fs::write(time_dir.join("p"), P_UNIFORM).unwrap();
+        std::fs::write(time_dir.join("U"), U_NONUNIFORM).unwrap();
+        std::fs::write(time_dir.join("k.gz"), [0x1f, 0x8b]).unwrap();
+        match read_result_fields(&time_dir) {
+            Err(PostProcessingError::Unsupported(message)) => {
+                assert!(message.contains("compressed (.gz)"), "{message}");
+                assert!(message.contains("writeCompression off"), "{message}");
+            }
+            other => panic!("expected the compressed refusal, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 }
