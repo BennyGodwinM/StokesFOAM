@@ -77,8 +77,34 @@ fn relative_l2(a: &[f64], b: &[f64]) -> f64 {
 #[test]
 #[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
 fn test_tor_04_3mogcal_real_headless_pitzdaily_on_both_versions() {
+    pitzdaily_on_both_versions(true);
+}
+
+/// Issue #94 — the same comparison, but the base case is the tutorial as it ships, with no
+/// `constant/polyMesh` (OpenFOAM 11's shared pitzDaily blockMeshDict copied to
+/// `system/blockMeshDict`, the one step its Allrun takes by `-dict`). The headless run meshes it
+/// with blockMesh and checkMesh (`mesh.log`, no snappyHexMesh) before solving, and the result
+/// matches the tutorial meshed and run by hand.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_94_real_headless_meshes_an_unmeshed_pitzdaily_on_both_versions() {
+    pitzdaily_on_both_versions(false);
+}
+
+/// `blockMesh -case <case>` with the installation's own environment.
+fn block_mesh(installation: &OpenFoamInstallation, case: &Path) {
+    let case_wsl = wsl2_bridge::windows_to_wsl_path(case).unwrap();
+    let out = wsl_script(
+        r#"env_file="$1"; case="$2"; set --; . "$env_file" >/dev/null 2>&1 && blockMesh -case "$case" > "$case/log.blockMesh" 2>&1"#,
+        &[&installation.bashrc(), &case_wsl],
+    );
+    assert!(out.status.success(), "blockMesh by hand: {out:?}");
+}
+
+fn pitzdaily_on_both_versions(meshed_by_hand: bool) {
     let root = std::env::temp_dir().join(format!(
-        "stokesfoam-real-headless-pitzdaily-{}",
+        "stokesfoam-real-headless-pitzdaily-{}-{}",
+        if meshed_by_hand { "meshed" } else { "unmeshed" },
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -106,15 +132,26 @@ fn test_tor_04_3mogcal_real_headless_pitzdaily_on_both_versions() {
         // The tutorial, meshed with its own blockMesh step (as its Allrun does).
         let base_wsl = wsl2_bridge::windows_to_wsl_path(&base).unwrap();
         let bashrc = installation.bashrc();
-        let setup = wsl_script(
-            r#"env_file="$1"; tut="$2"; case="$3"; dict="$4"; set --; . "$env_file" >/dev/null 2>&1 && cp -r "$FOAM_TUTORIALS/$tut" "$case" && if [ -n "$dict" ]; then blockMesh -case "$case" -dict "$FOAM_TUTORIALS/$dict"; else blockMesh -case "$case"; fi > "$case/log.blockMesh" 2>&1"#,
-            &[&bashrc, tutorial, &base_wsl, block_mesh_dict],
-        );
+        let setup = if meshed_by_hand {
+            wsl_script(
+                r#"env_file="$1"; tut="$2"; case="$3"; dict="$4"; set --; . "$env_file" >/dev/null 2>&1 && cp -r "$FOAM_TUTORIALS/$tut" "$case" && if [ -n "$dict" ]; then blockMesh -case "$case" -dict "$FOAM_TUTORIALS/$dict"; else blockMesh -case "$case"; fi > "$case/log.blockMesh" 2>&1"#,
+                &[&bashrc, tutorial, &base_wsl, block_mesh_dict],
+            )
+        } else {
+            // Issue #94: the tutorial as it ships — no constant/polyMesh.
+            wsl_script(
+                r#"env_file="$1"; tut="$2"; case="$3"; dict="$4"; set --; . "$env_file" >/dev/null 2>&1 && cp -r "$FOAM_TUTORIALS/$tut" "$case" && if [ -n "$dict" ]; then cp "$FOAM_TUTORIALS/$dict" "$case/system/blockMeshDict"; fi && test ! -e "$case/constant/polyMesh""#,
+                &[&bashrc, tutorial, &base_wsl, block_mesh_dict],
+            )
+        };
         assert!(setup.status.success(), "{label}: {setup:?}");
 
         // The same tutorial, run by hand with this version's own solver.
         let hand = dir.join("hand");
         copy_dir(&base, &hand);
+        if !meshed_by_hand {
+            block_mesh(&installation, &hand);
+        }
         let hand_wsl = wsl2_bridge::windows_to_wsl_path(&hand).unwrap();
         let solver = installation.version.solver_command();
         let mut argv = vec![bashrc.clone(), solver.program.to_string()];
@@ -171,6 +208,26 @@ fn test_tor_04_3mogcal_real_headless_pitzdaily_on_both_versions() {
             "{label}: the solver log ends with End"
         );
         assert!(log.contains(solver.program), "{label}");
+        let mesh_log = variant.join("mesh.log");
+        if meshed_by_hand {
+            assert!(
+                !mesh_log.exists(),
+                "{label}: a meshed case is not re-meshed"
+            );
+        } else {
+            // Issue #94: meshed by blockMesh, checked by checkMesh, no snappyHexMesh.
+            let text = std::fs::read_to_string(&mesh_log).expect("mesh.log");
+            let stages: Vec<&str> = text.lines().filter(|l| l.starts_with("=== ")).collect();
+            assert_eq!(
+                stages,
+                ["=== blockMesh ===", "=== checkMesh ==="],
+                "{label}"
+            );
+            assert!(text.contains("Mesh OK."), "{label}: {text}");
+            assert!(variant.join("constant/polyMesh/faces").is_file(), "{label}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("snappyHexMesh"), "{label}: {stderr}");
+        }
 
         let (app_time, app_p, app_u) = latest_p_u(&variant);
         let (hand_time, hand_p, hand_u) = latest_p_u(&hand);

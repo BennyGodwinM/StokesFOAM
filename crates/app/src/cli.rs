@@ -28,7 +28,9 @@ pub enum Command {
     /// Run one or more cases with no GUI (automation mode). TOR-04-QSCqMYm / TOR-04-UKZ58Gn /
     /// TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn.
     ///
-    /// A case the app wrote that has no mesh yet is meshed before its solver runs. Meshing
+    /// A case that has no mesh yet but has a system/blockMeshDict is meshed before its solver
+    /// runs: with snappyHexMesh when it also has a system/snappyHexMeshDict (a case the app
+    /// wrote), otherwise with blockMesh alone. The mesh must pass checkMesh. Meshing
     /// replaces the case's mesh: it deletes the case's `constant/polyMesh` folder and every
     /// `processor<N>` folder, including the results of a parallel run that were never
     /// reconstructed.
@@ -453,11 +455,13 @@ fn stub_sweep(
     None
 }
 
-/// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-bUeOlDv: before a headless case's solver, an
-/// app-written case that has no mesh yet (`system/blockMeshDict` and
-/// `system/snappyHexMeshDict`, no `constant/polyMesh/faces`) is meshed by the same mesher the
-/// Mesh Workspace uses (`meshing::runner::run_mesh_sequence`, on the same default core count,
-/// in the resolved installation), its whole log written to `<case>/mesh.log`. The mesh must then pass the same
+/// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-bUeOlDv: before a headless case's solver, a case
+/// that has no mesh yet (no `constant/polyMesh/faces`) but has a `system/blockMeshDict` is
+/// meshed in the resolved installation, its whole log written to `<case>/mesh.log`: with a
+/// `system/snappyHexMeshDict` (an app-written case) by the same mesher the Mesh Workspace uses
+/// (`meshing::runner::run_mesh_sequence`, on the same default core count); without one (a
+/// blockMesh-only case such as pitzDaily, issue #94) by blockMesh then checkMesh
+/// (`run_block_mesh_sequence`). A case with no blockMeshDict is left as it is. The mesh must then pass the same
 /// quality gate the GUI applies (`MeshRunOutcome::passes_quality_gate`), or the case fails —
 /// naming the failing stage or check — and its solver never starts.
 ///
@@ -471,26 +475,27 @@ pub fn headless_mesh(
 ) -> Result<Option<std::path::PathBuf>, String> {
     let has_mesh = case_dir.join("constant/polyMesh/faces").is_file()
         || case_dir.join("constant/polyMesh/faces.gz").is_file();
-    let app_written = case_dir.join("system/blockMeshDict").is_file()
-        && case_dir.join("system/snappyHexMeshDict").is_file();
-    if has_mesh || !app_written {
+    let has_block_mesh_dict = case_dir.join("system/blockMeshDict").is_file();
+    let has_snappy_dict = case_dir.join("system/snappyHexMeshDict").is_file();
+    if has_mesh || !has_block_mesh_dict {
         return Ok(None);
     }
-    // The same default core count the Mesh Workspace starts from (physical cores − 1,
-    // TOR-02-beIdTso); a machine that cannot report its cores fails the case, never a guess.
-    let cores = wsl2_bridge::detected_default_core_count().map_err(|e| {
-        format!(
-            "the meshing core count could not be determined ({e}); mesh the case in the app, \
-             then run again"
-        )
-    })?;
-    let mut outcome = meshing::runner::run_mesh_sequence(
-        backend,
-        installation,
-        case_dir,
-        cores,
-        &std::sync::atomic::AtomicBool::new(false),
-    );
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let mut outcome = if has_snappy_dict {
+        // The same default core count the Mesh Workspace starts from (physical cores − 1,
+        // TOR-02-beIdTso); a machine that cannot report its cores fails the case, never a guess.
+        let cores = wsl2_bridge::detected_default_core_count().map_err(|e| {
+            format!(
+                "the meshing core count could not be determined ({e}); mesh the case in the \
+                 app, then run again"
+            )
+        })?;
+        meshing::runner::run_mesh_sequence(backend, installation, case_dir, cores, &cancelled)
+    } else {
+        // Issue #94: a blockMesh-only case (the pitzDaily tutorial) — blockMesh, then the
+        // same checkMesh quality gate.
+        meshing::runner::run_block_mesh_sequence(backend, installation, case_dir, &cancelled)
+    };
     // TOR-02-EioUsOx / TOR-02-JUj2d4X: the same "Named patches" check the Mesh Workspace adds —
     // every patch the case's geometry names must end up with faces in the mesh.
     if outcome.stage_failed.is_none() && !outcome.cancelled && !outcome.checks.is_empty() {
@@ -867,6 +872,50 @@ mod tests {
         assert_eq!(programs.last(), Some(&"checkMesh"));
         let text = std::fs::read_to_string(dir.join("mesh.log")).unwrap();
         assert!(text.contains("=== checkMesh ==="), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #94: an unmeshed case with a blockMeshDict and no snappyHexMeshDict (the pitzDaily
+    /// tutorial with no `constant/polyMesh`) is meshed with blockMesh and must pass the same
+    /// quality gate before its solver runs; snappyHexMesh never starts.
+    #[test]
+    fn test_tor_04_mvwryn1_block_mesh_only_case_is_meshed_before_solving() {
+        use stub_backend::fixtures;
+        let dir = unmeshed_case("block-only");
+        std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
+        std::fs::remove_dir_all(dir.join("constant/triSurface")).unwrap();
+        let mut backend = stub_backend::StubBackend::new()
+            .with_exit_code(0)
+            .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
+            .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
+        let log = headless_mesh(&dir, &v11(), &mut backend).expect("meshed and passes the gate");
+        assert_eq!(log, Some(dir.join("mesh.log")));
+        let programs: Vec<&str> = backend
+            .programs_started
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        assert_eq!(programs, ["blockMesh", "checkMesh"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A failed gate still refuses the solve.
+        let dir = unmeshed_case("block-only-fails");
+        std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
+        let mut backend = failing_checkmesh();
+        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        assert!(
+            why.starts_with("the mesh failed the quality check '"),
+            "{why}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A case with neither dictionary is left alone (nothing to mesh it with).
+        let dir = unmeshed_case("no-dicts");
+        std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
+        std::fs::remove_file(dir.join("system/blockMeshDict")).unwrap();
+        let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
+        assert_eq!(headless_mesh(&dir, &v11(), &mut backend), Ok(None));
+        assert!(backend.programs_started.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

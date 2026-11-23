@@ -279,13 +279,46 @@ pub fn run_mesh_sequence_with_progress(
     cancelled: &AtomicBool,
     on_stage: &dyn Fn(MeshStage),
 ) -> MeshRunOutcome {
+    run_sequence(
+        backend,
+        installation,
+        case_dir,
+        num_cores,
+        false,
+        cancelled,
+        on_stage,
+    )
+}
+
+/// Issue #94: meshes a blockMesh-only case (a `system/blockMeshDict` and no
+/// `system/snappyHexMeshDict`, such as the pitzDaily tutorial): `blockMesh`, then
+/// `checkMesh -allGeometry` — the same quality report the full sequence ends with. Nothing is
+/// decomposed, snapped or reconstructed.
+pub fn run_block_mesh_sequence(
+    backend: &mut (impl Backend + ?Sized),
+    installation: &OpenFoamInstallation,
+    case_dir: &Path,
+    cancelled: &AtomicBool,
+) -> MeshRunOutcome {
+    run_sequence(backend, installation, case_dir, 1, true, cancelled, &|_| {})
+}
+
+fn run_sequence(
+    backend: &mut (impl Backend + ?Sized),
+    installation: &OpenFoamInstallation,
+    case_dir: &Path,
+    num_cores: u32,
+    block_mesh_only: bool,
+    cancelled: &AtomicBool,
+    on_stage: &dyn Fn(MeshStage),
+) -> MeshRunOutcome {
     let distribution = installation.distribution.as_str();
     let num_cores = num_cores.max(1);
     // Issue #80: one core meshes serially. Real v2406 aborts `mpirun -np 1 snappyHexMesh
     // -parallel` in `UPstream::init`, so a core count of 1 skips decomposeParDict,
     // decomposePar, mpirun, `-parallel` and the reconstruct: snappyHexMesh writes the mesh at
-    // the case root itself.
-    let serial = num_cores == 1;
+    // the case root itself. A blockMesh-only run decomposes nothing either.
+    let serial = num_cores == 1 || block_mesh_only;
     let case_dir_arg = match wsl2_bridge::windows_to_wsl_path(case_dir) {
         Ok(path) => path,
         Err(e) => {
@@ -329,7 +362,9 @@ pub fn run_mesh_sequence_with_progress(
     let mut log_text = String::new();
     let mut checks = Vec::new();
 
-    let stages: &[MeshStage] = if serial {
+    let stages: &[MeshStage] = if block_mesh_only {
+        &[MeshStage::BlockMesh, MeshStage::CheckMesh]
+    } else if serial {
         &[
             MeshStage::BlockMesh,
             MeshStage::SnappyHexMesh,
@@ -551,6 +586,33 @@ mod tests {
         let outcome = run_mesh_sequence(&mut backend, &v2406(), &dir, 1, &AtomicBool::new(false));
         assert_eq!(outcome.stage_failed, None);
         assert!(!outcome.cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #94: a blockMesh-only case (a blockMeshDict, no snappyHexMeshDict — the pitzDaily
+    /// tutorial) is meshed by blockMesh, then checked by `checkMesh -allGeometry`: no
+    /// decomposeParDict, decomposePar, snappyHexMesh or reconstruct.
+    #[test]
+    fn test_block_mesh_sequence_runs_block_mesh_then_check_mesh_only() {
+        let dir = unique_case_dir("block-only");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        let mut backend = StubBackend::new().with_exit_code(0);
+        let outcome =
+            run_block_mesh_sequence(&mut backend, &v2406(), &dir, &AtomicBool::new(false));
+        assert_eq!(outcome.stage_failed, None);
+        let programs: Vec<&str> = backend
+            .programs_started
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        assert_eq!(programs, ["blockMesh", "checkMesh"]);
+        assert_eq!(backend.programs_started[1].1[0], "-allGeometry");
+        assert!(!dir.join("system/decomposeParDict").exists());
+        assert!(
+            !outcome.log_text.contains("snappyHexMesh"),
+            "{}",
+            outcome.log_text
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
