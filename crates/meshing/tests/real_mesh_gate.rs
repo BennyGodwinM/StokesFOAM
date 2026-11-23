@@ -146,7 +146,11 @@ fn assert_good_mesh_passes(
         .iter()
         .find(|c| c.name == "Concave cells")
         .unwrap();
-    assert_eq!(concave.advisory, Some(true), "{version} {what}: {concave:?}");
+    assert_eq!(
+        concave.advisory,
+        Some(true),
+        "{version} {what}: {concave:?}"
+    );
     let mut bridge = Wsl2Bridge::for_installation(installation);
     let (code, plain) = run(&mut bridge, "checkMesh", &["-case", &wsl_path(dir)]);
     std::fs::write(dir.join("log.checkMesh.plain"), &plain).unwrap();
