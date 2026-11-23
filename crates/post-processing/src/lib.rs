@@ -2,6 +2,7 @@ pub mod case_loader;
 pub mod cut_plane;
 pub mod derived_fields;
 pub mod field_reader;
+pub mod foam_files;
 pub mod forces_reader;
 pub mod poly_mesh;
 pub mod reconstruct_marker;
@@ -13,4 +14,7 @@ pub enum PostProcessingError {
     /// file inside it failed to parse (OpenFOAM still mid-write) — never a crash.
     Incomplete,
     Io(String),
+    /// Issue #153: a file this reader will not guess at (a compressed `.gz` file, a layout it does
+    /// not know). The message names the file and what to do.
+    Unsupported(String),
 }

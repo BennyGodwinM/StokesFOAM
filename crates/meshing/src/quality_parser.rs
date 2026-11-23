@@ -430,72 +430,9 @@ pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityPa
     Ok(found)
 }
 
-/// Reads an OpenFOAM ascii label list (a `cellSet`/`faceSet`, `owner`, or `neighbour` file):
-/// the FoamFile header and `//`/`/* */` comments are skipped, then either the multi-line
-/// `N\n(\n a\n b\n)` layout or the one-line `N(a b)` layout OpenFOAM uses for short lists is
-/// read. Errors (rather than guessing) when the count does not match the entries.
-pub fn parse_label_list(text: &str) -> Result<Vec<usize>, String> {
-    let without_block_comments = {
-        let mut out = String::new();
-        let mut rest = text;
-        while let Some(i) = rest.find("/*") {
-            out.push_str(&rest[..i]);
-            match rest[i..].find("*/") {
-                Some(j) => rest = &rest[i + j + 2..],
-                None => {
-                    rest = "";
-                    break;
-                }
-            }
-        }
-        out.push_str(rest);
-        out
-    };
-    let cleaned: String = without_block_comments
-        .lines()
-        .map(|l| l.find("//").map(|i| &l[..i]).unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Skip the FoamFile { ... } header dictionary.
-    let body = match cleaned.find("FoamFile") {
-        Some(i) => {
-            let after = &cleaned[i..];
-            let close = after
-                .find('}')
-                .ok_or_else(|| "the FoamFile header is not closed".to_string())?;
-            &after[close + 1..]
-        }
-        None => cleaned.as_str(),
-    };
-    let body = body.trim_start();
-    let count_end = body
-        .find(|c: char| !c.is_ascii_digit())
-        .ok_or_else(|| "the list has no '(' after its count".to_string())?;
-    let count: usize = body[..count_end]
-        .parse()
-        .map_err(|_| "the list does not start with an entry count".to_string())?;
-    let after_count = body[count_end..].trim_start();
-    let inner = after_count
-        .strip_prefix('(')
-        .ok_or_else(|| "the list has no '(' after its count".to_string())?;
-    let close = inner
-        .find(')')
-        .ok_or_else(|| "the list is not closed with ')' (file still being written?)".to_string())?;
-    let values: Vec<usize> = inner[..close]
-        .split_whitespace()
-        .map(|t| {
-            t.parse::<usize>()
-                .map_err(|_| format!("'{t}' is not a cell/face index"))
-        })
-        .collect::<Result<_, _>>()?;
-    if values.len() != count {
-        return Err(format!(
-            "the list declares {count} entries but holds {}",
-            values.len()
-        ));
-    }
-    Ok(values)
-}
+/// Reads an OpenFOAM ascii label list (see `post_processing::foam_files::parse_label_list`, where
+/// it lives so Post-Processing reads the same layouts).
+pub use post_processing::foam_files::parse_label_list;
 
 #[cfg(test)]
 mod tests {

@@ -4,6 +4,8 @@
 //! against a real mesh this session — the same disclaimer `meshing::quality_parser` carries for
 //! `checkMesh` output; real-mesh confirmation is the nightly/weekly validation gate's job.
 
+use crate::field_reader::classify;
+use crate::foam_files;
 use crate::PostProcessingError;
 use std::path::Path;
 
@@ -435,10 +437,11 @@ fn validate_boundary_consistency(
 
 pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> {
     let dir = case_dir.join("constant").join("polyMesh");
-    let points = parse_points(&read(&dir.join("points"))?)?;
-    let faces = parse_faces(&read(&dir.join("faces"))?)?;
-    let owner = parse_owner_or_neighbour(&read(&dir.join("owner"))?)?;
-    let neighbour = parse_owner_or_neighbour(&read(&dir.join("neighbour"))?)?;
+    // Issue #153: the format-aware readers (ascii and binary), shared with the meshing crate.
+    let points = foam_files::read_points(&dir.join("points")).map_err(classify)?;
+    let faces = foam_files::read_faces(&dir.join("faces")).map_err(classify)?;
+    let owner = foam_files::read_labels(&dir.join("owner")).map_err(classify)?;
+    let neighbour = foam_files::read_labels(&dir.join("neighbour")).map_err(classify)?;
     validate_mesh_consistency(&points, &faces, &owner, &neighbour)?;
 
     let cell_centers = compute_cell_centers(&points, &faces, &owner, &neighbour);
@@ -806,16 +809,22 @@ FoamFile
         let case_dir = unique_mesh_dir("malformed-owner");
         let dir = case_dir.join("constant").join("polyMesh");
         std::fs::create_dir_all(&dir).unwrap();
+        // Every real OpenFOAM mesh file starts with a `FoamFile` header.
+        let header = "FoamFile\n{\n    format ascii;\n    class dictionary;\n    object x;\n}\n";
         std::fs::write(
             dir.join("points"),
-            "4\n(\n(0 0 0)\n(1 0 0)\n(1 1 0)\n(0 1 0)\n)\n",
+            format!("{header}4\n(\n(0 0 0)\n(1 0 0)\n(1 1 0)\n(0 1 0)\n)\n"),
         )
         .unwrap();
         // 2 faces, but `owner` (parses cleanly — its own count matches its own body) has only
         // 1 entry — a case still being written, not a truncated-list parse failure.
-        std::fs::write(dir.join("faces"), "2\n(\n4(0 1 2 3)\n4(0 1 2 3)\n)\n").unwrap();
-        std::fs::write(dir.join("owner"), "1\n(\n0\n)\n").unwrap();
-        std::fs::write(dir.join("neighbour"), "0\n(\n)\n").unwrap();
+        std::fs::write(
+            dir.join("faces"),
+            format!("{header}2\n(\n4(0 1 2 3)\n4(0 1 2 3)\n)\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("owner"), format!("{header}1\n(\n0\n)\n")).unwrap();
+        std::fs::write(dir.join("neighbour"), format!("{header}0\n(\n)\n")).unwrap();
 
         let result = load_poly_mesh(&case_dir);
         assert_eq!(result, Err(PostProcessingError::Incomplete));
