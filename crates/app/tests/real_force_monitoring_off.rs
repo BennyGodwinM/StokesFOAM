@@ -1,15 +1,16 @@
 //! Issue #97 against the real solvers (WSL2 "Ubuntu", OpenFOAM v2406 and OpenFOAM 11 —
 //! docs/implementation-plan.md §7.1). Each version's own steady pitzDaily tutorial is cloned and
 //! meshed with `blockMesh`; its `controlDict` is replaced by the one the app's mesher writes plus a
-//! hand-added `writePrecision 6; // field output digits`. Then, through StokesFOAM's own
+//! hand-added `prec 6;` and `writePrecision $prec;` with a two-line `/* … */` comment. Then, through StokesFOAM's own
 //! `case_writer::dict_writer::write_case` and the real `RunSession`:
 //!
 //! 1. Monitoring on, Wall patches `upperWall` and `lowerWall`: the solver runs with the raised,
-//!    marked `writePrecision` line (its trailing comment kept) and writes both patches' forces.
+//!    marked `writePrecision` line (`foamDictionary` reads 12; the open comment still closes) and
+//!    writes both patches' forces.
 //! 2. The mesh's `lowerWall` patch is renamed `bottomWall` (the patch leaves the mesh) and the
 //!    case is written with monitoring off: the `lowerWall_forces` entry StokesFOAM wrote is
 //!    removed with the others, the solver runs, OpenFOAM's own `foamDictionary` reads
-//!    `writePrecision` back as 6, the user's comment is still on that line, and Post-Processing
+//!    `writePrecision` back as `$prec` = 6, the user's comment is intact, and Post-Processing
 //!    reports monitoring off.
 //!
 //! Run with
@@ -22,7 +23,32 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wsl2_bridge::{Backend, OpenFoamInstallation, OpenFoamVersion, Wsl2Bridge};
 
-const USER_LINE: &str = "writePrecision 6; // field output digits";
+/// The user's own precision entries: a macro value (not an integer) and a `/* … */` comment
+/// spanning two lines (PR #105 review).
+const USER_LINE: &str =
+    "prec            6;\nwritePrecision $prec; /* field output digits,\n   set above */";
+
+/// `writePrecision` as OpenFOAM's own `foamDictionary` reads it, macros expanded.
+fn openfoam_write_precision(installation: &OpenFoamInstallation, wsl_case: &str) -> String {
+    let label = installation.version.label();
+    let (code, value) = run(
+        installation,
+        "foamDictionary",
+        &[
+            "-expand".to_string(),
+            format!("{wsl_case}/system/controlDict"),
+        ],
+    );
+    assert_eq!(code, 0, "{label}: foamDictionary failed\n{value}");
+    // `-expand` prints the whole dictionary as OpenFOAM parsed it (comments gone, macros
+    // expanded); the top-level entry is the unindented `writePrecision` line.
+    value
+        .lines()
+        .find_map(|l| l.strip_prefix("writePrecision"))
+        .and_then(|rest| rest.trim().strip_suffix(';'))
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| panic!("{label}: no top-level writePrecision\n{value}"))
+}
 
 fn case_dir(label: &str) -> PathBuf {
     let dir =
@@ -184,8 +210,17 @@ fn real_issue_97_monitoring_off_after_a_patch_left_the_mesh_on_both_versions() {
             .lines()
             .find(|l| l.starts_with("writePrecision"))
             .expect("a writePrecision line");
-        assert!(raised.starts_with("writePrecision  12;"), "{raised}");
-        assert!(raised.ends_with("// field output digits"), "{raised}");
+        assert!(
+            raised.starts_with("writePrecision  12; /* field output digits,"),
+            "{raised}"
+        );
+        assert!(on.contains("\n   set above */\n"), "{on}");
+        // OpenFOAM reads the raised value: the user's open comment still closes on its line.
+        assert_eq!(
+            openfoam_write_precision(&installation, &wsl_case),
+            "12",
+            "{label}\n{on}"
+        );
         let on_log = solve(&installation, &case, "monitoring on");
         assert!(
             case.join("postProcessing/lowerWall_forces").is_dir(),
@@ -239,8 +274,8 @@ fn real_issue_97_monitoring_off_after_a_patch_left_the_mesh_on_both_versions() {
             "{label}: no marker left\n{off}"
         );
         assert!(
-            off.contains("writePrecision  6; // field output digits\n"),
-            "{label}: restored with the comment\n{off}"
+            off.contains("writePrecision  $prec; /* field output digits,\n   set above */\n"),
+            "{label}: the user's macro value and comment restored\n{off}"
         );
         let off_log = solve(&installation, &case, "monitoring off");
         assert!(
@@ -250,21 +285,10 @@ fn real_issue_97_monitoring_off_after_a_patch_left_the_mesh_on_both_versions() {
                 .exists(),
             "{label}: no forces output with monitoring off"
         );
-        let (code, value) = run(
-            &installation,
-            "foamDictionary",
-            &[
-                "-entry".to_string(),
-                "writePrecision".to_string(),
-                "-value".to_string(),
-                format!("{wsl_case}/system/controlDict"),
-            ],
-        );
-        assert_eq!(code, 0, "{label}: foamDictionary failed\n{value}");
         assert_eq!(
-            value.lines().map(str::trim).rfind(|l| !l.is_empty()),
-            Some("6"),
-            "{label}: OpenFOAM reads writePrecision 6\n{value}"
+            openfoam_write_precision(&installation, &wsl_case),
+            "6",
+            "{label}: OpenFOAM reads writePrecision $prec = 6\n{off}"
         );
         let state = post_processing::forces_reader::read_force_breakdown(
             &case,
