@@ -343,7 +343,9 @@ impl MeshWorkspace {
 
         // Epic hjPfSiw (TOR-02-EOJS2ka): shells whose estimated cell count is above the case's
         // limit are refused here, before any file is written or process started.
-        if let Some(message) = self.resolution.cell_limit_problem(&settings) {
+        // `write_case` repeats this check for every other route; here it shows the banner.
+        if let Err(message) = meshing::case_writer::check_shell_cell_limit(mesh, domain, &settings)
+        {
             let (problem, fix) = message
                 .split_once(" Use fewer")
                 .map_or((message.clone(), String::new()), |(p, rest)| {

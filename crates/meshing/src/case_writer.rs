@@ -388,6 +388,38 @@ pub fn domain_bounds(mesh: &TriangleMesh, domain: &DomainBox) -> ([f64; 3], [f64
     )
 }
 
+/// TOR-02-EOJS2ka: the cell-limit refusal for the refinement shells of `settings` on `mesh` in
+/// `domain`, or `Ok` with shells off or within the limit. `write_case` runs it on every route (the
+/// Mesh Workspace, a headless or scripted mesh), before any file is written; the Mesh Workspace
+/// also runs it first to show its banner. A shell setting without a base cell size is an error,
+/// never a skipped check.
+pub fn check_shell_cell_limit(
+    mesh: &TriangleMesh,
+    domain: &DomainBox,
+    settings: &MeshSettings,
+) -> Result<(), String> {
+    if settings.shells.is_none() {
+        return Ok(());
+    }
+    let base = settings
+        .base_cell_size
+        .ok_or_else(|| BASE_CELL_SIZE_PROBLEM.to_string())?;
+    let bbox = mesh.bounding_box();
+    let (domain_min, domain_max) = domain_bounds(mesh, domain);
+    let estimate = crate::refinement_shells::estimate_cells(
+        bbox.min.map(f64::from),
+        bbox.max.map(f64::from),
+        domain_min,
+        domain_max,
+        base,
+        &crate::refinement_shells::distance_levels(settings),
+    );
+    match crate::refinement_shells::cell_limit_problem(estimate) {
+        Some(problem) => Err(problem),
+        None => Ok(()),
+    }
+}
+
 /// TOR-02-92ZLqEt: the background cell count along each axis — the domain length divided by
 /// the base cell size, rounded up — and the achieved cell size (length ÷ count), so no
 /// background cell edge is longer than `base`. `Err` names an unusable base size or domain.
@@ -593,6 +625,9 @@ pub fn write_case(
     }
     settings
         .validate()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // Epic hjPfSiw review: the cell-limit refusal holds on every route that writes a case.
+    check_shell_cell_limit(mesh, domain, settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     if patches.patches.iter().any(|p| p.name == UNNAMED_REGION) {
         return Err(std::io::Error::new(
@@ -1924,6 +1959,57 @@ mod tests {
         settings.surface_levels[0].max = 4;
         settings.surface_levels[0].min = 4;
         assert!(settings.validate().unwrap_err().contains("Shell count 5"));
+    }
+
+    /// Epic hjPfSiw review (TOR-02-EOJS2ka): the cell-limit refusal is in `write_case`, so a
+    /// headless or scripted route that skips the Mesh Workspace is refused too, with nothing
+    /// written.
+    #[test]
+    fn test_tor_02_eojs2ka_write_case_refuses_shells_over_the_cell_limit() {
+        let mut settings = wing_settings(250.0, 5, 5);
+        settings.shells = Some(crate::refinement_shells::ShellSettings {
+            inner_distance: 3000.0,
+            growth_ratio: 2.0,
+            count: 5,
+        });
+        let (mesh, patches, domain) = wing_box();
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-eojs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = write_case(
+            &dir,
+            &mesh,
+            LengthUnit::Millimetre,
+            &domain,
+            &[],
+            &patches,
+            [-5000.0, 50.0, 100.0],
+            &settings,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.starts_with("Cannot mesh: the refinement shells would make about "),
+            "{text}"
+        );
+        assert!(text.contains("limit of 50000000 cells"), "{text}");
+        assert!(!dir.join("system").exists(), "nothing written");
+
+        // Shells with no base cell size are an error, never a skipped check.
+        settings.base_cell_size = None;
+        assert!(check_shell_cell_limit(&mesh, &domain, &settings).is_err());
+        // Shells off, or within the limit, pass.
+        settings.base_cell_size = Some(250.0);
+        settings.shells = None;
+        assert!(check_shell_cell_limit(&mesh, &domain, &settings).is_ok());
+        settings.shells = Some(crate::refinement_shells::ShellSettings {
+            inner_distance: 100.0,
+            growth_ratio: 5.0,
+            count: 3,
+        });
+        assert!(check_shell_cell_limit(&mesh, &domain, &settings).is_ok());
     }
 
     /// Issue #55 — no silent defaults: a surface region with no levels is refused.

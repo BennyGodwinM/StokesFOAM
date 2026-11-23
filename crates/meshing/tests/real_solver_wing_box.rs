@@ -922,3 +922,64 @@ fn real_tor_02_xkybvaw_shells_set_the_cell_levels_at_0_1_0_5_and_1_0_chord() {
         println!("{version}: castellated mesh {n_cells} cells");
     }
 }
+
+/// Epic hjPfSiw review: a shell count equal to the Max level makes the outermost shell level 0,
+/// so the dict carries a `(d 0)` entry. Both versions must accept it: Max level 3, shells of
+/// 100 mm / ratio 5 / 3 shells give `(0.1 2) (0.5 1) (2.5 0)` merged with the automatic block, and
+/// snappyHexMesh castellates (no error) with cells at the set levels ± 1.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_tor_02_ubv5rqx_a_level_0_outer_shell_is_accepted_by_both_versions() {
+    let mut settings = wing_settings(250.0, 3, 3);
+    settings.shells = Some(meshing::refinement_shells::ShellSettings {
+        inner_distance: 100.0,
+        growth_ratio: 5.0,
+        count: 3,
+    });
+    for (version, installation) in installations() {
+        let dir = scratch(version, "level0-shell");
+        write(&dir, &settings, &[]);
+        let snappy = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
+        let regions = snappy.split("refinementRegions").nth(1).unwrap();
+        assert!(regions.contains("(2.5 0)"), "{version}: {regions}");
+        println!(
+            "{version}: levels entry: {}",
+            regions
+                .lines()
+                .find(|l| l.contains("levels"))
+                .unwrap()
+                .trim()
+        );
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        castellate(&mut bridge, &dir);
+        let topology = PolyTopology::load(&dir).unwrap();
+        let n_cells = topology.n_cells();
+        let levels = cell_levels(&dir, n_cells);
+        let bounds = cell_bounds(&topology, n_cells);
+        for (lo, hi, want, chord) in [
+            (90.0, 110.0, 2u32, "0.1"),
+            (450.0, 550.0, 1, "0.5"),
+            (900.0, 1100.0, 0, "1.0"),
+        ] {
+            let mut histogram = std::collections::BTreeMap::new();
+            for c in 0..n_cells {
+                let centre = [0, 1, 2].map(|a| (bounds[c].0[a] + bounds[c].1[a]) / 2.0);
+                let d = distance_to_wing_box(centre);
+                if (lo..=hi).contains(&d) {
+                    *histogram.entry(levels[c]).or_insert(0usize) += 1;
+                    assert!(
+                        levels[c].abs_diff(want) <= 1,
+                        "{version}: cell {c} at {d:.1} mm ({chord} chord) has level {}, want {want} ± 1",
+                        levels[c]
+                    );
+                }
+            }
+            assert!(
+                !histogram.is_empty(),
+                "{version}: no cells at {chord} chord"
+            );
+            println!("{version}: {chord} chord: levels {histogram:?}, want {want} ± 1");
+        }
+        println!("{version}: castellated mesh {n_cells} cells, level 0 shell accepted");
+    }
+}

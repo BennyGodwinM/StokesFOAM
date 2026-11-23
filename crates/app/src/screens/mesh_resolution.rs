@@ -832,23 +832,6 @@ impl ResolutionPanel {
             .collect()
     }
 
-    /// TOR-02-EOJS2ka: the refusal for shells whose estimated cell count is above the case's
-    /// limit, for the settings about to be written. `None` with shells off or within the limit.
-    pub fn cell_limit_problem(&self, settings: &MeshSettings) -> Option<String> {
-        settings.shells?;
-        let context = self.context.as_ref()?;
-        let base = settings.base_cell_size?;
-        let estimate = meshing::refinement_shells::estimate_cells(
-            context.body_min,
-            context.body_max,
-            context.domain_min,
-            context.domain_max,
-            base,
-            &meshing::refinement_shells::distance_levels(settings),
-        );
-        meshing::refinement_shells::cell_limit_problem(estimate)
-    }
-
     /// The near-surface refinement the current fields would add (empty while they do not
     /// parse, or when no surface asks for a level above 0).
     pub fn near_surface_refinement(&self) -> Vec<(f64, u32)> {
