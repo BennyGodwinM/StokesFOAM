@@ -1,7 +1,7 @@
 # StokesFOAM — Design Decision Notes
 
 > **Note:** Refreshed 2026-11-22 after Epics 5VCJdAl (Settings > OpenFOAM installation choice) and
-> KkBQccl (user-set force and moment references) completed. Decisions 96–102 record 5VCJdAl and 103–110
+> KkBQccl (user-set force and moment references) merged (5VCJdAl Complete; KkBQccl Implemented, wrapup pending). Decisions 96–102 record 5VCJdAl and 103–110
 > record KkBQccl. Decisions 55, 56, 72, 79, and 93 and the Known Issues were corrected to the as-built
 > state, and the moment-centre, `Ubuntu`-hardcoding, and coefficient-layout Known Issues were resolved.
 > Earlier refresh: Epic KbcEj8T (Numerical Trust) completed, on top of Epics

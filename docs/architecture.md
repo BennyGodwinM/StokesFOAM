@@ -1,7 +1,7 @@
 # StokesFOAM — Architecture Document
 
 > **Note:** Refreshed 2026-11-22 after Epic 5VCJdAl (Settings > OpenFOAM installation choice) and
-> Epic KkBQccl (user-set force and moment references) completed, on top of Epic KbcEj8T (Numerical Trust)
+> Epic KkBQccl (user-set force and moment references) merged (Implemented; its wrapup is pending), on top of Epic KbcEj8T (Numerical Trust)
 > completed, on top of Epic QS1WSmb (Results Depth — Derived Fields & Force Breakdown) and Epic cWg5k62 (Geometry, Mesh & Run
 > Depth, including its wrapup corrections: boundary layers, `locationInMesh`, `forceCoeffs1` from
 > wizard inputs, final write on convergence, physical-core default, background surface wrap), and
@@ -105,7 +105,7 @@ area, and drag and lift directions, and Post-Processing reports moments about th
 | Logging | `tracing` 0.1 + `tracing-subscriber` 0.3 | Built | Level-first plain-text logs to stderr |
 | CI | GitHub Actions | Built | `.github/workflows/ci.yml`: build, test, clippy, fmt on `windows-latest` for push to `develop`/`main` and every PR |
 | Project storage | Plain-text OpenFOAM-compatible dictionaries + JSON-lines change log + JSON run history | Built | No database. The change log (`<name>.history.jsonl`) is read and extended, never rewritten, by `crates/change-history`'s `ChangeLog` |
-| External solver | OpenFOAM v2406 / OpenFOAM 11 under WSL2 | Built (via `Backend`); real v2406 and OpenFOAM 11 runs verified in Epics 5VCJdAl and KkBQccl | Real CFD computation — `blockMesh`/`snappyHexMesh`/`checkMesh`/`decomposePar`/`reconstructParMesh`/`simpleFoam` are driven against the stub backend in fast tests; a real run is the nightly/weekly validation gate's job |
+| External solver | OpenFOAM v2406 / OpenFOAM 11 under WSL2 | Built (via `Backend`); real v2406 and OpenFOAM 11 runs verified in Epic 5VCJdAl (and run by Epic KkBQccl, wrapup pending) | Real CFD computation — `blockMesh`/`snappyHexMesh`/`checkMesh`/`decomposePar`/`reconstructParMesh`/`simpleFoam` are driven against the stub backend in fast tests; a real run is the nightly/weekly validation gate's job |
 
 ---
 
