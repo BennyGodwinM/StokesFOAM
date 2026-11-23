@@ -687,13 +687,14 @@ impl StokesFoamApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         instance_guard: single_instance::InstanceGuard,
+        state_file: Option<StateFile>,
     ) -> Self {
         let mode = Mode::follow_system();
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
         Self::from_state_file(
-            StateFile::in_app_data(),
+            state_file,
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
@@ -3037,28 +3038,36 @@ const UNRESPONSIVE_INSTANCE_MESSAGE: (&str, &str) = (
     "Close StokesFOAM (end it in Task Manager if no window is open), then start it again.",
 );
 
-pub fn run() {
+/// Launches the GUI. Issue #146: `app_data` (the hidden `--app-data` flag) puts the saved state
+/// in that folder and the single-instance lock under a name of its own; `None` is a normal launch.
+pub fn run(app_data: Option<std::path::PathBuf>) {
+    let lock_name = match &app_data {
+        Some(dir) => single_instance::lock_name_for(dir),
+        None => single_instance::DEFAULT_LOCK_NAME.to_string(),
+    };
+    let state_file = match &app_data {
+        Some(dir) => Some(StateFile::at(dir.join(crate::state_file::STATE_FILE_NAME))),
+        None => StateFile::in_app_data(),
+    };
     // TOR-01-mT5p854: acquire the single-instance lock before anything else. A second launch
     // signals the first instance and exits here — it never creates a window. Issue #53: a lock
     // still held by an instance that was just killed is waited out, not taken as a running one.
-    let mut instance_guard = match single_instance::acquire_or_focus(
-        single_instance::DEFAULT_LOCK_NAME,
-        single_instance::FOCUS_WAIT,
-    ) {
-        single_instance::Launch::First(guard) => guard,
-        single_instance::Launch::Focused => return,
-        single_instance::Launch::Unresponsive => {
-            let (problem, next) = UNRESPONSIVE_INSTANCE_MESSAGE;
-            tracing::error!("{problem} {next}");
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("StokesFOAM")
-                .set_description(format!("{problem}\n\n{next}"))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
-            std::process::exit(1);
-        }
-    };
+    let mut instance_guard =
+        match single_instance::acquire_or_focus(&lock_name, single_instance::FOCUS_WAIT) {
+            single_instance::Launch::First(guard) => guard,
+            single_instance::Launch::Focused => return,
+            single_instance::Launch::Unresponsive => {
+                let (problem, next) = UNRESPONSIVE_INSTANCE_MESSAGE;
+                tracing::error!("{problem} {next}");
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("StokesFOAM")
+                    .set_description(format!("{problem}\n\n{next}"))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                std::process::exit(1);
+            }
+        };
 
     let _ = eframe::run_native(
         APP_ID,
@@ -3070,7 +3079,7 @@ pub fn run() {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 egui_ctx.request_repaint();
             });
-            Ok(Box::new(StokesFoamApp::new(cc, instance_guard)))
+            Ok(Box::new(StokesFoamApp::new(cc, instance_guard, state_file)))
         }),
     );
 }

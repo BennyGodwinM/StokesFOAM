@@ -19,6 +19,19 @@ pub struct InstanceGuard {
 /// tests pass an explicit name so they don't collide with a developer's own running instance.
 pub const DEFAULT_LOCK_NAME: &str = "stokesfoam-single-instance";
 
+/// Issue #146: the lock name for a launch with its own app-data folder (`--app-data`): one per
+/// folder, so a system check's launches never collide with the user's copy or with each other.
+pub fn lock_name_for(app_data: &std::path::Path) -> String {
+    // FNV-1a over the folder's text: stable, and the name only has to differ between folders.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    // path-ok: hashed to a lock name, never shown
+    for byte in app_data.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{DEFAULT_LOCK_NAME}-{hash:016x}")
+}
+
 /// Where the first instance records the loopback port its listener got. The port is assigned by
 /// the OS (any fixed or hashed port can already be taken — e.g. by another program's ephemeral
 /// connection — and then the second launch's signal would never arrive), so a second launch

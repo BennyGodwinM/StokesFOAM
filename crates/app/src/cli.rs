@@ -21,6 +21,12 @@ pub struct Cli {
     /// (e.g. `Ubuntu:v2406`, `Ubuntu:11`) — instead of the one chosen in Settings > OpenFOAM.
     #[arg(long, value_name = "DISTRIBUTION:VERSION", requires = "headless")]
     pub openfoam: Option<String>,
+    /// Automation hook (hidden): run the GUI with its saved state (`app-state.json`) in `DIR`
+    /// instead of the per-user app-data folder, and take the single-instance lock under a name
+    /// of its own, so a system check can launch the real binary against a state it prepared
+    /// without touching (or being turned away by) the user's own copy. Not for normal use.
+    #[arg(long, value_name = "DIR", hide = true, conflicts_with = "headless")]
+    pub app_data: Option<std::path::PathBuf>,
 }
 
 #[derive(clap::Subcommand, Debug)]

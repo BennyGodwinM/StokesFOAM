@@ -34,7 +34,7 @@ fn main() {
         }
         None => {
             logging::init();
-            gui::run();
+            gui::run(cli.app_data);
         }
     }
 }
