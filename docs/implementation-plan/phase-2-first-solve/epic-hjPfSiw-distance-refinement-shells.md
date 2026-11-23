@@ -1,7 +1,7 @@
 # Epic hjPfSiw: Distance Refinement Shells — Graded Cell Size Outward from the Surface
 
 **Phase:** 2 — First Solve
-**Status:** Not Started
+**Status:** Implemented
 **Dependencies:** Epic wrFr73e (Mesh Resolution — the Mesh Workspace resolution panel, the automatic near-surface refinement, `MeshSettings`, and the surface levels this epic builds on)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-23

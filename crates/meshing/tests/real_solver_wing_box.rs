@@ -850,3 +850,75 @@ fn real_issue_83_added_refinement_box_refines_fluid_cells_on_both_versions() {
         );
     }
 }
+
+/// Distance from `p` (mm) to the wing box (0,0,0)-(1000,100,200) mm.
+fn distance_to_wing_box(p: [f64; 3]) -> f64 {
+    let hi = [1000.0, 100.0, 200.0];
+    (0..3)
+        .map(|a| (0.0 - p[a]).max(p[a] - hi[a]).max(0.0).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// TOR-02-xKYbvAw / TOR-02-UBV5rQX (epic hjPfSiw, MSH-12.1): base 250 mm, `wing` at Min and Max
+/// level 5, shells of 100 mm / ratio 5 / 3 shells. In the castellated mesh, before snapping,
+/// from the `cellLevel` field, every cell whose centre lies 90–110 mm (0.1 chord), 450–550 mm
+/// (0.5 chord) and 900–1100 mm (1.0 chord) from the wing is within one level of 4, 3 and 2, on
+/// v2406 and OpenFOAM 11. The written dict holds one merged distance entry.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_tor_02_xkybvaw_shells_set_the_cell_levels_at_0_1_0_5_and_1_0_chord() {
+    let mut settings = wing_settings(250.0, 5, 5);
+    settings.shells = Some(meshing::refinement_shells::ShellSettings {
+        inner_distance: 100.0,
+        growth_ratio: 5.0,
+        count: 3,
+    });
+    for (version, installation) in installations() {
+        let dir = scratch(version, "xkybvaw");
+        write(&dir, &settings, &[]);
+        let snappy = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
+        let regions = snappy.split("refinementRegions").nth(1).unwrap();
+        assert_eq!(regions.matches("mode distance;").count(), 1, "{regions}");
+        assert!(
+            regions.contains("(0.1 4) (0.5 3) (2.5 2)"),
+            "{version}: {regions}"
+        );
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        castellate(&mut bridge, &dir);
+        let topology = PolyTopology::load(&dir).unwrap();
+        let n_cells = topology.n_cells();
+        let levels = cell_levels(&dir, n_cells);
+        let bounds = cell_bounds(&topology, n_cells);
+        for (lo, hi, want, chord) in [
+            (90.0, 110.0, 4u32, "0.1"),
+            (450.0, 550.0, 3, "0.5"),
+            (900.0, 1100.0, 2, "1.0"),
+        ] {
+            let mut seen = Vec::new();
+            for c in 0..n_cells {
+                let centre = [0, 1, 2].map(|a| (bounds[c].0[a] + bounds[c].1[a]) / 2.0);
+                let d = distance_to_wing_box(centre);
+                if (lo..=hi).contains(&d) {
+                    seen.push(levels[c]);
+                    assert!(
+                        levels[c].abs_diff(want) <= 1,
+                        "{version}: cell {c} at {d:.1} mm ({chord} chord) has level {}, \
+                         want {want} ± 1",
+                        levels[c]
+                    );
+                }
+            }
+            assert!(!seen.is_empty(), "{version}: no cells at {chord} chord");
+            let mut histogram = std::collections::BTreeMap::new();
+            for l in &seen {
+                *histogram.entry(*l).or_insert(0usize) += 1;
+            }
+            println!(
+                "{version}: {chord} chord ({lo}-{hi} mm): {} cells, levels {histogram:?}, want {want} ± 1",
+                seen.len()
+            );
+        }
+        println!("{version}: castellated mesh {n_cells} cells");
+    }
+}

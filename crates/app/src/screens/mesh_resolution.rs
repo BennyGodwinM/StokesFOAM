@@ -19,6 +19,7 @@ use meshing::case_writer::{
     LayerSettings, MeshSettings, PatchLevels, BASE_CELL_SIZE_PROBLEM, MAX_SURFACE_LEVEL,
     UNNAMED_REGION,
 };
+use meshing::refinement_shells::{ShellField, ShellSettings, MAX_SHELLS};
 use meshing::refinement_zone::{
     level_problem, RefinementZone, ZoneField, ZoneShape, DEFAULT_BOX_ZONE_LEVEL,
 };
@@ -52,6 +53,18 @@ pub enum ResolutionField {
     /// Coordinate field \`c\` of zone \`i\` (its input's id; problems use \`ZoneCoordinates\`, which
     /// focuses the first coordinate).
     ZoneCoordinate(usize, usize),
+    /// Epic hjPfSiw: the refinement shell fields.
+    ShellInner,
+    ShellRatio,
+    ShellCount,
+}
+
+fn shell_field(field: ShellField) -> ResolutionField {
+    match field {
+        ShellField::InnerDistance => ResolutionField::ShellInner,
+        ShellField::GrowthRatio => ResolutionField::ShellRatio,
+        ShellField::Count => ResolutionField::ShellCount,
+    }
 }
 
 impl ResolutionField {
@@ -204,6 +217,9 @@ struct GeometryContext {
     key: (usize, [u32; 6], Vec<String>, u64, u64, String),
     domain_min: [f64; 3],
     domain_max: [f64; 3],
+    /// The geometry's bounding box in the project unit: its X extent is the chord.
+    body_min: [f64; 3],
+    body_max: [f64; 3],
     boxes: Vec<([f64; 3], [f64; 3])>,
 }
 
@@ -263,6 +279,12 @@ pub struct ResolutionPanel {
     /// focus.
     pub pending_remove: Option<usize>,
     remove_needs_focus: bool,
+    /// Epic hjPfSiw (TOR-02-ejYjM26): "Use refinement shells" and its three field texts. The
+    /// fields start empty when the box is first checked — no invented defaults.
+    pub shells_on: bool,
+    pub shell_inner: String,
+    pub shell_ratio: String,
+    pub shell_count: String,
     /// The first invalid field from the last rejected Mesh click, with its message.
     pub error: Option<(ResolutionField, String)>,
     /// The field that takes focus next frame.
@@ -311,6 +333,19 @@ impl ResolutionPanel {
             remove_needs_focus: false,
             error: None,
             focus: None,
+            shells_on: settings.shells.is_some(),
+            shell_inner: settings
+                .shells
+                .map(|s| format_length(s.inner_distance))
+                .unwrap_or_default(),
+            shell_ratio: settings
+                .shells
+                .map(|s| format_length(s.growth_ratio))
+                .unwrap_or_default(),
+            shell_count: settings
+                .shells
+                .map(|s| s.count.to_string())
+                .unwrap_or_default(),
             legacy_levels: settings.legacy_levels(),
             context: None,
             geometry_cache: None,
@@ -447,6 +482,8 @@ impl ResolutionPanel {
             key,
             domain_min,
             domain_max,
+            body_min: bbox.min.map(f64::from),
+            body_max: bbox.max.map(f64::from),
             boxes: box_bounds,
         });
     }
@@ -624,6 +661,23 @@ impl ResolutionPanel {
             zones.push(zone);
         }
 
+        // Epic hjPfSiw (TOR-02-K2a4FJF): off is `None`; on, the three fields are checked, in
+        // order, against the surface's Max level.
+        let shells = if self.shells_on {
+            let limit = meshing::refinement_shells::surface_max_level_of(&surface_levels);
+            Some(
+                ShellSettings::parse(
+                    &self.shell_inner,
+                    &self.shell_ratio,
+                    &self.shell_count,
+                    limit,
+                )
+                .map_err(|p| (shell_field(p.field), p.message))?,
+            )
+        } else {
+            None
+        };
+
         Ok(MeshSettings {
             base_cell_size: Some(base),
             base_cell_size_derived: self.base_derived,
@@ -631,6 +685,7 @@ impl ResolutionPanel {
             zones,
             geometry_box_levels,
             layers,
+            shells,
             legacy_level_min: None,
             legacy_level_max: None,
         })
@@ -698,7 +753,100 @@ impl ResolutionPanel {
                 shell_text(&shell, unit)
             ));
         }
+        // Epic hjPfSiw (TOR-02-WZVw1wj): the shells the run used, or that they were off.
+        parts.push(match settings.shells {
+            Some(s) => format!(
+                "Refinement shells: shell inner distance {} {unit}, growth ratio {}, {} shell{}",
+                format_length(s.inner_distance),
+                format_length(s.growth_ratio),
+                s.count,
+                if s.count == 1 { "" } else { "s" }
+            ),
+            None => "Refinement shells: off".to_string(),
+        });
         format!("Mesh run resolution: {}", parts.join("; "))
+    }
+
+    /// TOR-02-ejYjM26: the chord — the geometry's X extent, the definition the domain box
+    /// uses — once the geometry is known.
+    pub fn chord(&self) -> Option<f64> {
+        let c = self.context.as_ref()?;
+        let chord = c.body_max[0] - c.body_min[0];
+        (chord.is_finite() && chord > 0.0).then_some(chord)
+    }
+
+    /// TOR-02-YpaSDLh: one line per shell as the fields stand — "Shell 1: within 100 mm
+    /// (0.1 chord), level 4". Empty while shells are off or the fields do not (yet) parse.
+    pub fn shell_lines(&self, unit: &str) -> Vec<String> {
+        if !self.shells_on {
+            return Vec::new();
+        }
+        let max_levels: Option<Vec<PatchLevels>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                Some(PatchLevels {
+                    patch: r.patch.clone(),
+                    min: 0,
+                    max: r.max.trim().parse::<u32>().ok()?,
+                    derived: false,
+                })
+            })
+            .collect();
+        let Some(max_levels) = max_levels else {
+            return Vec::new();
+        };
+        let limit = meshing::refinement_shells::surface_max_level_of(&max_levels);
+        let Ok(shells) = ShellSettings::parse(
+            &self.shell_inner,
+            &self.shell_ratio,
+            &self.shell_count,
+            limit,
+        ) else {
+            return Vec::new();
+        };
+        let Some((_, max_level)) = limit else {
+            return Vec::new();
+        };
+        let chord = self.chord();
+        shells
+            .levels(max_level)
+            .iter()
+            .enumerate()
+            .map(|(i, (distance, level))| {
+                let in_chords = chord.map(|c| {
+                    let chords = (distance / c * 1000.0).round() / 1000.0;
+                    format!(
+                        " ({} chord{})",
+                        format_length(chords),
+                        if chords > 1.0 { "s" } else { "" }
+                    )
+                });
+                format!(
+                    "Shell {}: within {} {unit}{}, level {level}",
+                    i + 1,
+                    format_length(*distance),
+                    in_chords.unwrap_or_default()
+                )
+            })
+            .collect()
+    }
+
+    /// TOR-02-EOJS2ka: the refusal for shells whose estimated cell count is above the case's
+    /// limit, for the settings about to be written. `None` with shells off or within the limit.
+    pub fn cell_limit_problem(&self, settings: &MeshSettings) -> Option<String> {
+        settings.shells?;
+        let context = self.context.as_ref()?;
+        let base = settings.base_cell_size?;
+        let estimate = meshing::refinement_shells::estimate_cells(
+            context.body_min,
+            context.body_max,
+            context.domain_min,
+            context.domain_max,
+            base,
+            &meshing::refinement_shells::distance_levels(settings),
+        );
+        meshing::refinement_shells::cell_limit_problem(estimate)
     }
 
     /// The near-surface refinement the current fields would add (empty while they do not
@@ -855,6 +1003,69 @@ impl ResolutionPanel {
                 "{NEAR_SURFACE_LABEL}: {}",
                 shell_text(&shell, unit)
             ));
+        }
+
+        // Epic hjPfSiw: distance refinement shells (TOR-02-ejYjM26, TOR-02-YpaSDLh), per
+        // surface, off by default, merged with the automatic block above.
+        ui.add_space(4.0);
+        ui.label("Refinement shells");
+        if ui
+            .checkbox(&mut self.shells_on, "Use refinement shells")
+            .changed()
+        {
+            self.error = None;
+        }
+        if !self.shells_on {
+            ui.label("Refinement shells: off");
+        }
+        if let Some(chord) = self.chord() {
+            ui.label(format!(
+                "Chord: {} {unit} (the geometry's X extent)",
+                format_length(chord)
+            ));
+        }
+        if self.shells_on {
+            ui.weak(format!(
+                "Shells apply to the geometry as a whole. Shell k reaches the inner distance \
+                 times the growth ratio to the power k−1, at one level lower per shell from the \
+                 surface's Max level (at most {MAX_SHELLS} shells)."
+            ));
+            ui.horizontal_wrapped(|ui| {
+                Self::text_field(
+                    ui,
+                    &format!("Shell inner distance ({unit})"),
+                    &mut self.shell_inner,
+                    ResolutionField::ShellInner,
+                    focus,
+                    72.0,
+                );
+            });
+            self.show_error(ui, ResolutionField::ShellInner);
+            ui.horizontal_wrapped(|ui| {
+                Self::text_field(
+                    ui,
+                    "Growth ratio",
+                    &mut self.shell_ratio,
+                    ResolutionField::ShellRatio,
+                    focus,
+                    48.0,
+                );
+            });
+            self.show_error(ui, ResolutionField::ShellRatio);
+            ui.horizontal_wrapped(|ui| {
+                Self::text_field(
+                    ui,
+                    "Shell count",
+                    &mut self.shell_count,
+                    ResolutionField::ShellCount,
+                    focus,
+                    32.0,
+                );
+            });
+            self.show_error(ui, ResolutionField::ShellCount);
+            for line in self.shell_lines(unit) {
+                ui.label(line);
+            }
         }
 
         // TOR-02-MJCfHfs / TOR-02-5mrbAla: refinement zones.
@@ -1230,7 +1441,7 @@ pub(crate) mod tests {
             "Mesh run resolution: base cell size 500 mm (geometry-derived default); 'wing' Min \
              level 6 and Max level 6 (geometry-derived default); near-surface refinement added \
              automatically: level 6 within 15.625 mm, level 5 within 31.25 mm, level 4 within \
-             62.5 mm, level 3 within 125 mm, level 2 within 250 mm, level 1 within 500 mm"
+             62.5 mm, level 3 within 125 mm, level 2 within 250 mm, level 1 within 500 mm; Refinement shells: off"
         );
     }
 

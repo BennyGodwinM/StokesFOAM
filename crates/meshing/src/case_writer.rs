@@ -138,6 +138,10 @@ pub struct MeshSettings {
     /// TOR-02-u3UOhXx: boundary-layer addition on every wall patch (`addLayers true`).
     #[serde(default)]
     pub layers: LayerSettings,
+    /// MSH-12 (epic hjPfSiw): the distance refinement shells; `None` is "Refinement shells: off",
+    /// which is also what a project saved before shells existed loads as.
+    #[serde(default)]
+    pub shells: Option<crate::refinement_shells::ShellSettings>,
     /// Project files written before issue #55 held one level pair for every surface. Read so
     /// the Mesh Workspace can carry those user-set levels over to each patch
     /// (`MeshSettings::legacy_levels`); never written again.
@@ -306,6 +310,14 @@ impl MeshSettings {
                     "Geometry box {}",
                     i + 1
                 )));
+            }
+        }
+        if let Some(shells) = &self.shells {
+            shells.validate().map_err(|p| p.message)?;
+            if let Some((patch, max_level)) = crate::refinement_shells::surface_max_level(self) {
+                shells
+                    .check_level(patch, max_level)
+                    .map_err(|p| p.message)?;
             }
         }
         self.layers.validate()
@@ -823,8 +835,10 @@ fn snappy_hex_mesh_dict_text(
     // the lowest of them, so it never refines a region beyond what that region asked for.
     let level_min = region_levels.iter().map(|l| l.min).min().unwrap_or(0);
     let level_max = region_levels.iter().map(|l| l.max).min().unwrap_or(0);
-    // See `near_surface_refinement`: shown on S-02 and recorded with each run.
-    let shell = near_surface_refinement(settings);
+    // See `near_surface_refinement` (shown on S-02 and recorded with each run) and
+    // `refinement_shells::distance_levels`: the automatic block merged with the user shells.
+    let shell = crate::refinement_shells::distance_levels(settings);
+    let max_global_cells = crate::refinement_shells::MAX_GLOBAL_CELLS;
     if !shell.is_empty() {
         let levels: Vec<String> = shell
             .iter()
@@ -856,7 +870,7 @@ fn snappy_hex_mesh_dict_text(
     format!(
         "{header}castellatedMesh true;\nsnap            true;\naddLayers       true;\n\n\
          geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n        regions\n        {{\n{region_names}        }}\n    }}\n{shapes}}};\n\n\
-         castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells 50000000;\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
+         castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells {max_global_cells};\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n    nFeatureSnapIter 10;\n    implicitFeatureSnap true;\n    explicitFeatureSnap false;\n    multiRegionFeatureSnap false;\n}};\n\n\
          addLayersControls\n{{\n    relativeSizes true;\n    layers\n    {{\n{layer_entries}    }}\n    expansionRatio {expansion};\n    finalLayerThickness {final_layer};\n    minThickness {min_thickness};\n    nGrow 0;\n    featureAngle 60;\n    slipFeatureAngle 30;\n    nRelaxIter 3;\n    nSmoothSurfaceNormals 1;\n    nSmoothNormals 3;\n    nSmoothThickness 10;\n    maxFaceThicknessRatio 0.5;\n    maxThicknessToMedialRatio 0.3;\n    minMedialAxisAngle 90;\n    minMedianAxisAngle 90;\n    nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}};\n\n\
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n    maxConcave 80;\n    minVol 1e-13;\n    minTetQuality 1e-15;\n    minArea -1;\n    minTwist 0.02;\n    minDeterminant 0.001;\n    minFaceWeight 0.05;\n    minVolRatio 0.01;\n    minTriangleTwist -1;\n    nSmoothScale 4;\n    errorReduction 0.75;\n}};\n\n\
@@ -1871,6 +1885,45 @@ mod tests {
         let (dir, snappy) = write_wing_case("lpt1-l0", &wing_settings(250.0, 0, 0));
         assert!(!snappy.contains("mode distance;"), "{snappy}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOR-02-UBV5rQX: shells of 100 mm / ratio 5 / 3 shells on the wing box (Max level 5) are
+    /// written, with the automatic near-surface refinement, as one `mode distance` entry for the
+    /// geometry holding (0.1 4) (0.5 3) (2.5 2) in metres; and with shells off the entry is the
+    /// automatic one, unchanged.
+    #[test]
+    fn test_tor_02_ubv5rqx_shells_are_one_merged_distance_entry() {
+        let mut settings = wing_settings(250.0, 5, 5);
+        settings.shells = Some(crate::refinement_shells::ShellSettings {
+            inner_distance: 100.0,
+            growth_ratio: 5.0,
+            count: 3,
+        });
+        let (dir, snappy) = write_wing_case("ubv5", &settings);
+        let regions = snappy.split("refinementRegions").nth(1).unwrap();
+        assert_eq!(regions.matches("mode distance;").count(), 1, "{regions}");
+        assert_eq!(regions.matches("geometryShape").count(), 1, "{regions}");
+        assert!(
+            regions.contains("levels ((0.015625 5) (0.1 4) (0.5 3) (2.5 2));"),
+            "{regions}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Invalid shells are refused by validate (and so by write_case).
+        settings.shells = Some(crate::refinement_shells::ShellSettings {
+            inner_distance: 100.0,
+            growth_ratio: 1.0,
+            count: 3,
+        });
+        assert!(settings.validate().unwrap_err().contains("Growth ratio"));
+        settings.shells = Some(crate::refinement_shells::ShellSettings {
+            inner_distance: 100.0,
+            growth_ratio: 5.0,
+            count: 5,
+        });
+        settings.surface_levels[0].max = 4;
+        settings.surface_levels[0].min = 4;
+        assert!(settings.validate().unwrap_err().contains("Shell count 5"));
     }
 
     /// Issue #55 — no silent defaults: a surface region with no levels is refused.
