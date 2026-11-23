@@ -12,6 +12,7 @@ use geometry::patch::PatchSet;
 use geometry::repair::RepairReport;
 use geometry::stl::StlError;
 use geometry::wrap::{WrapControl, WrapError, WrapReport};
+use meshing::case_writer::LengthUnit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -373,12 +374,13 @@ pub struct PendingWrap {
 /// unit (the project unit — STL coordinates carry none of their own). A 2 mm wrap of a project
 /// in metres is 0.002 mesh units, never 2.
 pub fn wrap_resolution_in_mesh_units(resolution_mm: f64, units: Units) -> f64 {
-    (resolution_mm * 1e-3) / units.to_meters(1.0)
+    // Issue #62: through the one `LengthUnit` table, not a hand-written factor.
+    LengthUnit::from(units).from_metres(LengthUnit::Millimetre.to_metres(resolution_mm))
 }
 
 /// TOR-01-gjbVCHn: a length in the mesh's own unit (the project unit), in millimetres.
 pub fn mesh_length_in_mm(length: f64, units: Units) -> f64 {
-    units.to_meters(length) * 1e3
+    LengthUnit::Millimetre.from_metres(LengthUnit::from(units).to_metres(length))
 }
 
 /// TOR-01-15Ha9W0: the stable id focus moves to on a rejected wrap resolution.
