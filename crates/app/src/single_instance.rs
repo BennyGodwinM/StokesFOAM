@@ -61,7 +61,8 @@ pub fn acquire(lock_name: &str) -> InstanceGuard {
 }
 
 /// TOR-01-mT5p854: called by a second launch (`is_first == false`) before it does anything
-/// else — sends a one-byte "focus" signal to the already-running first instance's listener, at
+/// else — sends a one-line focus request (this lock's name; the listener answers with this
+/// lock's acknowledgement line, issue #155) to the already-running first instance's listener, at
 /// the port that instance recorded. Returns whether the signal was delivered: `false` when no
 /// running instance is listening (it is still starting, or it was killed and its lock has not
 /// been released yet).
@@ -86,7 +87,6 @@ pub fn signal_focus(lock_name: &str) -> bool {
     // listener sends this lock's acknowledgement; anything else — silence, another answer,
     // another StokesFOAM instance's — is "no running instance", and the launch carries on with
     // the stale-lock path of issue #53.
-    let _ = stream.set_read_timeout(Some(ACK_WAIT));
     let _ = stream.set_write_timeout(Some(ACK_WAIT));
     if stream.write_all(&focus_request(lock_name)).is_err() {
         return false;
@@ -94,7 +94,10 @@ pub fn signal_focus(lock_name: &str) -> bool {
     read_line_limited(&stream).is_some_and(|line| line == focus_ack(lock_name))
 }
 
-/// How long either side waits for the other's line of the focus exchange.
+/// How many connections the listener reads at once (a genuine launch needs one).
+const MAX_CONNECTIONS: usize = 8;
+
+/// How long either side waits, in total, for the other's line of the focus exchange.
 const ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Issue #155: what a second launch sends: this lock's name, on one line.
@@ -107,14 +110,32 @@ fn focus_ack(lock_name: &str) -> Vec<u8> {
     format!("stokesfoam focused {lock_name}\n").into_bytes()
 }
 
-/// One line (with its newline) from `stream`, or `None` if it does not arrive in time, is
-/// longer than a lock name could make it, or the connection ends first.
+/// The longest line of the focus exchange: a lock name's request or acknowledgement fits in it.
+const MAX_LINE: usize = 256;
+
+/// One line (with its newline) from `stream`, or `None` if all of it does not arrive within
+/// `ACK_WAIT` of this call (one total deadline — issue #163: a per-read timeout let a client
+/// that sent a byte every few hundred ms hold the reader for minutes), is longer than
+/// `MAX_LINE`, or the connection ends first.
 fn read_line_limited(stream: &TcpStream) -> Option<Vec<u8>> {
-    use std::io::BufRead;
+    let deadline = std::time::Instant::now() + ACK_WAIT;
     let mut line = Vec::new();
-    let mut reader = std::io::BufReader::new(stream.take(256));
-    reader.read_until(b'\n', &mut line).ok()?;
-    line.ends_with(b"\n").then_some(line)
+    let mut reader = stream;
+    let mut byte = [0u8; 1];
+    while line.len() < MAX_LINE {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        match reader.read(&mut byte) {
+            Ok(1) => {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return Some(line);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// What a launch should do, decided by `acquire_or_focus`.
@@ -160,18 +181,35 @@ pub fn acquire_or_focus(lock_name: &str, wait: std::time::Duration) -> Launch {
 pub fn spawn_focus_listener(guard: &mut InstanceGuard, on_signal: impl Fn() + Send + 'static) {
     if let Some(listener) = guard.listener.take() {
         let lock_name = guard.lock_name.clone();
+        let on_signal = std::sync::Arc::new(std::sync::Mutex::new(on_signal));
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                // Issue #155: only a request for this lock is answered and acted on — another
-                // program that connects to the port gets neither an acknowledgement nor a
-                // focused window, and cannot hold the listener (every wait has a timeout).
-                let _ = stream.set_read_timeout(Some(ACK_WAIT));
-                let _ = stream.set_write_timeout(Some(ACK_WAIT));
-                let valid = read_line_limited(&stream)
-                    .is_some_and(|line| line == focus_request(&lock_name));
-                if valid && stream.write_all(&focus_ack(&lock_name)).is_ok() {
-                    on_signal();
+                // Issue #163: each connection is read on its own thread, so a slow or silent
+                // local client cannot delay a genuine launch's request; at most
+                // `MAX_CONNECTIONS` are read at once and the rest are closed unanswered.
+                use std::sync::atomic::Ordering;
+                if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    continue;
                 }
+                let lock_name = lock_name.clone();
+                let on_signal = std::sync::Arc::clone(&on_signal);
+                let in_flight = std::sync::Arc::clone(&in_flight);
+                std::thread::spawn(move || {
+                    // Issue #155: only a request for this lock is answered and acted on —
+                    // another program that connects to the port gets neither an
+                    // acknowledgement nor a focused window. Every wait has a deadline.
+                    let _ = stream.set_write_timeout(Some(ACK_WAIT));
+                    let valid = read_line_limited(&stream)
+                        .is_some_and(|line| line == focus_request(&lock_name));
+                    if valid && stream.write_all(&focus_ack(&lock_name)).is_ok() {
+                        if let Ok(on_signal) = on_signal.lock() {
+                            on_signal();
+                        }
+                    }
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         });
     }
@@ -386,6 +424,115 @@ mod tests {
             connected.load(std::sync::atomic::Ordering::SeqCst),
             "the stranger was tried"
         );
+    }
+
+    /// A running instance with a real listener, and the channel its focus requests arrive on.
+    fn running_instance(
+        label: &str,
+    ) -> (String, InstanceGuard, std::sync::mpsc::Receiver<()>, u16) {
+        let lock_name = format!("stokesfoam-test-{label}-{}", std::process::id());
+        let mut first = acquire(&lock_name);
+        assert!(first.is_first);
+        let port = first
+            .listener
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_focus_listener(&mut first, move || {
+            let _ = tx.send(());
+        });
+        (lock_name, first, rx, port)
+    }
+
+    /// Issue #163 — Given a local client that connected and then went silent, When a genuine
+    /// second launch asks for focus, Then it is acknowledged within 400 ms (the silent client
+    /// does not hold the listener), and the silent client is dropped at the line deadline.
+    #[test]
+    fn test_issue_163_a_silent_client_does_not_delay_a_focus_request() {
+        let (lock_name, _first, rx, port) = running_instance("silent");
+        let mut silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(signal_focus(&lock_name), "the genuine launch is focused");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "focus took {:?} behind a silent client",
+            started.elapsed()
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the window was asked to focus");
+        // The silent connection is closed once the line deadline passes.
+        silent
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 8];
+        assert!(
+            matches!(silent.read(&mut buf), Ok(0) | Err(_)),
+            "closed without an acknowledgement"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+    }
+
+    /// Issue #163 — Given a client that sends one byte every 100 ms (each read arrives in time,
+    /// the line never ends), Then the listener gives up at one total deadline (not per read:
+    /// that was ~25 s), and a genuine launch meanwhile is focused within 400 ms.
+    #[test]
+    fn test_issue_163_a_dripping_client_is_cut_off_at_one_total_deadline() {
+        let (lock_name, _first, rx, port) = running_instance("drip");
+        let mut drip = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let started = std::time::Instant::now();
+        let dripper = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if drip.write_all(b"s").is_err() {
+                    return started.elapsed();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            started.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let before = std::time::Instant::now();
+        assert!(signal_focus(&lock_name));
+        assert!(
+            before.elapsed() < std::time::Duration::from_millis(400),
+            "focus took {:?} behind a dripping client",
+            before.elapsed()
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the window was asked to focus");
+        // The dripper's writes start failing soon after the deadline (the listener closed it),
+        // far before its 4 s plan finishes.
+        let ended = dripper.join().unwrap();
+        assert!(
+            ended < std::time::Duration::from_millis(2500),
+            "the dripping client was held for {ended:?}"
+        );
+    }
+
+    /// Issue #163 — a line longer than the 256-byte limit is refused (no acknowledgement, no
+    /// focus), and the listener still serves a genuine launch right after.
+    #[test]
+    fn test_issue_163_an_overlong_line_is_refused_and_the_listener_carries_on() {
+        let (lock_name, _first, rx, port) = running_instance("long");
+        let mut long = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        long.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut line = vec![b'a'; 300];
+        line.push(b'\n');
+        long.write_all(&line).unwrap();
+        let mut answer = Vec::new();
+        let _ = long.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "no acknowledgement for a long line");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "a long line does not focus the window"
+        );
+        assert!(signal_focus(&lock_name));
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .expect("a genuine launch still focuses");
     }
 
     #[test]
