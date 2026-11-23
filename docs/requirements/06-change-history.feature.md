@@ -168,7 +168,7 @@ Scenario: [TOR-06-CGM1u0g] The application shall refuse to run the solver on an 
     Given the mesh is marked out of date because change #4 was suppressed
     When the user clicks "Run" on Run & Monitoring (S-04)
     Then no solver run should start
-    And a message should name change #4 and give "Mesh again" as the next action
+    And a message should name change #4 and give the next action as: click "Mesh" on the Mesh Workspace (S-02)
 
 Scenario: [TOR-06-EA4pCRv] The application shall clear the out-of-date mark only when a state comparison shows the case equals the state the mesh was built from
     Given the mesh is marked out of date after a rollback

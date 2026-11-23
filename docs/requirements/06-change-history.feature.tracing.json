@@ -444,7 +444,7 @@
     },
     {
       "id": "TOR-06-CGM1u0g",
-      "rationale": "Issue #156 (PM-approved decisions R1-R9): R8, numerical trust: Run is refused on an out-of-date mesh with a message naming the change and Mesh again as the next action.",
+      "rationale": "Issue #156 (PM-approved decisions R1-R9): R8, numerical trust: Run is refused on an out-of-date mesh with a message naming the change and giving the next action as clicking Mesh on the Mesh Workspace (S-02).",
       "traces_to": {
         "vision": [
           {
