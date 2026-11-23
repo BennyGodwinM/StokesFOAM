@@ -24,6 +24,10 @@ pub struct Tokens {
     /// Error text (validation messages, error-banner problems). Must clear 4.5:1 body-text
     /// contrast against `fill` and `paper` (see test_error_token_contrast).
     pub error: Rgb,
+    /// Warning text (advisory Mesh Check rows, notices): `egui_visuals` applies it as
+    /// `warn_fg_color`. Must clear 4.5:1 body-text contrast against `fill` and `paper` (issue #81
+    /// review: egui's default orange was 2.97:1 on the light theme; see test_warn_token_contrast).
+    pub warn: Rgb,
     /// The 3D viewport's canvas, its placeholder text, the plain mesh surface, and the
     /// highlighted (failed-check) cells' surface. The canvas is dark in both themes, as 3D
     /// viewports conventionally are.
@@ -50,6 +54,7 @@ pub const DARK: Tokens = Tokens {
     on_accent: (0x0B, 0x1A, 0x24),
     control: (0x2C, 0x30, 0x35),
     error: (0xFF, 0x8A, 0x80),
+    warn: (0xFF, 0xB8, 0x4D),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
     mesh_surface: (0x8C, 0x94, 0x9E),
@@ -69,6 +74,7 @@ pub const LIGHT: Tokens = Tokens {
     on_accent: (0xFF, 0xFF, 0xFF),
     control: (0xE8, 0xEB, 0xED),
     error: (0xB0, 0x1E, 0x1E),
+    warn: (0x8A, 0x4B, 0x00),
     viewport_bg: (0x28, 0x2B, 0x30),
     viewport_text: (0xC8, 0xCD, 0xD2),
     mesh_surface: (0x8C, 0x94, 0x9E),
@@ -188,6 +194,7 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
     visuals.widgets.inactive.fg_stroke.color = rgb(tokens.mid);
     visuals.hyperlink_color = rgb(tokens.accent);
     visuals.error_fg_color = rgb(tokens.error);
+    visuals.warn_fg_color = rgb(tokens.warn);
     // `accent` so the text-edit selection highlight (egui paints it at 50% over the field)
     // stays clearly visible. Selected *labels* are drawn by `widgets::selectable`, which puts
     // `on_accent` text on this fill (issue #47).
@@ -272,6 +279,27 @@ mod tests {
             let visuals = egui_visuals(tokens, mode);
             let c = visuals.error_fg_color;
             assert_eq!((c.r(), c.g(), c.b()), tokens.error);
+        }
+    }
+
+    /// Issue #81 review (UIX-24): the `warn` token (advisory Mesh Check rows and every other
+    /// `warn_fg_color` notice) clears 4.5:1 against both backgrounds of each theme, and is the
+    /// color `egui_visuals` really applies as `warn_fg_color`. egui's default orange was
+    /// 2.97:1 on the light theme's white.
+    #[test]
+    fn test_warn_token_contrast() {
+        for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
+            for (background_name, background) in [("fill", tokens.fill), ("paper", tokens.paper)] {
+                let ratio = contrast_ratio(tokens.warn, background);
+                assert!(
+                    ratio >= 4.5,
+                    "warning text contrast {ratio:.2} < 4.5:1 against {background_name} for \
+                     {mode:?}"
+                );
+            }
+            let visuals = egui_visuals(tokens, mode);
+            let c = visuals.warn_fg_color;
+            assert_eq!((c.r(), c.g(), c.b()), tokens.warn);
         }
     }
 

@@ -26,6 +26,11 @@ use wsl2_bridge::{Backend, OpenFoamInstallation};
 pub const VIEW_LOG_LABEL: &str = "View log";
 /// Label of the Error state's way back: starts a new mesh run with the current settings.
 pub const REMESH_LABEL: &str = "Re-mesh";
+/// Issue #81: the note under the Mesh Check table when it has advisory rows.
+pub const ADVISORY_NOTE: &str = "Advisory rows (Face tets, Cell determinant, Concave cells, \
+     Interpolation weight) come from checkMesh -allGeometry checks that plain checkMesh does not \
+     run. They never fail the mesh; snappyHexMesh's refinement transitions always show concave \
+     cells. A low cell determinant or bad face tets can still slow or destabilise the solver.";
 /// TOR-02-eWkXWt8: Cancel is offered once a run has been going this long.
 pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
 
@@ -137,6 +142,9 @@ pub struct MeshWorkspace {
     pending_modal_tabs: Vec<bool>,
     /// "View log" could not write/open the log (problem + next action).
     pub log_problem: Option<String>,
+    /// Issue #57: the stamp of the mesh files when `last_outcome` was made
+    /// (`case_files::mesh_stamp`), saved with the project state.
+    pub disk_stamp: Option<u64>,
     /// Issue #98: the state an OpenFOAM-installation refusal replaced — restored as soon as a
     /// usable installation is chosen (`clear_refusal`), so Mesh/Re-mesh is offered again.
     refused_from: Option<ScreenState>,
@@ -205,6 +213,7 @@ impl Default for MeshWorkspace {
             override_button_id: None,
             pending_modal_tabs: Vec::new(),
             log_problem: None,
+            disk_stamp: None,
             refused_from: None,
             focus_after_refusal: false,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
@@ -451,6 +460,8 @@ impl MeshWorkspace {
             // clicking Cancel) is simply discarded.
             return;
         }
+        // Issue #57: whatever the run left at constant/polyMesh is what this outcome describes.
+        self.disk_stamp = Some(crate::case_files::mesh_stamp(&self.case_dir));
         if outcome.stage_failed.is_some() {
             self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
             if let Some(banner) = &self.error {
@@ -1157,14 +1168,28 @@ impl MeshWorkspace {
                         ui.label(&check.value_text);
                     }
                     ui.label(&check.limit);
-                    if check.passed {
-                        ui.label("Pass");
-                    } else {
-                        ui.strong("Fail");
+                    // Issue #81: an advisory -allGeometry row never fails the mesh; past its
+                    // threshold it says so in text, in the warning colour.
+                    match check.advisory {
+                        Some(true) => {
+                            ui.colored_label(ui.visuals().warn_fg_color, check.status_text());
+                        }
+                        Some(false) => {
+                            ui.label(check.status_text());
+                        }
+                        None if check.passed => {
+                            ui.label(check.status_text());
+                        }
+                        None => {
+                            ui.strong(check.status_text());
+                        }
                     }
                     ui.end_row();
                 }
             });
+        if checks.iter().any(|c| c.advisory.is_some()) {
+            ui.label(ADVISORY_NOTE);
+        }
         if let Some(index) = action.row_clicked {
             self.toggle_highlighted_check(index);
         }
@@ -2042,6 +2067,76 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #81 (MSH-32, TOR-02-O3QQncJ): a real snappy mesh's `checkMesh -allGeometry`
+    /// output (v2406, 237 concave cells) fills the table with the four advisory rows after the
+    /// gating ones, each with its measured value and threshold. Concave cells reads "Advisory,
+    /// not a failure", the others "Pass (advisory)", the advisory note is shown, and the
+    /// mesh passes the gate (Case Setup unlocks).
+    #[test]
+    fn test_issue_81_advisory_rows_are_shown_and_do_not_gate() {
+        let ctx = egui::Context::default();
+        let mut ws = workspace();
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || {
+                let mut files = fixtures::block_row_polymesh_files(6);
+                for (path, text) in &mut files {
+                    if path.ends_with("/boundary") {
+                        *text = boundary_with_wing(120);
+                    }
+                }
+                Box::new(
+                    StubBackend::new()
+                        .with_program_output(
+                            "checkMesh",
+                            fixtures::lines(fixtures::CHECKMESH_ALLGEOMETRY_SNAPPY_V2406),
+                        )
+                        .with_program_files("checkMesh", files),
+                )
+            },
+        );
+        wait_for_run(&mut ws);
+        assert_eq!(ws.state, ScreenState::Populated);
+        screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        let (output, _) = screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        let texts = text_list(&output);
+        let start = texts
+            .iter()
+            .position(|t| t == "Face tets")
+            .expect("advisory rows");
+        let expected = [
+            "Face tets",
+            "0",
+            "max 0",
+            "Pass (advisory)",
+            "Cell determinant",
+            "0.124996",
+            "min 0.001",
+            "Pass (advisory)",
+            "Concave cells",
+            "237",
+            "max 0",
+            "Advisory, not a failure",
+            "Interpolation weight",
+            "0.327974",
+            "min 0.05",
+            "Pass (advisory)",
+        ];
+        assert_eq!(
+            texts[start..start + expected.len()],
+            expected.map(String::from)
+        );
+        assert!(texts.iter().any(|t| t == ADVISORY_NOTE));
+        assert!(ws.case_setup_unlocked(), "advisory rows never gate");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// H1: a finished run with no parsed checks is an error state, never a populated (and so
     /// passing) table; the Case Setup gate stays locked.
     #[test]
@@ -2711,6 +2806,7 @@ pub(crate) mod tests {
             passed,
             failed_cells: vec![],
             failed_cells_problem: None,
+            advisory: None,
             overridable_blocked: false,
             problem: None,
         }

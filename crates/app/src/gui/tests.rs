@@ -1487,6 +1487,11 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
     }
 
     // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
+    // First let the writer finish what opening the project queued (its first project-file
+    // save): under load it can still be writing — a temp file renamed into `dir` — while the
+    // folder is being deleted, and `remove_dir_all` then fails with "directory not empty".
+    // The app itself always flushes before it lets go of a project (`open_project`, `on_exit`).
+    app.writer.flush();
     std::fs::remove_dir_all(&dir).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
     app.writer.flush();
@@ -7082,6 +7087,459 @@ fn test_issue_83_s01_invalid_box_and_domain_values_are_named_not_clamped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Presses Ctrl+Z (`shift`: Ctrl+Shift+Z) as one real keyboard frame.
+fn press_undo_keys(ctx: &egui::Context, app: &mut StokesFoamApp, shift: bool) {
+    let modifiers = if shift {
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::COMMAND
+    };
+    let size = WINDOW_SIZE.with(|s| s.get());
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![key(egui::Key::Z, modifiers)],
+        modifiers,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
+}
+
+/// Issue #57: meshes on S-02, then sets up the case on S-03 and clicks Solve. `second_mesh` is
+/// the stub the next (re-)mesh run gets. Returns the `fvSchemes` Solve wrote.
+fn mesh_then_solve(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    case_dir: &Path,
+    second_mesh: StubBackend,
+) -> String {
+    use case_writer::wizard_state::PatchRole;
+    mesh_through_s02(ctx, app);
+    let slot = Mutex::new(Some(second_mesh));
+    app.mesh_backend = Box::new(move |_| {
+        Box::new(
+            slot.lock()
+                .unwrap()
+                .take()
+                .expect("one re-mesh run per test"),
+        )
+    });
+    app.mesh.override_recorded = true; // the Case Setup tab is unlocked whatever the checks say
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[
+                MeshPatch {
+                    name: "wing".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "domain".to_string(),
+                    patch_type: Some("patch".to_string()),
+                },
+            ],
+        );
+        let w = &mut app.case_setup.wizard;
+        w.patch_roles[0].role = Some(PatchRole::Wall);
+        w.patch_roles[1].role = Some(PatchRole::Freestream);
+        w.inlet_velocity_text = "25".to_string();
+        w.turbulence_intensity_text = "5".to_string();
+        w.turbulence_length_scale_text = "0.01".to_string();
+        app.case_setup.step_index = 3;
+    });
+    app.active_tab = 2;
+    let output = frames_until_visible(ctx, app, &["Solve"]);
+    click(ctx, app, &output, "Solve");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert!(app.tab_enabled(3));
+    std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap()
+}
+
+/// Issue #57 — re-meshing replaces Case Setup's controlDict/fvSchemes/fvSolution with the
+/// meshing versions. Given the re-mesh left the same mesh on disk, When the user presses Ctrl+Z
+/// back to the solved step, Then the Case Setup files are written again from that step (the
+/// case on disk is the one Solve wrote), And F5 then starts the solver on it.
+#[test]
+fn test_issue_57_undo_past_a_remesh_rewrites_the_case_setup_files_then_f5_runs() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-same-mesh", 1);
+    let solved_schemes = mesh_then_solve(
+        &ctx,
+        &mut app,
+        &case_dir,
+        StubBackend::new()
+            .with_simulated_decomposition(1, "constant/polyMesh")
+            .with_golden_snappy_log(),
+    );
+    let solved_solution = std::fs::read_to_string(case_dir.join("system/fvSolution")).unwrap();
+
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    assert!(!app.case_setup.solved, "the re-mesh locked Run");
+    let meshing_schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+    assert_ne!(
+        meshing_schemes, solved_schemes,
+        "the re-mesh replaced fvSchemes"
+    );
+
+    for _ in 0..4 {
+        if app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    assert!(app.case_setup.solved, "Ctrl+Z reached the solved step");
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        solved_schemes,
+        "the case on disk is the one Solve wrote"
+    );
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSolution")).unwrap(),
+        solved_solution
+    );
+
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "F5 started the solver");
+    app.run_monitoring.stop();
+    frame(&ctx, &mut app, vec![]);
+
+    // Ctrl+Shift+Z goes forward again to the unsolved steps: Run locks again.
+    while app.undo.can_redo() {
+        press_undo_keys(&ctx, &mut app, true);
+    }
+    assert!(!app.case_setup.solved);
+    assert!(!app.tab_enabled(3));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 — Given the re-mesh left a different mesh on disk, When the user presses Ctrl+Z,
+/// Then the undo is refused with the reason and the next action, the case files are untouched,
+/// Run stays locked, And F5 starts no solver (it would run the meshing dictionaries).
+#[test]
+fn test_issue_57_undo_past_a_remesh_that_changed_the_mesh_is_refused_and_f5_does_nothing() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-new-mesh", 1);
+    let owner = "FoamFile\n{\n    note        \"nPoints:64 nCells:27 nFaces:108\";\n}\n";
+    mesh_then_solve(
+        &ctx,
+        &mut app,
+        &case_dir,
+        StubBackend::new()
+            .with_simulated_decomposition(1, "constant/polyMesh")
+            .with_golden_snappy_log()
+            .with_program_files(
+                "snappyHexMesh",
+                vec![("constant/polyMesh/owner".to_string(), owner.to_string())],
+            ),
+    );
+
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    assert!(!app.case_setup.solved);
+    let meshing_schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("the undo was refused");
+    assert_eq!(
+        banner.display_text(),
+        "Cannot undo: the mesh on disk is from a different mesh run than the one this step \
+         shows, and undo cannot bring a mesh back. To use other mesh settings, change them on \
+         the Mesh Workspace (S-02) and click Re-mesh."
+    );
+    let output = shown(&ctx, &mut app, &[banner.problem.as_str()]);
+    assert!(painted(&output, &banner.next_action));
+    assert!(!app.case_setup.solved);
+    assert!(!app.tab_enabled(3));
+    assert!(app.undo.can_undo(), "the undo stack is unchanged");
+    assert!(!app.undo.can_redo(), "nothing was undone");
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        meshing_schemes,
+        "no file was rewritten"
+    );
+
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "F5 started no solver");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 — an undo back to a solved step needs the Case Setup files written again; while
+/// meshing runs (the mesher is using the case files) it is refused, naming what to wait for.
+#[test]
+fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_meshing_runs() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-busy", 1);
+    mesh_then_solve(
+        &ctx,
+        &mut app,
+        &case_dir,
+        StubBackend::new()
+            .with_simulated_decomposition(1, "constant/polyMesh")
+            .with_golden_snappy_log()
+            .with_delay_polls(1_000_000),
+    );
+    app.active_tab = 1;
+    click_remesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Loading);
+    assert!(!app.case_setup.solved);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo while meshing is running"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(!app.case_setup.solved);
+    // Once meshing is cancelled, the same Ctrl+Z goes through and the refusal goes away.
+    app.mesh.cancel_mesh();
+    frame(&ctx, &mut app, vec![]);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.case_setup.solved, "{:?}", app.project_banner);
+    assert!(app.project_banner.is_none(), "the stale refusal is cleared");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Clicks "Re-mesh" on a meshed S-02 (the Populated state's button).
+fn click_remesh_button(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    let output = frames_until_visible(ctx, app, &[crate::screens::mesh_workspace::REMESH_LABEL]);
+    let pos = rect_of(&output, crate::screens::mesh_workspace::REMESH_LABEL).center();
+    frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    frame(ctx, app, vec![pointer(pos, true)]);
+    frame(ctx, app, vec![pointer(pos, false)]);
+    frame(ctx, app, vec![]);
+}
+
+/// Clicks "Re-mesh" and runs frames until that run has finished.
+fn remesh_through_s02(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    click_remesh_button(ctx, app);
+    frames_until(ctx, app, "the re-mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+}
+
+/// Issue #57, against the real solvers (v2406 and OpenFOAM 11, WSL `Ubuntu`, 1 core): mesh →
+/// Case Setup "Solve" → re-mesh with the same settings (the meshing dictionaries replace the
+/// solver's) → Ctrl+Z back to the solved step → the case files are the ones Solve wrote → F5
+/// runs the real solver to "End". Then a re-mesh with a coarser base cell size → Ctrl+Z is
+/// refused with its reason, Run stays locked, and F5 starts nothing.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_57_real_undo_past_a_remesh_on_both_versions() {
+    let evidence = std::env::var_os("STOKESFOAM_EVIDENCE_DIR").map(PathBuf::from);
+    let mut report = String::new();
+    for installation in [v2406(), v11()] {
+        let label = installation.version.label();
+        let (dir, case_dir, mut app, ctx, _) = s02_app(&format!("real-issue57-{label}"), 1);
+        app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.openfoam
+            .set_probe(Arc::new(wsl2_bridge::installation::WslProbe));
+        app.openfoam.choice.chosen = Some(installation.clone());
+        app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+        settle_detection(&mut app);
+        assert_eq!(app.openfoam.usable(), Ok(installation.clone()));
+        let wait_mesh = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(900);
+            while app.mesh.state == MeshState::Loading {
+                frame(ctx, app, vec![]);
+                assert!(std::time::Instant::now() < deadline, "meshing timed out");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let outcome = app.mesh.last_outcome.clone().unwrap();
+            assert!(
+                outcome.stage_failed.is_none(),
+                "{label}: meshing failed: {:?}\n{}",
+                app.mesh.error,
+                outcome.log_text
+            );
+        };
+
+        // Mesh (coarse, to keep the run short), then Case Setup's Solve through S-03.
+        app.mesh.resolution.base = "0.3".to_string();
+        app.mesh.resolution.base_derived = false;
+        click_mesh_button(&ctx, &mut app);
+        wait_mesh(&ctx, &mut app);
+        let patches =
+            crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
+                .expect("mesh patches");
+        app.mesh.override_recorded = true;
+        app.with_undo_snapshot(|app| {
+            app.case_setup.start(
+                case_writer::wizard_state::SolverFamily::SteadyIncompressibleRans,
+                &patches,
+            );
+            let wizard = &mut app.case_setup.wizard;
+            wizard.inlet_velocity_text = "10".to_string();
+            wizard.turbulence_intensity_text = "5".to_string();
+            wizard.turbulence_length_scale_text = "0.1".to_string();
+            wizard.kinematic_viscosity_text = "1.5e-5".to_string();
+            for role in &mut wizard.patch_roles {
+                if role.constraint_type().is_some() {
+                    continue;
+                }
+                let name = role.patch_name.to_lowercase();
+                role.role = Some(if name.contains("inlet") {
+                    case_writer::wizard_state::PatchRole::Inlet
+                } else if name.contains("outlet") {
+                    case_writer::wizard_state::PatchRole::Outlet
+                } else if name == "wing" || name == "fuselage" {
+                    case_writer::wizard_state::PatchRole::Wall
+                } else {
+                    case_writer::wizard_state::PatchRole::Freestream
+                });
+            }
+            app.case_setup.step_index = 3;
+        });
+        app.active_tab = 2;
+        let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+        click(&ctx, &mut app, &output, "Solve");
+        assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+        let read = |name: &str| std::fs::read_to_string(case_dir.join(name)).unwrap();
+        let solved = [
+            read("system/controlDict"),
+            read("system/fvSchemes"),
+            read("system/fvSolution"),
+        ];
+
+        // Re-mesh with the same settings: Run locks; the meshing dictionaries are on disk.
+        app.active_tab = 1;
+        click_remesh_button(&ctx, &mut app);
+        wait_mesh(&ctx, &mut app);
+        assert!(!app.case_setup.solved, "{label}: the re-mesh locked Run");
+        assert_ne!(
+            read("system/fvSchemes"),
+            solved[1],
+            "{label}: meshing fvSchemes"
+        );
+
+        // Ctrl+Z back to the solved step: the files are the ones Solve wrote.
+        for _ in 0..6 {
+            if app.case_setup.solved || app.project_banner.is_some() {
+                break;
+            }
+            press_undo_keys(&ctx, &mut app, false);
+        }
+        assert!(
+            app.case_setup.solved,
+            "{label}: {:?}",
+            app.project_banner.as_ref().map(|b| b.display_text())
+        );
+        assert_eq!(
+            read("system/controlDict"),
+            solved[0],
+            "{label}: controlDict"
+        );
+        assert_eq!(read("system/fvSchemes"), solved[1], "{label}: fvSchemes");
+        assert_eq!(read("system/fvSolution"), solved[2], "{label}: fvSolution");
+
+        // F5 runs the real solver on it (a short run).
+        let control =
+            run_control::sweep::set_top_level_entry(&read("system/controlDict"), "endTime", "20")
+                .expect("endTime set");
+        std::fs::write(case_dir.join("system/controlDict"), control).unwrap();
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+        );
+        assert!(
+            app.run_monitoring.is_running(),
+            "{label}: F5 started the solver"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+        while app.run_monitoring.is_running() {
+            app.run_monitoring.poll();
+            assert!(std::time::Instant::now() < deadline, "solve timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let record = app.run_monitoring.history.records.last().unwrap().clone();
+        let run_log =
+            std::fs::read_to_string(record.log_path.as_ref().expect("a solver log")).unwrap();
+        assert!(
+            app.run_monitoring.error.is_none(),
+            "{label}: {:?}\n{run_log}",
+            app.run_monitoring.error
+        );
+        let last_line = run_log
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(last_line, "End", "{label}: the solver log ends with End");
+        let runs_after_f5 = app.run_monitoring.history.records.len();
+        report.push_str(&format!(
+            "{label}: same-mesh re-mesh -> Ctrl+Z restored solved files (controlDict, fvSchemes, \
+             fvSolution byte-equal) -> F5 solver log ends '{last_line}' ({} lines)\n",
+            run_log.lines().count()
+        ));
+
+        // A re-mesh with a coarser base cell size, then Ctrl+Z: refused, Run stays locked.
+        app.active_tab = 1;
+        app.mesh.resolution.base = "0.4".to_string();
+        app.mesh.resolution.base_derived = false;
+        frame(&ctx, &mut app, vec![]);
+        click_remesh_button(&ctx, &mut app);
+        wait_mesh(&ctx, &mut app);
+        assert!(!app.case_setup.solved);
+        let meshing_schemes = read("system/fvSchemes");
+        app.project_banner = None;
+        press_undo_keys(&ctx, &mut app, false);
+        let banner = app
+            .project_banner
+            .clone()
+            .unwrap_or_else(|| panic!("{label}: the undo past a changed mesh was refused"));
+        assert!(
+            banner.problem.starts_with("Cannot undo: the mesh on disk"),
+            "{label}: {}",
+            banner.display_text()
+        );
+        assert!(!app.case_setup.solved && !app.tab_enabled(3));
+        assert_eq!(
+            read("system/fvSchemes"),
+            meshing_schemes,
+            "{label}: untouched"
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+        );
+        assert!(
+            !app.run_monitoring.is_running(),
+            "{label}: F5 started nothing"
+        );
+        assert_eq!(app.run_monitoring.history.records.len(), runs_after_f5);
+        report.push_str(&format!(
+            "{label}: changed-mesh re-mesh -> Ctrl+Z refused: \"{}\"; Run locked; F5 started \
+             nothing\n",
+            banner.display_text()
+        ));
+        if let Some(evidence) = &evidence {
+            let out = evidence.join(label);
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("run.log"), &run_log).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    eprintln!("{report}");
+    if let Some(evidence) = &evidence {
+        std::fs::write(evidence.join("summary.txt"), &report).unwrap();
+    }
+}
+
 /// Issue #91: menu labels read while other threads allocate and fill memory (what a parallel
 /// test run does) must always be the real labels. `labels` is the reader under test.
 #[cfg(windows)]
@@ -7135,6 +7593,257 @@ fn test_issue_91_native_menu_labels_hold_under_allocation_churn() {
         wrong.len(),
         wrong.first()
     );
+}
+
+/// Issue #57 review: a stub re-mesh that leaves the same mesh as `s02_app`'s first run.
+fn same_mesh_again() -> StubBackend {
+    StubBackend::new()
+        .with_simulated_decomposition(1, "constant/polyMesh")
+        .with_golden_snappy_log()
+}
+
+/// Issue #57 review: makes one edit that writes no file (the domain), so Ctrl+Z goes back to
+/// the solved step without anything else changing.
+fn unrelated_edit(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords += 1.0);
+    frame(ctx, app, vec![]);
+}
+
+/// Issue #57 review — Given a solved case whose `0/U` was then edited by hand in a text editor,
+/// When the user undoes an unrelated edit back to the solved step (which would write the Case
+/// Setup files again), Then the undo is refused naming `0/U` and the next action, And the hand
+/// edit is still on disk — never overwritten silently.
+#[test]
+fn test_issue_57_undo_never_overwrites_a_hand_edit() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-hand-edit", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let hand = format!(
+        "{}\n// edited by hand\n",
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap()
+    );
+    std::fs::write(case_dir.join("0/U"), &hand).unwrap();
+    unrelated_edit(&ctx, &mut app);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert_eq!(
+        banner.problem,
+        "Cannot undo: this step needs the Case Setup files written again, and 0/U changed \
+         outside StokesFOAM since it last wrote it."
+    );
+    assert!(banner
+        .next_action
+        .contains("click Solve on Case Setup (S-03)"));
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        hand,
+        "the hand edit is kept"
+    );
+    assert!(
+        app.undo.can_undo() && !app.undo.can_redo(),
+        "nothing was undone"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given a solved case that a stopped run left set to resume (`startFrom
+/// latestTime;` in its controlDict), When the user undoes an unrelated edit back to the solved
+/// step, Then nothing is refused or rewritten, And the controlDict still resumes from the latest
+/// time.
+#[test]
+fn test_issue_57_undo_keeps_resume_start_from() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-resume", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    let resumed = run_control::sweep::set_top_level_entry(&control, "startFrom", "latestTime")
+        .expect("startFrom set");
+    std::fs::write(case_dir.join("system/controlDict"), &resumed).unwrap();
+    let schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+    unrelated_edit(&ctx, &mut app);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap(),
+        resumed,
+        "Resume's startFrom is kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        schemes
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given a same-mesh re-mesh replaced the solver dictionaries, When the
+/// rewrite Ctrl+Z needs fails part-way (`0/nut` cannot be written), Then the undo is refused
+/// with the reason, every Case Setup file is put back exactly as it was (all-or-nothing), And
+/// Run stays locked.
+#[test]
+fn test_issue_57_failed_rewrite_puts_every_file_back() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-rollback", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    let before: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    let nut = case_dir.join("0/nut");
+    let mut readonly = std::fs::metadata(&nut).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&nut, readonly).unwrap();
+    for _ in 0..4 {
+        if app.project_banner.is_some() || app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    let mut writable = std::fs::metadata(&nut).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&nut, writable).unwrap();
+    let banner = app.project_banner.clone().expect("the rewrite failed");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo: the case files for that step could not be written again"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(
+        banner
+            .problem
+            .ends_with("Every file was put back as it was."),
+        "{}",
+        banner.problem
+    );
+    let after: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    assert_eq!(after, before, "every Case Setup file is as it was");
+    assert!(!app.case_setup.solved && !app.tab_enabled(3));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Redo is checked like Undo: Given Ctrl+Z went back past a same-mesh
+/// re-mesh, When the mesh on disk is then replaced (another program, another run) and the user
+/// presses Ctrl+Shift+Z, Then the redo is refused with the reason, And nothing changes (the
+/// step can still be redone, Run stays as it was).
+#[test]
+fn test_issue_57_redo_is_refused_when_the_mesh_changed() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-redo", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    for _ in 0..4 {
+        if app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    assert!(app.case_setup.solved && app.project_banner.is_none());
+    while app.undo.can_redo() {
+        let redone = app.undo.can_redo();
+        std::fs::write(
+            case_dir.join("constant/polyMesh/owner"),
+            "FoamFile\n{\n    note        \"nCells:64\";\n}\n",
+        )
+        .unwrap();
+        press_undo_keys(&ctx, &mut app, true);
+        if app.project_banner.is_some() {
+            assert!(redone);
+            break;
+        }
+    }
+    let banner = app.project_banner.clone().expect("a redo was refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot redo: the mesh on disk is from a different mesh run"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(app.undo.can_redo(), "the refused step can still be redone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — a state saved before the stamps were recorded (`disk_stamp` and
+/// `written_stamp` both `None`, as in a project from before issue #57): its mesh cannot be
+/// checked, so that check is skipped (documented in `reconcile_case_files`), and as it says
+/// the case was written, the Case Setup files are written again from it — unless one was
+/// edited by hand, which the other tests cover.
+#[test]
+fn test_issue_57_legacy_state_without_stamps_skips_the_mesh_check_and_rewrites() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-legacy", 1);
+    let solved_schemes = mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    let mut legacy = app.current_project_state();
+    legacy.mesh.disk_stamp = None;
+    legacy.case_setup.written_stamp = None;
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    // A different mesh on disk: with no stamp, the legacy step cannot tell.
+    std::fs::write(
+        case_dir.join("constant/polyMesh/owner"),
+        "FoamFile\n{\n    note        \"nCells:64\";\n}\n",
+    )
+    .unwrap();
+    app.undo.push(legacy);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        solved_schemes,
+        "written again from the legacy step"
+    );
+    assert!(app.case_setup.written_stamp.is_some(), "stamped now");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given the solver is running, When Ctrl+Z goes to a step whose Case Setup
+/// files must be written again, Then it is refused while the run uses them, naming what to wait
+/// for, And no file is touched.
+#[test]
+fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_the_solver_runs() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-solving", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let mut legacy = app.current_project_state();
+    legacy.case_setup.written_stamp = None;
+    queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert!(app.run_monitoring.is_running());
+    let before: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    app.undo.push(legacy);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo while the solver is running"),
+        "{}",
+        banner.display_text()
+    );
+    let after: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    assert_eq!(after, before, "no file touched");
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Issue #53 / Layout floor: the window's client area at the 1024 x 768 minimum (the native

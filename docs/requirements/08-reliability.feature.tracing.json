@@ -142,6 +142,56 @@
         "conops": [],
         "claude_md": []
       }
+    },
+    {
+      "id": "TOR-08-UzI6Vgm",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Autosave is part of the project-management scope, and letting the engineer choose its interval tunes that protection to the pace of their editing."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S2",
+            "step": 1,
+            "paraphrase": "Autosave runs quietly in the background while the engineer edits, and this setting controls how often it fires and keeps that choice across a restart."
+          }
+        ],
+        "claude_md": [
+          {
+            "section": "UX Baseline",
+            "line": "Undo",
+            "paraphrase": "Autosave is what keeps unsaved edits and form input across an accidental reload, and this requirement sets how often that protection runs."
+          }
+        ]
+      }
+    },
+    {
+      "id": "TOR-08-etZNIuv",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Because autosave is in MVP project-management scope, an invalid interval that would silently break background saving must be turned away at entry."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S2",
+            "step": 1,
+            "paraphrase": "The background save cadence the engineer relies on must be a valid whole-second value, so a bad entry is refused instead of stored."
+          }
+        ],
+        "claude_md": [
+          {
+            "section": "UX Baseline",
+            "line": "Forms",
+            "paraphrase": "A rejected interval is reported as text beside its field with the problem and fix named, and focus moves to that field, as the forms convention requires."
+          }
+        ]
+      }
     }
   ],
   "coverage_gaps": [
