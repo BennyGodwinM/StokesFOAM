@@ -711,42 +711,89 @@ fn force_stopped_mid_edit(dir: &Path, name: &str, active_tab: usize) -> Persiste
 /// TOR-08-9pSr1Ek — Given the application was force-stopped mid-edit, When the application is
 /// relaunched, Then a "Recover Project?" prompt is visible within 3 seconds — on every
 /// workflow tab the previous run was showing, not only the Geometry tab.
+///
+/// Issue #130: checked so that machine load cannot fail it, yet a late prompt still does.
+/// - The prompt is decided while the app is constructed (`from_persisted`), before any frame:
+///   it never waits on a background job or a timer.
+/// - It is painted within `MAX_FRAMES` frames — the frames egui needs to size a new window.
+///   A prompt deferred to a later frame, or behind a timer, fails here whatever the load.
+/// - The app's own work — construction plus those frames, not the test's set-up — takes under
+///   3 s. Measured up to `ATTEMPTS` times per tab, so a load spike on a busy test machine
+///   passes on a retry, while a prompt that is really late fails every attempt.
 #[test]
 fn test_tor_08_9psr1ek_recover_prompt_visible_within_3s_on_every_tab() {
+    const MAX_FRAMES: usize = 2;
+    const ATTEMPTS: usize = 3;
+    let budget = std::time::Duration::from_secs(3);
+    let wanted = [
+        RECOVER_DIALOG_TITLE,
+        RECOVER_DIALOG_BODY,
+        "Discard",
+        "Recover",
+    ];
     for tab in 0..WORKFLOW_TABS.len() {
-        let dir = unique_dir("recover-prompt");
-        let name = "Crash Study";
-        let persisted = force_stopped_mid_edit(&dir, name, tab);
+        let mut timings = Vec::new();
+        for attempt in 1..=ATTEMPTS {
+            let dir = unique_dir("recover-prompt");
+            let name = "Crash Study";
+            let persisted = force_stopped_mid_edit(&dir, name, tab);
 
-        // When the application is relaunched.
-        let relaunched_at = Instant::now();
-        let mut app = relaunch(persisted);
-        let ctx = egui::Context::default();
-        let output = frames_until_visible(
-            &ctx,
-            &mut app,
-            &[
-                RECOVER_DIALOG_TITLE,
-                RECOVER_DIALOG_BODY,
-                "Discard",
-                "Recover",
-            ],
-        );
-        // Then visible within 3 seconds.
-        assert!(
-            relaunched_at.elapsed() < std::time::Duration::from_secs(3),
-            "tab {tab}: prompt took {:?}",
-            relaunched_at.elapsed()
-        );
-        assert_eq!(app.active_tab, tab);
-        assert!(app.any_modal_open(), "the prompt is modal");
-        // Wireframe button order: Discard, then Recover.
-        assert!(rect_of(&output, "Discard").min.x < rect_of(&output, "Recover").min.x);
-        // The safe option (Recover) has focus.
-        frame(&ctx, &mut app, vec![]);
-        let (_, recover_id) = app.geometry.recover_button_ids.unwrap();
-        assert_eq!(ctx.memory(|m| m.focused()), Some(recover_id), "tab {tab}");
-        let _ = std::fs::remove_dir_all(&dir);
+            // When the application is relaunched: its construction, as `StokesFoamApp::new`.
+            let started = Instant::now();
+            let mut app = StokesFoamApp::from_persisted(persisted, Mode::Dark, false, None);
+            let mut app_time = started.elapsed();
+            assert!(
+                app.pending_recovery.is_some() && app.geometry.recover_dialog_open,
+                "tab {tab}: the unclean shutdown is detected while the app is constructed"
+            );
+            // The test's own set-up (not the app's work): settle the fixture installation
+            // detection, as `relaunch` does, so no background result wakes a frame.
+            settle_detection(&mut app);
+            if app.openfoam.choice.chosen.is_none() {
+                app.openfoam.choice.chosen = Some(v2406());
+            }
+
+            // Then the prompt is painted within MAX_FRAMES frames.
+            let ctx = egui::Context::default();
+            let frames_started = Instant::now();
+            let mut shown = None;
+            for n in 1..=MAX_FRAMES {
+                let output = frame(&ctx, &mut app, vec![]);
+                let painted = text_list(&output);
+                if wanted.iter().all(|w| painted.iter().any(|p| p == w)) {
+                    shown = Some(output);
+                    break;
+                }
+                assert!(
+                    n < MAX_FRAMES,
+                    "tab {tab}: prompt not painted within {MAX_FRAMES} frames"
+                );
+            }
+            let output = shown.expect("the prompt is painted");
+            app_time += frames_started.elapsed();
+
+            assert_eq!(app.active_tab, tab);
+            assert!(app.any_modal_open(), "the prompt is modal");
+            // Wireframe button order: Discard, then Recover.
+            assert!(rect_of(&output, "Discard").min.x < rect_of(&output, "Recover").min.x);
+            // The safe option (Recover) has focus.
+            frame(&ctx, &mut app, vec![]);
+            let (_, recover_id) = app.geometry.recover_button_ids.unwrap();
+            assert_eq!(ctx.memory(|m| m.focused()), Some(recover_id), "tab {tab}");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Then visible within 3 seconds.
+            timings.push(app_time);
+            if app_time < budget {
+                break;
+            }
+            assert!(
+                attempt < ATTEMPTS,
+                "tab {tab}: the prompt took over {budget:?} on every one of {ATTEMPTS} \
+                 relaunches: {timings:?}"
+            );
+        }
     }
 }
 
