@@ -13447,3 +13447,54 @@ fn test_issue_177_the_149_confirmations_keep_tab_inside_and_cancel_gives_the_scr
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// Issue #183: after "Discard the record" is confirmed from the keyboard, the button that opened
+/// the dialog is gone with the record, and focus lands on the open screen's workflow tab (the
+/// nearest control that remains), so the next Tab moves on instead of restarting at the menu bar.
+#[test]
+fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
+    let (dir, mut app, ctx) = dock_app("issue183");
+    // The Mesh tab is open (not the first tab), so landing on it differs from restarting at the
+    // first control of the window.
+    app.active_tab = 1;
+    app.unrecorded_history = vec![UnrecordedHistory {
+        project_dir: dir.clone(),
+        project_name: "Edge Study".to_string(),
+        edits: vec!["Domain downstream (chords)".to_string()],
+        total_edits: 1,
+        earlier_session: false,
+    }];
+    app.unrecorded_confirm_open = true;
+    app.unrecorded_confirm_needs_focus = true;
+    for _ in 0..4 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let none = egui::Modifiers::NONE;
+    // Cancel has focus (the safe default); Tab moves to "Discard the record"; Enter confirms.
+    step_with(&mut app, &ctx, none, vec![key(egui::Key::Tab, none)]);
+    step_with(&mut app, &ctx, none, vec![]);
+    step_with(&mut app, &ctx, none, vec![key(egui::Key::Enter, none)]);
+    for _ in 0..3 {
+        step_with(&mut app, &ctx, none, vec![]);
+    }
+    assert!(
+        app.unrecorded_history.is_empty(),
+        "the record was discarded"
+    );
+    assert!(!app.unrecorded_confirm_open, "the dialog closed");
+    let landed = focused_rect(&ctx).expect("focus did not go nowhere");
+    // The workflow bar is the top row (y 2 to 20); its first tab is the window's first control.
+    assert!(
+        landed.max.y < 30.0 && landed.min.x > 150.0,
+        "focus is on the open (second) workflow tab, not the first control: {landed:?}"
+    );
+    // The next Tab goes on from there rather than restarting at the first control.
+    step_with(&mut app, &ctx, none, vec![key(egui::Key::Tab, none)]);
+    step_with(&mut app, &ctx, none, vec![]);
+    let next = focused_rect(&ctx).expect("the next Tab still has somewhere to go");
+    assert!(
+        next.min.x > landed.min.x || next.min.y > landed.min.y,
+        "Tab moved on from {landed:?} to {next:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
