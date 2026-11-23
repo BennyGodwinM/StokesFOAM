@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wsl2_bridge::Backend;
 
+/// A study's folder is `convergence-study-<id>` beside its base case (S-06 names it so).
+pub const STUDY_FOLDER_PREFIX: &str = "convergence-study-";
+
 /// How long `run_study` waits between polls of a running solver.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -131,6 +134,12 @@ pub struct ConvergenceStudy {
     pub results: Vec<QuantityResult>,
     /// Why the study stopped, if it did not complete.
     pub failure: Option<String>,
+    /// Issue #40: the id of the run this study covers — the latest run of `base_case` when the
+    /// study started, whose case and mesh `mesh-0` copies as they are. The credibility record
+    /// counts the study's mesh convergence for that run only. `None` when the case had no run
+    /// yet, and for studies saved before this field existed: they cover no run.
+    #[serde(default)]
+    pub run_id: Option<String>,
 }
 
 impl ConvergenceStudy {
@@ -165,7 +174,14 @@ impl ConvergenceStudy {
             cases,
             results: Vec::new(),
             failure: None,
+            run_id: None,
         }
+    }
+
+    /// Issue #40: the study, recorded as covering run `run_id` (see `covered_run`).
+    pub fn covering(mut self, run_id: Option<String>) -> Self {
+        self.run_id = run_id;
+        self
     }
 
     pub fn is_complete(&self) -> bool {
@@ -181,6 +197,20 @@ impl ConvergenceStudy {
     pub fn headline_gci_percent(&self) -> Option<f64> {
         self.results.first().map(|r| r.gci.gci_fine21 * 100.0)
     }
+}
+
+/// Issue #40: which study, if any, the credibility record of a run cites for mesh convergence
+/// — and, when none, why not (`StudyStore::mesh_study_for_run`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeshStudy<'a> {
+    /// The latest completed study that covers the run.
+    Covers(&'a ConvergenceStudy),
+    /// No completed study of the run's case.
+    NoStudy,
+    /// The case's latest completed study covers another run (named).
+    OtherRun(&'a str),
+    /// The case's latest completed study was saved before studies recorded their run.
+    Unbound,
 }
 
 /// Every study recorded for a project, in `<project>.convergence.json`.
@@ -220,16 +250,145 @@ impl StudyStore {
         }
     }
 
-    pub fn latest_completed_for(&self, base_case: &Path) -> Option<&ConvergenceStudy> {
-        self.studies
+    /// Issue #40: what the credibility record of run `run_id` (a run of `base_case`) cites for
+    /// mesh convergence — the latest completed study covering it, else why there is none.
+    pub fn mesh_study_for_run(&self, base_case: &Path, run_id: &str) -> MeshStudy<'_> {
+        if let Some(study) = self.latest_completed_for_run(base_case, run_id) {
+            return MeshStudy::Covers(study);
+        }
+        match self
+            .studies
             .iter()
             .rev()
             .find(|s| s.base_case == base_case && s.is_complete())
+        {
+            Some(s) => match &s.run_id {
+                Some(other) => MeshStudy::OtherRun(other),
+                None => MeshStudy::Unbound,
+            },
+            None => MeshStudy::NoStudy,
+        }
+    }
+
+    /// Issue #40: the latest completed study of `base_case` that covers run `run_id` — the one
+    /// the credibility record of that run cites.
+    pub fn latest_completed_for_run(
+        &self,
+        base_case: &Path,
+        run_id: &str,
+    ) -> Option<&ConvergenceStudy> {
+        self.studies.iter().rev().find(|s| {
+            s.base_case == base_case && s.is_complete() && s.run_id.as_deref() == Some(run_id)
+        })
     }
 
     pub fn latest(&self) -> Option<&ConvergenceStudy> {
         self.studies.last()
     }
+}
+
+/// Issue #40: why a convergence study cannot be bound to a run of its base case — each names
+/// the problem; `next_action` names what the user does about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoverRefusal {
+    /// No recorded run solved the base case.
+    NoRun,
+    /// The latest run of the base case did not finish successfully.
+    RunNotFinished { run_id: String, status: String },
+    /// The base case has no mesh (`constant/polyMesh`).
+    NoMesh,
+    /// The base case was meshed again after its latest run started.
+    ReMeshed { run_id: String },
+}
+
+impl std::fmt::Display for CoverRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoverRefusal::NoRun => write!(f, "this case has not been run yet"),
+            CoverRefusal::RunNotFinished { run_id, status } => write!(
+                f,
+                "the latest run of this case ({run_id}) did not finish successfully ({status})"
+            ),
+            CoverRefusal::NoMesh => write!(f, "this case has no mesh (constant/polyMesh)"),
+            CoverRefusal::ReMeshed { run_id } => write!(
+                f,
+                "this case was re-meshed after its latest run ({run_id}), so no run used the \
+                 current mesh"
+            ),
+        }
+    }
+}
+
+impl CoverRefusal {
+    pub fn next_action(&self) -> &'static str {
+        match self {
+            CoverRefusal::NoMesh => {
+                "Generate the mesh on the Mesh Workspace (S-02), run the case on Run & \
+                 Monitoring (S-04), then start the study again."
+            }
+            CoverRefusal::NoRun => {
+                "Run the base case on Run & Monitoring (S-04) first, then start the study again."
+            }
+            CoverRefusal::RunNotFinished { .. } | CoverRefusal::ReMeshed { .. } => {
+                "Run the base case again on Run & Monitoring (S-04) until it finishes, then \
+                 start the study again."
+            }
+        }
+    }
+}
+
+/// The mesh files only mesh generation writes (`blockMesh`, `snappyHexMesh`, and the
+/// `reconstructPar -constant` of a parallel mesh). A parallel solve's own `reconstructPar`
+/// leaves them alone — though OpenFOAM 11's adds `constant/polyMesh/cellProc`, so the whole
+/// folder's newest file is not a mesh time.
+const MESH_FILES: [&str; 5] = ["points", "faces", "owner", "neighbour", "boundary"];
+
+/// When the base case's current mesh was written: its newest `MESH_FILES` modification time,
+/// as the same fixed-format UTC RFC 3339 text runs record (`YYYY-MM-DDTHH:MM:SSZ`, ordered as
+/// text). `None` when the case has no mesh.
+fn mesh_written_at(case_dir: &Path) -> Option<String> {
+    let mesh = case_dir.join("constant").join("polyMesh");
+    MESH_FILES
+        .iter()
+        .filter_map(|f| std::fs::metadata(mesh.join(f)).ok()?.modified().ok())
+        .max()
+        .map(change_history::rfc3339_from_system_time)
+}
+
+/// Issue #40: the run a study of `base_case` started now covers — the latest run in `runs` that
+/// solved `base_case`, whose case and current mesh `mesh-0` copies as they are. Refused (named,
+/// with the next action) when no run solved it, when that latest run did not finish
+/// successfully (Converged, or Finished: exited 0 without meeting its criteria), when the case
+/// has no mesh, or when the case was meshed again after that run started — a study must never be
+/// bound to a run of another mesh.
+pub fn covered_run(
+    runs: &run_control::history::RunHistory,
+    base_case: &Path,
+) -> Result<String, CoverRefusal> {
+    use run_control::history::RunStatusRecord;
+    let run = runs
+        .records
+        .iter()
+        .rev()
+        .find(|r| r.case_dir.as_deref() == Some(base_case))
+        .ok_or(CoverRefusal::NoRun)?;
+    if !matches!(
+        run.status,
+        RunStatusRecord::Converged | RunStatusRecord::Finished
+    ) {
+        return Err(CoverRefusal::RunNotFinished {
+            run_id: run.id.clone(),
+            status: run.status.label().to_string(),
+        });
+    }
+    let meshed_at = mesh_written_at(base_case).ok_or(CoverRefusal::NoMesh)?;
+    // Same second counts as before the run: the mesh is always written before the run starts.
+    if meshed_at > run.started_at {
+        return Err(CoverRefusal::ReMeshed {
+            run_id: run.id.clone(),
+        });
+    }
+    Ok(run.id.clone())
 }
 
 fn contains_shell_metacharacters(s: &str) -> bool {
@@ -271,10 +430,112 @@ pub fn prepare_study(
     prepare_study_cancellable(original_case, study_dir, ratio, &AtomicBool::new(false))
 }
 
+/// Issue #41: a study's case geometry — `dimension` 2 or 3, which sets the representative cell
+/// size `h = N^(-1/d)`, and for a 2D case the hex blocks' local axis that is one cell thick in
+/// every block (the direction the study must not refine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StudyGeometry {
+    pub dimension: u8,
+    pub one_cell_axis: Option<usize>,
+}
+
+/// Issue #41: reads the geometry of the case in `case_dir`. It is 2D when its mesh
+/// (`constant/polyMesh/boundary`) has an `empty` patch (planar 2D) or a `wedge` patch, with faces,
+/// (axisymmetric) — one cell thick, the front and back not solved — and 3D otherwise. A 2D
+/// case's one-cell direction is the local hex axis whose cell count is 1 in every block of its
+/// `system/blockMeshDict`; a 2D case without exactly one such axis is an error naming the
+/// problem, since refining it would add cells through the thickness.
+pub fn study_geometry(case_dir: &Path) -> io::Result<StudyGeometry> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let boundary_text =
+        std::fs::read_to_string(case_dir.join("constant").join("polyMesh").join("boundary"))
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("the case has no readable mesh (constant/polyMesh/boundary: {e})"),
+                )
+            })?;
+    let patches = post_processing::poly_mesh::parse_boundary(&boundary_text).map_err(|_| {
+        invalid("the case's constant/polyMesh/boundary file could not be read".to_string())
+    })?;
+    // Only a patch that has faces makes the case 2D: an `empty` or `wedge` patch with no faces
+    // (e.g. a leftover default patch) is in a 3D mesh too (PR #119 review).
+    let two_d = patches
+        .iter()
+        .any(|p| p.n_faces > 0 && (p.patch_type == "empty" || p.patch_type == "wedge"));
+    if !two_d {
+        return Ok(StudyGeometry {
+            dimension: 3,
+            one_cell_axis: None,
+        });
+    }
+    let dict =
+        std::fs::read_to_string(case_dir.join("system").join("blockMeshDict")).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("the case has no readable system/blockMeshDict ({e})"),
+            )
+        })?;
+    // Scaling by a tiny factor sets every count to 1; keeping axis k changes nothing exactly
+    // when axis k is already 1 in every block — so no cell-count parsing is duplicated here.
+    let rescale = |keep| meshing::case_writer::rescale_block_mesh_cells_except(&dict, 1e-9, keep);
+    let all_ones = rescale(None)?;
+    let one_cell_axes: Vec<usize> = (0..3)
+        .filter(|&k| rescale(Some(k)).is_ok_and(|t| t == all_ones))
+        .collect();
+    match one_cell_axes.as_slice() {
+        [axis] => Ok(StudyGeometry {
+            dimension: 2,
+            one_cell_axis: Some(*axis),
+        }),
+        _ => Err(invalid(
+            "the case is 2D (it has an empty or wedge patch) but its blockMeshDict blocks do \
+             not share exactly one direction that is one cell thick, so it cannot be refined \
+             in-plane"
+                .to_string(),
+        )),
+    }
+}
+
 /// `prepare_study`, checking `cancelled` before every file it copies — copying a large mesh
 /// can take a long time, and the UX Baseline requires anything over 10 s to be cancellable.
 /// A cancel returns an `Interrupted` error ("the study was cancelled").
 pub fn prepare_study_cancellable(
+    original_case: &Path,
+    study_dir: &Path,
+    ratio: RefinementRatio,
+    cancelled: &AtomicBool,
+) -> io::Result<[PathBuf; 3]> {
+    // Issue #42: logged by the study's id — the `N` of its `convergence-study-N` folder, the
+    // same identifier `run_study` logs — never by its path (another folder name as it is).
+    let folder = study_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let folder = folder
+        .strip_prefix(STUDY_FOLDER_PREFIX)
+        .map(str::to_string)
+        .unwrap_or(folder);
+    tracing::info!(
+        "Convergence study {folder}: preparing the meshes — copying the case and refining \
+         its blockMeshDict cell counts by {:.4} and {:.4}",
+        ratio.value(),
+        ratio.value().powi(2)
+    );
+    let result = prepare_study_files(original_case, study_dir, ratio, cancelled);
+    match &result {
+        Ok(_) => tracing::info!("Convergence study {folder}: the three case copies are ready"),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            tracing::warn!("Convergence study {folder}: stopped while preparing — {e}")
+        }
+        Err(e) => {
+            tracing::error!("Convergence study {folder}: could not prepare the meshes — {e}")
+        }
+    }
+    result
+}
+
+fn prepare_study_files(
     original_case: &Path,
     study_dir: &Path,
     ratio: RefinementRatio,
@@ -295,10 +556,18 @@ pub fn prepare_study_cancellable(
             format!("the case has no readable system/blockMeshDict ({e})"),
         )
     })?;
-    // Fail before copying anything if the dict cannot be refined.
+    // Fail before copying anything if the dict cannot be refined. Issue #41: a 2D case keeps
+    // its one-cell direction one cell thick; only the in-plane directions are refined.
+    let geometry = study_geometry(original_case)?;
     let refined: Vec<String> = [ratio.value(), ratio.value().powi(2)]
         .iter()
-        .map(|f| meshing::case_writer::rescale_block_mesh_cells(&block_mesh_text, *f))
+        .map(|f| {
+            meshing::case_writer::rescale_block_mesh_cells_except(
+                &block_mesh_text,
+                *f,
+                geometry.one_cell_axis,
+            )
+        })
         .collect::<io::Result<_>>()?;
 
     std::fs::create_dir_all(study_dir)?;
@@ -314,7 +583,7 @@ pub fn prepare_study_cancellable(
 fn is_solver_output_dir(name: &str) -> bool {
     name.starts_with("processor")
         || name == "postProcessing"
-        || name.starts_with("convergence-study-")
+        || name.starts_with(STUDY_FOLDER_PREFIX)
         || name.parse::<f64>().map(|t| t != 0.0).unwrap_or(false)
 }
 
@@ -484,11 +753,27 @@ pub fn run_study(
     cancelled: &AtomicBool,
     on_update: &mut dyn FnMut(&ConvergenceStudy),
 ) {
+    // Issue #42: the study's progress in the application log — named by study and case, never
+    // by a full path (Security Baseline).
+    let quantities: Vec<&str> = study.quantities.iter().map(|q| q.label()).collect();
+    tracing::info!(
+        "Convergence study {}: started — {} meshes, refinement ratio {}, quantities {}, \
+         tolerance {}%, {}D, {} core(s), OpenFOAM {}",
+        study.id,
+        study.cases.len(),
+        study.ratio.label(),
+        quantities.join(", "),
+        study.tolerance_percent,
+        study.dimension,
+        num_cores,
+        installation.version.label()
+    );
     for i in 0..study.cases.len() {
         let dir = study.cases[i].dir.clone();
         let name = study.cases[i].name.clone();
 
         if !dir.join("constant").join("polyMesh").join("owner").exists() {
+            tracing::info!("Convergence study {}: {name}: meshing", study.id);
             study.cases[i].status = CaseStatus::Meshing;
             on_update(study);
             let mut backend = make_backend();
@@ -500,43 +785,61 @@ pub fn run_study(
                 cancelled,
             );
             if outcome.cancelled || cancelled.load(Ordering::Relaxed) {
-                return fail(study, i, "the study was cancelled".to_string(), on_update);
-            }
-            if let Some(stage) = outcome.stage_failed {
                 return fail(
                     study,
                     i,
-                    format!("{name}: {} failed", stage.program()),
+                    "the study was cancelled".to_string(),
+                    StopLog::Cancelled,
                     on_update,
                 );
             }
+            if let Some(stage) = outcome.stage_failed {
+                let why = format!("{name}: {} failed", stage.program());
+                return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
+            }
         }
 
+        tracing::info!("Convergence study {}: {name}: solving", study.id);
         study.cases[i].status = CaseStatus::Solving;
         on_update(study);
         let mut session = match RunSession::start(installation, &dir, make_backend(), num_cores) {
             Ok(s) => s,
             Err(e) => {
-                let why = match e {
-                    wsl2_bridge::BackendError::Unreachable { distribution } => format!(
-                        "{name}: the solver could not start (WSL2 distribution '{distribution}' was not found)"
-                    ),
-                    wsl2_bridge::BackendError::ProcessError(msg) => {
-                        format!("{name}: the solver could not start ({msg})")
+                // The message a process error carries can hold the case path (an unsafe
+                // character, a path off a Windows drive): S-06 shows it; the log names only the
+                // case and the kind of error.
+                let (why, logged) = match e {
+                    wsl2_bridge::BackendError::Unreachable { distribution } => {
+                        let why = format!(
+                            "{name}: the solver could not start (WSL2 distribution \
+                             '{distribution}' was not found)"
+                        );
+                        (why.clone(), why)
                     }
+                    wsl2_bridge::BackendError::ProcessError(msg) => (
+                        format!("{name}: the solver could not start ({msg})"),
+                        format!("{name}: the solver could not start (process error)"),
+                    ),
                 };
-                return fail(study, i, why, on_update);
+                return fail(study, i, why, StopLog::Failed(logged), on_update);
             }
         };
         while session.status == RunStatus::Running {
             if cancelled.load(Ordering::Relaxed) {
                 // A solver that could not be stopped cleanly is still named in the failure, so
-                // the user knows to end it by hand before running anything else on the case.
-                let why = match session.cancel() {
-                    Ok(()) => "the study was cancelled".to_string(),
-                    Err(e) => format!("the study was cancelled, but {e}"),
+                // the user knows to end it by hand before running anything else on the case —
+                // and it is an ERROR in the log: a solver may still be running.
+                let (why, log) = match session.cancel() {
+                    Ok(()) => ("the study was cancelled".to_string(), StopLog::Cancelled),
+                    Err(e) => (
+                        format!("the study was cancelled, but {e}"),
+                        StopLog::Failed(format!(
+                            "{name}: the study was cancelled, but the solver could not be \
+                             stopped cleanly and may still be running"
+                        )),
+                    ),
                 };
-                return fail(study, i, why, on_update);
+                return fail(study, i, why, log, on_update);
             }
             session.poll();
             // Wait between polls, as the meshing runner does, rather than spinning a core for
@@ -545,41 +848,98 @@ pub fn run_study(
         }
         let _ = std::fs::write(dir.join("run.log"), session.log_text());
         if !matches!(session.status, RunStatus::Converged | RunStatus::Finished) {
-            return fail(
-                study,
-                i,
-                format!("{name}: the solver run failed"),
-                on_update,
-            );
+            let why = format!("{name}: the solver run failed");
+            return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
         }
 
+        // `read_cell_count` and `read_final_values` name the file, never its path.
         let cell_count = match read_cell_count(&dir) {
             Ok(n) => n,
-            Err(why) => return fail(study, i, format!("{name} {why}"), on_update),
+            Err(why) => {
+                let why = format!("{name} {why}");
+                return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
+            }
         };
         let values = match read_final_values(&dir) {
             Ok(v) => v,
-            Err(why) => return fail(study, i, format!("{name} {why}"), on_update),
+            Err(why) => {
+                let why = format!("{name} {why}");
+                return fail(study, i, why.clone(), StopLog::Failed(why), on_update);
+            }
         };
         study.cases[i].cell_count = Some(cell_count);
         study.cases[i].final_values = Some(values);
         study.cases[i].status = CaseStatus::Done;
+        tracing::info!(
+            "Convergence study {}: {name}: done ({cell_count} cells)",
+            study.id
+        );
         on_update(study);
     }
 
     match compute_results(study) {
-        Ok(results) => study.results = results,
-        Err(why) => study.failure = Some(why),
+        Ok(results) => {
+            for r in &results {
+                let line = format!(
+                    "Convergence study {}: finished — {}: GCI (fine) {:.3}%, observed order \
+                     p = {:.3}, verdict {} (tolerance {}%), asymptotic range {} (ratio {:.4})",
+                    study.id,
+                    r.quantity.label(),
+                    r.gci.gci_fine21 * 100.0,
+                    r.gci.p,
+                    if r.verdict.pass { "Pass" } else { "Fail" },
+                    r.verdict.tolerance_percent,
+                    if r.asymptotic.pass { "met" } else { "not met" },
+                    r.asymptotic.ratio
+                );
+                if r.verdict.pass {
+                    tracing::info!("{line}");
+                } else {
+                    tracing::warn!("{line}");
+                }
+            }
+            study.results = results;
+        }
+        Err(why) => {
+            tracing::error!(
+                "Convergence study {}: failed — the GCI could not be computed: {why}",
+                study.id
+            );
+            study.failure = Some(why);
+        }
     }
     on_update(study);
 }
 
+/// Issue #42: how a stopped study is logged — chosen by what happened, never by matching the
+/// message, and always with text that holds no path (Security Baseline). The study's own
+/// `failure`, shown to the user, may say more.
+enum StopLog {
+    /// The user cancelled and everything stopped: WARN.
+    Cancelled,
+    /// Anything else — a failed stage, or a cancel that left the solver running: ERROR, with
+    /// this path-free reason.
+    Failed(String),
+}
+
+/// Records why the study stopped at case `index` (`why`, shown on S-06) and logs it as `log`
+/// says (issue #42).
 fn fail(
     study: &mut ConvergenceStudy,
     index: usize,
     why: String,
+    log: StopLog,
     on_update: &mut dyn FnMut(&ConvergenceStudy),
 ) {
+    match log {
+        StopLog::Cancelled => tracing::warn!(
+            "Convergence study {}: stopped — the study was cancelled",
+            study.id
+        ),
+        StopLog::Failed(reason) => {
+            tracing::error!("Convergence study {}: failed — {reason}", study.id)
+        }
+    }
     study.cases[index].status = CaseStatus::Failed(why.clone());
     study.failure = Some(why);
     on_update(study);
@@ -655,6 +1015,31 @@ pub(crate) mod tests {
         )
         .unwrap();
         write_owner(case_dir, cells);
+        write_boundary(
+            case_dir,
+            &[("inlet", "patch"), ("outlet", "patch"), ("walls", "wall")],
+        );
+    }
+
+    /// Writes `constant/polyMesh/boundary` in OpenFOAM's format with the given `(name, type)`
+    /// patches.
+    pub fn write_boundary(case_dir: &Path, patches: &[(&str, &str)]) {
+        let dir = case_dir.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = format!(
+            "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       \
+             polyBoundaryMesh;\n    object      boundary;\n}}\n\n{}\n(\n",
+            patches.len()
+        );
+        for (i, (name, kind)) in patches.iter().enumerate() {
+            text.push_str(&format!(
+                "    {name}\n    {{\n        type            {kind};\n        nFaces          \
+                 10;\n        startFace       {};\n    }}\n",
+                100 + 10 * i
+            ));
+        }
+        text.push_str(")\n");
+        std::fs::write(dir.join("boundary"), text).unwrap();
     }
 
     /// The solver a fake backend stands in for: on `blockMesh` it writes a mesh with the cell
@@ -949,6 +1334,300 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Runs `f` with a plain-text `tracing` subscriber (no time, no colour) collecting every
+    /// event this thread logs at DEBUG or above; returns the log text.
+    ///
+    /// One process-wide subscriber (installed once, the way the app installs its own) writes
+    /// each event into the emitting thread's capture buffer — so whether a callsite is enabled
+    /// never depends on which tests ran first on other threads (a thread-local `with_default`
+    /// subscriber raced tracing's callsite-interest cache and made these tests flaky). Events
+    /// on a thread that is not capturing are dropped.
+    fn captured_log(f: impl FnOnce()) -> String {
+        use std::cell::RefCell;
+        thread_local! {
+            static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        }
+        struct ThreadCapture;
+        impl std::io::Write for ThreadCapture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                CAPTURE.with(|c| {
+                    if let Some(out) = c.borrow_mut().as_mut() {
+                        out.extend_from_slice(buf);
+                    }
+                });
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| ThreadCapture)
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in this test binary");
+        });
+        CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        f();
+        let bytes = CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The log line containing `text`, which must be logged at `level`.
+    fn logged<'a>(log: &'a str, level: &str, text: &str) -> &'a str {
+        let line = log
+            .lines()
+            .find(|l| l.contains(text))
+            .unwrap_or_else(|| panic!("no log line with {text:?}:\n{log}"));
+        assert!(
+            line.trim_start().starts_with(level),
+            "{text:?} logged at the wrong level: {line}"
+        );
+        line
+    }
+
+    /// Issue #42: a study that completes logs, at INFO, its start (settings), the preparation,
+    /// each case's mesh and solve stages and cell count, and the final GCI and verdict of every
+    /// quantity — naming the study and the case, never a full path (Security Baseline).
+    #[test]
+    fn test_issue_42_completed_study_is_logged() {
+        let root = unique_dir("log-complete");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let log = captured_log(|| {
+            let dirs = prepare_study(
+                &base,
+                &root.join("convergence-study-1"),
+                RefinementRatio::Two,
+            )
+            .unwrap();
+            let mut study = ConvergenceStudy::new(
+                1,
+                &base,
+                dirs,
+                RefinementRatio::Two,
+                vec![OutputQuantity::Cd, OutputQuantity::Cl],
+                3.0,
+            );
+            let factory = fake_factory(Arc::new(Mutex::new(Vec::new())), Arc::new(manufactured));
+            run_study(
+                &mut study,
+                &v2406(),
+                1,
+                &factory,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            assert!(study.is_complete(), "{:?}", study.failure);
+        });
+        logged(&log, "INFO", "Convergence study 1: preparing the meshes");
+        logged(
+            &log,
+            "INFO",
+            "Convergence study 1: the three case copies are ready",
+        );
+        let start = logged(&log, "INFO", "Convergence study 1: started");
+        for part in [
+            "3 meshes",
+            "refinement ratio 2.0",
+            "quantities Cd, Cl",
+            "tolerance 3%",
+            "3D",
+            "1 core(s)",
+        ] {
+            assert!(start.contains(part), "{part:?} missing: {start}");
+        }
+        // mesh-0 keeps the original mesh; the two refined copies are meshed.
+        assert!(!log.contains("mesh-0: meshing"), "{log}");
+        for case in ["mesh-1", "mesh-2"] {
+            logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: {case}: meshing"),
+            );
+        }
+        for case in ["mesh-0", "mesh-1", "mesh-2"] {
+            logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: {case}: solving"),
+            );
+            logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: {case}: done ("),
+            );
+        }
+        for q in ["Cd", "Cl"] {
+            let line = logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: finished — {q}: GCI"),
+            );
+            assert!(line.contains("verdict Pass (tolerance 3%)"), "{line}");
+            assert!(line.contains("observed order p = 2.000"), "{line}");
+        }
+        let root_text = root.to_string_lossy();
+        assert!(
+            !log.contains(root_text.as_ref()),
+            "a full path was logged:\n{log}"
+        );
+        assert!(!log.contains("stokesfoam-numerical-trust"), "{log}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #42: a study that fails logs the named reason at ERROR; one the user cancels logs
+    /// it at WARN; a case that cannot be prepared logs why at ERROR — none with a full path.
+    #[test]
+    fn test_issue_42_failed_cancelled_and_unprepared_studies_are_logged() {
+        let root = unique_dir("log-fail");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let dirs = prepare_study(
+            &base,
+            &root.join("convergence-study-1"),
+            RefinementRatio::Two,
+        )
+        .unwrap();
+        let study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+
+        // A solver that never writes force coefficients.
+        let log = captured_log(|| {
+            let mut s = study.clone();
+            let factory =
+                || -> Box<dyn Backend + Send> { Box::new(StubBackend::new().with_exit_code(0)) };
+            run_study(
+                &mut s,
+                &v2406(),
+                1,
+                &factory,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study 1: failed — mesh-0 wrote no forceCoeffs file",
+        );
+
+        // Cancelled while mesh-0 solves.
+        let log = captured_log(|| {
+            let mut s = study.clone();
+            let cancelled = AtomicBool::new(false);
+            let factory =
+                || -> Box<dyn Backend + Send> { Box::new(StubBackend::new().with_keeps_running()) };
+            run_study(&mut s, &v2406(), 1, &factory, &cancelled, &mut |s| {
+                if s.cases[0].status == CaseStatus::Solving {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        logged(
+            &log,
+            "WARN",
+            "Convergence study 1: stopped — the study was cancelled",
+        );
+
+        // A case with no blockMeshDict cannot be prepared.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        let log = captured_log(|| {
+            assert!(prepare_study(
+                &bare,
+                &root.join("convergence-study-2"),
+                RefinementRatio::Two
+            )
+            .is_err());
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study 2: could not prepare the meshes — the case has \
+             no readable system/blockMeshDict",
+        );
+
+        // Cancelled, but the solver could not be stopped: it may still be running — ERROR.
+        let log = captured_log(|| {
+            let mut s = study.clone();
+            let cancelled = AtomicBool::new(false);
+            let factory = || -> Box<dyn Backend + Send> {
+                Box::new(UnstoppableSolver(StubBackend::new().with_keeps_running()))
+            };
+            run_study(&mut s, &v2406(), 1, &factory, &cancelled, &mut |s| {
+                if s.cases[0].status == CaseStatus::Solving {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study 1: failed — mesh-0: the study was cancelled, but the solver could \
+             not be stopped cleanly and may still be running",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #42 (review): a solver start error whose message holds the case path — here a
+    /// path with a shell metacharacter, refused by `RunSession::start` — logs the case and the
+    /// kind of error only; the study's failure (shown on S-06) keeps the full message.
+    #[test]
+    fn test_issue_42_start_error_with_a_path_logs_no_path() {
+        let root = unique_dir("log-path");
+        let unsafe_dir = root.join("proj&co");
+        let cases: [PathBuf; 3] = ["mesh-0", "mesh-1", "mesh-2"].map(|n| unsafe_dir.join(n));
+        for case in &cases {
+            write_base_case(case, 1_000);
+        }
+        let mut study = ConvergenceStudy::new(
+            7,
+            &unsafe_dir.join("case"),
+            cases,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        let log = captured_log(|| {
+            let factory =
+                || -> Box<dyn Backend + Send> { Box::new(StubBackend::new().with_exit_code(0)) };
+            run_study(
+                &mut study,
+                &v2406(),
+                1,
+                &factory,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study 7: failed — mesh-0: the solver could not start (process error)",
+        );
+        assert!(!log.contains("proj&co"), "a path was logged:\n{log}");
+        assert!(!log.contains(root.to_string_lossy().as_ref()), "{log}");
+        let failure = study.failure.clone().unwrap_or_default();
+        assert!(
+            failure.contains("proj&co"),
+            "S-06 still names it: {failure}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// TOR-07-m4G4lEn: Given three completed runs at three mesh refinements in a 2:1 ratio
     /// sequence, When the convergence study completes, Then a GCI is computed for each chosen
     /// output quantity (Cd and Cl), and the manufactured solution's order (2) is recovered.
@@ -1081,6 +1760,307 @@ pub(crate) mod tests {
         let err =
             prepare_study(&root.join("case"), &root.join("s"), RefinementRatio::Two).unwrap_err();
         assert!(err.to_string().contains("system/blockMeshDict"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #40: a study started now covers the latest run that solved its base case on its
+    /// current mesh — never a run of another case or with no recorded case — and is refused,
+    /// named, when there is no such run, when that run failed, was stopped or is still running,
+    /// when the case has no mesh, or when the case was re-meshed after the run started. A file
+    /// the run's own parallel reconstruct adds to `constant/polyMesh` (OpenFOAM 11's `cellProc`)
+    /// is not a re-mesh.
+    #[test]
+    fn test_issue_40_covered_run_is_the_latest_finished_run_on_the_current_mesh() {
+        use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
+        use std::time::{Duration, SystemTime};
+        let root = unique_dir("covered-run");
+        let base = root.join("case");
+        let mesh = base.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&mesh).unwrap();
+        let now = SystemTime::now();
+        let hour_ago = now - Duration::from_secs(3600);
+        let set_time = |file: &str, time: SystemTime| {
+            let path = mesh.join(file);
+            if !path.exists() {
+                std::fs::write(&path, "x").unwrap();
+            }
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        for file in MESH_FILES {
+            set_time(file, hour_ago);
+        }
+        let at = |t: SystemTime| change_history::rfc3339_from_system_time(t);
+        let run = |id: &str, case: Option<&Path>, status: RunStatusRecord| RunRecord {
+            id: id.to_string(),
+            started_at: at(now - Duration::from_secs(1800)),
+            status,
+            source: RunSource::Interactive,
+            log_path: None,
+            locked: false,
+            case_dir: case.map(Path::to_path_buf),
+            final_iteration: None,
+        };
+        let other = root.join("other");
+        let mut runs = RunHistory {
+            records: vec![
+                run("run-1", Some(&base), RunStatusRecord::Converged),
+                run("run-2", Some(&base), RunStatusRecord::Converged),
+                run("run-3", Some(&other), RunStatusRecord::Failed),
+                run("run-4", None, RunStatusRecord::Failed),
+            ],
+        };
+        assert_eq!(covered_run(&runs, &base), Ok("run-2".to_string()));
+        // OpenFOAM 11's reconstructPar of a parallel run writes cellProc after the run started.
+        set_time("cellProc", now);
+        assert_eq!(covered_run(&runs, &base), Ok("run-2".to_string()));
+        // Exited 0 without meeting its criteria still used this mesh.
+        runs.records[1].status = RunStatusRecord::Finished;
+        assert_eq!(covered_run(&runs, &base), Ok("run-2".to_string()));
+
+        for (status, label) in [
+            (RunStatusRecord::Failed, "Failed"),
+            (RunStatusRecord::Stopped, "Stopped"),
+            (RunStatusRecord::Running, "Running"),
+        ] {
+            runs.records[1].status = status;
+            let refusal = covered_run(&runs, &base).unwrap_err();
+            assert_eq!(
+                refusal,
+                CoverRefusal::RunNotFinished {
+                    run_id: "run-2".to_string(),
+                    status: runs.records[1].status.label().to_string(),
+                }
+            );
+            assert!(refusal.to_string().contains("(run-2)"), "{refusal}");
+            assert!(refusal.to_string().contains(label), "{refusal}");
+            assert!(refusal.next_action().contains("Run & Monitoring (S-04)"));
+        }
+        runs.records[1].status = RunStatusRecord::Converged;
+
+        // Re-meshed after the run: refused, even though the run converged.
+        set_time("points", now);
+        let refusal = covered_run(&runs, &base).unwrap_err();
+        assert_eq!(
+            refusal,
+            CoverRefusal::ReMeshed {
+                run_id: "run-2".to_string()
+            }
+        );
+        assert!(refusal.to_string().contains("re-meshed"), "{refusal}");
+
+        std::fs::remove_dir_all(&mesh).unwrap();
+        assert_eq!(covered_run(&runs, &base), Err(CoverRefusal::NoMesh));
+        runs.records
+            .retain(|r| r.case_dir.as_deref() != Some(base.as_path()));
+        assert_eq!(covered_run(&runs, &base), Err(CoverRefusal::NoRun));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #40: the store finds the latest completed study of the case covering a given run;
+    /// a study without a run (one saved before studies recorded it) covers no run, and reads
+    /// back from an older study file as such.
+    #[test]
+    fn test_issue_40_latest_completed_study_for_a_run() {
+        let base = Path::new("case");
+        let study = |id: u32, run: Option<&str>| {
+            let mut s = crate::credibility::tests::completed_study(base).covering(None);
+            s.id = id;
+            s.covering(run.map(str::to_string))
+        };
+        let store = StudyStore {
+            studies: vec![
+                study(1, Some("run-1")),
+                study(2, Some("run-2")),
+                study(3, Some("run-1")),
+                study(4, None),
+            ],
+        };
+        assert_eq!(
+            store.latest_completed_for_run(base, "run-1").map(|s| s.id),
+            Some(3)
+        );
+        assert_eq!(
+            store.latest_completed_for_run(base, "run-2").map(|s| s.id),
+            Some(2)
+        );
+        assert!(store.latest_completed_for_run(base, "run-9").is_none());
+        assert!(store
+            .latest_completed_for_run(Path::new("other"), "run-1")
+            .is_none());
+        // A study file written before `run_id` existed.
+        let mut json = serde_json::to_value(study(5, None)).unwrap();
+        json.as_object_mut().unwrap().remove("run_id");
+        let old: ConvergenceStudy = serde_json::from_value(json).unwrap();
+        assert_eq!(old.run_id, None);
+    }
+
+    /// A pitzDaily-like 2D blockMeshDict: two blocks, one cell thick along the local x3 axis.
+    const TWO_D_DICT: &str =
+        "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (18 30 1) simpleGrading (1 1 1)\n    \
+         hex (1 8 9 2 5 10 11 6) (180 30 1) simpleGrading (1 1 1)\n);\n";
+
+    fn write_2d_case(case_dir: &Path, back: &str) {
+        write_base_case(case_dir, 1_000);
+        std::fs::write(case_dir.join("system").join("blockMeshDict"), TWO_D_DICT).unwrap();
+        write_boundary(
+            case_dir,
+            &[
+                ("inlet", "patch"),
+                ("walls", "wall"),
+                ("frontAndBack", back),
+            ],
+        );
+    }
+
+    /// Issue #41: a case with an `empty` (planar) or `wedge` (axisymmetric) patch is 2D, with
+    /// the blocks' shared one-cell axis; any other case is 3D. A 2D case whose blocks share no
+    /// single one-cell axis is a named error.
+    #[test]
+    fn test_issue_41_study_geometry_detects_2d_cases() {
+        let root = unique_dir("geometry");
+        let three_d = root.join("3d");
+        write_base_case(&three_d, 1_000);
+        assert_eq!(
+            study_geometry(&three_d).unwrap(),
+            StudyGeometry {
+                dimension: 3,
+                one_cell_axis: None
+            }
+        );
+        for back in ["empty", "wedge"] {
+            let case = root.join(back);
+            write_2d_case(&case, back);
+            assert_eq!(
+                study_geometry(&case).unwrap(),
+                StudyGeometry {
+                    dimension: 2,
+                    one_cell_axis: Some(2)
+                },
+                "{back}"
+            );
+        }
+        // One cell thick along x1 in one block and x3 in the other: no single axis.
+        let mixed = root.join("mixed");
+        write_2d_case(&mixed, "empty");
+        std::fs::write(
+            mixed.join("system/blockMeshDict"),
+            TWO_D_DICT.replace("(180 30 1)", "(1 30 18)"),
+        )
+        .unwrap();
+        let err = study_geometry(&mixed).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("one direction that is one cell thick"),
+            "{err}"
+        );
+        // PR #119 review: a 3D case whose mesh lists an `empty` or `wedge` patch with no faces
+        // (e.g. a leftover default patch) is still 3D — refined in every direction.
+        let zero_face = root.join("zero-face-empty");
+        write_base_case(&zero_face, 1_000);
+        write_boundary(
+            &zero_face,
+            &[
+                ("inlet", "patch"),
+                ("walls", "wall"),
+                ("defaultFaces", "empty"),
+            ],
+        );
+        let boundary = zero_face.join("constant/polyMesh/boundary");
+        let text = std::fs::read_to_string(&boundary).unwrap();
+        let at = text.find("defaultFaces").unwrap();
+        let text = format!(
+            "{}{}",
+            &text[..at],
+            text[at..].replacen("nFaces          10;", "nFaces          0;", 1)
+        );
+        std::fs::write(&boundary, text).unwrap();
+        assert_eq!(
+            study_geometry(&zero_face).unwrap(),
+            StudyGeometry {
+                dimension: 3,
+                one_cell_axis: None
+            }
+        );
+        // No mesh at all.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(study_geometry(&bare)
+            .unwrap_err()
+            .to_string()
+            .contains("constant/polyMesh/boundary"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #41: preparing a 2D case's study refines only the in-plane directions — the
+    /// one-cell direction stays one cell thick in both refined copies.
+    #[test]
+    fn test_issue_41_2d_study_refines_in_plane_only() {
+        let root = unique_dir("prepare-2d");
+        let base = root.join("case");
+        write_2d_case(&base, "empty");
+        let dirs = prepare_study(&base, &root.join("s"), RefinementRatio::Two).unwrap();
+        let dict = |i: usize| {
+            std::fs::read_to_string(dirs[i].join("system").join("blockMeshDict")).unwrap()
+        };
+        assert_eq!(dict(0), TWO_D_DICT);
+        assert!(dict(1).contains("(36 60 1)") && dict(1).contains("(360 60 1)"));
+        assert!(dict(2).contains("(72 120 1)") && dict(2).contains("(720 120 1)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #41: a 2D study (d = 2) on a manufactured solution φ = φ∞ + C·h², h = N^(-1/2),
+    /// with 2:1 in-plane refinement (cell counts ×4 per step), recovers order p = 2 and the
+    /// 2:1 ratio — with d = 3 it would report p = 3 and r = 4^(1/3).
+    #[test]
+    fn test_issue_41_2d_study_uses_d_2() {
+        let root = unique_dir("study-2d");
+        let base = root.join("case");
+        write_2d_case(&base, "empty");
+        let dirs = prepare_study(&base, &root.join("s"), RefinementRatio::Two).unwrap();
+        let mut study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        study.dimension = study_geometry(&base).unwrap().dimension;
+        assert_eq!(study.dimension, 2);
+        let two_d = |case: &str| {
+            let cells = match case {
+                "mesh-0" => 1_000,
+                "mesh-1" => 4_000,
+                _ => 16_000,
+            };
+            let h2 = 1.0 / cells as f64;
+            (
+                cells,
+                ForceValues {
+                    cd: 0.30 + 4.0 * h2,
+                    cl: 0.80,
+                    cm: 0.0,
+                },
+            )
+        };
+        let factory = fake_factory(Arc::new(Mutex::new(Vec::new())), Arc::new(two_d));
+        run_study(
+            &mut study,
+            &v2406(),
+            1,
+            &factory,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(study.is_complete(), "{:?}", study.failure);
+        let gci = study.results[0].gci;
+        assert!((gci.p - 2.0).abs() < 1e-9, "p = {}", gci.p);
+        assert!((gci.r21 - 2.0).abs() < 1e-9, "r21 = {}", gci.r21);
         let _ = std::fs::remove_dir_all(&root);
     }
 

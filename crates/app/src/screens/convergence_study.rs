@@ -239,6 +239,39 @@ impl ConvergenceStudyPanel {
         }
     }
 
+    /// Issue #40: the run a study started now covers — the latest run in the project's Run
+    /// History that solved this case on its current mesh (`numerical_trust::study::
+    /// covered_run`). Every reason no run qualifies — no history, no run of this case, a run
+    /// that did not finish, a re-mesh since, an unreadable history — is a named error with the
+    /// next action, and no study starts.
+    fn covered_run(&self) -> Result<String, ErrorBanner> {
+        let refused = |why: String, action: &str| {
+            ErrorBanner::new(
+                format!("Cannot start the convergence study: {why}."),
+                action,
+                "OK",
+            )
+        };
+        let path =
+            run_control::history::history_file_for_project(&self.project_dir, &self.project_name);
+        let runs = if path.exists() {
+            run_control::history::RunHistory::load(&path).map_err(|e| {
+                refused(
+                    format!(
+                        "the project's run history ({}) could not be read ({e})",
+                        run_control::history::history_file_name(&self.project_name)
+                    ),
+                    "Check that the project folder is readable and the run history file is not \
+                     open in another program, then start the study again.",
+                )
+            })?
+        } else {
+            run_control::history::RunHistory::default()
+        };
+        numerical_trust::study::covered_run(&runs, &self.base_case)
+            .map_err(|refusal| refused(refusal.to_string(), refusal.next_action()))
+    }
+
     pub fn open_form(&mut self) {
         self.form = Some(StudyForm::default());
     }
@@ -273,6 +306,29 @@ impl ConvergenceStudyPanel {
             ));
             return false;
         };
+        // Issue #40: a study is always bound to the run whose case and mesh it verifies.
+        let run_id = match self.covered_run() {
+            Ok(run_id) => run_id,
+            Err(banner) => {
+                self.start_error = Some(banner);
+                return false;
+            }
+        };
+
+        // Issue #41: a 2D case (one cell thick, empty or wedge front and back) is studied with
+        // d = 2 and refined in-plane only (`prepare_study` keeps the one-cell direction).
+        let geometry = match numerical_trust::study::study_geometry(&self.base_case) {
+            Ok(geometry) => geometry,
+            Err(e) => {
+                self.start_error = Some(ErrorBanner::new(
+                    format!("Cannot start the convergence study: {e}."),
+                    "Generate the mesh on the Mesh Workspace (S-02) from a blockMeshDict whose \
+                     blocks are refinable, then start the study again.",
+                    "OK",
+                ));
+                return false;
+            }
+        };
 
         let id = self.store.next_id();
         let study_dir = self
@@ -280,14 +336,16 @@ impl ConvergenceStudyPanel {
             .parent()
             .unwrap_or(&self.base_case)
             .join(format!("convergence-study-{id}"));
-        let study = ConvergenceStudy::new(
+        let mut study = ConvergenceStudy::new(
             id,
             &self.base_case,
             planned_case_dirs(&study_dir),
             ratio,
             quantities,
             tolerance,
-        );
+        )
+        .covering(Some(run_id));
+        study.dimension = geometry.dimension;
         self.store.upsert(study.clone());
         self.save_store("started");
         self.current = Some(study.clone());
@@ -670,6 +728,7 @@ pub(crate) mod tests {
     use super::*;
     use numerical_trust::gci::{compute_gci, GciInput, SAFETY_FACTOR_THREE_GRID};
     use numerical_trust::verdict::{asymptotic_range_check, verdict};
+    use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
     use std::sync::atomic::AtomicU32;
     use stub_backend::StubBackend;
 
@@ -696,6 +755,93 @@ pub(crate) mod tests {
         // startFrom so the run can be resumed.
         std::fs::write(case_dir.join("system/controlDict"), "endTime 1000;\n").unwrap();
         std::fs::write(case_dir.join("constant/polyMesh/owner"), "2\n(\n0\n1\n)\n").unwrap();
+        write_boundary(case_dir, "patch");
+        record_run(case_dir, "run-1", RunStatusRecord::Converged);
+    }
+
+    /// The case's `constant/polyMesh/boundary`, in OpenFOAM's format: `inlet`, `walls`, and a
+    /// `frontAndBack` patch of type `back_type` (`empty` makes the case 2D).
+    fn write_boundary(case_dir: &Path, back_type: &str) {
+        let mut text = String::from(
+            "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       \
+             polyBoundaryMesh;\n    object      boundary;\n}\n\n3\n(\n",
+        );
+        for (i, (name, kind)) in [
+            ("inlet", "patch"),
+            ("walls", "wall"),
+            ("frontAndBack", back_type),
+        ]
+        .iter()
+        .enumerate()
+        {
+            text.push_str(&format!(
+                "    {name}\n    {{\n        type            {kind};\n        nFaces          \
+                 1;\n        startFace       {i};\n    }}\n"
+            ));
+        }
+        text.push_str(")\n");
+        std::fs::write(case_dir.join("constant/polyMesh/boundary"), text).unwrap();
+    }
+
+    /// Issue #41: a study started from S-06 on a 2D case (an `empty` front and back, one cell
+    /// thick along x3) is a d = 2 study, saved as such; a 3D case stays d = 3.
+    #[test]
+    fn test_issue_41_2d_case_starts_a_d2_study() {
+        for (back, blocks, want) in [("empty", "(20 20 1)", 2), ("patch", "(20 20 20)", 3)] {
+            let root = unique_dir(&format!("issue-41-{back}"));
+            let base = root.join("case");
+            write_case(&base);
+            write_boundary(&base, back);
+            std::fs::write(
+                base.join("system/blockMeshDict"),
+                format!(
+                    "blocks\n(\n    hex (0 1 2 3 4 5 6 7) {blocks} simpleGrading (1 1 1)\n);\n"
+                ),
+            )
+            .unwrap();
+            let mut panel = stalled_panel();
+            panel.open(&root, "proj", &base);
+            panel.open_form();
+            assert!(panel.submit_form(), "{:?}", panel.start_error);
+            assert_eq!(panel.current.as_ref().unwrap().dimension, want, "{back}");
+            assert_eq!(
+                StudyStore::load(&root, "proj").unwrap().studies[0].dimension,
+                want
+            );
+            wait_until(|| {
+                panel.poll();
+                !panel.preparing
+            });
+            let mesh_2 = panel.current.as_ref().unwrap().cases[2].dir.clone();
+            let refined = std::fs::read_to_string(mesh_2.join("system/blockMeshDict")).unwrap();
+            // The default ratio is √2, so mesh-2 is refined by 2 in each refined direction.
+            let want_blocks = if want == 2 { "(40 40 1)" } else { "(40 40 40)" };
+            assert!(refined.contains(want_blocks), "{back}: {refined}");
+            cancel_and_wait(&mut panel);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Issue #40: appends run `id` of `case_dir`, started now (after its mesh was written), to
+    /// project "proj"'s Run History in the case's parent folder — the run a study binds to.
+    pub fn record_run(case_dir: &Path, id: &str, status: RunStatusRecord) {
+        let path = case_dir.parent().unwrap().join("proj.runs.json");
+        let mut runs = if path.exists() {
+            RunHistory::load(&path).unwrap()
+        } else {
+            RunHistory::default()
+        };
+        runs.records.push(RunRecord {
+            id: id.to_string(),
+            started_at: change_history::now_rfc3339(),
+            status,
+            source: RunSource::Interactive,
+            log_path: None,
+            locked: false,
+            case_dir: Some(case_dir.to_path_buf()),
+            final_iteration: None,
+        });
+        runs.save(&path).unwrap();
     }
 
     /// A completed 2:1 study (64 000 / 8 000 / 1 000 cells) on the manufactured solution
@@ -824,6 +970,130 @@ pub(crate) mod tests {
         );
         assert_eq!(panel.state(), StudyPanelState::Error);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #40: a study started from S-06 records the run it covers — the latest run in the
+    /// project's Run History that solved this case on its current mesh (not a later run of
+    /// another case) — and saves it with the study.
+    #[test]
+    fn test_issue_40_new_study_records_the_run_it_covers() {
+        let root = unique_dir("issue-40-start");
+        let base = root.join("case");
+        write_case(&base);
+        record_run(&base, "run-2", RunStatusRecord::Converged);
+        record_run(&root.join("other"), "run-3", RunStatusRecord::Converged);
+        let mut panel = stalled_panel();
+        panel.open(&root, "proj", &base);
+        panel.open_form();
+        assert!(panel.submit_form());
+        let want = Some("run-2".to_string());
+        assert_eq!(panel.current.as_ref().unwrap().run_id, want);
+        assert_eq!(
+            StudyStore::load(&root, "proj").unwrap().studies[0].run_id,
+            want,
+            "saved with the study"
+        );
+        cancel_and_wait(&mut panel);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One refusal case: its label, the setup that causes it (given the project folder and the
+    /// base case), and the problem and next-action text the start error must contain.
+    type RefusalCase<'a> = (&'a str, &'a dyn Fn(&Path, &Path), &'a str, &'a str);
+
+    /// Issue #40: a study that cannot be bound to a finished run on the case's current mesh is
+    /// refused before anything starts — a named error next to Start with the next action — for
+    /// no run of the case, a failed or stopped (e.g. diverged and stopped) latest run, a re-mesh
+    /// after the latest run, and an unreadable Run History. No study is saved.
+    #[test]
+    fn test_issue_40_study_refused_without_a_finished_run_on_the_current_mesh() {
+        let cases: [RefusalCase; 5] = [
+            (
+                "no-run",
+                &|root, _| std::fs::remove_file(root.join("proj.runs.json")).unwrap(),
+                "this case has not been run yet",
+                "Run the base case on Run & Monitoring (S-04) first",
+            ),
+            (
+                "failed",
+                &|_, base| record_run(base, "run-2", RunStatusRecord::Failed),
+                "the latest run of this case (run-2) did not finish successfully (Failed)",
+                "Run the base case again on Run & Monitoring (S-04)",
+            ),
+            (
+                "stopped",
+                &|_, base| record_run(base, "run-2", RunStatusRecord::Stopped),
+                "(run-2) did not finish successfully (Stopped)",
+                "Run the base case again on Run & Monitoring (S-04)",
+            ),
+            (
+                "re-meshed",
+                &|_, base| {
+                    // The case's only run started before its current mesh was written.
+                    let path = base.parent().unwrap().join("proj.runs.json");
+                    let mut runs = RunHistory::load(&path).unwrap();
+                    runs.records[0].started_at = "2020-01-01T00:00:00Z".to_string();
+                    runs.save(&path).unwrap();
+                },
+                "this case was re-meshed after its latest run (run-1)",
+                "Run the base case again on Run & Monitoring (S-04)",
+            ),
+            (
+                "unreadable-history",
+                &|root, _| std::fs::write(root.join("proj.runs.json"), "not json").unwrap(),
+                "the project's run history (proj.runs.json) could not be read",
+                "Check that the project folder is readable",
+            ),
+        ];
+        for (label, setup, problem, action) in cases {
+            let root = unique_dir(&format!("issue-40-refused-{label}"));
+            let base = root.join("case");
+            write_case(&base);
+            setup(&root, &base);
+            let mut panel = stalled_panel();
+            panel.open(&root, "proj", &base);
+            panel.open_form();
+            assert!(!panel.submit_form(), "{label}: refused");
+            let banner = panel.start_error.as_ref().expect("a named start error");
+            assert!(
+                banner
+                    .problem
+                    .starts_with("Cannot start the convergence study: ")
+                    && banner.problem.contains(problem),
+                "{label}: {}",
+                banner.problem
+            );
+            assert!(
+                banner.next_action.contains(action),
+                "{label}: {}",
+                banner.next_action
+            );
+            assert!(panel.current.is_none() && !panel.is_running(), "{label}");
+            assert!(
+                StudyStore::load(&root, "proj").unwrap().studies.is_empty(),
+                "{label}: nothing saved"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A panel whose solver never finishes, so a started study stays observable.
+    fn stalled_panel() -> ConvergenceStudyPanel {
+        ConvergenceStudyPanel {
+            backend_factory: Arc::new(|_| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
+            installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
+            num_cores: Some(1),
+            ..Default::default()
+        }
+    }
+
+    fn cancel_and_wait(panel: &mut ConvergenceStudyPanel) {
+        panel.cancel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while panel.is_running() && std::time::Instant::now() < deadline {
+            panel.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// TOR-07-m4G4lEn: Given three completed runs at three mesh refinements in a 2:1 ratio
@@ -1015,7 +1285,9 @@ pub(crate) mod tests {
     #[test]
     fn test_case_without_block_mesh_dict_shows_start_error() {
         let root = unique_dir("start-error");
-        std::fs::create_dir_all(root.join("case")).unwrap();
+        // A meshed (snappyHexMesh-style) case that was run, but has no blockMeshDict to refine.
+        write_case(&root.join("case"));
+        std::fs::remove_file(root.join("case/system/blockMeshDict")).unwrap();
         let mut panel = ConvergenceStudyPanel {
             installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
             ..Default::default()
@@ -1089,9 +1361,6 @@ pub(crate) mod tests {
         let root = unique_dir("save-fail");
         let base = root.join("case");
         write_case(&base);
-        // The "project folder" is a regular file, so nothing can be written inside it.
-        let not_a_dir = root.join("project-is-a-file");
-        std::fs::write(&not_a_dir, "x").unwrap();
         let mut panel = ConvergenceStudyPanel {
             backend_factory: Arc::new(|_| Box::new(StubBackend::new().with_delay_polls(1_000_000))),
             installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
@@ -1099,7 +1368,9 @@ pub(crate) mod tests {
             ..Default::default()
         };
         panel.open(&root, "proj", &base);
-        panel.project_dir = not_a_dir;
+        // The study file's place is taken by a folder, so it cannot be written (the project's
+        // Run History, next to it, still reads).
+        std::fs::create_dir_all(StudyStore::path(&root, "proj")).unwrap();
         panel.open_form();
         assert!(panel.submit_form());
         let banner = panel.save_error.clone().expect("a save-failure banner");

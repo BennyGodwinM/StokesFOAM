@@ -223,7 +223,7 @@ fn test_import_one_million_triangle_binary_stl() {
         "geometry tree shows the triangle count: {lines:?}"
     );
     // An open flat sheet has exactly one boundary loop.
-    assert_eq!(lines[1], "Watertight check: 1 open-edge loops");
+    assert_eq!(lines[1], "Watertight check: 1 open-edge loop");
 }
 
 /// TOR-01-fYqRRO5: the unsupported-format error renders its exact message and a visible

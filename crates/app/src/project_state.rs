@@ -536,6 +536,7 @@ pub(crate) mod tests {
                         passed: true,
                         failed_cells: vec![],
                         failed_cells_problem: None,
+                        advisory: None,
                         overridable_blocked: false,
                         problem: None,
                     }],
@@ -595,6 +596,25 @@ pub(crate) mod tests {
         project_store::atomic_write::save_json(&path, &original).unwrap();
         let loaded: ProjectState = project_store::atomic_write::load_json(&path).unwrap();
 
+        assert_eq!(loaded, original);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TOR-08-YN7t1Kz (from PR #30): a project saved before the mesh run's layer coverage was
+    /// persisted (no `layer_coverage` key) still opens, with no coverage rows.
+    #[test]
+    fn test_project_saved_before_layer_coverage_still_loads() {
+        let original = non_trivial_state();
+        let mut json = serde_json::to_value(&original).unwrap();
+        let outcome = json["mesh"]["last_outcome"].as_object_mut().unwrap();
+        assert!(outcome.remove("layer_coverage").is_some());
+        let path = unique_path("pre-layer-coverage");
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let loaded: ProjectState = project_store::atomic_write::load_json(&path).unwrap();
+
+        let outcome = loaded.mesh.last_outcome.as_ref().unwrap();
+        assert!(outcome.layer_coverage.is_empty());
         assert_eq!(loaded, original);
         let _ = std::fs::remove_file(&path);
     }

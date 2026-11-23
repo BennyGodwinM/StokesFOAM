@@ -71,7 +71,12 @@ struct NativeMenu {
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
     quit_id: muda::MenuId,
+    /// Issue #53: View > Reset Layout.
+    reset_layout_id: muda::MenuId,
 }
+
+/// Issue #53: View > Reset Layout — puts every dock panel back where it starts.
+const RESET_LAYOUT_MENU_TEXT: &str = "Reset Layout";
 
 impl Drop for NativeMenu {
     fn drop(&mut self) {
@@ -202,6 +207,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = edit_menu.append(&PredefinedMenuItem::select_all(Some("Select All")));
 
     let view_menu = Submenu::new("View", true);
+    let reset_layout_item = MenuItem::new(RESET_LAYOUT_MENU_TEXT, true, None::<Accelerator>);
+    let _ = view_menu.append(&reset_layout_item);
 
     let run_menu = Submenu::new("Run", true);
     let run_item = MenuItem::new(
@@ -240,6 +247,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
+        reset_layout_id: reset_layout_item.id().clone(),
     }
 }
 
@@ -484,7 +492,22 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
                 ui.label("No selection.");
             }
             "Log" => {
-                ui.label("StokesFOAM log output appears here.");
+                // Issue #53: the application's own log lines (what it writes to stderr), newest
+                // at the bottom.
+                let lines = crate::logging::recent_lines();
+                if lines.is_empty() {
+                    ui.label("StokesFOAM log output appears here.");
+                } else {
+                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show_rows(ui, row_height, lines.len(), |ui, rows| {
+                            for line in &lines[rows] {
+                                ui.monospace(line);
+                            }
+                        });
+                }
             }
             _ => {}
         }
@@ -913,8 +936,37 @@ impl StokesFoamApp {
         }
     }
 
+    /// Issue #98: clears S-02/S-04 refusals once a usable installation is chosen and no
+    /// detection is running (see the call in `ui_frame`). If Settings > OpenFOAM is open, its
+    /// "Open Settings" invoker is about to disappear, so focus goes to the restored Mesh/Run
+    /// control when the screen closes instead (UX Baseline "Keyboard & focus").
+    fn clear_settled_refusals(&mut self, ctx: &egui::Context) {
+        if self.openfoam.is_busy() || self.openfoam.usable().is_err() {
+            return;
+        }
+        let cleared_mesh = self.mesh.clear_refusal();
+        let cleared_run = self.run_monitoring.clear_refusal();
+        if !(cleared_mesh || cleared_run) {
+            return;
+        }
+        tracing::info!("OpenFOAM installation chosen; Mesh/Run refusal cleared");
+        if self.openfoam.open {
+            self.openfoam.forget_return_focus();
+            if cleared_mesh {
+                self.mesh.focus_restored_control();
+            }
+            if cleared_run {
+                self.run_monitoring.focus_restored_control();
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn open_new_project_dialog(&mut self) {
         self.geometry.new_project_dialog_open = true;
+        // Issue #53: a fresh dialog — an error from an earlier, cancelled attempt is not shown
+        // against a field the user has not touched yet.
+        self.geometry.new_project_name_error = None;
     }
 
     /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: registers `dir`/`name` as the open project (so saves,
@@ -1134,6 +1186,14 @@ impl StokesFoamApp {
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
+
+        // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
+        // (Save in S-07, the automatic choice, Refresh) — clear it so S-02/S-04 offer Mesh/Run
+        // again without a relaunch. Never while a detection runs: until it settles, a chosen
+        // installation that is in fact missing still reads as usable (`chosen_missing` needs a
+        // finished listing), and a ChosenMissing refusal must not vanish on Open Settings or
+        // Refresh. It is decided again on the first frame after the detection settles.
+        self.clear_settled_refusals(ctx);
 
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {
@@ -1681,7 +1741,9 @@ impl StokesFoamApp {
         }
         match self.run_monitoring.state {
             RunScreenState::Empty => {
-                if RunMonitoring::render_empty_state(ui).clicked() {
+                let run_button = RunMonitoring::render_empty_state(ui);
+                self.run_monitoring.take_restored_focus(ui, &run_button);
+                if run_button.clicked() {
                     self.start_solver_run();
                 }
                 let settings_action = self.run_monitoring.render_run_settings(ui);
@@ -1996,8 +2058,7 @@ impl StokesFoamApp {
         let installation = match self.openfoam.usable() {
             Ok(installation) => installation,
             Err(refusal) => {
-                self.mesh.error = Some(refusal.banner());
-                self.mesh.state = MeshScreenState::Error;
+                self.mesh.show_refusal(refusal.banner());
                 return;
             }
         };
@@ -2257,6 +2318,8 @@ impl StokesFoamApp {
             self.run_command();
         } else if *id == self.native_menu.stop_id && !modal_open {
             self.stop_command();
+        } else if *id == self.native_menu.reset_layout_id && !modal_open {
+            self.dock_state = default_dock_layout();
         }
     }
 }
@@ -2273,14 +2336,35 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Issue #53: what a launch says (problem, next action) when another StokesFOAM holds the
+/// single-instance lock but never answers — instead of exiting silently.
+const UNRESPONSIVE_INSTANCE_MESSAGE: (&str, &str) = (
+    "StokesFOAM is already running, but its window did not respond.",
+    "Close StokesFOAM (end it in Task Manager if no window is open), then start it again.",
+);
+
 pub fn run() {
     // TOR-01-mT5p854: acquire the single-instance lock before anything else. A second launch
-    // signals the first instance and exits here — it never creates a window.
-    let mut instance_guard = single_instance::acquire(single_instance::DEFAULT_LOCK_NAME);
-    if !single_instance::should_show_window(instance_guard.is_first) {
-        single_instance::signal_focus(single_instance::DEFAULT_LOCK_NAME);
-        return;
-    }
+    // signals the first instance and exits here — it never creates a window. Issue #53: a lock
+    // still held by an instance that was just killed is waited out, not taken as a running one.
+    let mut instance_guard = match single_instance::acquire_or_focus(
+        single_instance::DEFAULT_LOCK_NAME,
+        single_instance::FOCUS_WAIT,
+    ) {
+        single_instance::Launch::First(guard) => guard,
+        single_instance::Launch::Focused => return,
+        single_instance::Launch::Unresponsive => {
+            let (problem, next) = UNRESPONSIVE_INSTANCE_MESSAGE;
+            tracing::error!("{problem} {next}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("StokesFOAM")
+                .set_description(format!("{problem}\n\n{next}"))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            std::process::exit(1);
+        }
+    };
 
     let _ = eframe::run_native(
         APP_ID,

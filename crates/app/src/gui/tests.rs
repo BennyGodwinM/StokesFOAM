@@ -316,10 +316,9 @@ fn test_standard_menus_and_roles() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
     let menu = &native.menu;
-    let items = menu.items();
-    let names: Vec<String> = items
-        .iter()
-        .filter_map(|i| i.as_submenu().map(|s| s.text()))
+    let names: Vec<String> = menu_entries(menu)
+        .into_iter()
+        .filter_map(|(label, i)| i.as_submenu().map(|_| label))
         .collect();
     for expected in ["File", "Edit", "View", "Window", "Help"] {
         assert!(
@@ -328,14 +327,10 @@ fn test_standard_menus_and_roles() {
         );
     }
 
-    let edit = items
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "Edit").cloned())
-        .expect("Edit menu exists");
-    let edit_items = edit.items();
-    let predefined_texts: Vec<String> = edit_items
-        .iter()
-        .filter_map(|i| i.as_predefined_menuitem().map(|p| p.text()))
+    let edit = submenu_named(menu, "Edit").expect("Edit menu exists");
+    let predefined_texts: Vec<String> = submenu_entries(&edit)
+        .into_iter()
+        .filter_map(|(label, i)| i.as_predefined_menuitem().map(|_| label))
         .collect();
     for role in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
         assert!(
@@ -354,14 +349,10 @@ fn test_menu_items_display_accelerators() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
     let menu = &native.menu;
-    let edit = menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "Edit").cloned())
-        .expect("Edit menu exists");
-    let has_undo_with_accelerator = edit.items().iter().any(|item| {
+    let edit = submenu_named(menu, "Edit").expect("Edit menu exists");
+    let has_undo_with_accelerator = submenu_entries(&edit).iter().any(|(label, item)| {
         item.as_predefined_menuitem()
-            .map(|p| p.text().to_lowercase().contains("undo"))
+            .map(|_| label.to_lowercase().contains("undo"))
             .unwrap_or(false)
     });
     assert!(
@@ -1257,16 +1248,10 @@ fn test_delete_unlocked_run_confirms_with_safe_default_and_escape_cancels() {
 fn test_file_menu_has_open_project_with_ctrl_o() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let file = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-        .expect("File menu exists");
-    let has_open = file.items().iter().any(|i| {
-        i.as_menuitem().is_some_and(|m| {
-            m.text() == OPEN_PROJECT_MENU_TEXT && m.id() == &native.open_project_id
-        })
+    let file = submenu_named(&native.menu, "File").expect("File menu exists");
+    let has_open = submenu_entries(&file).iter().any(|(label, i)| {
+        i.as_menuitem()
+            .is_some_and(|m| label == OPEN_PROJECT_MENU_TEXT && m.id() == &native.open_project_id)
     });
     assert!(
         has_open,
@@ -1311,23 +1296,18 @@ fn test_file_quit_closes_through_the_clean_exit_path() {
         // must not interleave with other tests'); released before the app builds its own.
         let _menu_lock = lock_native_menu();
         let native = build_native_menu_unlocked();
-        let file = native
-            .menu
-            .items()
-            .iter()
-            .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-            .expect("File menu exists");
-        let file_items = file.items();
+        let file = submenu_named(&native.menu, "File").expect("File menu exists");
+        let file_items = submenu_entries(&file);
         assert!(
-            file_items.iter().any(|i| i
+            file_items.iter().any(|(label, i)| i
                 .as_menuitem()
-                .is_some_and(|m| m.text() == QUIT_MENU_TEXT && m.id() == &native.quit_id)),
+                .is_some_and(|m| label == QUIT_MENU_TEXT && m.id() == &native.quit_id)),
             "File menu must contain a routed {QUIT_MENU_TEXT:?} item"
         );
         assert!(
-            !file_items.iter().any(|i| i
-                .as_predefined_menuitem()
-                .is_some_and(|p| p.text() == "Quit")),
+            !file_items
+                .iter()
+                .any(|(label, i)| i.as_predefined_menuitem().is_some_and(|_| label == "Quit")),
             "muda's predefined Quit does nothing on Windows"
         );
         drop(file_items);
@@ -2853,16 +2833,10 @@ fn test_loading_state_offers_cancel_after_10_s_and_cancel_stops_the_run() {
 fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     let menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let run_menu = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "Run").cloned())
-        .expect("Run menu exists");
-    let items: Vec<(String, muda::MenuId)> = run_menu
-        .items()
-        .iter()
-        .filter_map(|i| i.as_menuitem().map(|m| (m.text(), m.id().clone())))
+    let run_menu = submenu_named(&native.menu, "Run").expect("Run menu exists");
+    let items: Vec<(String, muda::MenuId)> = submenu_entries(&run_menu)
+        .into_iter()
+        .filter_map(|(label, i)| i.as_menuitem().map(|m| (label, m.id().clone())))
         .collect();
     assert_eq!(
         items,
@@ -3513,16 +3487,10 @@ fn test_tor_05_7bqk6wh_report_write_failure_shows_banner() {
 fn test_file_menu_has_export_report_with_ctrl_e() {
     let _menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let file = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-        .expect("File menu exists");
-    assert!(file.items().iter().any(|i| {
-        i.as_menuitem().is_some_and(|m| {
-            m.text() == EXPORT_REPORT_MENU_TEXT && m.id() == &native.export_report_id
-        })
+    let file = submenu_named(&native.menu, "File").expect("File menu exists");
+    assert!(submenu_entries(&file).iter().any(|(label, i)| {
+        i.as_menuitem()
+            .is_some_and(|m| label == EXPORT_REPORT_MENU_TEXT && m.id() == &native.export_report_id)
     }));
     assert_eq!(EXPORT_REPORT_ACCELERATOR, (Modifiers::CONTROL, Code::KeyE));
     let ctx = egui::Context::default();
@@ -3967,6 +3935,19 @@ fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
     app.do_undo();
     assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
     assert_eq!(app.geometry.patches, named);
+    // Issue #53: the wrap report and notice described the wrapped surface, which is gone.
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        !text_list(&output)
+            .iter()
+            .any(|t| t.starts_with("Wrapped surface:")),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(!painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES));
+    // Redo brings the wrapped surface back; its report is not invented for it.
+    app.do_redo();
+    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5499,14 +5480,104 @@ fn click_mesh_button(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::Full
 #[cfg(windows)]
 fn native_menu_strings(submenu: &muda::Submenu) -> Vec<String> {
     use muda::ContextMenu;
+    native_menu_strings_of(submenu.hpopupmenu())
+}
+
+/// Issue #91: every label a test checks is read here, into a buffer the test owns. muda
+/// 0.13.5's Windows `text()` points `GetMenuItemInfoW` at `Vec::with_capacity(..).as_mut_ptr()`
+/// on a temporary — a buffer freed before the label is decoded from it — so an allocation on any
+/// other test thread could overwrite the label mid-read ("File menu exists" failed about one
+/// run in six). `NATIVE_MENU_LOCK` cannot prevent that: the overwriting thread need not touch a
+/// menu at all. Never call muda's `text()` in tests.
+///
+/// `(label without its accelerator, item)` for every entry of a native menu, in order.
+#[cfg(windows)]
+fn native_entries(
+    hmenu: isize,
+    items: Vec<muda::MenuItemKind>,
+) -> Vec<(String, muda::MenuItemKind)> {
+    let labels = native_menu_strings_of(hmenu);
+    assert_eq!(
+        labels.len(),
+        items.len(),
+        "one native entry per muda item: {labels:?}"
+    );
+    labels
+        .into_iter()
+        .map(|l| l.split('\t').next().unwrap_or_default().to_string())
+        .zip(items)
+        .collect()
+}
+
+/// The menu bar's top-level entries (see `native_entries`).
+#[cfg(windows)]
+fn menu_entries(menu: &muda::Menu) -> Vec<(String, muda::MenuItemKind)> {
+    use muda::ContextMenu;
+    native_entries(menu.hpopupmenu(), menu.items())
+}
+
+/// A submenu's entries (see `native_entries`).
+#[cfg(windows)]
+fn submenu_entries(submenu: &muda::Submenu) -> Vec<(String, muda::MenuItemKind)> {
+    use muda::ContextMenu;
+    native_entries(submenu.hpopupmenu(), submenu.items())
+}
+
+/// The menu bar's submenu labelled `name`, found by its native label (see `native_entries`).
+#[cfg(windows)]
+fn submenu_named(menu: &muda::Menu, name: &str) -> Option<muda::Submenu> {
+    menu_entries(menu)
+        .into_iter()
+        .find(|(label, _)| label == name)
+        .and_then(|(_, item)| item.as_submenu().cloned())
+}
+
+/// Off Windows muda keeps the label itself; the shapes match the Windows helpers above.
+#[cfg(not(windows))]
+fn item_entries(items: Vec<muda::MenuItemKind>) -> Vec<(String, muda::MenuItemKind)> {
+    use muda::MenuItemKind as K;
+    items
+        .into_iter()
+        .map(|i| {
+            let text = match &i {
+                K::MenuItem(m) => m.text(),
+                K::Submenu(s) => s.text(),
+                K::Predefined(p) => p.text(),
+                K::Check(c) => c.text(),
+                K::Icon(c) => c.text(),
+            };
+            (text, i)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn menu_entries(menu: &muda::Menu) -> Vec<(String, muda::MenuItemKind)> {
+    item_entries(menu.items())
+}
+
+#[cfg(not(windows))]
+fn submenu_entries(submenu: &muda::Submenu) -> Vec<(String, muda::MenuItemKind)> {
+    item_entries(submenu.items())
+}
+
+#[cfg(not(windows))]
+fn submenu_named(menu: &muda::Menu, name: &str) -> Option<muda::Submenu> {
+    menu_entries(menu)
+        .into_iter()
+        .find(|(label, _)| label == name)
+        .and_then(|(_, item)| item.as_submenu().cloned())
+}
+
+#[cfg(windows)]
+fn native_menu_strings_of(hmenu: isize) -> Vec<String> {
     #[link(name = "user32")]
     extern "system" {
         fn GetMenuItemCount(menu: isize) -> i32;
         fn GetMenuStringW(menu: isize, item: u32, text: *mut u16, max: i32, flags: u32) -> i32;
     }
     const MF_BYPOSITION: u32 = 0x400;
-    let hmenu = submenu.hpopupmenu();
-    // SAFETY: `hmenu` is the live popup menu `submenu` owns; the buffer holds 256 u16s.
+    // SAFETY: `hmenu` is a live menu the caller's muda menu owns; the buffer holds 256 u16s.
     let count = unsafe { GetMenuItemCount(hmenu) };
     (0..count.max(0) as u32)
         .map(|i| {
@@ -5525,15 +5596,10 @@ fn native_menu_strings(submenu: &muda::Submenu) -> Vec<String> {
 fn test_tor_04_telvvgt_file_settings_opens_s07_without_accelerator() {
     let menu_lock = lock_native_menu();
     let native = build_native_menu_unlocked();
-    let file = native
-        .menu
-        .items()
-        .iter()
-        .find_map(|i| i.as_submenu().filter(|s| s.text() == "File").cloned())
-        .expect("File menu exists");
-    assert!(file.items().iter().any(|i| i
+    let file = submenu_named(&native.menu, "File").expect("File menu exists");
+    assert!(submenu_entries(&file).iter().any(|(label, i)| i
         .as_menuitem()
-        .is_some_and(|m| m.text() == "Settings…" && m.id() == &native.settings_id)));
+        .is_some_and(|m| label == "Settings…" && m.id() == &native.settings_id)));
     #[cfg(windows)]
     {
         let labels = native_menu_strings(&file);
@@ -5856,6 +5922,92 @@ fn test_tor_04_gavlft0_run_refused_when_chosen_is_missing() {
         "The chosen OpenFOAM installation 'Ubuntu:11' is missing. Open Settings > OpenFOAM to \
          choose another."
     );
+}
+
+/// In S-07 (already open): chooses OpenFOAM 11, saves, and closes the screen with Escape.
+fn choose_v11_in_settings(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    let output = shown(ctx, app, &["OpenFOAM 11   /opt/openfoam11"]);
+    let output = click(ctx, app, &output, "OpenFOAM 11   /opt/openfoam11");
+    click(ctx, app, &output, "Save");
+    assert_eq!(app.openfoam.choice.chosen, Some(v11()));
+    frame(
+        ctx,
+        app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(ctx, app, vec![]);
+    assert!(!app.openfoam.open);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-b66ezBU) — Given "Mesh" was refused because no
+/// installation was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM through the
+/// banner's "Open Settings" action, Then S-02 drops the stale refusal at once and offers "Mesh"
+/// again, And that Mesh runs with OpenFOAM 11 — no relaunch.
+#[test]
+fn test_issue_98_mesh_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    let refusal = app.mesh.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_ne!(app.mesh.state, MeshState::Error);
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v11()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-Dlcn7iN) — Given "Run" was refused because no installation
+/// was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM, Then S-04 drops the
+/// stale refusal at once and offers "Run" again, And that Run starts a solver.
+#[test]
+fn test_issue_98_run_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-run");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    let refusal = app.run_monitoring.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_eq!(app.run_monitoring.state, RunScreenState::Empty);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the solver started");
+    assert_ne!(app.run_monitoring.state, RunScreenState::Error);
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 — a refusal that still holds (detection still finds several installations and none
+/// is chosen) is not cleared by closing Settings without choosing.
+#[test]
+fn test_issue_98_refusal_stays_while_still_unusable() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-stays", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.error.as_ref().unwrap().opens_settings());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// TOR-04-YpbpMsh — with OpenFOAM 11 chosen, meshing and the S-04 run both use it: each backend
@@ -7066,4 +7218,574 @@ fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
     );
     app.run_monitoring.stop();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #91: menu labels read while other threads allocate and fill memory (what a parallel
+/// test run does) must always be the real labels. `labels` is the reader under test.
+#[cfg(windows)]
+fn labels_under_allocation_churn(
+    rounds: usize,
+    labels: impl Fn(&super::NativeMenu) -> Vec<String>,
+) -> Vec<Vec<String>> {
+    use std::sync::atomic::AtomicBool;
+    let _menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
+    let expected = labels(&native);
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for size in [6usize, 8, 10, 12, 14, 16, 24] {
+                        let v = vec![0x5Au8; size];
+                        std::hint::black_box(&v);
+                    }
+                }
+            })
+        })
+        .collect();
+    let wrong: Vec<Vec<String>> = (0..rounds)
+        .map(|_| labels(&native))
+        .filter(|seen| *seen != expected)
+        .collect();
+    stop.store(true, Ordering::Relaxed);
+    for t in churn {
+        t.join().unwrap();
+    }
+    wrong
+}
+
+/// Issue #91 — the menu-bar labels the native-menu tests look submenus up by read the same,
+/// every time, while four other threads allocate and fill memory.
+#[cfg(windows)]
+#[test]
+fn test_issue_91_native_menu_labels_hold_under_allocation_churn() {
+    let wrong = labels_under_allocation_churn(2_000, |native| {
+        menu_entries(&native.menu)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    });
+    assert!(
+        wrong.is_empty(),
+        "{} wrong reads, e.g. {:?}",
+        wrong.len(),
+        wrong.first()
+    );
+}
+
+/// Issue #53 / Layout floor: the window's client area at the 1024 x 768 minimum (the native
+/// menu bar takes 20 px of it).
+const MIN_CLIENT: egui::Vec2 = egui::vec2(1024.0, 748.0);
+
+/// Issue #53 / Layout floor: every painted text cut short at the left or right edge of the
+/// area it is drawn in (a field too narrow for its value, a label running off a panel). Text
+/// scrolled out of view vertically is not counted.
+fn horizontally_clipped_texts(output: &egui::FullOutput) -> Vec<String> {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                let text = t.galley.text().to_string();
+                let visible_rows = rect.max.y > clip.min.y && rect.min.y < clip.max.y;
+                let cut = rect.max.x > clip.max.x + 1.0 || rect.min.x < clip.min.x - 1.0;
+                if !text.trim().is_empty() && visible_rows && cut {
+                    out.push(text);
+                }
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, clipped.clip_rect, &mut out);
+    }
+    out
+}
+
+/// Issue #53 — Given every workflow screen with data on it, at the 1024 x 768 minimum window,
+/// Then no value or label is cut short at its field's or panel's edge, And (issue #53) no
+/// requirement ID is shown to the user.
+#[test]
+fn test_issue_53_no_text_is_clipped_or_names_a_requirement_at_the_minimum_window() {
+    use case_writer::wizard_state::PatchRole;
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue53-clip", 1);
+    mesh_through_s02(&ctx, &mut app);
+    app.mesh.override_recorded = true;
+    app.case_setup.start(
+        SolverFamily::SteadyIncompressibleRans,
+        &[
+            MeshPatch {
+                name: "wing".to_string(),
+                patch_type: Some("wall".to_string()),
+            },
+            MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            },
+        ],
+    );
+    app.case_setup.wizard.patch_roles[0].role = Some(PatchRole::Wall);
+    app.case_setup.wizard.patch_roles[1].role = Some(PatchRole::Freestream);
+    WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
+    let mut problems = Vec::new();
+    let mut seen = |label: String, output: &egui::FullOutput| {
+        for text in horizontally_clipped_texts(output) {
+            problems.push(format!("{label}: clipped {text:?}"));
+        }
+        for text in text_list(output) {
+            if text.contains("TOR-") {
+                problems.push(format!("{label}: requirement ID shown in {text:?}"));
+            }
+        }
+    };
+    for tab in [0, 1, 3, 4, 5] {
+        app.active_tab = tab;
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        seen(format!("tab {tab}"), &output);
+    }
+    app.active_tab = 2;
+    for step in 0..4 {
+        app.case_setup.step_index = step;
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        seen(format!("Case Setup step {step}"), &output);
+    }
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    assert!(problems.is_empty(), "{problems:#?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #53 — counts read in the right number: "1 open-edge loop", "1 loop".
+#[test]
+fn test_issue_53_counts_use_the_right_plural() {
+    use crate::screens::geometry_workspace::{count_of, open_edge_loops_text};
+    assert_eq!(open_edge_loops_text(0), "0 open-edge loops");
+    assert_eq!(open_edge_loops_text(1), "1 open-edge loop");
+    assert_eq!(open_edge_loops_text(5), "5 open-edge loops");
+    assert_eq!(open_edge_loops_text(1234), "1,234 open-edge loops");
+    assert_eq!(count_of(1, "loop", "loops"), "1 loop");
+    assert_eq!(count_of(2, "loop", "loops"), "2 loops");
+}
+
+/// Issue #53 — Given a repaired geometry with one loop closed, Then S-01 reads "Repaired: 1
+/// loop closed" and the watertight count in the singular where it is one.
+#[test]
+fn test_issue_53_repair_panel_reads_in_the_singular() {
+    let dir = unique_dir("issue53-plural");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Plural", crate::project::Units::Meters);
+    let stl = dir.join("open.stl");
+    std::fs::write(&stl, cube_with_one_hole_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    assert_eq!(app.geometry.watertight_loop_count, 1);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["1 open-edge loop"]);
+    assert!(!painted(&output, "1 open-edge loops"));
+    app.geometry.repair();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.starts_with("Repaired: 1 loop closed · volume change ")),
+        "{:?}",
+        text_list(&output)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #53 — Given log lines written by the app (the same lines it writes to stderr), When
+/// the user looks at the Log panel on S-01, Then it shows them, newest at the bottom, not its
+/// empty-state text. (That import and repair write such lines is checked in its own process,
+/// `tests/log_panel.rs`: a per-thread tracing subscriber is not reliable among parallel tests.)
+#[test]
+fn test_issue_53_log_panel_shows_the_app_log() {
+    let tag = format!("issue53-log-panel-{}", std::process::id());
+    let lines = [
+        format!("INFO geometry: imported {tag}.stl (11 triangles, 1 open-edge loop)"),
+        format!("INFO geometry: repaired 1 loop; 0 open-edge loops remain ({tag})"),
+    ];
+    for line in &lines {
+        crate::logging::remember(line);
+    }
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let wanted: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let output = frames_until_visible(&ctx, &mut app, &wanted);
+    assert!(rect_of(&output, &lines[0]).min.y < rect_of(&output, &lines[1]).min.y);
+    assert!(!painted(&output, "StokesFOAM log output appears here."));
+}
+
+/// Issue #53 — Given the New Project dialog was cancelled after "Create" with an empty name
+/// showed "Enter a project name.", When it is opened again, Then that error is not shown.
+#[test]
+fn test_issue_53_new_project_dialog_reopens_without_the_stale_error() {
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    let output = frames_until_visible(&ctx, &mut app, &["Enter a project name."]);
+    click(&ctx, &mut app, &output, "Cancel");
+    assert!(!app.geometry.new_project_dialog_open);
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    assert!(!painted(&output, "Enter a project name."));
+}
+
+/// Issue #53 (TOR-01-pjmjYL8's View menu) — View has "Reset Layout", and choosing it puts the
+/// dock panels back in their starting layout.
+#[test]
+fn test_issue_53_view_reset_layout_restores_the_panels() {
+    let menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
+    #[cfg(windows)]
+    {
+        let view = native.menu.items()[2]
+            .as_submenu()
+            .cloned()
+            .expect("the third menu is View");
+        assert_eq!(native_menu_strings(&view), vec![RESET_LAYOUT_MENU_TEXT]);
+    }
+    drop(native);
+    drop(menu_lock);
+
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    app.active_tab = 0;
+    frame(&ctx, &mut app, vec![]);
+    let default_tabs = |app: &StokesFoamApp| -> Vec<String> {
+        app.dock_state
+            .iter_all_tabs()
+            .map(|(_, tab)| tab.clone())
+            .collect()
+    };
+    let start = default_tabs(&app);
+    app.dock_state = DockState::new(vec!["Log".to_string()]);
+    assert_ne!(default_tabs(&app), start);
+    let id = app.native_menu.reset_layout_id.clone();
+    app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(default_tabs(&app), start);
+}
+
+/// The closed cube with its first triangle removed: one open-edge loop, 11 triangles.
+fn cube_with_one_hole_stl() -> String {
+    let cube = closed_cube_stl();
+    let start = cube.find("facet normal").unwrap();
+    let end = cube.find("endfacet\n").unwrap() + "endfacet\n".len();
+    format!("{}{}", &cube[..start], &cube[end..])
+}
+
+/// Issue #100 (TOR-02-5mrbAla): on the Mesh Workspace (S-02), the Box zone row's bounds follow
+/// the S-01 box. Moving or resizing the box (same box count, same geometry) shows the new
+/// bounds on the next frame.
+#[test]
+fn test_issue_100_s02_box_bounds_follow_a_moved_or_resized_s01_box() {
+    let dir = unique_dir("issue-100-box");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.refinement_boxes = vec![geometry::domain::RefinementBox {
+        center: [0.5, 0.5, 0.5],
+        half_extents: [1.0, 1.0, 1.0],
+    }];
+    app.active_tab = 1;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Geometry box 1 (Box)",
+            "from (-0.5, -0.5, -0.5) to (1.5, 1.5, 1.5) m",
+        ],
+    );
+    app.geometry.refinement_boxes[0].center[0] = 2.5;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, "from (1.5, -0.5, -0.5) to (3.5, 1.5, 1.5) m"),
+        "moved: {:?}",
+        text_list(&output)
+    );
+    app.geometry.refinement_boxes[0].half_extents[1] = 0.25;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, "from (1.5, 0.25, -0.5) to (3.5, 0.75, 1.5) m"),
+        "resized: {:?}",
+        text_list(&output)
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #98 review: runs frames until the running detection has settled, asserting `during`
+/// on every frame while it still runs (each detection here takes `DETECTION_DELAY`).
+fn frames_while_detecting(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    mut during: impl FnMut(&StokesFoamApp, &egui::FullOutput),
+) -> egui::FullOutput {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut busy_frames = 0;
+    loop {
+        let busy = app.openfoam.is_busy();
+        let output = frame(ctx, app, vec![]);
+        if !busy && !app.openfoam.is_busy() {
+            assert!(
+                busy_frames > 0,
+                "the detection was still running for some frames"
+            );
+            return output;
+        }
+        busy_frames += 1;
+        during(app, &output);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detection never settled"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long each detection takes in the review tests below: long enough for several frames
+/// to run while it is still going.
+const DETECTION_DELAY: Duration = Duration::from_millis(300);
+
+const CHOSEN_11_MISSING: &str = "The chosen OpenFOAM installation 'Ubuntu:11' is missing.";
+
+/// Issue #98 review (TOR-04-GAvLFt0) — Given the chosen OpenFOAM 11 is missing (v2406 remains)
+/// and "Mesh" was refused, When the user opens Settings > OpenFOAM from the banner (a fresh
+/// detection runs) and closes it without choosing, Then the refusal stays on S-02 throughout —
+/// while the detection runs, after the screen closes, and once the detection finishes with 11
+/// still missing — and no mesher starts.
+#[test]
+fn test_issue_98_chosen_missing_refusal_survives_open_settings_and_close() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-missing", 1);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    with_installations(&mut app, &probe, Some(v11()));
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert!(app.mesh.showing_refusal());
+    let output = shown(&ctx, &mut app, &[CHOSEN_11_MISSING, "Open Settings"]);
+    probe.set_delay(DETECTION_DELAY);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    assert!(app.openfoam.open);
+    assert!(app.openfoam.is_busy(), "opening S-07 started a detection");
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(app.mesh.showing_refusal(), "kept while the detection runs");
+    });
+    assert!(
+        app.mesh.showing_refusal(),
+        "kept once it finds 11 still missing"
+    );
+
+    // Refresh again, then close S-07 (Escape) while it runs, choosing nothing.
+    app.openfoam.start_detection();
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.openfoam.open);
+    let output = frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(
+            app.mesh.showing_refusal(),
+            "kept after closing S-07 mid-detection"
+        );
+    });
+    assert!(app.mesh.showing_refusal());
+    assert!(
+        painted(&output, CHOSEN_11_MISSING),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(!painted(&output, "Mesh") || app.mesh.state == MeshState::Error);
+    assert!(seen.lock().unwrap().is_empty(), "no mesher started");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review (TOR-04-GAvLFt0, Run) — the same on S-04: a ChosenMissing refusal survives a
+/// detection (Refresh) that finishes with the chosen installation still missing, and no solver
+/// starts.
+#[test]
+fn test_issue_98_run_refusal_stays_when_detection_finds_it_still_missing() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-run-missing");
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    with_installations(&mut app, &probe, Some(v11()));
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    probe.set_delay(DETECTION_DELAY);
+    app.openfoam.start_detection();
+    let output = frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    });
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    assert!(
+        painted(&output, CHOSEN_11_MISSING),
+        "{:?}",
+        text_list(&output)
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "no solver started");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review (TOR-04-bUeOlDv) — Given "Mesh" was refused because no installation was
+/// found, When OpenFOAM v2406 is installed and a detection (Refresh) finds it as the only one,
+/// Then it is chosen automatically, the refusal clears without the user saving anything, And
+/// Mesh runs with v2406.
+#[test]
+fn test_issue_98_refusal_clears_on_the_automatic_single_installation_choice() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-auto", 1);
+    let probe = FixtureProbe::new().with_distribution("Ubuntu");
+    with_installations(&mut app, &probe, None);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert!(app.mesh.showing_refusal());
+    probe.install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    probe.set_delay(DETECTION_DELAY);
+    app.openfoam.start_detection();
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(
+            app.mesh.showing_refusal(),
+            "nothing is chosen until it settles"
+        );
+    });
+    assert_eq!(
+        app.openfoam.choice.chosen,
+        Some(v2406()),
+        "chosen automatically"
+    );
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, "Open Settings"));
+    assert!(!app.mesh.showing_refusal());
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v2406()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review — a probe that finishes later: Given the startup detection is still running
+/// (a slow WSL2 start) when the user clicks "Mesh", Then Mesh is refused as still looking and
+/// stays refused while the probe runs, And when the probe finishes and finds one installation,
+/// that one is chosen and the refusal clears on its own.
+#[test]
+fn test_issue_98_refusal_waits_for_a_probe_that_finishes_later() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-late", 1);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    app.openfoam.set_probe(Arc::new(probe.clone()));
+    app.openfoam.choice.chosen = None;
+    // Any detection already in flight finishes first, so the slow one below is the one that runs.
+    settle_detection(&mut app);
+    app.openfoam.choice.chosen = None;
+    // Long enough that the Mesh click (several frames of a tall S-02) lands while it runs.
+    probe.set_delay(Duration::from_secs(3));
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    app.openfoam.start_detection();
+    assert!(app.openfoam.is_busy());
+    let seen = record_mesh_installations(&mut app);
+    // Clicked while the probe runs (`click_mesh_button` would wait for it to finish).
+    let output = frames_until_visible(&ctx, &mut app, &["Mesh"]);
+    let button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    press_and_release_at(&ctx, &mut app, button.center());
+    assert!(app.openfoam.is_busy(), "the probe is still running");
+    assert!(app.mesh.showing_refusal());
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "StokesFOAM is still looking for OpenFOAM installations in WSL2.",
+            "Open Settings",
+        ],
+    );
+    assert!(app.openfoam.is_busy(), "{:?}", text_list(&output));
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(app.mesh.showing_refusal(), "kept while the probe runs");
+    });
+    assert_eq!(app.openfoam.choice.chosen, Some(v2406()));
+    shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!app.mesh.showing_refusal());
+    assert!(seen.lock().unwrap().is_empty(), "nothing ran by itself");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The id of the widget with keyboard focus, and the rect of the widget it belongs to.
+fn focused_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let id = ctx.memory(|m| m.focused())?;
+    ctx.read_response(id).map(|r| r.rect)
+}
+
+/// Issue #98 review (UX Baseline "Keyboard & focus") — Given "Mesh" (then "Run") was refused
+/// and the user opened Settings > OpenFOAM from the banner's "Open Settings", When they choose
+/// OpenFOAM 11, save and close the screen, Then focus lands on the restored Mesh (Run) button —
+/// the "Open Settings" control that opened the screen no longer exists.
+#[test]
+fn test_issue_98_focus_moves_to_the_restored_control_when_settings_closes() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-focus-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let mesh_button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the Mesh button");
+    let focused = focused_rect(&ctx).expect("something has focus");
+    assert!(
+        focused.contains(mesh_button.center()),
+        "focus is on the Mesh button: {focused:?} vs {mesh_button:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-focus-run");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let run_button = rect_of(&output, RUN_BUTTON);
+    let focused = focused_rect(&ctx).expect("something has focus");
+    assert!(
+        focused.contains(run_button.center()),
+        "focus is on the Run button: {focused:?} vs {run_button:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Presses and releases the pointer at `pos` over three frames (the click lands in the last).
+fn press_and_release_at(ctx: &egui::Context, app: &mut StokesFoamApp, pos: egui::Pos2) {
+    frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    frame(ctx, app, vec![pointer(pos, true)]);
+    frame(ctx, app, vec![pointer(pos, false)]);
 }
