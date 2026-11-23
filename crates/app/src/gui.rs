@@ -2006,6 +2006,9 @@ impl StokesFoamApp {
         if let Some(notice) = self.run_monitoring.residual_notice() {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
         }
+        if let Some(note) = self.run_monitoring.archive_note() {
+            ui.label(note);
+        }
         match self.run_monitoring.state {
             RunScreenState::Empty => {
                 let run_button = RunMonitoring::render_empty_state(ui);

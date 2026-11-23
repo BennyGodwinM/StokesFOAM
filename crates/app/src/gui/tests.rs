@@ -6840,6 +6840,345 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
     }
 }
 
+/// The `processor<N>` folders of `case_dir` and the latest time each holds.
+fn processor_latest_times(case_dir: &Path) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = std::fs::read_dir(case_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_prefix("processor")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|e| {
+            let latest = post_processing::field_reader::find_latest_time_dir(&e.path())
+                .map(|t| t.file_name().unwrap().to_string_lossy().into_owned());
+            (e.file_name().to_string_lossy().into_owned(), latest)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// For the parallel-solve issues on the real solvers: S-02 meshes the closed-cube project on 2
+/// cores with `installation` through the real bridge, and the Case Setup Wizard writes the
+/// steady RANS case (`endTime` 40). Returns the project folder, case folder, app, and mesh log.
+fn real_parallel_meshed_case(
+    label: &str,
+    installation: &wsl2_bridge::OpenFoamInstallation,
+) -> (PathBuf, PathBuf, StokesFoamApp, String) {
+    let (dir, case_dir, mut app, ctx, _) = s02_app(label, 2);
+    app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.openfoam
+        .set_probe(Arc::new(wsl2_bridge::installation::WslProbe));
+    app.openfoam.choice.chosen = Some(installation.clone());
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    settle_detection(&mut app);
+    assert_eq!(app.openfoam.usable(), Ok(installation.clone()));
+    click_mesh_button(&ctx, &mut app);
+    let deadline = std::time::Instant::now() + Duration::from_secs(900);
+    while app.mesh.state == MeshState::Loading {
+        frame(&ctx, &mut app, vec![]);
+        assert!(std::time::Instant::now() < deadline, "meshing timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let outcome = app.mesh.last_outcome.clone().expect("a mesh outcome");
+    assert!(
+        outcome.stage_failed.is_none(),
+        "{label}: meshing failed: {:?}\n{}",
+        app.mesh.error,
+        outcome.log_text
+    );
+    assert!(
+        outcome.log_text.contains("in parallel on 2 processes"),
+        "{label}: a parallel mesh\n{}",
+        outcome.log_text
+    );
+    let patches = crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
+        .expect("mesh patches");
+    app.case_setup.start(
+        case_writer::wizard_state::SolverFamily::SteadyIncompressibleRans,
+        &patches,
+    );
+    let wizard = &mut app.case_setup.wizard;
+    wizard.inlet_velocity_text = "10".to_string();
+    wizard.turbulence_intensity_text = "5".to_string();
+    wizard.turbulence_length_scale_text = "0.1".to_string();
+    wizard.kinematic_viscosity_text = "1.5e-5".to_string();
+    wizard.reference_length_text = "1".to_string();
+    wizard.reference_area_text = "1".to_string();
+    for role in &mut wizard.patch_roles {
+        if role.constraint_type().is_some() {
+            continue;
+        }
+        role.role = Some(
+            if role.patch_name == "wing" || role.patch_name == "fuselage" {
+                case_writer::wizard_state::PatchRole::Wall
+            } else {
+                case_writer::wizard_state::PatchRole::Freestream
+            },
+        );
+    }
+    let unit = app.geometry.length_units().map(Into::into);
+    assert!(
+        app.case_setup.wizard.all_errors(unit).is_empty(),
+        "{:?}",
+        app.case_setup.wizard.all_errors(unit)
+    );
+    case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard, unit)
+        .expect("the case is written");
+    set_end_time(&case_dir, "40");
+    app.case_setup.solved = true;
+    app.active_tab = 3;
+    (dir, case_dir, app, outcome.log_text)
+}
+
+/// Sets the case's `controlDict` `endTime`.
+fn set_end_time(case_dir: &Path, end_time: &str) {
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    let control = run_control::sweep::set_top_level_entry(&control, "endTime", end_time)
+        .expect("endTime set");
+    std::fs::write(case_dir.join("system/controlDict"), control).unwrap();
+}
+
+/// How long the last `real_parallel_run` took from Run to its solver iterating (recovery, archiving
+/// and decomposition done), in milliseconds.
+static LAST_RUN_SOLVING_AFTER_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Starts S-04's Run on 2 cores and polls until the run ends (or `stop_after_samples` residual
+/// samples have arrived, when it is stopped instead). Returns the run's log.
+fn real_parallel_run(
+    app: &mut StokesFoamApp,
+    label: &str,
+    stop_after_samples: Option<usize>,
+) -> String {
+    app.run_monitoring.cores.set(2);
+    app.mesh.cores.set(2);
+    let started = std::time::Instant::now();
+    app.start_solver_run();
+    let mut solving_after = None;
+    let mut last_stage = Some("(start)");
+    let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+    while app.run_monitoring.is_running() {
+        app.run_monitoring.poll();
+        let stage = app.run_monitoring.stage_text();
+        if stage != last_stage {
+            eprintln!(
+                "{label}: {:.1} s after Run: stage {stage:?}",
+                started.elapsed().as_secs_f64()
+            );
+            last_stage = stage;
+        }
+        if solving_after.is_none() && app.run_monitoring.stage_text().is_none() {
+            solving_after = Some(started.elapsed());
+            LAST_RUN_SOLVING_AFTER_MS.store(
+                solving_after.unwrap().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        if stop_after_samples.is_some_and(|n| app.run_monitoring.samples().len() >= n) {
+            app.run_monitoring.stop();
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label}: solve timed out"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let record = app.run_monitoring.history.records.last().unwrap().clone();
+    let log = std::fs::read_to_string(record.log_path.as_ref().expect("a solver log")).unwrap();
+    assert!(
+        app.run_monitoring.error.is_none() && app.run_monitoring.run_message.is_none(),
+        "{label}: {:?} {:?}\n{log}",
+        app.run_monitoring.error,
+        app.run_monitoring.run_message
+    );
+    log
+}
+
+/// Issue #79 on the real solvers (OpenFOAM v2406 and OpenFOAM 11 in WSL2 `Ubuntu`): S-02 meshes
+/// on 2 cores — snappyHexMesh in parallel, which leaves its `processor<N>` meshes in the case —
+/// and S-04 then solves on 2 cores. The solve decomposes cleanly over those folders, runs
+/// `mpirun -np 2 … -parallel` to `End`, and reconstructs time 40 at the case root with p and U
+/// on every cell. Then a parallel run is stopped part-way (its newest times exist only in the
+/// processor folders) and resumed on 2 cores: the resume reconstructs the stopped run's last
+/// time first, so it continues from that time instead of losing it. Writes its evidence to
+/// `STOKESFOAM_EVIDENCE_DIR` when set.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
+    let evidence = std::env::var_os("STOKESFOAM_EVIDENCE_DIR").map(PathBuf::from);
+    let mut report = String::new();
+    for installation in [v2406(), v11()] {
+        let label = installation.version.label();
+        let (dir, case_dir, mut app, mesh_log) =
+            real_parallel_meshed_case(&format!("issue-79-{label}"), &installation);
+        let after_mesh = processor_latest_times(&case_dir);
+        report.push_str(&format!(
+            "{label}: processor folders after the mesh: {after_mesh:?}\n"
+        ));
+
+        // The issue: a parallel solve straight after the parallel mesh.
+        let log = real_parallel_run(&mut app, label, None);
+        assert!(log.contains("in parallel on 2 processes"), "{label}\n{log}");
+        assert!(
+            !log.contains("FOAM FATAL") && !log.contains("FOAM FATAL ERROR"),
+            "{label}\n{log}"
+        );
+        assert!(
+            matches!(
+                app.run_monitoring.run_status(),
+                Some(
+                    run_control::session::RunStatus::Finished
+                        | run_control::session::RunStatus::Converged
+                )
+            ),
+            "{label}: {:?}\n{log}",
+            app.run_monitoring.run_status()
+        );
+        let (time, p, u) = latest_p_u(&case_dir);
+        assert_eq!(
+            time, "40",
+            "{label}: time 40 reconstructed at the case root"
+        );
+        assert!(!p.is_empty() && u.len() == 3 * p.len(), "{label}");
+        assert!(p.iter().chain(&u).all(|v| v.is_finite()), "{label}");
+        report.push_str(&format!(
+            "{label}: parallel solve after parallel mesh: {:?}, {} cells reconstructed at time {time}\n",
+            app.run_monitoring.run_status(),
+            p.len()
+        ));
+
+        // A stopped parallel run, then Resume: nothing it computed is lost.
+        set_end_time(&case_dir, "2000");
+        real_parallel_run(&mut app, label, Some(60));
+        assert_eq!(
+            app.run_monitoring.run_status(),
+            Some(run_control::session::RunStatus::Stopped)
+        );
+        // `Wsl2Bridge::cancel` signals the solver and returns without waiting for it to exit;
+        // seen on OpenFOAM 11, the solver still wrote one more time after Stop. The app does not
+        // yet wait for that exit either (issue #101). Until #101 is fixed, this test waits until
+        // the processor folders stop changing before reading what the stopped run left.
+        let mut stopped = processor_latest_times(&case_dir);
+        let mut unchanged = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while unchanged < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{label}: the stopped solver kept writing"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+            let now = processor_latest_times(&case_dir);
+            unchanged = if now == stopped { unchanged + 1 } else { 0 };
+            stopped = now;
+        }
+        let stopped_at: u32 = stopped
+            .iter()
+            .filter_map(|(_, t)| t.as_deref()?.parse().ok())
+            .max()
+            .expect("the stopped run's processor times");
+        assert!(stopped_at > 40, "{label}: {stopped:?}");
+        // Every time the stopped run wrote only inside the processor folders (none of them
+        // reconstructed): at least 3 parallel writes (issue #79 review round 1).
+        let mut unreconstructed: Vec<String> = std::fs::read_dir(case_dir.join("processor0"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.parse::<f64>().is_ok_and(|v| v > 0.0) && !case_dir.join(n).exists())
+            .collect();
+        unreconstructed.sort_by(|a, b| {
+            a.parse::<f64>()
+                .unwrap()
+                .total_cmp(&b.parse::<f64>().unwrap())
+        });
+        assert!(
+            unreconstructed.len() >= 50,
+            "{label}: at least 50 times written only in the processor folders: {unreconstructed:?}"
+        );
+        set_end_time(&case_dir, &(stopped_at + 10).to_string());
+        let resume_log = real_parallel_run(&mut app, label, None);
+        let resume_solving_ms =
+            LAST_RUN_SOLVING_AFTER_MS.load(std::sync::atomic::Ordering::Relaxed);
+        // The resume rebuilt only its own time at the case root; every earlier time is in the
+        // archive (a rename, not a rebuild), whole, in both processor folders.
+        let resume_time = stopped_at.to_string();
+        assert!(
+            case_dir.join(&resume_time).join("U").is_file()
+                && case_dir.join(&resume_time).join("p").is_file(),
+            "{label}: the resume time {resume_time} is at the case root\n{resume_log}"
+        );
+        assert!(
+            resume_log.contains(&format!("Reconstructing time {stopped_at},")),
+            "{label}: one time rebuilt\n{resume_log}"
+        );
+        let archives: Vec<PathBuf> = std::fs::read_dir(case_dir.join(".stokesfoam-decompositions"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(!archives.is_empty(), "{label}: an archive exists");
+        for t in unreconstructed.iter().filter(|t| **t != resume_time) {
+            assert!(
+                !case_dir.join(t).exists(),
+                "{label}: time {t} was not rebuilt at the case root"
+            );
+            for processor in ["processor0", "processor1"] {
+                assert!(
+                    archives
+                        .iter()
+                        .any(|a| a.join(processor).join(t).join("U").is_file()),
+                    "{label}: time {t} kept in the archive ({processor})"
+                );
+            }
+        }
+        assert!(
+            resume_log.contains("Earlier parallel results kept in .stokesfoam-decompositions/"),
+            "{label}\n{resume_log}"
+        );
+        // Wall-clock on a real solver: under load a single-time reconstruct has taken ~300 s on
+        // OF11. 600 s still separates it from the pre-#79 behaviour (rebuilding every written
+        // time took 28-56 min, #84) without failing on a busy machine.
+        assert!(
+            resume_solving_ms < 600_000,
+            "{label}: the resume took {resume_solving_ms} ms to reach its solver \
+             (rebuilding every time would take tens of minutes)"
+        );
+        let first = app.run_monitoring.samples().first().map(|s| s.iteration);
+        assert_eq!(
+            first,
+            Some(stopped_at + 1),
+            "{label}: resumed from the stopped run's time {stopped_at}"
+        );
+        let (time, _, _) = latest_p_u(&case_dir);
+        assert_eq!(time, (stopped_at + 10).to_string(), "{label}");
+        report.push_str(&format!(
+            "{label}: stopped with processor times {stopped:?}; resume rebuilt only {stopped_at} \
+             ({} other processor-only times kept in the archive), reached its solver in \
+             {resume_solving_ms} ms, continued from iteration {stopped_at} + 1 to {time}\n",
+            unreconstructed.len() - 1
+        ));
+        if let Some(evidence) = &evidence {
+            let out = evidence.join("issue-79").join(label);
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("mesh.log"), &mesh_log).unwrap();
+            std::fs::write(out.join("run.log"), &log).unwrap();
+            std::fs::write(out.join("resume.log"), &resume_log).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    eprintln!("{report}");
+    if let Some(evidence) = &evidence {
+        let out = evidence.join("issue-79");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("summary.txt"), &report).unwrap();
+    }
+}
+
 /// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-xubz6h0 / TOR-04-LbVVre3 / TOR-04-uNb7Htu, against
 /// the real solvers — a base case set up by the app (meshed and written by Case Setup, then its
 /// mesh removed so the headless run meshes it), run with `run-script sweep.toml --headless`:
