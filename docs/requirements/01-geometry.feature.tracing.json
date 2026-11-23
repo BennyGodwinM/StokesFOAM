@@ -583,7 +583,8 @@
       }
     },
     {
-      "id": "TOR-01-RtqU4xu",
+      "id": "TOR-01-6mzIe5M",
+      "rationale": "Supersedes TOR-01-RtqU4xu (CR-LJln8Kn): OpenFOAM is licensed under the GNU General Public License version 3 or later, not version 3 only, so the About dialog says so; the requirement is otherwise as before.",
       "traces_to": {
         "vision": [
           {
