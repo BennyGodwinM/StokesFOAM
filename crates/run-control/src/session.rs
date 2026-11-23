@@ -162,6 +162,9 @@ pub struct RunSession {
     stage: Stage,
     /// Issue #79: the times the recovery reconstruct must have written at the case root.
     recovering_times: Vec<String>,
+    /// Issue #79: set when this run archived an earlier decomposition (`archive_note`), shown on
+    /// S-04.
+    pub archive_note: Option<String>,
     accumulator: ResidualAccumulator,
     samples: Vec<ResidualSample>,
     force_coeff_samples: Vec<ForceCoeffSample>,
@@ -344,27 +347,38 @@ fn time_dirs(dir: &Path) -> Vec<(f64, String)> {
         .collect()
 }
 
-/// Issue #79: every time a previous parallel run wrote only inside its `processor<N>` folders —
-/// each time directory in any of them that is absent from the case root — oldest first, with
-/// the names exactly as written (issue #84's marker names them). Times are compared by value,
-/// so `0.5` at the root covers `0.50` in a processor folder. The initial time (value 0 or less)
-/// is not a result and is left out, so the mesh-only folders a parallel snappyHexMesh leaves
-/// count as nothing. Only presence at the root decides: processor-only times below a stale,
-/// newer root time are still found.
-pub fn unreconstructed_times(case_dir: &Path) -> Vec<String> {
-    let root = time_dirs(case_dir);
-    let mut missing: Vec<(f64, String)> = Vec::new();
-    for processor in processor_dirs(case_dir) {
-        for (value, name) in time_dirs(&processor) {
-            let at_root = root.iter().any(|(v, _)| *v == value);
-            let listed = missing.iter().any(|(v, _)| *v == value);
-            if value > 0.0 && !at_root && !listed {
-                missing.push((value, name));
-            }
-        }
-    }
-    missing.sort_by(|a, b| a.0.total_cmp(&b.0));
-    missing.into_iter().map(|(_, name)| name).collect()
+/// Whether the case's `controlDict` starts from `latestTime` — OpenFOAM's own default when
+/// `startFrom` is absent or `controlDict` has no such top-level entry. `false` only when it
+/// names another start (`startTime`, `firstTime`), which a fresh re-run uses.
+fn starts_from_latest_time(case_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(case_dir.join("system/controlDict")) else {
+        return true;
+    };
+    text.lines()
+        .filter_map(|l| l.strip_prefix("startFrom"))
+        .filter(|rest| rest.starts_with(|c: char| c.is_whitespace()))
+        .map(|rest| rest.trim().trim_end_matches(';').trim())
+        .next_back()
+        .is_none_or(|value| value == "latestTime")
+}
+
+/// Issue #79: the one time a resume needs from the `processor<N>` folders — their latest result
+/// time (value above 0, name as written, which issue #84's marker names), when it is newer than
+/// every time at the case root and the case starts from `latestTime`. `None` when the case
+/// re-runs from its start time, or the folders hold nothing newer than the root (mesh-only
+/// leftovers, or a run that was reconstructed). Times below it stay in the archive
+/// (`archive_processor_dirs`), they are never rebuilt here.
+pub fn resume_time_in_processors(case_dir: &Path) -> Option<String> {
+    let (value, name) = processor_dirs(case_dir)
+        .iter()
+        .flat_map(|p| time_dirs(p))
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let root = time_dirs(case_dir)
+        .into_iter()
+        .map(|(v, _)| v)
+        .max_by(f64::total_cmp);
+    (value > 0.0 && root.is_none_or(|root| value > root) && starts_from_latest_time(case_dir))
+        .then_some(name)
 }
 
 /// Whether `name` is a collated or ranged processor layout — `processors<N>` or
@@ -394,41 +408,112 @@ fn collated_dirs(case_dir: &Path) -> Vec<String> {
     names
 }
 
-/// Issue #79: removes every `processor<N>` folder of `case_dir` ahead of a parallel solve's
-/// `decomposePar`. A parallel snappyHexMesh leaves its own `processor<N>` meshes behind:
-/// `decomposePar` without `-force` refuses to run over them, and on real OpenFOAM 11 even
-/// `decomposePar -force` refuses ("Processor meshes exist but have no addressing"), so they are
-/// deleted outright. Only `processor<N>` folders are touched — the case root's mesh, fields and
-/// time directories stay. Results a stopped parallel run left only in these folders are
-/// reconstructed first (`Stage::RecoveringResults`), so nothing unreconstructed is lost.
-fn remove_processor_dirs(case_dir: &Path) -> std::io::Result<()> {
-    for dir in processor_dirs(case_dir) {
-        std::fs::remove_dir_all(&dir)?;
+/// Issue #79: the case folder that keeps the `processor<N>` folders of earlier parallel runs.
+/// Each decomposition is moved, whole, into `ARCHIVE_DIR/<id>/processor<N>` (a plain rename,
+/// O(1) on the same filesystem) before a parallel solve's `decomposePar` — nothing is deleted
+/// and nothing is rebuilt, so every intermediate time a stopped or finished run wrote stays
+/// available there, as the `processor<N>` folders of that run. Archives are never removed automatically.
+pub const ARCHIVE_DIR: &str = ".stokesfoam-decompositions";
+
+/// A fresh archive id: `run-<unix seconds>`, with `-<n>` appended when that folder exists.
+fn new_archive_id(archive: &Path) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = format!("run-{secs}");
+    let mut id = base.clone();
+    let mut n = 1;
+    while archive.join(&id).exists() {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
+}
+
+/// Issue #79: moves every `processor<N>` folder of `case_dir` into a new
+/// `ARCHIVE_DIR/<id>/` and returns `<id>` (`None` when there are none). A parallel
+/// snappyHexMesh leaves its own `processor<N>` meshes behind: `decomposePar` without `-force`
+/// refuses to run over them, and on real OpenFOAM 11 even `decomposePar -force` refuses
+/// ("Processor meshes exist but have no addressing"), so they must leave the case root. Only
+/// `processor<N>` folders are touched — the case root's mesh, fields and time directories stay.
+/// If a rename fails, the ones already moved are moved back and the error names the folder;
+/// nothing is deleted either way.
+fn archive_processor_dirs(case_dir: &Path) -> Result<Option<String>, String> {
+    let mut dirs = processor_dirs(case_dir);
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    dirs.sort();
+    let archive = case_dir.join(ARCHIVE_DIR);
+    let id = new_archive_id(&archive);
+    let target = archive.join(&id);
+    std::fs::create_dir_all(&target).map_err(|e| {
+        format!(
+            "could not create {ARCHIVE_DIR}/{id} to keep the earlier parallel results ({e}). \
+             Check the project folder is writable, then try again. Nothing was changed."
+        )
+    })?;
+    move_into(&dirs, &target, &id)?;
+    Ok(Some(id))
+}
+
+/// Renames each of `dirs` into `target` (the archive folder `id`). On a failure the ones
+/// already moved are moved back (when that fails too, the error says where they are) and the
+/// error names the folder that would not move; nothing is deleted.
+fn move_into(dirs: &[PathBuf], target: &Path, id: &str) -> Result<(), String> {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let to = target.join(dir.file_name().unwrap_or_default());
+        if let Err(e) = std::fs::rename(dir, &to) {
+            let mut restored = true;
+            for (from, back) in moved.iter().rev() {
+                restored &= std::fs::rename(from, back).is_ok();
+            }
+            if restored {
+                let _ = std::fs::remove_dir(target);
+            }
+            return Err(format!(
+                "could not move {} into {ARCHIVE_DIR}/{id} ({e}). Close any program using the \
+                 case folder, then try again. Nothing was deleted{}.",
+                dir.file_name().unwrap_or_default().to_string_lossy(),
+                if restored {
+                    ""
+                } else {
+                    "; folders already moved are in that archive folder"
+                }
+            ));
+        }
+        moved.push((to, dir.clone()));
     }
     Ok(())
 }
 
-/// TOR-04-RGQuJRC: writes `decomposeParDict` for `num_cores`, clears the case's old
-/// `processor<N>` folders (issue #79), and starts `decomposePar -force`.
+/// The one-line note shown on S-04 (and logged) when a run started after archiving.
+pub fn archive_note(id: &str) -> String {
+    format!(
+        "Earlier parallel results kept in {ARCHIVE_DIR}/{id}; reconstruct them from there if \
+         needed. Archives are never deleted automatically and take disk space: remove old ones \
+         yourself when they are no longer needed."
+    )
+}
+
+/// TOR-04-RGQuJRC: writes `decomposeParDict` for `num_cores`, archives the case's old
+/// `processor<N>` folders (issue #79), and starts `decomposePar -force`. Returns the archive id
+/// when folders were archived.
 fn start_decompose(
     backend: &mut dyn Backend,
     distribution: &str,
     case_dir: &Path,
     case_dir_arg: &str,
     num_cores: u32,
-) -> Result<(), BackendError> {
+) -> Result<Option<String>, BackendError> {
     case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores).map_err(|e| {
         BackendError::ProcessError(format!(
             "could not write system/decomposeParDict ({e}). Check the project folder is \
              writable, then try again."
         ))
     })?;
-    remove_processor_dirs(case_dir).map_err(|e| {
-        BackendError::ProcessError(format!(
-            "could not remove the case's old processor folders before decomposing ({e}). Close \
-             any program using the case folder, then try again."
-        ))
-    })?;
+    let archived = archive_processor_dirs(case_dir).map_err(BackendError::ProcessError)?;
     // `-force` as well: the folders are already gone, so it only matters if another process
     // recreated one in between.
     backend.start(
@@ -439,7 +524,11 @@ fn start_decompose(
             "-case".to_string(),
             case_dir_arg.to_string(),
         ],
-    )
+    )?;
+    if let Some(id) = &archived {
+        tracing::info!("earlier parallel results kept in {ARCHIVE_DIR}/{id}");
+    }
+    Ok(archived)
 }
 
 /// Issue #84: the file in the case folder that names the final time a running reconstruct is
@@ -540,11 +629,16 @@ pub fn reconstruct_args(case_dir_arg: String) -> Vec<String> {
     ]
 }
 
-/// Issue #79: the arguments of the recovery `reconstructPar` — `-newTimes -case <case>`, with no
-/// `-latestTime`, so every time that exists only in the `processor<N>` folders is rebuilt at the
-/// case root before those folders are replaced.
-pub fn recovery_reconstruct_args(case_dir_arg: String) -> Vec<String> {
-    vec!["-newTimes".to_string(), "-case".to_string(), case_dir_arg]
+/// Issue #79: the arguments of the recovery `reconstructPar` — `-time <t> -case <case>`: only
+/// the time the resume continues from is rebuilt at the case root before the `processor<N>`
+/// folders are archived.
+pub fn recovery_reconstruct_args(case_dir_arg: String, time: &str) -> Vec<String> {
+    vec![
+        "-time".to_string(),
+        time.to_string(),
+        "-case".to_string(),
+        case_dir_arg,
+    ]
 }
 
 impl RunSession {
@@ -594,6 +688,7 @@ impl RunSession {
             }
         }
         let mut recovering_times = Vec::new();
+        let mut archive_id = None;
         let stage = if num_cores > 1 {
             // Issue #79: collated/ranged layouts are not handled — refused, never deleted.
             let collated = collated_dirs(case_dir);
@@ -606,25 +701,23 @@ impl RunSession {
                     collated.join(", ")
                 )));
             }
-            let missing = unreconstructed_times(case_dir);
-            if !missing.is_empty() {
-                // Issue #79: a stopped parallel run's times exist only in `processor<N>`, which
-                // the decomposition replaces — bring every one of them to the case root first.
-                let plural = if missing.len() == 1 { "time" } else { "times" };
+            if let Some(time) = resume_time_in_processors(case_dir) {
+                // Issue #79: the run resumes from time `time`, which a stopped parallel run
+                // wrote only in `processor<N>` — rebuild just that one time at the case root
+                // before those folders are archived. Earlier times stay in the archive.
                 log_text.push_str(&format!(
-                    "Reconstructing {plural} {}, which the previous parallel run left only in \
-                     the processor folders\n",
-                    missing.join(", ")
+                    "Reconstructing time {time}, which the previous parallel run left only in \
+                     the processor folders\n"
                 ));
                 // Issue #84: marked like any reconstruct, so a stop part-way never leaves a
-                // half-written root time that would then look reconstructed (and let the
-                // processor folders holding the only complete copy be replaced).
+                // half-written root time that would then look reconstructed.
+                let missing = vec![time];
                 begin_reconstruct_marker_for(case_dir, &missing)
                     .map_err(BackendError::ProcessError)?;
                 if let Err(e) = backend.start(
                     distribution,
                     "reconstructPar",
-                    &recovery_reconstruct_args(case_dir_arg.clone()),
+                    &recovery_reconstruct_args(case_dir_arg.clone(), &missing[0]),
                 ) {
                     let _ = std::fs::remove_file(case_dir.join(RECONSTRUCT_MARKER));
                     return Err(e);
@@ -632,7 +725,7 @@ impl RunSession {
                 recovering_times = missing;
                 Stage::RecoveringResults
             } else {
-                start_decompose(
+                archive_id = start_decompose(
                     backend.as_mut(),
                     distribution,
                     case_dir,
@@ -648,6 +741,14 @@ impl RunSession {
             Stage::Solving
         };
 
+        let archive_note = archive_id.map(|id| archive_note(&id));
+        if let Some(note) = &archive_note {
+            log_text.push_str(&format!(
+                "StokesFOAM: {note}
+"
+            ));
+        }
+
         Ok(Self {
             backend,
             distribution: distribution.to_string(),
@@ -658,6 +759,7 @@ impl RunSession {
             num_cores,
             stage,
             recovering_times,
+            archive_note,
             accumulator: ResidualAccumulator::default(),
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
@@ -904,7 +1006,7 @@ impl RunSession {
                 if !absent.is_empty() {
                     self.discard_incomplete_reconstruct_into_log();
                     return self.fail_recovery(format!(
-                        "reconstructPar finished but did not write time(s) {} at the case root",
+                        "reconstructPar finished but did not write time {} at the case root",
                         absent.join(", ")
                     ));
                 }
@@ -917,7 +1019,15 @@ impl RunSession {
                     &self.case_dir_arg,
                     self.num_cores,
                 ) {
-                    Ok(()) => {
+                    Ok(archived) => {
+                        if let Some(id) = archived {
+                            let note = archive_note(&id);
+                            self.log_text.push_str(&format!(
+                                "StokesFOAM: {note}
+"
+                            ));
+                            self.archive_note = Some(note);
+                        }
                         self.stage = Stage::Decomposing;
                         RunEvent::Progress
                     }
@@ -952,7 +1062,7 @@ impl RunSession {
     fn fail_recovery(&mut self, cause: String) -> RunEvent {
         let times = self.recovering_times.join(", ");
         self.fail(RunFailure::StartFailed(format!(
-            "Could not recover the stopped run's results (times {times} exist only in the \
+            "Could not recover the stopped run's results (time {times} exists only in the \
              processor folders): {cause}. The processor folders were left untouched. Read the \
              run log for the cause, fix it, then run again."
         )))
@@ -1637,10 +1747,10 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
                 "reconstructPar"
             ]
         );
-        assert_eq!(observations[0].args[0], "-newTimes");
+        assert_eq!(observations[0].args[..2], ["-time", "37"]);
         assert!(!observations[0].args.iter().any(|a| a == "-latestTime"));
         assert_eq!(observations[0].processor_dirs, 2, "reconstructed from them");
-        assert_eq!(observations[1].processor_dirs, 0, "then replaced");
+        assert_eq!(observations[1].processor_dirs, 0, "then archived");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1671,7 +1781,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         session.cancel().unwrap();
         assert!(!dir.join("37").exists(), "incomplete root copy removed");
         assert!(dir.join("processor0/37/U").is_file(), "processor copy kept");
-        assert_eq!(unreconstructed_times(&dir), ["37"]);
+        assert_eq!(resume_time_in_processors(&dir).as_deref(), Some("37"));
         let next = RunSession::start(
             &v2406(),
             &dir,
@@ -1683,144 +1793,203 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #79: which processor-folder times count as not yet reconstructed — every one absent
-    /// from the root, compared by value, named as written.
+    /// Writes `names` as result times (each with a `U`) in `processor0` and `processor1`.
+    fn processor_times(dir: &Path, names: &[&str]) {
+        for i in 0..2 {
+            for t in names {
+                touch(dir, &format!("processor{i}/{t}/U"));
+            }
+        }
+    }
+
+    /// The single archive folder `ARCHIVE_DIR/<id>` under `dir`.
+    fn only_archive(dir: &Path) -> PathBuf {
+        let mut ids: Vec<_> = std::fs::read_dir(dir.join(ARCHIVE_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        ids.remove(0)
+    }
+
+    /// Issue #79: which processor time a resume needs rebuilt — only the latest, only when it is
+    /// newer than the root's and the case starts from `latestTime`.
     #[test]
-    fn test_unreconstructed_times() {
-        let dir = unique_dir("issue-79-times");
-        assert!(unreconstructed_times(&dir).is_empty(), "no case folder");
+    fn test_resume_time_in_processors() {
+        let dir = unique_dir("issue-79-resume-time");
+        assert_eq!(resume_time_in_processors(&dir), None, "no case folder");
         touch(&dir, "0/U");
         touch(&dir, "processor0/constant/polyMesh/owner");
         touch(&dir, "processor0/0/U");
-        assert!(
-            unreconstructed_times(&dir).is_empty(),
-            "mesh-only leftovers"
-        );
-        touch(&dir, "processor0/10/U");
-        touch(&dir, "processor0/2/U");
-        touch(&dir, "processor0/notatime/ignored");
-        touch(&dir, "processor1/0.25/U");
-        touch(&dir, "processor1/2/U");
+        assert_eq!(resume_time_in_processors(&dir), None, "mesh-only leftovers");
+        processor_times(&dir, &["10", "2", "notatime"]);
+        processor_times(&dir, &["0.25"]);
         assert_eq!(
-            unreconstructed_times(&dir),
-            ["0.25", "2", "10"],
-            "numeric order, each once"
+            resume_time_in_processors(&dir).as_deref(),
+            Some("10"),
+            "the latest, by value"
         );
-        touch(&dir, "2.0/U");
-        assert_eq!(unreconstructed_times(&dir), ["0.25", "10"], "by value");
-        touch(&dir, "0.25/U");
-        touch(&dir, "10/U");
-        assert!(unreconstructed_times(&dir).is_empty(), "all at the root");
-        touch(&dir, "processor3/1e+01/U");
+        touch(&dir, "10.0/U");
+        assert_eq!(resume_time_in_processors(&dir), None, "already at the root");
         touch(&dir, "processor3/1e+02/U");
-        assert_eq!(unreconstructed_times(&dir), ["1e+02"], "1e+01 is 10");
+        assert_eq!(resume_time_in_processors(&dir).as_deref(), Some("1e+02"));
+        touch(&dir, "system/controlDict");
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "startFrom       startTime;\n",
+        )
+        .unwrap();
+        assert_eq!(resume_time_in_processors(&dir), None, "a fresh re-run");
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "startFrom       latestTime;\n",
+        )
+        .unwrap();
+        assert_eq!(resume_time_in_processors(&dir).as_deref(), Some("1e+02"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #79: a stopped run wrote 10, 20 and 30 only in the processor folders. All three
-    /// are rebuilt (no `-latestTime`), the marker names all three while that runs, and the
-    /// processor folders are replaced only afterwards.
+    /// Issue #79: a fresh re-run (`startFrom startTime`) after a run that wrote 10..60 only in
+    /// the processor folders: nothing is rebuilt, the folders are archived whole, and the run
+    /// says so.
     #[test]
-    fn test_issue_79_every_unreconstructed_time_is_recovered_before_the_folders_go() {
-        let dir = unique_dir("issue-79-several");
+    fn test_issue_79_fresh_rerun_archives_every_processor_time_and_rebuilds_none() {
+        let dir = unique_dir("issue-79-archive-fresh");
         touch(&dir, "0/U");
+        touch(&dir, "system/controlDict");
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "startFrom       startTime;\n",
+        )
+        .unwrap();
+        processor_times(&dir, &["0", "10", "20", "30", "40", "50", "60"]);
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(2, "60");
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        let archive = only_archive(&dir);
+        let id = archive.file_name().unwrap().to_string_lossy().into_owned();
         for i in 0..2 {
-            for t in ["0", "10", "20", "30"] {
-                touch(&dir, &format!("processor{i}/{t}/U"));
+            for t in ["10", "20", "30", "40", "50", "60"] {
+                assert!(
+                    archive.join(format!("processor{i}/{t}/U")).is_file(),
+                    "processor{i}/{t} kept in the archive"
+                );
             }
         }
+        for t in ["10", "20", "30", "40", "50", "60"] {
+            assert!(!dir.join(t).exists(), "{t} not rebuilt at the root");
+        }
+        let note = session.archive_note.clone().expect("the S-04 note");
+        assert_eq!(
+            note.split(';').next().unwrap(),
+            format!("Earlier parallel results kept in {ARCHIVE_DIR}/{id}")
+        );
+        assert!(note.contains("reconstruct them from there if needed"));
+        assert!(note.contains("take disk space"));
+        assert!(session.log_text().contains(&note));
+        assert!(
+            !note.contains(&dir.to_string_lossy().into_owned()),
+            "no absolute path"
+        );
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished, "{:?}", session.failure);
+        let observations = obs.lock().unwrap().clone();
+        let programs: Vec<&str> = observations.iter().map(|o| o.program.as_str()).collect();
+        assert_eq!(
+            programs,
+            ["decomposePar", "simpleFoam", "reconstructPar"],
+            "no recovery reconstruct"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: a resume after a run that wrote 10, 20 and 30 only in the processor folders
+    /// rebuilds just time 30 (`-time 30`, marked), archives the folders afterwards, and the
+    /// earlier times stay in the archive.
+    #[test]
+    fn test_issue_79_resume_rebuilds_only_the_needed_time_and_archives_the_rest() {
+        let dir = unique_dir("issue-79-resume-only-needed");
+        touch(&dir, "0/U");
+        processor_times(&dir, &["0", "10", "20", "30"]);
         let backend = StubBackend::new()
             .with_exit_code(0)
             .with_delay_polls(2)
             .with_simulated_decomposition(2, "30")
-            .with_program_files(
-                "reconstructPar",
-                ["10", "20", "30"]
-                    .map(|t| (format!("{t}/U"), String::new()))
-                    .to_vec(),
-            );
+            .with_program_files("reconstructPar", vec![("30/U".to_string(), String::new())]);
         let obs = backend.observations();
         let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
-        assert!(session
-            .log_text()
-            .contains("Reconstructing times 10, 20, 30,"));
+        assert!(session.log_text().contains("Reconstructing time 30,"));
         assert_eq!(
             std::fs::read_to_string(dir.join(RECONSTRUCT_MARKER)).unwrap(),
-            "10\n20\n30"
+            "30"
         );
+        assert!(dir.join("processor0/10/U").is_file(), "not archived yet");
         while session.status == RunStatus::Running {
             session.poll();
         }
         assert_eq!(session.status, RunStatus::Finished, "{:?}", session.failure);
-        for t in ["10", "20", "30"] {
-            assert!(dir.join(t).is_dir(), "time {t} at the root");
-        }
+        assert!(dir.join("30").is_dir(), "the resume time is at the root");
+        assert!(!dir.join("10").exists() && !dir.join("20").exists());
         assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+        let archive = only_archive(&dir);
+        for t in ["10", "20", "30"] {
+            assert!(archive.join(format!("processor0/{t}/U")).is_file(), "{t}");
+        }
+        assert!(session.archive_note.is_some());
         let observations = obs.lock().unwrap().clone();
         assert_eq!(observations[0].program, "reconstructPar");
-        assert!(!observations[0].args.iter().any(|a| a == "-latestTime"));
+        assert_eq!(observations[0].args[..2], ["-time", "30"]);
         assert_eq!(observations[0].processor_dirs, 2);
         assert_eq!(observations[1].program, "decomposePar");
-        assert_eq!(
-            observations[1].processor_dirs, 0,
-            "replaced only afterwards"
-        );
+        assert_eq!(observations[1].processor_dirs, 0, "archived first");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #79: a stale root time newer than the processor times (from an earlier run) does
-    /// not hide them: the processor-only times are still recovered.
+    /// Issue #79: a stale root time newer than the processor times does not matter: the run
+    /// resumes from the root's time, nothing is rebuilt, and every processor time is archived.
     #[test]
-    fn test_issue_79_a_stale_newer_root_time_does_not_hide_processor_only_times() {
+    fn test_issue_79_a_stale_newer_root_time_keeps_processor_times_in_the_archive() {
         let dir = unique_dir("issue-79-stale-root");
         touch(&dir, "0/U");
         touch(&dir, "500/U");
-        for i in 0..2 {
-            for t in ["0", "10", "20"] {
-                touch(&dir, &format!("processor{i}/{t}/U"));
-            }
-        }
-        assert_eq!(unreconstructed_times(&dir), ["10", "20"]);
+        processor_times(&dir, &["0", "10", "20"]);
+        assert_eq!(resume_time_in_processors(&dir), None);
         let backend = StubBackend::new()
             .with_exit_code(0)
-            .with_simulated_decomposition(2, "20")
-            .with_program_files(
-                "reconstructPar",
-                ["10", "20"]
-                    .map(|t| (format!("{t}/U"), String::new()))
-                    .to_vec(),
-            );
+            .with_simulated_decomposition(2, "20");
         let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 2).unwrap();
-        assert!(session.log_text().contains("Reconstructing times 10, 20,"));
         while session.status == RunStatus::Running {
             session.poll();
         }
         assert_eq!(session.status, RunStatus::Finished, "{:?}", session.failure);
-        assert!(dir.join("10").is_dir() && dir.join("20").is_dir());
+        let archive = only_archive(&dir);
+        assert!(archive.join("processor1/10/U").is_file());
+        assert!(archive.join("processor1/20/U").is_file());
         assert!(dir.join("500").is_dir(), "the root's own time stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #79: a recovery that fails (a non-zero exit, or an exit 0 that leaves a time
-    /// unwritten) fails the run with a named error and leaves every processor folder alone.
+    /// Issue #79: a recovery that fails (a non-zero exit, or an exit 0 that leaves the time
+    /// unwritten) fails the run with a named error and leaves every processor folder in place.
     #[test]
     fn test_issue_79_failed_recovery_keeps_the_processor_folders_and_names_the_error() {
         let make = |label: &str| {
             let dir = unique_dir(label);
             touch(&dir, "0/U");
-            for i in 0..2 {
-                for t in ["10", "20", "30"] {
-                    touch(&dir, &format!("processor{i}/{t}/U"));
-                }
-            }
+            processor_times(&dir, &["10", "20", "30"]);
             dir
         };
-        // reconstructPar exits 1 after writing a partial time 10.
+        // reconstructPar exits 1 after writing a partial time 30.
         let dir = make("issue-79-failed-recovery");
         let backend = StubBackend::new()
-            .with_simulated_decomposition(2, "30")
+            .with_simulated_decomposition(2, "constant/polyMesh")
             .with_program_exit_code("reconstructPar", 1)
-            .with_program_files("reconstructPar", vec![("10/U".to_string(), String::new())]);
+            .with_program_files("reconstructPar", vec![("30/U".to_string(), String::new())]);
         let obs = backend.observations();
         let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
         while session.status == RunStatus::Running {
@@ -1832,7 +2001,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         };
         for needle in [
             "Could not recover the stopped run's results",
-            "times 10, 20, 30",
+            "time 30 exists only in the processor folders",
             "reconstructPar exited with code 1",
             "processor folders were left untouched",
             "run again",
@@ -1844,23 +2013,15 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
                 assert!(dir.join(format!("processor{i}/{t}/U")).is_file());
             }
         }
-        assert!(!dir.join("10").exists(), "the partial root time is removed");
+        assert!(!dir.join("30").exists(), "the partial root time is removed");
         assert!(!dir.join(RECONSTRUCT_MARKER).exists());
-        let observations = obs.lock().unwrap().clone();
-        assert_eq!(observations.len(), 1, "decomposePar never started");
+        assert!(!dir.join(ARCHIVE_DIR).exists(), "nothing archived");
+        assert_eq!(obs.lock().unwrap().len(), 1, "decomposePar never started");
         let _ = std::fs::remove_dir_all(&dir);
 
         // Exit 0 but time 30 missing at the root.
         let dir = make("issue-79-incomplete-recovery");
-        let backend = StubBackend::new()
-            .with_simulated_decomposition(2, "constant/polyMesh")
-            .with_program_files(
-                "reconstructPar",
-                vec![
-                    ("10/U".to_string(), String::new()),
-                    ("20/U".to_string(), String::new()),
-                ],
-            );
+        let backend = StubBackend::new().with_simulated_decomposition(2, "constant/polyMesh");
         let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
         while session.status == RunStatus::Running {
             session.poll();
@@ -1869,9 +2030,58 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let Some(RunFailure::StartFailed(message)) = session.failure.clone() else {
             panic!("{:?}", session.failure);
         };
-        assert!(message.contains("did not write time(s) 30"), "{message}");
+        assert!(message.contains("did not write time 30"), "{message}");
         assert!(dir.join("processor0/30/U").is_file());
-        assert!(!dir.join("10").exists() && !dir.join("20").exists());
+        assert!(!dir.join(ARCHIVE_DIR).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: when a rename into the archive fails (here the archive already holds a
+    /// non-empty `processor1`), the error names the folder, nothing is deleted, and the folder
+    /// already moved is moved back. When the archive folder itself cannot be created, the start
+    /// fails with a named error and nothing changes.
+    #[test]
+    fn test_issue_79_a_failed_archive_rename_deletes_nothing_and_names_the_error() {
+        let dir = unique_dir("issue-79-rename-fails");
+        touch(&dir, "0/U");
+        processor_times(&dir, &["0", "10", "20"]);
+        let target = dir.join(ARCHIVE_DIR).join("run-1");
+        touch(&target, "processor1/blocker");
+        let dirs = vec![dir.join("processor0"), dir.join("processor1")];
+        let message = move_into(&dirs, &target, "run-1").unwrap_err();
+        assert!(message.contains("could not move processor1"), "{message}");
+        assert!(message.contains("Nothing was deleted"), "{message}");
+        assert!(!message.contains("already moved"), "{message}");
+        for i in 0..2 {
+            for t in ["10", "20"] {
+                assert!(
+                    dir.join(format!("processor{i}/{t}/U")).is_file(),
+                    "processor{i}/{t} back in the case folder"
+                );
+            }
+        }
+        assert!(target.join("processor1/blocker").is_file(), "untouched");
+        assert!(!target.join("processor0").exists(), "moved back");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The archive folder cannot be created: ARCHIVE_DIR is a file.
+        let dir = unique_dir("issue-79-archive-uncreatable");
+        touch(&dir, "0/U");
+        processor_times(&dir, &["0", "10"]);
+        touch(&dir, "10/U"); // already at the root: no recovery stage
+        touch(&dir, ARCHIVE_DIR);
+        let backend = StubBackend::new().with_simulated_decomposition(2, "10");
+        let obs = backend.observations();
+        let Err(BackendError::ProcessError(message)) =
+            RunSession::start(&v2406(), &dir, Box::new(backend), 2)
+        else {
+            panic!("should fail");
+        };
+        assert!(message.contains("could not create"), "{message}");
+        assert!(message.contains("Nothing was changed"), "{message}");
+        assert!(dir.join("processor0/10/U").is_file());
+        assert!(dir.join("processor1/10/U").is_file());
+        assert!(obs.lock().unwrap().is_empty(), "nothing started");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

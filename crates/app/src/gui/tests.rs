@@ -6844,6 +6844,11 @@ fn set_end_time(case_dir: &Path, end_time: &str) {
     std::fs::write(case_dir.join("system/controlDict"), control).unwrap();
 }
 
+/// How long the last `real_parallel_run` took from Run to its solver iterating (recovery, archiving
+/// and decomposition done), in milliseconds.
+static LAST_RUN_SOLVING_AFTER_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Starts S-04's Run on 2 cores and polls until the run ends (or `stop_after_samples` residual
 /// samples have arrived, when it is stopped instead). Returns the run's log.
 fn real_parallel_run(
@@ -6853,10 +6858,28 @@ fn real_parallel_run(
 ) -> String {
     app.run_monitoring.cores.set(2);
     app.mesh.cores.set(2);
+    let started = std::time::Instant::now();
     app.start_solver_run();
+    let mut solving_after = None;
+    let mut last_stage = Some("(start)");
     let deadline = std::time::Instant::now() + Duration::from_secs(1800);
     while app.run_monitoring.is_running() {
         app.run_monitoring.poll();
+        let stage = app.run_monitoring.stage_text();
+        if stage != last_stage {
+            eprintln!(
+                "{label}: {:.1} s after Run: stage {stage:?}",
+                started.elapsed().as_secs_f64()
+            );
+            last_stage = stage;
+        }
+        if solving_after.is_none() && app.run_monitoring.stage_text().is_none() {
+            solving_after = Some(started.elapsed());
+            LAST_RUN_SOLVING_AFTER_MS.store(
+                solving_after.unwrap().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         if stop_after_samples.is_some_and(|n| app.run_monitoring.samples().len() >= n) {
             app.run_monitoring.stop();
             break;
@@ -6933,7 +6956,7 @@ fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
 
         // A stopped parallel run, then Resume: nothing it computed is lost.
         set_end_time(&case_dir, "2000");
-        real_parallel_run(&mut app, label, Some(10));
+        real_parallel_run(&mut app, label, Some(60));
         assert_eq!(
             app.run_monitoring.run_status(),
             Some(run_control::session::RunStatus::Stopped)
@@ -6975,22 +6998,53 @@ fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
                 .total_cmp(&b.parse::<f64>().unwrap())
         });
         assert!(
-            unreconstructed.len() >= 3,
-            "{label}: at least 3 times written only in the processor folders: {unreconstructed:?}"
+            unreconstructed.len() >= 50,
+            "{label}: at least 50 times written only in the processor folders: {unreconstructed:?}"
         );
         set_end_time(&case_dir, &(stopped_at + 10).to_string());
         let resume_log = real_parallel_run(&mut app, label, None);
+        let resume_solving_ms =
+            LAST_RUN_SOLVING_AFTER_MS.load(std::sync::atomic::Ordering::Relaxed);
+        // The resume rebuilt only its own time at the case root; every earlier time is in the
+        // archive (a rename, not a rebuild), whole, in both processor folders.
+        let resume_time = stopped_at.to_string();
         assert!(
-            resume_log.contains("Reconstructing times ")
-                && resume_log.contains(&format!("{stopped_at},")),
+            case_dir.join(&resume_time).join("U").is_file()
+                && case_dir.join(&resume_time).join("p").is_file(),
+            "{label}: the resume time {resume_time} is at the case root\n{resume_log}"
+        );
+        assert!(
+            resume_log.contains(&format!("Reconstructing time {stopped_at},")),
+            "{label}: one time rebuilt\n{resume_log}"
+        );
+        let archives: Vec<PathBuf> = std::fs::read_dir(case_dir.join(".stokesfoam-decompositions"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(!archives.is_empty(), "{label}: an archive exists");
+        for t in unreconstructed.iter().filter(|t| **t != resume_time) {
+            assert!(
+                !case_dir.join(t).exists(),
+                "{label}: time {t} was not rebuilt at the case root"
+            );
+            for processor in ["processor0", "processor1"] {
+                assert!(
+                    archives
+                        .iter()
+                        .any(|a| a.join(processor).join(t).join("U").is_file()),
+                    "{label}: time {t} kept in the archive ({processor})"
+                );
+            }
+        }
+        assert!(
+            resume_log.contains("Earlier parallel results kept in .stokesfoam-decompositions/"),
             "{label}\n{resume_log}"
         );
-        for t in &unreconstructed {
-            assert!(
-                case_dir.join(t).join("U").is_file() && case_dir.join(t).join("p").is_file(),
-                "{label}: time {t} (written only in the processor folders) is at the case root\n{resume_log}"
-            );
-        }
+        assert!(
+            resume_solving_ms < 120_000,
+            "{label}: the resume reached its solver in {resume_solving_ms} ms"
+        );
         let first = app.run_monitoring.samples().first().map(|s| s.iteration);
         assert_eq!(
             first,
@@ -7000,8 +7054,10 @@ fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
         let (time, _, _) = latest_p_u(&case_dir);
         assert_eq!(time, (stopped_at + 10).to_string(), "{label}");
         report.push_str(&format!(
-            "{label}: stopped with processor times {stopped:?}; resume reconstructed {stopped_at} \
-             first, continued from iteration {stopped_at} + 1 to {time}\n"
+            "{label}: stopped with processor times {stopped:?}; resume rebuilt only {stopped_at} \
+             ({} other processor-only times kept in the archive), reached its solver in \
+             {resume_solving_ms} ms, continued from iteration {stopped_at} + 1 to {time}\n",
+            unreconstructed.len() - 1
         ));
         if let Some(evidence) = &evidence {
             let out = evidence.join("issue-79").join(label);

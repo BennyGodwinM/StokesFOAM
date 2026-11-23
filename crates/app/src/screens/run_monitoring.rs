@@ -483,6 +483,14 @@ impl RunMonitoring {
             .and_then(|s| s.residual_notice.as_deref())
     }
 
+    /// Issue #79: set when this run archived the `processor<N>` folders of an earlier parallel
+    /// run — where they are kept, and that archives take disk space.
+    pub fn archive_note(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.archive_note.as_deref())
+    }
+
     pub fn samples(&self) -> &[run_control::residual::ResidualSample] {
         self.session.as_ref().map(|s| s.samples()).unwrap_or(&[])
     }
