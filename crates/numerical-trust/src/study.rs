@@ -131,6 +131,12 @@ pub struct ConvergenceStudy {
     pub results: Vec<QuantityResult>,
     /// Why the study stopped, if it did not complete.
     pub failure: Option<String>,
+    /// Issue #40: the id of the run this study covers — the latest run of `base_case` when the
+    /// study started, whose case and mesh `mesh-0` copies as they are. The credibility record
+    /// counts the study's mesh convergence for that run only. `None` when the case had no run
+    /// yet, and for studies saved before this field existed: they cover no run.
+    #[serde(default)]
+    pub run_id: Option<String>,
 }
 
 impl ConvergenceStudy {
@@ -165,7 +171,14 @@ impl ConvergenceStudy {
             cases,
             results: Vec::new(),
             failure: None,
+            run_id: None,
         }
+    }
+
+    /// Issue #40: the study, recorded as covering run `run_id` (see `covered_run`).
+    pub fn covering(mut self, run_id: Option<String>) -> Self {
+        self.run_id = run_id;
+        self
     }
 
     pub fn is_complete(&self) -> bool {
@@ -220,16 +233,32 @@ impl StudyStore {
         }
     }
 
-    pub fn latest_completed_for(&self, base_case: &Path) -> Option<&ConvergenceStudy> {
-        self.studies
-            .iter()
-            .rev()
-            .find(|s| s.base_case == base_case && s.is_complete())
+    /// Issue #40: the latest completed study of `base_case` that covers run `run_id` — the one
+    /// the credibility record of that run cites.
+    pub fn latest_completed_for_run(
+        &self,
+        base_case: &Path,
+        run_id: &str,
+    ) -> Option<&ConvergenceStudy> {
+        self.studies.iter().rev().find(|s| {
+            s.base_case == base_case && s.is_complete() && s.run_id.as_deref() == Some(run_id)
+        })
     }
 
     pub fn latest(&self) -> Option<&ConvergenceStudy> {
         self.studies.last()
     }
+}
+
+/// Issue #40: the run a study of `base_case` started now covers — the latest run in `runs`
+/// that solved `base_case` (its `mesh-0` is that case and mesh as they are). `None` when no
+/// recorded run solved it.
+pub fn covered_run(runs: &run_control::history::RunHistory, base_case: &Path) -> Option<String> {
+    runs.records
+        .iter()
+        .rev()
+        .find(|r| r.case_dir.as_deref() == Some(base_case))
+        .map(|r| r.id.clone())
 }
 
 fn contains_shell_metacharacters(s: &str) -> bool {
@@ -1082,6 +1111,73 @@ pub(crate) mod tests {
             prepare_study(&root.join("case"), &root.join("s"), RefinementRatio::Two).unwrap_err();
         assert!(err.to_string().contains("system/blockMeshDict"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #40: a study started now covers the latest run that solved its base case — never a
+    /// run of another case, nor one with no recorded case.
+    #[test]
+    fn test_issue_40_covered_run_is_the_latest_run_of_the_base_case() {
+        use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
+        let run = |id: &str, case: Option<&str>| RunRecord {
+            id: id.to_string(),
+            started_at: "2026-11-22T10:00:00Z".to_string(),
+            status: RunStatusRecord::Converged,
+            source: RunSource::Interactive,
+            log_path: None,
+            locked: false,
+            case_dir: case.map(PathBuf::from),
+            final_iteration: None,
+        };
+        let base = Path::new("proj/case");
+        let mut runs = RunHistory {
+            records: vec![
+                run("run-1", Some("proj/case")),
+                run("run-2", Some("proj/case")),
+                run("run-3", Some("proj/other")),
+                run("run-4", None),
+            ],
+        };
+        assert_eq!(covered_run(&runs, base).as_deref(), Some("run-2"));
+        runs.records.retain(|r| r.case_dir.as_deref() != Some(base));
+        assert_eq!(covered_run(&runs, base), None);
+    }
+
+    /// Issue #40: the store finds the latest completed study of the case covering a given run;
+    /// a study without a run (one saved before studies recorded it) covers no run, and reads
+    /// back from an older study file as such.
+    #[test]
+    fn test_issue_40_latest_completed_study_for_a_run() {
+        let base = Path::new("case");
+        let study = |id: u32, run: Option<&str>| {
+            let mut s = crate::credibility::tests::completed_study(base).covering(None);
+            s.id = id;
+            s.covering(run.map(str::to_string))
+        };
+        let store = StudyStore {
+            studies: vec![
+                study(1, Some("run-1")),
+                study(2, Some("run-2")),
+                study(3, Some("run-1")),
+                study(4, None),
+            ],
+        };
+        assert_eq!(
+            store.latest_completed_for_run(base, "run-1").map(|s| s.id),
+            Some(3)
+        );
+        assert_eq!(
+            store.latest_completed_for_run(base, "run-2").map(|s| s.id),
+            Some(2)
+        );
+        assert!(store.latest_completed_for_run(base, "run-9").is_none());
+        assert!(store
+            .latest_completed_for_run(Path::new("other"), "run-1")
+            .is_none());
+        // A study file written before `run_id` existed.
+        let mut json = serde_json::to_value(study(5, None)).unwrap();
+        json.as_object_mut().unwrap().remove("run_id");
+        let old: ConvergenceStudy = serde_json::from_value(json).unwrap();
+        assert_eq!(old.run_id, None);
     }
 
     #[test]

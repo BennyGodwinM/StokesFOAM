@@ -239,6 +239,29 @@ impl ConvergenceStudyPanel {
         }
     }
 
+    /// Issue #40: the run a study started now covers — the latest run in the project's Run
+    /// History that solved this case. With no history yet (or none for this case) the study
+    /// covers no run, so no credibility record counts it. An unreadable history is logged and
+    /// likewise covers no run: the study itself can still run.
+    fn covered_run(&self) -> Option<String> {
+        let path =
+            run_control::history::history_file_for_project(&self.project_dir, &self.project_name);
+        if !path.exists() {
+            return None;
+        }
+        match run_control::history::RunHistory::load(&path) {
+            Ok(runs) => numerical_trust::study::covered_run(&runs, &self.base_case),
+            Err(e) => {
+                tracing::warn!(
+                    "Convergence study: the run history could not be read ({}), so the study \
+                     covers no run.",
+                    e.kind()
+                );
+                None
+            }
+        }
+    }
+
     pub fn open_form(&mut self) {
         self.form = Some(StudyForm::default());
     }
@@ -287,7 +310,8 @@ impl ConvergenceStudyPanel {
             ratio,
             quantities,
             tolerance,
-        );
+        )
+        .covering(self.covered_run());
         self.store.upsert(study.clone());
         self.save_store("started");
         self.current = Some(study.clone());
@@ -824,6 +848,65 @@ pub(crate) mod tests {
         );
         assert_eq!(panel.state(), StudyPanelState::Error);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #40: a study started from S-06 records the run it covers — the latest run in the
+    /// project's Run History that solved this case (not a later run of another case) — and
+    /// saves it with the study; with no Run History it covers no run.
+    #[test]
+    fn test_issue_40_new_study_records_the_run_it_covers() {
+        use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
+        for with_history in [true, false] {
+            let root = unique_dir("issue-40-start");
+            let base = root.join("case");
+            write_case(&base);
+            if with_history {
+                let run = |id: &str, case: PathBuf| RunRecord {
+                    id: id.to_string(),
+                    started_at: "2026-11-22T10:00:00Z".to_string(),
+                    status: RunStatusRecord::Converged,
+                    source: RunSource::Interactive,
+                    log_path: None,
+                    locked: false,
+                    case_dir: Some(case),
+                    final_iteration: None,
+                };
+                RunHistory {
+                    records: vec![
+                        run("run-1", base.clone()),
+                        run("run-2", base.clone()),
+                        run("run-3", root.join("other")),
+                    ],
+                }
+                .save(&root.join("proj.runs.json"))
+                .unwrap();
+            }
+            let mut panel = ConvergenceStudyPanel {
+                backend_factory: Arc::new(|_| {
+                    Box::new(StubBackend::new().with_delay_polls(1_000_000))
+                }),
+                installation: Ok(crate::screens::mesh_workspace::tests::test_install()),
+                num_cores: Some(1),
+                ..Default::default()
+            };
+            panel.open(&root, "proj", &base);
+            panel.open_form();
+            assert!(panel.submit_form());
+            let want = with_history.then(|| "run-2".to_string());
+            assert_eq!(panel.current.as_ref().unwrap().run_id, want);
+            assert_eq!(
+                StudyStore::load(&root, "proj").unwrap().studies[0].run_id,
+                want,
+                "saved with the study"
+            );
+            panel.cancel();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while panel.is_running() && std::time::Instant::now() < deadline {
+                panel.poll();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// TOR-07-m4G4lEn: Given three completed runs at three mesh refinements in a 2:1 ratio

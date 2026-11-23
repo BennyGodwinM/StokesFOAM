@@ -121,7 +121,9 @@ impl CredibilityPanel {
         else {
             return;
         };
-        match build_record(run, studies.latest_completed_for(base_case), &self.bases()) {
+        // Issue #40: only a study that covers this run counts for its mesh convergence.
+        let study = studies.latest_completed_for_run(base_case, &run.id);
+        match build_record(run, study, &self.bases()) {
             Ok(record) => {
                 self.record = Some(record);
                 self.error = None;
@@ -339,7 +341,9 @@ pub(crate) mod tests {
         };
         runs.save(&root.join("proj.runs.json")).unwrap();
         let mut studies = StudyStore::default();
-        studies.upsert(completed_2_to_1_study(base, &[OutputQuantity::Cd]));
+        studies.upsert(
+            completed_2_to_1_study(base, &[OutputQuantity::Cd]).covering(Some("run-1".into())),
+        );
         studies
     }
 
@@ -402,6 +406,50 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(label), "card is missing '{label}':\n{text}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #40: two converged runs of the same case and a completed study that covers the
+    /// older one. The record opens on the latest converged run, which the study does not cover:
+    /// Mesh convergence is Not Done. Choosing the older run in the card's Run picker shows it
+    /// Done, with the study's GCI.
+    #[test]
+    fn test_issue_40_mesh_convergence_follows_the_selected_run() {
+        let root = unique_dir("cred-issue-40");
+        let base = root.join("case");
+        std::fs::create_dir_all(&root).unwrap();
+        let on_base = |id: &str| RunRecord {
+            case_dir: Some(base.clone()),
+            ..converged_run(id)
+        };
+        RunHistory {
+            records: vec![on_base("run-1"), on_base("run-2")],
+        }
+        .save(&root.join("proj.runs.json"))
+        .unwrap();
+        let mut studies = StudyStore::default();
+        studies.upsert(
+            completed_2_to_1_study(&base, &[OutputQuantity::Cd]).covering(Some("run-1".into())),
+        );
+        let mut panel = CredibilityPanel::default();
+        panel.open(&root, "proj", &studies, &base);
+        panel.visible = true;
+        assert_eq!(panel.selected_run.as_deref(), Some("run-2"));
+        let record = panel.record.clone().unwrap();
+        assert_eq!(
+            record.item(ItemKind::MeshConvergence).status,
+            ItemStatus::NotDone,
+            "the study covers run-1, not run-2"
+        );
+        assert!(record.item(ItemKind::IterativeConvergence).status.is_done());
+        assert!(!render_text(&mut panel, &studies, &base).contains("Done — "));
+
+        panel.selected_run = Some("run-1".to_string());
+        panel.rebuild(&studies, &base);
+        let record = panel.record.clone().unwrap();
+        assert!(record.item(ItemKind::MeshConvergence).status.is_done());
+        let text = render_text(&mut panel, &studies, &base);
+        assert!(text.contains("Done — "), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -481,7 +529,9 @@ pub(crate) mod tests {
         .save(&root.join("proj.runs.json"))
         .unwrap();
         let mut studies = StudyStore::default();
-        studies.upsert(completed_2_to_1_study(&base, &[OutputQuantity::Cd]));
+        studies.upsert(
+            completed_2_to_1_study(&base, &[OutputQuantity::Cd]).covering(Some("run-1".into())),
+        );
         studies.save(&root, "proj").unwrap();
 
         let mut s06 = HistoryTrust::default();

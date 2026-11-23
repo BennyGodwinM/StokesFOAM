@@ -157,8 +157,10 @@ fn basis_status(id: &Option<String>) -> Result<ItemStatus, UnknownReference> {
     }
 }
 
-/// TOR-07-96GojK7: builds the four-item record for `run`. Mesh convergence comes from the
-/// latest completed convergence study for the run's case (if any); iterative convergence from
+/// TOR-07-96GojK7: builds the four-item record for `run`. Mesh convergence comes from `study`
+/// — the latest completed convergence study that covers this run (`StudyStore::
+/// latest_completed_for_run`), and is Not Done for a study covering any other run or none
+/// (issue #40); iterative convergence from
 /// the run's own status (only a run that met its convergence criteria counts); the two bases
 /// from the references recorded for the run.
 pub fn build_record(
@@ -166,7 +168,10 @@ pub fn build_record(
     study: Option<&ConvergenceStudy>,
     bases: &RunBases,
 ) -> Result<CredibilityRecord, UnknownReference> {
-    let mesh = match study.filter(|s| s.is_complete()) {
+    // Issue #40: only a study that covers this very run counts — a study of the same case made
+    // for another run (another mesh, or a run solved since) does not.
+    let covers_run = |s: &&ConvergenceStudy| s.run_id.as_deref() == Some(run.id.as_str());
+    let mesh = match study.filter(|s| s.is_complete()).filter(covers_run) {
         Some(s) => {
             let first = &s.results[0];
             ItemStatus::Done(format!(
@@ -246,7 +251,30 @@ pub(crate) mod tests {
             verdict: verdict(gci.gci_fine21, 3.0).unwrap(),
             asymptotic: asymptotic_range_check(gci.asymptotic_ratio),
         }];
-        s
+        // Issue #40: the study covers run-7, the run the record tests open.
+        s.covering(Some("run-7".to_string()))
+    }
+
+    /// Issue #40: a completed study counts as mesh convergence only for the run it covers; the
+    /// record of any other run — and of every run, for a study that covers none — shows
+    /// Mesh convergence as Not Done.
+    #[test]
+    fn test_issue_40_mesh_convergence_done_only_for_the_covered_run() {
+        let study = completed_study(Path::new("case"));
+        let bases = RunBases::default();
+        let covered = build_record(&converged_run("run-7"), Some(&study), &bases).unwrap();
+        assert!(covered.item(ItemKind::MeshConvergence).status.is_done());
+        let other = build_record(&converged_run("run-3"), Some(&study), &bases).unwrap();
+        assert_eq!(
+            other.item(ItemKind::MeshConvergence).status,
+            ItemStatus::NotDone
+        );
+        let uncovered = study.clone().covering(None);
+        let record = build_record(&converged_run("run-7"), Some(&uncovered), &bases).unwrap();
+        assert_eq!(
+            record.item(ItemKind::MeshConvergence).status,
+            ItemStatus::NotDone
+        );
     }
 
     /// TOR-07-96GojK7: Given a run with mesh convergence and iterative convergence complete,
