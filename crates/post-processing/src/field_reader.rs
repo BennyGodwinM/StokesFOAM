@@ -227,42 +227,29 @@ pub fn unit_label(dims: [f64; 7]) -> String {
         .join(" ")
 }
 
-/// Issue #153: how a failed read of a mesh or field file is reported. A list cut short is a file
-/// still being written (`Incomplete`, the screen says to wait and retry); anything else the reader
-/// names (a compressed `.gz` file, a layout it does not know) carries its own message and fix.
-pub(crate) fn classify(message: String) -> PostProcessingError {
-    if message.contains("still being written")
-        || message.contains("incomplete or unreadable")
-        || message.contains("has no FoamFile header")
-    {
-        PostProcessingError::Incomplete
-    } else {
-        PostProcessingError::Unsupported(message)
-    }
-}
-
 /// Issue #153: one result field file, in `format ascii;` or `format binary;`: its `internalField`
 /// and its `dimensions` (when it has them). A binary file is decoded as OpenFOAM writes it
 /// (`foam_files`): `uniform` values are still text, and a `nonuniform List<scalar|vector>` is its
 /// count, `(`, raw scalars in the header's `arch` size, `)`. Whatever follows `internalField` (the
 /// `boundaryField`) is not read.
 pub fn read_field_file(path: &Path) -> Result<(FieldData, Option<[f64; 7]>), PostProcessingError> {
-    let bytes = foam_files::read_bytes(path).map_err(classify)?;
-    let header = foam_files::parse_header(&bytes).map_err(classify)?;
+    let bytes = foam_files::read_bytes(path)?;
+    let header = foam_files::parse_header(&bytes).map_err(|p| p.for_file(path))?;
     match header.format {
         Format::Ascii => {
-            let text = foam_files::text_of(&bytes).map_err(classify)?;
+            let text = foam_files::text_of(&bytes).map_err(|p| p.for_file(path))?;
             Ok((parse_field_file(text)?, parse_dimensions(text)))
         }
         Format::Binary {
             scalar_bytes,
             big_endian,
             ..
-        } => parse_binary_field(&bytes, header.end, scalar_bytes, big_endian),
+        } => parse_binary_field(path, &bytes, header.end, scalar_bytes, big_endian),
     }
 }
 
 fn parse_binary_field(
+    path: &Path,
     bytes: &[u8],
     start: usize,
     scalar_bytes: usize,
@@ -284,9 +271,9 @@ fn parse_binary_field(
         let value = parse_value(&String::from_utf8_lossy(&after[..end]))?;
         return Ok((FieldData::Uniform(value), dimensions));
     }
-    let Some(after) = rest.strip_prefix(b"nonuniform") else {
+    if !rest.starts_with(b"nonuniform") {
         return Err(PostProcessingError::Incomplete);
-    };
+    }
     cursor.pos += b"nonuniform".len();
     cursor.skip_blank();
     let word_end = bytes[cursor.pos..]
@@ -294,18 +281,22 @@ fn parse_binary_field(
         .position(|b| b.is_ascii_whitespace())
         .ok_or(PostProcessingError::Incomplete)?;
     let word = String::from_utf8_lossy(&bytes[cursor.pos..cursor.pos + word_end]).into_owned();
-    let _ = after;
     cursor.pos += word_end;
     let components = match word.as_str() {
         "List<scalar>" => 1,
         "List<vector>" => 3,
         other => {
-            return Err(PostProcessingError::Unsupported(format!(
-                "the field file holds a binary '{other}', which StokesFOAM does not read. Set \n                 writeFormat ascii in system/controlDict and run again"
-            )));
+            return Err(foam_files::FileProblem::unsupported(format!(
+                "it holds a binary '{other}' list, which StokesFOAM does not read (only scalar \
+                 and vector fields)"
+            ))
+            .for_file(path)
+            .into());
         }
     };
-    let data = cursor.list(components * scalar_bytes).map_err(classify)?;
+    let data = cursor
+        .list(components * scalar_bytes)
+        .map_err(|p| p.for_file(path))?;
     let value = |chunk: &[u8]| foam_files::decode_scalar(chunk, big_endian);
     let values = data
         .chunks_exact(components * scalar_bytes)
@@ -333,8 +324,8 @@ pub fn read_result_fields(time_dir: &Path) -> Result<ResultFields, PostProcessin
     for name in REQUIRED_FIELDS.iter().chain(OPTIONAL_FIELDS.iter()) {
         let path = time_dir.join(name);
         if !path.exists() {
-            if let Some(message) = foam_files::compressed_sibling(&path) {
-                return Err(PostProcessingError::Unsupported(message));
+            if let Some(error) = foam_files::compressed_sibling(&path) {
+                return Err(error.into());
             }
             if REQUIRED_FIELDS.contains(name) {
                 return Err(PostProcessingError::Incomplete);
@@ -671,7 +662,8 @@ internalField   nonuniform List<vector>
         )
         .unwrap();
         match read_field_file(&path) {
-            Err(PostProcessingError::Unsupported(message)) => {
+            Err(PostProcessingError::File(error)) => {
+                let message = error.to_string();
                 assert!(message.contains("List<symmTensor>"), "{message}");
                 assert!(message.contains("writeFormat ascii"), "{message}");
             }
@@ -684,7 +676,12 @@ internalField   nonuniform List<vector>
         let full = binary_field("volScalarField", None, &cut, "[0 0 0 0 0 0 0]");
         let cut_end = full.windows(cut.len()).position(|w| w == cut).unwrap() + cut.len();
         std::fs::write(&path, &full[..cut_end]).unwrap();
-        assert_eq!(read_field_file(&path), Err(PostProcessingError::Incomplete));
+        match read_field_file(&path) {
+            Err(PostProcessingError::File(error)) => {
+                assert_eq!(error.kind, foam_files::FileErrorKind::Incomplete);
+            }
+            other => panic!("expected an incomplete file, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -699,8 +696,10 @@ internalField   nonuniform List<vector>
         std::fs::write(time_dir.join("U"), U_NONUNIFORM).unwrap();
         std::fs::write(time_dir.join("k.gz"), [0x1f, 0x8b]).unwrap();
         match read_result_fields(&time_dir) {
-            Err(PostProcessingError::Unsupported(message)) => {
-                assert!(message.contains("compressed (.gz)"), "{message}");
+            Err(PostProcessingError::File(error)) => {
+                let message = error.to_string();
+                assert!(message.starts_with("100/k: "), "{message}");
+                assert!(message.contains("compressed .gz file"), "{message}");
                 assert!(message.contains("writeCompression off"), "{message}");
             }
             other => panic!("expected the compressed refusal, got {other:?}"),
