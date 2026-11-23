@@ -7373,3 +7373,254 @@ fn test_issue_91_native_menu_labels_hold_under_allocation_churn() {
         wrong.first()
     );
 }
+
+/// Issue #57 review: a stub re-mesh that leaves the same mesh as `s02_app`'s first run.
+fn same_mesh_again() -> StubBackend {
+    StubBackend::new()
+        .with_simulated_decomposition(1, "constant/polyMesh")
+        .with_golden_snappy_log()
+}
+
+/// Issue #57 review: makes one edit that writes no file (the domain), so Ctrl+Z goes back to
+/// the solved step without anything else changing.
+fn unrelated_edit(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords += 1.0);
+    frame(ctx, app, vec![]);
+}
+
+/// Issue #57 review — Given a solved case whose `0/U` was then edited by hand in a text editor,
+/// When the user undoes an unrelated edit back to the solved step (which would write the Case
+/// Setup files again), Then the undo is refused naming `0/U` and the next action, And the hand
+/// edit is still on disk — never overwritten silently.
+#[test]
+fn test_issue_57_undo_never_overwrites_a_hand_edit() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-hand-edit", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let hand = format!(
+        "{}\n// edited by hand\n",
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap()
+    );
+    std::fs::write(case_dir.join("0/U"), &hand).unwrap();
+    unrelated_edit(&ctx, &mut app);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert_eq!(
+        banner.problem,
+        "Cannot undo: this step needs the Case Setup files written again, and 0/U changed \
+         outside StokesFOAM since it last wrote it."
+    );
+    assert!(banner
+        .next_action
+        .contains("click Solve on Case Setup (S-03)"));
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        hand,
+        "the hand edit is kept"
+    );
+    assert!(
+        app.undo.can_undo() && !app.undo.can_redo(),
+        "nothing was undone"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given a solved case that a stopped run left set to resume (`startFrom
+/// latestTime;` in its controlDict), When the user undoes an unrelated edit back to the solved
+/// step, Then nothing is refused or rewritten, And the controlDict still resumes from the latest
+/// time.
+#[test]
+fn test_issue_57_undo_keeps_resume_start_from() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-resume", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    let resumed = run_control::sweep::set_top_level_entry(&control, "startFrom", "latestTime")
+        .expect("startFrom set");
+    std::fs::write(case_dir.join("system/controlDict"), &resumed).unwrap();
+    let schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+    unrelated_edit(&ctx, &mut app);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap(),
+        resumed,
+        "Resume's startFrom is kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        schemes
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given a same-mesh re-mesh replaced the solver dictionaries, When the
+/// rewrite Ctrl+Z needs fails part-way (`0/nut` cannot be written), Then the undo is refused
+/// with the reason, every Case Setup file is put back exactly as it was (all-or-nothing), And
+/// Run stays locked.
+#[test]
+fn test_issue_57_failed_rewrite_puts_every_file_back() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-rollback", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    let before: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    let nut = case_dir.join("0/nut");
+    let mut readonly = std::fs::metadata(&nut).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&nut, readonly).unwrap();
+    for _ in 0..4 {
+        if app.project_banner.is_some() || app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    let mut writable = std::fs::metadata(&nut).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&nut, writable).unwrap();
+    let banner = app.project_banner.clone().expect("the rewrite failed");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo: the case files for that step could not be written again"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(
+        banner
+            .problem
+            .ends_with("Every file was put back as it was."),
+        "{}",
+        banner.problem
+    );
+    let after: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    assert_eq!(after, before, "every Case Setup file is as it was");
+    assert!(!app.case_setup.solved && !app.tab_enabled(3));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Redo is checked like Undo: Given Ctrl+Z went back past a same-mesh
+/// re-mesh, When the mesh on disk is then replaced (another program, another run) and the user
+/// presses Ctrl+Shift+Z, Then the redo is refused with the reason, And nothing changes (the
+/// step can still be redone, Run stays as it was).
+#[test]
+fn test_issue_57_redo_is_refused_when_the_mesh_changed() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-redo", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    for _ in 0..4 {
+        if app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    assert!(app.case_setup.solved && app.project_banner.is_none());
+    while app.undo.can_redo() {
+        let redone = app.undo.can_redo();
+        std::fs::write(
+            case_dir.join("constant/polyMesh/owner"),
+            "FoamFile\n{\n    note        \"nCells:64\";\n}\n",
+        )
+        .unwrap();
+        press_undo_keys(&ctx, &mut app, true);
+        if app.project_banner.is_some() {
+            assert!(redone);
+            break;
+        }
+    }
+    let banner = app.project_banner.clone().expect("a redo was refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot redo: the mesh on disk is from a different mesh run"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(app.undo.can_redo(), "the refused step can still be redone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — a state saved before the stamps were recorded (`disk_stamp` and
+/// `written_stamp` both `None`, as in a project from before issue #57): its mesh cannot be
+/// checked, so that check is skipped (documented in `reconcile_case_files`), and as it says
+/// the case was written, the Case Setup files are written again from it — unless one was
+/// edited by hand, which the other tests cover.
+#[test]
+fn test_issue_57_legacy_state_without_stamps_skips_the_mesh_check_and_rewrites() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-legacy", 1);
+    let solved_schemes = mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    let mut legacy = app.current_project_state();
+    legacy.mesh.disk_stamp = None;
+    legacy.case_setup.written_stamp = None;
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    // A different mesh on disk: with no stamp, the legacy step cannot tell.
+    std::fs::write(
+        case_dir.join("constant/polyMesh/owner"),
+        "FoamFile\n{\n    note        \"nCells:64\";\n}\n",
+    )
+    .unwrap();
+    app.undo.push(legacy);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        solved_schemes,
+        "written again from the legacy step"
+    );
+    assert!(app.case_setup.written_stamp.is_some(), "stamped now");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given the solver is running, When Ctrl+Z goes to a step whose Case Setup
+/// files must be written again, Then it is refused while the run uses them, naming what to wait
+/// for, And no file is touched.
+#[test]
+fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_the_solver_runs() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-solving", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let mut legacy = app.current_project_state();
+    legacy.case_setup.written_stamp = None;
+    queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert!(app.run_monitoring.is_running());
+    let before: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    app.undo.push(legacy);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo while the solver is running"),
+        "{}",
+        banner.display_text()
+    );
+    let after: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    assert_eq!(after, before, "no file touched");
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -266,8 +266,19 @@ fn stop_shortcut_pressed(input: &egui::InputState) -> bool {
     f5_pressed_with(input, egui::Modifiers::SHIFT)
 }
 
-/// Whether F5 was pressed this frame with exactly `modifiers` held (read from the key event
-/// itself, so F5 and Shift+F5 are never confused).
+/// Issue #57 review: what StokesFOAM is doing with the case. When it changes, StokesFOAM may
+/// have written the Case Setup files, so `case_files_as_written` is read again.
+#[derive(Clone, Debug, PartialEq)]
+struct CaseActivity {
+    case_dir: PathBuf,
+    meshing: bool,
+    mesh_stamp: Option<u64>,
+    written_stamp: Option<u64>,
+    solved: bool,
+    running: bool,
+    run_state: String,
+}
+
 /// Issue #57: which way an undo-stack step goes — names the action and its shortcut in a
 /// refusal.
 #[derive(Clone, Copy)]
@@ -292,6 +303,8 @@ impl UndoDirection {
     }
 }
 
+/// Whether F5 was pressed this frame with exactly `modifiers` held (read from the key event
+/// itself, so F5 and Shift+F5 are never confused).
 fn f5_pressed_with(input: &egui::InputState, modifiers: egui::Modifiers) -> bool {
     input.events.iter().any(|event| {
         matches!(
@@ -399,6 +412,10 @@ struct StokesFoamApp {
     /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
     /// step clears it (and nothing else).
     undo_refusal: Option<ErrorBanner>,
+    /// Issue #57 review: the Case Setup files as StokesFOAM last left them, and what it was
+    /// doing then (`track_case_file_writes`).
+    case_files_as_written: Option<crate::case_files::SetupFileStamps>,
+    case_activity: Option<CaseActivity>,
     _instance_guard: Option<single_instance::InstanceGuard>,
     native_menu: NativeMenu,
     native_menu_attached: bool,
@@ -628,6 +645,8 @@ impl StokesFoamApp {
             recovery_banner: None,
             project_banner: None,
             undo_refusal: None,
+            case_files_as_written: None,
+            case_activity: None,
             _instance_guard: instance_guard,
             native_menu: build_native_menu(),
             native_menu_attached: false,
@@ -928,6 +947,7 @@ impl StokesFoamApp {
         target: ProjectState,
         direction: UndoDirection,
     ) -> Result<(), Box<ProjectState>> {
+        let setup_before = crate::case_files::setup_stamp(&self.mesh.case_dir);
         match self.reconcile_case_files(target.clone(), direction) {
             Ok(target) => {
                 // A refusal shown by an earlier step no longer holds once a step succeeds.
@@ -936,6 +956,14 @@ impl StokesFoamApp {
                 }
                 self.undo_refusal = None;
                 self.apply_state(&target);
+                // Issue #57 review: the step changed what the screens say about the case, which
+                // is not StokesFOAM writing its files; only a rewrite it just did is.
+                if crate::case_files::setup_stamp(&self.mesh.case_dir) != setup_before {
+                    self.case_files_as_written = Some(crate::case_files::SetupFileStamps::read(
+                        &self.mesh.case_dir,
+                    ));
+                }
+                self.case_activity = Some(self.case_activity_now());
                 // An undone Case Setup value is still an edit to the case: recorded like any
                 // other.
                 self.case_setup.commit_edits();
@@ -962,7 +990,31 @@ impl StokesFoamApp {
         let case_dir = self.mesh.case_dir.clone();
         let verb = direction.verb();
         let shortcut = direction.shortcut();
-        if target.mesh.last_outcome.is_some() {
+        let busy = if self.mesh.state == MeshScreenState::Loading {
+            Some("meshing is running")
+        } else if self.run_monitoring.is_running() {
+            Some("the solver is running")
+        } else {
+            None
+        };
+        let refuse_busy = |busy: &str| {
+            ErrorBanner::new(
+                format!(
+                    "Cannot {verb} while {busy}: this step depends on the case files, and the \
+                     run is using them."
+                ),
+                format!("Wait for it to finish or stop it, then press {shortcut} again."),
+                "Dismiss",
+            )
+        };
+        // The mesh check reads constant/polyMesh: never while a mesher may be half-way through
+        // writing it. A state from before the stamps were recorded (`disk_stamp: None`, a
+        // project saved before issue #57) has no mesh to check, so the check is skipped.
+        let checks_mesh = target.mesh.last_outcome.is_some() && target.mesh.disk_stamp.is_some();
+        if checks_mesh && self.mesh.state == MeshScreenState::Loading {
+            return Err(refuse_busy("meshing is running"));
+        }
+        if checks_mesh {
             if let Some(stamp) = target.mesh.disk_stamp {
                 if crate::case_files::mesh_stamp(&case_dir) != stamp {
                     return Err(ErrorBanner::new(
@@ -982,23 +1034,31 @@ impl StokesFoamApp {
         if !needs_write {
             return Ok(target);
         }
-        let busy = if self.mesh.state == MeshScreenState::Loading {
-            Some("meshing is running")
-        } else if self.run_monitoring.is_running() {
-            Some("the solver is running")
-        } else {
-            None
-        };
         if let Some(busy) = busy {
+            return Err(refuse_busy(busy));
+        }
+        // Never overwrite a hand edit silently: a Case Setup file that differs from what
+        // StokesFOAM last left on disk was changed by someone else, and stays as it is.
+        let edited: Vec<&str> = match &self.case_files_as_written {
+            Some(written) => written.changed_on_disk(&case_dir),
+            None => crate::case_files::SETUP_FILES.to_vec(),
+        };
+        if !edited.is_empty() {
             return Err(ErrorBanner::new(
                 format!(
-                    "Cannot {verb} while {busy}: this step needs the case files written again, \
-                     and the run is using them."
+                    "Cannot {verb}: this step needs the Case Setup files written again, and {} \
+                     changed outside StokesFOAM since it last wrote {}.",
+                    edited.join(", "),
+                    if edited.len() == 1 { "it" } else { "them" }
                 ),
-                format!("Wait for it to finish or stop it, then press {shortcut} again."),
+                "To keep that edit, leave the case as it is. To replace it with the Case Setup \
+                 values, click Solve on Case Setup (S-03).",
                 "Dismiss",
             ));
         }
+        // All-or-nothing: `write_case` writes the files one by one, so a failure part-way puts
+        // every file back as it was.
+        let backup = crate::case_files::SetupBackup::take(&case_dir);
         match case_writer::dict_writer::write_case(
             &case_dir,
             &target.case_setup.wizard,
@@ -1010,15 +1070,29 @@ impl StokesFoamApp {
                 Ok(target)
             }
             Err(errors) => {
+                let not_restored = backup.restore();
                 let reason = errors
                     .into_iter()
                     .next()
                     .map(|e| e.message)
                     .unwrap_or_else(|| "the case could not be written".to_string());
+                let restored = if not_restored.is_empty() {
+                    "Every file was put back as it was.".to_string()
+                } else {
+                    tracing::error!(
+                        "{verb}: {} file(s) could not be put back",
+                        not_restored.len()
+                    );
+                    format!(
+                        "{} could not be put back: click Solve on Case Setup (S-03) to write \
+                         the case again.",
+                        not_restored.len()
+                    )
+                };
                 Err(ErrorBanner::new(
                     format!(
                         "Cannot {verb}: the case files for that step could not be written again \
-                         ({reason})."
+                         ({reason}). {restored}"
                     ),
                     format!(
                         "Fix the problem named above, then press {shortcut} again; or click \
@@ -1027,6 +1101,33 @@ impl StokesFoamApp {
                     "Dismiss",
                 ))
             }
+        }
+    }
+
+    /// Issue #57 review: keeps `case_files_as_written` — the Case Setup files as StokesFOAM
+    /// last left them — up to date. Whenever something StokesFOAM does may have written them
+    /// (a project opened, a mesh run starting or ending, Solve, a History rebuild, a run
+    /// starting or stopping, an undo/redo rewrite), they are read again; between those, a
+    /// change on disk is someone else's.
+    fn track_case_file_writes(&mut self) {
+        let activity = self.case_activity_now();
+        if self.case_activity.as_ref() != Some(&activity) {
+            self.case_files_as_written = Some(crate::case_files::SetupFileStamps::read(
+                &self.mesh.case_dir,
+            ));
+            self.case_activity = Some(activity);
+        }
+    }
+
+    fn case_activity_now(&self) -> CaseActivity {
+        CaseActivity {
+            case_dir: self.mesh.case_dir.clone(),
+            meshing: self.mesh.state == MeshScreenState::Loading,
+            mesh_stamp: self.mesh.disk_stamp,
+            written_stamp: self.case_setup.written_stamp,
+            solved: self.case_setup.solved,
+            running: self.run_monitoring.is_running(),
+            run_state: format!("{:?}", self.run_monitoring.state),
         }
     }
 
@@ -1484,6 +1585,7 @@ impl StokesFoamApp {
             app.sync_project_core_count();
         });
         self.flush_case_history();
+        self.track_case_file_writes();
 
         // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
         self.geometry.render_recover_modal(ctx);
