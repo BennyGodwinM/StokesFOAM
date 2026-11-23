@@ -29,7 +29,7 @@ use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::{take_open_settings_request, ErrorBanner};
 use crate::window_placement;
-use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+use egui_dock::{DockArea, DockState, Node, NodeIndex, TabViewer};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use project_store::autosave::{BackgroundWriter, WriteTarget};
@@ -367,14 +367,50 @@ struct PersistedState {
 /// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
 const DOCK_PANELS: [&str; 4] = ["3D Viewport", "Model Tree", "Properties", "Log"];
 
-/// The dock layout as the state file keeps it.
+/// The dock layout as the state file keeps it: split fractions, tabs and active tabs only.
+/// `egui_dock` also serialises what it measured last frame (each node's rectangle, the tab bar
+/// scroll) and which node has focus; those change with every window resize or click, and are
+/// recomputed on the next frame, so they are blanked (to an empty rectangle, as in a layout that has not been
+/// drawn yet holds) — a resize then does not look like a changed layout. `None` when the layout
+/// is the default one (nothing to keep) or cannot be serialised.
 fn layout_to_json(layout: &DockState<String>) -> Option<serde_json::Value> {
-    match serde_json::to_value(layout) {
-        Ok(json) => Some(json),
+    let json = match serde_json::to_value(layout) {
+        Ok(json) => blank_measurements(json),
         Err(e) => {
             tracing::error!("the dock layout could not be saved: {e}");
-            None
+            return None;
         }
+    };
+    let default = serde_json::to_value(default_dock_layout())
+        .ok()
+        .map(blank_measurements);
+    if default.as_ref() == Some(&json) {
+        None
+    } else {
+        Some(json)
+    }
+}
+
+fn blank_measurements(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, v)| {
+                    let v = match key.as_str() {
+                        "rect" | "viewport" => serde_json::json!(
+                            {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 0.0, "y": 0.0}}
+                        ),
+                        "scroll" => serde_json::json!(0.0),
+                        "focused_node" | "focused_surface" => Value::Null,
+                        _ => blank_measurements(v),
+                    };
+                    (key, v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(blank_measurements).collect()),
+        other => other,
     }
 }
 
@@ -408,7 +444,11 @@ fn layout_has_each_panel_once(layout: &DockState<String>) -> bool {
     tabs.sort_unstable();
     let mut wanted = DOCK_PANELS;
     wanted.sort_unstable();
-    tabs == wanted
+    let active_in_range = layout.iter_all_nodes().all(|(_, node)| match node {
+        Node::Leaf { tabs, active, .. } => active.0 < tabs.len(),
+        _ => true,
+    });
+    active_in_range && tabs == wanted
 }
 
 /// How installations are found: `wsl.exe` in the app. Unit tests never touch the machine's
@@ -523,6 +563,9 @@ struct StokesFoamApp {
     state_saver: Option<StateSaver>,
     /// The state last handed to `state_saver` — nothing is re-saved until it changes.
     last_saved_state: Option<PersistedState>,
+    /// How many state saves have been queued (a test reads it: the file is written off-thread).
+    #[cfg(test)]
+    saves_queued: usize,
     /// Makes the backend each solver run is driven through — the real WSL2 bridge; tests
     /// substitute the stub backend here and drive the very same screen code.
     solver_backend: SolverBackendFactory,
@@ -688,7 +731,13 @@ impl StokesFoamApp {
         }
         if let Some(saver) = &self.state_saver {
             match serde_json::to_vec_pretty(&state) {
-                Ok(bytes) => saver.save(bytes),
+                Ok(bytes) => {
+                    #[cfg(test)]
+                    {
+                        self.saves_queued += 1;
+                    }
+                    saver.save(bytes)
+                }
                 Err(err) => tracing::warn!("could not encode the app state ({err})"),
             }
         }
@@ -709,6 +758,9 @@ impl StokesFoamApp {
         reduced_motion: bool,
         instance_guard: Option<single_instance::InstanceGuard>,
     ) -> Self {
+        let dock_state = restored_layout(persisted.layout.as_ref());
+        let mut last_saved = persisted.clone();
+        last_saved.layout = layout_to_json(&dock_state);
         let geometry = GeometryWorkspace::default();
         let mesh = MeshWorkspace::default();
         let case_setup = CaseSetupWizard::default();
@@ -763,12 +815,14 @@ impl StokesFoamApp {
             menu_events,
             menu_event_sender,
             last_title: String::new(),
-            dock_state: restored_layout(persisted.layout.as_ref()),
+            dock_state,
             window: persisted.window,
             hwnd: None,
             pending_restore: None,
             state_saver: None,
-            last_saved_state: Some(persisted.clone()),
+            last_saved_state: Some(last_saved),
+            #[cfg(test)]
+            saves_queued: 0,
             solver_backend: Box::new(|installation| {
                 Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
             }),

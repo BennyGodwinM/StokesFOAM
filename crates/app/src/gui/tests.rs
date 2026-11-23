@@ -151,6 +151,7 @@ fn test_state_saved_to_disk_as_soon_as_it_changes() {
     let mut app = launch_with(&file);
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.saves_queued, 0, "nothing changed, nothing queued");
     assert_eq!(
         file.load::<PersistedState>(),
         None,
@@ -10581,16 +10582,7 @@ fn dock_rects(app: &StokesFoamApp) -> std::collections::BTreeMap<String, egui::R
 
 /// Which panels share a leaf (as tabs), as sorted groups, in the order they are in the leaf.
 fn dock_groups(app: &StokesFoamApp) -> Vec<Vec<String>> {
-    let mut groups: std::collections::BTreeMap<(usize, usize), Vec<String>> = Default::default();
-    for ((surface, node), tab) in app.dock_state.iter_all_tabs() {
-        groups
-            .entry((surface.0, node.0))
-            .or_default()
-            .push(tab.clone());
-    }
-    let mut groups: Vec<Vec<String>> = groups.into_values().collect();
-    groups.sort();
-    groups
+    dock_groups_of(&app.dock_state)
 }
 
 /// Sets a separator to `fraction`: the `index`-th in tree order, counting round to the first
@@ -10798,4 +10790,122 @@ fn dock_groups_of(layout: &DockState<String>) -> Vec<Vec<String>> {
     let mut groups: Vec<Vec<String>> = groups.into_values().collect();
     groups.sort();
     groups
+}
+
+fn settle_frames(ctx: &egui::Context, app: &mut StokesFoamApp, n: usize) {
+    for _ in 0..n {
+        frame(ctx, app, vec![]);
+    }
+}
+
+/// Issue #124 (review) — the default layout is never written on its own: launching, drawing and
+/// resizing the window with an unchanged layout queue no save, however many frames run, and
+/// leave no state file. Moving a separator is a change, and is written; a resize after that
+/// changes nothing on disk.
+#[test]
+fn test_issue_124_only_a_changed_layout_is_written_not_a_resized_window() {
+    let (dir, file) = temp_state_file("issue124-writes");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    settle_frames(&ctx, &mut app, 4);
+    assert_eq!(app.saves_queued, 0, "launching queues no save");
+    for size in [egui::vec2(1500.0, 900.0), egui::vec2(1100.0, 800.0)] {
+        WINDOW_SIZE.with(|s| s.set(size));
+        settle_frames(&ctx, &mut app, 3);
+        assert_eq!(
+            app.saves_queued, 0,
+            "resizing the window to {size:?} queues no save"
+        );
+    }
+    set_separator(&mut app, 0, 0.6);
+    settle_frames(&ctx, &mut app, 3);
+    assert_eq!(app.saves_queued, 1, "moving a separator is saved, once");
+    for size in [egui::vec2(1400.0, 850.0), egui::vec2(1200.0, 800.0)] {
+        WINDOW_SIZE.with(|s| s.set(size));
+        settle_frames(&ctx, &mut app, 3);
+    }
+    assert_eq!(
+        app.saves_queued, 1,
+        "resizing afterwards queues nothing more"
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    force_stop_launch(app);
+    let saved: PersistedState = file.load().expect("the moved layout is on disk");
+    assert!(saved.layout.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #124 (review) — the saved layout keeps fractions, not pixels: a relaunch in a window of
+/// another size keeps every separator's fraction and lays the rectangles out again.
+#[test]
+fn test_issue_124_a_relaunch_at_another_window_size_keeps_the_fractions() {
+    let (dir, file) = temp_state_file("issue124-size");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    settle_frames(&ctx, &mut app, 2);
+    set_separator(&mut app, 0, 0.6);
+    set_separator(&mut app, 1, 0.3);
+    settle_frames(&ctx, &mut app, 3);
+    let fractions = |app: &StokesFoamApp| -> Vec<f32> {
+        app.dock_state
+            .main_surface()
+            .iter()
+            .filter_map(|n| match n {
+                Node::Horizontal { fraction, .. } | Node::Vertical { fraction, .. } => {
+                    Some(*fraction)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let before = fractions(&app);
+    let rects_before = dock_rects(&app);
+    force_stop_launch(app);
+
+    WINDOW_SIZE.with(|s| s.set(egui::vec2(1500.0, 900.0)));
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    settle_frames(&ctx, &mut app, 3);
+    assert_eq!(fractions(&app), before, "the fractions are kept");
+    assert_ne!(
+        dock_rects(&app),
+        rects_before,
+        "the rectangles were laid out again"
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #124 (review) — a layout saved before its first layout frame (no measured rectangles)
+/// still loads, and one whose active tab is out of range does not.
+#[test]
+fn test_issue_124_an_undrawn_layout_loads_and_an_out_of_range_active_tab_does_not() {
+    let mut moved = default_dock_layout();
+    if let Some(Node::Horizontal { fraction, .. }) = moved
+        .main_surface_mut()
+        .iter_mut()
+        .find(|n| matches!(n, Node::Horizontal { .. }))
+    {
+        *fraction = 0.5;
+    }
+    let json = layout_to_json(&moved).expect("a changed layout is kept");
+    let restored = restored_layout(Some(&json));
+    assert_eq!(
+        layout_to_json(&restored),
+        Some(json.clone()),
+        "undrawn layout loads"
+    );
+
+    let mut bad = json;
+    let text = bad.to_string().replacen("\"active\":0", "\"active\":5", 1);
+    bad = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        layout_to_json(&restored_layout(Some(&bad))),
+        None,
+        "the default layout comes up"
+    );
 }
