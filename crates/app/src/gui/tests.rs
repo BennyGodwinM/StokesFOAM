@@ -3935,6 +3935,19 @@ fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
     app.do_undo();
     assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
     assert_eq!(app.geometry.patches, named);
+    // Issue #53: the wrap report and notice described the wrapped surface, which is gone.
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        !text_list(&output)
+            .iter()
+            .any(|t| t.starts_with("Wrapped surface:")),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(!painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES));
+    // Redo brings the wrapped surface back; its report is not invented for it.
+    app.do_redo();
+    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7623,4 +7636,214 @@ fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_the_solver_runs() {
     assert_eq!(after, before, "no file touched");
     app.run_monitoring.stop();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #53 / Layout floor: the window's client area at the 1024 x 768 minimum (the native
+/// menu bar takes 20 px of it).
+const MIN_CLIENT: egui::Vec2 = egui::vec2(1024.0, 748.0);
+
+/// Issue #53 / Layout floor: every painted text cut short at the left or right edge of the
+/// area it is drawn in (a field too narrow for its value, a label running off a panel). Text
+/// scrolled out of view vertically is not counted.
+fn horizontally_clipped_texts(output: &egui::FullOutput) -> Vec<String> {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                let text = t.galley.text().to_string();
+                let visible_rows = rect.max.y > clip.min.y && rect.min.y < clip.max.y;
+                let cut = rect.max.x > clip.max.x + 1.0 || rect.min.x < clip.min.x - 1.0;
+                if !text.trim().is_empty() && visible_rows && cut {
+                    out.push(text);
+                }
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, clipped.clip_rect, &mut out);
+    }
+    out
+}
+
+/// Issue #53 — Given every workflow screen with data on it, at the 1024 x 768 minimum window,
+/// Then no value or label is cut short at its field's or panel's edge, And (issue #53) no
+/// requirement ID is shown to the user.
+#[test]
+fn test_issue_53_no_text_is_clipped_or_names_a_requirement_at_the_minimum_window() {
+    use case_writer::wizard_state::PatchRole;
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue53-clip", 1);
+    mesh_through_s02(&ctx, &mut app);
+    app.mesh.override_recorded = true;
+    app.case_setup.start(
+        SolverFamily::SteadyIncompressibleRans,
+        &[
+            MeshPatch {
+                name: "wing".to_string(),
+                patch_type: Some("wall".to_string()),
+            },
+            MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            },
+        ],
+    );
+    app.case_setup.wizard.patch_roles[0].role = Some(PatchRole::Wall);
+    app.case_setup.wizard.patch_roles[1].role = Some(PatchRole::Freestream);
+    WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
+    let mut problems = Vec::new();
+    let mut seen = |label: String, output: &egui::FullOutput| {
+        for text in horizontally_clipped_texts(output) {
+            problems.push(format!("{label}: clipped {text:?}"));
+        }
+        for text in text_list(output) {
+            if text.contains("TOR-") {
+                problems.push(format!("{label}: requirement ID shown in {text:?}"));
+            }
+        }
+    };
+    for tab in [0, 1, 3, 4, 5] {
+        app.active_tab = tab;
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        seen(format!("tab {tab}"), &output);
+    }
+    app.active_tab = 2;
+    for step in 0..4 {
+        app.case_setup.step_index = step;
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        seen(format!("Case Setup step {step}"), &output);
+    }
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    assert!(problems.is_empty(), "{problems:#?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #53 — counts read in the right number: "1 open-edge loop", "1 loop".
+#[test]
+fn test_issue_53_counts_use_the_right_plural() {
+    use crate::screens::geometry_workspace::{count_of, open_edge_loops_text};
+    assert_eq!(open_edge_loops_text(0), "0 open-edge loops");
+    assert_eq!(open_edge_loops_text(1), "1 open-edge loop");
+    assert_eq!(open_edge_loops_text(5), "5 open-edge loops");
+    assert_eq!(open_edge_loops_text(1234), "1,234 open-edge loops");
+    assert_eq!(count_of(1, "loop", "loops"), "1 loop");
+    assert_eq!(count_of(2, "loop", "loops"), "2 loops");
+}
+
+/// Issue #53 — Given a repaired geometry with one loop closed, Then S-01 reads "Repaired: 1
+/// loop closed" and the watertight count in the singular where it is one.
+#[test]
+fn test_issue_53_repair_panel_reads_in_the_singular() {
+    let dir = unique_dir("issue53-plural");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Plural", crate::project::Units::Meters);
+    let stl = dir.join("open.stl");
+    std::fs::write(&stl, cube_with_one_hole_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    assert_eq!(app.geometry.watertight_loop_count, 1);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["1 open-edge loop"]);
+    assert!(!painted(&output, "1 open-edge loops"));
+    app.geometry.repair();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.starts_with("Repaired: 1 loop closed · volume change ")),
+        "{:?}",
+        text_list(&output)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #53 — Given log lines written by the app (the same lines it writes to stderr), When
+/// the user looks at the Log panel on S-01, Then it shows them, newest at the bottom, not its
+/// empty-state text. (That import and repair write such lines is checked in its own process,
+/// `tests/log_panel.rs`: a per-thread tracing subscriber is not reliable among parallel tests.)
+#[test]
+fn test_issue_53_log_panel_shows_the_app_log() {
+    let tag = format!("issue53-log-panel-{}", std::process::id());
+    let lines = [
+        format!("INFO geometry: imported {tag}.stl (11 triangles, 1 open-edge loop)"),
+        format!("INFO geometry: repaired 1 loop; 0 open-edge loops remain ({tag})"),
+    ];
+    for line in &lines {
+        crate::logging::remember(line);
+    }
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let wanted: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let output = frames_until_visible(&ctx, &mut app, &wanted);
+    assert!(rect_of(&output, &lines[0]).min.y < rect_of(&output, &lines[1]).min.y);
+    assert!(!painted(&output, "StokesFOAM log output appears here."));
+}
+
+/// Issue #53 — Given the New Project dialog was cancelled after "Create" with an empty name
+/// showed "Enter a project name.", When it is opened again, Then that error is not shown.
+#[test]
+fn test_issue_53_new_project_dialog_reopens_without_the_stale_error() {
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    let output = frames_until_visible(&ctx, &mut app, &["Enter a project name."]);
+    click(&ctx, &mut app, &output, "Cancel");
+    assert!(!app.geometry.new_project_dialog_open);
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    assert!(!painted(&output, "Enter a project name."));
+}
+
+/// Issue #53 (TOR-01-pjmjYL8's View menu) — View has "Reset Layout", and choosing it puts the
+/// dock panels back in their starting layout.
+#[test]
+fn test_issue_53_view_reset_layout_restores_the_panels() {
+    let menu_lock = lock_native_menu();
+    let native = build_native_menu_unlocked();
+    #[cfg(windows)]
+    {
+        let view = native.menu.items()[2]
+            .as_submenu()
+            .cloned()
+            .expect("the third menu is View");
+        assert_eq!(native_menu_strings(&view), vec![RESET_LAYOUT_MENU_TEXT]);
+    }
+    drop(native);
+    drop(menu_lock);
+
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    app.active_tab = 0;
+    frame(&ctx, &mut app, vec![]);
+    let default_tabs = |app: &StokesFoamApp| -> Vec<String> {
+        app.dock_state
+            .iter_all_tabs()
+            .map(|(_, tab)| tab.clone())
+            .collect()
+    };
+    let start = default_tabs(&app);
+    app.dock_state = DockState::new(vec!["Log".to_string()]);
+    assert_ne!(default_tabs(&app), start);
+    let id = app.native_menu.reset_layout_id.clone();
+    app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(default_tabs(&app), start);
+}
+
+/// The closed cube with its first triangle removed: one open-edge loop, 11 triangles.
+fn cube_with_one_hole_stl() -> String {
+    let cube = closed_cube_stl();
+    let start = cube.find("facet normal").unwrap();
+    let end = cube.find("endfacet\n").unwrap() + "endfacet\n".len();
+    format!("{}{}", &cube[..start], &cube[end..])
 }
