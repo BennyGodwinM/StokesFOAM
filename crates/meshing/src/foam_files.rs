@@ -39,31 +39,52 @@ struct Header {
     end: usize,
 }
 
-/// The value after `key` on a header line (`key   value;`), without quotes.
+/// The header's entries (`key   value;`), split at `;` or a line end outside quotes, so several
+/// entries may share a line and a quoted value (`arch "LSB;label=32;scalar=64";`) stays whole.
+fn header_entries(header: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in header.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            ';' | '\n' if !quoted => {
+                entries.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    entries.push(current);
+    entries
+}
+
+/// The value of header entry `key` (`key   value;`), without quotes.
 fn header_value(header: &str, key: &str) -> Option<String> {
-    header.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix(key)?;
+    header_entries(header).into_iter().find_map(|entry| {
+        let rest = entry.trim().strip_prefix(key)?;
         // The key must be a whole word.
         if !rest.starts_with(char::is_whitespace) {
             return None;
         }
-        let value = rest.trim().trim_end_matches(';').trim();
-        Some(value.trim_matches('"').to_string())
+        Some(rest.trim().trim_matches('"').to_string())
     })
 }
 
+const NO_HEADER: &str = "the file has no FoamFile header; it is not an OpenFOAM mesh file. Check \
+     that it was not truncated or overwritten, then re-mesh";
+
 fn parse_header(bytes: &[u8]) -> Result<Header, String> {
+    // No silent fallback: a file with no header is not an OpenFOAM mesh file this reader knows,
+    // so it is named, not guessed to be ascii.
     let Some(start) = find(bytes, b"FoamFile") else {
-        // A file with no header can only be read as text.
-        return Ok(Header {
-            format: Format::Ascii,
-            class: String::new(),
-            end: 0,
-        });
+        return Err(NO_HEADER.to_string());
     };
     let open = find(&bytes[start..], b"{")
         .map(|i| start + i)
-        .ok_or_else(|| "the FoamFile header has no '{'".to_string())?;
+        .ok_or_else(|| "the file's FoamFile header has no '{'".to_string())?;
     // The header's own closing brace is the first `}` that is not inside a quoted entry.
     let mut close = None;
     let mut quoted = false;
@@ -77,7 +98,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
             _ => {}
         }
     }
-    let close = close.ok_or_else(|| "the FoamFile header is not closed".to_string())?;
+    let close = close.ok_or_else(|| "the file's FoamFile header is not closed".to_string())?;
     let text = String::from_utf8_lossy(&bytes[open + 1..close]).into_owned();
     let class = header_value(&text, "class").unwrap_or_default();
     let format = match header_value(&text, "format").as_deref() {
@@ -105,7 +126,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
             }
         }
         Some("ascii") | None => Format::Ascii,
-        Some(other) => return Err(format!("has the unknown format '{other}'")),
+        Some(other) => return Err(format!("the file has the unknown format '{other}'")),
     };
     Ok(Header {
         format,
@@ -119,7 +140,7 @@ fn bits_to_bytes(bits: &str, what: &str) -> Result<usize, String> {
         "32" => Ok(4),
         "64" => Ok(8),
         other => Err(format!(
-            "stores its {what} as {other} bits, which this reader does not support"
+            "the file stores its {what} as {other} bits, which this reader does not support"
         )),
     }
 }
@@ -222,7 +243,7 @@ fn decode_label(bytes: &[u8], big_endian: bool) -> Result<usize, String> {
         (8, false) => i64::from_le_bytes(bytes.try_into().unwrap()),
         (_, _) => i64::from_be_bytes(bytes.try_into().unwrap()),
     };
-    usize::try_from(value).map_err(|_| format!("holds the negative index {value}"))
+    usize::try_from(value).map_err(|_| format!("the list holds the negative index {value}"))
 }
 
 fn decode_scalar(bytes: &[u8], big_endian: bool) -> f64 {
@@ -236,18 +257,19 @@ fn decode_scalar(bytes: &[u8], big_endian: bool) -> f64 {
 
 fn text_of(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(bytes).map_err(|_| {
-        "is not readable text, though its header says ascii (a damaged or compressed file)"
+        "the file is not readable text, though its header says ascii (a damaged or compressed file)"
             .to_string()
     })
 }
 
-/// Prefixes a reader's error with the file it is about, `separator` between them. A message that
-/// already names its file (it could not be read, or it is compressed) is passed through.
-pub fn named(file: &str, separator: &str, error: String) -> String {
+/// Prefixes a reader's error with the file it is about (`file: the file has no FoamFile header…`).
+/// A message that already names its file (it could not be read, or it is compressed) is passed
+/// through.
+pub fn named(file: &str, error: String) -> String {
     if error.starts_with("could not read") || error.contains(" is compressed (.gz)") {
         error
     } else {
-        format!("{file}{separator}{error}")
+        format!("{file}: {error}")
     }
 }
 
@@ -281,6 +303,8 @@ pub fn read_labels(path: &Path) -> Result<Vec<usize>, String> {
 /// not text is named, never guessed at.
 pub fn read_set(path: &Path) -> Result<Vec<usize>, String> {
     let bytes = read_bytes(path)?;
+    // The header's format is ignored (see above), but a file with no header is still named.
+    parse_header(&bytes)?;
     quality_parser::parse_label_list(text_of(&bytes)?)
 }
 
@@ -290,7 +314,7 @@ pub fn read_points(path: &Path) -> Result<Vec<[f64; 3]>, String> {
     let header = parse_header(&bytes)?;
     match header.format {
         Format::Ascii => post_processing::poly_mesh::parse_points(text_of(&bytes)?)
-            .map_err(|_| "is incomplete or unreadable".to_string()),
+            .map_err(|_| "the file is incomplete or unreadable".to_string()),
         Format::Binary {
             scalar_bytes,
             big_endian,
@@ -320,7 +344,7 @@ pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, String> {
     let header = parse_header(&bytes)?;
     match header.format {
         Format::Ascii => post_processing::poly_mesh::parse_faces(text_of(&bytes)?)
-            .map_err(|_| "is incomplete or unreadable".to_string()),
+            .map_err(|_| "the file is incomplete or unreadable".to_string()),
         Format::Binary {
             label_bytes,
             big_endian,
@@ -328,7 +352,7 @@ pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, String> {
         } => {
             if header.class != "faceCompactList" {
                 return Err(format!(
-                    "is a binary '{}' file; StokesFOAM reads binary faces only as a \
+                    "the file is a binary '{}' file; StokesFOAM reads binary faces only as a \
                      faceCompactList. Set writeFormat ascii in system/controlDict and re-mesh",
                     header.class
                 ));
@@ -345,7 +369,9 @@ pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, String> {
             let offsets = to_labels(cursor.list(label_bytes)?)?;
             let labels = to_labels(cursor.list(label_bytes)?)?;
             if offsets.first() != Some(&0) || offsets.last() != Some(&labels.len()) {
-                return Err("has face offsets that do not match its point list".to_string());
+                return Err(
+                    "the file has face offsets that do not match its point list".to_string()
+                );
             }
             offsets
                 .windows(2)
@@ -353,7 +379,9 @@ pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, String> {
                     labels
                         .get(w[0]..w[1])
                         .map(<[usize]>::to_vec)
-                        .ok_or_else(|| "has face offsets that are out of order".to_string())
+                        .ok_or_else(|| {
+                            "the file has face offsets that are out of order".to_string()
+                        })
                 })
                 .collect()
         }
@@ -497,6 +525,120 @@ mod tests {
         bytes.extend([0xff, 0xfe, 0x00]);
         let err = read_set(&file("set-garbled", &bytes)).unwrap_err();
         assert!(err.contains("not readable text"), "{err}");
+    }
+
+    /// Issue #112 review (no silent fallback): a file with no FoamFile header is a named
+    /// problem for every reader, never read as ascii on a guess.
+    #[test]
+    fn test_issue_112_a_file_with_no_header_is_a_named_error() {
+        let expected = "the file has no FoamFile header; it is not an OpenFOAM mesh file. Check \
+                        that it was not truncated or overwritten, then re-mesh";
+        let path = file("headerless", b"3\n(\n4\n5\n6\n)\n");
+        for result in [
+            read_labels(&path).map(drop),
+            read_set(&path).map(drop),
+            read_points(&path).map(drop),
+            read_faces(&path).map(drop),
+        ] {
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        assert_eq!(
+            named("constant/polyMesh/owner", expected.to_string()),
+            format!("constant/polyMesh/owner: {expected}")
+        );
+    }
+
+    /// Issue #112 review: a truncated binary file, and a count larger than the file, each give
+    /// the same named error in every reader (the count is checked before anything is sized
+    /// from it), and a list cut just before its closing `)` is named too.
+    #[test]
+    fn test_issue_112_truncated_and_oversized_binary_lists_are_named_errors() {
+        let shorter = |count: usize| {
+            format!(
+                "the list declares {count} entries but the file is shorter (file still being \
+                 written?)"
+            )
+        };
+        // Truncated: 3 labels declared, only 1 label's bytes present.
+        let mut bytes = header("labelList", None);
+        bytes.extend(b"3\n(");
+        bytes.extend(1i32.to_le_bytes());
+        assert_eq!(
+            read_labels(&file("trunc-labels", &bytes)).unwrap_err(),
+            shorter(3)
+        );
+        // Truncated points: 2 declared, 1 point (3 doubles) present.
+        let mut bytes = header("vectorField", Some("LSB;label=32;scalar=64"));
+        bytes.extend(b"2\n(");
+        for v in [1.0f64, 2.0, 3.0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        assert_eq!(
+            read_points(&file("trunc-points", &bytes)).unwrap_err(),
+            shorter(2)
+        );
+        // Truncated faces: the offsets list is whole, the labels list is cut.
+        let mut bytes = header("faceCompactList", None);
+        bytes.extend(labels32(&[0, 3]));
+        bytes.extend(b"3\n(");
+        bytes.extend(0i32.to_le_bytes());
+        assert_eq!(
+            read_faces(&file("trunc-faces", &bytes)).unwrap_err(),
+            shorter(3)
+        );
+        // A count far larger than the file (and than memory) is refused, not allocated.
+        for (name, class) in [
+            ("big-labels", "labelList"),
+            ("big-points", "vectorField"),
+            ("big-faces", "faceCompactList"),
+        ] {
+            let mut bytes = header(class, None);
+            bytes.extend(b"4000000000\n(");
+            let path = file(name, &bytes);
+            let err = match class {
+                "labelList" => read_labels(&path).unwrap_err(),
+                "vectorField" => read_points(&path).unwrap_err(),
+                _ => read_faces(&path).unwrap_err(),
+            };
+            assert_eq!(err, shorter(4_000_000_000), "{name}");
+        }
+        // All entries present but the closing ')' missing: the file was cut at its end.
+        let mut bytes = header("labelList", None);
+        bytes.extend(b"1\n(");
+        bytes.extend(5i32.to_le_bytes());
+        assert_eq!(
+            read_labels(&file("no-close", &bytes)).unwrap_err(),
+            "the list has no ')' after its entries (file still being written?)"
+        );
+    }
+
+    /// Issue #112 review: header entries that share a line (`format binary; class labelList;`)
+    /// are read, and a quoted value holding `;` (the `arch` string) stays whole.
+    #[test]
+    fn test_issue_112_header_entries_may_share_a_line() {
+        let mut bytes =
+            b"FoamFile\n{ version 2.0; format binary; arch \"MSB;label=32;scalar=64\"; \
+                          class labelList; object owner; }\n// * * //\n"
+                .to_vec();
+        bytes.extend(b"2\n(");
+        for v in [9i32, 258] {
+            bytes.extend(v.to_be_bytes());
+        }
+        bytes.extend(b")\n");
+        assert_eq!(
+            read_labels(&file("one-line-header", &bytes)).unwrap(),
+            vec![9, 258]
+        );
+        let h = parse_header(&bytes).unwrap();
+        assert_eq!(h.class, "labelList");
+        assert_eq!(
+            h.format,
+            Format::Binary {
+                label_bytes: 4,
+                scalar_bytes: 8,
+                big_endian: true
+            }
+        );
     }
 
     /// Ascii files still read through the existing text parsers.

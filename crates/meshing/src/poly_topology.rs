@@ -49,13 +49,13 @@ impl PolyTopology {
     pub fn load(case_dir: &Path) -> Result<Self, String> {
         let dir = case_dir.join("constant").join("polyMesh");
         let points = foam_files::read_points(&dir.join("points"))
-            .map_err(|e| foam_files::named("constant/polyMesh/points", " ", e))?;
+            .map_err(|e| foam_files::named("constant/polyMesh/points", e))?;
         let faces = foam_files::read_faces(&dir.join("faces"))
-            .map_err(|e| foam_files::named("constant/polyMesh/faces", " ", e))?;
+            .map_err(|e| foam_files::named("constant/polyMesh/faces", e))?;
         let owner = foam_files::read_labels(&dir.join("owner"))
-            .map_err(|e| foam_files::named("constant/polyMesh/owner", ": ", e))?;
+            .map_err(|e| foam_files::named("constant/polyMesh/owner", e))?;
         let neighbour = foam_files::read_labels(&dir.join("neighbour"))
-            .map_err(|e| foam_files::named("constant/polyMesh/neighbour", ": ", e))?;
+            .map_err(|e| foam_files::named("constant/polyMesh/neighbour", e))?;
         let topology = Self {
             points,
             faces,
@@ -202,7 +202,7 @@ pub fn failed_cells_for_check(
         .join("sets")
         .join(set_name);
     let ids = foam_files::read_set(&path)
-        .map_err(|e| foam_files::named(&format!("constant/polyMesh/sets/{set_name}"), ": ", e))?;
+        .map_err(|e| foam_files::named(&format!("constant/polyMesh/sets/{set_name}"), e))?;
     match kind {
         SetKind::Face => topology.cells_of_faces(&ids),
         SetKind::Cell => {
