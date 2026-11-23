@@ -65,7 +65,7 @@ pub fn check_case_lengths_are_si(case_dir: &Path, unit: LengthUnit) -> Result<()
                 unit.label()
             ));
         }
-        Err(e) => return Err(format!("could not read {} ({e})", path.display())),
+        Err(e) => return Err(crate::foam_files::read_error(&path, &e)),
     };
     if text.lines().any(|l| l.trim() == SI_LENGTHS_MARKER) {
         Ok(())

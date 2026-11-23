@@ -27,6 +27,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation};
 
+/// A file or folder named in a message: its own name, never the path to it (issue #151) — the
+/// sweep file names the folder, so the name is enough to find it.
+fn short_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "the folder".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SweepError(pub String);
 
@@ -192,7 +201,7 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
             SweepError(format!(
                 "sweep file is invalid: project '{}' is not a StokesFOAM project file. Set \
                  project to the project's {PROJECT_FILE_SUFFIX} file, then try again.",
-                project.display()
+                short_name(&project)
             ))
         })?
         .to_string();
@@ -201,7 +210,7 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
         return Err(SweepError(format!(
             "sweep file is invalid: the project folder '{}' does not exist. Set project to an \
              existing project's {PROJECT_FILE_SUFFIX} file, then try again.",
-            project_dir.display()
+            short_name(&project_dir)
         )));
     }
     Ok(SweepFile {
@@ -301,7 +310,7 @@ fn apply_combination(variant_dir: &Path, combination: &toml::Table) -> Result<()
                 SweepError(format!(
                     "could not write {dictionary} in '{}' ({e}). Check the folder is writable \
                      and try again.",
-                    variant_dir.display()
+                    short_name(variant_dir)
                 ))
             })?;
             applied = true;
@@ -329,21 +338,21 @@ pub fn generate_case_variants(
     if !sweep.base_case.is_dir() {
         return Err(SweepError(format!(
             "the base case folder '{}' does not exist. Check the base case path and try again.",
-            sweep.base_case.display()
+            short_name(&sweep.base_case)
         )));
     }
     if output_dir.exists() {
         return Err(SweepError(format!(
             "the case variants folder '{}' already exists from an earlier sweep. Move or delete \
              it, then run the sweep again.",
-            output_dir.display()
+            short_name(output_dir)
         )));
     }
     let io_error = |e: std::io::Error| {
         SweepError(format!(
             "could not create the case variants in '{}' ({e}). Check the folder is writable \
              and try again.",
-            output_dir.display()
+            short_name(output_dir)
         ))
     };
     std::fs::create_dir_all(output_dir).map_err(io_error)?;
@@ -960,6 +969,63 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Issue #151 review: every sweep message that names a file or folder names it by its own
+    /// name — the base case, the variants folder, the project file and its folder — and never by
+    /// a whole path, whatever folders it sits in.
+    #[test]
+    fn test_issue_151_sweep_messages_name_folders_not_paths() {
+        let base = base_case("issue-151-names");
+        let sweep_path = write_sweep_file(&base, 1, &["end_time = 5".to_string()]);
+        let mut sweep = parse_sweep_file(&sweep_path).unwrap();
+        let temp = std::env::temp_dir().to_string_lossy().into_owned();
+
+        // The variants folder already exists.
+        let variants = unique_dir("issue-151-variants");
+        std::fs::create_dir_all(&variants).unwrap();
+        let name = variants.file_name().unwrap().to_string_lossy().into_owned();
+        let err = generate_case_variants(&sweep, &variants).unwrap_err();
+        assert!(
+            err.0.contains(&format!("folder '{name}' already exists")),
+            "{err}"
+        );
+        assert!(!err.0.contains(&temp), "no absolute path: {err}");
+
+        // The base case is gone.
+        let gone = unique_dir("issue-151-gone");
+        let gone_name = gone.file_name().unwrap().to_string_lossy().into_owned();
+        sweep.base_case = gone;
+        let err = generate_case_variants(&sweep, &unique_dir("issue-151-out")).unwrap_err();
+        assert!(
+            err.0
+                .contains(&format!("base case folder '{gone_name}' does not exist")),
+            "{err}"
+        );
+        assert!(!err.0.contains(&temp), "no absolute path: {err}");
+
+        // The project line names something that is not a project file, then a missing folder.
+        let folder = sweep_path.parent().unwrap();
+        let original = std::fs::read_to_string(&sweep_path).unwrap();
+        for (project, expected) in [
+            (
+                "notes.txt",
+                "project 'notes.txt' is not a StokesFOAM project file",
+            ),
+            (
+                "elsewhere/Study.stokesfoam.json",
+                "the project folder 'elsewhere' does not exist",
+            ),
+        ] {
+            let text = original.replace("Study.stokesfoam.json", project);
+            std::fs::write(folder.join("sweep.toml"), text).unwrap();
+            let err = parse_sweep_file(&sweep_path).unwrap_err();
+            assert!(err.0.contains(expected), "{err}");
+            assert!(!err.0.contains(&temp), "no absolute path: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&variants);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     /// Item 12: a relative `base_case` resolves against the sweep file's own folder, not the

@@ -17,8 +17,212 @@
 //! lists even under `writeFormat binary`, so the meshing crate reads them as text with
 //! `read_checked_text`, whatever the header says. (This module lives in the post-processing crate
 //! because the meshing crate depends on it, and both read the same OpenFOAM mesh files.)
+//!
+//! **Errors are typed (issue #151).** Every reader returns a [`FileError`]: a [`FileErrorKind`]
+//! (what is wrong, for the caller to act on), the file named *relative to the case*
+//! (`constant/polyMesh/points`, `1000/p`, never an absolute path), the cause, and the next action.
+//! Callers match on the kind, never on message text.
 
-use std::path::Path;
+use std::path::{Component, Path};
+
+/// What is wrong with a mesh or result file. Callers decide on this, never on message text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileErrorKind {
+    /// The file could not be opened or read.
+    Unreadable,
+    /// The file exists only as a `.gz` copy, which StokesFOAM does not read.
+    Compressed,
+    /// The file has no `FoamFile` header, is not text where it should be, or holds an impossible
+    /// value: damaged, or not an OpenFOAM file.
+    Damaged,
+    /// A list ends before its declared entries: OpenFOAM is probably still writing the file.
+    Incomplete,
+    /// Issue #151 review: the file reads fine but does not match the mesh (a value count that is
+    /// not the cell count, a field of the wrong type). Waiting does not fix it, unlike `Incomplete`.
+    Mismatched,
+    /// A layout this reader does not know (a binary list type, a bit width).
+    Unsupported,
+}
+
+impl FileErrorKind {
+    /// The next action for this kind of problem.
+    pub fn action(self) -> &'static str {
+        match self {
+            FileErrorKind::Unreadable => {
+                "Check that the file exists and the case folder can be read, then retry"
+            }
+            FileErrorKind::Compressed => {
+                "Set writeCompression off in system/controlDict and run the case again (or \
+                 uncompress the file with gunzip), then retry"
+            }
+            FileErrorKind::Damaged => {
+                "The file is damaged or is not an OpenFOAM file. Run the case again (or mesh it \
+                 again) to write it, then retry"
+            }
+            FileErrorKind::Incomplete => {
+                "OpenFOAM may still be writing it. Wait for the run to finish, then retry"
+            }
+            FileErrorKind::Mismatched => {
+                "The result fields do not match the mesh. Run the case again on the current mesh, \
+                 or check that constant/polyMesh is the mesh the case was run on, then retry"
+            }
+            FileErrorKind::Unsupported => {
+                "Set writeFormat ascii in system/controlDict and run the case again, then retry"
+            }
+        }
+    }
+}
+
+/// A problem found while reading one file, before the file is named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileProblem {
+    pub kind: FileErrorKind,
+    pub detail: String,
+}
+
+impl FileProblem {
+    pub(crate) fn new(kind: FileErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// A layout StokesFOAM does not read.
+    pub fn unsupported(detail: impl Into<String>) -> Self {
+        Self::new(FileErrorKind::Unsupported, detail)
+    }
+
+    /// The same problem, naming the case-relative file `path` is.
+    pub fn for_file(self, path: &Path) -> FileError {
+        FileError {
+            kind: self.kind,
+            file: case_relative(path),
+            detail: self.detail,
+        }
+    }
+}
+
+impl std::fmt::Display for FileProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+/// A file StokesFOAM could not read: what is wrong, which file (relative to the case), why, and
+/// what to do. Never carries an absolute path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileError {
+    pub kind: FileErrorKind,
+    /// The file relative to the case: `constant/polyMesh/points`, `1000/p`, `system/controlDict`.
+    pub file: String,
+    /// The cause, without the file name or the next action.
+    pub detail: String,
+}
+
+impl FileError {
+    /// The file and the cause: `constant/polyMesh/owner: the list declares 5 entries …`.
+    pub fn problem(&self) -> String {
+        format!("{}: {}", self.file, self.detail)
+    }
+}
+
+impl std::fmt::Display for FileError {
+    /// The problem and the next action, as the screens show it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. {}.", self.problem(), self.kind.action())
+    }
+}
+
+/// `path` relative to the case: `constant/polyMesh/sets/skewFaces`, `system/controlDict`,
+/// `<time>/<field>` for a result field, or just the file name. Never an absolute path, and never
+/// a folder above the case: a case that sits under a folder called `system` or `constant`
+/// (`C:\system\wing\log.txt`) is not read as `system/wing/log.txt` — a `constant` or `system`
+/// folder is the case's own only when what follows it is a known OpenFOAM layout.
+pub fn case_relative(path: &Path) -> String {
+    let parts_of = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    // The case is the nearest folder above the file that holds `system/controlDict`: everything
+    // below it is the case-relative path (`processor0/constant/polyMesh/points`,
+    // `constant/<region>/polyMesh/owner`, `0.orig/p`), whatever the folders are called.
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.join("system").join("controlDict").is_file() {
+            if let Ok(relative) = path.strip_prefix(ancestor) {
+                let parts = parts_of(relative);
+                if !parts.is_empty() {
+                    return parts.join("/");
+                }
+            }
+        }
+    }
+    // The case is not on disk (or the file is outside it): read the layout from the names.
+    let parts = parts_of(path);
+    let is_time = |s: &str| s.parse::<f64>().is_ok() || s == "0.orig";
+    let is_processor = |s: &str| {
+        s.strip_prefix("processor")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // `processorN/` in front of a case folder belongs to the case.
+    let with_processor = |i: usize| -> usize {
+        if i > 0 && is_processor(&parts[i - 1]) {
+            i - 1
+        } else {
+            i
+        }
+    };
+    if parts.len() >= 2 && is_time(&parts[parts.len() - 2]) {
+        let i = with_processor(parts.len() - 2);
+        return parts[i..].join("/");
+    }
+    if let Some(i) = parts.iter().rposition(|p| p == "constant" || p == "system") {
+        let after = &parts[i + 1..];
+        // A `constant` folder holds the mesh (`polyMesh`, or `<region>/polyMesh`), the
+        // surfaces and the feature edges StokesFOAM names files in.
+        let in_constant = |d: &str| {
+            [
+                "polyMesh",
+                "triSurface",
+                "extendedFeatureEdgeMesh",
+                "geometry",
+            ]
+            .contains(&d)
+        };
+        let own = if parts[i] == "system" {
+            after.len() == 1
+        } else {
+            after.len() == 1
+                || after.first().is_some_and(|d| in_constant(d))
+                || after.get(1).is_some_and(|d| in_constant(d))
+        };
+        if own {
+            return parts[with_processor(i)..].join("/");
+        }
+    }
+    parts.last().cloned().unwrap_or_default()
+}
+
+/// A parser's untyped `Incomplete` named for `path` (relative to the case) with `detail`; any
+/// other error passes through.
+pub(crate) fn name_incomplete(
+    error: crate::PostProcessingError,
+    path: &Path,
+    detail: &str,
+) -> crate::PostProcessingError {
+    match error {
+        crate::PostProcessingError::Incomplete => {
+            FileProblem::new(FileErrorKind::Incomplete, detail)
+                .for_file(path)
+                .into()
+        }
+        other => other,
+    }
+}
 
 /// How a file's numbers are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,18 +277,20 @@ fn header_value(header: &str, key: &str) -> Option<String> {
     })
 }
 
-const NO_HEADER: &str = "the file has no FoamFile header; it is not an OpenFOAM mesh file. Check \
-     that it was not truncated or overwritten, then re-mesh";
-
-pub(crate) fn parse_header(bytes: &[u8]) -> Result<Header, String> {
-    // No silent fallback: a file with no header is not an OpenFOAM mesh file this reader knows,
-    // so it is named, not guessed to be ascii.
+pub(crate) fn parse_header(bytes: &[u8]) -> Result<Header, FileProblem> {
+    // No silent fallback: a file with no header is not an OpenFOAM file this reader knows, so it
+    // is named, not guessed to be ascii.
     let Some(start) = find(bytes, b"FoamFile") else {
-        return Err(NO_HEADER.to_string());
+        return Err(FileProblem::new(
+            FileErrorKind::Damaged,
+            "it has no FoamFile header, so it is not an OpenFOAM file (or it was truncated or \
+             overwritten)",
+        ));
     };
+    let damaged = |detail: &str| FileProblem::new(FileErrorKind::Damaged, detail);
     let open = find(&bytes[start..], b"{")
         .map(|i| start + i)
-        .ok_or_else(|| "the file's FoamFile header has no '{'".to_string())?;
+        .ok_or_else(|| damaged("its FoamFile header has no '{'"))?;
     // The header's own closing brace is the first `}` that is not inside a quoted entry.
     let mut close = None;
     let mut quoted = false;
@@ -98,7 +304,7 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Header, String> {
             _ => {}
         }
     }
-    let close = close.ok_or_else(|| "the file's FoamFile header is not closed".to_string())?;
+    let close = close.ok_or_else(|| damaged("its FoamFile header is not closed"))?;
     let text = String::from_utf8_lossy(&bytes[open + 1..close]).into_owned();
     let class = header_value(&text, "class").unwrap_or_default();
     let format = match header_value(&text, "format").as_deref() {
@@ -126,7 +332,12 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Header, String> {
             }
         }
         Some("ascii") | None => Format::Ascii,
-        Some(other) => return Err(format!("the file has the unknown format '{other}'")),
+        Some(other) => {
+            return Err(FileProblem::new(
+                FileErrorKind::Unsupported,
+                format!("it has the unknown format '{other}'"),
+            ))
+        }
     };
     Ok(Header {
         format,
@@ -135,12 +346,13 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Header, String> {
     })
 }
 
-fn bits_to_bytes(bits: &str, what: &str) -> Result<usize, String> {
+fn bits_to_bytes(bits: &str, what: &str) -> Result<usize, FileProblem> {
     match bits.trim() {
         "32" => Ok(4),
         "64" => Ok(8),
-        other => Err(format!(
-            "the file stores its {what} as {other} bits, which this reader does not support"
+        other => Err(FileProblem::new(
+            FileErrorKind::Unsupported,
+            format!("it stores its {what} as {other} bits, which StokesFOAM does not read"),
         )),
     }
 }
@@ -178,18 +390,28 @@ impl Cursor<'_> {
         }
     }
 
-    fn expect(&mut self, byte: u8, what: &str) -> Result<(), String> {
+    fn expect(&mut self, byte: u8, what: &str) -> Result<(), FileProblem> {
         self.skip_blank();
         if self.bytes.get(self.pos) == Some(&byte) {
             self.pos += 1;
             Ok(())
         } else {
-            Err(format!("the list has no '{}' {what}", byte as char))
+            // A list cut off before its `(` or `)` is a file still being written; a wrong
+            // character where one belongs is a damaged file.
+            let kind = if self.pos >= self.bytes.len() {
+                FileErrorKind::Incomplete
+            } else {
+                FileErrorKind::Damaged
+            };
+            Err(FileProblem::new(
+                kind,
+                format!("the list has no '{}' {what}", byte as char),
+            ))
         }
     }
 
     /// One list: its ascii entry count, `(`, `count * entry_bytes` raw bytes, `)`.
-    pub(crate) fn list(&mut self, entry_bytes: usize) -> Result<&[u8], String> {
+    pub(crate) fn list(&mut self, entry_bytes: usize) -> Result<&[u8], FileProblem> {
         self.skip_blank();
         let digits = self.bytes[self.pos..]
             .iter()
@@ -198,7 +420,12 @@ impl Cursor<'_> {
         let count: usize = std::str::from_utf8(&self.bytes[self.pos..self.pos + digits])
             .ok()
             .and_then(|t| t.parse().ok())
-            .ok_or_else(|| "the list does not start with an entry count".to_string())?;
+            .ok_or_else(|| {
+                FileProblem::new(
+                    FileErrorKind::Damaged,
+                    "the list does not start with an entry count",
+                )
+            })?;
         self.pos += digits;
         self.expect(b'(', "after its count")?;
         // The count is checked against what is left before anything is sized from it.
@@ -206,48 +433,60 @@ impl Cursor<'_> {
             .checked_mul(entry_bytes)
             .filter(|size| *size <= self.bytes.len() - self.pos)
             .ok_or_else(|| {
-                format!(
-                    "the list declares {count} entries but the file is shorter (file still \
-                     being written?)"
+                FileProblem::new(
+                    FileErrorKind::Incomplete,
+                    format!("the list declares {count} entries but the file ends sooner"),
                 )
             })?;
         let data = &self.bytes[self.pos..self.pos + size];
         self.pos += size;
-        self.expect(b')', "after its entries (file still being written?)")?;
+        self.expect(b')', "after its entries")?;
         Ok(data)
     }
 }
 
-/// The message for `path` when only `path.gz` exists: StokesFOAM reads no compressed OpenFOAM
-/// file, and says which one and what to do. `None` when there is no such `.gz` sibling.
-pub(crate) fn compressed_sibling(path: &Path) -> Option<String> {
+/// `path.gz` exists but `path` does not: StokesFOAM reads no compressed OpenFOAM file. `None`
+/// when there is no such `.gz` sibling.
+pub(crate) fn compressed_sibling(path: &Path) -> Option<FileError> {
     let gz = path.with_file_name(format!(
         "{}.gz",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("")
     ));
     (!path.exists() && gz.is_file()).then(|| {
-        format!(
-            "{} is compressed (.gz), which StokesFOAM cannot read. Set writeCompression off in \n             system/controlDict and run the case again",
-            path.display()
+        FileProblem::new(
+            FileErrorKind::Compressed,
+            "it exists only as a compressed .gz file, which StokesFOAM does not read",
         )
+        .for_file(path)
     })
 }
 
-pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+/// The file's bytes. A read failure names the cause (the OS error text, which carries no path).
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, FileError> {
     std::fs::read(path).map_err(|e| {
-        compressed_sibling(path)
-            .unwrap_or_else(|| format!("could not read {}: {e}", path.display()))
+        compressed_sibling(path).unwrap_or_else(|| {
+            FileProblem::new(
+                FileErrorKind::Unreadable,
+                format!("it could not be read ({e})"),
+            )
+            .for_file(path)
+        })
     })
 }
 
-fn decode_label(bytes: &[u8], big_endian: bool) -> Result<usize, String> {
+fn decode_label(bytes: &[u8], big_endian: bool) -> Result<usize, FileProblem> {
     let value: i64 = match (bytes.len(), big_endian) {
         (4, false) => i64::from(i32::from_le_bytes(bytes.try_into().unwrap())),
         (4, true) => i64::from(i32::from_be_bytes(bytes.try_into().unwrap())),
         (8, false) => i64::from_le_bytes(bytes.try_into().unwrap()),
         (_, _) => i64::from_be_bytes(bytes.try_into().unwrap()),
     };
-    usize::try_from(value).map_err(|_| format!("the list holds the negative index {value}"))
+    usize::try_from(value).map_err(|_| {
+        FileProblem::new(
+            FileErrorKind::Damaged,
+            format!("the list holds the negative index {value}"),
+        )
+    })
 }
 
 pub(crate) fn decode_scalar(bytes: &[u8], big_endian: bool) -> f64 {
@@ -259,18 +498,22 @@ pub(crate) fn decode_scalar(bytes: &[u8], big_endian: bool) -> f64 {
     }
 }
 
-pub(crate) fn text_of(bytes: &[u8]) -> Result<&str, String> {
+pub(crate) fn text_of(bytes: &[u8]) -> Result<&str, FileProblem> {
     std::str::from_utf8(bytes).map_err(|_| {
-        "the file is not readable text, though its header says ascii (a damaged or compressed file)"
-            .to_string()
+        FileProblem::new(
+            FileErrorKind::Damaged,
+            "it is not readable text, though its header says ascii",
+        )
     })
 }
 
 /// Reads an OpenFOAM ascii label list (a `cellSet`/`faceSet`, `owner`, or `neighbour` file):
 /// the FoamFile header and `//`/`/* */` comments are skipped, then either the multi-line
 /// `N\n(\n a\n b\n)` layout or the one-line `N(a b)` layout OpenFOAM uses for short lists is
-/// read. Errors (rather than guessing) when the count does not match the entries.
-pub fn parse_label_list(text: &str) -> Result<Vec<usize>, String> {
+/// read. Errors (rather than guessing) when the count does not match the entries; a list cut off
+/// before its `)` is `Incomplete` (still being written), anything else `Damaged`.
+pub fn parse_label_list(text: &str) -> Result<Vec<usize>, FileProblem> {
+    let damaged = |detail: String| FileProblem::new(FileErrorKind::Damaged, detail);
     let without_block_comments = {
         let mut out = String::new();
         let mut rest = text;
@@ -298,7 +541,7 @@ pub fn parse_label_list(text: &str) -> Result<Vec<usize>, String> {
             let after = &cleaned[i..];
             let close = after
                 .find('}')
-                .ok_or_else(|| "the FoamFile header is not closed".to_string())?;
+                .ok_or_else(|| damaged("the FoamFile header is not closed".to_string()))?;
             &after[close + 1..]
         }
         None => cleaned.as_str(),
@@ -306,48 +549,69 @@ pub fn parse_label_list(text: &str) -> Result<Vec<usize>, String> {
     let body = body.trim_start();
     let count_end = body
         .find(|c: char| !c.is_ascii_digit())
-        .ok_or_else(|| "the list has no '(' after its count".to_string())?;
+        .ok_or_else(|| damaged("the list has no '(' after its count".to_string()))?;
     let count: usize = body[..count_end]
         .parse()
-        .map_err(|_| "the list does not start with an entry count".to_string())?;
+        .map_err(|_| damaged("the list does not start with an entry count".to_string()))?;
     let after_count = body[count_end..].trim_start();
     let inner = after_count
         .strip_prefix('(')
-        .ok_or_else(|| "the list has no '(' after its count".to_string())?;
-    let close = inner
-        .find(')')
-        .ok_or_else(|| "the list is not closed with ')' (file still being written?)".to_string())?;
+        .ok_or_else(|| damaged("the list has no '(' after its count".to_string()))?;
+    let close = inner.find(')').ok_or_else(|| {
+        FileProblem::new(FileErrorKind::Incomplete, "the list is not closed with ')'")
+    })?;
     let values: Vec<usize> = inner[..close]
         .split_whitespace()
         .map(|t| {
             t.parse::<usize>()
-                .map_err(|_| format!("'{t}' is not a cell/face index"))
+                .map_err(|_| damaged(format!("'{t}' is not a cell/face index")))
         })
         .collect::<Result<_, _>>()?;
     if values.len() != count {
-        return Err(format!(
+        return Err(damaged(format!(
             "the list declares {count} entries but holds {}",
             values.len()
-        ));
+        )));
     }
     Ok(values)
 }
 
-/// Prefixes a reader's error with the file it is about (`file: the file has no FoamFile header…`).
-/// A message that already names its file (it could not be read, or it is compressed) is passed
-/// through.
-pub fn named(file: &str, error: String) -> String {
-    if error.starts_with("could not read") || error.contains(" is compressed (.gz)") {
-        error
-    } else {
-        format!("{file}: {error}")
-    }
+/// An integer list (`owner`, `neighbour`) in either format.
+pub fn read_labels(path: &Path) -> Result<Vec<usize>, FileError> {
+    read_labels_inner(path).map_err(|p| p.for_file(path))
 }
 
-/// An integer list (`owner`, `neighbour`, a `cellSet`/`faceSet`) in either format.
-pub fn read_labels(path: &Path) -> Result<Vec<usize>, String> {
+/// A text file whose `FoamFile` header is present, as text, whatever format the header names. The
+/// meshing crate reads the `sets/*` files this way: real OpenFOAM v2406 and OpenFOAM 11 write them
+/// as ascii lists even under `writeFormat binary`. A file with no header, or that is not text, is
+/// named, never guessed at.
+pub fn read_checked_text(path: &Path) -> Result<String, FileError> {
     let bytes = read_bytes(path)?;
+    let text = parse_header(&bytes)
+        .and_then(|_| text_of(&bytes).map(str::to_string))
+        .map_err(|p| p.for_file(path))?;
+    Ok(text)
+}
+
+/// `points`: one `[x, y, z]` per point, in metres.
+pub fn read_points(path: &Path) -> Result<Vec<[f64; 3]>, FileError> {
+    read_points_inner(path).map_err(|p| p.for_file(path))
+}
+
+/// `faces`: each face's point indices. Binary files hold a `faceCompactList`.
+pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, FileError> {
+    read_faces_inner(path).map_err(|p| p.for_file(path))
+}
+
+/// A mesh file's bytes and header, with the file named in any error.
+fn open(path: &Path) -> Result<(Vec<u8>, Header), FileProblem> {
+    let bytes = read_bytes(path).map_err(|e| FileProblem::new(e.kind, e.detail))?;
     let header = parse_header(&bytes)?;
+    Ok((bytes, header))
+}
+
+fn read_labels_inner(path: &Path) -> Result<Vec<usize>, FileProblem> {
+    let (bytes, header) = open(path)?;
     match header.format {
         Format::Ascii => parse_label_list(text_of(&bytes)?),
         Format::Binary {
@@ -368,23 +632,15 @@ pub fn read_labels(path: &Path) -> Result<Vec<usize>, String> {
     }
 }
 
-/// A text file whose `FoamFile` header is present, as text, whatever format the header names. The
-/// meshing crate reads the `sets/*` files this way: real OpenFOAM v2406 and OpenFOAM 11 write them
-/// as ascii lists even under `writeFormat binary`. A file with no header, or that is not text, is
-/// named, never guessed at.
-pub fn read_checked_text(path: &Path) -> Result<String, String> {
-    let bytes = read_bytes(path)?;
-    parse_header(&bytes)?;
-    Ok(text_of(&bytes)?.to_string())
-}
-
-/// `points`: one `[x, y, z]` per point, in metres.
-pub fn read_points(path: &Path) -> Result<Vec<[f64; 3]>, String> {
-    let bytes = read_bytes(path)?;
-    let header = parse_header(&bytes)?;
+fn read_points_inner(path: &Path) -> Result<Vec<[f64; 3]>, FileProblem> {
+    let (bytes, header) = open(path)?;
     match header.format {
-        Format::Ascii => crate::poly_mesh::parse_points(text_of(&bytes)?)
-            .map_err(|_| "the file is incomplete or unreadable".to_string()),
+        Format::Ascii => crate::poly_mesh::parse_points(text_of(&bytes)?).map_err(|_| {
+            FileProblem::new(
+                FileErrorKind::Incomplete,
+                "its points list is incomplete or unreadable",
+            )
+        }),
         Format::Binary {
             scalar_bytes,
             big_endian,
@@ -408,30 +664,35 @@ pub fn read_points(path: &Path) -> Result<Vec<[f64; 3]>, String> {
     }
 }
 
-/// `faces`: each face's point indices. Binary files hold a `faceCompactList`.
-pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, String> {
-    let bytes = read_bytes(path)?;
-    let header = parse_header(&bytes)?;
+fn read_faces_inner(path: &Path) -> Result<Vec<Vec<usize>>, FileProblem> {
+    let (bytes, header) = open(path)?;
     match header.format {
-        Format::Ascii => crate::poly_mesh::parse_faces(text_of(&bytes)?)
-            .map_err(|_| "the file is incomplete or unreadable".to_string()),
+        Format::Ascii => crate::poly_mesh::parse_faces(text_of(&bytes)?).map_err(|_| {
+            FileProblem::new(
+                FileErrorKind::Incomplete,
+                "its faces list is incomplete or unreadable",
+            )
+        }),
         Format::Binary {
             label_bytes,
             big_endian,
             ..
         } => {
             if header.class != "faceCompactList" {
-                return Err(format!(
-                    "the file is a binary '{}' file; StokesFOAM reads binary faces only as a \
-                     faceCompactList. Set writeFormat ascii in system/controlDict and re-mesh",
-                    header.class
+                return Err(FileProblem::new(
+                    FileErrorKind::Unsupported,
+                    format!(
+                        "it is a binary '{}' file; StokesFOAM reads binary faces only as a \
+                         faceCompactList",
+                        header.class
+                    ),
                 ));
             }
             let mut cursor = Cursor {
                 bytes: &bytes,
                 pos: header.end,
             };
-            let to_labels = |data: &[u8]| -> Result<Vec<usize>, String> {
+            let to_labels = |data: &[u8]| -> Result<Vec<usize>, FileProblem> {
                 data.chunks_exact(label_bytes)
                     .map(|c| decode_label(c, big_endian))
                     .collect()
@@ -439,9 +700,10 @@ pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, String> {
             let offsets = to_labels(cursor.list(label_bytes)?)?;
             let labels = to_labels(cursor.list(label_bytes)?)?;
             if offsets.first() != Some(&0) || offsets.last() != Some(&labels.len()) {
-                return Err(
-                    "the file has face offsets that do not match its point list".to_string()
-                );
+                return Err(FileProblem::new(
+                    FileErrorKind::Damaged,
+                    "its face offsets do not match its point list",
+                ));
             }
             offsets
                 .windows(2)
@@ -450,7 +712,10 @@ pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, String> {
                         .get(w[0]..w[1])
                         .map(<[usize]>::to_vec)
                         .ok_or_else(|| {
-                            "the file has face offsets that are out of order".to_string()
+                            FileProblem::new(
+                                FileErrorKind::Damaged,
+                                "its face offsets are out of order",
+                            )
                         })
                 })
                 .collect()
@@ -601,68 +866,141 @@ mod tests {
         let mut bytes = header("faceSet", None);
         bytes.extend([0xff, 0xfe, 0x00]);
         let err = read_checked_text(&file("set-garbled", &bytes)).unwrap_err();
-        assert!(err.contains("not readable text"), "{err}");
+        assert_eq!(err.kind, FileErrorKind::Damaged);
+        assert!(err.detail.contains("not readable text"), "{err}");
+        assert_eq!(err.file, "set-garbled");
     }
 
-    /// Issue #112 review (no silent fallback): a file with no FoamFile header is a named
-    /// problem for every reader, never read as ascii on a guess.
+    /// Issue #112 review (no silent fallback) and issue #151: a file with no FoamFile header is a
+    /// named `Damaged` problem for every reader (never `Incomplete`, "still being written"),
+    /// naming the file relative to the case and giving the next action.
     #[test]
     fn test_issue_112_a_file_with_no_header_is_a_named_error() {
-        let expected = "the file has no FoamFile header; it is not an OpenFOAM mesh file. Check \
-                        that it was not truncated or overwritten, then re-mesh";
-        let path = file("headerless", b"3\n(\n4\n5\n6\n)\n");
+        let dir = std::env::temp_dir()
+            .join(format!("stokesfoam-headerless-{}", std::process::id()))
+            .join("constant")
+            .join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("owner");
+        std::fs::write(&path, b"3\n(\n4\n5\n6\n)\n").unwrap();
         for result in [
             read_labels(&path).map(drop),
             read_checked_text(&path).map(drop),
             read_points(&path).map(drop),
             read_faces(&path).map(drop),
         ] {
-            assert_eq!(result.unwrap_err(), expected);
+            let err = result.unwrap_err();
+            assert_eq!(err.kind, FileErrorKind::Damaged);
+            assert_eq!(err.file, "constant/polyMesh/owner");
+            let shown = err.to_string();
+            assert!(shown.contains("no FoamFile header"), "{shown}");
+            assert!(shown.contains("Run the case again"), "{shown}");
+            assert!(!shown.contains(dir.to_str().unwrap()), "{shown}");
         }
+    }
+
+    /// Issue #151: case-relative names never carry an absolute path.
+    #[test]
+    fn test_issue_151_case_relative_names() {
+        let p = Path::new(r"C:\Users\someone\proj\case\constant\polyMesh\sets\skewFaces");
+        assert_eq!(case_relative(p), "constant/polyMesh/sets/skewFaces");
+        let p = Path::new(r"C:\Users\someone\proj\case\1000\p");
+        assert_eq!(case_relative(p), "1000/p");
+        let p = Path::new(r"C:\Users\someone\proj\case\system\controlDict");
+        assert_eq!(case_relative(p), "system/controlDict");
+        assert_eq!(case_relative(Path::new(r"C:\x\y\points")), "points");
+        // A case under a folder called `system` or `constant` never shows that parent folder.
         assert_eq!(
-            named("constant/polyMesh/owner", expected.to_string()),
-            format!("constant/polyMesh/owner: {expected}")
+            case_relative(Path::new(r"C:\system\wing\mesh.log")),
+            "mesh.log"
         );
+        assert_eq!(
+            case_relative(Path::new(r"C:\constant\wing\log.txt")),
+            "log.txt"
+        );
+        assert_eq!(
+            case_relative(Path::new(r"C:\system\wing\constant\polyMesh\points")),
+            "constant/polyMesh/points"
+        );
+        assert_eq!(case_relative(Path::new(r"C:\system\wing\0.5\p")), "0.5/p");
+    }
+
+    /// Issue #151 review: every path inside the case keeps its case-relative path — multi-region
+    /// meshes, processor folders and `0.orig` — and only a path outside any case is the bare
+    /// file name.
+    #[test]
+    fn test_issue_151_case_relative_keeps_regions_processors_and_orig() {
+        for (case, expected) in [
+            (
+                r"C:\x\case\constant\fluid\polyMesh\points",
+                "constant/fluid/polyMesh/points",
+            ),
+            (
+                r"C:\x\case\processor0\constant\polyMesh\points",
+                "processor0/constant/polyMesh/points",
+            ),
+            (r"C:\x\case\processor3\1000\p", "processor3/1000/p"),
+            (r"C:\x\case\0.orig\p", "0.orig/p"),
+        ] {
+            assert_eq!(case_relative(Path::new(case)), expected, "{case}");
+        }
+        // On disk: the case is the nearest folder holding system/controlDict, whatever the
+        // folders above or inside it are called.
+        let case = std::env::temp_dir()
+            .join(format!("stokesfoam-casebase-{}", std::process::id()))
+            .join("system")
+            .join("wing");
+        std::fs::create_dir_all(case.join("system")).unwrap();
+        std::fs::write(case.join("system").join("controlDict"), "x").unwrap();
+        for relative in [
+            "constant/fluid/polyMesh/points",
+            "processor0/constant/polyMesh/points",
+            "0.orig/p",
+            "postProcessing/forces/0/force.dat",
+        ] {
+            assert_eq!(case_relative(&case.join(relative)), relative);
+        }
+        assert_eq!(case_relative(&case.join("mesh-run.log")), "mesh-run.log");
+        // Outside the case: the bare file name.
+        assert_eq!(
+            case_relative(Path::new(r"C:\elsewhere\notes.txt")),
+            "notes.txt"
+        );
+        std::fs::remove_dir_all(case.parent().unwrap().parent().unwrap()).ok();
     }
 
     /// Issue #112 review: a truncated binary file, and a count larger than the file, each give
-    /// the same named error in every reader (the count is checked before anything is sized
-    /// from it), and a list cut just before its closing `)` is named too.
+    /// the same `Incomplete` error in every reader (the count is checked before anything is sized
+    /// from it), and a list cut just before its closing `)` is `Incomplete` too.
     #[test]
     fn test_issue_112_truncated_and_oversized_binary_lists_are_named_errors() {
-        let shorter = |count: usize| {
-            format!(
-                "the list declares {count} entries but the file is shorter (file still being \
-                 written?)"
-            )
+        let incomplete = |err: FileError, count: &str| {
+            assert_eq!(err.kind, FileErrorKind::Incomplete, "{err}");
+            assert!(
+                err.detail.contains(&format!(
+                    "declares {count} entries but the file ends sooner"
+                )),
+                "{err}"
+            );
         };
         // Truncated: 3 labels declared, only 1 label's bytes present.
         let mut bytes = header("labelList", None);
         bytes.extend(b"3\n(");
         bytes.extend(1i32.to_le_bytes());
-        assert_eq!(
-            read_labels(&file("trunc-labels", &bytes)).unwrap_err(),
-            shorter(3)
-        );
+        incomplete(read_labels(&file("trunc-labels", &bytes)).unwrap_err(), "3");
         // Truncated points: 2 declared, 1 point (3 doubles) present.
         let mut bytes = header("vectorField", Some("LSB;label=32;scalar=64"));
         bytes.extend(b"2\n(");
         for v in [1.0f64, 2.0, 3.0] {
             bytes.extend(v.to_le_bytes());
         }
-        assert_eq!(
-            read_points(&file("trunc-points", &bytes)).unwrap_err(),
-            shorter(2)
-        );
+        incomplete(read_points(&file("trunc-points", &bytes)).unwrap_err(), "2");
         // Truncated faces: the offsets list is whole, the labels list is cut.
         let mut bytes = header("faceCompactList", None);
         bytes.extend(labels32(&[0, 3]));
         bytes.extend(b"3\n(");
         bytes.extend(0i32.to_le_bytes());
-        assert_eq!(
-            read_faces(&file("trunc-faces", &bytes)).unwrap_err(),
-            shorter(3)
-        );
+        incomplete(read_faces(&file("trunc-faces", &bytes)).unwrap_err(), "3");
         // A count far larger than the file (and than memory) is refused, not allocated.
         for (name, class) in [
             ("big-labels", "labelList"),
@@ -677,16 +1015,15 @@ mod tests {
                 "vectorField" => read_points(&path).unwrap_err(),
                 _ => read_faces(&path).unwrap_err(),
             };
-            assert_eq!(err, shorter(4_000_000_000), "{name}");
+            incomplete(err, "4000000000");
         }
         // All entries present but the closing ')' missing: the file was cut at its end.
         let mut bytes = header("labelList", None);
         bytes.extend(b"1\n(");
         bytes.extend(5i32.to_le_bytes());
-        assert_eq!(
-            read_labels(&file("no-close", &bytes)).unwrap_err(),
-            "the list has no ')' after its entries (file still being written?)"
-        );
+        let err = read_labels(&file("no-close", &bytes)).unwrap_err();
+        assert_eq!(err.kind, FileErrorKind::Incomplete);
+        assert!(err.detail.contains("has no ')'"), "{err}");
     }
 
     /// Issue #112 review: header entries that share a line (`format binary; class labelList;`)
@@ -737,36 +1074,35 @@ mod tests {
         bytes.extend(labels32(&[1, 2, 3]));
         bytes.truncate(bytes.len() - 6);
         let err = read_labels(&file("truncated", &bytes)).unwrap_err();
-        assert!(
-            err.contains("shorter") || err.contains("still being written"),
-            "{err}"
-        );
+        assert_eq!(err.kind, FileErrorKind::Incomplete, "{err}");
 
         let mut bytes = header("labelList", None);
         bytes.extend(b"999999999999\n(");
-        assert!(read_labels(&file("huge-count", &bytes))
-            .unwrap_err()
-            .contains("shorter"));
+        let err = read_labels(&file("huge-count", &bytes)).unwrap_err();
+        assert_eq!(err.kind, FileErrorKind::Incomplete, "{err}");
 
         let mut bytes = header("labelList", None);
         bytes.extend(labels32(&[-1]));
-        assert!(read_labels(&file("negative", &bytes))
-            .unwrap_err()
-            .contains("negative"));
+        let err = read_labels(&file("negative", &bytes)).unwrap_err();
+        assert_eq!(err.kind, FileErrorKind::Damaged, "{err}");
+        assert!(err.detail.contains("negative"), "{err}");
 
         let path = file("owner.gz", b"not read");
         let missing = path.with_file_name("owner");
         let err = read_labels(&missing).unwrap_err();
+        assert_eq!(err.kind, FileErrorKind::Compressed, "{err}");
         assert!(
-            err.contains("compressed (.gz)") && err.contains("writeCompression off"),
+            err.to_string().contains("compressed .gz")
+                && err.to_string().contains("writeCompression off"),
             "{err}"
         );
 
         let mut bytes = header("faceList", None);
         bytes.extend(labels32(&[0]));
         let err = read_faces(&file("faces-plain", &bytes)).unwrap_err();
+        assert_eq!(err.kind, FileErrorKind::Unsupported, "{err}");
         assert!(
-            err.contains("faceCompactList") && err.contains("writeFormat ascii"),
+            err.detail.contains("faceCompactList") && err.to_string().contains("writeFormat ascii"),
             "{err}"
         );
     }
