@@ -3811,14 +3811,14 @@ fn independent_point_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
     segment(a, b).min(segment(b, c)).min(segment(c, a))
 }
 
-/// Independent (test-only) Hausdorff distance between two triangle meshes: brute force over
-/// every triangle, each sampled on a barycentric lattice of `per_edge_*` subdivisions.
-fn independent_hausdorff(
+/// Independent (test-only) deviations between two triangle meshes, `(a to b, b to a)`: brute
+/// force over every triangle, each sampled on a barycentric lattice of `per_edge_*` subdivisions.
+fn independent_deviations(
     a: &geometry::mesh::TriangleMesh,
     b: &geometry::mesh::TriangleMesh,
     per_edge_a: usize,
     per_edge_b: usize,
-) -> f64 {
+) -> (f64, f64) {
     fn corners(m: &geometry::mesh::TriangleMesh, t: &[u32; 3]) -> [[f64; 3]; 3] {
         t.map(|i| {
             let v = m.vertices[i as usize];
@@ -3853,17 +3853,19 @@ fn independent_hausdorff(
             }
             worst
         };
-    one_way(a, b, per_edge_a).max(one_way(b, a, per_edge_b))
+    (one_way(a, b, per_edge_a), one_way(b, a, per_edge_b))
 }
 
-/// TOR-01-gjbVCHn — Given an imported STL of two overlapping parts with gaps which still has 3
+/// TOR-01-puC1MPt: Given an imported STL of two overlapping parts with gaps which still has 3
 /// open-edge loops after "Repair", When the user clicks "Wrap Surface" on S-01, sets the wrap
 /// resolution to 2 mm, and confirms, Then the watertight check reports 0 open-edge loops for
-/// the wrapped surface, And the panel reports the largest deviation, And it is no greater than
-/// 2 mm and equals an independent point-to-surface measurement (a brute-force sampler and
-/// distance written here) within 1 percent.
+/// the wrapped surface, And the panel reports the largest deviation of the wrapped surface from
+/// the original, labelled as such, And the largest deviation of the original from the wrapped
+/// surface, labelled separately, And the first is no greater than 2 mm, And each equals an
+/// independent point-to-surface measurement (a brute-force sampler and distance written here)
+/// within 1 percent.
 #[test]
-fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_independent() {
+fn test_tor_01_puc1mpt_wrap_surface_2mm_watertight_and_both_deviations_match_independent() {
     let dir = unique_dir("s01-wrap");
     let mut app = test_app();
     project_in(
@@ -3914,26 +3916,61 @@ fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_indepen
         "{:?}",
         text_list(&output)
     );
-    // And the panel reports the largest deviation (in mm).
-    let prefix = "Wrapped surface: 0 open-edge loops · largest deviation ";
-    let report = text_list(&output)
-        .into_iter()
-        .find(|t| t.starts_with(prefix))
-        .expect("the deviation report line");
-    let reported_mm: f64 = report
-        .trim_start_matches(prefix)
-        .trim_end_matches(" mm")
-        .parse()
-        .expect("a number of mm");
-    // And it is at most 2 mm, and equals an independent measurement within 1 percent.
-    assert!(reported_mm <= 2.0, "{reported_mm} mm");
-    let independent_mm = independent_hausdorff(&wrapped, &original, 8, 24); // mesh unit = mm
-    let relative = (reported_mm - independent_mm).abs() / independent_mm;
-    assert!(
-        relative <= 0.01,
-        "reported {reported_mm} mm vs independent {independent_mm} mm ({:.3}%)",
-        relative * 100.0
+    // And the panel reports the largest deviation of the wrapped surface from the original,
+    // labelled as such, and (separately labelled) the original's from the wrapped surface (mm).
+    let mm_after = |output: &egui::FullOutput, prefix: &str| -> f64 {
+        text_list(output)
+            .into_iter()
+            .find(|t| t.starts_with(prefix))
+            .unwrap_or_else(|| panic!("the report line {prefix:?}"))
+            .trim_start_matches(prefix)
+            .split(" mm")
+            .next()
+            .unwrap()
+            .parse()
+            .expect("a number of mm")
+    };
+    let wrapped_to_original_mm = mm_after(
+        &output,
+        "Wrapped surface: 0 open-edge loops · largest deviation of the wrapped surface from the \
+         original ",
     );
+    let original_to_wrapped_mm = mm_after(
+        &output,
+        "Largest deviation of the original surface from the wrapped surface: ",
+    );
+    // The wrapped surface's deviation is at most 2 mm; the original's is reported, not bounded
+    // (the overlapping parts' buried walls are farther from the one remaining surface).
+    // The original's line explains itself on screen (2.86 mm against a 2 mm resolution).
+    assert!(
+        text_list(&output)
+            .into_iter()
+            .any(|t| t.ends_with(crate::screens::geometry_workspace::WRAP_ORIGINAL_HINT)),
+        "the hint on the original-to-wrapped line"
+    );
+    assert!(wrapped_to_original_mm <= 2.0, "{wrapped_to_original_mm} mm");
+    assert!(original_to_wrapped_mm > 2.0, "{original_to_wrapped_mm} mm");
+    // And each equals an independent measurement within 1 percent.
+    let (independent_w2o, independent_o2w) = independent_deviations(&wrapped, &original, 8, 40); // mesh unit = mm
+    for (name, reported, independent) in [
+        (
+            "wrapped to original",
+            wrapped_to_original_mm,
+            independent_w2o,
+        ),
+        (
+            "original to wrapped",
+            original_to_wrapped_mm,
+            independent_o2w,
+        ),
+    ] {
+        let relative = (reported - independent).abs() / independent;
+        assert!(
+            relative <= 0.01,
+            "{name}: reported {reported} mm vs independent {independent} mm ({:.3}%)",
+            relative * 100.0
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8529,6 +8566,199 @@ fn press_and_release_at(ctx: &egui::Context, app: &mut StokesFoamApp, pos: egui:
     frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
     frame(ctx, app, vec![pointer(pos, true)]);
     frame(ctx, app, vec![pointer(pos, false)]);
+}
+
+/// Issue #138 — Given project "Alpha" is open with edits made, When the user creates project
+/// "Beta" with New Project and then makes an edit, Then the app has switched to Beta exactly as
+/// Open does: Alpha's saves were finished and its lock released, Beta is locked, an edit lands
+/// in Beta's file and Alpha's file is unchanged, undo cannot reach back into Alpha, and each
+/// project's change history holds only its own edits. Drives the real New Project dialog.
+#[test]
+fn test_issue_138_new_project_while_another_is_open_switches_projects() {
+    let dir = unique_dir("new-project-switch");
+    let (alpha, beta) = ("Alpha Study", "Beta Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let beta_file = project_file_path(&dir, beta);
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    open_test_project(&mut app, &dir, alpha);
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+        app.geometry.domain.downstream_chords = 22.0;
+    });
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    // One Case Setup edit is committed and still queued for Alpha's change history.
+    app.with_undo_snapshot(|app| {
+        assert_eq!(
+            app.case_setup
+                .wizard
+                .apply_history_field("Inlet velocity (m/s)", "7.5"),
+            Ok(true)
+        );
+    });
+    app.run_monitoring
+        .history
+        .records
+        .push(run_control::history::RunRecord {
+            id: "run-alpha".to_string(),
+            started_at: "2026-11-22T10:00:00Z".to_string(),
+            status: run_control::history::RunStatusRecord::Converged,
+            source: run_control::history::RunSource::Interactive,
+            log_path: None,
+            locked: false,
+            case_dir: None,
+            final_iteration: None,
+        });
+    app.case_setup.commit_edits();
+    app.writer.flush();
+    let alpha_bytes = std::fs::read(&alpha_file).unwrap();
+    assert!(project_store::lock::was_unclean_shutdown(&alpha_file));
+    assert!(app.undo.can_undo(), "Alpha has undoable edits");
+
+    // The user creates Beta from the New Project dialog.
+    app.geometry.new_project_name = beta.to_string();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    app.writer.flush();
+
+    // The app switched: Beta is the open project, locked; Alpha's lock is released.
+    assert_eq!(app.open_project_name.as_deref(), Some(beta));
+    assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
+    assert!(project_store::lock::was_unclean_shutdown(&beta_file));
+    assert!(
+        !project_store::lock::was_unclean_shutdown(&alpha_file),
+        "Alpha's lock is released"
+    );
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, beta);
+    // Beta starts from a fresh project, not Alpha's edits; nothing to undo yet.
+    assert_eq!(app.geometry.domain, GeometryWorkspace::default().domain);
+    assert!(!app.undo.can_undo(), "Alpha's undo history is not Beta's");
+    // Alpha's file is exactly what it was, and its queued change history was written to it.
+    assert_eq!(std::fs::read(&alpha_file).unwrap(), alpha_bytes);
+    let alpha_log = change_history::ChangeLog::load(&dir, alpha).unwrap();
+    assert_eq!(alpha_log.entries().len(), 1, "{:?}", alpha_log.entries());
+
+    // An edit made now lands in Beta's file.
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
+    app.writer.flush();
+    let (beta_state, _) =
+        project_store::autosave::load_stamped::<ProjectState>(&beta_file).unwrap();
+    assert_eq!(beta_state.project.as_ref().unwrap().name, beta);
+    assert_eq!(beta_state.geometry.domain.downstream_chords, 31.0);
+    assert_eq!(
+        std::fs::read(&alpha_file).unwrap(),
+        alpha_bytes,
+        "Alpha is untouched"
+    );
+    let (alpha_state, _) =
+        project_store::autosave::load_stamped::<ProjectState>(&alpha_file).unwrap();
+    assert_eq!(alpha_state.geometry.domain.downstream_chords, 22.0);
+
+    // Undo stops at Beta's own start: one undo returns Beta to its fresh state, not Alpha's.
+    assert!(app.undo.can_undo());
+    app.do_undo();
+    app.writer.flush();
+    assert!(!app.undo.can_undo());
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, beta);
+    assert_eq!(app.geometry.domain, GeometryWorkspace::default().domain);
+    // Beta's history holds none of Alpha's edits.
+    assert!(change_history::ChangeLog::load(&dir, beta)
+        .map(|log| log.entries().is_empty())
+        .unwrap_or(true));
+    // Alpha's Run History was swapped for Beta's (empty) one.
+    assert!(app.run_monitoring.history.records.is_empty());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #138 (data loss) — Given a project named "Alpha Study" exists (open, with saved
+/// edits), When the user creates a new project with the same name in the New Project dialog,
+/// Then nothing is written over it: the dialog stays open with a message at the name field that
+/// names the problem and both ways out, the project file is byte-for-byte unchanged, the app is
+/// still on Alpha, and Alpha's saves still go to its own file. The same for a project that is
+/// on disk but not open.
+#[test]
+fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
+    let dir = unique_dir("new-project-existing-name");
+    let name = "Alpha Study";
+    let file = project_file_path(&dir, name);
+    let message = format!(
+        "A project named '{name}' already exists. Choose a different name, or open it with \
+         Open Project…."
+    );
+
+    // 1. The project is open, with saved edits.
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    open_test_project(&mut app, &dir, name);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 22.0);
+    app.writer.flush();
+    let before = std::fs::read(&file).unwrap();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    app.geometry.new_project_name = name.to_string();
+    app.geometry.new_project_units = crate::project::Units::Inches;
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frames_until_visible(&ctx, &mut app, &[&message]);
+    app.writer.flush();
+    assert!(
+        app.geometry.new_project_dialog_open,
+        "the dialog stays open"
+    );
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the project is untouched"
+    );
+    assert_eq!(app.open_project_name.as_deref(), Some(name));
+    assert_eq!(
+        app.geometry.project.as_ref().unwrap().units,
+        crate::project::Units::Meters,
+        "still the open project, not the refused one"
+    );
+    assert!(
+        project_store::lock::was_unclean_shutdown(&file),
+        "still locked"
+    );
+    // Its saves still go to its own file.
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    app.writer.flush();
+    let (state, _) = project_store::autosave::load_stamped::<ProjectState>(&file).unwrap();
+    assert_eq!(state.geometry.domain.downstream_chords, 33.0);
+    drop(app);
+
+    // 2. The project is on disk, but no project is open.
+    let before = std::fs::read(&file).unwrap();
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    app.geometry.new_project_name = name.to_string();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frames_until_visible(&ctx, &mut app, &[&message]);
+    assert!(app.geometry.project.is_none() && app.open_project_name.is_none());
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the project is untouched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #83 review: Mesh on S-02 with an invalid S-01 refinement-box half-size or domain

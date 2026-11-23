@@ -466,6 +466,9 @@ struct StokesFoamApp {
     /// `true` for the frame the Post-Processing tab is entered — S-05 then re-checks the case
     /// folder for results from a run made outside the application.
     post_processing_entered: bool,
+    /// Issue #138: the state every screen has at launch with no project open (the detected core
+    /// count included) — what a project created while another is open starts from.
+    new_project_state: ProjectState,
     /// Asks where to save the Post-Processing report (a native Save dialog in the app; tests
     /// return a path directly). Gets the suggested file name.
     report_save_dialog: ReportPathPicker,
@@ -698,9 +701,11 @@ impl StokesFoamApp {
             clock_offset: std::time::Duration::ZERO,
             post_processing_entered: false,
             report_save_dialog: Box::new(save_report_dialog),
+            new_project_state: ProjectState::default(),
         };
         // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
         app.set_detected_physical_cores(crate::widgets::core_count::detected_physical_cores());
+        app.new_project_state = app.current_project_state();
         app.last_fingerprint = app.fingerprint();
 
         if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
@@ -2406,10 +2411,7 @@ impl StokesFoamApp {
             return (dir.clone(), name.clone());
         }
         match &self.geometry.project {
-            Some(project) => (
-                GeometryWorkspace::default_project_dir(),
-                project.name.clone(),
-            ),
+            Some(project) => (self.geometry.project_dir.clone(), project.name.clone()),
             None => (std::env::temp_dir(), "untitled".to_string()),
         }
     }
@@ -2478,9 +2480,10 @@ impl StokesFoamApp {
         // The dialog calls `create_project_file` on itself; detecting the project's appearance
         // here (rather than threading a callback through the dialog) is this screen's own
         // generic "something changed" signal, the same one `with_undo_snapshot` uses.
+        let created = self.geometry.take_project_created();
         if !had_project_before {
             if let Some(project) = self.geometry.project.clone() {
-                let dir = GeometryWorkspace::default_project_dir();
+                let dir = self.geometry.project_dir.clone();
                 self.open_project(dir, project.name.clone());
                 // `create_project_file` wrote a bare `project::Project` (name/units only);
                 // overwrite it with the full `ProjectState` immediately so the file's schema is
@@ -2488,7 +2491,39 @@ impl StokesFoamApp {
                 let state = self.current_project_state();
                 self.save_project_file(state);
             }
+        } else if created {
+            // Issue #138: a project was already open — switch to the new one as Open does.
+            if let Some(project) = self.geometry.project.clone() {
+                self.switch_to_new_project(project);
+            }
         }
+    }
+
+    /// Issue #138: the "New Project" dialog created `project` while another project was open.
+    /// Switches to it the way opening a project does (`load_project`): the open project's pending
+    /// field-edit history is written to its own log first, then its queued saves are finished
+    /// and its lock released and the new project locked (`open_project`), the screens start from
+    /// a fresh project state, and the undo stack starts over — so nothing more is ever saved to
+    /// the old project's file, and undo cannot reach back into it.
+    fn switch_to_new_project(&mut self, project: crate::project::Project) {
+        // Written under the still-open project's name, before anything changes.
+        self.flush_case_history();
+        let name = project.name.clone();
+        let fresh = ProjectState {
+            project: Some(project),
+            ..self.new_project_state.clone()
+        };
+        self.apply_state(&fresh);
+        self.case_setup.rebaseline_history();
+        let dir = self.geometry.project_dir.clone();
+        self.open_project(dir, name);
+        self.undo = project_store::undo::UndoStack::new();
+        self.resync_snapshot();
+        // `create_project_file` wrote a bare `project::Project`; overwrite it with the full
+        // `ProjectState` at once, as for a first project.
+        let state = self.current_project_state();
+        self.save_project_file(state);
+        tracing::info!("switched to a new project");
     }
 
     /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: carries out the "Recover Project?"

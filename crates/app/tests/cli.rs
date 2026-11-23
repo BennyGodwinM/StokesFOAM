@@ -117,17 +117,41 @@ fn run_stub_sweep(sweep_path: &Path) -> std::process::Output {
         .unwrap()
 }
 
-/// TOR-04-S1KOUGW (missing-script Given/Then) / TOR-01-3Vko3rn: a missing sweep file exits
-/// non-zero with the exact named-problem-and-next-action text on stderr.
+/// TOR-04-dOtQK8Z (missing-script Given/When/Then) / TOR-01-3Vko3rn: Given a sweep script whose
+/// file does not exist, When the Tool is Run with 'run-script missing.toml --headless', Then
+/// the exit code is exactly 2 and stderr names the problem and the next action.
 #[test]
 fn test_run_script_missing_file_exit_code_and_message() {
     Command::cargo_bin("stokesfoam")
         .unwrap()
         .args(["run-script", "missing.toml", "--headless"])
         .assert()
-        .code(predicate::ne(0))
+        .code(2)
+        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("sweep file not found"))
         .stderr(predicate::str::contains("Check the path and try again."));
+}
+
+/// TOR-04-dOtQK8Z (unrecognised-flag Given/When/Then): Given an unrecognised flag, When the Tool
+/// is Run with 'run-script sweep.toml --headless --bogus-flag', Then the exit code is exactly 2,
+/// nothing starts, and stderr names the flag.
+#[test]
+fn test_tor_04_dotqk8z_unrecognised_flag_exits_2() {
+    let (folder, sweep_path) = sweep_folder("dotqk8z-flag", 1, 1);
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .args([
+            "run-script",
+            sweep_path.to_str().unwrap(),
+            "--headless",
+            "--bogus-flag",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("--bogus-flag"));
+    assert!(!folder.join("sweep-variants").exists());
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// TOR-04-QSCqMYm — Given a sweep script naming a base case and 20 parameter combinations,
@@ -139,7 +163,7 @@ fn test_tor_04_qscqmym_run_script_creates_one_variant_directory_per_combination(
     let (folder, sweep_path) = sweep_folder("qscqmym", 20, 2);
 
     let output = run_stub_sweep(&sweep_path);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(1));
 
     let variants_dir = folder.join("sweep-variants");
     let mut dirs: Vec<String> = std::fs::read_dir(&variants_dir)
@@ -190,13 +214,104 @@ fn test_run_script_unknown_parameter_exits_2_with_named_error() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// TOR-04-S1KOUGW (ran-to-completion Given/Then): every case ran to completion (one could not
-/// reach its distribution, none converged) — the exit code is 0.
+/// A sweep run with `--stub-outcomes <outcomes>` (and an optional `case_timeout_minutes`).
+fn run_stub_outcomes(
+    label: &str,
+    outcomes: &str,
+    timeout_minutes: Option<f64>,
+) -> (PathBuf, std::process::Output) {
+    let cases = outcomes.split(',').count();
+    let (folder, sweep_path) = sweep_folder(label, cases, 1);
+    if let Some(minutes) = timeout_minutes {
+        let text = std::fs::read_to_string(&sweep_path).unwrap();
+        std::fs::write(
+            &sweep_path,
+            text.replacen(
+                "concurrency",
+                &format!("case_timeout_minutes = {minutes}\nconcurrency"),
+                1,
+            ),
+        )
+        .unwrap();
+    }
+    let output = Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .args([
+            "run-script",
+            sweep_path.to_str().unwrap(),
+            "--headless",
+            "--stub-backend",
+            "--stub-outcomes",
+            outcomes,
+        ])
+        .output()
+        .unwrap();
+    (folder, output)
+}
+
+/// TOR-04-dOtQK8Z (ran-to-completion Given/When/Then): Given a sweep where all cases run to
+/// completion but none converge, When run with 'run-script sweep.toml --headless', Then the
+/// exit code is 0.
 #[test]
-fn test_tor_04_s1kougw_sweep_that_ran_exits_zero() {
-    let (folder, sweep_path) = sweep_folder("s1kougw", 5, 2);
-    let output = run_stub_sweep(&sweep_path);
-    assert_eq!(output.status.code(), Some(0));
+fn test_tor_04_dotqk8z_cases_that_ran_but_did_not_converge_exit_zero() {
+    let (folder, output) = run_stub_outcomes("dotqk8z-ok", "complete,complete,complete", None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("3 completed, 0 converged, 0 failed"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// TOR-04-dOtQK8Z (failed-case Given/When/Then): Given a sweep where one case fails (its
+/// distribution cannot be reached) and one completes, When run, Then the exit code is 1 and
+/// stderr names the failure, how many failed and the next action; stdout holds only the two
+/// result lines.
+#[test]
+fn test_tor_04_dotqk8z_a_failed_case_exits_1() {
+    let (folder, output) = run_stub_outcomes("dotqk8z-fail", "fail,complete", None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["case-0001: failed", "case-0002: completed"]
+    );
+    assert!(
+        stderr.contains("case-0001: failed (WSL2 distribution 'Ubuntu' could not be reached)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Error: the sweep did not run every case to completion: 1 failed. Each one's line \
+             above names the cause; fix the failed cases"
+        ),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// TOR-04-dOtQK8Z (timed-out Given/When/Then): Given a sweep where one case never finishes
+/// within `case_timeout_minutes`, When run, Then the exit code is 1, the case is named as
+/// timed out and the other case still ran. The cancelled Given is covered by
+/// `cli::tests::test_tor_04_dotqk8z_unfinished_cases_message_per_outcome` and the run-control
+/// cancel tests (a Ctrl+C cannot be sent to a child process portably).
+#[test]
+fn test_tor_04_dotqk8z_a_timed_out_case_exits_1() {
+    let (folder, output) = run_stub_outcomes("dotqk8z-timeout", "hang,complete", Some(0.001));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("case-0001: failed (timed out after"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("case-0002: completed"), "{stderr}");
+    assert!(
+        stderr.contains("did not run every case to completion: 1 timed out."),
+        "{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -207,7 +322,7 @@ fn test_tor_04_s1kougw_sweep_that_ran_exits_zero() {
 fn test_tor_01_wcjb3tc_stdout_has_only_results_and_stderr_has_progress() {
     let (folder, sweep_path) = sweep_folder("wcjb3tc", 5, 2);
     let output = run_stub_sweep(&sweep_path);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -268,7 +383,7 @@ fn test_tor_01_wcjb3tc_stdout_has_only_results_and_stderr_has_progress() {
 fn test_run_script_records_each_case_in_the_projects_run_history() {
     let (folder, sweep_path) = sweep_folder("history", 3, 1);
     let output = run_stub_sweep(&sweep_path);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(1));
 
     let history_path = folder.join("project").join("Wing Study.runs.json");
     let history = run_control::history::RunHistory::load(&history_path)
@@ -308,7 +423,7 @@ fn test_tor_04_qscqmym_relative_sweep_path_hands_backend_absolute_case_paths() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(!stderr.contains("not a full path"), "{stderr}");
     // case-0001 is the stub's fixed unreachable distribution; the rest must actually run.
     assert_eq!(
@@ -526,7 +641,9 @@ fn test_tor_04_mvwryn1_b7idm8a_bueoldv_resolution_order() {
     for (label, installations, chosen, extra, expected) in cases {
         let (folder, sweep) = sweep_folder(label, 2, 1);
         let state = app_state(&folder, chosen);
-        let out = run_headless(&sweep, installations, &state, extra);
+        let mut args = extra.to_vec();
+        args.extend(["--stub-outcomes", "complete,complete"]);
+        let out = run_headless(&sweep, installations, &state, &args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{label}: {stderr}");
         assert!(stderr.contains(expected), "{label}: {stderr}");

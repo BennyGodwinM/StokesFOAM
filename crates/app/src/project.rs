@@ -77,7 +77,10 @@ pub struct Project {
     pub units: Units,
 }
 
-/// Writes `<dir>/<name>.stokesfoam.json` and returns its path.
+/// Writes `<dir>/<name>.stokesfoam.json` and returns its path. Never replaces an existing
+/// project file (issue #138): a name already used in `dir` — compared as the file system does,
+/// so `alpha` and `Alpha` collide on Windows — is an `AlreadyExists` error, and the existing
+/// file is left exactly as it is.
 pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> {
     if let Some(problem) = name_problem(name) {
         return Err(std::io::Error::new(
@@ -91,6 +94,12 @@ pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> 
         units,
     };
     let path = dir.join(format!("{name}.stokesfoam.json"));
+    if path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("a project named '{name}' already exists in this folder"),
+        ));
+    }
     let json = serde_json::to_string_pretty(&project)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     project_store::atomic_write::atomic_write(&path, json.as_bytes())?;
@@ -120,6 +129,42 @@ mod tests {
         assert_eq!(project.name, "External Aero Study");
         assert_eq!(project.units, Units::Millimeters);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #138: creating a project whose name is already a project file in the folder is an
+    /// `AlreadyExists` error that leaves the existing file byte-for-byte as it was — including
+    /// a name that differs only in case, which is the same file on Windows.
+    #[test]
+    fn test_issue_138_create_never_overwrites_an_existing_project() {
+        let dir = std::env::temp_dir().join(format!("stokesfoam-test-138-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = create(&dir, "Keep Me", Units::Meters).unwrap();
+        // The saved project grows past the bare name/units file, as a real one does.
+        std::fs::write(&path, "{\"saved\": \"edits that must survive\"}").unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        for (name, units) in [
+            ("Keep Me", Units::Meters),
+            ("  Keep Me  ", Units::Millimeters),
+        ] {
+            let err = create(&dir, name, units).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{name:?}");
+            assert!(
+                err.to_string().contains("'Keep Me' already exists"),
+                "{err}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{name:?}");
+        }
+        #[cfg(windows)]
+        {
+            let err = create(&dir, "keep me", Units::Meters).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        // A different name is still created.
+        assert!(create(&dir, "Keep Me Too", Units::Meters).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -57,6 +57,11 @@ pub fn count_of(n: usize, singular: &str, plural: &str) -> String {
     )
 }
 
+/// TOR-01-puC1MPt: the hint on the original-to-wrapped report line, so 2.86 mm against a 2 mm
+/// wrap resolution is explained on screen, not left for the user to guess.
+pub const WRAP_ORIGINAL_HINT: &str =
+    " (not bounded by the wrap resolution; includes walls buried inside the wrapped solid)";
+
 /// Issue #83 review: `v` to `figures` significant figures, with no trailing zeros
 /// ("2500", "-0.5", "0.01234"), so a small body in metres never reads as 0.00. Non-finite
 /// values read as checked by the field validation ("inf", "NaN").
@@ -205,6 +210,12 @@ pub struct GeometryWorkspace {
 
     /// Units selected in the "New Project" dialog alongside the name.
     pub new_project_units: Units,
+    /// The folder the "New Project" dialog creates project files in (the user's Documents
+    /// folder; a test points it at a scratch folder).
+    pub project_dir: std::path::PathBuf,
+    /// Issue #138: set when the "New Project" dialog has just created a project file;
+    /// `gui.rs` takes it (`take_project_created`) and switches the app to that project.
+    pub project_just_created: bool,
     /// The project file created from the "New Project" dialog, once one has been.
     pub project: Option<project::Project>,
 
@@ -261,7 +272,7 @@ pub struct GeometryWorkspace {
     /// TOR-02-LHT4CV6: the material point the Mesh Workspace (S-02) checks before meshing.
     pub material_point: [f32; 3],
 
-    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: the "Wrap Surface" panel's state.
+    /// TOR-01-puC1MPt / TOR-01-15Ha9W0: the "Wrap Surface" panel's state.
     pub wrap_dialog_open: bool,
     pub wrap_resolution_mm: String,
     pub wrap_resolution_error: Option<String>,
@@ -301,6 +312,8 @@ impl Default for GeometryWorkspace {
             error: None,
             import_started_at: None,
             new_project_units: Units::Millimeters,
+            project_dir: Self::default_project_dir(),
+            project_just_created: false,
             project: None,
             imported_mesh: None,
             imported_file_name: None,
@@ -356,7 +369,7 @@ pub fn recover_button_id() -> egui::Id {
     egui::Id::new("stokesfoam.recover.recover_button")
 }
 
-/// TOR-01-gjbVCHn: a wrap running on a background thread — its result channel, the shared
+/// TOR-01-puC1MPt: a wrap running on a background thread — its result channel, the shared
 /// progress/cancel control, and the project unit its resolution was converted with.
 pub struct PendingWrap {
     pub rx: mpsc::Receiver<Result<(TriangleMesh, WrapReport), WrapError>>,
@@ -365,14 +378,14 @@ pub struct PendingWrap {
     pub units: Units,
 }
 
-/// TOR-01-gjbVCHn: a wrap resolution typed in millimetres, converted to the mesh's own length
+/// TOR-01-puC1MPt: a wrap resolution typed in millimetres, converted to the mesh's own length
 /// unit (the project unit — STL coordinates carry none of their own). A 2 mm wrap of a project
 /// in metres is 0.002 mesh units, never 2.
 pub fn wrap_resolution_in_mesh_units(resolution_mm: f64, units: Units) -> f64 {
     (resolution_mm * 1e-3) / units.to_meters(1.0)
 }
 
-/// TOR-01-gjbVCHn: a length in the mesh's own unit (the project unit), in millimetres.
+/// TOR-01-puC1MPt: a length in the mesh's own unit (the project unit), in millimetres.
 pub fn mesh_length_in_mm(length: f64, units: Units) -> f64 {
     units.to_meters(length) * 1e3
 }
@@ -415,7 +428,14 @@ impl GeometryWorkspace {
             name: self.new_project_name.trim().to_string(),
             units: self.new_project_units,
         });
+        self.project_just_created = true;
         Ok(())
+    }
+
+    /// Issue #138: `true` once, after the dialog has created a project file — the signal for the
+    /// app to switch to that project (flush and release the open one, lock the new one).
+    pub fn take_project_created(&mut self) -> bool {
+        std::mem::take(&mut self.project_just_created)
     }
 
     /// TOR-01-SSU1p1F: the unit every length on this screen is interpreted in — the project's
@@ -623,7 +643,7 @@ impl GeometryWorkspace {
     /// TOR-01-15Ha9W0: the exact validation error text shown next to the wrap-resolution field.
     pub const WRAP_RESOLUTION_ERROR: &'static str = "Enter a wrap resolution greater than 0 mm.";
 
-    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: parses the wrap-resolution field (millimetres) and, if
+    /// TOR-01-puC1MPt / TOR-01-15Ha9W0: parses the wrap-resolution field (millimetres) and, if
     /// valid, starts wrapping the imported mesh on a background thread at that resolution
     /// converted to the project unit (`begin_wrap`). On an invalid (zero/negative/unparseable)
     /// resolution, sets the field's validation error and moves focus to it — the geometry is
@@ -769,14 +789,27 @@ impl GeometryWorkspace {
         }
     }
 
-    /// TOR-01-gjbVCHn: the wrap report line as the panel shows it — the largest deviation
-    /// converted from the mesh unit to millimetres.
+    /// TOR-01-puC1MPt: the wrap report line as the panel shows it: the open-edge loops and the
+    /// largest deviation of the wrapped surface from the original (the value bounded by the wrap
+    /// resolution), converted from the mesh unit to millimetres.
     pub fn wrap_report_text(&self) -> Option<String> {
         let (report, units) = self.wrap_report.as_ref()?;
         Some(format!(
-            "Wrapped surface: {} · largest deviation {:.4} mm",
+            "Wrapped surface: {} · largest deviation of the wrapped surface from the original {:.4} mm",
             open_edge_loops_text(report.remaining_open_loops),
             mesh_length_in_mm(report.largest_deviation, *units)
+        ))
+    }
+
+    /// TOR-01-puC1MPt: the second, separately labelled report line: the largest deviation of the
+    /// original surface from the wrapped surface, in millimetres. It is reported, not bounded:
+    /// walls of overlapping parts buried inside the wrapped solid, or a feature the wrap bridged
+    /// over, lie farther than the wrap resolution from the one remaining surface.
+    pub fn wrap_report_original_text(&self) -> Option<String> {
+        let (report, units) = self.wrap_report.as_ref()?;
+        Some(format!(
+            "Largest deviation of the original surface from the wrapped surface: {:.4} mm{WRAP_ORIGINAL_HINT}",
+            mesh_length_in_mm(report.original_to_wrapped, *units)
         ))
     }
 
@@ -1141,13 +1174,24 @@ impl GeometryWorkspace {
             });
         ui.horizontal(|ui| {
             if ui.button("Create").clicked() && self.submit_new_project() {
-                match self.create_project_file(&Self::default_project_dir()) {
+                match self.create_project_file(&self.project_dir.clone()) {
                     Ok(()) => ui.memory_mut(|m| m.request_focus(return_focus_to)),
                     Err(e) => {
                         self.new_project_dialog_open = true;
-                        self.new_project_name_error = Some(format!(
-                            "Could not create the project file ({e}). Choose a different name."
-                        ));
+                        // Issue #138: a name already used by a project in this folder is named
+                        // as such, with both ways out; nothing is written over that project.
+                        self.new_project_name_error =
+                            Some(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                format!(
+                                "A project named '{}' already exists. Choose a different name, \
+                                 or open it with Open Project….",
+                                self.new_project_name.trim()
+                            )
+                            } else {
+                                format!(
+                                "Could not create the project file ({e}). Choose a different name."
+                            )
+                            });
                         self.new_project_focus_name_field = true;
                     }
                 }
@@ -1258,7 +1302,7 @@ impl GeometryWorkspace {
         }
     }
 
-    /// TOR-01-gjbVCHn / TOR-01-15Ha9W0: the "Wrap Surface" panel — a labelled wrap-resolution
+    /// TOR-01-puC1MPt / TOR-01-15Ha9W0: the "Wrap Surface" panel — a labelled wrap-resolution
     /// field, inline validation error (naming the problem and the fix, moving focus to the
     /// field on a failed confirmation), and the deviation report once a wrap has run.
     pub fn render_wrap_panel(&mut self, ui: &mut egui::Ui) {
@@ -1313,6 +1357,9 @@ impl GeometryWorkspace {
             ui.colored_label(ui.visuals().error_fg_color, problem);
         }
         if let Some(text) = self.wrap_report_text() {
+            ui.label(text);
+        }
+        if let Some(text) = self.wrap_report_original_text() {
             ui.label(text);
         }
     }
@@ -1951,7 +1998,7 @@ endsolid cube
         }
     }
 
-    /// TOR-01-gjbVCHn: the resolution typed in mm reaches the wrap in the project unit — a
+    /// TOR-01-puC1MPt: the resolution typed in mm reaches the wrap in the project unit — a
     /// metre project wraps at 0.002 mesh units, never 2.
     #[test]
     fn test_wrap_resolution_converted_from_mm_to_project_unit() {
@@ -1961,7 +2008,7 @@ endsolid cube
         assert!((mesh_length_in_mm(0.002, Units::Meters) - 2.0).abs() < 1e-12);
     }
 
-    /// TOR-01-gjbVCHn: in a millimetre project, a 2 mm wrap runs off the UI thread and, once
+    /// TOR-01-puC1MPt: in a millimetre project, a 2 mm wrap runs off the UI thread and, once
     /// applied, leaves a watertight surface and a report line in mm.
     #[test]
     fn test_wrap_runs_in_background_and_reports_in_mm() {
@@ -1985,10 +2032,18 @@ endsolid cube
         assert_eq!(units, Units::Millimeters);
         assert_eq!(report.remaining_open_loops, 0);
         assert!(report.largest_deviation <= 2.0);
+        assert!(screen.wrap_report_text().unwrap().starts_with(
+            "Wrapped surface: 0 open-edge loops · largest deviation of the wrapped surface from the \
+             original "
+        ));
         assert!(screen
-            .wrap_report_text()
+            .wrap_report_original_text()
             .unwrap()
-            .starts_with("Wrapped surface: 0 open-edge loops · largest deviation "));
+            .starts_with("Largest deviation of the original surface from the wrapped surface: "));
+        assert!(screen
+            .wrap_report_original_text()
+            .unwrap()
+            .ends_with(WRAP_ORIGINAL_HINT));
 
         let _ = std::fs::remove_file(&path);
     }
