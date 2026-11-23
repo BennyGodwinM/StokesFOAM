@@ -29,7 +29,7 @@ use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::{take_open_settings_request, ErrorBanner};
 use crate::window_placement;
-use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+use egui_dock::{DockArea, DockState, Node, NodeIndex, TabViewer};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use project_store::autosave::{BackgroundWriter, WriteTarget};
@@ -353,10 +353,102 @@ struct PersistedState {
     /// added there with Browse… (also read by `run-script --headless`).
     #[serde(default)]
     openfoam: OpenFoamChoice,
+    /// Issue #124 (BAS-14, UIX-26, TOR-01-2br2JLj): how the Geometry Workspace's panels are
+    /// docked, resized and tabbed — `egui_dock`'s own state as JSON (a `Value`, so the state
+    /// file can tell a changed layout from an unchanged one) — restored on the next start.
+    #[serde(default)]
+    layout: Option<serde_json::Value>,
     /// Issue #73 (BAS-12): the theme, the default unit for new projects, and the autosave
     /// interval, set in Settings > General.
     #[serde(default)]
     general: GeneralSettings,
+}
+
+/// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
+const DOCK_PANELS: [&str; 4] = ["3D Viewport", "Model Tree", "Properties", "Log"];
+
+/// The dock layout as the state file keeps it: split fractions, tabs and active tabs only.
+/// `egui_dock` also serialises what it measured last frame (each node's rectangle, the tab bar
+/// scroll) and which node has focus; those change with every window resize or click, and are
+/// recomputed on the next frame, so they are blanked (to an empty rectangle, as in a layout that has not been
+/// drawn yet holds) — a resize then does not look like a changed layout. `None` when the layout
+/// is the default one (nothing to keep) or cannot be serialised.
+fn layout_to_json(layout: &DockState<String>) -> Option<serde_json::Value> {
+    let json = match serde_json::to_value(layout) {
+        Ok(json) => blank_measurements(json),
+        Err(e) => {
+            tracing::error!("the dock layout could not be saved: {e}");
+            return None;
+        }
+    };
+    let default = serde_json::to_value(default_dock_layout())
+        .ok()
+        .map(blank_measurements);
+    if default.as_ref() == Some(&json) {
+        None
+    } else {
+        Some(json)
+    }
+}
+
+fn blank_measurements(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, v)| {
+                    let v = match key.as_str() {
+                        "rect" | "viewport" => serde_json::json!(
+                            {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 0.0, "y": 0.0}}
+                        ),
+                        "scroll" => serde_json::json!(0.0),
+                        "focused_node" | "focused_surface" => Value::Null,
+                        _ => blank_measurements(v),
+                    };
+                    (key, v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(blank_measurements).collect()),
+        other => other,
+    }
+}
+
+/// The layout saved by the last run, or — with none saved, or a saved one that cannot be used
+/// (unreadable, or not holding each panel exactly once: a file from another version, a hand
+/// edit) — the default layout. A saved layout that is refused is said so in the log.
+fn restored_layout(saved: Option<&serde_json::Value>) -> DockState<String> {
+    let Some(saved) = saved else {
+        return default_dock_layout();
+    };
+    match serde_json::from_value::<DockState<String>>(saved.clone()) {
+        Ok(layout) if layout_has_each_panel_once(&layout) => layout,
+        Ok(_) => {
+            tracing::warn!(
+                "the saved dock layout does not hold each panel exactly once; using the default \
+                 layout"
+            );
+            default_dock_layout()
+        }
+        Err(e) => {
+            tracing::warn!(
+                "the saved dock layout could not be read ({e}); using the default layout"
+            );
+            default_dock_layout()
+        }
+    }
+}
+
+fn layout_has_each_panel_once(layout: &DockState<String>) -> bool {
+    let mut tabs: Vec<&str> = layout.iter_all_tabs().map(|(_, t)| t.as_str()).collect();
+    tabs.sort_unstable();
+    let mut wanted = DOCK_PANELS;
+    wanted.sort_unstable();
+    let active_in_range = layout.iter_all_nodes().all(|(_, node)| match node {
+        Node::Leaf { tabs, active, .. } => active.0 < tabs.len(),
+        _ => true,
+    });
+    active_in_range && tabs == wanted
 }
 
 /// How installations are found: `wsl.exe` in the app. Unit tests never touch the machine's
@@ -471,6 +563,9 @@ struct StokesFoamApp {
     state_saver: Option<StateSaver>,
     /// The state last handed to `state_saver` — nothing is re-saved until it changes.
     last_saved_state: Option<PersistedState>,
+    /// How many state saves have been queued (a test reads it: the file is written off-thread).
+    #[cfg(test)]
+    saves_queued: usize,
     /// Makes the backend each solver run is driven through — the real WSL2 bridge; tests
     /// substitute the stub backend here and drive the very same screen code.
     solver_backend: SolverBackendFactory,
@@ -636,7 +731,13 @@ impl StokesFoamApp {
         }
         if let Some(saver) = &self.state_saver {
             match serde_json::to_vec_pretty(&state) {
-                Ok(bytes) => saver.save(bytes),
+                Ok(bytes) => {
+                    #[cfg(test)]
+                    {
+                        self.saves_queued += 1;
+                    }
+                    saver.save(bytes)
+                }
                 Err(err) => tracing::warn!("could not encode the app state ({err})"),
             }
         }
@@ -657,6 +758,9 @@ impl StokesFoamApp {
         reduced_motion: bool,
         instance_guard: Option<single_instance::InstanceGuard>,
     ) -> Self {
+        let dock_state = restored_layout(persisted.layout.as_ref());
+        let mut last_saved = persisted.clone();
+        last_saved.layout = layout_to_json(&dock_state);
         let geometry = GeometryWorkspace::default();
         let mesh = MeshWorkspace::default();
         let case_setup = CaseSetupWizard::default();
@@ -711,12 +815,14 @@ impl StokesFoamApp {
             menu_events,
             menu_event_sender,
             last_title: String::new(),
-            dock_state: default_dock_layout(),
+            dock_state,
             window: persisted.window,
             hwnd: None,
             pending_restore: None,
             state_saver: None,
-            last_saved_state: Some(persisted.clone()),
+            last_saved_state: Some(last_saved),
+            #[cfg(test)]
+            saves_queued: 0,
             solver_backend: Box::new(|installation| {
                 Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
             }),
@@ -778,6 +884,7 @@ impl StokesFoamApp {
             last_project_dir,
             last_project_name,
             openfoam: self.openfoam.choice.clone(),
+            layout: layout_to_json(&self.dock_state),
             general: self.general.saved,
         }
     }
