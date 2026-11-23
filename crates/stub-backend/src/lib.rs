@@ -45,6 +45,9 @@ pub struct StubBackend {
     /// cancelled, whatever `after_output` says for the others.
     keep_running_programs: Vec<String>,
     ignores_cancel: bool,
+    /// Issue #101 review: even `force_stop` does not end it (a process that cannot be confirmed
+    /// gone); implies `ignores_cancel`.
+    survives_force_stop: bool,
     polls_since_cancel: usize,
     force_stopped: bool,
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: every `(program, args)` this backend has been started
@@ -128,6 +131,7 @@ impl StubBackend {
             exit_after_cancel_polls: 0,
             keep_running_programs: Vec::new(),
             ignores_cancel: false,
+            survives_force_stop: false,
             polls_since_cancel: 0,
             force_stopped: false,
             programs_started: Vec::new(),
@@ -156,6 +160,13 @@ impl StubBackend {
     /// until cancelled; other programs exit as configured.
     pub fn with_keeps_running_program(mut self, program: &str) -> Self {
         self.keep_running_programs.push(program.to_string());
+        self
+    }
+    /// Issue #101 review: neither `cancel` nor `force_stop` ends the process — it can never be
+    /// confirmed gone.
+    pub fn with_survives_force_stop(mut self) -> Self {
+        self.ignores_cancel = true;
+        self.survives_force_stop = true;
         self
     }
 
@@ -550,6 +561,9 @@ impl Backend for StubBackend {
     }
 
     fn force_stop(&mut self) -> Result<(), BackendError> {
+        if self.survives_force_stop {
+            return Ok(());
+        }
         self.cancelled = true;
         self.force_stopped = true;
         self.running.store(false, Ordering::SeqCst);

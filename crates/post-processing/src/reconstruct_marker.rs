@@ -13,15 +13,18 @@ use std::path::{Path, PathBuf};
 /// the case root. It exists only between the start of `reconstructPar` and its successful end.
 pub const MARKER: &str = ".stokesfoam-reconstructing";
 
-/// The time the marker names: a plain number, nothing else (the marker's text is never used as a
-/// path unless it parses as a finite number).
-pub fn marked_time(case_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(case_dir.join(MARKER)).ok()?;
-    let time = text.trim();
-    time.parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(|_| time.to_string())
+/// The times the marker names (one per line; issue #79's resume reconstruct and a normal one
+/// both write it): plain numbers, nothing else — a line is never used as a path unless it parses
+/// as a finite number.
+pub fn marked_times(case_dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(case_dir.join(MARKER)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.parse::<f64>().is_ok_and(f64::is_finite))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Every file under `dir`, as `/`-separated paths relative to it.
@@ -67,37 +70,60 @@ fn has_footer(path: &Path) -> bool {
     String::from_utf8_lossy(&tail).contains("// ****")
 }
 
-/// Whether `case_dir/<time>` is a whole reconstruction of `processor0/<time>`: every file of the
-/// processor copy (subfolders such as `uniform/` included) exists in it, and every field file
-/// that ends with OpenFOAM's footer in the processor copy does so here too. A folder with a
-/// missing file or a cut-off file is not complete. `false` when either folder is absent.
-pub fn time_folder_is_complete(case_dir: &Path, time: &str) -> bool {
+/// What `check_time_folder` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeCheck {
+    /// The root time is a whole copy of `processor0/<time>`.
+    Complete,
+    /// The root time is absent, or lacks a file (or a file's footer) the processor copy has.
+    Incomplete,
+    /// The root time exists but there is no `processor0/<time>` to compare it with (the
+    /// processor folders were removed or archived): nothing says it is wrong, and it cannot be
+    /// rebuilt if it is deleted — so it is never treated as incomplete.
+    NoProcessorCopy,
+}
+
+/// Compares `case_dir/<time>` with `processor0/<time>`: every file of the processor copy
+/// (subfolders such as `uniform/` included) must exist in it, and every field file that ends
+/// with OpenFOAM's footer in the processor copy must do so here too.
+pub fn check_time_folder(case_dir: &Path, time: &str) -> TimeCheck {
     let root = case_dir.join(time);
     let processor = case_dir.join("processor0").join(time);
-    if !root.is_dir() || !processor.is_dir() {
-        return false;
+    if !root.is_dir() {
+        return TimeCheck::Incomplete;
+    }
+    if !processor.is_dir() {
+        return TimeCheck::NoProcessorCopy;
     }
     let wanted = files_under(&processor);
     if wanted.is_empty() {
-        return false;
+        return TimeCheck::Incomplete;
     }
-    wanted.iter().all(|(name, processor_file)| {
+    let whole = wanted.iter().all(|(name, processor_file)| {
         let at_root = root.join(name);
         at_root.is_file() && (!has_footer(processor_file) || has_footer(&at_root))
-    })
+    });
+    if whole {
+        TimeCheck::Complete
+    } else {
+        TimeCheck::Incomplete
+    }
 }
 
-/// The time the marker names when that root time is not (or not verifiably) complete — what
-/// Post-Processing must not show as a result. `None` when there is no marker, or the marked
-/// time is a whole reconstruction (a stale marker, e.g. after a crash and a by-hand
-/// `reconstructPar`).
+/// Whether `case_dir/<time>` is verifiably a whole reconstruction of `processor0/<time>`
+/// (`check_time_folder` is `Complete`).
+pub fn time_folder_is_complete(case_dir: &Path, time: &str) -> bool {
+    check_time_folder(case_dir, time) == TimeCheck::Complete
+}
+
+/// The first time the marker names whose root copy is incomplete — what Post-Processing must
+/// not show as a result. `None` when there is no marker, or every marked time is whole (a stale
+/// marker, e.g. after a crash and a by-hand `reconstructPar`) or has no processor copy to judge
+/// it by.
 pub fn incomplete_marked_time(case_dir: &Path) -> Option<String> {
-    let time = marked_time(case_dir)?;
-    if time_folder_is_complete(case_dir, &time) {
-        None
-    } else {
-        Some(time)
-    }
+    marked_times(case_dir)
+        .into_iter()
+        .find(|time| check_time_folder(case_dir, time) == TimeCheck::Incomplete)
 }
 
 #[cfg(test)]
@@ -123,15 +149,33 @@ mod tests {
     }
 
     const WHOLE: &str = "FoamFile {}\n\n// ************************************************ //\n";
-
     #[test]
-    fn test_marked_time_is_only_ever_a_number() {
+    fn test_marked_times_are_only_ever_numbers() {
         let d = dir("number");
-        assert_eq!(marked_time(&d), None);
+        assert!(marked_times(&d).is_empty());
         write(&d.join(MARKER), "../system");
-        assert_eq!(marked_time(&d), None);
+        assert!(marked_times(&d).is_empty());
         write(&d.join(MARKER), "0.75\n");
-        assert_eq!(marked_time(&d).as_deref(), Some("0.75"));
+        assert_eq!(marked_times(&d), ["0.75"]);
+        write(&d.join(MARKER), "10\n../x\n20\n");
+        assert_eq!(marked_times(&d), ["10", "20"], "one per line, numbers only");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue #134 review: a root time with no `processor0/<time>` to compare against is never
+    /// called incomplete (it could not be rebuilt if it were deleted); a missing root time still
+    /// is; and with several marked times the first incomplete one is named.
+    #[test]
+    fn test_a_root_time_without_a_processor_copy_is_not_incomplete() {
+        let d = dir("no-copy");
+        write(&d.join(MARKER), "60\n70");
+        assert_eq!(check_time_folder(&d, "60"), TimeCheck::Incomplete, "absent");
+        write(&d.join("60/U"), WHOLE);
+        assert_eq!(check_time_folder(&d, "60"), TimeCheck::NoProcessorCopy);
+        assert!(!time_folder_is_complete(&d, "60"));
+        assert_eq!(incomplete_marked_time(&d).as_deref(), Some("70"));
+        write(&d.join("70/U"), WHOLE);
+        assert_eq!(incomplete_marked_time(&d), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

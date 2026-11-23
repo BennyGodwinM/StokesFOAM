@@ -13,7 +13,7 @@ use meshing::case_writer::{LengthUnit, MeshSettings};
 use meshing::layer_coverage::LayerCoverage;
 use meshing::poly_topology::{CellHighlight, PolyTopology};
 use meshing::quality_parser::QualityCheck;
-use meshing::runner::{run_mesh_sequence_with_progress, FailureCause, MeshRunOutcome, MeshStage};
+use meshing::runner::{run_mesh_sequence_with_kill, FailureCause, MeshRunOutcome, MeshStage};
 use meshing::suggested_fix::SuggestedFix;
 use meshing::yplus::{self, YPlusInputs};
 use std::path::PathBuf;
@@ -26,6 +26,8 @@ use wsl2_bridge::{Backend, OpenFoamInstallation};
 pub const VIEW_LOG_LABEL: &str = "View log";
 /// Label of the Error state's way back: starts a new mesh run with the current settings.
 pub const REMESH_LABEL: &str = "Re-mesh";
+/// Issue #101 review: the button shown while the mesher is stopping — ends it at once.
+pub const KILL_NOW_LABEL: &str = "Kill now";
 /// Issue #81: the note under the Mesh Check table when it has advisory rows.
 pub const ADVISORY_NOTE: &str = "Advisory rows (Face tets, Cell determinant, Concave cells, \
      Interpolation weight) come from checkMesh -allGeometry checks that plain checkMesh does not \
@@ -89,6 +91,9 @@ pub struct MeshWorkspace {
     /// than just abandoning its channel (TOR-02-eWkXWt8). A fresh flag per run: a quick re-mesh
     /// after Cancel can never un-cancel the previous run's still-stopping thread.
     mesh_cancelled: Arc<AtomicBool>,
+    /// Issue #101 review: "Kill now" while the mesher is stopping — the run thread ends it at
+    /// once instead of waiting out the stop timeout. A fresh flag per run.
+    mesh_kill_now: Arc<AtomicBool>,
     /// Issue #101: Cancel was clicked and the mesher has not ended yet. The screen stays in
     /// Loading ("Stopping the mesher…") until the run thread reports back, so no new run can
     /// start on top of a process that is still writing the case.
@@ -206,6 +211,7 @@ impl Default for MeshWorkspace {
             installation: None,
             pending_mesh: None,
             mesh_cancelled: Arc::new(AtomicBool::new(false)),
+            mesh_kill_now: Arc::new(AtomicBool::new(false)),
             mesh_stopping: false,
             mesh_thread: None,
             current_stage: Arc::new(Mutex::new(None)),
@@ -428,6 +434,8 @@ impl MeshWorkspace {
         self.mesh_cancelled = Arc::new(AtomicBool::new(false));
         self.current_stage = Arc::new(Mutex::new(None));
         let cancelled = Arc::clone(&self.mesh_cancelled);
+        self.mesh_kill_now = Arc::new(AtomicBool::new(false));
+        let kill_now = Arc::clone(&self.mesh_kill_now);
         let current_stage = Arc::clone(&self.current_stage);
         let case_dir = self.case_dir.clone();
         self.installation = Some(installation.clone());
@@ -436,12 +444,13 @@ impl MeshWorkspace {
         let (tx, rx) = mpsc::channel();
         self.mesh_thread = Some(std::thread::spawn(move || {
             let mut backend = make_backend();
-            let mut outcome = run_mesh_sequence_with_progress(
+            let mut outcome = run_mesh_sequence_with_kill(
                 &mut *backend,
                 &run_installation,
                 &case_dir,
                 num_cores,
                 &cancelled,
+                &kill_now,
                 &|stage| {
                     if let Ok(mut current) = current_stage.lock() {
                         *current = Some(stage);
@@ -512,6 +521,18 @@ impl MeshWorkspace {
         }
         self.mesh_cancelled.store(true, Ordering::Relaxed);
         self.mesh_stopping = true;
+    }
+    /// Issue #101 review (UX Baseline: over 10 s can be cancelled): ends the stopping mesher and
+    /// everything it started at once; the screen stays in Loading until the run thread reports.
+    pub fn kill_now(&mut self) {
+        if self.mesh_stopping {
+            self.mesh_kill_now.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether Kill now has been asked for this run.
+    pub fn kill_now_requested(&self) -> bool {
+        self.mesh_kill_now.load(Ordering::Relaxed)
     }
 
     /// Issue #101: whether Cancel was clicked and the mesher has not ended yet.
@@ -1186,6 +1207,9 @@ impl MeshWorkspace {
         if self.mesh_stopping {
             ui.label("Stopping the mesher…");
             ui.spinner();
+            if ui.button(KILL_NOW_LABEL).clicked() {
+                self.kill_now();
+            }
         } else if Self::render_loading_state(ui, elapsed) {
             self.cancel_mesh();
         }
@@ -2024,6 +2048,77 @@ pub(crate) mod tests {
         screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
         assert_eq!(ws.state, ScreenState::Empty);
         assert!(!ws.is_stopping());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review (BAS-08): while the mesher is stopping, "Kill now" is drawn; clicking
+    /// it ends a mesher that ignores Stop at once, long before the stop timeout.
+    #[test]
+    fn test_issue_101_kill_now_ends_a_stopping_mesh_run() {
+        let ctx = egui::Context::default();
+        let mut ws = workspace();
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || {
+                Box::new(
+                    StubBackend::new()
+                        .with_delay_polls(usize::MAX)
+                        .with_ignores_cancel(),
+                )
+            },
+        );
+        let started = ws.mesh_started_at.expect("run started");
+        let waiting_since = Instant::now();
+        while ws.current_stage.lock().unwrap().is_none() {
+            assert!(waiting_since.elapsed() < Duration::from_secs(5), "no stage");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let at = started + CANCEL_AFTER;
+        let (shown, _) = screen_frame(&ctx, &mut ws, vec![], at, &dir);
+        assert!(!text_list(&shown).contains(&KILL_NOW_LABEL.to_string()));
+        let pos = rect_of(&shown, "Cancel").center();
+        screen_frame(
+            &ctx,
+            &mut ws,
+            vec![egui::Event::PointerMoved(pos)],
+            at,
+            &dir,
+        );
+        screen_frame(&ctx, &mut ws, vec![pointer(pos, true)], at, &dir);
+        screen_frame(&ctx, &mut ws, vec![pointer(pos, false)], at, &dir);
+        assert!(ws.is_stopping());
+        let (stopping, _) = screen_frame(&ctx, &mut ws, vec![], at, &dir);
+        assert!(text_list(&stopping).contains(&"Stopping the mesher…".to_string()));
+        assert!(text_list(&stopping).contains(&KILL_NOW_LABEL.to_string()));
+        assert!(!ws.kill_now_requested());
+        let pos = rect_of(&stopping, KILL_NOW_LABEL).center();
+        screen_frame(
+            &ctx,
+            &mut ws,
+            vec![egui::Event::PointerMoved(pos)],
+            at,
+            &dir,
+        );
+        screen_frame(&ctx, &mut ws, vec![pointer(pos, true)], at, &dir);
+        let clicked_at = Instant::now();
+        screen_frame(&ctx, &mut ws, vec![pointer(pos, false)], at, &dir);
+        assert!(ws.kill_now_requested());
+        let handle = ws.mesh_thread.take().expect("run thread");
+        while !handle.is_finished() {
+            assert!(
+                clicked_at.elapsed() < Duration::from_secs(10),
+                "mesh run still running 10 s after Kill now"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        assert_eq!(ws.state, ScreenState::Empty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

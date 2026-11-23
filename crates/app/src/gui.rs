@@ -2546,6 +2546,9 @@ impl StokesFoamApp {
                 if action.stop_clicked {
                     self.run_monitoring.stop();
                 }
+                if action.kill_now_clicked {
+                    self.run_monitoring.kill_now();
+                }
                 if action.run_clicked {
                     self.start_solver_run();
                 }

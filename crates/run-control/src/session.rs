@@ -158,6 +158,12 @@ enum Stage {
         forced_at: Option<std::time::Instant>,
         then: AfterStop,
     },
+    /// Issue #101 review: the stopped process has ended; a worker thread removes the
+    /// half-written reconstructed time (`cleanup`) so the UI thread never walks a large case.
+    /// Still counts as stopping: nothing else may run on the case until it is done.
+    Cleaning {
+        then: AfterStop,
+    },
 }
 
 /// Issue #101: what a run does once the process it stopped has really ended.
@@ -212,9 +218,14 @@ pub struct RunSession {
     /// Issue #101: how long a stopped process gets to end after it was asked to stop, before it
     /// (and every process it started) is killed (`STOP_TIMEOUT` by default).
     pub stop_timeout: std::time::Duration,
+    /// Issue #101: how long a killed process is awaited before the run gives up confirming it
+    /// ended (`FORCE_STOP_GRACE` by default).
+    pub force_stop_grace: std::time::Duration,
     /// Issue #101: set when a stop did not go cleanly (the process had to be killed, or the case
     /// could not be made resumable) — what happened and the next action.
     pub stop_note: Option<String>,
+    /// Issue #101 review: the worker thread removing a stopped reconstruct's half-written time.
+    cleanup: Option<std::sync::mpsc::Receiver<std::io::Result<Option<ReconstructCleanup>>>>,
     /// Epic 5VCJdAl review (no silent fallback): set once the solver's `Time = …` lines turn
     /// out unreadable — no residual samples can be recorded and convergence cannot be detected.
     pub residual_notice: Option<String>,
@@ -347,6 +358,10 @@ pub enum ReconstructCleanup {
     /// The root time is a whole reconstruction of the processor copy (a by-hand
     /// `reconstructPar` after a crash, say): it was kept, and only the stale marker went.
     KeptWhole(String),
+    /// The root time exists but there is no `processor0/<time>` to compare it with (the processor
+    /// folders were removed or archived): it was kept — it could not be rebuilt if deleted — and
+    /// only the stale marker went.
+    KeptNoProcessorCopy(String),
 }
 
 /// Whether `name` is a `processor<N>` folder of a decomposed case (the uncollated layout
@@ -635,17 +650,26 @@ fn remove_marked_time(case_dir: &Path) -> std::io::Result<Option<ReconstructClea
     };
     let mut removed = Vec::new();
     let mut kept = Vec::new();
+    let mut kept_no_copy = Vec::new();
     for time in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if time.parse::<f64>().map_or(true, |v| !v.is_finite()) {
             continue;
         }
         let folder = case_dir.join(time);
         if folder.is_dir() {
-            if post_processing::reconstruct_marker::time_folder_is_complete(case_dir, time) {
-                kept.push(time.to_string());
-                continue;
+            use post_processing::reconstruct_marker::{check_time_folder, TimeCheck};
+            match check_time_folder(case_dir, time) {
+                TimeCheck::Complete => {
+                    kept.push(time.to_string());
+                    continue;
+                }
+                // Nothing to rebuild it from, and nothing says it is wrong: never deleted.
+                TimeCheck::NoProcessorCopy => {
+                    kept_no_copy.push(time.to_string());
+                    continue;
+                }
+                TimeCheck::Incomplete => std::fs::remove_dir_all(&folder)?,
             }
-            std::fs::remove_dir_all(&folder)?;
         }
         removed.push(time.to_string());
     }
@@ -653,6 +677,10 @@ fn remove_marked_time(case_dir: &Path) -> std::io::Result<Option<ReconstructClea
         Some(ReconstructCleanup::Removed(removed.join(", ")))
     } else if !kept.is_empty() {
         Some(ReconstructCleanup::KeptWhole(kept.join(", ")))
+    } else if !kept_no_copy.is_empty() {
+        Some(ReconstructCleanup::KeptNoProcessorCopy(
+            kept_no_copy.join(", "),
+        ))
     } else {
         None
     })
@@ -688,6 +716,11 @@ fn cleanup_log_line(result: std::io::Result<Option<ReconstructCleanup>>, origin:
         Ok(Some(ReconstructCleanup::KeptWhole(time))) => format!(
             "StokesFOAM: kept the reconstructed time {time}{origin}: it is a whole copy of the \
              processor results (reconstructed by hand?), so it is used as it is\n"
+        ),
+        Ok(Some(ReconstructCleanup::KeptNoProcessorCopy(time))) => format!(
+            "StokesFOAM: kept the reconstructed time {time}{origin}: there is no processor copy \
+             of it to check it against, so it could not be rebuilt if it were removed; check it \
+             before post-processing\n"
         ),
         Ok(None) => String::new(),
         Err(e) => format!(
@@ -859,7 +892,9 @@ impl RunSession {
             converged_criterion_name: None,
             final_write_timeout: FINAL_WRITE_TIMEOUT,
             stop_timeout: STOP_TIMEOUT,
+            force_stop_grace: FORCE_STOP_GRACE,
             stop_note: None,
+            cleanup: None,
             final_write_note: None,
             residual_notice: None,
             original_stop_at: None,
@@ -1065,6 +1100,7 @@ impl RunSession {
                 forced_at,
                 then,
             } => self.poll_stopping(since, forced_at, then),
+            Stage::Cleaning { then } => self.poll_cleaning(then),
         }
     }
 
@@ -1334,7 +1370,52 @@ impl RunSession {
     /// Issue #101: whether the run is waiting for a process it stopped to end. Nothing else may
     /// run on the case (Resume, Re-solve, a re-mesh) until it has.
     pub fn is_stopping(&self) -> bool {
-        self.status == RunStatus::Running && matches!(self.stage, Stage::Stopping { .. })
+        self.status == RunStatus::Running
+            && matches!(self.stage, Stage::Stopping { .. } | Stage::Cleaning { .. })
+    }
+
+    /// Issue #101 review (UX Baseline: anything over 10 s can be cancelled): whether "Kill now"
+    /// is on offer — the run is waiting for a stopped process that has not been killed yet.
+    pub fn can_kill_now(&self) -> bool {
+        self.status == RunStatus::Running
+            && matches!(
+                self.stage,
+                Stage::Stopping {
+                    forced_at: None,
+                    ..
+                }
+            )
+    }
+
+    /// Issue #101 review: "Kill now" — ends the stopping process and everything it started at
+    /// once (`Backend::force_stop`) instead of waiting out `stop_timeout`; the run then goes
+    /// through the normal wait for the process to be gone. `stop_note` says so. Does nothing
+    /// unless `can_kill_now`.
+    pub fn kill_now(&mut self) {
+        let Stage::Stopping {
+            since,
+            forced_at: None,
+            then,
+        } = self.stage
+        else {
+            return;
+        };
+        if self.status != RunStatus::Running {
+            return;
+        }
+        let _ = self.backend.force_stop();
+        self.stop_note = Some(
+            "The solver was ended with Kill now before it finished its time step; it resumes \
+             from its last complete time directory."
+                .to_string(),
+        );
+        self.log_text
+            .push_str("StokesFOAM: Kill now; ending the solver and everything it started\n");
+        self.stage = Stage::Stopping {
+            since,
+            forced_at: Some(std::time::Instant::now()),
+            then,
+        };
     }
 
     /// Issue #101: asks the current process to stop and enters the Stopping stage; a signal
@@ -1368,6 +1449,7 @@ impl RunSession {
         then: AfterStop,
     ) -> RunEvent {
         self.drain_output_into_log();
+        let mut confirmed = true;
         if self.backend.try_wait().is_none() {
             match forced_at {
                 None if since.elapsed() >= self.stop_timeout => {
@@ -1384,7 +1466,8 @@ impl RunSession {
                     };
                     return RunEvent::Progress;
                 }
-                Some(at) if at.elapsed() >= FORCE_STOP_GRACE => {
+                Some(at) if at.elapsed() >= self.force_stop_grace => {
+                    confirmed = false;
                     self.stop_note = Some(
                         "The solver could not be confirmed stopped and may still be running. \
                          Run 'wsl --shutdown' in a terminal to end it before running this case \
@@ -1396,9 +1479,59 @@ impl RunSession {
             }
         }
         self.drain_output_into_log();
+        if !self.case_dir.join(RECONSTRUCT_MARKER).exists() {
+            return self.finish_stop(then);
+        }
+        if !confirmed {
+            // Issue #101 review: the process may still be writing the half-finished time, so it
+            // is not touched; the marker stays and the next start cleans it up.
+            self.log_text.push_str(
+                "StokesFOAM: the stopped reconstruct could not be confirmed ended, so its \
+                 half-written time was left in place; the next run removes it\n",
+            );
+            return self.finish_stop(then);
+        }
         // Issue #84: a reconstruct that was stopped has ended for good now, so its half-written
-        // root time goes (a whole one is kept, issue #134).
-        self.discard_incomplete_reconstruct_into_log();
+        // root time goes (a whole one is kept, issue #134) — on a worker thread, so a large
+        // case never stalls the UI.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let case_dir = self.case_dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(discard_incomplete_reconstruct(&case_dir));
+        });
+        self.cleanup = Some(rx);
+        self.stage = Stage::Cleaning { then };
+        RunEvent::Progress
+    }
+
+    /// Issue #101 review: waits for the worker thread that removes the stopped reconstruct's
+    /// half-written time.
+    fn poll_cleaning(&mut self, then: AfterStop) -> RunEvent {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.cleanup else {
+            return self.finish_stop(then);
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.cleanup = None;
+                let line = cleanup_log_line(result, "");
+                self.log_text.push_str(&line);
+                self.finish_stop(then)
+            }
+            Err(TryRecvError::Empty) => RunEvent::NoChange,
+            Err(TryRecvError::Disconnected) => {
+                self.cleanup = None;
+                self.log_text.push_str(
+                    "StokesFOAM: the half-written reconstructed time could not be checked; the \
+                     next run removes it\n",
+                );
+                self.finish_stop(then)
+            }
+        }
+    }
+
+    /// Issue #101: the stopped process is gone (or given up on): the run ends as `then` says.
+    fn finish_stop(&mut self, then: AfterStop) -> RunEvent {
         match then {
             AfterStop::Stopped => {
                 self.status = RunStatus::Stopped;
@@ -1428,7 +1561,7 @@ impl RunSession {
             Stage::RecoveringResults => Some("Reconstructing the stopped run's last time"),
             Stage::Decomposing => Some("Decomposing the case"),
             Stage::Reconstructing => Some("Reconstructing the final time"),
-            Stage::Stopping { .. } => Some("Stopping the solver"),
+            Stage::Stopping { .. } | Stage::Cleaning { .. } => Some("Stopping the solver"),
             Stage::Solving | Stage::FinalWrite { .. } => None,
         }
     }
@@ -1703,6 +1836,119 @@ mod tests {
         assert_eq!(session.poll(), RunEvent::Stopped);
         let note = session.stop_note.clone().expect("says so");
         assert!(note.contains("did not stop within 0 s"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review (UX Baseline: over 10 s can be cancelled): while the run waits for a
+    /// stopping process, "Kill now" ends it and everything it started at once — long before
+    /// `stop_timeout` — and the run is then Stopped with a note saying so. It does nothing when
+    /// the run is not stopping, or was already killed.
+    #[test]
+    fn test_issue_101_kill_now_ends_a_stopping_process_before_the_timeout() {
+        let dir = unique_dir("kill-now");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_ignores_cancel();
+        let running = backend.running_flag();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 1).unwrap();
+        session.stop_timeout = std::time::Duration::from_secs(600);
+        session.kill_now();
+        assert!(!session.can_kill_now(), "not stopping: nothing to kill");
+        assert!(running.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(session.cancel(), Ok(()));
+        assert!(session.can_kill_now());
+        assert_eq!(session.poll(), RunEvent::NoChange, "ignoring the stop");
+        assert!(running.load(std::sync::atomic::Ordering::SeqCst));
+        session.kill_now();
+        assert!(!running.load(std::sync::atomic::Ordering::SeqCst), "killed");
+        assert!(!session.can_kill_now(), "once");
+        assert!(session.is_stopping(), "still waiting for it to be gone");
+        assert_eq!(session.poll(), RunEvent::Stopped);
+        assert!(session.stop_note.clone().unwrap().contains("Kill now"));
+        assert!(session.log_text().contains("Kill now"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: a stopped reconstruct's half-written time is removed on a worker
+    /// thread — the run stays stopping (nothing else may run) until it reports, and the case is
+    /// not touched on the polling thread.
+    #[test]
+    fn test_issue_101_cleanup_after_a_stopped_reconstruct_runs_off_the_polling_thread() {
+        let (dir, backend) = reconstruct_case("issue-101-cleanup-thread");
+        let backend = backend.with_delay_polls(3).with_exit_after_cancel_polls(1);
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        poll_to_reconstruct(&mut session);
+        session.cancel().unwrap();
+        let mut saw_cleaning = false;
+        let mut polls = 0;
+        while session.status == RunStatus::Running {
+            session.poll();
+            if session.status == RunStatus::Running
+                && matches!(session.stage, Stage::Cleaning { .. })
+            {
+                saw_cleaning = true;
+                assert!(session.is_stopping(), "still stopping while cleaning");
+                assert_eq!(session.stage_text(), Some("Stopping the solver"));
+            }
+            polls += 1;
+            assert!(polls < 2000);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(saw_cleaning, "the cleanup ran as its own stage");
+        assert_eq!(session.status, RunStatus::Stopped);
+        assert!(!dir.join("1000").exists());
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: when the stopped process cannot be confirmed gone (even Kill did not
+    /// end it), its half-written time is NOT deleted — it may still be writing it. The marker
+    /// stays for the next start to clean up, and the log and `stop_note` say so.
+    #[test]
+    fn test_issue_101_an_unconfirmed_process_keeps_its_time_and_marker_for_the_next_start() {
+        let (dir, backend) = reconstruct_case("issue-101-unconfirmed");
+        let backend = backend.with_delay_polls(3).with_survives_force_stop();
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        poll_to_reconstruct(&mut session);
+        session.stop_timeout = std::time::Duration::ZERO;
+        session.force_stop_grace = std::time::Duration::from_millis(30);
+        session.cancel().unwrap();
+        let mut polls = 0;
+        while session.status == RunStatus::Running {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            polls += 1;
+            assert!(polls < 1000);
+        }
+        assert_eq!(session.status, RunStatus::Stopped);
+        assert!(session
+            .stop_note
+            .clone()
+            .unwrap()
+            .contains("could not be confirmed stopped"));
+        assert!(dir.join("1000").is_dir(), "half-written time left in place");
+        assert!(dir.join(RECONSTRUCT_MARKER).is_file(), "marker kept");
+        assert!(session.log_text().contains("could not be confirmed ended"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #134 review: a marked root time with no `processor0/<time>` to check it against (the
+    /// processor folders were removed) is kept — it could not be rebuilt if deleted — and only
+    /// the stale marker goes; the log says so.
+    #[test]
+    fn test_issue_134_a_marked_time_without_a_processor_copy_is_kept() {
+        let dir = unique_dir("issue-134-no-copy");
+        std::fs::create_dir_all(dir.join("1000")).unwrap();
+        std::fs::write(dir.join("1000/U"), "FoamFile {}\n").unwrap();
+        std::fs::write(dir.join(RECONSTRUCT_MARKER), "1000").unwrap();
+        let session = RunSession::start(&v2406(), &dir, Box::new(StubBackend::new()), 1).unwrap();
+        assert!(dir.join("1000/U").is_file(), "kept");
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists(), "marker cleared");
+        assert!(session
+            .log_text()
+            .contains("no processor copy of it to check it against"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2039,7 +2285,8 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         while session.status == RunStatus::Running {
             session.poll();
             polls += 1;
-            assert!(polls < 20);
+            assert!(polls < 2000);
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(session.status, RunStatus::Stopped);
         assert!(!dir.join("37").exists(), "incomplete root copy removed");
@@ -2437,7 +2684,8 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         while session.status == RunStatus::Running {
             session.poll();
             polls += 1;
-            assert!(polls < 20);
+            assert!(polls < 2000);
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(session.status, RunStatus::Stopped);
         assert!(!dir.join("1000").exists(), "incomplete time removed");

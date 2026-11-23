@@ -30,6 +30,7 @@ fn stop_and_wait(
     log_text: &mut String,
     timeout: std::time::Duration,
     grace: std::time::Duration,
+    kill_now: &AtomicBool,
 ) {
     let began = std::time::Instant::now();
     let mut killed_at = None;
@@ -46,6 +47,12 @@ fn stop_and_wait(
             break;
         }
         match killed_at {
+            // UX Baseline (anything over 10 s can be cancelled): "Kill now" on S-02.
+            None if kill_now.load(Ordering::Relaxed) => {
+                let _ = backend.force_stop();
+                killed_at = Some(std::time::Instant::now());
+                log_text.push_str("StokesFOAM: Kill now; the mesher was ended at once\n");
+            }
             None if began.elapsed() >= timeout => {
                 let _ = backend.force_stop();
                 killed_at = Some(std::time::Instant::now());
@@ -332,6 +339,30 @@ pub fn run_mesh_sequence_with_progress(
     cancelled: &AtomicBool,
     on_stage: &dyn Fn(MeshStage),
 ) -> MeshRunOutcome {
+    run_mesh_sequence_with_kill(
+        backend,
+        installation,
+        case_dir,
+        num_cores,
+        cancelled,
+        &AtomicBool::new(false),
+        on_stage,
+    )
+}
+
+/// `run_mesh_sequence_with_progress` plus a `kill_now` flag (issue #101 review, UX Baseline: an
+/// operation over 10 s can be cancelled): once `cancelled` is set the mesher is asked to stop and
+/// waited for, which can take up to `STOP_TIMEOUT`; setting `kill_now` meanwhile ends it and
+/// everything it started at once (`Backend::force_stop`).
+pub fn run_mesh_sequence_with_kill(
+    backend: &mut (impl Backend + ?Sized),
+    installation: &OpenFoamInstallation,
+    case_dir: &Path,
+    num_cores: u32,
+    cancelled: &AtomicBool,
+    kill_now: &AtomicBool,
+    on_stage: &dyn Fn(MeshStage),
+) -> MeshRunOutcome {
     run_sequence(
         backend,
         installation,
@@ -339,6 +370,7 @@ pub fn run_mesh_sequence_with_progress(
         num_cores,
         false,
         cancelled,
+        kill_now,
         on_stage,
     )
 }
@@ -353,9 +385,19 @@ pub fn run_block_mesh_sequence(
     case_dir: &Path,
     cancelled: &AtomicBool,
 ) -> MeshRunOutcome {
-    run_sequence(backend, installation, case_dir, 1, true, cancelled, &|_| {})
+    run_sequence(
+        backend,
+        installation,
+        case_dir,
+        1,
+        true,
+        cancelled,
+        &AtomicBool::new(false),
+        &|_| {},
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sequence(
     backend: &mut (impl Backend + ?Sized),
     installation: &OpenFoamInstallation,
@@ -363,6 +405,7 @@ fn run_sequence(
     num_cores: u32,
     block_mesh_only: bool,
     cancelled: &AtomicBool,
+    kill_now: &AtomicBool,
     on_stage: &dyn Fn(MeshStage),
 ) -> MeshRunOutcome {
     let distribution = installation.distribution.as_str();
@@ -520,7 +563,13 @@ fn run_sequence(
 
         let exit_code = loop {
             if cancelled.load(Ordering::Relaxed) {
-                stop_and_wait(backend, &mut log_text, STOP_TIMEOUT, FORCE_STOP_GRACE);
+                stop_and_wait(
+                    backend,
+                    &mut log_text,
+                    STOP_TIMEOUT,
+                    FORCE_STOP_GRACE,
+                    kill_now,
+                );
                 let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
                     &log_text,
                     MeshStage::SnappyHexMesh,
@@ -903,8 +952,34 @@ mod tests {
             &mut log,
             std::time::Duration::ZERO,
             std::time::Duration::from_secs(5),
+            &AtomicBool::new(false),
         );
         assert!(log.contains("did not stop within 0 s"), "{log}");
+        assert!(backend.try_wait().is_some());
+    }
+
+    /// UX Baseline: "Kill now" cuts a stop short — a mesher that ignores SIGTERM is ended at once
+    /// (here the 30 s timeout would still be far off), the log says so, and the call returns only
+    /// once it has ended.
+    #[test]
+    fn test_kill_now_ends_a_stopping_mesher_before_the_timeout() {
+        let mut backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        backend
+            .start("Ubuntu", "snappyHexMesh", &[])
+            .expect("starts");
+        let mut log = String::new();
+        let kill_now = AtomicBool::new(true);
+        stop_and_wait(
+            &mut backend,
+            &mut log,
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(5),
+            &kill_now,
+        );
+        assert!(log.contains("Kill now"), "{log}");
+        assert!(!log.contains("did not stop within"), "{log}");
         assert!(backend.try_wait().is_some());
     }
 

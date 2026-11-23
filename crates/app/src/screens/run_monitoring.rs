@@ -32,6 +32,10 @@ pub const FORCE_COEFFS_EMPTY_TEXT: &str =
     "No force-coefficient data yet — Cl, Cd and Cm are plotted as the solver writes them.";
 /// TOR-04-J9U9MFT: the button that stops a running solver.
 pub const STOP_BUTTON: &str = "Stop";
+/// Issue #101 review (UX Baseline "Progress feedback": over 10 s can be cancelled): offered
+/// while the run is stopping and the solver has not been killed yet — ends it at once instead of
+/// waiting out the stop timeout.
+pub const KILL_NOW_BUTTON: &str = "Kill now";
 /// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
 pub const RESUME_BUTTON: &str = "Resume";
 
@@ -56,6 +60,8 @@ pub enum RunMonitoringEvent {
 #[derive(Clone, Debug, Default)]
 pub struct PopulatedAction {
     pub stop_clicked: bool,
+    /// Issue #101 review: "Kill now" while the run is stopping.
+    pub kill_now_clicked: bool,
     /// TOR-04-J9U9MFT: Resume (after Stop) or Run (after a finished run) — start the solver
     /// again from the case's latest time directory.
     pub run_clicked: bool,
@@ -485,6 +491,19 @@ impl RunMonitoring {
         self.state = ScreenState::Populated;
     }
 
+    /// Issue #101 review: whether "Kill now" is on offer (the run is stopping, not yet killed).
+    pub fn can_kill_now(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.can_kill_now())
+    }
+
+    /// Issue #101 review: "Kill now" — ends the stopping solver and everything it started at
+    /// once; the screen keeps showing "Stopping the solver…" until the process is really gone.
+    pub fn kill_now(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.kill_now();
+        }
+    }
+
     /// Issue #101: whether a stopped run is still waiting for its solver to end.
     pub fn is_stopping(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.is_stopping())
@@ -684,6 +703,10 @@ impl RunMonitoring {
                     .clicked()
                 {
                     action.stop_clicked = true;
+                }
+                // Issue #101 review: a stop can take up to 40 s; it can be cut short.
+                if self.can_kill_now() && ui.button(KILL_NOW_BUTTON).clicked() {
+                    action.kill_now_clicked = true;
                 }
             }
             Some(RunStatus::Stopped) => {
@@ -1182,6 +1205,70 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let reloaded = RunHistory::load(&history_path).unwrap();
         assert_eq!(reloaded.records.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review (BAS-08): while the solver is stopping, "Kill now" is on offer; using
+    /// it ends the solver at once (without waiting for the stop timeout) and the screen goes
+    /// Stopped. It is not on offer before Stop, or after it has been used.
+    #[test]
+    fn test_issue_101_kill_now_is_offered_while_stopping_and_ends_the_solver() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("kill-now");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert!(!screen.can_kill_now(), "not before Stop");
+        screen.stop();
+        assert!(screen.can_kill_now());
+        // The control is drawn while it is on offer.
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    screen.render_populated_state(ui);
+                });
+            });
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(
+            texts.iter().any(|t| t == KILL_NOW_BUTTON),
+            "drawn while stopping"
+        );
+        screen.poll();
+        assert!(
+            screen.is_stopping(),
+            "a solver that ignores Stop is still running"
+        );
+        screen.kill_now();
+        assert!(!screen.can_kill_now(), "offered once");
+        let mut polls = 0;
+        while screen.run_status() == Some(RunStatus::Running) {
+            screen.poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            polls += 1;
+            assert!(polls < 2000, "Kill now did not end the run");
+        }
+        assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
