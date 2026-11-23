@@ -411,6 +411,8 @@ struct StokesFoamApp {
     viewport: MeshViewport,
     post_viewport: MeshViewport,
     show_about: bool,
+    /// The About dialog has had its first frame (it takes focus once, when it opens).
+    about_focused: bool,
     /// TOR-08-DCa18VD: the real undo/redo stack — every state-changing action pushes a
     /// `ProjectState` snapshot.
     undo: project_store::undo::UndoStack<ProjectState>,
@@ -694,6 +696,7 @@ impl StokesFoamApp {
             viewport: MeshViewport::new(),
             post_viewport: MeshViewport::new(),
             show_about: false,
+            about_focused: false,
             undo: project_store::undo::UndoStack::new(),
             last_snapshot,
             last_fingerprint: 0,
@@ -1891,16 +1894,35 @@ impl StokesFoamApp {
         }
 
         if self.show_about {
+            // UX Baseline "Keyboard & focus": Escape closes the dialog (taken here, so a dialog
+            // drawn after it does not close with it), and focus starts on its one button.
+            let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            let first_frame = !self.about_focused;
             egui::Window::new("About StokesFOAM")
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    ui.set_max_width(ABOUT_DIALOG_WIDTH);
                     ui.label(about_dialog_version_text());
                     ui.label(format!("Theme: {}", self.general.saved.theme.label()));
-                    if ui.button("Close").clicked() {
+                    // INT-20 / TOR-01-RtqU4xu: the OpenFOAM licence notice.
+                    for line in ABOUT_OPENFOAM_NOTICE {
+                        ui.add(egui::Label::new(line).wrap());
+                    }
+                    let close = ui.button("Close");
+                    if first_frame {
+                        close.request_focus();
+                    }
+                    if close.clicked() {
                         self.show_about = false;
                     }
                 });
+            self.about_focused = true;
+            if escape {
+                self.show_about = false;
+            }
+        } else {
+            self.about_focused = false;
         }
 
         // TOR-04-WPrADCJ: an "Open Settings" action on any banner this frame opens S-07, with
@@ -2002,6 +2024,20 @@ fn resolve_run_log(
 fn about_dialog_version_text() -> String {
     format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION"))
 }
+
+/// The width the About dialog's text wraps at — inside the 1024 x 768 minimum window.
+const ABOUT_DIALOG_WIDTH: f32 = 440.0;
+
+/// INT-20 / TOR-01-RtqU4xu: what the About dialog says about OpenFOAM — its licence, that it
+/// runs as a separate program, and that StokesFOAM is not endorsed (CLAUDE.md "Important
+/// Reminders").
+const ABOUT_OPENFOAM_NOTICE: [&str; 3] = [
+    "StokesFOAM runs OpenFOAM, which is licensed under the GNU General Public License, version 3 \
+     (GPL-3.0).",
+    "OpenFOAM runs as a separate program that StokesFOAM starts; it is not linked into \
+     StokesFOAM.",
+    "StokesFOAM is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation.",
+];
 
 /// TOR-01-x9cOO3y: the single page heading shown in the central panel for a given workflow-bar
 /// tab — the window title (below) contains this same text, and exactly one `ui.heading` call
