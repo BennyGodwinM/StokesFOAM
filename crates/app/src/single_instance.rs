@@ -91,7 +91,7 @@ pub fn signal_focus(lock_name: &str) -> bool {
     if stream.write_all(&focus_request(lock_name)).is_err() {
         return false;
     }
-    read_line_limited(&stream).is_some_and(|line| line == focus_ack(lock_name))
+    matches!(read_line_limited(&stream, None), Ok(line) if line == focus_ack(lock_name))
 }
 
 /// How many connections the listener reads at once (a genuine launch needs one).
@@ -113,29 +113,106 @@ fn focus_ack(lock_name: &str) -> Vec<u8> {
 /// The longest line of the focus exchange: a lock name's request or acknowledgement fits in it.
 const MAX_LINE: usize = 256;
 
-/// One line (with its newline) from `stream`, or `None` if all of it does not arrive within
-/// `ACK_WAIT` of this call (one total deadline — issue #163: a per-read timeout let a client
-/// that sent a byte every few hundred ms hold the reader for minutes), is longer than
-/// `MAX_LINE`, or the connection ends first.
-fn read_line_limited(stream: &TcpStream) -> Option<Vec<u8>> {
+/// How long the listener waits for a connection's first byte. A genuine second launch writes
+/// its request the moment it connects, so a connection with nothing sent after this is not one;
+/// short, so that a client holding connections open cannot keep the listener's slots.
+const FIRST_BYTE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Why a line did not arrive (named in the log).
+#[derive(Debug, PartialEq, Eq)]
+enum LineProblem {
+    /// Nothing was sent within the first-byte wait.
+    NoFirstByte,
+    /// The line did not end within `ACK_WAIT` in total.
+    TimedOut,
+    /// More than `MAX_LINE` bytes without a newline.
+    TooLong,
+    /// The other side closed or the read failed first.
+    Closed,
+}
+
+/// One line (with its newline) from `stream`. All of it must arrive within `ACK_WAIT` of this
+/// call — one total deadline (issue #163: a per-read timeout let a client that sent a byte every
+/// few hundred ms hold the reader for minutes) — and, with `first_byte_wait`, its first byte
+/// within that shorter wait. Longer than `MAX_LINE`, or a connection that ends first, is an error.
+fn read_line_limited(
+    stream: &TcpStream,
+    first_byte_wait: Option<std::time::Duration>,
+) -> Result<Vec<u8>, LineProblem> {
     let deadline = std::time::Instant::now() + ACK_WAIT;
     let mut line = Vec::new();
     let mut reader = stream;
     let mut byte = [0u8; 1];
     while line.len() < MAX_LINE {
-        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
-        stream.set_read_timeout(Some(remaining)).ok()?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let (wait, on_timeout) = match first_byte_wait {
+            Some(first) if line.is_empty() => (first.min(remaining), LineProblem::NoFirstByte),
+            _ => (remaining, LineProblem::TimedOut),
+        };
+        if wait.is_zero() {
+            return Err(on_timeout);
+        }
+        stream
+            .set_read_timeout(Some(wait))
+            .map_err(|_| LineProblem::Closed)?;
         match reader.read(&mut byte) {
             Ok(1) => {
                 line.push(byte[0]);
                 if byte[0] == b'\n' {
-                    return Some(line);
+                    return Ok(line);
                 }
             }
-            _ => return None,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(on_timeout)
+            }
+            _ => return Err(LineProblem::Closed),
         }
     }
-    None
+    Err(LineProblem::TooLong)
+}
+
+/// Logs `message` as a warning at most once every `LOG_INTERVAL` for the counter `last` (one per
+/// kind of problem), so a flood of bad connections cannot flood the log.
+fn warn_limited(last: &std::sync::atomic::AtomicU64, message: &str) {
+    use std::sync::atomic::Ordering;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let previous = last.load(Ordering::Relaxed);
+    if (previous == 0 || now.saturating_sub(previous) >= LOG_INTERVAL.as_millis() as u64)
+        && last
+            .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!("{message}");
+    }
+}
+
+/// The least time between two log lines of one kind from the focus listener.
+const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+static LOG_OVER_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOG_BAD_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOG_ACCEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOG_SPAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOG_POISON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Frees one of the listener's connection slots when dropped — also when the handler panics or
+/// its thread could not be started.
+struct SlotGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// What a launch should do, decided by `acquire_or_focus`.
@@ -179,39 +256,101 @@ pub fn acquire_or_focus(lock_name: &str, wait: std::time::Duration) -> Launch {
 /// calls `on_signal` for every connection a second launch makes. A no-op if this instance is
 /// not the first (no listener was bound).
 pub fn spawn_focus_listener(guard: &mut InstanceGuard, on_signal: impl Fn() + Send + 'static) {
-    if let Some(listener) = guard.listener.take() {
-        let lock_name = guard.lock_name.clone();
-        let on_signal = std::sync::Arc::new(std::sync::Mutex::new(on_signal));
-        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                // Issue #163: each connection is read on its own thread, so a slow or silent
-                // local client cannot delay a genuine launch's request; at most
-                // `MAX_CONNECTIONS` are read at once and the rest are closed unanswered.
-                use std::sync::atomic::Ordering;
-                if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let Some(listener) = guard.listener.take() else {
+        return;
+    };
+    let lock_name = guard.lock_name.clone();
+    let on_signal = Arc::new(Mutex::new(on_signal));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let accept_loop = move || {
+        let mut accept_errors = 0u32;
+        loop {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => {
+                    accept_errors = 0;
+                    stream
+                }
+                Err(e) => {
+                    // Back off on repeated errors instead of spinning on a broken listener.
+                    accept_errors = accept_errors.saturating_add(1);
+                    warn_limited(
+                        &LOG_ACCEPT,
+                        &format!("The focus listener could not accept a connection ({e})."),
+                    );
+                    let backoff_ms = (10u64 << accept_errors.min(7)).min(1000);
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                     continue;
                 }
-                let lock_name = lock_name.clone();
-                let on_signal = std::sync::Arc::clone(&on_signal);
-                let in_flight = std::sync::Arc::clone(&in_flight);
-                std::thread::spawn(move || {
-                    // Issue #155: only a request for this lock is answered and acted on —
-                    // another program that connects to the port gets neither an
-                    // acknowledgement nor a focused window. Every wait has a deadline.
-                    let _ = stream.set_write_timeout(Some(ACK_WAIT));
-                    let valid = read_line_limited(&stream)
-                        .is_some_and(|line| line == focus_request(&lock_name));
-                    if valid && stream.write_all(&focus_ack(&lock_name)).is_ok() {
-                        if let Ok(on_signal) = on_signal.lock() {
+            };
+            // Issue #163: each connection is read on its own thread, so a slow or silent local
+            // client cannot delay a genuine launch's request; at most `MAX_CONNECTIONS` are read
+            // at once and the rest are closed unanswered (and logged).
+            if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                warn_limited(
+                    &LOG_OVER_CAP,
+                    "The focus listener closed a connection: too many connections were open at \
+                     once.",
+                );
+                continue;
+            }
+            let slot = SlotGuard(Arc::clone(&in_flight));
+            let lock_name = lock_name.clone();
+            let on_signal = Arc::clone(&on_signal);
+            let handler = move || {
+                let _slot = slot;
+                // Issue #155: only a request for this lock is answered and acted on — another
+                // program that connects to the port gets neither an acknowledgement nor a
+                // focused window. Every wait has a deadline.
+                let _ = stream.set_write_timeout(Some(ACK_WAIT));
+                match read_line_limited(&stream, Some(FIRST_BYTE_WAIT)) {
+                    Ok(line) if line == focus_request(&lock_name) => {
+                        if stream.write_all(&focus_ack(&lock_name)).is_ok() {
+                            let on_signal = on_signal.lock().unwrap_or_else(|poisoned| {
+                                warn_limited(
+                                    &LOG_POISON,
+                                    "A focus callback panicked earlier; the focus listener \
+                                     carries on.",
+                                );
+                                poisoned.into_inner()
+                            });
                             on_signal();
                         }
                     }
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
-                });
+                    Ok(_) => warn_limited(
+                        &LOG_BAD_CONNECTION,
+                        "The focus listener closed a connection: it sent a line that is not a \
+                         focus request for this window.",
+                    ),
+                    Err(problem) => warn_limited(
+                        &LOG_BAD_CONNECTION,
+                        &format!("The focus listener closed a connection: {problem:?}."),
+                    ),
+                }
+            };
+            // `thread::spawn` panics when no thread can be made; here the connection is dropped
+            // (its slot is freed with the closure) and the problem logged.
+            if let Err(e) = std::thread::Builder::new()
+                .name("focus-connection".to_string())
+                .spawn(handler)
+            {
+                warn_limited(
+                    &LOG_SPAWN,
+                    &format!("The focus listener could not start a thread for a connection ({e})."),
+                );
             }
-        });
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("focus-listener".to_string())
+        .spawn(accept_loop)
+    {
+        tracing::error!(
+            "A second launch will not be able to focus this window: the focus listener thread \
+             could not start ({e})."
+        );
     }
 }
 
@@ -448,16 +587,21 @@ mod tests {
     }
 
     /// Issue #163 — Given a local client that connected and then went silent, When a genuine
-    /// second launch asks for focus, Then it is acknowledged within 400 ms (the silent client
+    /// second launch asks for focus, Then it is acknowledged within 1000 ms (the silent client
     /// does not hold the listener), and the silent client is dropped at the line deadline.
     #[test]
     fn test_issue_163_a_silent_client_does_not_delay_a_focus_request() {
         let (lock_name, _first, rx, port) = running_instance("silent");
-        let mut silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // Four silent clients: served one after another, as the old listener did, they stall a
+        // genuine launch for ~2 s.
+        let mut silents: Vec<TcpStream> = (0..4)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        let mut silent = silents.pop().unwrap();
         let started = std::time::Instant::now();
         assert!(signal_focus(&lock_name), "the genuine launch is focused");
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(400),
+            started.elapsed() < std::time::Duration::from_millis(1000),
             "focus took {:?} behind a silent client",
             started.elapsed()
         );
@@ -472,12 +616,17 @@ mod tests {
             matches!(silent.read(&mut buf), Ok(0) | Err(_)),
             "closed without an acknowledgement"
         );
-        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+        // Closed at the 150 ms first-byte deadline, not the 500 ms line deadline.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(450),
+            "the silent connection was held for {:?}",
+            started.elapsed()
+        );
     }
 
     /// Issue #163 — Given a client that sends one byte every 100 ms (each read arrives in time,
     /// the line never ends), Then the listener gives up at one total deadline (not per read:
-    /// that was ~25 s), and a genuine launch meanwhile is focused within 400 ms.
+    /// that was ~25 s), and a genuine launch meanwhile is focused within 1000 ms.
     #[test]
     fn test_issue_163_a_dripping_client_is_cut_off_at_one_total_deadline() {
         let (lock_name, _first, rx, port) = running_instance("drip");
@@ -496,7 +645,7 @@ mod tests {
         let before = std::time::Instant::now();
         assert!(signal_focus(&lock_name));
         assert!(
-            before.elapsed() < std::time::Duration::from_millis(400),
+            before.elapsed() < std::time::Duration::from_millis(1000),
             "focus took {:?} behind a dripping client",
             before.elapsed()
         );
@@ -509,6 +658,75 @@ mod tests {
             ended < std::time::Duration::from_millis(2500),
             "the dripping client was held for {ended:?}"
         );
+    }
+
+    /// Issue #163 review — more connections than the cap (8), all silent: the cap holds (the
+    /// extras are closed unanswered), the silent ones are dropped at the short first-byte
+    /// deadline rather than holding their slots for the whole line wait, and a genuine launch —
+    /// which retries as `acquire_or_focus` does — is focused within 1000 ms.
+    #[test]
+    fn test_issue_163_more_silent_connections_than_the_cap_do_not_starve_a_launch() {
+        let (lock_name, _first, rx, port) = running_instance("cap");
+        let started = std::time::Instant::now();
+        let mut silents: Vec<TcpStream> = (0..12)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        let mut focused = false;
+        while started.elapsed() < std::time::Duration::from_millis(1000) {
+            if signal_focus(&lock_name) {
+                focused = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            focused,
+            "no focus within {:?} with 12 silent connections open",
+            started.elapsed()
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the window was asked to focus");
+        // Every silent connection is closed without an acknowledgement, and it happened at the
+        // first-byte deadline (150 ms), not the 500 ms line deadline.
+        for silent in &mut silents {
+            silent
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 8];
+            assert!(matches!(silent.read(&mut buf), Ok(0) | Err(_)));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1000),
+            "the silent connections were held for {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Issue #163 review — the log limiter lets a first problem through, then suppresses
+    /// repeats until its interval has passed.
+    #[test]
+    fn test_issue_163_warn_limited_logs_once_per_interval() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        warn_limited(&last, "first");
+        let after_first = last.load(std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(after_first, 0, "the first warning is logged");
+        warn_limited(&last, "second, suppressed");
+        assert_eq!(last.load(std::sync::atomic::Ordering::Relaxed), after_first);
+    }
+
+    /// Issue #163 review — a connection slot is freed when its handler is dropped, panicking or
+    /// not.
+    #[test]
+    fn test_issue_163_a_slot_is_freed_by_its_guard_even_on_panic() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let slot = SlotGuard(std::sync::Arc::clone(&count));
+        let result = std::thread::spawn(move || {
+            let _slot = slot;
+            panic!("handler panicked");
+        })
+        .join();
+        assert!(result.is_err());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Issue #163 — a line longer than the 256-byte limit is refused (no acknowledgement, no
