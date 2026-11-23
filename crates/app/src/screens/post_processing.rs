@@ -323,6 +323,18 @@ pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
             "Could not read the mesh: constant/polyMesh is damaged or inconsistent.",
             "Re-run the mesher for this case, then retry.",
         ),
+        CaseLoadError::Compressed => (
+            "Could not read the case: its mesh or result files are compressed (.gz), which \
+             StokesFOAM does not read.",
+            "Set writeCompression off in system/controlDict and run the case again, or \
+             uncompress the files with gunzip, then retry.",
+        ),
+        CaseLoadError::UnsupportedLayout => (
+            "Could not read the case: it holds a binary file layout StokesFOAM does not read \
+             (binary faces that are not a faceCompactList, or a field that is not a scalar or \
+             vector list).",
+            "Set writeFormat ascii in system/controlDict and run the case again, then retry.",
+        ),
         CaseLoadError::Cancelled => (
             "Loading the result fields was cancelled.",
             "Click Retry to load them again.",
