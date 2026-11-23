@@ -744,6 +744,15 @@ pub(crate) mod tests {
     }
 
     fn write_case(case_dir: &Path) {
+        write_case_with_back(case_dir, "patch");
+    }
+
+    /// `write_case` with a `frontAndBack` patch of type `back_type` (`empty` makes the case 2D).
+    /// The mesh is complete before the run is recorded, as in a real case: a mesh file written
+    /// after the run's `started_at` (to the second) is a re-mesh, and the study refuses to bind
+    /// to that run (issue #40) — rewriting `constant/polyMesh/boundary` after this helper made
+    /// `test_issue_41_2d_case_starts_a_d2_study` fail whenever the clock crossed a second.
+    fn write_case_with_back(case_dir: &Path, back_type: &str) {
         std::fs::create_dir_all(case_dir.join("system")).unwrap();
         std::fs::create_dir_all(case_dir.join("constant/polyMesh")).unwrap();
         std::fs::write(
@@ -755,7 +764,7 @@ pub(crate) mod tests {
         // startFrom so the run can be resumed.
         std::fs::write(case_dir.join("system/controlDict"), "endTime 1000;\n").unwrap();
         std::fs::write(case_dir.join("constant/polyMesh/owner"), "2\n(\n0\n1\n)\n").unwrap();
-        write_boundary(case_dir, "patch");
+        write_boundary(case_dir, back_type);
         record_run(case_dir, "run-1", RunStatusRecord::Converged);
     }
 
@@ -790,8 +799,7 @@ pub(crate) mod tests {
         for (back, blocks, want) in [("empty", "(20 20 1)", 2), ("patch", "(20 20 20)", 3)] {
             let root = unique_dir(&format!("issue-41-{back}"));
             let base = root.join("case");
-            write_case(&base);
-            write_boundary(&base, back);
+            write_case_with_back(&base, back);
             std::fs::write(
                 base.join("system/blockMeshDict"),
                 format!(
