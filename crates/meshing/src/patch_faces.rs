@@ -89,8 +89,7 @@ pub fn parse_boundary(text: &str) -> Result<Vec<BoundaryPatch>, String> {
 /// Reads `<case_dir>/constant/polyMesh/boundary`.
 pub fn read_boundary(case_dir: &Path) -> Result<Vec<BoundaryPatch>, String> {
     let path = case_dir.join("constant/polyMesh/boundary");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {} ({e})", path.display()))?;
+    let text = crate::foam_files::read_case_text(&path)?;
     parse_boundary(&text)
 }
 
@@ -174,12 +173,8 @@ pub fn named_patches_in_case(case_dir: &Path) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     let path = case_dir.join("constant/triSurface/geometry.stl");
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "could not read {} ({e}), which every case the app writes has",
-            path.display()
-        )
-    })?;
+    let text = crate::foam_files::read_case_text(&path)
+        .map_err(|e| format!("{e} Every case StokesFOAM writes has this file."))?;
     let mut names = Vec::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();

@@ -30,14 +30,18 @@ pub struct LoadedCase {
     pub forces: crate::forces_reader::ForceBreakdownState,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaseLoadError {
-    /// Issue #153: the case's mesh or result files are compressed (`.gz`), which StokesFOAM does
-    /// not read.
-    Compressed,
-    /// Issue #153: a file layout StokesFOAM does not read (a binary field type it does not know,
-    /// or binary faces that are not a faceCompactList).
-    UnsupportedLayout,
+    /// Issue #153: a mesh or result file exists only as a compressed `.gz` copy, which StokesFOAM
+    /// does not read. Carries the file, relative to the case (`constant/polyMesh/points`).
+    Compressed(String),
+    /// Issue #153: a layout StokesFOAM does not read (a binary field type it does not know, or
+    /// binary faces that are not a faceCompactList). Carries the file, relative to the case.
+    UnsupportedLayout(String),
+    /// Issue #151: a mesh or result file with no `FoamFile` header, not text where it should be,
+    /// or holding an impossible value: damaged, or not an OpenFOAM file. Carries the file,
+    /// relative to the case, and the cause.
+    Damaged { file: String, detail: String },
     /// No time directory past `0` exists (and no decomposed results either).
     NoResults,
     /// Results exist only inside `processor*` directories — a decomposed parallel run that
@@ -45,13 +49,40 @@ pub enum CaseLoadError {
     DecomposedOnly,
     /// `constant/polyMesh` is absent.
     MeshMissing,
-    /// `constant/polyMesh` exists but is damaged or inconsistent.
-    MeshUnreadable,
-    /// TOR-05-NdYX1ws: the final time directory is missing `U`/`p`, or a field file is
-    /// truncated, mistyped, or shorter than the mesh — it is still being written.
-    Incomplete,
+    /// TOR-05-NdYX1ws, issue #151: a mesh or result file that is still being written, ends
+    /// early, or is missing from the final time directory (the typed `Incomplete` kind): the
+    /// file relative to the case, and why. Waiting for the run to finish fixes it.
+    IncompleteFile { file: String, detail: String },
+    /// Issue #151 review: a result file that reads fine but does not match the mesh (a value
+    /// count that is not the cell count, a field of the wrong type). Waiting does not fix it.
+    Mismatched { file: String, detail: String },
+    /// Issue #151: a mesh or result file that could not be opened or read (a permission error, a
+    /// file in use): the file relative to the case, and the cause.
+    Unreadable { file: String, detail: String },
     /// The user cancelled the load.
     Cancelled,
+}
+
+/// Issue #151: the case-load error a file problem maps to, by its typed kind, never by message
+/// text. An error that carries no file (the parsers' own untyped `Incomplete`) is named for
+/// `fallback_file`, what was being read — no case-load error is ever without a file name.
+fn file_problem(error: &PostProcessingError, fallback_file: &str) -> CaseLoadError {
+    use crate::foam_files::FileErrorKind;
+    let PostProcessingError::File(e) = error else {
+        return CaseLoadError::IncompleteFile {
+            file: fallback_file.to_string(),
+            detail: "it ends early or holds a value that cannot be read".into(),
+        };
+    };
+    let (file, detail) = (e.file.clone(), e.detail.clone());
+    match e.kind {
+        FileErrorKind::Compressed => CaseLoadError::Compressed(file),
+        FileErrorKind::Unsupported => CaseLoadError::UnsupportedLayout(file),
+        FileErrorKind::Damaged => CaseLoadError::Damaged { file, detail },
+        FileErrorKind::Incomplete => CaseLoadError::IncompleteFile { file, detail },
+        FileErrorKind::Mismatched => CaseLoadError::Mismatched { file, detail },
+        FileErrorKind::Unreadable => CaseLoadError::Unreadable { file, detail },
+    }
 }
 
 /// Issue #153: a `.gz` copy of a mesh or result file with no plain one is a named refusal, not a
@@ -67,17 +98,8 @@ fn compressed_case_files(mesh_dir: &Path, time_dir: &Path) -> Option<CaseLoadErr
     ];
     names
         .iter()
-        .any(|(dir, name)| crate::foam_files::compressed_sibling(&dir.join(name)).is_some())
-        .then_some(CaseLoadError::Compressed)
-}
-
-/// The refusal a named unsupported-file message maps to.
-fn unsupported(message: &str) -> CaseLoadError {
-    if message.contains("compressed (.gz)") {
-        CaseLoadError::Compressed
-    } else {
-        CaseLoadError::UnsupportedLayout
-    }
+        .find_map(|(dir, name)| crate::foam_files::compressed_sibling(&dir.join(name)))
+        .map(|e| CaseLoadError::Compressed(e.file))
 }
 
 fn has_processor_dirs(case_dir: &Path) -> bool {
@@ -155,19 +177,16 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
             CaseLoadError::MeshMissing
         });
     }
-    let poly_mesh = poly_mesh::load_poly_mesh(case_dir).map_err(|e| match e {
-        PostProcessingError::Unsupported(message) => unsupported(&message),
-        _ => CaseLoadError::MeshUnreadable,
-    })?;
+    let poly_mesh =
+        poly_mesh::load_poly_mesh(case_dir).map_err(|e| file_problem(&e, "constant/polyMesh"))?;
 
     check(cancel)?;
-    let fields = field_reader::read_result_fields(&time_dir).map_err(|e| match e {
-        PostProcessingError::Unsupported(message) => unsupported(&message),
-        _ => CaseLoadError::Incomplete,
-    })?;
+    let time_label = format!("the {time_name} time directory");
+    let fields =
+        field_reader::read_result_fields(&time_dir).map_err(|e| file_problem(&e, &time_label))?;
     fields
-        .validate_against_cell_count(poly_mesh.cell_centers.len())
-        .map_err(|_| CaseLoadError::Incomplete)?;
+        .validate_against_cell_count(poly_mesh.cell_centers.len(), &time_dir)
+        .map_err(|e| file_problem(&e, &time_label))?;
 
     check(cancel)?;
     let nu = crate::derived_fields::read_case_kinematic_viscosity(case_dir);
@@ -251,6 +270,41 @@ mod tests {
         load_case(case_dir, &AtomicBool::new(false))
     }
 
+    /// Issue #151 review: a result file that disagrees with the mesh is the permanent
+    /// `Mismatched` error naming the file (not "incomplete, wait"), and a parser error that
+    /// carries no file is named for what was being read, never for a made-up file.
+    #[test]
+    fn test_issue_151_a_field_that_does_not_match_the_mesh_is_mismatched_not_incomplete() {
+        let case_dir = unique_dir("mismatch");
+        write_one_cell_mesh(&case_dir, "(0 0 0)");
+        write_fields(&case_dir.join("1000"));
+        // The mesh has 1 cell; `p` lists 3 values.
+        std::fs::write(
+            case_dir.join("1000").join("p"),
+            format!("{FOAM_HEADER}internalField nonuniform List<scalar>\n3\n(\n1\n2\n3\n)\n;\n"),
+        )
+        .unwrap();
+        match load(&case_dir) {
+            Err(CaseLoadError::Mismatched { file, detail }) => {
+                assert_eq!(file, "1000/p");
+                assert!(
+                    detail.contains("3 values but the mesh has 1 cells"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected Mismatched, got {:?}", other.err()),
+        }
+        let bare = file_problem(&PostProcessingError::Incomplete, "the 1000 time directory");
+        assert_eq!(
+            bare,
+            CaseLoadError::IncompleteFile {
+                file: "the 1000 time directory".into(),
+                detail: "it ends early or holds a value that cannot be read".into()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
     /// Issue #153: a case whose mesh files (or result fields) exist only as `.gz` is the named
     /// `Compressed` refusal, not "mesh missing" or "incomplete"; a binary field of a type this
     /// reader does not know is the named `UnsupportedLayout`; a case with plain files is read.
@@ -264,13 +318,21 @@ mod tests {
         // The mesh's `faces` replaced by a compressed copy only.
         let faces = case_dir.join("constant/polyMesh/faces");
         std::fs::rename(&faces, case_dir.join("constant/polyMesh/faces.gz")).unwrap();
-        assert_eq!(load(&case_dir), Err(CaseLoadError::Compressed));
+        assert_eq!(
+            load(&case_dir),
+            Err(CaseLoadError::Compressed(
+                "constant/polyMesh/faces".to_string()
+            ))
+        );
         std::fs::rename(case_dir.join("constant/polyMesh/faces.gz"), &faces).unwrap();
 
         // A result field replaced by a compressed copy only.
         let p = case_dir.join("1000/p");
         std::fs::rename(&p, case_dir.join("1000/p.gz")).unwrap();
-        assert_eq!(load(&case_dir), Err(CaseLoadError::Compressed));
+        assert_eq!(
+            load(&case_dir),
+            Err(CaseLoadError::Compressed("1000/p".to_string()))
+        );
         std::fs::rename(case_dir.join("1000/p.gz"), &p).unwrap();
 
         // A binary p of a type the reader does not know.
@@ -281,7 +343,26 @@ mod tests {
         bytes.extend([0u8; 48]);
         bytes.extend(b")\n;\n");
         std::fs::write(&p, bytes).unwrap();
-        assert_eq!(load(&case_dir), Err(CaseLoadError::UnsupportedLayout));
+        assert_eq!(
+            load(&case_dir),
+            Err(CaseLoadError::UnsupportedLayout("1000/p".to_string()))
+        );
+
+        // Issue #151: a field with no FoamFile header is damaged (named), not "still being
+        // written".
+        std::fs::write(
+            &p,
+            "internalField uniform 0;
+",
+        )
+        .unwrap();
+        match load(&case_dir) {
+            Err(CaseLoadError::Damaged { file, detail }) => {
+                assert_eq!(file, "1000/p");
+                assert!(detail.contains("no FoamFile header"), "{detail}");
+            }
+            other => panic!("expected Damaged, got {:?}", other.err()),
+        }
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
@@ -305,12 +386,36 @@ mod tests {
 
         // A mesh with a NaN coordinate is damaged, not loaded.
         write_one_cell_mesh(&case_dir, "(nan 0 0)");
-        assert_eq!(load(&case_dir), Err(CaseLoadError::MeshUnreadable));
+        assert_eq!(
+            load(&case_dir),
+            Err(CaseLoadError::Damaged {
+                file: "constant/polyMesh".into(),
+                detail: "the points, faces, owner and neighbour files do not agree (a face names a point that does not exist, or an owner list does not match the faces)".into(),
+            })
+        );
 
         // A good mesh, but U not yet written: incomplete.
         write_one_cell_mesh(&case_dir, "(0 0 0)");
         std::fs::remove_file(case_dir.join("1000").join("U")).unwrap();
-        assert_eq!(load(&case_dir), Err(CaseLoadError::Incomplete));
+        match load(&case_dir) {
+            Err(CaseLoadError::IncompleteFile { file, detail }) => {
+                assert_eq!(file, "1000/U");
+                assert!(detail.contains("not in the time directory"), "{detail}");
+            }
+            other => panic!("expected IncompleteFile, got {:?}", other.err()),
+        }
+
+        // A field that cannot be opened (here a folder where the file should be; in the field a
+        // permission error) is Unreadable and named, not "incomplete".
+        std::fs::create_dir(case_dir.join("1000").join("U")).unwrap();
+        match load(&case_dir) {
+            Err(CaseLoadError::Unreadable { file, detail }) => {
+                assert_eq!(file, "1000/U");
+                assert!(!detail.is_empty());
+            }
+            other => panic!("expected Unreadable, got {:?}", other.err()),
+        }
+        std::fs::remove_dir(case_dir.join("1000").join("U")).unwrap();
 
         // Complete.
         write_fields(&case_dir.join("1000"));
