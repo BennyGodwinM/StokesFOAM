@@ -210,8 +210,7 @@ fn test_issue_151_scan_reaches_the_end_of_gui_rs() {
         .next()
         .unwrap()
         .lines()
-        .filter(|l| l.trim_start().starts_with("pub fn ") || l.trim_start().starts_with("fn "))
-        .last()
+        .rfind(|l| l.trim_start().starts_with("pub fn ") || l.trim_start().starts_with("fn "))
         .map(str::trim)
         .unwrap()
         .to_string();
