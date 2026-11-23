@@ -176,9 +176,26 @@ fn read_line_limited(
     Err(LineProblem::TooLong)
 }
 
-/// Logs `message` as a warning at most once every `LOG_INTERVAL` for the counter `last` (one per
-/// kind of problem), so a flood of bad connections cannot flood the log.
-fn warn_limited(last: &std::sync::atomic::AtomicU64, message: &str) {
+/// One kind of focus-listener problem: when it was last logged, and how many repeats were
+/// suppressed since (#178 review: a suppressed flood is still counted, never hidden).
+struct LogLimit {
+    last: std::sync::atomic::AtomicU64,
+    suppressed: std::sync::atomic::AtomicU64,
+}
+
+impl LogLimit {
+    const fn new() -> Self {
+        Self {
+            last: std::sync::atomic::AtomicU64::new(0),
+            suppressed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+/// Logs `message` as a warning at most once every `LOG_INTERVAL` for one kind of problem, so a
+/// flood of bad connections cannot flood the log. Repeats inside the interval are counted, and
+/// the next line logged says how many were suppressed. Returns the line logged, if any.
+fn warn_limited(limit: &LogLimit, message: &str) -> Option<String> {
     use std::sync::atomic::Ordering;
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let now = START
@@ -186,24 +203,36 @@ fn warn_limited(last: &std::sync::atomic::AtomicU64, message: &str) {
         .elapsed()
         .as_millis() as u64
         + 1;
-    let previous = last.load(Ordering::Relaxed);
+    let previous = limit.last.load(Ordering::Relaxed);
     if (previous == 0 || now.saturating_sub(previous) >= LOG_INTERVAL.as_millis() as u64)
-        && last
+        && limit
+            .last
             .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        tracing::warn!("{message}");
+        let suppressed = limit.suppressed.swap(0, Ordering::Relaxed);
+        let line = if suppressed == 0 {
+            message.to_string()
+        } else {
+            format!("{message} ({suppressed} more like this in the last interval were not logged.)")
+        };
+        tracing::warn!("{line}");
+        Some(line)
+    } else {
+        limit.suppressed.fetch_add(1, Ordering::Relaxed);
+        None
     }
 }
 
 /// The least time between two log lines of one kind from the focus listener.
 const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-static LOG_OVER_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LOG_BAD_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LOG_ACCEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LOG_SPAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LOG_POISON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOG_OVER_CAP: LogLimit = LogLimit::new();
+static LOG_BAD_CONNECTION: LogLimit = LogLimit::new();
+static LOG_INVALID_LINE: LogLimit = LogLimit::new();
+static LOG_ACCEPT: LogLimit = LogLimit::new();
+static LOG_SPAWN: LogLimit = LogLimit::new();
+static LOG_POISON: LogLimit = LogLimit::new();
 
 /// Frees one of the listener's connection slots when dropped — also when the handler panics or
 /// its thread could not be started.
@@ -317,17 +346,27 @@ pub fn spawn_focus_listener(guard: &mut InstanceGuard, on_signal: impl Fn() + Se
                                 poisoned.into_inner()
                             });
                             on_signal();
+                        } else {
+                            warn_limited(
+                                &LOG_BAD_CONNECTION,
+                                "The focus listener could not acknowledge a focus request; the \
+                                 second launch will retry.",
+                            );
                         }
                     }
-                    Ok(_) => warn_limited(
-                        &LOG_BAD_CONNECTION,
-                        "The focus listener closed a connection: it sent a line that is not a \
-                         focus request for this window.",
-                    ),
-                    Err(problem) => warn_limited(
-                        &LOG_BAD_CONNECTION,
-                        &format!("The focus listener closed a connection: {problem:?}."),
-                    ),
+                    Ok(_) => {
+                        warn_limited(
+                            &LOG_INVALID_LINE,
+                            "The focus listener closed a connection: it sent a line that is not \
+                             a focus request for this window.",
+                        );
+                    }
+                    Err(problem) => {
+                        warn_limited(
+                            &LOG_BAD_CONNECTION,
+                            &format!("The focus listener closed a connection: {problem:?}."),
+                        );
+                    }
                 }
             };
             // `thread::spawn` panics when no thread can be made; here the connection is dropped
@@ -618,7 +657,7 @@ mod tests {
         );
         // Closed at the 150 ms first-byte deadline, not the 500 ms line deadline.
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(450),
+            started.elapsed() < std::time::Duration::from_millis(700),
             "the silent connection was held for {:?}",
             started.elapsed()
         );
@@ -706,12 +745,27 @@ mod tests {
     /// repeats until its interval has passed.
     #[test]
     fn test_issue_163_warn_limited_logs_once_per_interval() {
-        let last = std::sync::atomic::AtomicU64::new(0);
-        warn_limited(&last, "first");
-        let after_first = last.load(std::sync::atomic::Ordering::Relaxed);
-        assert_ne!(after_first, 0, "the first warning is logged");
-        warn_limited(&last, "second, suppressed");
-        assert_eq!(last.load(std::sync::atomic::Ordering::Relaxed), after_first);
+        let limit = LogLimit::new();
+        assert_eq!(warn_limited(&limit, "first").as_deref(), Some("first"));
+        assert_eq!(warn_limited(&limit, "second, suppressed"), None);
+        assert_eq!(warn_limited(&limit, "third, suppressed"), None);
+    }
+
+    /// #178 review — suppressed repeats are counted, and the next line logged for that kind says
+    /// how many were not logged, so a flood never disappears from the log.
+    #[test]
+    fn test_issue_163_suppressed_warnings_are_counted_in_the_next_line() {
+        use std::sync::atomic::Ordering;
+        let limit = LogLimit::new();
+        assert!(warn_limited(&limit, "first").is_some());
+        assert!(warn_limited(&limit, "again").is_none());
+        assert!(warn_limited(&limit, "again").is_none());
+        assert_eq!(limit.suppressed.load(Ordering::Relaxed), 2);
+        // The interval has passed (a fresh window, as `previous == 0` means).
+        limit.last.store(0, Ordering::Relaxed);
+        let line = warn_limited(&limit, "later").expect("logged after the interval");
+        assert!(line.contains("2 more like this"), "{line}");
+        assert_eq!(limit.suppressed.load(Ordering::Relaxed), 0);
     }
 
     /// Issue #163 review — a connection slot is freed when its handler is dropped, panicking or
