@@ -280,6 +280,36 @@ pub fn prepare_study_cancellable(
     ratio: RefinementRatio,
     cancelled: &AtomicBool,
 ) -> io::Result<[PathBuf; 3]> {
+    // Issue #42: logged by the study folder's own name (`convergence-study-N`), not its path.
+    let folder = study_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    tracing::info!(
+        "Convergence study {folder}: preparing the meshes — copying the case and refining \
+         its blockMeshDict cell counts by {:.4} and {:.4}",
+        ratio.value(),
+        ratio.value().powi(2)
+    );
+    let result = prepare_study_files(original_case, study_dir, ratio, cancelled);
+    match &result {
+        Ok(_) => tracing::info!("Convergence study {folder}: the three case copies are ready"),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            tracing::warn!("Convergence study {folder}: stopped while preparing — {e}")
+        }
+        Err(e) => {
+            tracing::error!("Convergence study {folder}: could not prepare the meshes — {e}")
+        }
+    }
+    result
+}
+
+fn prepare_study_files(
+    original_case: &Path,
+    study_dir: &Path,
+    ratio: RefinementRatio,
+    cancelled: &AtomicBool,
+) -> io::Result<[PathBuf; 3]> {
     check(cancelled)?;
     if contains_shell_metacharacters(&study_dir.to_string_lossy()) {
         return Err(io::Error::new(
@@ -484,11 +514,27 @@ pub fn run_study(
     cancelled: &AtomicBool,
     on_update: &mut dyn FnMut(&ConvergenceStudy),
 ) {
+    // Issue #42: the study's progress in the application log — named by study and case, never
+    // by a full path (Security Baseline).
+    let quantities: Vec<&str> = study.quantities.iter().map(|q| q.label()).collect();
+    tracing::info!(
+        "Convergence study {}: started — {} meshes, refinement ratio {}, quantities {}, \
+         tolerance {}%, {}D, {} core(s), OpenFOAM {}",
+        study.id,
+        study.cases.len(),
+        study.ratio.label(),
+        quantities.join(", "),
+        study.tolerance_percent,
+        study.dimension,
+        num_cores,
+        installation.version.label()
+    );
     for i in 0..study.cases.len() {
         let dir = study.cases[i].dir.clone();
         let name = study.cases[i].name.clone();
 
         if !dir.join("constant").join("polyMesh").join("owner").exists() {
+            tracing::info!("Convergence study {}: {name}: meshing", study.id);
             study.cases[i].status = CaseStatus::Meshing;
             on_update(study);
             let mut backend = make_backend();
@@ -512,6 +558,7 @@ pub fn run_study(
             }
         }
 
+        tracing::info!("Convergence study {}: {name}: solving", study.id);
         study.cases[i].status = CaseStatus::Solving;
         on_update(study);
         let mut session = match RunSession::start(installation, &dir, make_backend(), num_cores) {
@@ -564,22 +611,60 @@ pub fn run_study(
         study.cases[i].cell_count = Some(cell_count);
         study.cases[i].final_values = Some(values);
         study.cases[i].status = CaseStatus::Done;
+        tracing::info!(
+            "Convergence study {}: {name}: done ({cell_count} cells)",
+            study.id
+        );
         on_update(study);
     }
 
     match compute_results(study) {
-        Ok(results) => study.results = results,
-        Err(why) => study.failure = Some(why),
+        Ok(results) => {
+            for r in &results {
+                let line = format!(
+                    "Convergence study {}: finished — {}: GCI (fine) {:.3}%, observed order \
+                     p = {:.3}, verdict {} (tolerance {}%), asymptotic range {} (ratio {:.4})",
+                    study.id,
+                    r.quantity.label(),
+                    r.gci.gci_fine21 * 100.0,
+                    r.gci.p,
+                    if r.verdict.pass { "Pass" } else { "Fail" },
+                    r.verdict.tolerance_percent,
+                    if r.asymptotic.pass { "met" } else { "not met" },
+                    r.asymptotic.ratio
+                );
+                if r.verdict.pass {
+                    tracing::info!("{line}");
+                } else {
+                    tracing::warn!("{line}");
+                }
+            }
+            study.results = results;
+        }
+        Err(why) => {
+            tracing::error!(
+                "Convergence study {}: failed — the GCI could not be computed: {why}",
+                study.id
+            );
+            study.failure = Some(why);
+        }
     }
     on_update(study);
 }
 
+/// Records why the study stopped at case `index` — logged at WARN for a cancel (the user's own
+/// choice), at ERROR for anything else (issue #42).
 fn fail(
     study: &mut ConvergenceStudy,
     index: usize,
     why: String,
     on_update: &mut dyn FnMut(&ConvergenceStudy),
 ) {
+    if why.starts_with("the study was cancelled") {
+        tracing::warn!("Convergence study {}: stopped — {why}", study.id);
+    } else {
+        tracing::error!("Convergence study {}: failed — {why}", study.id);
+    }
     study.cases[index].status = CaseStatus::Failed(why.clone());
     study.failure = Some(why);
     on_update(study);
@@ -945,6 +1030,221 @@ pub(crate) mod tests {
         assert!(
             failure.contains("the solver could not be stopped cleanly"),
             "{failure}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Runs `f` with a plain-text `tracing` subscriber (no time, no colour) collecting every
+    /// event this thread logs at DEBUG or above; returns the log text.
+    fn captured_log(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = sink.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The log line containing `text`, which must be logged at `level`.
+    fn logged<'a>(log: &'a str, level: &str, text: &str) -> &'a str {
+        let line = log
+            .lines()
+            .find(|l| l.contains(text))
+            .unwrap_or_else(|| panic!("no log line with {text:?}:\n{log}"));
+        assert!(
+            line.trim_start().starts_with(level),
+            "{text:?} logged at the wrong level: {line}"
+        );
+        line
+    }
+
+    /// Issue #42: a study that completes logs, at INFO, its start (settings), the preparation,
+    /// each case's mesh and solve stages and cell count, and the final GCI and verdict of every
+    /// quantity — naming the study and the case, never a full path (Security Baseline).
+    #[test]
+    fn test_issue_42_completed_study_is_logged() {
+        let root = unique_dir("log-complete");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let log = captured_log(|| {
+            let dirs = prepare_study(
+                &base,
+                &root.join("convergence-study-1"),
+                RefinementRatio::Two,
+            )
+            .unwrap();
+            let mut study = ConvergenceStudy::new(
+                1,
+                &base,
+                dirs,
+                RefinementRatio::Two,
+                vec![OutputQuantity::Cd, OutputQuantity::Cl],
+                3.0,
+            );
+            let factory = fake_factory(Arc::new(Mutex::new(Vec::new())), Arc::new(manufactured));
+            run_study(
+                &mut study,
+                &v2406(),
+                1,
+                &factory,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            assert!(study.is_complete(), "{:?}", study.failure);
+        });
+        logged(
+            &log,
+            "INFO",
+            "Convergence study convergence-study-1: preparing the meshes",
+        );
+        logged(
+            &log,
+            "INFO",
+            "convergence-study-1: the three case copies are ready",
+        );
+        let start = logged(&log, "INFO", "Convergence study 1: started");
+        for part in [
+            "3 meshes",
+            "refinement ratio 2.0",
+            "quantities Cd, Cl",
+            "tolerance 3%",
+            "3D",
+            "1 core(s)",
+        ] {
+            assert!(start.contains(part), "{part:?} missing: {start}");
+        }
+        // mesh-0 keeps the original mesh; the two refined copies are meshed.
+        assert!(!log.contains("mesh-0: meshing"), "{log}");
+        for case in ["mesh-1", "mesh-2"] {
+            logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: {case}: meshing"),
+            );
+        }
+        for case in ["mesh-0", "mesh-1", "mesh-2"] {
+            logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: {case}: solving"),
+            );
+            logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: {case}: done ("),
+            );
+        }
+        for q in ["Cd", "Cl"] {
+            let line = logged(
+                &log,
+                "INFO",
+                &format!("Convergence study 1: finished — {q}: GCI"),
+            );
+            assert!(line.contains("verdict Pass (tolerance 3%)"), "{line}");
+            assert!(line.contains("observed order p = 2.000"), "{line}");
+        }
+        let root_text = root.to_string_lossy();
+        assert!(
+            !log.contains(root_text.as_ref()),
+            "a full path was logged:\n{log}"
+        );
+        assert!(!log.contains("stokesfoam-numerical-trust"), "{log}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #42: a study that fails logs the named reason at ERROR; one the user cancels logs
+    /// it at WARN; a case that cannot be prepared logs why at ERROR — none with a full path.
+    #[test]
+    fn test_issue_42_failed_cancelled_and_unprepared_studies_are_logged() {
+        let root = unique_dir("log-fail");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        let dirs = prepare_study(
+            &base,
+            &root.join("convergence-study-1"),
+            RefinementRatio::Two,
+        )
+        .unwrap();
+        let study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+
+        // A solver that never writes force coefficients.
+        let log = captured_log(|| {
+            let mut s = study.clone();
+            let factory =
+                || -> Box<dyn Backend + Send> { Box::new(StubBackend::new().with_exit_code(0)) };
+            run_study(
+                &mut s,
+                &v2406(),
+                1,
+                &factory,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study 1: failed — mesh-0 wrote no forceCoeffs file",
+        );
+
+        // Cancelled while mesh-0 solves.
+        let log = captured_log(|| {
+            let mut s = study.clone();
+            let cancelled = AtomicBool::new(false);
+            let factory =
+                || -> Box<dyn Backend + Send> { Box::new(StubBackend::new().with_keeps_running()) };
+            run_study(&mut s, &v2406(), 1, &factory, &cancelled, &mut |s| {
+                if s.cases[0].status == CaseStatus::Solving {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        logged(
+            &log,
+            "WARN",
+            "Convergence study 1: stopped — the study was cancelled",
+        );
+
+        // A case with no blockMeshDict cannot be prepared.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        let log = captured_log(|| {
+            assert!(prepare_study(
+                &bare,
+                &root.join("convergence-study-2"),
+                RefinementRatio::Two
+            )
+            .is_err());
+        });
+        logged(
+            &log,
+            "ERROR",
+            "Convergence study convergence-study-2: could not prepare the meshes — the case has \
+             no readable system/blockMeshDict",
         );
         let _ = std::fs::remove_dir_all(&root);
     }

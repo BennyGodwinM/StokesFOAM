@@ -2980,6 +2980,8 @@ dependencies = [
  "serde",
  "serde_json",
  "stub-backend",
+ "tracing",
+ "tracing-subscriber",
  "wsl2-bridge",
 ]
 
