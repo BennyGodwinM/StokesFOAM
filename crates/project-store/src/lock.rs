@@ -54,19 +54,21 @@ impl std::fmt::Display for LockError {
 pub struct ProjectLock {
     file: File,
     path: PathBuf,
+    project: PathBuf,
 }
 
 impl ProjectLock {
     /// The project file this lock is for.
     pub fn project_path(&self) -> PathBuf {
-        let mut text = self
-            .path
-            .as_os_str()
-            .to_owned()
-            .into_string()
-            .unwrap_or_default();
-        text.truncate(text.len().saturating_sub(".lock".len()));
-        PathBuf::from(text)
+        self.project.clone()
+    }
+
+    /// Whether this lock is for the project file at `path`, however `path` is spelled (a
+    /// relative path, another case on Windows, a `..` segment): both are resolved before they are
+    /// compared. A path that cannot be resolved (the file is gone) is compared as written.
+    pub fn is_for(&self, path: &Path) -> bool {
+        let resolve = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        resolve(&self.project) == resolve(path)
     }
 
     /// A clean exit or a switch to another project: unlocks and removes the lock file.
@@ -111,55 +113,67 @@ pub fn acquire_lock(project_path: &Path) -> Result<ProjectLock, LockError> {
     file.set_len(0).map_err(LockError::Io)?;
     write!(file, "{}", std::process::id()).map_err(LockError::Io)?;
     let _ = file.flush();
-    Ok(ProjectLock { file, path })
+    Ok(ProjectLock {
+        file,
+        path,
+        project: project_path.to_path_buf(),
+    })
 }
 
 /// Whether a lock file exists that no live process holds — the previous run never reached a
 /// clean exit (a force-kill, a crash, or a power cut). A lock this or another live process holds
 /// is not stale.
-pub fn was_unclean_shutdown(project_path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new()
+pub fn was_unclean_shutdown(project_path: &Path) -> io::Result<bool> {
+    Ok(lock_state(project_path)? == LockState::Stale)
+}
+
+/// What the project's lock file says. Issue #149: a lock that cannot be examined is an error,
+/// never taken to mean "free" — a caller that cannot tell must not open the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    /// No lock file.
+    Absent,
+    /// A lock file no live process holds (a run that never reached a clean exit).
+    Stale,
+    /// A live process holds it.
+    Held,
+}
+
+/// Examines the project's lock file. An error when it exists but cannot be opened or tested
+/// (permissions, a file system without file locking).
+pub fn lock_state(project_path: &Path) -> io::Result<LockState> {
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .open(lock_path(project_path))
-    else {
-        return false;
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LockState::Absent),
+        Err(e) => return Err(e),
     };
     match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
-            true
+            Ok(LockState::Stale)
         }
-        Err(_) => false,
+        Err(TryLockError::WouldBlock) => Ok(LockState::Held),
+        Err(TryLockError::Error(e)) => Err(e),
     }
 }
 
 /// Whether a live process holds the project's lock — this one or another. A caller that holds
 /// the lock itself knows which.
-pub fn is_held(project_path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path(project_path))
-    else {
-        return false;
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            false
-        }
-        Err(TryLockError::WouldBlock) => true,
-        Err(TryLockError::Error(_)) => false,
-    }
+pub fn is_held(project_path: &Path) -> io::Result<bool> {
+    Ok(lock_state(project_path)? == LockState::Held)
 }
 
 /// Removes a stale lock file (one no live process holds), e.g. after a recovery decision. A
 /// lock a live process holds is left alone.
-pub fn clear_stale_lock(project_path: &Path) {
-    if was_unclean_shutdown(project_path) {
-        let _ = std::fs::remove_file(lock_path(project_path));
+pub fn clear_stale_lock(project_path: &Path) -> io::Result<()> {
+    if was_unclean_shutdown(project_path)? {
+        std::fs::remove_file(lock_path(project_path))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -183,28 +197,28 @@ mod tests {
     #[test]
     fn test_lock_present_at_launch_means_unclean_shutdown() {
         let path = unique_path();
-        assert!(!was_unclean_shutdown(&path));
+        assert!(!was_unclean_shutdown(&path).unwrap());
 
         let lock = acquire_lock(&path).unwrap();
         assert!(
-            !was_unclean_shutdown(&path),
+            !was_unclean_shutdown(&path).unwrap(),
             "held by a live process: not stale"
         );
-        assert!(is_held(&path));
+        assert!(is_held(&path).unwrap());
         drop(lock); // what the end of a killed process looks like
         assert!(lock_path(&path).exists());
         assert!(
-            was_unclean_shutdown(&path),
+            was_unclean_shutdown(&path).unwrap(),
             "the holder is gone, the file remains"
         );
-        assert!(!is_held(&path));
+        assert!(!is_held(&path).unwrap());
 
         // The next run takes the stale lock over, and releases it cleanly.
         let lock = acquire_lock(&path).unwrap();
-        assert!(!was_unclean_shutdown(&path));
+        assert!(!was_unclean_shutdown(&path).unwrap());
         lock.release();
         assert!(!lock_path(&path).exists());
-        assert!(!was_unclean_shutdown(&path));
+        assert!(!was_unclean_shutdown(&path).unwrap());
     }
 
     /// Issue #149: the lock is exclusive — while one holder has it, taking it again fails with
@@ -220,17 +234,17 @@ mod tests {
                 other => panic!("a held lock must refuse: {other:?}"),
             }
         }
-        clear_stale_lock(&path);
+        clear_stale_lock(&path).unwrap();
         assert!(lock_path(&path).exists(), "a live lock is left alone");
-        assert!(is_held(&path));
+        assert!(is_held(&path).unwrap());
         first.release();
         let second = acquire_lock(&path).unwrap();
         second.release();
 
         // A stale lock is removable.
         drop(acquire_lock(&path).unwrap());
-        assert!(was_unclean_shutdown(&path));
-        clear_stale_lock(&path);
+        assert!(was_unclean_shutdown(&path).unwrap());
+        clear_stale_lock(&path).unwrap();
         assert!(!lock_path(&path).exists());
     }
 
@@ -268,8 +282,8 @@ mod tests {
                 break;
             }
         }
-        assert!(is_held(&path));
-        assert!(!was_unclean_shutdown(&path));
+        assert!(is_held(&path).unwrap());
+        assert!(!was_unclean_shutdown(&path).unwrap());
         match acquire_lock(&path) {
             Err(LockError::HeldElsewhere { .. }) => {}
             other => panic!("another process holds it: {other:?}"),
@@ -280,7 +294,7 @@ mod tests {
         holder.wait().unwrap();
         assert!(lock_path(&path).exists());
         assert!(
-            was_unclean_shutdown(&path),
+            was_unclean_shutdown(&path).unwrap(),
             "the killed holder's lock is stale"
         );
         acquire_lock(&path).unwrap().release();
@@ -298,5 +312,42 @@ mod tests {
         println!("HOLDING");
         let _ = io::stdout().flush();
         std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// Issue #149 review: the same project file spelled another way (a `.` or `..` segment) is
+    /// the same project, so one window never refuses to open the project it already holds.
+    #[test]
+    fn test_issue_149_a_lock_is_for_its_project_however_the_path_is_spelled() {
+        let path = unique_path();
+        std::fs::write(&path, "{}").unwrap();
+        let lock = acquire_lock(&path).unwrap();
+        assert_eq!(lock.project_path(), path);
+        let dir = path.parent().unwrap();
+        let spelled = dir
+            .join("..")
+            .join(dir.file_name().unwrap())
+            .join(path.file_name().unwrap());
+        assert_ne!(spelled, path);
+        assert!(lock.is_for(&path));
+        assert!(lock.is_for(&spelled), "another spelling of the same file");
+        let other = dir.join("some-other-project.stokesfoam.json");
+        assert!(!lock.is_for(&other));
+        lock.release();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Issue #149 review: a lock file that cannot be examined is an error, never "not held" —
+    /// the caller must not open the project on a guess. (A directory in the lock file's place
+    /// cannot be opened as a file.)
+    #[test]
+    fn test_issue_149_an_unexaminable_lock_is_an_error_not_free() {
+        let path = unique_path();
+        std::fs::create_dir(lock_path(&path)).unwrap();
+        assert!(is_held(&path).is_err());
+        assert!(was_unclean_shutdown(&path).is_err());
+        assert!(clear_stale_lock(&path).is_err());
+        assert!(lock_state(&path).is_err());
+        std::fs::remove_dir(lock_path(&path)).unwrap();
+        assert_eq!(lock_state(&path).unwrap(), LockState::Absent);
     }
 }

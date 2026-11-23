@@ -755,13 +755,21 @@ impl StokesFoamApp {
         if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
         {
             if crate::project::name_problem(name).is_none() {
-                if project_store::lock::was_unclean_shutdown(&project_file_path(dir, name)) {
-                    tracing::warn!("unclean shutdown detected; offering recovery");
-                    app.pending_recovery = Some((dir.clone(), name.clone()));
-                    app.geometry.recover_dialog_open = true;
-                    app.geometry.recover_needs_initial_focus = true;
-                } else if let Err(banner) = app.load_project(dir, name) {
-                    app.project_banner = Some(banner);
+                match project_store::lock::was_unclean_shutdown(&project_file_path(dir, name)) {
+                    Ok(true) => {
+                        tracing::warn!("unclean shutdown detected; offering recovery");
+                        app.pending_recovery = Some((dir.clone(), name.clone()));
+                        app.geometry.recover_dialog_open = true;
+                        app.geometry.recover_needs_initial_focus = true;
+                    }
+                    Ok(false) => {
+                        if let Err(banner) = app.load_project(dir, name) {
+                            app.project_banner = Some(banner);
+                        }
+                    }
+                    // Issue #149: a lock that cannot be examined is not "free": the project is
+                    // not opened on a guess.
+                    Err(e) => app.project_banner = Some(lock_unreadable_banner(name, &e)),
                 }
             }
         }
@@ -1479,7 +1487,7 @@ impl StokesFoamApp {
         let already_held = self
             .project_lock
             .as_ref()
-            .is_some_and(|lock| lock.project_path() == project_path);
+            .is_some_and(|lock| lock.is_for(&project_path));
         if !already_held {
             match project_store::lock::acquire_lock(&project_path) {
                 Ok(lock) => self.project_lock = Some(lock),
@@ -1536,16 +1544,24 @@ impl StokesFoamApp {
         let ours = self
             .project_lock
             .as_ref()
-            .is_some_and(|lock| lock.project_path() == path);
-        if !ours && project_store::lock::is_held(&path) {
-            tracing::warn!("open refused: the project is open in another window");
-            return Err(ErrorBanner::new(
-                format!(
-                    "Could not open project '{name}': it is open in another StokesFOAM window."
-                ),
-                "Close it in that window, or open a different project. Nothing was changed.",
-                "Dismiss",
-            ));
+            .is_some_and(|lock| lock.is_for(&path));
+        if !ours {
+            match project_store::lock::is_held(&path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!("open refused: the project is open in another window");
+                    return Err(ErrorBanner::new(
+                        format!(
+                            "Could not open project '{name}': it is open in another StokesFOAM \
+                             window."
+                        ),
+                        "Close it in that window, or open a different project. Nothing was \
+                         changed.",
+                        "Dismiss",
+                    ));
+                }
+                Err(e) => return Err(lock_unreadable_banner(name, &e)),
+            }
         }
         let (state, saved_at) = match project_store::autosave::load_stamped::<ProjectState>(&path) {
             Ok(found) => found,
@@ -2280,6 +2296,20 @@ impl eframe::App for StokesFoamApp {
     }
 }
 
+/// Issue #149: the project's lock file could not be examined, so the project is not opened on a
+/// guess about whether another window has it.
+fn lock_unreadable_banner(name: &str, error: &std::io::Error) -> ErrorBanner {
+    ErrorBanner::new(
+        format!(
+            "Could not open project '{name}': its lock file could not be checked ({error}), so \
+             it cannot be told whether another window has the project open."
+        ),
+        "Check that the project folder is readable and writable, then open the project again. \
+         Nothing was changed.",
+        "Dismiss",
+    )
+}
+
 impl StokesFoamApp {
     fn open_import_dialog(&mut self) {
         let (name, extensions) = geometry_import_filter();
@@ -2966,6 +2996,15 @@ impl StokesFoamApp {
         tracing::info!("switched to a new project");
     }
 
+    /// Issue #149: removes the stale lock a recovery decision leaves behind; a failure is logged
+    /// and named on the project banner, not ignored.
+    fn clear_stale_lock_or_report(&mut self, project_path: &Path, name: &str) {
+        if let Err(e) = project_store::lock::clear_stale_lock(project_path) {
+            tracing::warn!("stale lock of '{name}' could not be removed: {e}");
+            self.project_banner = Some(lock_unreadable_banner(name, &e));
+        }
+    }
+
     /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: carries out the "Recover Project?"
     /// choice. Recover restores the newest readable save (either autosave segment, or the
     /// project file saved after every edit), reopens the project, and names on a banner
@@ -2979,7 +3018,7 @@ impl StokesFoamApp {
         match choice {
             RecoverChoice::Discarded => {
                 tracing::info!("recovery discarded");
-                project_store::lock::clear_stale_lock(&project_path);
+                self.clear_stale_lock_or_report(&project_path, &name);
             }
             RecoverChoice::Recovered => {
                 let outcome =
@@ -3025,7 +3064,7 @@ impl StokesFoamApp {
                         let problem = unrecoverable
                             .unwrap_or_else(|| "Nothing could be recovered.".to_string());
                         tracing::error!("recovery failed: {problem}");
-                        project_store::lock::clear_stale_lock(&project_path);
+                        self.clear_stale_lock_or_report(&project_path, &name);
                         self.recovery_banner = Some(ErrorBanner::new(
                             problem,
                             "Use File > Open Project… to open another project, or click New \
