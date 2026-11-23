@@ -1,0 +1,17 @@
+{
+  "_comment": "Every variant of the persisted enums as written by e6505f1 (2026-11-18). Each must still deserialize; a renamed or removed variant needs a migration (a serde alias or an explicit conversion) before this file changes. New variants may be added here, never renamed or removed.",
+  "MeshStage": ["BlockMesh", "DecomposePar", "SnappyHexMesh", "ReconstructParMesh", "CheckMesh"],
+  "FailureCause": [
+    "ExitedWithError",
+    {"DistributionUnreachable": {"distribution": "Ubuntu"}},
+    {"CouldNotStart": "the backend said no"},
+    {"Setup": "a dict could not be written"},
+    {"QualityReportUnreadable": "no table"}
+  ],
+  "SolverFamily": ["SteadyIncompressibleRans"],
+  "PatchRole": ["Inlet", "Outlet", "Wall", "Freestream"],
+  "TurbulenceModel": ["KEpsilon", "KOmegaSst"],
+  "Units": ["Millimeters", "Meters", "Inches"],
+  "RunStatusRecord": ["Running", "Converged", "Finished", "Failed", "Stopped"],
+  "RunSource": ["Interactive", {"Headless": "sweep.toml"}]
+}

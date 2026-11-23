@@ -10951,3 +10951,34 @@ fn test_issue_151_mesh_log_message_names_the_file_that_was_written() {
         "no absolute path: {message}"
     );
 }
+
+/// Issue #118: the app state file saved before the dock layout (#124, e80eb5f) and the General
+/// settings (#73) existed — written by the app's own serializer at e80eb5f's parent (see
+/// `tests/golden/README.md`) — still loads: the window, tab and last project come back, and the
+/// later `layout` and `general` fields default.
+#[test]
+fn test_issue_118_state_file_from_before_the_dock_layout_still_loads() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/e80eb5f-parent/stokesfoam-state.json");
+    let bytes = std::fs::read(path).unwrap();
+    let state: PersistedState = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("the old app state file no longer loads: {e}"));
+    let window = state.window.expect("the window placement");
+    assert_eq!(window.normal, [100, 80, 1380, 860]);
+    assert!(!window.maximized);
+    assert_eq!(window.dpi, 96);
+    assert_eq!(state.active_tab, 2);
+    assert_eq!(
+        state.last_project_dir,
+        Some(std::path::PathBuf::from("C:/projects/wing"))
+    );
+    assert_eq!(state.last_project_name.as_deref(), Some("Wing Study"));
+    assert_eq!(state.openfoam, OpenFoamChoice::default());
+    assert_eq!(state.layout, None, "defaulted: no saved dock layout");
+    assert_eq!(state.general, GeneralSettings::default(), "defaulted");
+    // With no saved layout the dock opens in its default arrangement.
+    assert_eq!(
+        layout_to_json(&restored_layout(state.layout.as_ref())),
+        None
+    );
+}
