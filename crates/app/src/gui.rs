@@ -2106,6 +2106,29 @@ fn resolve_run_log(
     }
 }
 
+/// Issue #151 review: the banner when a Run History log cannot be opened. It names the log by
+/// its path relative to the case, which `resolve_run_log` has checked is inside the case folder.
+fn run_log_open_banner(run_id: &str, cause: &str, log_path: &Path) -> ErrorBanner {
+    ErrorBanner::new(
+        format!("Could not open the solver log of {run_id} ({cause})."),
+        format!(
+            "Open {} in the case folder in a text editor.",
+            post_processing::foam_files::case_relative(log_path)
+        ),
+        "Dismiss",
+    )
+}
+
+/// Issue #151 review: the message when Notepad cannot start for the mesh log. It names the file
+/// that was written (`mesh-run.log`), taken from the returned path.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn mesh_log_open_problem(cause: &str, log_path: &Path) -> String {
+    format!(
+        "Could not open the log in Notepad ({cause}). Open {} in the case folder in a text editor.",
+        post_processing::foam_files::case_relative(log_path)
+    )
+}
+
 /// TOR-01-uC0G9EH: the text shown in the Help > About dialog, naming StokesFOAM's semantic
 /// version. Pulled out as a pure function so it's testable with no window required.
 fn about_dialog_version_text() -> String {
@@ -2672,13 +2695,8 @@ impl StokesFoamApp {
             return;
         };
         let result = resolve_run_log(&record, &self.run_monitoring.case_dir).and_then(|path| {
-            (self.log_opener)(&path).map_err(|e| {
-                ErrorBanner::new(
-                    format!("Could not open the solver log of {} ({e}).", record.id),
-                    format!("Open {} in a text editor.", path.display()),
-                    "Dismiss",
-                )
-            })
+            (self.log_opener)(&path)
+                .map_err(|e| run_log_open_banner(&record.id, &e.to_string(), &path))
         });
         if let Err(banner) = result {
             self.run_monitoring.show_history_problem(banner);
@@ -2798,10 +2816,7 @@ impl StokesFoamApp {
         };
         #[cfg(windows)]
         if let Err(e) = std::process::Command::new("notepad").arg(&log_path).spawn() {
-            self.mesh.log_problem = Some(format!(
-                "Could not open the log in Notepad ({e}). Open {} in a text editor.",
-                log_path.display()
-            ));
+            self.mesh.log_problem = Some(mesh_log_open_problem(&e.to_string(), &log_path));
         }
         #[cfg(not(windows))]
         let _ = log_path;
