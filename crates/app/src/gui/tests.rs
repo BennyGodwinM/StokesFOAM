@@ -4014,6 +4014,8 @@ fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
     });
 
     assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    let report_text = app.geometry.wrap_report_text().expect("the wrap report");
+    assert!(painted(&output, &report_text), "{:?}", text_list(&output));
     assert!(app.geometry.patches.patches.is_empty());
     assert!(
         painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES),
@@ -4034,9 +4036,22 @@ fn test_wrap_clears_stale_patches_with_notice_and_undo_restores_them() {
         text_list(&output)
     );
     assert!(!painted(&output, GeometryWorkspace::WRAP_CLEARED_PATCHES));
-    // Redo brings the wrapped surface back; its report is not invented for it.
-    app.do_redo();
-    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    // Issue #125: redo brings the wrapped surface back, and its report with it — and undo hides
+    // it again: the two are symmetric.
+    for round in 0..2 {
+        app.do_redo();
+        assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(
+            painted(&output, &report_text),
+            "round {round}: {:?}",
+            text_list(&output)
+        );
+        app.do_undo();
+        assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(!painted(&output, &report_text), "round {round}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6825,6 +6840,345 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
     }
 }
 
+/// The `processor<N>` folders of `case_dir` and the latest time each holds.
+fn processor_latest_times(case_dir: &Path) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = std::fs::read_dir(case_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_prefix("processor")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|e| {
+            let latest = post_processing::field_reader::find_latest_time_dir(&e.path())
+                .map(|t| t.file_name().unwrap().to_string_lossy().into_owned());
+            (e.file_name().to_string_lossy().into_owned(), latest)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// For the parallel-solve issues on the real solvers: S-02 meshes the closed-cube project on 2
+/// cores with `installation` through the real bridge, and the Case Setup Wizard writes the
+/// steady RANS case (`endTime` 40). Returns the project folder, case folder, app, and mesh log.
+fn real_parallel_meshed_case(
+    label: &str,
+    installation: &wsl2_bridge::OpenFoamInstallation,
+) -> (PathBuf, PathBuf, StokesFoamApp, String) {
+    let (dir, case_dir, mut app, ctx, _) = s02_app(label, 2);
+    app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.openfoam
+        .set_probe(Arc::new(wsl2_bridge::installation::WslProbe));
+    app.openfoam.choice.chosen = Some(installation.clone());
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    settle_detection(&mut app);
+    assert_eq!(app.openfoam.usable(), Ok(installation.clone()));
+    click_mesh_button(&ctx, &mut app);
+    let deadline = std::time::Instant::now() + Duration::from_secs(900);
+    while app.mesh.state == MeshState::Loading {
+        frame(&ctx, &mut app, vec![]);
+        assert!(std::time::Instant::now() < deadline, "meshing timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let outcome = app.mesh.last_outcome.clone().expect("a mesh outcome");
+    assert!(
+        outcome.stage_failed.is_none(),
+        "{label}: meshing failed: {:?}\n{}",
+        app.mesh.error,
+        outcome.log_text
+    );
+    assert!(
+        outcome.log_text.contains("in parallel on 2 processes"),
+        "{label}: a parallel mesh\n{}",
+        outcome.log_text
+    );
+    let patches = crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
+        .expect("mesh patches");
+    app.case_setup.start(
+        case_writer::wizard_state::SolverFamily::SteadyIncompressibleRans,
+        &patches,
+    );
+    let wizard = &mut app.case_setup.wizard;
+    wizard.inlet_velocity_text = "10".to_string();
+    wizard.turbulence_intensity_text = "5".to_string();
+    wizard.turbulence_length_scale_text = "0.1".to_string();
+    wizard.kinematic_viscosity_text = "1.5e-5".to_string();
+    wizard.reference_length_text = "1".to_string();
+    wizard.reference_area_text = "1".to_string();
+    for role in &mut wizard.patch_roles {
+        if role.constraint_type().is_some() {
+            continue;
+        }
+        role.role = Some(
+            if role.patch_name == "wing" || role.patch_name == "fuselage" {
+                case_writer::wizard_state::PatchRole::Wall
+            } else {
+                case_writer::wizard_state::PatchRole::Freestream
+            },
+        );
+    }
+    let unit = app.geometry.length_units().map(Into::into);
+    assert!(
+        app.case_setup.wizard.all_errors(unit).is_empty(),
+        "{:?}",
+        app.case_setup.wizard.all_errors(unit)
+    );
+    case_writer::dict_writer::write_case(&case_dir, &app.case_setup.wizard, unit)
+        .expect("the case is written");
+    set_end_time(&case_dir, "40");
+    app.case_setup.solved = true;
+    app.active_tab = 3;
+    (dir, case_dir, app, outcome.log_text)
+}
+
+/// Sets the case's `controlDict` `endTime`.
+fn set_end_time(case_dir: &Path, end_time: &str) {
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    let control = run_control::sweep::set_top_level_entry(&control, "endTime", end_time)
+        .expect("endTime set");
+    std::fs::write(case_dir.join("system/controlDict"), control).unwrap();
+}
+
+/// How long the last `real_parallel_run` took from Run to its solver iterating (recovery, archiving
+/// and decomposition done), in milliseconds.
+static LAST_RUN_SOLVING_AFTER_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Starts S-04's Run on 2 cores and polls until the run ends (or `stop_after_samples` residual
+/// samples have arrived, when it is stopped instead). Returns the run's log.
+fn real_parallel_run(
+    app: &mut StokesFoamApp,
+    label: &str,
+    stop_after_samples: Option<usize>,
+) -> String {
+    app.run_monitoring.cores.set(2);
+    app.mesh.cores.set(2);
+    let started = std::time::Instant::now();
+    app.start_solver_run();
+    let mut solving_after = None;
+    let mut last_stage = Some("(start)");
+    let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+    while app.run_monitoring.is_running() {
+        app.run_monitoring.poll();
+        let stage = app.run_monitoring.stage_text();
+        if stage != last_stage {
+            eprintln!(
+                "{label}: {:.1} s after Run: stage {stage:?}",
+                started.elapsed().as_secs_f64()
+            );
+            last_stage = stage;
+        }
+        if solving_after.is_none() && app.run_monitoring.stage_text().is_none() {
+            solving_after = Some(started.elapsed());
+            LAST_RUN_SOLVING_AFTER_MS.store(
+                solving_after.unwrap().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        if stop_after_samples.is_some_and(|n| app.run_monitoring.samples().len() >= n) {
+            app.run_monitoring.stop();
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label}: solve timed out"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let record = app.run_monitoring.history.records.last().unwrap().clone();
+    let log = std::fs::read_to_string(record.log_path.as_ref().expect("a solver log")).unwrap();
+    assert!(
+        app.run_monitoring.error.is_none() && app.run_monitoring.run_message.is_none(),
+        "{label}: {:?} {:?}\n{log}",
+        app.run_monitoring.error,
+        app.run_monitoring.run_message
+    );
+    log
+}
+
+/// Issue #79 on the real solvers (OpenFOAM v2406 and OpenFOAM 11 in WSL2 `Ubuntu`): S-02 meshes
+/// on 2 cores — snappyHexMesh in parallel, which leaves its `processor<N>` meshes in the case —
+/// and S-04 then solves on 2 cores. The solve decomposes cleanly over those folders, runs
+/// `mpirun -np 2 … -parallel` to `End`, and reconstructs time 40 at the case root with p and U
+/// on every cell. Then a parallel run is stopped part-way (its newest times exist only in the
+/// processor folders) and resumed on 2 cores: the resume reconstructs the stopped run's last
+/// time first, so it continues from that time instead of losing it. Writes its evidence to
+/// `STOKESFOAM_EVIDENCE_DIR` when set.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
+    let evidence = std::env::var_os("STOKESFOAM_EVIDENCE_DIR").map(PathBuf::from);
+    let mut report = String::new();
+    for installation in [v2406(), v11()] {
+        let label = installation.version.label();
+        let (dir, case_dir, mut app, mesh_log) =
+            real_parallel_meshed_case(&format!("issue-79-{label}"), &installation);
+        let after_mesh = processor_latest_times(&case_dir);
+        report.push_str(&format!(
+            "{label}: processor folders after the mesh: {after_mesh:?}\n"
+        ));
+
+        // The issue: a parallel solve straight after the parallel mesh.
+        let log = real_parallel_run(&mut app, label, None);
+        assert!(log.contains("in parallel on 2 processes"), "{label}\n{log}");
+        assert!(
+            !log.contains("FOAM FATAL") && !log.contains("FOAM FATAL ERROR"),
+            "{label}\n{log}"
+        );
+        assert!(
+            matches!(
+                app.run_monitoring.run_status(),
+                Some(
+                    run_control::session::RunStatus::Finished
+                        | run_control::session::RunStatus::Converged
+                )
+            ),
+            "{label}: {:?}\n{log}",
+            app.run_monitoring.run_status()
+        );
+        let (time, p, u) = latest_p_u(&case_dir);
+        assert_eq!(
+            time, "40",
+            "{label}: time 40 reconstructed at the case root"
+        );
+        assert!(!p.is_empty() && u.len() == 3 * p.len(), "{label}");
+        assert!(p.iter().chain(&u).all(|v| v.is_finite()), "{label}");
+        report.push_str(&format!(
+            "{label}: parallel solve after parallel mesh: {:?}, {} cells reconstructed at time {time}\n",
+            app.run_monitoring.run_status(),
+            p.len()
+        ));
+
+        // A stopped parallel run, then Resume: nothing it computed is lost.
+        set_end_time(&case_dir, "2000");
+        real_parallel_run(&mut app, label, Some(60));
+        assert_eq!(
+            app.run_monitoring.run_status(),
+            Some(run_control::session::RunStatus::Stopped)
+        );
+        // `Wsl2Bridge::cancel` signals the solver and returns without waiting for it to exit;
+        // seen on OpenFOAM 11, the solver still wrote one more time after Stop. The app does not
+        // yet wait for that exit either (issue #101). Until #101 is fixed, this test waits until
+        // the processor folders stop changing before reading what the stopped run left.
+        let mut stopped = processor_latest_times(&case_dir);
+        let mut unchanged = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while unchanged < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{label}: the stopped solver kept writing"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+            let now = processor_latest_times(&case_dir);
+            unchanged = if now == stopped { unchanged + 1 } else { 0 };
+            stopped = now;
+        }
+        let stopped_at: u32 = stopped
+            .iter()
+            .filter_map(|(_, t)| t.as_deref()?.parse().ok())
+            .max()
+            .expect("the stopped run's processor times");
+        assert!(stopped_at > 40, "{label}: {stopped:?}");
+        // Every time the stopped run wrote only inside the processor folders (none of them
+        // reconstructed): at least 3 parallel writes (issue #79 review round 1).
+        let mut unreconstructed: Vec<String> = std::fs::read_dir(case_dir.join("processor0"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.parse::<f64>().is_ok_and(|v| v > 0.0) && !case_dir.join(n).exists())
+            .collect();
+        unreconstructed.sort_by(|a, b| {
+            a.parse::<f64>()
+                .unwrap()
+                .total_cmp(&b.parse::<f64>().unwrap())
+        });
+        assert!(
+            unreconstructed.len() >= 50,
+            "{label}: at least 50 times written only in the processor folders: {unreconstructed:?}"
+        );
+        set_end_time(&case_dir, &(stopped_at + 10).to_string());
+        let resume_log = real_parallel_run(&mut app, label, None);
+        let resume_solving_ms =
+            LAST_RUN_SOLVING_AFTER_MS.load(std::sync::atomic::Ordering::Relaxed);
+        // The resume rebuilt only its own time at the case root; every earlier time is in the
+        // archive (a rename, not a rebuild), whole, in both processor folders.
+        let resume_time = stopped_at.to_string();
+        assert!(
+            case_dir.join(&resume_time).join("U").is_file()
+                && case_dir.join(&resume_time).join("p").is_file(),
+            "{label}: the resume time {resume_time} is at the case root\n{resume_log}"
+        );
+        assert!(
+            resume_log.contains(&format!("Reconstructing time {stopped_at},")),
+            "{label}: one time rebuilt\n{resume_log}"
+        );
+        let archives: Vec<PathBuf> = std::fs::read_dir(case_dir.join(".stokesfoam-decompositions"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(!archives.is_empty(), "{label}: an archive exists");
+        for t in unreconstructed.iter().filter(|t| **t != resume_time) {
+            assert!(
+                !case_dir.join(t).exists(),
+                "{label}: time {t} was not rebuilt at the case root"
+            );
+            for processor in ["processor0", "processor1"] {
+                assert!(
+                    archives
+                        .iter()
+                        .any(|a| a.join(processor).join(t).join("U").is_file()),
+                    "{label}: time {t} kept in the archive ({processor})"
+                );
+            }
+        }
+        assert!(
+            resume_log.contains("Earlier parallel results kept in .stokesfoam-decompositions/"),
+            "{label}\n{resume_log}"
+        );
+        // Wall-clock on a real solver: under load a single-time reconstruct has taken ~300 s on
+        // OF11. 600 s still separates it from the pre-#79 behaviour (rebuilding every written
+        // time took 28-56 min, #84) without failing on a busy machine.
+        assert!(
+            resume_solving_ms < 600_000,
+            "{label}: the resume took {resume_solving_ms} ms to reach its solver \
+             (rebuilding every time would take tens of minutes)"
+        );
+        let first = app.run_monitoring.samples().first().map(|s| s.iteration);
+        assert_eq!(
+            first,
+            Some(stopped_at + 1),
+            "{label}: resumed from the stopped run's time {stopped_at}"
+        );
+        let (time, _, _) = latest_p_u(&case_dir);
+        assert_eq!(time, (stopped_at + 10).to_string(), "{label}");
+        report.push_str(&format!(
+            "{label}: stopped with processor times {stopped:?}; resume rebuilt only {stopped_at} \
+             ({} other processor-only times kept in the archive), reached its solver in \
+             {resume_solving_ms} ms, continued from iteration {stopped_at} + 1 to {time}\n",
+            unreconstructed.len() - 1
+        ));
+        if let Some(evidence) = &evidence {
+            let out = evidence.join("issue-79").join(label);
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("mesh.log"), &mesh_log).unwrap();
+            std::fs::write(out.join("run.log"), &log).unwrap();
+            std::fs::write(out.join("resume.log"), &resume_log).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    eprintln!("{report}");
+    if let Some(evidence) = &evidence {
+        let out = evidence.join("issue-79");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("summary.txt"), &report).unwrap();
+    }
+}
+
 /// TOR-04-MVwrYN1 / TOR-04-b7idm8a / TOR-04-xubz6h0 / TOR-04-LbVVre3 / TOR-04-uNb7Htu, against
 /// the real solvers — a base case set up by the app (meshed and written by Case Setup, then its
 /// mesh removed so the headless run meshes it), run with `run-script sweep.toml --headless`:
@@ -7076,7 +7430,9 @@ fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
     let output = frames_until_visible(&ctx, &mut app, &["Add Refinement Box"]);
     assert!(painted(
         &output,
-        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note()
+        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note(
+            &app.geometry.domain
+        )
     ));
     press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
     let bounds = "From (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5) m";
@@ -7934,19 +8290,41 @@ fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_the_solver_runs() {
 /// menu bar takes 20 px of it).
 const MIN_CLIENT: egui::Vec2 = egui::vec2(1024.0, 748.0);
 
-/// Issue #53 / Layout floor: every painted text cut short at the left or right edge of the
-/// area it is drawn in (a field too narrow for its value, a label running off a panel). Text
-/// scrolled out of view vertically is not counted.
-fn horizontally_clipped_texts(output: &egui::FullOutput) -> Vec<String> {
-    fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+/// How a painted text loses part of itself (issue #125).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clip {
+    /// Cut at the left or right edge of the area it is drawn in.
+    Side,
+    /// A row cut through by the top or bottom edge of its area, so only part of it shows.
+    /// (A row scrolled out of view altogether is not a defect and is not counted.)
+    Vertical,
+    /// Shortened with an ellipsis (`Label::truncate`, a wrapping row limit): the rest is gone.
+    Elided,
+}
+
+/// Issue #125: every painted text that loses part of itself, and how — cut at a side, cut
+/// through vertically, or elided (`Galley::elided`, what `.truncate()` produces).
+fn clipped_texts(output: &egui::FullOutput) -> Vec<(Clip, String)> {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(Clip, String)>) {
         match shape {
             egui::Shape::Text(t) => {
                 let rect = t.galley.rect.translate(t.pos.to_vec2());
                 let text = t.galley.text().to_string();
+                if text.trim().is_empty() {
+                    return;
+                }
                 let visible_rows = rect.max.y > clip.min.y && rect.min.y < clip.max.y;
-                let cut = rect.max.x > clip.max.x + 1.0 || rect.min.x < clip.min.x - 1.0;
-                if !text.trim().is_empty() && visible_rows && cut {
-                    out.push(text);
+                if !visible_rows {
+                    return;
+                }
+                if rect.max.x > clip.max.x + 1.0 || rect.min.x < clip.min.x - 1.0 {
+                    out.push((Clip::Side, text.clone()));
+                }
+                if rect.min.y < clip.min.y - 1.0 || rect.max.y > clip.max.y + 1.0 {
+                    out.push((Clip::Vertical, text.clone()));
+                }
+                if t.galley.elided {
+                    out.push((Clip::Elided, text));
                 }
             }
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, out)),
@@ -7987,8 +8365,12 @@ fn test_issue_53_no_text_is_clipped_or_names_a_requirement_at_the_minimum_window
     WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
     let mut problems = Vec::new();
     let mut seen = |label: String, output: &egui::FullOutput| {
-        for text in horizontally_clipped_texts(output) {
-            problems.push(format!("{label}: clipped {text:?}"));
+        // At the minimum size a screen scrolls, so only side cuts and elision count; a row cut
+        // through vertically is a defect only where nothing needs to scroll (`TALL_WINDOW`).
+        for (kind, text) in clipped_texts(output) {
+            if kind != Clip::Vertical {
+                problems.push(format!("{label}: {kind:?} {text:?}"));
+            }
         }
         for text in text_list(output) {
             if text.contains("TOR-") {
@@ -8008,6 +8390,26 @@ fn test_issue_53_no_text_is_clipped_or_names_a_requirement_at_the_minimum_window
         frame(&ctx, &mut app, vec![]);
         let output = frame(&ctx, &mut app, vec![]);
         seen(format!("Case Setup step {step}"), &output);
+    }
+    // Issue #125: the same screens at a tall window, where nothing scrolls and a row cut
+    // through vertically is a defect too.
+    for tab in [0, 1, 3, 4, 5] {
+        app.active_tab = tab;
+        let heading = page_heading_for_tab(tab);
+        probe_clipping(
+            &ctx,
+            &mut app,
+            &format!("tab {tab}"),
+            heading,
+            &mut problems,
+        );
+    }
+    app.active_tab = 2;
+    for step in 0..4 {
+        app.case_setup.step_index = step;
+        let heading = page_heading_for_tab(2);
+        let label = format!("Case Setup step {step}");
+        probe_clipping(&ctx, &mut app, &label, heading, &mut problems);
     }
     WINDOW_SIZE.with(|s| s.set(SCREEN));
     assert!(problems.is_empty(), "{problems:#?}");
@@ -8266,7 +8668,20 @@ fn test_issue_98_chosen_missing_refusal_survives_open_settings_and_close() {
         "{:?}",
         text_list(&output)
     );
-    assert!(!painted(&output, "Mesh") || app.mesh.state == MeshState::Error);
+    // Issue #125: while the refusal shows, the screen is in its Error state and offers no Mesh
+    // button. Two "Mesh" labels are painted — the workflow tab and the page heading; a usable
+    // S-02 paints a third, the button.
+    assert_eq!(app.mesh.state, MeshState::Error);
+    let mesh_labels = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .count();
+    assert_eq!(
+        mesh_labels,
+        2,
+        "tab and heading, no Mesh button: {:?}",
+        text_list(&output)
+    );
     assert!(seen.lock().unwrap().is_empty(), "no mesher started");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -8435,6 +8850,53 @@ fn test_issue_98_focus_moves_to_the_restored_control_when_settings_closes() {
         focused.contains(run_button.center()),
         "focus is on the Run button: {focused:?} vs {run_button:?}"
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #125 (#104 re-review) — Given "Mesh" and "Run" were both refused for want of an
+/// installation, and the user opened Settings > OpenFOAM from S-02's banner, When they choose
+/// OpenFOAM 11 and close Settings (clearing both refusals), Then the Run control does not keep
+/// a pending focus request: moving to Run & Monitor later does not make focus jump to its Run
+/// button.
+#[test]
+fn test_issue_125_both_refusals_cleared_leaves_no_pending_run_focus() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue125-both-refusals");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    // Run and Mesh were both refused (set directly: a click on Run would itself leave focus
+    // on that button, which is not what is under test).
+    let refusal = app.openfoam.usable().unwrap_err().banner();
+    app.run_monitoring.show_refusal(refusal.clone());
+    app.mesh.show_refusal(refusal);
+    assert_eq!(
+        app.run_monitoring.state,
+        crate::screens::run_monitoring::ScreenState::Error
+    );
+    // Settings opens from S-02's banner and 11 is chosen.
+    app.active_tab = 1;
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    assert!(!app.mesh.showing_refusal());
+    assert_ne!(
+        app.run_monitoring.state,
+        crate::screens::run_monitoring::ScreenState::Error,
+        "both refusals cleared"
+    );
+    // The Mesh button took the focus. The user moves it away (egui ids are positional, so the
+    // first button of the next screen would otherwise inherit it) and goes on to Run & Monitor:
+    // the Run button is shown, with nothing focused on it.
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    assert!(ctx.memory(|m| m.focused()).is_none());
+    app.active_tab = 3;
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    let output2 = frame(&ctx, &mut app, vec![]);
+    let run_button = rect_of(&output2, RUN_BUTTON);
+    let _ = output;
+    let on_run = focused_rect(&ctx).is_some_and(|f| f.contains(run_button.center()));
+    assert!(!on_run, "focus jumped to Run: {:?}", focused_rect(&ctx));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -8704,4 +9166,401 @@ fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_f
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Issue #125 (#131 re-review) — Given a focus request for an S-01 field is pending while a
+/// modal (Settings > OpenFOAM) disables the screen, When frames run, Then the request is kept —
+/// not spent on a disabled field — and is applied once the modal closes. And a request that
+/// names a refinement box that no longer exists is dropped, not left to fire later.
+#[test]
+fn test_issue_125_s01_focus_request_waits_for_a_modal_and_drops_with_a_deleted_box() {
+    use crate::screens::geometry_workspace::S01Field;
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue125-s01-focus", 1);
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    app.active_tab = 0;
+    app.geometry.focus_request = Some(S01Field::Downstream);
+    app.openfoam.open = true;
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(app.any_modal_open());
+    assert_eq!(
+        app.geometry.focus_request,
+        Some(S01Field::Downstream),
+        "kept while the modal disables the screen"
+    );
+    app.openfoam.open = false;
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.geometry.focus_request, None, "applied once usable");
+    assert!(ctx.memory(|m| m.focused()).is_some(), "the field has focus");
+
+    // A request naming a box that was deleted first is dropped.
+    app.geometry.add_refinement_box();
+    assert_eq!(app.geometry.refinement_boxes.len(), 1);
+    app.geometry.focus_request = Some(S01Field::BoxHalfSize { index: 0, axis: 1 });
+    app.geometry.refinement_boxes.clear();
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        app.geometry.focus_request, None,
+        "no pending request for a gone box"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #125 (#131 re-review) — Given Mesh was refused on S-02 because of an invalid S-01
+/// value ("Cannot mesh: Downstream (chords) must be a number of 0 or more…"), When the user
+/// fixes the field on S-01, Then the banner is gone and S-02 offers "Mesh" again — it does not
+/// wait to be dismissed. It stays while any S-01 value is still invalid, and a banner that was
+/// not raised for an S-01 value is never cleared by it.
+#[test]
+fn test_issue_125_cannot_mesh_banner_clears_once_the_s01_field_is_valid() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue125-s01-banner", 1);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: -1.0,
+        downstream_chords: -1.0,
+    };
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.showing_s01_field_banner());
+    assert_eq!(app.active_tab, 0, "S-01 is shown, its field focused");
+
+    // One of the two fields is fixed: the other is still invalid, so the banner stays.
+    app.geometry.domain.upstream_chords = 10.0;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(app.mesh.showing_s01_field_banner(), "still invalid");
+    // The last one is fixed: the banner goes with the next frame, wherever the user is.
+    app.geometry.domain.downstream_chords = 20.0;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(!app.mesh.showing_s01_field_banner());
+    assert_eq!(app.mesh.state, MeshState::Empty, "back to offering Mesh");
+    assert!(app.mesh.error.is_none());
+    app.active_tab = 1;
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, "OK"), "{:?}", text_list(&output));
+
+    // A banner that is not an S-01 one (here: the material point) is left alone.
+    app.mesh.error = Some(ErrorBanner::new("Cannot mesh: elsewhere.", "Fix it.", "OK"));
+    app.mesh.state = MeshState::Error;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.error.is_some());
+    assert!(!app.mesh.clear_s01_field_banner());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #125 (#131 re-review) — Given Upstream is 0 chords, When the user looks at the note
+/// under "Add Refinement Box" and adds a box, Then the note says why that box gets no margin
+/// (and that Mesh is blocked until Upstream is above 0), and the box really is the body's
+/// bounds on the sides the domain does not leave room for. With Upstream above 0 the note is
+/// the plain one.
+#[test]
+fn test_issue_125_box_sizing_note_explains_a_zero_upstream_box() {
+    use crate::screens::geometry_workspace::GeometryWorkspace;
+    let dir = unique_dir("issue125-box-note");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+
+    // A usable domain: the plain note.
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    let plain = GeometryWorkspace::refinement_box_sizing_note(&app.geometry.domain);
+    assert!(!plain.contains("Upstream at 0"), "{plain}");
+    let output = frames_until_visible(&ctx, &mut app, &[&plain]);
+    assert!(!text_list(&output)
+        .iter()
+        .any(|t| t.contains("With Upstream at 0")));
+
+    // Upstream at 0: the note explains it, and the screen shows it.
+    app.geometry.domain.upstream_chords = 0.0;
+    let note = GeometryWorkspace::refinement_box_sizing_note(&app.geometry.domain);
+    assert!(note.starts_with(&plain), "the plain note comes first");
+    assert!(note.contains("With Upstream at 0 chords"), "{note}");
+    assert!(note.contains("no margin"), "{note}");
+    assert!(note.contains("Mesh is blocked"), "{note}");
+    assert!(!note.contains("Downstream at 0"), "{note}");
+    let output = frames_until_visible(&ctx, &mut app, &[&note, "Add Refinement Box"]);
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    frame(&ctx, &mut app, vec![]);
+    // The claim is true: the box is the body's own bounds in Y and Z (and at the upstream face).
+    assert_eq!(app.geometry.refinement_boxes.len(), 1);
+    let (box_min, box_max) = app.geometry.refinement_boxes[0].bounds();
+    let body = app.geometry.imported_mesh.as_ref().unwrap().bounding_box();
+    for axis in 0..3 {
+        assert_eq!(box_min[axis], body.min[axis], "min axis {axis}");
+    }
+    assert_eq!(box_max[1], body.max[1]);
+    assert_eq!(box_max[2], body.max[2]);
+
+    // Downstream at 0 as well: both reasons.
+    app.geometry.domain.downstream_chords = 0.0;
+    let both = GeometryWorkspace::refinement_box_sizing_note(&app.geometry.domain);
+    assert!(both.contains("With Upstream at 0") && both.contains("With Downstream at 0"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #125: renders the app as it is now at the minimum window (side cuts and elision count:
+/// the screen scrolls there) and at a tall one (nothing needs to scroll, so a row cut through
+/// vertically is a defect too), and records every clipped text under `label`.
+fn probe_clipping(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    label: &str,
+    expect: &str,
+    problems: &mut Vec<String>,
+) {
+    for (size, vertical) in [(MIN_CLIENT, false), (TALL_WINDOW, true)] {
+        WINDOW_SIZE.with(|s| s.set(size));
+        frame(ctx, app, vec![]);
+        let output = frame(ctx, app, vec![]);
+        // A probe of a state that is not on screen proves nothing.
+        if !text_list(&output).iter().any(|t| t.contains(expect)) {
+            problems.push(format!("{label} at {size:?}: {expect:?} is not on screen"));
+        }
+        for (kind, text) in clipped_texts(&output) {
+            if kind != Clip::Vertical || vertical {
+                problems.push(format!("{label} at {size:?}: {kind:?} {text:?}"));
+            }
+        }
+    }
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+}
+
+/// Issue #125 (#120 review) — The clip probe sees the states the populated-screens test does
+/// not: each screen's empty state, error banners, and every dialog — at the minimum window and
+/// at a tall one — and no text in them is cut at a side, cut through vertically, or elided.
+#[test]
+fn test_issue_125_no_text_is_clipped_in_empty_error_and_dialog_states() {
+    let mut problems = Vec::new();
+
+    // Empty states: a project with nothing in it, on every tab it can show.
+    let dir = unique_dir("issue125-clip-empty");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Clip Empty", crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    for tab in [0, 1, 4, 5] {
+        app.active_tab = tab;
+        probe_clipping(
+            &ctx,
+            &mut app,
+            &format!("empty, tab {tab}"),
+            page_heading_for_tab(tab),
+            &mut problems,
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Error states and banners, on an app with a mesh and a case set up.
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue125-clip-errors", 1);
+    let long = "the chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 is missing, so \
+                nothing could be started";
+    app.active_tab = 1;
+    app.mesh.show_refusal(ErrorBanner::new(
+        format!("Mesh was refused: {long}."),
+        "Open Settings > OpenFOAM to choose another, then click Mesh.",
+        "Open Settings",
+    ));
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "mesh refusal banner",
+        "Mesh was refused",
+        &mut problems,
+    );
+    app.mesh.clear_refusal();
+    app.mesh.error = Some(MeshWorkspace::s01_field_banner(
+        "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of chords.",
+    ));
+    app.mesh.state = MeshState::Error;
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "mesh S-01 field banner",
+        "Cannot mesh: Downstream",
+        &mut problems,
+    );
+    app.mesh.error = None;
+    app.mesh.state = MeshState::Empty;
+    app.active_tab = 3;
+    app.case_setup.solved = true;
+    app.run_monitoring.show_refusal(ErrorBanner::new(
+        format!("Run was refused: {long}."),
+        "Open Settings > OpenFOAM to choose another, then click Run.",
+        "Open Settings",
+    ));
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "run refusal banner",
+        "Run was refused",
+        &mut problems,
+    );
+    app.active_tab = 0;
+    app.project_banner = Some(ErrorBanner::new(
+        "The project could not be saved: the folder is not writable (access is denied).",
+        "Check the project folder is writable, then make another change.",
+        "Dismiss",
+    ));
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "project banner",
+        "The project could not be saved",
+        &mut problems,
+    );
+    app.project_banner = None;
+    app.geometry.error = Some(ErrorBanner::wsl2_unreachable("Ubuntu"));
+    app.geometry.state = ScreenState::Error;
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "geometry error banner",
+        "WSL2",
+        &mut problems,
+    );
+
+    // Dialogs.
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Clip Dialogs",
+        crate::project::Units::Meters,
+    );
+    app.active_tab = 0;
+    app.geometry.new_project_dialog_open = true;
+    app.geometry.new_project_name_error = Some(
+        "A project named 'Alpha Study' already exists. Choose a different name, or open it with Open Project….".to_string(),
+    );
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "New Project dialog",
+        "A project named",
+        &mut problems,
+    );
+    app.geometry.new_project_dialog_open = false;
+    // The Wrap Surface dialog is only offered for an imported surface.
+    let stl = dir.join("clip-cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.wrap_dialog_open = true;
+    app.geometry.wrap_resolution_error = Some(GeometryWorkspace::WRAP_RESOLUTION_ERROR.to_string());
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Wrap Surface dialog",
+        "Enter a wrap resolution",
+        &mut problems,
+    );
+    app.geometry.wrap_dialog_open = false;
+    app.openfoam.open = true;
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Settings > OpenFOAM",
+        "OpenFOAM",
+        &mut problems,
+    );
+    app.openfoam.open = false;
+    app.active_tab = 5;
+    app.history_trust.convergence.open_form();
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "New Convergence Study form",
+        "Refinement ratio",
+        &mut problems,
+    );
+    let persisted = force_stopped_mid_edit(&dir, "Clip Recover", 0);
+    let mut app = relaunch(persisted);
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Recover Project? dialog",
+        RECOVER_DIALOG_TITLE,
+        &mut problems,
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Issue #125 (#120 review) — The clip probe is not vacuous: given a label deliberately cut at
+/// its side, one cut through vertically, and one elided with `.truncate()`, it reports each of
+/// them — and reports nothing for a label that fits.
+#[test]
+fn test_issue_125_clip_probe_catches_a_deliberately_clipped_label() {
+    fn render(build: impl Fn(&mut egui::Ui)) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let mut output = None;
+        for _ in 0..2 {
+            ctx.begin_frame(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| build(ui));
+            output = Some(ctx.end_frame());
+        }
+        output.unwrap()
+    }
+    const LONG: &str = "a label that is far too long for the room it is given";
+
+    // Nothing cut: nothing reported.
+    let fits = render(|ui| {
+        ui.label("fits");
+    });
+    assert_eq!(clipped_texts(&fits), vec![]);
+
+    // Cut at the side: the clip rect is narrower than the text.
+    let side = render(|ui| {
+        ui.scope(|ui| {
+            let clip = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(30.0, 40.0));
+            ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+            ui.label(LONG);
+        });
+    });
+    assert_eq!(clipped_texts(&side), vec![(Clip::Side, LONG.to_string())]);
+
+    // Cut through vertically: the clip rect ends halfway down the row.
+    let vertical = render(|ui| {
+        ui.scope(|ui| {
+            let clip = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(380.0, 6.0));
+            ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+            ui.label("a row cut in half");
+        });
+    });
+    assert_eq!(
+        clipped_texts(&vertical),
+        vec![(Clip::Vertical, "a row cut in half".to_string())]
+    );
+
+    // Elided: `.truncate()` in a narrow area replaces the rest with an ellipsis.
+    let elided = render(|ui| {
+        ui.allocate_ui(egui::vec2(60.0, 20.0), |ui| {
+            ui.add(egui::Label::new(LONG).truncate());
+        });
+    });
+    let kinds: Vec<Clip> = clipped_texts(&elided).into_iter().map(|(k, _)| k).collect();
+    assert!(kinds.contains(&Clip::Elided), "{kinds:?}");
 }

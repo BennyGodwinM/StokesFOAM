@@ -541,16 +541,17 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
             "Log" => {
                 // Issue #53: the application's own log lines (what it writes to stderr), newest
                 // at the bottom.
-                let lines = crate::logging::recent_lines();
-                if lines.is_empty() {
+                // Issue #125: sized by the line count; only the rows on screen are copied.
+                let line_count = crate::logging::recent_line_count();
+                if line_count == 0 {
                     ui.label("StokesFOAM log output appears here.");
                 } else {
                     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
-                        .show_rows(ui, row_height, lines.len(), |ui, rows| {
-                            for line in &lines[rows] {
+                        .show_rows(ui, row_height, line_count, |ui, rows| {
+                            for line in crate::logging::recent_lines_in(rows) {
                                 ui.monospace(line);
                             }
                         });
@@ -1202,11 +1203,13 @@ impl StokesFoamApp {
         tracing::info!("OpenFOAM installation chosen; Mesh/Run refusal cleared");
         if self.openfoam.open {
             self.openfoam.forget_return_focus();
-            if cleared_mesh {
-                self.mesh.focus_restored_control();
-            }
-            if cleared_run {
-                self.run_monitoring.focus_restored_control();
+            // Issue #125: focus goes to the restored control of the screen the user is on (the
+            // one Settings was opened over). A flag set on the other screen would only fire
+            // later, when that screen is next shown, and pull focus there out of nowhere.
+            match self.active_tab {
+                1 if cleared_mesh => self.mesh.focus_restored_control(),
+                3 if cleared_run => self.run_monitoring.focus_restored_control(),
+                _ => {}
             }
         }
         ctx.request_repaint();
@@ -1444,6 +1447,18 @@ impl StokesFoamApp {
         // finished listing), and a ChosenMissing refusal must not vanish on Open Settings or
         // Refresh. It is decided again on the first frame after the detection settles.
         self.clear_settled_refusals(ctx);
+        // Issue #125: S-02's "Cannot mesh" banner for an invalid S-01 value goes once every S-01
+        // value is valid again (after the user fixes the field on S-01), not only on dismissal.
+        if self.mesh.showing_s01_field_banner()
+            && crate::screens::geometry_workspace::first_invalid_s01_field(
+                &self.geometry.domain,
+                &self.geometry.refinement_boxes,
+            )
+            .is_none()
+            && self.mesh.clear_s01_field_banner()
+        {
+            ctx.request_repaint();
+        }
 
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {
@@ -1501,6 +1516,7 @@ impl StokesFoamApp {
         // Keyboard & focus: a modal dialog disables every other control so Tab can only move
         // between the dialog's own controls.
         let modal_open = self.any_modal_open();
+        self.geometry.modal_open = modal_open;
         egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
             // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
             // drop to a second line at the 1024px minimum width instead of clipping.
@@ -1989,6 +2005,9 @@ impl StokesFoamApp {
         let mut history_action = None;
         if let Some(notice) = self.run_monitoring.residual_notice() {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
+        if let Some(note) = self.run_monitoring.archive_note() {
+            ui.label(note);
         }
         match self.run_monitoring.state {
             RunScreenState::Empty => {
