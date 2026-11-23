@@ -427,6 +427,71 @@ pub fn prepare_study(
     prepare_study_cancellable(original_case, study_dir, ratio, &AtomicBool::new(false))
 }
 
+/// Issue #41: a study's case geometry — `dimension` 2 or 3, which sets the representative cell
+/// size `h = N^(-1/d)`, and for a 2D case the hex blocks' local axis that is one cell thick in
+/// every block (the direction the study must not refine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StudyGeometry {
+    pub dimension: u8,
+    pub one_cell_axis: Option<usize>,
+}
+
+/// Issue #41: reads the geometry of the case in `case_dir`. It is 2D when its mesh
+/// (`constant/polyMesh/boundary`) has an `empty` patch (planar 2D) or a `wedge` patch
+/// (axisymmetric) — one cell thick, the front and back not solved — and 3D otherwise. A 2D
+/// case's one-cell direction is the local hex axis whose cell count is 1 in every block of its
+/// `system/blockMeshDict`; a 2D case without exactly one such axis is an error naming the
+/// problem, since refining it would add cells through the thickness.
+pub fn study_geometry(case_dir: &Path) -> io::Result<StudyGeometry> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let boundary_text =
+        std::fs::read_to_string(case_dir.join("constant").join("polyMesh").join("boundary"))
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("the case has no readable mesh (constant/polyMesh/boundary: {e})"),
+                )
+            })?;
+    let patches = post_processing::poly_mesh::parse_boundary(&boundary_text).map_err(|_| {
+        invalid("the case's constant/polyMesh/boundary file could not be read".to_string())
+    })?;
+    let two_d = patches
+        .iter()
+        .any(|p| p.patch_type == "empty" || p.patch_type == "wedge");
+    if !two_d {
+        return Ok(StudyGeometry {
+            dimension: 3,
+            one_cell_axis: None,
+        });
+    }
+    let dict =
+        std::fs::read_to_string(case_dir.join("system").join("blockMeshDict")).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("the case has no readable system/blockMeshDict ({e})"),
+            )
+        })?;
+    // Scaling by a tiny factor sets every count to 1; keeping axis k changes nothing exactly
+    // when axis k is already 1 in every block — so no cell-count parsing is duplicated here.
+    let rescale = |keep| meshing::case_writer::rescale_block_mesh_cells_except(&dict, 1e-9, keep);
+    let all_ones = rescale(None)?;
+    let one_cell_axes: Vec<usize> = (0..3)
+        .filter(|&k| rescale(Some(k)).is_ok_and(|t| t == all_ones))
+        .collect();
+    match one_cell_axes.as_slice() {
+        [axis] => Ok(StudyGeometry {
+            dimension: 2,
+            one_cell_axis: Some(*axis),
+        }),
+        _ => Err(invalid(
+            "the case is 2D (it has an empty or wedge patch) but its blockMeshDict blocks do \
+             not share exactly one direction that is one cell thick, so it cannot be refined \
+             in-plane"
+                .to_string(),
+        )),
+    }
+}
+
 /// `prepare_study`, checking `cancelled` before every file it copies — copying a large mesh
 /// can take a long time, and the UX Baseline requires anything over 10 s to be cancellable.
 /// A cancel returns an `Interrupted` error ("the study was cancelled").
@@ -451,10 +516,18 @@ pub fn prepare_study_cancellable(
             format!("the case has no readable system/blockMeshDict ({e})"),
         )
     })?;
-    // Fail before copying anything if the dict cannot be refined.
+    // Fail before copying anything if the dict cannot be refined. Issue #41: a 2D case keeps
+    // its one-cell direction one cell thick; only the in-plane directions are refined.
+    let geometry = study_geometry(original_case)?;
     let refined: Vec<String> = [ratio.value(), ratio.value().powi(2)]
         .iter()
-        .map(|f| meshing::case_writer::rescale_block_mesh_cells(&block_mesh_text, *f))
+        .map(|f| {
+            meshing::case_writer::rescale_block_mesh_cells_except(
+                &block_mesh_text,
+                *f,
+                geometry.one_cell_axis,
+            )
+        })
         .collect::<io::Result<_>>()?;
 
     std::fs::create_dir_all(study_dir)?;
@@ -811,6 +884,31 @@ pub(crate) mod tests {
         )
         .unwrap();
         write_owner(case_dir, cells);
+        write_boundary(
+            case_dir,
+            &[("inlet", "patch"), ("outlet", "patch"), ("walls", "wall")],
+        );
+    }
+
+    /// Writes `constant/polyMesh/boundary` in OpenFOAM's format with the given `(name, type)`
+    /// patches.
+    pub fn write_boundary(case_dir: &Path, patches: &[(&str, &str)]) {
+        let dir = case_dir.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = format!(
+            "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       \
+             polyBoundaryMesh;\n    object      boundary;\n}}\n\n{}\n(\n",
+            patches.len()
+        );
+        for (i, (name, kind)) in patches.iter().enumerate() {
+            text.push_str(&format!(
+                "    {name}\n    {{\n        type            {kind};\n        nFaces          \
+                 10;\n        startFace       {};\n    }}\n",
+                100 + 10 * i
+            ));
+        }
+        text.push_str(")\n");
+        std::fs::write(dir.join("boundary"), text).unwrap();
     }
 
     /// The solver a fake backend stands in for: on `blockMesh` it writes a mesh with the cell
@@ -1374,6 +1472,143 @@ pub(crate) mod tests {
         json.as_object_mut().unwrap().remove("run_id");
         let old: ConvergenceStudy = serde_json::from_value(json).unwrap();
         assert_eq!(old.run_id, None);
+    }
+
+    /// A pitzDaily-like 2D blockMeshDict: two blocks, one cell thick along the local x3 axis.
+    const TWO_D_DICT: &str =
+        "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (18 30 1) simpleGrading (1 1 1)\n    \
+         hex (1 8 9 2 5 10 11 6) (180 30 1) simpleGrading (1 1 1)\n);\n";
+
+    fn write_2d_case(case_dir: &Path, back: &str) {
+        write_base_case(case_dir, 1_000);
+        std::fs::write(case_dir.join("system").join("blockMeshDict"), TWO_D_DICT).unwrap();
+        write_boundary(
+            case_dir,
+            &[
+                ("inlet", "patch"),
+                ("walls", "wall"),
+                ("frontAndBack", back),
+            ],
+        );
+    }
+
+    /// Issue #41: a case with an `empty` (planar) or `wedge` (axisymmetric) patch is 2D, with
+    /// the blocks' shared one-cell axis; any other case is 3D. A 2D case whose blocks share no
+    /// single one-cell axis is a named error.
+    #[test]
+    fn test_issue_41_study_geometry_detects_2d_cases() {
+        let root = unique_dir("geometry");
+        let three_d = root.join("3d");
+        write_base_case(&three_d, 1_000);
+        assert_eq!(
+            study_geometry(&three_d).unwrap(),
+            StudyGeometry {
+                dimension: 3,
+                one_cell_axis: None
+            }
+        );
+        for back in ["empty", "wedge"] {
+            let case = root.join(back);
+            write_2d_case(&case, back);
+            assert_eq!(
+                study_geometry(&case).unwrap(),
+                StudyGeometry {
+                    dimension: 2,
+                    one_cell_axis: Some(2)
+                },
+                "{back}"
+            );
+        }
+        // One cell thick along x1 in one block and x3 in the other: no single axis.
+        let mixed = root.join("mixed");
+        write_2d_case(&mixed, "empty");
+        std::fs::write(
+            mixed.join("system/blockMeshDict"),
+            TWO_D_DICT.replace("(180 30 1)", "(1 30 18)"),
+        )
+        .unwrap();
+        let err = study_geometry(&mixed).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("one direction that is one cell thick"),
+            "{err}"
+        );
+        // No mesh at all.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(study_geometry(&bare)
+            .unwrap_err()
+            .to_string()
+            .contains("constant/polyMesh/boundary"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #41: preparing a 2D case's study refines only the in-plane directions — the
+    /// one-cell direction stays one cell thick in both refined copies.
+    #[test]
+    fn test_issue_41_2d_study_refines_in_plane_only() {
+        let root = unique_dir("prepare-2d");
+        let base = root.join("case");
+        write_2d_case(&base, "empty");
+        let dirs = prepare_study(&base, &root.join("s"), RefinementRatio::Two).unwrap();
+        let dict = |i: usize| {
+            std::fs::read_to_string(dirs[i].join("system").join("blockMeshDict")).unwrap()
+        };
+        assert_eq!(dict(0), TWO_D_DICT);
+        assert!(dict(1).contains("(36 60 1)") && dict(1).contains("(360 60 1)"));
+        assert!(dict(2).contains("(72 120 1)") && dict(2).contains("(720 120 1)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #41: a 2D study (d = 2) on a manufactured solution φ = φ∞ + C·h², h = N^(-1/2),
+    /// with 2:1 in-plane refinement (cell counts ×4 per step), recovers order p = 2 and the
+    /// 2:1 ratio — with d = 3 it would report p = 3 and r = 4^(1/3).
+    #[test]
+    fn test_issue_41_2d_study_uses_d_2() {
+        let root = unique_dir("study-2d");
+        let base = root.join("case");
+        write_2d_case(&base, "empty");
+        let dirs = prepare_study(&base, &root.join("s"), RefinementRatio::Two).unwrap();
+        let mut study = ConvergenceStudy::new(
+            1,
+            &base,
+            dirs,
+            RefinementRatio::Two,
+            vec![OutputQuantity::Cd],
+            3.0,
+        );
+        study.dimension = study_geometry(&base).unwrap().dimension;
+        assert_eq!(study.dimension, 2);
+        let two_d = |case: &str| {
+            let cells = match case {
+                "mesh-0" => 1_000,
+                "mesh-1" => 4_000,
+                _ => 16_000,
+            };
+            let h2 = 1.0 / cells as f64;
+            (
+                cells,
+                ForceValues {
+                    cd: 0.30 + 4.0 * h2,
+                    cl: 0.80,
+                    cm: 0.0,
+                },
+            )
+        };
+        let factory = fake_factory(Arc::new(Mutex::new(Vec::new())), Arc::new(two_d));
+        run_study(
+            &mut study,
+            &v2406(),
+            1,
+            &factory,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(study.is_complete(), "{:?}", study.failure);
+        let gci = study.results[0].gci;
+        assert!((gci.p - 2.0).abs() < 1e-9, "p = {}", gci.p);
+        assert!((gci.r21 - 2.0).abs() < 1e-9, "r21 = {}", gci.r21);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
