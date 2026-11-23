@@ -8578,3 +8578,50 @@ fn test_issue_125_s01_focus_request_waits_for_a_modal_and_drops_with_a_deleted_b
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #125 (#131 re-review) — Given Mesh was refused on S-02 because of an invalid S-01
+/// value ("Cannot mesh: Downstream (chords) must be a number of 0 or more…"), When the user
+/// fixes the field on S-01, Then the banner is gone and S-02 offers "Mesh" again — it does not
+/// wait to be dismissed. It stays while any S-01 value is still invalid, and a banner that was
+/// not raised for an S-01 value is never cleared by it.
+#[test]
+fn test_issue_125_cannot_mesh_banner_clears_once_the_s01_field_is_valid() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue125-s01-banner", 1);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: -1.0,
+        downstream_chords: -1.0,
+    };
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.showing_s01_field_banner());
+    assert_eq!(app.active_tab, 0, "S-01 is shown, its field focused");
+
+    // One of the two fields is fixed: the other is still invalid, so the banner stays.
+    app.geometry.domain.upstream_chords = 10.0;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(app.mesh.showing_s01_field_banner(), "still invalid");
+    // The last one is fixed: the banner goes with the next frame, wherever the user is.
+    app.geometry.domain.downstream_chords = 20.0;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(!app.mesh.showing_s01_field_banner());
+    assert_eq!(app.mesh.state, MeshState::Empty, "back to offering Mesh");
+    assert!(app.mesh.error.is_none());
+    app.active_tab = 1;
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, "OK"), "{:?}", text_list(&output));
+
+    // A banner that is not an S-01 one (here: the material point) is left alone.
+    app.mesh.error = Some(ErrorBanner::new("Cannot mesh: elsewhere.", "Fix it.", "OK"));
+    app.mesh.state = MeshState::Error;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.error.is_some());
+    assert!(!app.mesh.clear_s01_field_banner());
+    let _ = std::fs::remove_dir_all(&dir);
+}

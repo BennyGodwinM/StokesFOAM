@@ -1442,6 +1442,18 @@ impl StokesFoamApp {
         // finished listing), and a ChosenMissing refusal must not vanish on Open Settings or
         // Refresh. It is decided again on the first frame after the detection settles.
         self.clear_settled_refusals(ctx);
+        // Issue #125: S-02's "Cannot mesh" banner for an invalid S-01 value goes once every S-01
+        // value is valid again (after the user fixes the field on S-01), not only on dismissal.
+        if self.mesh.showing_s01_field_banner()
+            && crate::screens::geometry_workspace::first_invalid_s01_field(
+                &self.geometry.domain,
+                &self.geometry.refinement_boxes,
+            )
+            .is_none()
+            && self.mesh.clear_s01_field_banner()
+        {
+            ctx.request_repaint();
+        }
 
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {

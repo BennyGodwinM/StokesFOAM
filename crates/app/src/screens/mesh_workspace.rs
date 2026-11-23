@@ -99,6 +99,10 @@ pub struct MeshWorkspace {
     /// Issue #83 review: the S-01 field a refused Mesh named, for gui.rs to switch to S-01 and
     /// focus it (taken once), or `None`.
     pub s01_focus: Option<crate::screens::geometry_workspace::S01Field>,
+    /// Issue #125: the "Cannot mesh" banner a refused Mesh raised for an invalid S-01 value, and
+    /// the state it replaced — so it can be dropped, and that state restored, once every S-01
+    /// value is valid again (`clear_s01_field_banner`), not only when the user dismisses it.
+    s01_banner: Option<(ErrorBanner, ScreenState)>,
     /// TOR-02-Yo3vqyT: the viewport geometry for exactly the selected check's failed cells.
     pub highlight: Option<CellHighlight>,
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
@@ -196,6 +200,7 @@ impl Default for MeshWorkspace {
             last_outcome: None,
             highlighted_check: None,
             s01_focus: None,
+            s01_banner: None,
             highlight: None,
             highlight_problem: None,
             topology: None,
@@ -269,7 +274,17 @@ impl MeshWorkspace {
         if let Some((field, problem)) =
             crate::screens::geometry_workspace::first_invalid_s01_field(domain, refinement_boxes)
         {
-            self.error = Some(Self::s01_field_banner(&problem));
+            let banner = Self::s01_field_banner(&problem);
+            if !self.showing_s01_field_banner() {
+                let replaced = match self.state {
+                    ScreenState::Populated => ScreenState::Populated,
+                    _ => ScreenState::Empty,
+                };
+                self.s01_banner = Some((banner.clone(), replaced));
+            } else if let Some((shown, _)) = &mut self.s01_banner {
+                *shown = banner.clone();
+            }
+            self.error = Some(banner);
             self.state = ScreenState::Error;
             self.s01_focus = Some(field);
             return false;
@@ -1114,6 +1129,29 @@ impl MeshWorkspace {
         }
         self.error = Some(banner);
         self.state = ScreenState::Error;
+    }
+
+    /// Issue #125: whether the Error state still shows the banner a refused Mesh raised for an
+    /// invalid S-01 value (`begin_mesh`) — not one that has since been replaced by another.
+    pub fn showing_s01_field_banner(&self) -> bool {
+        self.state == ScreenState::Error
+            && self
+                .s01_banner
+                .as_ref()
+                .is_some_and(|(banner, _)| self.error.as_ref() == Some(banner))
+    }
+
+    /// Issue #125: the S-01 values are valid again, so the "Cannot mesh" banner that named one
+    /// no longer holds — it is dropped and the screen returns to the state it replaced (Empty
+    /// offers "Mesh", Populated "Re-mesh"). Returns whether a banner was cleared.
+    pub fn clear_s01_field_banner(&mut self) -> bool {
+        if !self.showing_s01_field_banner() {
+            return false;
+        }
+        let replaced = self.s01_banner.take().map(|(_, state)| state);
+        self.error = None;
+        self.state = replaced.unwrap_or(ScreenState::Empty);
+        true
     }
 
     /// Whether the Error state shows an OpenFOAM-installation refusal (`ErrorBanner::refusal`).
