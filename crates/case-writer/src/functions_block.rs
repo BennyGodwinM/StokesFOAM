@@ -121,9 +121,63 @@ pub fn remove_functions_entry(text: &str, name: &str) -> String {
     text.to_string()
 }
 
+/// The names of the entries directly inside `text`'s top-level `functions { ... }` block (each a
+/// line holding only an OpenFOAM word, at the block's first nesting level), in file order —
+/// empty when there is no such block. TOR-03-U7VCOFp uses it to remove every `<patch>_forces`
+/// entry when force and moment monitoring is switched off, including ones for patches that are
+/// no longer Wall patches.
+pub fn functions_entry_names(text: &str) -> Vec<String> {
+    let Some(close) = find_functions_block_close(text) else {
+        return Vec::new();
+    };
+    // The block's opening brace: the nearest `{` after the `functions` keyword that owns `close`.
+    let mut depth = 0i32;
+    let mut open = None;
+    for (i, b) in text.as_bytes()[..close].iter().enumerate().rev() {
+        match b {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => {
+                open = Some(i);
+                break;
+            }
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut depth = 0i32;
+    for line in text[open + 1..close].lines() {
+        let trimmed = line.trim();
+        if depth == 0 && is_valid_openfoam_word(trimmed) {
+            names.push(trimmed.to_string());
+        }
+        for c in line.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_functions_entry_names_lists_top_level_entries_only() {
+        let text = "application simpleFoam;\nfunctions\n{\n    wing_forces\n    {\n        type forces;\n        nested\n        {\n        }\n    }\n    forceCoeffs1\n    {\n        type forceCoeffs;\n    }\n}\n";
+        assert_eq!(
+            functions_entry_names(text),
+            vec!["wing_forces", "forceCoeffs1"]
+        );
+        assert!(functions_entry_names("application simpleFoam;\n").is_empty());
+    }
 
     #[test]
     fn test_remove_functions_entry_removes_only_that_entry() {

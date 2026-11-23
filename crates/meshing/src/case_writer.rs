@@ -29,67 +29,10 @@ pub const N_CELLS_BETWEEN_LEVELS: u32 = 3;
 /// `constant/polyMesh/boundary` exists yet to read the real patch list from.
 pub const DOMAIN_PATCH_NAME: &str = "domain";
 
-/// Issue #38: the length unit the geometry's coordinates (the imported STL, the refinement
-/// boxes, the material point) are in — the project's unit (TOR-01-SSU1p1F). OpenFOAM reads
-/// every length in metres, so the case writer converts each coordinate it writes with
-/// `to_metres`; nothing OpenFOAM reads is left in the geometry's own unit. There is no default:
-/// the caller names the unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LengthUnit {
-    Millimetre,
-    Metre,
-    Inch,
-}
-
-impl LengthUnit {
-    /// The unit's symbol as the Mesh Workspace shows it next to a length ("mm", "m", "in").
-    pub fn symbol(self) -> &'static str {
-        match self {
-            LengthUnit::Millimetre => "mm",
-            LengthUnit::Metre => "m",
-            LengthUnit::Inch => "in",
-        }
-    }
-
-    /// The exact metres per one of this unit (1 in = 0.0254 m by definition).
-    pub fn metres_per_unit(self) -> f64 {
-        match self {
-            LengthUnit::Millimetre => 1e-3,
-            LengthUnit::Metre => 1.0,
-            LengthUnit::Inch => 0.0254,
-        }
-    }
-
-    /// `value` (in this unit) in metres. Millimetres divide by 1000 rather than multiply by
-    /// 1e-3, so a whole number of millimetres converts to the correctly rounded metre value
-    /// (1000 mm × 100 mm → exactly the `0.1` a metre project writes).
-    pub fn to_metres(self, value: f64) -> f64 {
-        match self {
-            LengthUnit::Millimetre => value / 1000.0,
-            LengthUnit::Metre => value,
-            LengthUnit::Inch => value * 0.0254,
-        }
-    }
-
-    /// `value` (in this unit) as the metre value the case files carry: converted in `f64`, then
-    /// written at `f32` precision — the precision the geometry's coordinates are stored in
-    /// (`TriangleMesh` is `f32`), so no digit past what the geometry holds is written. Same
-    /// physical geometry ⇒ same case text in every unit (a 100 mm edge and a 0.1 m edge both
-    /// write `0.1`).
-    pub fn to_written_metres(self, value: f64) -> f32 {
-        self.to_metres(value) as f32
-    }
-
-    /// `metres` converted back to this unit — how a coordinate read from the SI mesh
-    /// (`constant/polyMesh/points`) is placed over the geometry, which stays in its own unit.
-    pub fn from_metres(self, metres: f64) -> f64 {
-        match self {
-            LengthUnit::Millimetre => metres * 1000.0,
-            LengthUnit::Metre => metres,
-            LengthUnit::Inch => metres / 0.0254,
-        }
-    }
-}
+/// Issue #38: the project's length unit; every length this writer emits is converted to metres
+/// with it. Defined in `case_writer::units` (Epic KkBQccl: the Case Setup Wizard needs the same
+/// table) and re-exported here so `meshing::case_writer::LengthUnit` keeps working.
+pub use case_writer::units::LengthUnit;
 
 /// Issue #38 review: the comment line `write_case` puts in every `blockMeshDict` it writes —
 /// the case's own record that its lengths (and so the mesh `blockMesh`/`snappyHexMesh` build

@@ -156,9 +156,51 @@ pub fn named_patches_check(case_dir: &Path, named: &[String]) -> Option<QualityC
     })
 }
 
+/// The patches named on the Geometry Workspace for a case `case_writer::write_case` wrote, read
+/// back from the case itself: one `solid` per named patch in `constant/triSurface/geometry.stl`,
+/// leaving out `UNNAMED_REGION` (faces no patch names). A headless run has no S-01 state, so it
+/// takes the names from here for the same "Named patches" check the Mesh Workspace applies.
+pub fn named_patches_in_case(case_dir: &Path) -> Result<Vec<String>, String> {
+    let path = case_dir.join("constant/triSurface/geometry.stl");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {} ({e})", path.display()))?;
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("solid") {
+            if let Some(name) = words.next() {
+                if name != crate::case_writer::UNNAMED_REGION && !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tor_02_eiousox_named_patches_read_back_from_the_written_case() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-named-patches-in-case-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("constant/triSurface")).unwrap();
+        std::fs::write(
+            dir.join("constant/triSurface/geometry.stl"),
+            "solid wing\nendsolid wing\nsolid geometry\nendsolid geometry\nsolid tail\nendsolid tail\n",
+        )
+        .unwrap();
+        assert_eq!(
+            named_patches_in_case(&dir).unwrap(),
+            vec!["wing".to_string(), "tail".to_string()]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(named_patches_in_case(&dir).is_err());
+    }
 
     /// A boundary file in the form OpenFOAM v2406's snappyHexMesh writes.
     pub(crate) fn boundary_text(wing_faces: usize) -> String {

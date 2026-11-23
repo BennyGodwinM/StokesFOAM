@@ -200,6 +200,19 @@ impl MeshRunOutcome {
                 .unwrap_or(FailureCause::ExitedWithError),
         )
     }
+
+    /// The mesh quality gate (TOR-02-O3QQncJ / TOR-02-hE7TqDN), shared by the Mesh Workspace and
+    /// headless runs: every stage ran, checkMesh's report was read, and every check passed.
+    pub fn passes_quality_gate(&self) -> bool {
+        self.stage_failed.is_none()
+            && !self.checks.is_empty()
+            && self.checks.iter().all(|c| c.passed)
+    }
+
+    /// The first check that failed the gate, if one did.
+    pub fn first_failed_check(&self) -> Option<&QualityCheck> {
+        self.checks.iter().find(|c| !c.passed)
+    }
 }
 
 /// Reads each failed check's cells from the set `checkMesh` wrote for it. A set that can't be

@@ -320,7 +320,7 @@ impl MeshWorkspace {
                     kind: "mesh_resolution".to_string(),
                     description: ResolutionPanel::history_description(
                         &self.mesh_settings,
-                        unit.symbol(),
+                        unit.label(),
                     ),
                     ..Default::default()
                 },
@@ -558,9 +558,10 @@ impl MeshWorkspace {
         if self.override_recorded {
             return true;
         }
-        self.last_outcome.as_ref().is_some_and(|o| {
-            o.stage_failed.is_none() && !o.checks.is_empty() && o.checks.iter().all(|c| c.passed)
-        })
+        // The same gate headless runs apply (`MeshRunOutcome::passes_quality_gate`).
+        self.last_outcome
+            .as_ref()
+            .is_some_and(MeshRunOutcome::passes_quality_gate)
     }
 
     pub fn checks(&self) -> &[QualityCheck] {
@@ -856,7 +857,7 @@ impl MeshWorkspace {
     pub fn render_resolution(&mut self, ui: &mut egui::Ui) -> ResolutionAction {
         let unit = self
             .length_unit
-            .map(|u| u.symbol())
+            .map(|u| u.label())
             .unwrap_or("project unit");
         ui.separator();
         let action = self.resolution.ui(ui, unit);

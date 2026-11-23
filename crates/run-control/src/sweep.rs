@@ -360,6 +360,9 @@ pub struct CaseOutcome {
     /// Where this case's solver log was written (`<dir>/run.log`) — `None` only if the backend
     /// never started (e.g. an unreachable distribution) or the log could not be written.
     pub log_path: Option<PathBuf>,
+    /// TOR-04-MVwrYN1: where this case's meshing log was written (`<dir>/mesh.log`), when the
+    /// case was meshed before its solve.
+    pub mesh_log_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -394,12 +397,23 @@ fn start_error_text(error: &BackendError) -> String {
     }
 }
 
+/// What runs before a case's solver, on the case's own backend: `Ok(Some(log))` when it
+/// meshed the case (the log it wrote), `Ok(None)` when there was nothing to do, `Err(why)` to
+/// fail the case without starting its solver. The app supplies the headless one (meshing an
+/// unmeshed case with the shared mesher and quality gate — `app::cli::headless_mesh`).
+pub type PreSolve = Arc<
+    dyn Fn(&Path, &OpenFoamInstallation, &mut dyn Backend) -> Result<Option<PathBuf>, String>
+        + Send
+        + Sync,
+>;
+
 /// Runs one case to completion on the calling worker thread.
 fn run_one_case(
     index: usize,
     dir: PathBuf,
     installation: &OpenFoamInstallation,
-    backend: Box<dyn Backend + Send>,
+    mut backend: Box<dyn Backend + Send>,
+    pre_solve: &PreSolve,
 ) -> CaseOutcome {
     let started_at = SystemTime::now();
     let mut outcome = CaseOutcome {
@@ -410,7 +424,16 @@ fn run_one_case(
         started_at,
         failure: None,
         log_path: None,
+        mesh_log_path: None,
     };
+    match pre_solve(&outcome.dir, installation, &mut *backend) {
+        Ok(mesh_log) => outcome.mesh_log_path = mesh_log,
+        Err(why) => {
+            outcome.mesh_log_path = Some(outcome.dir.join("mesh.log")).filter(|p| p.is_file());
+            outcome.failure = Some(why);
+            return outcome;
+        }
+    }
     // Headless sweep cases each run single-process; concurrency comes from running several
     // cases at once (the sweep's own concurrency limit), not from decomposing any one of them.
     let mut session = match RunSession::start(installation, &outcome.dir, backend, 1) {
@@ -460,6 +483,25 @@ pub fn run_sweep(
     make_backend: impl Fn(usize) -> Box<dyn Backend + Send> + Send + Sync + 'static,
     on_progress: impl Fn(SweepProgress) + Send + Sync + 'static,
 ) -> SweepReport {
+    run_sweep_with(
+        variant_dirs,
+        concurrency,
+        installation,
+        make_backend,
+        on_progress,
+        Arc::new(|_, _, _| Ok(None)),
+    )
+}
+
+/// `run_sweep`, running `pre_solve` on each case before its solver (headless meshing).
+pub fn run_sweep_with(
+    variant_dirs: &[PathBuf],
+    concurrency: usize,
+    installation: &OpenFoamInstallation,
+    make_backend: impl Fn(usize) -> Box<dyn Backend + Send> + Send + Sync + 'static,
+    on_progress: impl Fn(SweepProgress) + Send + Sync + 'static,
+    pre_solve: PreSolve,
+) -> SweepReport {
     let queue: VecDeque<(usize, PathBuf)> = variant_dirs.iter().cloned().enumerate().collect();
     let queue = Arc::new(Mutex::new(queue));
     let make_backend = Arc::new(make_backend);
@@ -478,6 +520,7 @@ pub fn run_sweep(
         let queue = Arc::clone(&queue);
         let make_backend = Arc::clone(&make_backend);
         let on_progress = Arc::clone(&on_progress);
+        let pre_solve = Arc::clone(&pre_solve);
         let installation = installation.clone();
         let completed = Arc::clone(&completed);
         let failed = Arc::clone(&failed);
@@ -491,7 +534,7 @@ pub fn run_sweep(
                 dir: dir.clone(),
             });
             let backend = make_backend(index);
-            let outcome = run_one_case(index, dir, &installation, backend);
+            let outcome = run_one_case(index, dir, &installation, backend, &pre_solve);
             if outcome.failed {
                 failed.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -855,5 +898,107 @@ mod tests {
         fn cancel(&mut self) -> Result<(), wsl2_bridge::BackendError> {
             self.inner.cancel()
         }
+    }
+}
+
+#[cfg(test)]
+mod pre_solve_tests {
+    use super::*;
+    use stub_backend::StubBackend;
+    use wsl2_bridge::OpenFoamVersion;
+
+    fn case_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-pre-solve-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "endTime 10;\n").unwrap();
+        dir
+    }
+
+    fn v11() -> OpenFoamInstallation {
+        OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11)
+    }
+
+    /// TOR-04-MVwrYN1: the pre-solve step runs on the case's own backend, with the resolved
+    /// installation, before the solver; its mesh log is recorded on the case.
+    #[test]
+    fn test_tor_04_mvwryn1_pre_solve_runs_before_the_solver() {
+        let dir = case_dir("before");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let observations = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&observations);
+        let pre_solve: PreSolve = Arc::new(move |case, installation, backend| {
+            record
+                .lock()
+                .unwrap()
+                .push((case.to_path_buf(), installation.key()));
+            backend
+                .start(&installation.distribution, "blockMesh", &[])
+                .map_err(|e| format!("{e:?}"))?;
+            while backend.try_wait().is_none() {}
+            Ok(Some(case.join("mesh.log")))
+        });
+        let report = run_sweep_with(
+            std::slice::from_ref(&dir),
+            1,
+            &v11(),
+            move |_| {
+                let backend = StubBackend::new().with_exit_code(0);
+                *keep.lock().unwrap() = Some(backend.observations());
+                Box::new(backend) as Box<dyn Backend + Send>
+            },
+            |_| {},
+            pre_solve,
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(dir.clone(), "Ubuntu:11".to_string())]
+        );
+        let obs = observations.lock().unwrap().clone().unwrap();
+        let programs: Vec<String> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.launched.clone())
+            .collect();
+        assert_eq!(programs, ["blockMesh", "foamRun"]);
+        let case = &report.cases[0];
+        assert!(!case.failed, "{:?}", case.failure);
+        assert_eq!(case.mesh_log_path, Some(dir.join("mesh.log")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pre-solve refusal (a failed mesh, a failed quality gate) fails that case with its
+    /// reason and starts no solver.
+    #[test]
+    fn test_pre_solve_refusal_fails_the_case_without_a_solver() {
+        let dir = case_dir("refused");
+        let observations = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&observations);
+        let report = run_sweep_with(
+            std::slice::from_ref(&dir),
+            1,
+            &v11(),
+            move |_| {
+                let backend = StubBackend::new().with_exit_code(0);
+                *keep.lock().unwrap() = Some(backend.observations());
+                Box::new(backend) as Box<dyn Backend + Send>
+            },
+            |_| {},
+            Arc::new(|_, _, _| Err("the mesh failed the quality check".to_string())),
+        );
+        let case = &report.cases[0];
+        assert!(case.failed);
+        assert_eq!(
+            case.failure.as_deref(),
+            Some("the mesh failed the quality check")
+        );
+        let obs = observations.lock().unwrap().clone().unwrap();
+        assert!(obs.lock().unwrap().is_empty(), "no solver started");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

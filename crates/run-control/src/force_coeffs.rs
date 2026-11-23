@@ -2,13 +2,12 @@
 //! TOR-04-PAzJ5Rl.
 //!
 //! The two OpenFOAM distributions this project targets name and lay out this file differently:
-//! OpenFOAM 11 writes `forceCoeffs.dat` with columns `Time Cm Cd Cl Cl(f) Cl(r)`; ESI OpenFOAM
-//! v2406 writes `coefficient.dat` with columns `Time Cd Cs Cl CmRoll CmPitch CmYaw ...` (no
-//! single `Cm` column — the aircraft pitching moment is `CmPitch`). Both layouts are documented
-//! here from OpenFOAM's published function-object documentation, not confirmed against a real
-//! run of either distribution in this session — that confirmation is the project's own
-//! nightly/weekly validation gate (mirrors `residual.rs`'s own disclaimer for the same
-//! convention). `ForceCoeffsFileFormat::detect` picks the layout from the file's name.
+//! OpenFOAM 11 writes `forceCoeffs.dat` (`Time Cm Cd Cl Cl(f) Cl(r)`); ESI OpenFOAM v2406 writes
+//! `coefficient.dat` — on a real run (Epic KkBQccl, WSL2 backend)
+//! `Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw …`, with the pitching moment in
+//! `CmPitch`. The columns are therefore read by name from the file's own `# Time …` header line
+//! (`CoeffColumns`); `ForceCoeffsFileFormat::detect` (from the file name) only picks the layout
+//! assumed before a header has been read.
 
 use std::path::{Path, PathBuf};
 
@@ -42,43 +41,100 @@ impl ForceCoeffsFileFormat {
     }
 }
 
-/// Parses every data row in a `forceCoeffs`/`coefficient` output file's text, using `format`'s
-/// column layout.
-pub fn parse_force_coeffs_text(text: &str, format: ForceCoeffsFileFormat) -> Vec<ForceCoeffSample> {
-    let min_cols = match format {
-        ForceCoeffsFileFormat::OpenFoam11 => 4,
-        ForceCoeffsFileFormat::Esi => 6,
-    };
-    text.lines()
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .filter_map(|line| {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < min_cols {
-                return None;
-            }
-            let time: f64 = cols[0].parse().ok()?;
-            let (cm, cd, cl) = match format {
-                // Time Cm Cd Cl ...
-                ForceCoeffsFileFormat::OpenFoam11 => (
-                    cols[1].parse().ok()?,
-                    cols[2].parse().ok()?,
-                    cols[3].parse().ok()?,
-                ),
-                // Time Cd Cs Cl CmRoll CmPitch CmYaw ...
-                ForceCoeffsFileFormat::Esi => (
-                    cols[5].parse().ok()?,
-                    cols[1].parse().ok()?,
-                    cols[3].parse().ok()?,
-                ),
-            };
-            Some(ForceCoeffSample {
-                iteration: time as u32,
-                cl,
-                cd,
-                cm,
-            })
+/// Where Cd, Cl, and the pitching-moment coefficient sit in a coefficient file's data rows
+/// (column 0 is the time). Epic KkBQccl / #63: read from the file's own `# Time …` header line,
+/// because the real layouts differ from the documented ones — a real OpenFOAM v2406
+/// `coefficient.dat` is `Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw …` (seen on the
+/// WSL2 backend), not `Time Cd Cs Cl CmRoll CmPitch` as this module had assumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoeffColumns {
+    pub cd: usize,
+    pub cl: usize,
+    pub cm: usize,
+}
+
+impl CoeffColumns {
+    /// The columns a `# Time …` header line names: `Cd`, `Cl`, and the pitching moment —
+    /// `CmPitch` (v2406) or `Cm` (OpenFOAM 11). `None` for any other line.
+    pub fn from_header(line: &str) -> Option<Self> {
+        let names: Vec<&str> = line
+            .trim_start()
+            .strip_prefix('#')?
+            .split_whitespace()
+            .collect();
+        if names.first() != Some(&"Time") {
+            return None;
+        }
+        let at = |name: &str| names.iter().position(|n| *n == name);
+        Some(Self {
+            cd: at("Cd")?,
+            cl: at("Cl")?,
+            cm: at("CmPitch").or_else(|| at("Cm"))?,
         })
-        .collect()
+    }
+
+    /// The layout to assume for rows read before (or without) a header line: the one the real
+    /// solver of `format`'s distribution writes.
+    pub fn default_for(format: ForceCoeffsFileFormat) -> Self {
+        match format {
+            // Time Cm Cd Cl Cl(f) Cl(r)
+            ForceCoeffsFileFormat::OpenFoam11 => Self {
+                cm: 1,
+                cd: 2,
+                cl: 3,
+            },
+            // Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw …
+            ForceCoeffsFileFormat::Esi => Self {
+                cd: 1,
+                cl: 4,
+                cm: 7,
+            },
+        }
+    }
+}
+
+/// The data rows of `text` as samples, reading each with `columns` — updated by any `# Time …`
+/// header line met on the way.
+fn parse_rows(text: &str, columns: &mut CoeffColumns) -> Vec<ForceCoeffSample> {
+    let mut samples = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if let Some(found) = CoeffColumns::from_header(trimmed) {
+                *columns = found;
+            }
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let value = |i: usize| cols.get(i).and_then(|c| c.parse::<f64>().ok());
+        let (Some(time), Some(cd), Some(cl), Some(cm)) = (
+            value(0),
+            value(columns.cd),
+            value(columns.cl),
+            value(columns.cm),
+        ) else {
+            continue;
+        };
+        samples.push(ForceCoeffSample {
+            iteration: time as u32,
+            cl,
+            cd,
+            cm,
+        });
+    }
+    samples
+}
+
+/// Parses every complete data row in a `forceCoeffs`/`coefficient` output file's text — columns
+/// located by the file's own header line, else `format`'s real layout. A final line with no
+/// trailing newline may still be mid-write (a cut-off number parses as a wrong value), so it is
+/// never read — the same rule `ForceCoeffsTail::poll` applies.
+pub fn parse_force_coeffs_text(text: &str, format: ForceCoeffsFileFormat) -> Vec<ForceCoeffSample> {
+    let complete = &text[..text.rfind('\n').map(|i| i + 1).unwrap_or(0)];
+    parse_rows(complete, &mut CoeffColumns::default_for(format))
 }
 
 /// Reads and parses whichever forceCoeffs output file is at `path`, auto-detecting its column
@@ -102,6 +158,8 @@ pub struct ForceCoeffsTail {
     offset: u64,
     partial: String,
     polls_since_search: u32,
+    /// The columns the file's header line named (read once it has been tailed).
+    columns: Option<CoeffColumns>,
 }
 
 impl ForceCoeffsTail {
@@ -130,6 +188,7 @@ impl ForceCoeffsTail {
         if reset {
             self.offset = 0;
             self.partial.clear();
+            self.columns = None;
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return TailUpdate::Appended(Vec::new());
@@ -143,7 +202,11 @@ impl ForceCoeffsTail {
         // Only whole lines are parsed: the solver may be mid-way through writing the last one.
         let complete_len = self.partial.rfind('\n').map(|i| i + 1).unwrap_or(0);
         let complete: String = self.partial.drain(..complete_len).collect();
-        let samples = parse_force_coeffs_text(&complete, ForceCoeffsFileFormat::detect(&path));
+        let mut columns = self
+            .columns
+            .unwrap_or_else(|| CoeffColumns::default_for(ForceCoeffsFileFormat::detect(&path)));
+        let samples = parse_rows(&complete, &mut columns);
+        self.columns = Some(columns);
         if reset {
             TailUpdate::Reset(samples)
         } else {
@@ -214,6 +277,49 @@ impl MonitoredQuantity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TOR-04-PAzJ5Rl / TOR-03-PgMEjaV (#63): a real OpenFOAM v2406 `coefficient.dat` (header
+    /// and first row copied from the wing-box validation run) reads Cd, Cl, and CmPitch from the
+    /// columns its header names — not from the documented-but-wrong `Time Cd Cs Cl CmRoll
+    /// CmPitch` positions, which would have plotted Cd(r) as Cl and Cl(f) as Cm.
+    #[test]
+    fn test_tor_04_pazj5rl_real_v2406_coefficient_columns_by_header() {
+        let text = "# Force and moment coefficients\n# pitchAxis         : (0.000000000000e+00 1.000000000000e+00 0.000000000000e+00)\n#\n# Time              \tCd                  \tCd(f)               \tCd(r)               \tCl                  \tCl(f)               \tCl(r)               \tCmPitch             \tCmRoll              \tCmYaw               \tCs                  \tCs(f)               \tCs(r)               \n1                   \t5.252110243266e-03\t2.642476765530e-03\t2.609633477737e-03\t-1.244528754655e-06\t5.249663877394e-04\t-5.262109164941e-04\t5.255886521167e-04\t1.642164389647e-05\t1.374327798826e-03\t-1.648e-04\t1e-3\t2e-3\t3e-3\n";
+        assert_eq!(
+            CoeffColumns::from_header(text.lines().nth(3).unwrap()),
+            Some(CoeffColumns {
+                cd: 1,
+                cl: 4,
+                cm: 7
+            })
+        );
+        let samples = parse_force_coeffs_text(text, ForceCoeffsFileFormat::Esi);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].iteration, 1);
+        assert_eq!(samples[0].cd, 5.252110243266e-03);
+        assert_eq!(samples[0].cl, -1.244528754655e-06);
+        assert_eq!(samples[0].cm, 5.255886521167e-04);
+    }
+
+    /// A whole-file read never parses a last line the solver is still writing: the previous
+    /// complete row is the last sample.
+    #[test]
+    fn test_whole_file_read_skips_truncated_last_line() {
+        let text = "# Time Cm Cd Cl\n1 0.01 0.02 0.03\n2 0.011 0.021 0.0";
+        let samples = parse_force_coeffs_text(text, ForceCoeffsFileFormat::OpenFoam11);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].cl, 0.03);
+    }
+
+    /// Without a header line, each format's real column layout is assumed.
+    #[test]
+    fn test_headerless_rows_use_each_formats_real_layout() {
+        let row = "7 1 2 3 4 5 6 7 8\n";
+        let esi = parse_force_coeffs_text(row, ForceCoeffsFileFormat::Esi);
+        assert_eq!((esi[0].cd, esi[0].cl, esi[0].cm), (1.0, 4.0, 7.0));
+        let of11 = parse_force_coeffs_text(row, ForceCoeffsFileFormat::OpenFoam11);
+        assert_eq!((of11[0].cm, of11[0].cd, of11[0].cl), (1.0, 2.0, 3.0));
+    }
 
     /// TOR-04-PAzJ5Rl: OpenFOAM 11's `forceCoeffs.dat` layout (`Time Cm Cd Cl Cl(f) Cl(r)`)
     /// parses into exactly matching samples, with the extra trailing columns simply ignored.

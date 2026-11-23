@@ -27,6 +27,12 @@ pub struct ResidualSample {
 pub struct ResidualAccumulator {
     current_iteration: Option<u32>,
     current_fields: BTreeMap<String, f64>,
+    /// Epic 5VCJdAl review: the first `Time = …` value that could not be read as an iteration
+    /// (e.g. `Time = 12 CAD`, `Time = 0.5s`), kept so the run can say so instead of silently
+    /// recording nothing.
+    unreadable_time: Option<String>,
+    /// Whether any `Time = …` line was read.
+    read_any_time: bool,
 }
 
 impl ResidualAccumulator {
@@ -42,6 +48,11 @@ impl ResidualAccumulator {
                     finished.push(sample);
                 }
                 self.current_iteration = Some(iteration);
+                self.read_any_time = true;
+            } else if let Some(value) = time_line_value(line) {
+                if self.unreadable_time.is_none() {
+                    self.unreadable_time = Some(value.to_string());
+                }
             } else if is_execution_time_line(line) {
                 // TOR-04-alxx3vv: OpenFOAM ends every iteration with `ExecutionTime = ...`, so the
                 // iteration is complete (and its plot point due) now — not one iteration later,
@@ -54,6 +65,16 @@ impl ResidualAccumulator {
             }
         }
         finished
+    }
+
+    /// Epic 5VCJdAl review (no silent fallback): when the solver prints `Time = …` lines but
+    /// none of them is an iteration number this parser can read, the text of the first one —
+    /// the run then records no residual samples and convergence cannot be detected.
+    pub fn unreadable_time_format(&self) -> Option<&str> {
+        if self.read_any_time {
+            return None;
+        }
+        self.unreadable_time.as_deref()
     }
 
     /// Finalizes the in-progress iteration (if any) into a `ResidualSample`, e.g. once the
@@ -72,6 +93,11 @@ impl ResidualAccumulator {
 /// `ExecutionTime = 1.23 s  ClockTime = 2 s` — the last line OpenFOAM prints for an iteration.
 fn is_execution_time_line(line: &str) -> bool {
     line.trim_start().starts_with("ExecutionTime = ")
+}
+
+/// The value after `Time = ` on a time line, whatever its format.
+fn time_line_value(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("Time = ").map(str::trim)
 }
 
 /// `Time = 12` (ESI OpenFOAM v2406) or `Time = 12s` (OpenFOAM 11's `foamRun` prints the time
@@ -115,6 +141,29 @@ pub fn is_converged(sample: &ResidualSample) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Epic 5VCJdAl review (no silent fallback): an engine solver's `Time = 12 CAD`, or a
+    /// non-integer `Time = 0.5s`, is not an iteration — no sample is invented, and the format is
+    /// reported. A run whose time lines do parse reports nothing.
+    #[test]
+    fn test_unreadable_time_lines_are_reported_not_ignored() {
+        for (time, value) in [("Time = 12 CAD", "12 CAD"), ("Time = 0.5s", "0.5s")] {
+            let mut acc = ResidualAccumulator::default();
+            let lines: Vec<String> = [
+                time,
+                "smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.1, No Iterations 3",
+                "ExecutionTime = 0.1 s  ClockTime = 0 s",
+            ]
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+            assert!(acc.feed(&lines).is_empty());
+            assert_eq!(acc.unreadable_time_format(), Some(value));
+        }
+        let mut acc = ResidualAccumulator::default();
+        acc.feed(&["Time = 1s".to_string()]);
+        assert_eq!(acc.unreadable_time_format(), None);
+    }
 
     /// Epic 5VCJdAl review (OpenFOAM 11): `foamRun` prints `Time = 1s` — with its unit — before
     /// each iteration. Lines captured from a real OpenFOAM 11 `foamRun -solver incompressibleFluid`
