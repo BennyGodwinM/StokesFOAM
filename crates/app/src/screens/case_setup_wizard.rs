@@ -78,6 +78,9 @@ pub struct CaseSetupWizard {
     /// Set by a blocked "Next": the next frame moves focus to the step's first invalid field.
     pub needs_focus: bool,
     pub solved: bool,
+    /// Issue #57: the stamp of the files the last successful write produced
+    /// (`case_files::setup_stamp`), saved with the project state.
+    pub written_stamp: Option<u64>,
     /// The Error state's messages (each names the problem and the next action).
     pub error_messages: Vec<String>,
     /// The egui id of each patch row's role control, as last rendered.
@@ -276,6 +279,7 @@ impl CaseSetupWizard {
                         Ok(()) => {
                             tracing::info!("case setup: case written");
                             self.solved = true;
+                            self.written_stamp = Some(crate::case_files::setup_stamp(case_dir));
                         }
                         Err(errors) => {
                             for error in &errors {
@@ -451,6 +455,7 @@ impl CaseSetupWizard {
         match case_writer::dict_writer::write_case(case_dir, &self.wizard, self.length_unit) {
             Ok(()) => {
                 tracing::info!("case setup: case rewritten from the rebuilt change history");
+                self.written_stamp = Some(crate::case_files::setup_stamp(case_dir));
                 CaseRebuild::CaseRewritten
             }
             Err(errors) => {

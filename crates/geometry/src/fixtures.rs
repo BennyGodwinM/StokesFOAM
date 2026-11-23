@@ -1,6 +1,6 @@
 //! Geometry test fixtures shared by this crate's tests and the app's screen tests.
 //!
-//! `two_overlapping_parts_with_gaps_stl` is the TOR-01-gjbVCHn Given: an ASCII STL (units: mm)
+//! `two_overlapping_parts_with_gaps_stl` is the TOR-01-puC1MPt Given: an ASCII STL (units: mm)
 //! of two interpenetrating 4 mm boxes, the first missing its bottom face (a gap Repair *can*
 //! close by fan triangulation), with three coplanar sliver "flap" triangles — the kind of
 //! overlapping debris a bad CAD export leaves — each adding one open edge whose two ends touch
@@ -54,7 +54,7 @@ fn facet(out: &mut String, corners: &[[f32; 3]; 8], tri: [usize; 3]) {
     out.push_str("  endloop\nendfacet\n");
 }
 
-/// The TOR-01-gjbVCHn fixture as ASCII STL text (see the module doc).
+/// The TOR-01-puC1MPt fixture as ASCII STL text (see the module doc).
 pub fn two_overlapping_parts_with_gaps_stl() -> String {
     let mut out = String::from("solid two_parts\n");
     // Part A: 4 mm box at the origin, bottom face missing, one flap on top.
@@ -75,7 +75,7 @@ pub fn two_overlapping_parts_with_gaps_stl() -> String {
     out
 }
 
-/// The TOR-01-gjbVCHn fixture, parsed (vertices welded exactly as the importer does).
+/// The TOR-01-puC1MPt fixture, parsed (vertices welded exactly as the importer does).
 pub fn two_overlapping_parts_with_gaps() -> TriangleMesh {
     crate::stl::parse_bytes(two_overlapping_parts_with_gaps_stl().as_bytes())
         .expect("the fixture is valid ASCII STL")

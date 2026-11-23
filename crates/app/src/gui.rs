@@ -274,6 +274,43 @@ fn stop_shortcut_pressed(input: &egui::InputState) -> bool {
     f5_pressed_with(input, egui::Modifiers::SHIFT)
 }
 
+/// Issue #57 review: what StokesFOAM is doing with the case. When it changes, StokesFOAM may
+/// have written the Case Setup files, so `case_files_as_written` is read again.
+#[derive(Clone, Debug, PartialEq)]
+struct CaseActivity {
+    case_dir: PathBuf,
+    meshing: bool,
+    mesh_stamp: Option<u64>,
+    written_stamp: Option<u64>,
+    solved: bool,
+    running: bool,
+    run_state: String,
+}
+
+/// Issue #57: which way an undo-stack step goes — names the action and its shortcut in a
+/// refusal.
+#[derive(Clone, Copy)]
+enum UndoDirection {
+    Undo,
+    Redo,
+}
+
+impl UndoDirection {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+
+    fn shortcut(self) -> &'static str {
+        match self {
+            Self::Undo => "Ctrl+Z",
+            Self::Redo => "Ctrl+Shift+Z",
+        }
+    }
+}
+
 /// Whether F5 was pressed this frame with exactly `modifiers` held (read from the key event
 /// itself, so F5 and Shift+F5 are never confused).
 fn f5_pressed_with(input: &egui::InputState, modifiers: egui::Modifiers) -> bool {
@@ -384,6 +421,13 @@ struct StokesFoamApp {
     /// history, and when the last one was made (they are written once edits pause).
     pending_state_edits: crate::state_history::PendingEdits,
     last_state_edit_at: Option<Instant>,
+    /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
+    /// step clears it (and nothing else).
+    undo_refusal: Option<ErrorBanner>,
+    /// Issue #57 review: the Case Setup files as StokesFOAM last left them, and what it was
+    /// doing then (`track_case_file_writes`).
+    case_files_as_written: Option<crate::case_files::SetupFileStamps>,
+    case_activity: Option<CaseActivity>,
     _instance_guard: Option<single_instance::InstanceGuard>,
     native_menu: NativeMenu,
     native_menu_attached: bool,
@@ -426,6 +470,9 @@ struct StokesFoamApp {
     /// `true` for the frame the Post-Processing tab is entered — S-05 then re-checks the case
     /// folder for results from a run made outside the application.
     post_processing_entered: bool,
+    /// Issue #138: the state every screen has at launch with no project open (the detected core
+    /// count included) — what a project created while another is open starts from.
+    new_project_state: ProjectState,
     /// Asks where to save the Post-Processing report (a native Save dialog in the app; tests
     /// return a path directly). Gets the suggested file name.
     report_save_dialog: ReportPathPicker,
@@ -629,6 +676,9 @@ impl StokesFoamApp {
             project_banner: None,
             pending_state_edits: Default::default(),
             last_state_edit_at: None,
+            undo_refusal: None,
+            case_files_as_written: None,
+            case_activity: None,
             _instance_guard: instance_guard,
             native_menu: build_native_menu(),
             native_menu_attached: false,
@@ -656,9 +706,11 @@ impl StokesFoamApp {
             clock_offset: std::time::Duration::ZERO,
             post_processing_entered: false,
             report_save_dialog: Box::new(save_report_dialog),
+            new_project_state: ProjectState::default(),
         };
         // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
         app.set_detected_physical_cores(crate::widgets::core_count::detected_physical_cores());
+        app.new_project_state = app.current_project_state();
         app.last_fingerprint = app.fingerprint();
 
         if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
@@ -900,31 +952,228 @@ impl StokesFoamApp {
     fn do_undo(&mut self) {
         self.sync_project_core_count();
         let current = self.current_project_state();
-        if let Some(previous) = self.undo.undo(current.clone()) {
-            self.apply_state(&previous);
-            // An undone Case Setup value is still an edit to the case: recorded like any other.
-            self.case_setup.commit_edits();
-            // Issue #49: so is an undone geometry, mesh-setting or core-count value — written
-            // at once, as its own step.
-            self.flush_state_history();
-            self.record_state_edits(&current, &previous);
-            self.flush_state_history();
-            self.resync_snapshot();
-            self.save_project_file(previous);
+        if let Some(previous) = self.undo.undo(current) {
+            if let Err(previous) = self.restore_step(previous, UndoDirection::Undo) {
+                // Refused: put the stacks back exactly as they were (the current state returns
+                // to the redo stack's top and comes back off it).
+                let _ = self.undo.redo(*previous);
+            }
         }
     }
 
     fn do_redo(&mut self) {
         self.sync_project_core_count();
         let current = self.current_project_state();
-        if let Some(next) = self.undo.redo(current.clone()) {
-            self.apply_state(&next);
-            self.case_setup.commit_edits();
-            self.flush_state_history();
-            self.record_state_edits(&current, &next);
-            self.flush_state_history();
-            self.resync_snapshot();
-            self.save_project_file(next);
+        if let Some(next) = self.undo.redo(current) {
+            if let Err(next) = self.restore_step(next, UndoDirection::Redo) {
+                let _ = self.undo.undo(*next);
+            }
+        }
+    }
+
+    /// Issue #57 (TOR-08-DCa18VD, TOR-04-alxx3vv's "a validated case ready to solve"): restores
+    /// an undo/redo state only when the case files on disk can match it. Otherwise it changes
+    /// nothing, names the reason in the project banner, and hands `target` back (boxed: it is large).
+    ///
+    /// - The mesh: a state that describes a mesh run whose files have since been replaced (a
+    ///   later re-mesh) is refused, because undo cannot bring back an earlier mesh.
+    /// - The Case Setup files: when `target` says the case was written ("Solve") but the files
+    ///   on disk differ (a re-mesh replaced controlDict, fvSchemes, and fvSolution with their
+    ///   meshing versions), they are written again from `target`'s Case Setup values — exactly
+    ///   what "Solve" writes — so Run starts a case that matches the screen.
+    fn restore_step(
+        &mut self,
+        target: ProjectState,
+        direction: UndoDirection,
+    ) -> Result<(), Box<ProjectState>> {
+        let setup_before = crate::case_files::setup_stamp(&self.mesh.case_dir);
+        let before = self.current_project_state();
+        match self.reconcile_case_files(target.clone(), direction) {
+            Ok(target) => {
+                // A refusal shown by an earlier step no longer holds once a step succeeds.
+                if self.project_banner.is_some() && self.project_banner == self.undo_refusal {
+                    self.project_banner = None;
+                }
+                self.undo_refusal = None;
+                self.apply_state(&target);
+                // Issue #57 review: the step changed what the screens say about the case, which
+                // is not StokesFOAM writing its files; only a rewrite it just did is.
+                if crate::case_files::setup_stamp(&self.mesh.case_dir) != setup_before {
+                    self.case_files_as_written = Some(crate::case_files::SetupFileStamps::read(
+                        &self.mesh.case_dir,
+                    ));
+                }
+                self.case_activity = Some(self.case_activity_now());
+                // An undone Case Setup value is still an edit to the case: recorded like any
+                // other.
+                self.case_setup.commit_edits();
+                // Issue #49: so is an undone geometry, mesh-setting or core-count value; it is
+                // written at once, as its own step, after anything made before it. Only a step
+                // that was applied is recorded (a refused one changed nothing).
+                self.flush_state_history();
+                self.record_state_edits(&before, &target);
+                self.flush_state_history();
+                self.resync_snapshot();
+                self.save_project_file(target);
+                Ok(())
+            }
+            Err(banner) => {
+                tracing::warn!("{}: refused — {}", direction.verb(), banner.problem);
+                self.undo_refusal = Some(banner.clone());
+                self.project_banner = Some(banner);
+                Err(Box::new(target))
+            }
+        }
+    }
+
+    /// Issue #57: checks (and, for the Case Setup files, writes) the case directory so it
+    /// matches `target`. Returns `target` with its stamps updated, or the refusal.
+    fn reconcile_case_files(
+        &self,
+        mut target: ProjectState,
+        direction: UndoDirection,
+    ) -> Result<ProjectState, ErrorBanner> {
+        let case_dir = self.mesh.case_dir.clone();
+        let verb = direction.verb();
+        let shortcut = direction.shortcut();
+        let busy = if self.mesh.state == MeshScreenState::Loading {
+            Some("meshing is running")
+        } else if self.run_monitoring.is_running() {
+            Some("the solver is running")
+        } else {
+            None
+        };
+        let refuse_busy = |busy: &str| {
+            ErrorBanner::new(
+                format!(
+                    "Cannot {verb} while {busy}: this step depends on the case files, and the \
+                     run is using them."
+                ),
+                format!("Wait for it to finish or stop it, then press {shortcut} again."),
+                "Dismiss",
+            )
+        };
+        // The mesh check reads constant/polyMesh: never while a mesher may be half-way through
+        // writing it. A state from before the stamps were recorded (`disk_stamp: None`, a
+        // project saved before issue #57) has no mesh to check, so the check is skipped.
+        let checks_mesh = target.mesh.last_outcome.is_some() && target.mesh.disk_stamp.is_some();
+        if checks_mesh && self.mesh.state == MeshScreenState::Loading {
+            return Err(refuse_busy("meshing is running"));
+        }
+        if checks_mesh {
+            if let Some(stamp) = target.mesh.disk_stamp {
+                if crate::case_files::mesh_stamp(&case_dir) != stamp {
+                    return Err(ErrorBanner::new(
+                        format!(
+                            "Cannot {verb}: the mesh on disk is from a different mesh run than \
+                             the one this step shows, and {verb} cannot bring a mesh back."
+                        ),
+                        "To use other mesh settings, change them on the Mesh Workspace (S-02) \
+                         and click Re-mesh.",
+                        "Dismiss",
+                    ));
+                }
+            }
+        }
+        let needs_write = target.case_setup.solved
+            && target.case_setup.written_stamp != Some(crate::case_files::setup_stamp(&case_dir));
+        if !needs_write {
+            return Ok(target);
+        }
+        if let Some(busy) = busy {
+            return Err(refuse_busy(busy));
+        }
+        // Never overwrite a hand edit silently: a Case Setup file that differs from what
+        // StokesFOAM last left on disk was changed by someone else, and stays as it is.
+        let edited: Vec<&str> = match &self.case_files_as_written {
+            Some(written) => written.changed_on_disk(&case_dir),
+            None => crate::case_files::SETUP_FILES.to_vec(),
+        };
+        if !edited.is_empty() {
+            return Err(ErrorBanner::new(
+                format!(
+                    "Cannot {verb}: this step needs the Case Setup files written again, and {} \
+                     changed outside StokesFOAM since it last wrote {}.",
+                    edited.join(", "),
+                    if edited.len() == 1 { "it" } else { "them" }
+                ),
+                "To keep that edit, leave the case as it is. To replace it with the Case Setup \
+                 values, click Solve on Case Setup (S-03).",
+                "Dismiss",
+            ));
+        }
+        // All-or-nothing: `write_case` writes the files one by one, so a failure part-way puts
+        // every file back as it was.
+        let backup = crate::case_files::SetupBackup::take(&case_dir);
+        match case_writer::dict_writer::write_case(
+            &case_dir,
+            &target.case_setup.wizard,
+            self.case_setup.length_unit,
+        ) {
+            Ok(()) => {
+                tracing::info!("{verb}: Case Setup files written again to match the case");
+                target.case_setup.written_stamp = Some(crate::case_files::setup_stamp(&case_dir));
+                Ok(target)
+            }
+            Err(errors) => {
+                let not_restored = backup.restore();
+                let reason = errors
+                    .into_iter()
+                    .next()
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "the case could not be written".to_string());
+                let restored = if not_restored.is_empty() {
+                    "Every file was put back as it was.".to_string()
+                } else {
+                    tracing::error!(
+                        "{verb}: {} file(s) could not be put back",
+                        not_restored.len()
+                    );
+                    format!(
+                        "{} could not be put back: click Solve on Case Setup (S-03) to write \
+                         the case again.",
+                        not_restored.len()
+                    )
+                };
+                Err(ErrorBanner::new(
+                    format!(
+                        "Cannot {verb}: the case files for that step could not be written again \
+                         ({reason}). {restored}"
+                    ),
+                    format!(
+                        "Fix the problem named above, then press {shortcut} again; or click \
+                         Solve on Case Setup (S-03)."
+                    ),
+                    "Dismiss",
+                ))
+            }
+        }
+    }
+
+    /// Issue #57 review: keeps `case_files_as_written` — the Case Setup files as StokesFOAM
+    /// last left them — up to date. Whenever something StokesFOAM does may have written them
+    /// (a project opened, a mesh run starting or ending, Solve, a History rebuild, a run
+    /// starting or stopping, an undo/redo rewrite), they are read again; between those, a
+    /// change on disk is someone else's.
+    fn track_case_file_writes(&mut self) {
+        let activity = self.case_activity_now();
+        if self.case_activity.as_ref() != Some(&activity) {
+            self.case_files_as_written = Some(crate::case_files::SetupFileStamps::read(
+                &self.mesh.case_dir,
+            ));
+            self.case_activity = Some(activity);
+        }
+    }
+
+    fn case_activity_now(&self) -> CaseActivity {
+        CaseActivity {
+            case_dir: self.mesh.case_dir.clone(),
+            meshing: self.mesh.state == MeshScreenState::Loading,
+            mesh_stamp: self.mesh.disk_stamp,
+            written_stamp: self.case_setup.written_stamp,
+            solved: self.case_setup.solved,
+            running: self.run_monitoring.is_running(),
+            run_state: format!("{:?}", self.run_monitoring.state),
         }
     }
 
@@ -1019,6 +1268,32 @@ impl StokesFoamApp {
                 self.case_setup.requeue_pending_history(entries);
             }
         }
+    }
+
+    /// Issue #98: clears S-02/S-04 refusals once a usable installation is chosen and no
+    /// detection is running (see the call in `ui_frame`). If Settings > OpenFOAM is open, its
+    /// "Open Settings" invoker is about to disappear, so focus goes to the restored Mesh/Run
+    /// control when the screen closes instead (UX Baseline "Keyboard & focus").
+    fn clear_settled_refusals(&mut self, ctx: &egui::Context) {
+        if self.openfoam.is_busy() || self.openfoam.usable().is_err() {
+            return;
+        }
+        let cleared_mesh = self.mesh.clear_refusal();
+        let cleared_run = self.run_monitoring.clear_refusal();
+        if !(cleared_mesh || cleared_run) {
+            return;
+        }
+        tracing::info!("OpenFOAM installation chosen; Mesh/Run refusal cleared");
+        if self.openfoam.open {
+            self.openfoam.forget_return_focus();
+            if cleared_mesh {
+                self.mesh.focus_restored_control();
+            }
+            if cleared_run {
+                self.run_monitoring.focus_restored_control();
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn open_new_project_dialog(&mut self) {
@@ -1248,6 +1523,14 @@ impl StokesFoamApp {
 
         apply_reduced_motion(ctx, self.reduced_motion);
 
+        // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
+        // (Save in S-07, the automatic choice, Refresh) — clear it so S-02/S-04 offer Mesh/Run
+        // again without a relaunch. Never while a detection runs: until it settles, a chosen
+        // installation that is in fact missing still reads as usable (`chosen_missing` needs a
+        // finished listing), and a ChosenMissing refusal must not vanish on Open Settings or
+        // Refresh. It is decided again on the first frame after the detection settles.
+        self.clear_settled_refusals(ctx);
+
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {
                 let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
@@ -1455,6 +1738,7 @@ impl StokesFoamApp {
         });
         self.flush_case_history();
         self.flush_settled_state_history(ctx);
+        self.track_case_file_writes();
 
         // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
         self.geometry.render_recover_modal(ctx);
@@ -1797,7 +2081,9 @@ impl StokesFoamApp {
         }
         match self.run_monitoring.state {
             RunScreenState::Empty => {
-                if RunMonitoring::render_empty_state(ui).clicked() {
+                let run_button = RunMonitoring::render_empty_state(ui);
+                self.run_monitoring.take_restored_focus(ui, &run_button);
+                if run_button.clicked() {
                     self.start_solver_run();
                 }
                 let settings_action = self.run_monitoring.render_run_settings(ui);
@@ -2112,8 +2398,7 @@ impl StokesFoamApp {
         let installation = match self.openfoam.usable() {
             Ok(installation) => installation,
             Err(refusal) => {
-                self.mesh.error = Some(refusal.banner());
-                self.mesh.state = MeshScreenState::Error;
+                self.mesh.show_refusal(refusal.banner());
                 return;
             }
         };
@@ -2160,6 +2445,13 @@ impl StokesFoamApp {
         if case_rewritten {
             self.case_setup.solved = false;
         }
+        // Issue #83 review: Mesh was refused for an invalid S-01 domain or refinement-box
+        // value. Go to the Geometry Workspace with that field focused, where its message is
+        // shown next to it. The S-02 banner stays for when the user comes back.
+        if let Some(field) = self.mesh.s01_focus.take() {
+            self.geometry.focus_request = Some(field);
+            self.active_tab = 0;
+        }
     }
 
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: one project core count — whichever screen's field the
@@ -2192,10 +2484,7 @@ impl StokesFoamApp {
             return (dir.clone(), name.clone());
         }
         match &self.geometry.project {
-            Some(project) => (
-                GeometryWorkspace::default_project_dir(),
-                project.name.clone(),
-            ),
+            Some(project) => (self.geometry.project_dir.clone(), project.name.clone()),
             None => (std::env::temp_dir(), "untitled".to_string()),
         }
     }
@@ -2264,9 +2553,10 @@ impl StokesFoamApp {
         // The dialog calls `create_project_file` on itself; detecting the project's appearance
         // here (rather than threading a callback through the dialog) is this screen's own
         // generic "something changed" signal, the same one `with_undo_snapshot` uses.
+        let created = self.geometry.take_project_created();
         if !had_project_before {
             if let Some(project) = self.geometry.project.clone() {
-                let dir = GeometryWorkspace::default_project_dir();
+                let dir = self.geometry.project_dir.clone();
                 self.open_project(dir, project.name.clone());
                 // `create_project_file` wrote a bare `project::Project` (name/units only);
                 // overwrite it with the full `ProjectState` immediately so the file's schema is
@@ -2274,7 +2564,39 @@ impl StokesFoamApp {
                 let state = self.current_project_state();
                 self.save_project_file(state);
             }
+        } else if created {
+            // Issue #138: a project was already open — switch to the new one as Open does.
+            if let Some(project) = self.geometry.project.clone() {
+                self.switch_to_new_project(project);
+            }
         }
+    }
+
+    /// Issue #138: the "New Project" dialog created `project` while another project was open.
+    /// Switches to it the way opening a project does (`load_project`): the open project's pending
+    /// field-edit history is written to its own log first, then its queued saves are finished
+    /// and its lock released and the new project locked (`open_project`), the screens start from
+    /// a fresh project state, and the undo stack starts over — so nothing more is ever saved to
+    /// the old project's file, and undo cannot reach back into it.
+    fn switch_to_new_project(&mut self, project: crate::project::Project) {
+        // Written under the still-open project's name, before anything changes.
+        self.flush_case_history();
+        let name = project.name.clone();
+        let fresh = ProjectState {
+            project: Some(project),
+            ..self.new_project_state.clone()
+        };
+        self.apply_state(&fresh);
+        self.case_setup.rebaseline_history();
+        let dir = self.geometry.project_dir.clone();
+        self.open_project(dir, name);
+        self.undo = project_store::undo::UndoStack::new();
+        self.resync_snapshot();
+        // `create_project_file` wrote a bare `project::Project`; overwrite it with the full
+        // `ProjectState` at once, as for a first project.
+        let state = self.current_project_state();
+        self.save_project_file(state);
+        tracing::info!("switched to a new project");
     }
 
     /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: carries out the "Recover Project?"

@@ -258,10 +258,12 @@ fn map_top_level_entry(text: &str, key: &str, mut f: impl FnMut(&str) -> String)
 /// follows the `;` — a trailing `// …` or `/* …` comment the user wrote, kept verbatim.
 fn split_top_level_line<'a>(line: &'a str, key: &str) -> (&'a str, &'a str) {
     let body = line.trim_start()[key.len()..].trim_end_matches(['\n', '\r']);
-    match body.find(';') {
+    // PR #127 review: a `;` (or comment opener) inside a quoted string — `#calc "6; 7"` — is
+    // part of the value, not its end.
+    match find_unquoted(body, ";") {
         Some(semi) => (body[..semi].trim(), body[semi + 1..].trim()),
         None => {
-            let comment = [body.find("//"), body.find("/*")]
+            let comment = [find_unquoted(body, "//"), find_unquoted(body, "/*")]
                 .into_iter()
                 .flatten()
                 .min()
@@ -269,6 +271,59 @@ fn split_top_level_line<'a>(line: &'a str, key: &str) -> (&'a str, &'a str) {
             (body[..comment].trim(), body[comment..].trim())
         }
     }
+}
+
+/// The byte offset of the first `pattern` in `text` that is not inside a `"…"` string
+/// (OpenFOAM strings escape a quote as `\"`).
+fn find_unquoted(text: &str, pattern: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if in_quotes {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if text[i..].starts_with(pattern) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// `text` with every `"…"` string removed — what is left is what OpenFOAM reads as syntax.
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('"') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        // Skip to the closing quote (honouring `\"`); an unclosed string swallows the rest.
+        let mut escaped = false;
+        let close = after.char_indices().find_map(|(i, c)| {
+            if escaped {
+                escaped = false;
+                None
+            } else if c == '\\' {
+                escaped = true;
+                None
+            } else if c == '"' {
+                Some(i)
+            } else {
+                None
+            }
+        });
+        match close {
+            Some(i) => rest = &after[i + 1..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `parts` that are not empty, joined by one space.
@@ -318,19 +373,38 @@ fn unescape_was(text: &str) -> String {
 }
 
 /// Issue #97: whether a recorded previous `writePrecision` value may be written back — an
-/// integer, or a `$macro` / `#directive` (e.g. `$prec`, `#calc "6 + 2"`) that cannot end the
-/// entry early or open a comment: no `;`, newline, `{`, `}`, `//` or `/*`, and balanced quotes.
+/// integer, a `$macro` that is a single word (issue #108: `$prec`, `$:sub.prec`, `${prec}`),
+/// or a `#directive` (e.g. `#calc "6 + 2"`) that cannot end the entry early or open a comment:
+/// no newline, no `;`, `{`, `}`, `//` or `/*` outside its quoted strings, and balanced quotes.
 /// Anything else — a corrupted record, or a value that was not valid to begin with — is never
 /// restored.
 fn restorable_value(value: &str) -> bool {
     if value.parse::<u32>().is_ok() {
         return true;
     }
-    (value.starts_with('$') || value.starts_with('#'))
+    // Issue #108: a `$macro` is a single word (`$prec`, `$:sub.prec`, or `${prec}`); a `$` value
+    // with whitespace is a corrupted record, never written back.
+    if let Some(name) = value.strip_prefix('$') {
+        let name = name
+            .strip_prefix('{')
+            .and_then(|n| n.strip_suffix('}'))
+            .unwrap_or(name);
+        return !name.is_empty()
+            && !name.contains(char::is_whitespace)
+            && !name.contains([';', '{', '}', '"'])
+            && !name.contains("//")
+            && !name.contains("/*");
+    }
+    // A `#directive` takes arguments (`#calc "$prec + 2"`), so it may hold spaces — and, inside
+    // its quoted strings, a `;` (PR #127 review). Outside them it must not end the entry or
+    // open a comment or a dictionary.
+    let syntax = unquoted(value);
+    value.starts_with('#')
         && value.len() > 1
-        && !value.contains([';', '\n', '\r', '{', '}'])
-        && !value.contains("//")
-        && !value.contains("/*")
+        && !value.contains(['\n', '\r'])
+        && !syntax.contains([';', '{', '}'])
+        && !syntax.contains("//")
+        && !syntax.contains("/*")
         && value.matches('"').count().is_multiple_of(2)
 }
 
@@ -360,6 +434,15 @@ fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
         let (value, trailing) = split_top_level_line(line, key);
         match value.parse::<u32>() {
             Ok(current) if current >= minimum => line.to_string(),
+            // Issue #108: what follows the `;` is more entries (`writeFormat ascii; // …`), not
+            // just a comment — moved, as they are, to their own line, so the marker's `//`
+            // never comments them out.
+            _ if !trailing.is_empty()
+                && !trailing.starts_with("//")
+                && !trailing.starts_with("/*") =>
+            {
+                raised_line(key, minimum, &escape_was(value), "") + trailing + "\n"
+            }
             _ => raised_line(key, minimum, &escape_was(value), trailing),
         }
     });
@@ -1423,6 +1506,153 @@ mod tests {
             "user's copy kept: {control}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #108: a block with an owner marker is decided by that marker alone — a user's copy
+    /// of the `walls` block renamed `fin_forces` and pointed at `patches (fin)` still says it
+    /// was written as `walls_forces`, so it is the user's, though the density marker and its own
+    /// patch would match the KkBQccl rule; switching monitoring off keeps it.
+    #[test]
+    fn test_issue_108_owner_marker_decides_alone() {
+        use crate::forces_function_object::{
+            forces_function_object_text, is_stokesfoam_forces_entry,
+        };
+        let refs = valid_state().force_references(M).unwrap().unwrap();
+        let ours = forces_function_object_text(&["walls".to_string()], &refs);
+        let copy = ours
+            .replacen("    walls_forces\n", "    fin_forces\n", 1)
+            .replace("patches         (walls);", "patches         (fin);");
+        let body = |text: &str| text[text.find('{').unwrap()..].trim_end().to_string();
+        assert!(
+            copy.contains("as walls_forces") && copy.contains("(fin);"),
+            "{copy}"
+        );
+        assert!(is_stokesfoam_forces_entry("walls_forces", &body(&ours)));
+        assert!(!is_stokesfoam_forces_entry("fin_forces", &body(&copy)));
+
+        let dir = meshed_case_dir("owner-precedence");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let control = crate::functions_block::insert_or_append_functions_entry(
+            read(&dir, "system/controlDict"),
+            &copy,
+        );
+        std::fs::write(dir.join("system/controlDict"), control).unwrap();
+        let off = WizardState {
+            force_monitoring: false,
+            ..valid_state()
+        };
+        write_case(&dir, &off, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(
+            control.contains("\n    fin_forces\n"),
+            "user's copy kept: {control}"
+        );
+        assert!(!control.contains("\n    walls_forces\n"), "{control}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #108: a recorded `$` value is restored only when it is a single word — a
+    /// hand-corrupted `(was: $a junk)` is not written back; `$prec` and `$:sub.prec` still are.
+    #[test]
+    fn test_issue_108_dollar_value_restored_only_as_a_single_word() {
+        for was in ["$a junk", "$a\tjunk", "$ prec", "$"] {
+            let line = format!("writePrecision  12; {PRECISION_MARKER}{was})\n");
+            assert_eq!(
+                restore_write_precision(&line),
+                "writePrecision  12;\n",
+                "was = {was:?}"
+            );
+        }
+        for was in ["$prec", "$:sub.prec", "${prec}"] {
+            let line = format!("writePrecision  12; {PRECISION_MARKER}{was})\n");
+            assert_eq!(
+                restore_write_precision(&line),
+                format!("writePrecision  {was};\n"),
+                "was = {was:?}"
+            );
+        }
+    }
+
+    /// Issue #108: other entries after `writePrecision …;` on the same line (e.g.
+    /// `writeFormat ascii;`) are moved to their own line when the value is raised — never left
+    /// behind the marker's `//`, where OpenFOAM would not read them — and stay there, with the
+    /// user's comment, after the restore.
+    #[test]
+    fn test_issue_108_entries_after_write_precision_stay_entries() {
+        let original = "writePrecision 6; writeFormat ascii; // two on a line\nfunctions\n{\n}\n";
+        let raised = set_top_level_minimum(original, "writePrecision", 12);
+        let mut lines = raised.lines();
+        assert_eq!(
+            lines.next(),
+            Some(format!("writePrecision  12; {PRECISION_MARKER}6)").as_str())
+        );
+        assert_eq!(lines.next(), Some("writeFormat ascii; // two on a line"));
+        assert_eq!(set_top_level_minimum(&raised, "writePrecision", 12), raised);
+        assert_eq!(
+            restore_write_precision(&raised),
+            "writePrecision  6;\nwriteFormat ascii; // two on a line\nfunctions\n{\n}\n"
+        );
+        // A lone trailing comment still stays on the line, as before.
+        let commented = set_top_level_minimum("writePrecision 6; // mine\n", "writePrecision", 12);
+        assert_eq!(
+            commented,
+            format!("writePrecision  12; {PRECISION_MARKER}6) // mine\n")
+        );
+    }
+
+    /// PR #127 review: a `;` inside quotes does not end the value — `writePrecision #calc
+    /// "a; b";` is raised with the whole `#calc` recorded and restored exactly, and a comment
+    /// after it stays a comment.
+    #[test]
+    fn test_pr127_quoted_semicolon_stays_in_the_value() {
+        let original = "writePrecision #calc \"6; 7\"; // pick one\nfunctions\n{\n}\n";
+        let raised = set_top_level_minimum(original, "writePrecision", 12);
+        assert_eq!(
+            raised.lines().next(),
+            Some(
+                format!("writePrecision  12; {PRECISION_MARKER}#calc \"6; 7\") // pick one")
+                    .as_str()
+            ),
+            "{raised}"
+        );
+        assert_eq!(
+            restore_write_precision(&raised),
+            "writePrecision  #calc \"6; 7\"; // pick one\nfunctions\n{\n}\n"
+        );
+        // A `;` outside the quotes still ends the entry.
+        assert_eq!(
+            split_top_level_line(
+                "writePrecision #calc \"6\"; writeFormat ascii;",
+                "writePrecision"
+            ),
+            ("#calc \"6\"", "writeFormat ascii;")
+        );
+    }
+
+    /// PR #127 review: when the entries moved off the line are themselves `writePrecision 8;`,
+    /// the first raise leaves that second (later, so OpenFOAM's) entry unmarked on its own line;
+    /// a second raise raises and marks it too — never a third line — and the restore gives both
+    /// values back on their own lines.
+    #[test]
+    fn test_pr127_moved_write_precision_on_a_second_raise() {
+        let original = "writePrecision 6; writePrecision 8;\n";
+        let once = set_top_level_minimum(original, "writePrecision", 12);
+        assert_eq!(
+            once,
+            format!("writePrecision  12; {PRECISION_MARKER}6)\nwritePrecision 8;\n")
+        );
+        let twice = set_top_level_minimum(&once, "writePrecision", 12);
+        assert_eq!(
+            twice,
+            format!(
+                "writePrecision  12; {PRECISION_MARKER}6)\nwritePrecision  12; {PRECISION_MARKER}8)\n"
+            )
+        );
+        assert_eq!(set_top_level_minimum(&twice, "writePrecision", 12), twice);
+        assert_eq!(
+            restore_write_precision(&twice),
+            "writePrecision  6;\nwritePrecision  8;\n"
+        );
     }
 
     /// Issue #97 (review): `is_stokesfoam_forces_entry` accepts the pre-KkBQccl template only

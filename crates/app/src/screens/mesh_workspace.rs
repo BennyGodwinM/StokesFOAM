@@ -26,6 +26,11 @@ use wsl2_bridge::{Backend, OpenFoamInstallation};
 pub const VIEW_LOG_LABEL: &str = "View log";
 /// Label of the Error state's way back: starts a new mesh run with the current settings.
 pub const REMESH_LABEL: &str = "Re-mesh";
+/// Issue #81: the note under the Mesh Check table when it has advisory rows.
+pub const ADVISORY_NOTE: &str = "Advisory rows (Face tets, Cell determinant, Concave cells, \
+     Interpolation weight) come from checkMesh -allGeometry checks that plain checkMesh does not \
+     run. They never fail the mesh; snappyHexMesh's refinement transitions always show concave \
+     cells. A low cell determinant or bad face tets can still slow or destabilise the solver.";
 /// TOR-02-eWkXWt8: Cancel is offered once a run has been going this long.
 pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
 
@@ -91,6 +96,9 @@ pub struct MeshWorkspace {
     /// TOR-02-Yo3vqyT: which Mesh Check row is selected, if any — drives the viewport's
     /// highlighted cells.
     pub highlighted_check: Option<usize>,
+    /// Issue #83 review: the S-01 field a refused Mesh named, for gui.rs to switch to S-01 and
+    /// focus it (taken once), or `None`.
+    pub s01_focus: Option<crate::screens::geometry_workspace::S01Field>,
     /// TOR-02-Yo3vqyT: the viewport geometry for exactly the selected check's failed cells.
     pub highlight: Option<CellHighlight>,
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
@@ -134,6 +142,14 @@ pub struct MeshWorkspace {
     pending_modal_tabs: Vec<bool>,
     /// "View log" could not write/open the log (problem + next action).
     pub log_problem: Option<String>,
+    /// Issue #57: the stamp of the mesh files when `last_outcome` was made
+    /// (`case_files::mesh_stamp`), saved with the project state.
+    pub disk_stamp: Option<u64>,
+    /// Issue #98: the state an OpenFOAM-installation refusal replaced — restored as soon as a
+    /// usable installation is chosen (`clear_refusal`), so Mesh/Re-mesh is offered again.
+    refused_from: Option<ScreenState>,
+    /// Issue #98 review: move focus to the restored Mesh/Re-mesh control (`focus_restored_control`).
+    focus_after_refusal: bool,
 
     pub case_dir: PathBuf,
 
@@ -179,6 +195,7 @@ impl Default for MeshWorkspace {
             current_stage: Arc::new(Mutex::new(None)),
             last_outcome: None,
             highlighted_check: None,
+            s01_focus: None,
             highlight: None,
             highlight_problem: None,
             topology: None,
@@ -196,6 +213,9 @@ impl Default for MeshWorkspace {
             override_button_id: None,
             pending_modal_tabs: Vec::new(),
             log_problem: None,
+            disk_stamp: None,
+            refused_from: None,
+            focus_after_refusal: false,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             material_point: [0.0, 0.0, 0.0],
             length_unit: None,
@@ -242,6 +262,18 @@ impl MeshWorkspace {
         project: Option<(&std::path::Path, &str)>,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
     ) -> bool {
+        // Issue #83 review: an invalid S-01 domain or refinement-box value is named first, with
+        // the field's own message (an invalid chord would otherwise read as "material point
+        // outside the domain", and an invalid box as an unwritable folder). `s01_focus` tells
+        // gui.rs which S-01 field to focus.
+        if let Some((field, problem)) =
+            crate::screens::geometry_workspace::first_invalid_s01_field(domain, refinement_boxes)
+        {
+            self.error = Some(Self::s01_field_banner(&problem));
+            self.state = ScreenState::Error;
+            self.s01_focus = Some(field);
+            return false;
+        }
         if let Some(banner) = Self::check_material_point(mesh, domain, self.material_point) {
             self.error = Some(banner);
             self.state = ScreenState::Error;
@@ -428,6 +460,8 @@ impl MeshWorkspace {
             // clicking Cancel) is simply discarded.
             return;
         }
+        // Issue #57: whatever the run left at constant/polyMesh is what this outcome describes.
+        self.disk_stamp = Some(crate::case_files::mesh_stamp(&self.case_dir));
         if outcome.stage_failed.is_some() {
             self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
             if let Some(banner) = &self.error {
@@ -608,6 +642,18 @@ impl MeshWorkspace {
 
     /// TOR-02-LHT4CV6: the exact banner to show (and block meshing with) when the material
     /// point is placed wrong — checked before any case is written or mesher process started.
+    /// Issue #83 review: the banner for an invalid S-01 domain or refinement-box value. The
+    /// problem carries the field's own message; the next action points to S-01, where the
+    /// field is focused.
+    pub fn s01_field_banner(field_problem: &str) -> ErrorBanner {
+        ErrorBanner::new(
+            format!("Cannot mesh: {field_problem}"),
+            "Correct it under Domain & Refinement on the Geometry Workspace (S-01); the field is \
+             selected there. Then click Mesh.",
+            "OK",
+        )
+    }
+
     pub fn check_material_point(
         mesh: &TriangleMesh,
         domain: &DomainBox,
@@ -1020,6 +1066,51 @@ impl MeshWorkspace {
         }
     }
 
+    /// TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-GAvLFt0: Mesh was refused before any mesher
+    /// started (no usable OpenFOAM installation) — shown on the Error state with its "Open
+    /// Settings" action. The state it replaced is kept for `clear_refusal` (issue #98).
+    pub fn show_refusal(&mut self, banner: ErrorBanner) {
+        if !self.showing_refusal() {
+            self.refused_from = Some(match self.state {
+                ScreenState::Populated => ScreenState::Populated,
+                _ => ScreenState::Empty,
+            });
+        }
+        self.error = Some(banner);
+        self.state = ScreenState::Error;
+    }
+
+    /// Whether the Error state shows an OpenFOAM-installation refusal (`ErrorBanner::refusal`).
+    pub fn showing_refusal(&self) -> bool {
+        self.state == ScreenState::Error && self.error.as_ref().is_some_and(ErrorBanner::is_refusal)
+    }
+
+    /// Issue #98 (TOR-04-YpbpMsh): a usable installation is now chosen, so a refusal shown
+    /// earlier no longer holds — it is dropped and the screen returns to the state it replaced
+    /// (Empty offers "Mesh", Populated "Re-mesh"). Returns whether a refusal was cleared.
+    pub fn clear_refusal(&mut self) -> bool {
+        if !self.showing_refusal() {
+            return false;
+        }
+        self.error = None;
+        self.state = self.refused_from.take().unwrap_or(ScreenState::Empty);
+        true
+    }
+
+    /// Issue #98 review (UX Baseline "Keyboard & focus"): the restored Mesh/Re-mesh control takes
+    /// focus the first frame it can (once Settings > OpenFOAM, whose "Open Settings" invoker is
+    /// gone, has closed).
+    pub fn focus_restored_control(&mut self) {
+        self.focus_after_refusal = true;
+    }
+
+    fn take_restored_focus(&mut self, ui: &egui::Ui, control: &egui::Response) {
+        if self.focus_after_refusal && ui.is_enabled() {
+            control.request_focus();
+            self.focus_after_refusal = false;
+        }
+    }
+
     /// TOR-02-8ZWRzWX: the Error state — the banner (problem, next action, and its own action,
     /// usually "View log"), plus "Re-mesh" so the screen is never a dead end.
     pub fn render_error_state(&self, ui: &mut egui::Ui) -> ErrorAction {
@@ -1077,14 +1168,28 @@ impl MeshWorkspace {
                         ui.label(&check.value_text);
                     }
                     ui.label(&check.limit);
-                    if check.passed {
-                        ui.label("Pass");
-                    } else {
-                        ui.strong("Fail");
+                    // Issue #81: an advisory -allGeometry row never fails the mesh; past its
+                    // threshold it says so in text, in the warning colour.
+                    match check.advisory {
+                        Some(true) => {
+                            ui.colored_label(ui.visuals().warn_fg_color, check.status_text());
+                        }
+                        Some(false) => {
+                            ui.label(check.status_text());
+                        }
+                        None if check.passed => {
+                            ui.label(check.status_text());
+                        }
+                        None => {
+                            ui.strong(check.status_text());
+                        }
                     }
                     ui.end_row();
                 }
             });
+        if checks.iter().any(|c| c.advisory.is_some()) {
+            ui.label(ADVISORY_NOTE);
+        }
         if let Some(index) = action.row_clicked {
             self.toggle_highlighted_check(index);
         }
@@ -1302,7 +1407,9 @@ impl MeshWorkspace {
         let mut action = ScreenAction::default();
         match self.state {
             ScreenState::Empty => {
-                if Self::render_empty_state(ui).clicked() {
+                let mesh_button = Self::render_empty_state(ui);
+                self.take_restored_focus(ui, &mesh_button);
+                if mesh_button.clicked() {
                     action.start_mesh = true;
                 }
                 self.render_core_count_field(ui);
@@ -1341,7 +1448,9 @@ impl MeshWorkspace {
                 ui.add_enabled_ui(!self.modal_open(), |ui| {
                     // Issue #55: the resolution is editable here, so a new run with it must be
                     // one click away (seen on screen: no way to mesh again otherwise).
-                    if ui.button(REMESH_LABEL).clicked() {
+                    let remesh = ui.button(REMESH_LABEL);
+                    self.take_restored_focus(ui, &remesh);
+                    if remesh.clicked() {
                         action.start_mesh = true;
                     }
                     self.render_core_count_field(ui);
@@ -1955,6 +2064,76 @@ pub(crate) mod tests {
             expected.map(String::from)
         );
         assert!(!ws.case_setup_unlocked());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #81 (MSH-32, TOR-02-O3QQncJ): a real snappy mesh's `checkMesh -allGeometry`
+    /// output (v2406, 237 concave cells) fills the table with the four advisory rows after the
+    /// gating ones, each with its measured value and threshold. Concave cells reads "Advisory,
+    /// not a failure", the others "Pass (advisory)", the advisory note is shown, and the
+    /// mesh passes the gate (Case Setup unlocks).
+    #[test]
+    fn test_issue_81_advisory_rows_are_shown_and_do_not_gate() {
+        let ctx = egui::Context::default();
+        let mut ws = workspace();
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || {
+                let mut files = fixtures::block_row_polymesh_files(6);
+                for (path, text) in &mut files {
+                    if path.ends_with("/boundary") {
+                        *text = boundary_with_wing(120);
+                    }
+                }
+                Box::new(
+                    StubBackend::new()
+                        .with_program_output(
+                            "checkMesh",
+                            fixtures::lines(fixtures::CHECKMESH_ALLGEOMETRY_SNAPPY_V2406),
+                        )
+                        .with_program_files("checkMesh", files),
+                )
+            },
+        );
+        wait_for_run(&mut ws);
+        assert_eq!(ws.state, ScreenState::Populated);
+        screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        let (output, _) = screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        let texts = text_list(&output);
+        let start = texts
+            .iter()
+            .position(|t| t == "Face tets")
+            .expect("advisory rows");
+        let expected = [
+            "Face tets",
+            "0",
+            "max 0",
+            "Pass (advisory)",
+            "Cell determinant",
+            "0.124996",
+            "min 0.001",
+            "Pass (advisory)",
+            "Concave cells",
+            "237",
+            "max 0",
+            "Advisory, not a failure",
+            "Interpolation weight",
+            "0.327974",
+            "min 0.05",
+            "Pass (advisory)",
+        ];
+        assert_eq!(
+            texts[start..start + expected.len()],
+            expected.map(String::from)
+        );
+        assert!(texts.iter().any(|t| t == ADVISORY_NOTE));
+        assert!(ws.case_setup_unlocked(), "advisory rows never gate");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2627,6 +2806,7 @@ pub(crate) mod tests {
             passed,
             failed_cells: vec![],
             failed_cells_problem: None,
+            advisory: None,
             overridable_blocked: false,
             problem: None,
         }
@@ -2832,3 +3012,61 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "mesh_workspace_resolution_tests.rs"]
 mod resolution_tests;
+
+/// Issue #98: the refusal records and restores the state it replaced, and only a refusal clears.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn refusal() -> ErrorBanner {
+        ErrorBanner::open_settings(
+            "No OpenFOAM installation is chosen.",
+            "Open Settings > OpenFOAM to choose one.",
+        )
+    }
+
+    #[test]
+    fn test_issue_98_refusal_over_a_meshed_case_restores_populated_re_mesh() {
+        let mut ws = MeshWorkspace {
+            state: ScreenState::Populated,
+            ..MeshWorkspace::default()
+        };
+        ws.show_refusal(refusal());
+        // A second refused click must not forget the state the first one replaced.
+        ws.show_refusal(refusal());
+        assert!(ws.showing_refusal());
+        assert!(ws.clear_refusal());
+        assert_eq!(ws.state, ScreenState::Populated);
+        assert!(ws.error.is_none());
+        assert!(!ws.clear_refusal(), "nothing left to clear");
+    }
+
+    #[test]
+    fn test_issue_98_refusal_over_a_failed_run_returns_to_empty_mesh() {
+        let mut ws = MeshWorkspace {
+            state: ScreenState::Error,
+            error: Some(ErrorBanner::new(
+                "Mesh generation failed.",
+                "Try again.",
+                "View log",
+            )),
+            ..MeshWorkspace::default()
+        };
+        ws.show_refusal(refusal());
+        assert!(ws.clear_refusal());
+        assert_eq!(ws.state, ScreenState::Empty);
+    }
+
+    #[test]
+    fn test_issue_98_other_errors_are_never_cleared() {
+        let failure = ErrorBanner::new("Mesh generation failed.", "Try again.", "View log");
+        let mut ws = MeshWorkspace {
+            state: ScreenState::Error,
+            error: Some(failure.clone()),
+            ..MeshWorkspace::default()
+        };
+        assert!(!ws.clear_refusal());
+        assert_eq!(ws.state, ScreenState::Error);
+        assert_eq!(ws.error, Some(failure));
+    }
+}

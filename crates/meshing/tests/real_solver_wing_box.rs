@@ -451,8 +451,8 @@ fn real_issue_95_parallel_mesh_reaches_the_case_root_on_both_versions() {
 fn real_tor_02_mjcfhfs_zones_refine_to_their_levels() {
     let base = 250.0;
     let sizes = achieved(base);
-    // An S-01 refinement box around the wing with room for fluid cells. The box "Add Refinement
-    // Box" creates is exactly the body's bounds, which holds no fluid cells to measure.
+    // An S-01 refinement box around the wing with room for fluid cells (issue #83 made the box
+    // "Add Refinement Box" creates hold fluid too; see real_issue_83_…).
     let s01_box = RefinementBox {
         center: [500.0, 50.0, 100.0],
         half_extents: [1500.0, 1000.0, 1000.0],
@@ -782,6 +782,71 @@ fn real_issue_80_one_core_remesh_after_a_4_core_mesh_on_both_versions() {
              root {root_cells} cells = serial snappy {snappy_cells} (background {background}), \
              wing {} faces",
             wing.n_faces
+        );
+    }
+}
+
+/// Issue #83 (TOR-01-uyJdbzz / TOR-02-5mrbAla): the box "Add Refinement Box" now creates
+/// (`RefinementBox::around_body`: the wing box's bounds plus 0.5 chord upstream and on each
+/// side and 1.5 chords downstream, inside the fixture's 10/20-chord domain) holds fluid
+/// cells. On real v2406 and OpenFOAM 11, every castellated cell whose centre lies in the box
+/// and outside the body is at the default box level 2, with edges within 1% of the achieved
+/// base size ÷ 4. The old box, exactly the body's bounds, held no fluid cells to refine.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_issue_83_added_refinement_box_refines_fluid_cells_on_both_versions() {
+    let base = 250.0;
+    let sizes = achieved(base);
+    let (mesh, _, domain) = wing_box();
+    let s01_box =
+        RefinementBox::around_body(&mesh, &domain).expect("the fixture domain holds the box");
+    let (bmin, bmax) = s01_box_bounds(&s01_box);
+    let (body_min, body_max) = ([0.0, 0.0, 0.0], [1000.0, 100.0, 200.0]);
+    for (version, installation) in installations() {
+        let dir = scratch(version, "added-box");
+        // `wing` at level 0, so only the box refines; the box keeps its default level.
+        write(&dir, &wing_settings(base, 0, 0), &[s01_box]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        castellate(&mut bridge, &dir);
+        let topology = PolyTopology::load(&dir).unwrap();
+        let n_cells = topology.n_cells();
+        let levels = cell_levels(&dir, n_cells);
+        let bounds = cell_bounds(&topology, n_cells);
+        let centre = |c: usize| [0, 1, 2].map(|a| (bounds[c].0[a] + bounds[c].1[a]) / 2.0);
+        let in_box: Vec<usize> = (0..n_cells)
+            .filter(|&c| {
+                let p = centre(c);
+                let inside_box = (0..3).all(|a| p[a] >= bmin[a] && p[a] <= bmax[a]);
+                let inside_body = (0..3).all(|a| p[a] > body_min[a] && p[a] < body_max[a]);
+                inside_box && !inside_body
+            })
+            .collect();
+        // Issue #83 review: the exact level-2 fluid-cell count (the same on both versions) and
+        // the claimed edge lengths, not just "more than 100".
+        assert_eq!(
+            in_box.len(),
+            15232,
+            "{version}: fluid cells in the added box"
+        );
+        let want = sizes.map(|v| v / 4.0);
+        for (a, claimed) in [62.5, 62.0370, 62.3457].into_iter().enumerate() {
+            assert!(
+                (want[a] - claimed).abs() < 1e-3,
+                "{version}: axis {a} base/4 is {} mm, claimed {claimed} mm",
+                want[a]
+            );
+        }
+        for &c in &in_box {
+            assert_eq!(levels[c], 2, "{version}: box cell {c}");
+            assert_size(&bounds[c], want, &format!("{version} box cell {c}"));
+        }
+        println!(
+            "{version}: added box {bmin:?}..{bmax:?} mm holds {} fluid cells, all level 2 \
+             ({:.4} x {:.4} x {:.4} mm)",
+            in_box.len(),
+            want[0],
+            want[1],
+            want[2]
         );
     }
 }

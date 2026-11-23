@@ -203,8 +203,8 @@ accepted.
    concurrent, per a configured limit) (n/a — no screen, CLI mode).
 3. Progress and failures are written to stdout/a log file; a failing case does not stop the
    others (n/a — no screen, CLI mode).
-4. The process exits 0 if all cases ran to completion (even if some didn't converge), non-zero
-   only on an invocation/setup error (n/a — no screen, CLI mode).
+4. The process exits 0 if all cases ran to completion (even if some didn't converge), 1 if any
+   case failed, timed out or was cancelled, and 2 on an invalid invocation (n/a — no screen, CLI mode).
 5. Next morning, the engineer opens the project in the GUI; on Run & Monitoring (S-04), all 20
    runs appear in the Run History table with their actual logs, exactly as if run interactively.
 

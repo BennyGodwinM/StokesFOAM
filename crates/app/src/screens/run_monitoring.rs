@@ -123,6 +123,8 @@ pub struct RunMonitoring {
     pub delete_confirm: Option<String>,
     delete_confirm_needs_initial_focus: bool,
     delete_focus: crate::widgets::modal::ModalFocus,
+    /// Issue #98 review: move focus to the restored Run control (`focus_restored_control`).
+    focus_after_refusal: bool,
 }
 
 impl Default for RunMonitoring {
@@ -151,6 +153,7 @@ impl Default for RunMonitoring {
             delete_confirm: None,
             delete_confirm_needs_initial_focus: true,
             delete_focus: crate::widgets::modal::ModalFocus::default(),
+            focus_after_refusal: false,
         }
     }
 }
@@ -210,6 +213,34 @@ impl RunMonitoring {
         self.session = None;
         self.error = Some(banner);
         self.state = ScreenState::Error;
+    }
+
+    /// Issue #98 (TOR-04-YpbpMsh): a usable installation is now chosen, so a refusal shown
+    /// earlier no longer holds — it is dropped and the Empty state offers "Run" again (with the
+    /// run settings and Run History). Only a refusal (`ErrorBanner::refusal`) is cleared; any
+    /// other error stays. Returns whether a refusal was cleared.
+    pub fn clear_refusal(&mut self) -> bool {
+        let refused = self.state == ScreenState::Error
+            && self.error.as_ref().is_some_and(ErrorBanner::is_refusal);
+        if refused {
+            self.error = None;
+            self.state = ScreenState::Empty;
+        }
+        refused
+    }
+
+    /// Issue #98 review (UX Baseline "Keyboard & focus"): the restored Run control takes focus
+    /// the first frame it can (once Settings > OpenFOAM has closed).
+    pub fn focus_restored_control(&mut self) {
+        self.focus_after_refusal = true;
+    }
+
+    /// Gives `control` (the restored Run button) the focus `focus_restored_control` asked for.
+    pub fn take_restored_focus(&mut self, ui: &egui::Ui, control: &egui::Response) {
+        if self.focus_after_refusal && ui.is_enabled() {
+            control.request_focus();
+            self.focus_after_refusal = false;
+        }
     }
 
     /// TOR-04-alxx3vv / TOR-04-g5MAzhl: starts the solver; on success enters Loading (until the
@@ -456,11 +487,25 @@ impl RunMonitoring {
         self.session.as_ref().map(|s| s.samples()).unwrap_or(&[])
     }
 
+    /// Issue #84: the stage a running parallel run is in when it is not iterating the solver
+    /// ("Decomposing the case", "Reconstructing the final time").
+    pub fn stage_text(&self) -> Option<&'static str> {
+        self.session.as_ref().and_then(|s| s.stage_text())
+    }
+
     /// TOR-04-TOXhzlQ / TOR-04-J9U9MFT: the status line, derived from the run's own status.
     pub fn status_text(&self) -> String {
         let iteration = self.samples().last().map(|s| s.iteration);
         match (self.run_status(), iteration) {
             (None, _) => EMPTY_STATE_TEXT.to_string(),
+            // Issue #84: a parallel run's decompose and reconstruct stages are named.
+            (Some(RunStatus::Running), i) if self.stage_text().is_some() => {
+                let stage = self.stage_text().unwrap_or_default();
+                match i {
+                    Some(i) => format!("Iteration {i} · Status: {stage}…"),
+                    None => format!("Status: {stage}…"),
+                }
+            }
             (Some(RunStatus::Running), _) if self.converged_criterion_name().is_some() => format!(
                 "Status: {} converged — writing the final time step",
                 self.converged_criterion_name().unwrap_or_default()
@@ -588,7 +633,14 @@ impl RunMonitoring {
                 self.run_message = None;
             }
         }
-        ui.label(self.status_text());
+        ui.horizontal(|ui| {
+            ui.label(self.status_text());
+            // Issue #84 / UX Baseline "Progress feedback": a decompose or reconstruct stage
+            // shows a progress indicator; Stop (below) cancels it.
+            if self.stage_text().is_some() {
+                ui.spinner();
+            }
+        });
         if let Some(note) = self
             .session
             .as_ref()
@@ -1271,6 +1323,45 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #84 / UX Baseline "Progress feedback": a parallel run names its decompose and
+    /// reconstruct stages in the status line (not a bare "Running"), and Stop cancels the run
+    /// while it reconstructs.
+    #[test]
+    fn test_parallel_run_names_its_reconstruct_stage_and_stop_cancels_it() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(2),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("reconstruct-stage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_delay_polls(3)
+            .with_simulated_decomposition(2, "1000");
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-22T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert_eq!(screen.status_text(), "Status: Decomposing the case…");
+        let mut polls = 0;
+        while screen.stage_text() != Some("Reconstructing the final time") {
+            screen.poll();
+            polls += 1;
+            assert!(polls < 50, "never reached the reconstruct stage");
+        }
+        assert_eq!(
+            screen.status_text(),
+            "Status: Reconstructing the final time…"
+        );
+        assert!(screen.is_running());
+        screen.stop();
+        assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
+        assert_eq!(screen.stage_text(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TOR-04-vLvHbD1: a Cd convergence criterion of 0.1% over 100 iterations marks the run
     /// "Converged — Cd" and stops the backend.
     #[test]
@@ -1362,5 +1453,30 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         };
         assert!(screen.apply_convergence_criterion().is_err());
         assert!(screen.convergence_criterion.is_none());
+    }
+}
+
+/// Issue #98: only an installation refusal is cleared; a solver failure stays on screen.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn test_issue_98_run_refusal_clears_but_a_solver_failure_stays() {
+        let mut screen = RunMonitoring::default();
+        screen.show_refusal(ErrorBanner::open_settings(
+            "No OpenFOAM installation was found in WSL2.",
+            "Open Settings > OpenFOAM to add one.",
+        ));
+        assert!(screen.clear_refusal());
+        assert_eq!(screen.state, ScreenState::Empty);
+        assert!(screen.error.is_none());
+
+        let crash = ErrorBanner::solver_crashed("simpleFoam", 1);
+        screen.error = Some(crash.clone());
+        screen.state = ScreenState::Error;
+        assert!(!screen.clear_refusal());
+        assert_eq!(screen.state, ScreenState::Error);
+        assert_eq!(screen.error, Some(crash));
     }
 }
