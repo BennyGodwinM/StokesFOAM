@@ -30,8 +30,10 @@ pub const OWNER_MARKER: &str = "// StokesFOAM: wrote this function object as ";
 
 /// Issue #97: whether the `functions` entry `name`, with block `body` (braces included), is a
 /// `forces` function object StokesFOAM wrote — in any of the forms it has written:
-/// - since issue #97: an `OWNER_MARKER` line naming `name` itself;
-/// - Epic KkBQccl: the `DENSITY_MARKER` line and `patches (<p>);` where `name` is `<p>_forces`;
+/// - since issue #97: an `OWNER_MARKER` line naming `name` itself — and a block with any owner
+///   marker is decided by it alone (issue #108);
+/// - Epic KkBQccl (no owner marker): the `DENSITY_MARKER` line and `patches (<p>);` where
+///   `name` is `<p>_forces`;
 /// - before Epic KkBQccl (no marker): exactly the template written then for patch `<p>` —
 ///   `type forces`, `libs ("libforces.so")`, `patches (<p>)`, `rho rhoInf`, `rhoInf 1`,
 ///   `CofR (x y z)`, `writeControl writeTime`, `writeInterval 1`, and nothing else.
@@ -46,12 +48,16 @@ pub fn is_stokesfoam_forces_entry(name: &str, body: &str) -> bool {
         .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|l| !l.is_empty())
         .collect();
+    // Issue #108: a block that carries an owner marker is decided by it alone — a user's copy
+    // saved under another name (and perhaps pointed at another patch) still names the entry it
+    // was copied from, so it is the user's, whatever the older rules below would say.
     let owner = OWNER_MARKER.trim_end();
-    if lines
+    let owners: Vec<&str> = lines
         .iter()
-        .any(|l| l.strip_prefix(owner).map(str::trim) == Some(name))
-    {
-        return true;
+        .filter_map(|l| l.strip_prefix(owner).map(str::trim))
+        .collect();
+    if !owners.is_empty() {
+        return owners.contains(&name);
     }
     let own_patches = format!("patches ({patch});");
     if lines.iter().any(|l| l == DENSITY_MARKER) && lines.contains(&own_patches) {
