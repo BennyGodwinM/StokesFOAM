@@ -298,51 +298,64 @@ impl Default for PostProcessing {
     }
 }
 
-/// TOR-05-NdYX1ws: each way a case can fail to load, named with its own fix.
+/// TOR-05-NdYX1ws: each way a case can fail to load, named with its own fix. Issue #151: a
+/// problem with one file names that file relative to the case, never an absolute path.
 pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
-    let (problem, next_action) = match error {
+    let (problem, next_action): (String, &str) = match error {
         CaseLoadError::Incomplete => (
-            "Could not read the result fields: the time directory is incomplete.",
+            "Could not read the result fields: the time directory is incomplete.".into(),
             "Wait for the run to finish writing, then retry.",
         ),
         CaseLoadError::NoResults => (
             "Could not read the result fields: the case has no result time directory (only \
-             the initial conditions in 0).",
+             the initial conditions in 0)."
+                .into(),
             "Run the solver on Run & Monitor, then retry.",
         ),
         CaseLoadError::DecomposedOnly => (
             "Could not read the result fields: the results are only in the processor* \
-             directories of a parallel run.",
+             directories of a parallel run."
+                .into(),
             "Run reconstructPar in the case folder, then retry.",
         ),
         CaseLoadError::MeshMissing => (
-            "Could not read the mesh: the case has no constant/polyMesh.",
+            "Could not read the mesh: the case has no constant/polyMesh.".into(),
             "Mesh the case on the Mesh tab, then retry.",
         ),
         CaseLoadError::MeshUnreadable => (
-            "Could not read the mesh: constant/polyMesh is damaged or inconsistent.",
+            "Could not read the mesh: constant/polyMesh is damaged or inconsistent.".into(),
             "Re-run the mesher for this case, then retry.",
         ),
         CaseLoadError::Reconstructing => (
             "Could not read the result fields: the final time is still being reconstructed, or a \
-             reconstruct was stopped before it finished.",
+             reconstruct was stopped before it finished."
+                .into(),
             "Wait for the run to finish, or click Resume on Run & Monitor to reconstruct it \
              again, then retry.",
         ),
-        CaseLoadError::Compressed => (
-            "Could not read the case: its mesh or result files are compressed (.gz), which \
-             StokesFOAM does not read.",
+        CaseLoadError::Compressed(file) => (
+            format!(
+                "Could not read the case: {file} is compressed (.gz), which StokesFOAM does not \
+                 read."
+            ),
             "Set writeCompression off in system/controlDict and run the case again, or \
              uncompress the files with gunzip, then retry.",
         ),
-        CaseLoadError::UnsupportedLayout => (
-            "Could not read the case: it holds a binary file layout StokesFOAM does not read \
-             (binary faces that are not a faceCompactList, or a field that is not a scalar or \
-             vector list).",
+        CaseLoadError::UnsupportedLayout(file) => (
+            format!(
+                "Could not read the case: {file} holds a binary layout StokesFOAM does not read \
+                 (binary faces that are not a faceCompactList, or a field that is not a scalar \
+                 or vector list)."
+            ),
             "Set writeFormat ascii in system/controlDict and run the case again, then retry.",
         ),
+        CaseLoadError::Damaged { file, detail } => (
+            format!("Could not read the case: {file} is damaged: {detail}."),
+            "Re-run the mesher or the solver to write it again, or restore it from a backup, \
+             then retry.",
+        ),
         CaseLoadError::Cancelled => (
-            "Loading the result fields was cancelled.",
+            "Loading the result fields was cancelled.".into(),
             "Click Retry to load them again.",
         ),
     };
@@ -655,11 +668,23 @@ impl PostProcessing {
         }
     }
 
+    /// The unit text shown beside `name`'s values. Issue #151: a field file with no `dimensions`
+    /// entry says so and why, naming the file relative to the case, instead of a bare label.
     fn unit_of(&self, name: &str) -> String {
-        self.fields
+        let unit = self
+            .fields
             .as_ref()
             .map(|f| f.unit(name).to_string())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if unit == post_processing::field_reader::UNITS_UNKNOWN {
+            format!(
+                "(units unknown: {}/{name} has no dimensions entry, so its unit cannot be \
+                 stated; add one or run the case again)",
+                self.time_name
+            )
+        } else {
+            unit
+        }
     }
 
     /// TOR-05-jOrfkkV: one line per field of the final time directory — its minimum, maximum,
@@ -1997,6 +2022,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
+    /// Issue #151: a field file with no `dimensions` entry says its units are unknown, why, and
+    /// which file (relative to the case), instead of guessing a unit.
+    #[test]
+    fn test_issue_151_a_field_without_dimensions_says_its_units_are_unknown() {
+        let case_dir = unique_dir("no-dimensions");
+        write_poly_mesh(&case_dir);
+        write_fields(&case_dir.join("1000"));
+        std::fs::write(
+            case_dir.join("1000/p"),
+            format!(
+                "{}internalField nonuniform List<scalar>\n1\n(\n-142.3\n)\n;",
+                foam_header("volScalarField", "p")
+            ),
+        )
+        .unwrap();
+
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "plane.stl");
+        assert_eq!(screen.state, ScreenState::Populated);
+        let lines = screen.field_summary_lines();
+        let p = lines.iter().find(|l| l.starts_with("p:")).unwrap();
+        assert!(
+            p.contains("units unknown: 1000/p has no dimensions entry"),
+            "{p}"
+        );
+        assert!(!p.contains(case_dir.to_str().unwrap()), "{p}");
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
     /// TOR-05-jOrfkkV: a case built entirely outside the application (no app metadata) opens,
     /// its fields are summarised with their own units, and its boundary surface is coloured.
     #[test]
@@ -2243,7 +2297,11 @@ mod tests {
         );
 
         write_poly_mesh(&case_dir);
-        std::fs::write(case_dir.join("constant/polyMesh/owner"), "1\n(\n").unwrap();
+        std::fs::write(
+            case_dir.join("constant/polyMesh/owner"),
+            format!("{}1\n(\n", foam_header("labelList", "owner")),
+        )
+        .unwrap();
         screen.retry(Instant::now());
         screen.wait_for_load();
         assert_eq!(
@@ -2251,6 +2309,20 @@ mod tests {
             "Could not read the mesh: constant/polyMesh is damaged or inconsistent. Re-run the \
              mesher for this case, then retry."
         );
+
+        // Issue #151: a mesh file with no FoamFile header is damaged, named by its path inside
+        // the case, not "still being written".
+        std::fs::write(case_dir.join("constant/polyMesh/owner"), "1\n(\n0\n)\n").unwrap();
+        screen.retry(Instant::now());
+        screen.wait_for_load();
+        let shown = screen.error.as_ref().unwrap().display_text();
+        assert!(
+            shown.starts_with("Could not read the case: constant/polyMesh/owner is damaged: "),
+            "{shown}"
+        );
+        assert!(shown.contains("no FoamFile header"), "{shown}");
+        assert!(shown.contains("then retry."), "{shown}");
+        assert!(!shown.contains(case_dir.to_str().unwrap()), "{shown}");
         let _ = std::fs::remove_dir_all(&case_dir);
 
         let case_dir = unique_dir("decomposed");

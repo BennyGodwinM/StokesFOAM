@@ -14,7 +14,13 @@ pub enum PostProcessingError {
     /// file inside it failed to parse (OpenFOAM still mid-write) — never a crash.
     Incomplete,
     Io(String),
-    /// Issue #153: a file this reader will not guess at (a compressed `.gz` file, a layout it does
-    /// not know). The message names the file and what to do.
-    Unsupported(String),
+    /// Issue #151: a mesh or result file that could not be read, typed by what is wrong
+    /// (`FileErrorKind`), naming the file relative to the case, the cause, and the next action.
+    File(foam_files::FileError),
+}
+
+impl From<foam_files::FileError> for PostProcessingError {
+    fn from(error: foam_files::FileError) -> Self {
+        PostProcessingError::File(error)
+    }
 }
