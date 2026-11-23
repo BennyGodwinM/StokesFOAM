@@ -533,7 +533,11 @@ impl ConvergenceStudyPanel {
             let running = self.is_running();
             let start = ui
                 .push_id(open_button_id(), |ui| {
-                    ui.add_enabled(!running, egui::Button::new("New Convergence Study…"))
+                    crate::widgets::skippable::add_enabled_skippable(
+                        ui,
+                        !running,
+                        egui::Button::new("New Convergence Study…"),
+                    )
                 })
                 .inner;
             self.open_button = Some(start.id);

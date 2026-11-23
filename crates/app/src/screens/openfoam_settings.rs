@@ -581,9 +581,21 @@ impl OpenFoamSettings {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let busy = self.is_busy();
-                let b = ui.add_enabled(!busy, egui::Button::new(BROWSE_LABEL));
-                let r = ui.add_enabled(!busy, egui::Button::new(REFRESH_LABEL));
-                let s = ui.add_enabled(!busy, egui::Button::new(SAVE_LABEL));
+                let b = crate::widgets::skippable::add_enabled_skippable(
+                    ui,
+                    !busy,
+                    egui::Button::new(BROWSE_LABEL),
+                );
+                let r = crate::widgets::skippable::add_enabled_skippable(
+                    ui,
+                    !busy,
+                    egui::Button::new(REFRESH_LABEL),
+                );
+                let s = crate::widgets::skippable::add_enabled_skippable(
+                    ui,
+                    !busy,
+                    egui::Button::new(SAVE_LABEL),
+                );
                 let c = ui.button(CLOSE_LABEL);
                 let g = ui.button(crate::screens::general_settings::GENERAL_PAGE_LABEL);
                 order.extend([b.id, r.id, s.id, c.id, g.id]);

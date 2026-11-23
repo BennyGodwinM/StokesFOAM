@@ -184,6 +184,14 @@ pub fn color32((r, g, b): Rgb) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
+/// Issue #177: the colour a dock gutter is drawn in while it has keyboard focus (and while it is
+/// hovered or dragged): the theme's focus colour, `accent`, which `test_contrast_ratios` holds to
+/// 3:1 against the panel fill and `test_gutter_focus_contrast` against everything a gutter sits
+/// between, in both themes.
+pub fn gutter_focus_color(tokens: &Tokens) -> egui::Color32 {
+    color32(tokens.accent)
+}
+
 /// The token set behind the visuals a screen is drawn with (screens get `ui.visuals()`, not
 /// the `Mode`).
 pub fn tokens_for(visuals: &egui::Visuals) -> Tokens {
@@ -283,6 +291,37 @@ mod tests {
             assert!(
                 focus >= 3.0,
                 "focus indicator contrast {focus} < 3:1 for {tokens:?}"
+            );
+        }
+    }
+
+    /// Issue #177 / UX Baseline "Contrast": the focused (hovered, dragged) dock gutter is at least
+    /// 3:1 against the panels on both sides of it (WCAG 1.4.11), and is visibly not the idle
+    /// gutter's colour (at least 1.3:1 from it), in both themes.
+    #[test]
+    fn test_gutter_focus_contrast() {
+        for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
+            let visuals = egui_visuals(tokens, mode);
+            let focus = gutter_focus_color(&tokens);
+            let rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
+            let neighbours = [
+                ("fill token", tokens.fill),
+                ("paper token", tokens.paper),
+                ("panel_fill", rgb(visuals.panel_fill)),
+                ("window_fill", rgb(visuals.window_fill)),
+            ];
+            for (name, colour) in neighbours {
+                let ratio = contrast_ratio(rgb(focus), colour);
+                assert!(
+                    ratio >= 3.0,
+                    "gutter focus colour against {name} for {mode:?}: {ratio:.2}:1, under 3:1"
+                );
+            }
+            let idle = rgb(visuals.widgets.noninteractive.bg_stroke.color);
+            let change = contrast_ratio(rgb(focus), idle);
+            assert!(
+                change >= 1.3,
+                "focus against the idle gutter for {mode:?}: {change:.2}:1, under 1.3:1"
             );
         }
     }

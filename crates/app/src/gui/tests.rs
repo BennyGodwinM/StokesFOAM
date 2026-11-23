@@ -11145,85 +11145,6 @@ fn test_issue_123_every_gutter_still_resizes_the_panels() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Issue #123: a gutter still resizes from the keyboard. With the gutter focused, Shift or Ctrl
-/// with the arrow keys moves it (UX Baseline: operable by keyboard alone). The gutter's widget is
-/// found by pressing on it (`Context::dragged_id`) and focused through `Memory::request_focus`;
-/// egui_dock 0.13's separators are not in the Tab order (checked: 24 stops, none a gutter), which
-/// this change does not touch.
-#[test]
-fn test_issue_123_a_focused_gutter_resizes_with_ctrl_or_shift_and_the_arrow_keys() {
-    let (dir, mut app, ctx) = dock_app("issue123-keys");
-    let step = |app: &mut StokesFoamApp,
-                ctx: &egui::Context,
-                modifiers: egui::Modifiers,
-                events: Vec<egui::Event>| {
-        let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
-            events,
-            modifiers,
-            ..Default::default()
-        };
-        eframe::App::raw_input_hook(app, ctx, &mut input);
-        let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
-    };
-    // Find the Model Tree | Viewport gutter widget by dragging it a few points.
-    let (_, centre, _) = dock_gutters(&app)[0];
-    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(centre)]);
-    frame(&ctx, &mut app, vec![pointer(centre, true)]);
-    frame(
-        &ctx,
-        &mut app,
-        vec![egui::Event::PointerMoved(centre + egui::vec2(12.0, 0.0))],
-    );
-    let gutter = ctx.dragged_id().expect("the gutter is being dragged");
-    frame(
-        &ctx,
-        &mut app,
-        vec![pointer(centre + egui::vec2(12.0, 0.0), false)],
-    );
-    // On Windows egui-winit reports Ctrl as both `ctrl` and `command`.
-    let ctrl = egui::Modifiers {
-        ctrl: true,
-        command: true,
-        ..egui::Modifiers::NONE
-    };
-    for modifiers in [egui::Modifiers::SHIFT, ctrl] {
-        ctx.memory_mut(|m| m.request_focus(gutter));
-        // The modifier is held for a frame before the key, as a person's hand does.
-        step(&mut app, &ctx, modifiers, vec![]);
-        step(&mut app, &ctx, modifiers, vec![]);
-        let before = dock_panel(&app, "Model Tree").width();
-        step(
-            &mut app,
-            &ctx,
-            modifiers,
-            vec![key(egui::Key::ArrowRight, modifiers)],
-        );
-        step(&mut app, &ctx, modifiers, vec![]);
-        step(&mut app, &ctx, modifiers, vec![]);
-        let after_right = dock_panel(&app, "Model Tree").width();
-        assert!(
-            after_right - before > 10.0,
-            "{modifiers:?}+ArrowRight on the focused gutter grew the Model Tree by {}",
-            after_right - before
-        );
-        step(
-            &mut app,
-            &ctx,
-            modifiers,
-            vec![key(egui::Key::ArrowLeft, modifiers)],
-        );
-        step(&mut app, &ctx, modifiers, vec![]);
-        step(&mut app, &ctx, modifiers, vec![]);
-        let back = dock_panel(&app, "Model Tree").width();
-        assert!(
-            (back - before).abs() < 1.5,
-            "{modifiers:?}+ArrowLeft undid the move ({before} -> {back})"
-        );
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// Issue #123 / UX Baseline "Layout floor": with the wider gutters, the Geometry dock at the
 /// 1024 x 768 minimum window still holds its four panels inside the window, apart by their
 /// gutters, with no text cut at a side or shortened.
@@ -11339,5 +11260,361 @@ fn test_issue_123_controls_away_from_a_gutter_keep_their_snap() {
         app.run_monitoring.convergence_enabled, before,
         "a press 3 pt above the checkbox toggled it"
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One frame with `modifiers` held, as a person holds Shift or Ctrl while pressing a key.
+fn step_with(
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    modifiers: egui::Modifiers,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+        events,
+        modifiers,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    ctx.run(input, |ctx| app.ui_frame(ctx, None))
+}
+
+/// Which of the dock's three gutters (`dock_gutters` order) the focus is on, if any.
+fn focused_gutter(app: &StokesFoamApp, ctx: &egui::Context) -> Option<usize> {
+    let rect = focused_rect(ctx)?;
+    dock_gutters(app)
+        .iter()
+        .position(|(_, centre, _)| rect.contains(*centre) && rect.width().min(rect.height()) <= 6.0)
+}
+
+/// Presses Tab (or Shift+Tab) until the focus is on a gutter; the gutters visited on the way, and
+/// whether every gutter was reached before the walk ended (focus gone) or `limit` presses.
+fn tab_walk_gutters(
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    backwards: bool,
+    limit: usize,
+) -> (Vec<usize>, usize) {
+    let modifiers = if backwards {
+        egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::NONE
+    };
+    let mut visited = Vec::new();
+    let mut presses = 0;
+    for _ in 0..limit {
+        step_with(app, ctx, modifiers, vec![key(egui::Key::Tab, modifiers)]);
+        step_with(app, ctx, modifiers, vec![]);
+        presses += 1;
+        if ctx.memory(|m| m.focused()).is_none() {
+            break;
+        }
+        if let Some(gutter) = focused_gutter(app, ctx) {
+            if !visited.contains(&gutter) {
+                visited.push(gutter);
+            }
+        }
+    }
+    (visited, presses)
+}
+
+/// Issue #177: the dock gutters are in the Tab order and Tab reaches all three, going forward and
+/// back, in each state of the Geometry Workspace: nothing imported, a mesh imported, and a mesh
+/// with a face selected. A disabled control on the way (the "Name selection as patch…" button
+/// with nothing selected) used to end the forward walk before the Log panel and the gutters.
+#[test]
+fn test_issue_177_tab_and_shift_tab_reach_every_gutter() {
+    for (state, import, select) in [
+        ("empty", false, false),
+        ("mesh", true, false),
+        ("mesh with a selection", true, true),
+    ] {
+        let (dir, mut app, ctx) = if import {
+            dock_app("issue177-reach")
+        } else {
+            let dir = unique_dir("issue177-reach-empty");
+            let mut app = test_app();
+            app.active_tab = 0;
+            let ctx = egui::Context::default();
+            for _ in 0..4 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            (dir, app, ctx)
+        };
+        if select {
+            app.geometry.selected_faces = vec![0];
+            frame(&ctx, &mut app, vec![]);
+        }
+        for backwards in [false, true] {
+            let (mut visited, presses) = tab_walk_gutters(&mut app, &ctx, backwards, 80);
+            visited.sort_unstable();
+            assert_eq!(
+                visited,
+                vec![0, 1, 2],
+                "{state}, {}: Tab visited gutters {visited:?} in {presses} presses",
+                if backwards { "Shift+Tab" } else { "Tab" }
+            );
+            // Leave the walk with nothing focused for the next direction.
+            ctx.memory_mut(|m| m.stop_text_input());
+            frame(&ctx, &mut app, vec![]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #177: a gutter reached by Tab resizes with keys alone: Shift or Ctrl with the arrow keys
+/// moves it, and the opposite arrow moves it back.
+#[test]
+fn test_issue_177_a_gutter_reached_by_tab_resizes_with_the_arrow_keys() {
+    let (dir, mut app, ctx) = dock_app("issue177-keys");
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+    for modifiers in [egui::Modifiers::SHIFT, ctrl] {
+        // Tab to the Model Tree | Viewport gutter, holding the modifier from the first Tab so the
+        // arrow keys are reserved for the gutter the moment it has focus.
+        let mut reached = false;
+        for _ in 0..80 {
+            step_with(
+                &mut app,
+                &ctx,
+                modifiers,
+                vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+            );
+            step_with(&mut app, &ctx, modifiers, vec![]);
+            if focused_gutter(&app, &ctx) == Some(0) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "{modifiers:?}: Tab reached the first gutter");
+        let before = dock_panel(&app, "Model Tree").width();
+        step_with(
+            &mut app,
+            &ctx,
+            modifiers,
+            vec![key(egui::Key::ArrowRight, modifiers)],
+        );
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        let grown = dock_panel(&app, "Model Tree").width() - before;
+        assert!(
+            grown > 10.0,
+            "{modifiers:?}+ArrowRight grew the Model Tree by {grown}"
+        );
+        step_with(
+            &mut app,
+            &ctx,
+            modifiers,
+            vec![key(egui::Key::ArrowLeft, modifiers)],
+        );
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        let back = dock_panel(&app, "Model Tree").width();
+        assert!(
+            (back - before).abs() < 1.5,
+            "{modifiers:?}+ArrowLeft undid it ({before} -> {back})"
+        );
+        // Leave the focus before the next modifier.
+        ctx.memory_mut(|m| m.stop_text_input());
+        frame(&ctx, &mut app, vec![]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The fill painted for the gutter whose centre is `centre`: the narrow rectangle there.
+fn painted_gutter_fill(output: &egui::FullOutput, centre: egui::Pos2) -> Option<egui::Color32> {
+    fn walk(shape: &egui::Shape, centre: egui::Pos2, out: &mut Option<egui::Color32>) {
+        match shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains(centre)
+                    && r.rect.width().min(r.rect.height()) <= 6.0
+                    && r.rect.width().max(r.rect.height()) > 100.0 =>
+            {
+                *out = Some(r.fill);
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, centre, out)),
+            _ => {}
+        }
+    }
+    let mut out = None;
+    for clipped in &output.shapes {
+        walk(&clipped.shape, centre, &mut out);
+    }
+    out
+}
+
+/// Issue #177 / UX Baseline "Contrast" and "Keyboard & focus": the focused gutter is painted in
+/// the theme's focus colour, at least 3:1 against the panels beside it, and differently from an
+/// idle gutter.
+#[test]
+fn test_issue_177_the_focused_gutter_is_visibly_marked() {
+    let (dir, mut app, ctx) = dock_app("issue177-ring");
+    let centre = dock_gutters(&app)[0].1;
+    let idle = painted_gutter_fill(&frame(&ctx, &mut app, vec![]), centre).expect("idle gutter");
+    let mut focused_fill = None;
+    for _ in 0..80 {
+        step_with(
+            &mut app,
+            &ctx,
+            egui::Modifiers::NONE,
+            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        let output = step_with(&mut app, &ctx, egui::Modifiers::NONE, vec![]);
+        if focused_gutter(&app, &ctx) == Some(0) {
+            focused_fill = painted_gutter_fill(&output, centre);
+            break;
+        }
+    }
+    let focused = focused_fill.expect("the first gutter was focused and painted");
+    assert_ne!(
+        focused, idle,
+        "a focused gutter looks different from an idle one"
+    );
+    let panel = ctx.style().visuals.panel_fill;
+    let rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
+    let ratio = theme::contrast_ratio(rgb(focused), rgb(panel));
+    assert!(
+        ratio >= 3.0,
+        "the focused gutter {focused:?} against the panel {panel:?}: {ratio:.2}:1, under 3:1"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The widgets Tab (or Shift+Tab) visits on the current screen, in order, starting from nothing
+/// focused and ending where focus leaves the screen (nothing focused again): their rectangles.
+/// `limit` stops a walk that never ends.
+fn walk_the_tab_order(
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    backwards: bool,
+    limit: usize,
+) -> Vec<egui::Rect> {
+    let modifiers = if backwards {
+        egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::NONE
+    };
+    // Start from nothing focused.
+    ctx.memory_mut(|m| m.stop_text_input());
+    frame(ctx, app, vec![]);
+    let mut stops = Vec::new();
+    for _ in 0..limit {
+        step_with(app, ctx, modifiers, vec![key(egui::Key::Tab, modifiers)]);
+        step_with(app, ctx, modifiers, vec![]);
+        match focused_rect(ctx) {
+            // Focus came back to the first stop: the walk went all the way round.
+            Some(rect) if stops.first() == Some(&rect) => break,
+            Some(rect) => stops.push(rect),
+            // Focus left the screen (or was dropped).
+            None => break,
+        }
+    }
+    stops
+}
+
+/// Issue #177: Tab and Shift+Tab walk the whole screen: the stops going forward are exactly the
+/// stops going backward, so no control is cut off from either direction. A disabled control that
+/// takes the focus and drops it (egui 0.28) ends the forward walk early and leaves the controls
+/// after it to the backward walk only.
+fn assert_the_tab_order_is_whole(label: &str, app: &mut StokesFoamApp, ctx: &egui::Context) {
+    // A control is named by its top-left corner: its width can differ between the two walks (a
+    // field is wider while it is being edited).
+    let key_of = |r: &egui::Rect| format!("{:.0},{:.0}", r.min.x, r.min.y);
+    let mut forward: Vec<String> = walk_the_tab_order(app, ctx, false, 200)
+        .iter()
+        .map(key_of)
+        .collect();
+    let mut backward: Vec<String> = walk_the_tab_order(app, ctx, true, 200)
+        .iter()
+        .map(key_of)
+        .collect();
+    assert!(
+        forward.len() < 200 && backward.len() < 200,
+        "{label}: a Tab walk that never ends"
+    );
+    assert!(!forward.is_empty(), "{label}: Tab reaches something");
+    forward.sort();
+    backward.sort();
+    let only_backward: Vec<&String> = backward.iter().filter(|k| !forward.contains(k)).collect();
+    let only_forward: Vec<&String> = forward.iter().filter(|k| !backward.contains(k)).collect();
+    assert!(
+        only_backward.is_empty() && only_forward.is_empty(),
+        "{label}: Tab and Shift+Tab visit different controls. Only going backward: \
+         {only_backward:?}. Only going forward: {only_forward:?}. (A disabled control ended a \
+         walk early.)"
+    );
+}
+
+/// Issue #177 (UX Baseline "Keyboard & focus", WCAG 2.1.1, 2.1.2, 2.4.3): on every screen, empty
+/// and with data, with controls disabled and enabled, the Tab order is whole going either way,
+/// and on the Geometry Workspace the Tab order includes all three dock gutters.
+#[test]
+fn test_issue_177_tab_and_shift_tab_walk_every_screen_whole() {
+    use case_writer::wizard_state::PatchRole;
+    WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
+
+    // Empty: nothing imported, meshed or run.
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    for tab in 0..WORKFLOW_TABS.len() {
+        app.active_tab = tab;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert_the_tab_order_is_whole(&format!("empty, tab {tab}"), &mut app, &ctx);
+    }
+
+    // Populated: a meshed case, with Case Setup started (Solve disabled until every step is
+    // valid), a geometry with nothing selected (its "Name selection as patch…" disabled) and then
+    // with a face selected (enabled).
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue177-walk", 1);
+    mesh_through_s02(&ctx, &mut app);
+    app.mesh.override_recorded = true;
+    app.case_setup.start(
+        SolverFamily::SteadyIncompressibleRans,
+        &[
+            MeshPatch {
+                name: "wing".to_string(),
+                patch_type: Some("wall".to_string()),
+            },
+            MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            },
+        ],
+    );
+    app.case_setup.wizard.patch_roles[0].role = Some(PatchRole::Wall);
+    app.case_setup.wizard.patch_roles[1].role = Some(PatchRole::Freestream);
+    WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
+    for tab in [0, 1, 3, 4, 5] {
+        app.active_tab = tab;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert_the_tab_order_is_whole(&format!("populated, tab {tab}"), &mut app, &ctx);
+    }
+    app.active_tab = 2;
+    for step in 0..4 {
+        app.case_setup.step_index = step;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert_the_tab_order_is_whole(
+            &format!("populated, Case Setup step {step}"),
+            &mut app,
+            &ctx,
+        );
+    }
+    app.active_tab = 0;
+    app.geometry.selected_faces = vec![0];
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_the_tab_order_is_whole("populated, Geometry with a selection", &mut app, &ctx);
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
     let _ = std::fs::remove_dir_all(dir);
 }

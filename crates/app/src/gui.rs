@@ -644,10 +644,18 @@ const DOCK_SEPARATOR_WIDTH: f32 = 5.0;
 /// gutter is 5 points, so the zone stays about 4 points wide. The other half of "does not reach
 /// into the panels" is `set_interact_radius`: egui snaps a press within 5 points of a small
 /// click-and-drag widget (the separator) over the panel background under the pointer.
-fn dock_style(ui_style: &egui::Style, pixels_per_point: f32) -> egui_dock::Style {
+fn dock_style(
+    ui_style: &egui::Style,
+    pixels_per_point: f32,
+    focus_color: egui::Color32,
+) -> egui_dock::Style {
     let mut dock_style = egui_dock::Style::from_egui(ui_style);
     dock_style.separator.width = DOCK_SEPARATOR_WIDTH;
     dock_style.separator.extra_interact_width = -1.0 / pixels_per_point;
+    // Issue #177: egui_dock draws a focused gutter in its "hovered" colour; it is the theme's
+    // focus colour (`theme::gutter_focus_color`), so keyboard focus on a gutter is visible.
+    dock_style.separator.color_hovered = focus_color;
+    dock_style.separator.color_dragged = focus_color;
     dock_style
 }
 
@@ -1841,7 +1849,7 @@ impl StokesFoamApp {
         egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
             // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
             // drop to a second line at the 1024px minimum width instead of clipping.
-            ui.add_enabled_ui(!modal_open, |ui| {
+            crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
                     // has exactly one `ui.heading`, rendered in the central panel below.
@@ -1855,7 +1863,7 @@ impl StokesFoamApp {
                         // Tab back to the first tab and make every control after it
                         // unreachable by keyboard.
                         if !self.tab_enabled(i) {
-                            ui.add_enabled(false, egui::Label::new(*tab));
+                            crate::widgets::skippable::add_disabled_label(ui, *tab);
                             continue;
                         }
                         if crate::widgets::selectable::selectable_label(ui, selected, *tab)
@@ -1877,7 +1885,7 @@ impl StokesFoamApp {
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
         if self.recovery_banner.is_some() || self.project_banner.is_some() {
             egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
-                ui.add_enabled_ui(!modal_open, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                     if let Some(banner) = self.recovery_banner.clone() {
                         if ui
                             .push_id("recovery_banner", |ui| banner.ui(ui))
@@ -1940,15 +1948,18 @@ impl StokesFoamApp {
             egui::CentralPanel::default().show(ctx, |ui| {
                 // Keyboard & focus: while a modal dialog is open, nothing behind it can take
                 // focus or clicks.
-                ui.add_enabled_ui(!modal_open, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                     ui.heading(page_heading_for_tab(active_tab));
                     if active_tab == 0 {
                         let mut dock_state =
                             std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
                         // Issue #123: the separator's grab zone stays inside its gutter (see
                         // `dock_style`), so a press at a panel's edge goes to the panel.
-                        let dock_style =
-                            dock_style(ui.style().as_ref(), ui.ctx().pixels_per_point());
+                        let dock_style = dock_style(
+                            ui.style().as_ref(),
+                            ui.ctx().pixels_per_point(),
+                            theme::gutter_focus_color(&app.mode.tokens()),
+                        );
                         DockArea::new(&mut dock_state)
                             .style(dock_style)
                             .show_inside(ui, &mut GeometryDockViewer { app });
