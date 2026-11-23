@@ -1198,11 +1198,13 @@ impl StokesFoamApp {
         tracing::info!("OpenFOAM installation chosen; Mesh/Run refusal cleared");
         if self.openfoam.open {
             self.openfoam.forget_return_focus();
-            if cleared_mesh {
-                self.mesh.focus_restored_control();
-            }
-            if cleared_run {
-                self.run_monitoring.focus_restored_control();
+            // Issue #125: focus goes to the restored control of the screen the user is on (the
+            // one Settings was opened over). A flag set on the other screen would only fire
+            // later, when that screen is next shown, and pull focus there out of nowhere.
+            match self.active_tab {
+                1 if cleared_mesh => self.mesh.focus_restored_control(),
+                3 if cleared_run => self.run_monitoring.focus_restored_control(),
+                _ => {}
             }
         }
         ctx.request_repaint();

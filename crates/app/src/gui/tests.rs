@@ -8229,7 +8229,20 @@ fn test_issue_98_chosen_missing_refusal_survives_open_settings_and_close() {
         "{:?}",
         text_list(&output)
     );
-    assert!(!painted(&output, "Mesh") || app.mesh.state == MeshState::Error);
+    // Issue #125: while the refusal shows, the screen is in its Error state and offers no Mesh
+    // button. Two "Mesh" labels are painted — the workflow tab and the page heading; a usable
+    // S-02 paints a third, the button.
+    assert_eq!(app.mesh.state, MeshState::Error);
+    let mesh_labels = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .count();
+    assert_eq!(
+        mesh_labels,
+        2,
+        "tab and heading, no Mesh button: {:?}",
+        text_list(&output)
+    );
     assert!(seen.lock().unwrap().is_empty(), "no mesher started");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -8398,6 +8411,53 @@ fn test_issue_98_focus_moves_to_the_restored_control_when_settings_closes() {
         focused.contains(run_button.center()),
         "focus is on the Run button: {focused:?} vs {run_button:?}"
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #125 (#104 re-review) — Given "Mesh" and "Run" were both refused for want of an
+/// installation, and the user opened Settings > OpenFOAM from S-02's banner, When they choose
+/// OpenFOAM 11 and close Settings (clearing both refusals), Then the Run control does not keep
+/// a pending focus request: moving to Run & Monitor later does not make focus jump to its Run
+/// button.
+#[test]
+fn test_issue_125_both_refusals_cleared_leaves_no_pending_run_focus() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue125-both-refusals");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    // Run and Mesh were both refused (set directly: a click on Run would itself leave focus
+    // on that button, which is not what is under test).
+    let refusal = app.openfoam.usable().unwrap_err().banner();
+    app.run_monitoring.show_refusal(refusal.clone());
+    app.mesh.show_refusal(refusal);
+    assert_eq!(
+        app.run_monitoring.state,
+        crate::screens::run_monitoring::ScreenState::Error
+    );
+    // Settings opens from S-02's banner and 11 is chosen.
+    app.active_tab = 1;
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    assert!(!app.mesh.showing_refusal());
+    assert_ne!(
+        app.run_monitoring.state,
+        crate::screens::run_monitoring::ScreenState::Error,
+        "both refusals cleared"
+    );
+    // The Mesh button took the focus. The user moves it away (egui ids are positional, so the
+    // first button of the next screen would otherwise inherit it) and goes on to Run & Monitor:
+    // the Run button is shown, with nothing focused on it.
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    assert!(ctx.memory(|m| m.focused()).is_none());
+    app.active_tab = 3;
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    let output2 = frame(&ctx, &mut app, vec![]);
+    let run_button = rect_of(&output2, RUN_BUTTON);
+    let _ = output;
+    let on_run = focused_rect(&ctx).is_some_and(|f| f.contains(run_button.center()));
+    assert!(!on_run, "focus jumped to Run: {:?}", focused_rect(&ctx));
     let _ = std::fs::remove_dir_all(dir);
 }
 
