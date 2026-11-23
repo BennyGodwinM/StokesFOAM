@@ -943,20 +943,33 @@ The resolution is entered in mm and converted through the project unit.
 
 **Rationale:** The first version ran the wrap on the UI thread, measured deviation only at wrapped vertices with the
 same distance function it had used to build the surface (so the check was not independent), and passed a mm value as
-mesh units (TOR-01-gjbVCHn). Each of those would let an unverified surface look verified. The background run keeps
+mesh units (the original wrap requirement, since superseded by TOR-01-puC1MPt). Each of those would let an unverified surface look verified. The background run keeps
 the window responsive, as decision 22 requires for import.
 
 ## 75. Surface Wrap Is a Voxel Grid, Watertight by Construction
 
 **Decision:** When `Repair` cannot close a surface, the Geometry Workspace's Wrap Surface panel
 replaces it with a voxel-grid wrap at the user's resolution. A grid cell is occupied only when all
-eight of its corners lie within that resolution of the original surface. The wrapped surface is the
-boundary between occupied and unoccupied cells. The panel reports the largest point-to-surface
-deviation.
+eight of its corners lie within that resolution of the original surface. Every empty cell the occupied
+band encloses is then filled (issue #44), so the wrapped surface, the boundary between occupied and unoccupied
+cells, is one outer shell with no inner cavity. Through-holes stay open. The panel reports two deviations,
+each labelled: the largest deviation of the wrapped surface from the original, which is bounded by the
+resolution (TOR-01-puC1MPt), and the largest deviation of the original from the wrapped surface, which is not
+bounded (walls of overlapping parts end up buried inside the filled solid) and is shown so a bridged slot is never
+hidden. The panel's second line says so on screen ("not bounded by the wrap resolution; includes walls buried
+inside the wrapped solid").
+
+**A closed internal void in a real part is filled, by design.** A sealed cavity inside a part (a hollow casting, a
+closed tank) is not told apart from the empty core the band leaves inside every solid, so the wrap fills it. Why: the
+wrap exists to give external flow one outer surface to mesh around. A fluid cannot reach a sealed void, and keeping
+its inner shell is what made a material point in the core pass the inside check and let snappyHexMesh mesh the
+cavity (issue #44). A user who needs an internal sealed volume should not wrap that part, and should repair it
+instead. Gaps narrower than about twice the band depth (2.86 mm at a 2 mm wrap resolution) are bridged for the same
+reason: the wrap treats them as closed, and the original-to-wrapped line shows how far that moved the surface.
 
 **Rationale:** Because every emitted vertex is bounded by the resolution, the result is structurally
 closed (zero open-edge loops) for any occupancy pattern. The bound is provable, while a tight fit is
-not. TOR-01-gjbVCHn and TOR-01-15Ha9W0 require the bound, not a tight fit. Distance queries use a uniform-grid triangle index (`TriangleIndex`), so each band query visits only nearby
+not. TOR-01-puC1MPt and TOR-01-15Ha9W0 require the bound, not a tight fit. Distance queries use a uniform-grid triangle index (`TriangleIndex`), so each band query visits only nearby
 grid cells, and the wrap runs on a background thread (decision 74) (`crates/geometry/src/wrap.rs`).
 
 ## 76. The Parallel Path Is Added Beside the Serial Path, Not in Place of It

@@ -1,7 +1,7 @@
 //! Surface wrap: replaces a surface `Repair` cannot close with a new, structurally-guaranteed
 //! watertight surface built from a voxel band at the user's wrap resolution, and reports the
-//! largest point-to-surface deviation between the wrapped surface and the original. TOR-01-gjbVCHn /
-//! TOR-01-15Ha9W0.
+//! deviation of the wrapped surface from the original (and, separately, of the original from the
+//! wrapped surface). TOR-01-puC1MPt / TOR-01-15Ha9W0.
 //!
 //! **Algorithm ("voxel band wrap").** With wrap resolution `h`, the surface is voxelised on an
 //! internal grid of cubic cells of edge `s = h / 2.5`. A cell is *occupied* when all 8 of its
@@ -9,6 +9,12 @@
 //! quad faces (two triangles each) between an occupied and a non-occupied cell, with corners
 //! welded by grid index — the boundary of a voxel set, which is always closed, so the watertight
 //! check reports 0 open-edge loops for any input (including one `Repair` left open).
+//!
+//! **Interior fill (issue #44).** The band alone does not fill a body's core, so its boundary
+//! was a double shell: the outer surface plus an inner one around a cavity (about twice the
+//! triangles, and a material point in the core tested as outside). Before the surface is
+//! extracted, every empty voxel the band encloses is filled (`InteriorGaps`), so only the outer
+//! surface is emitted. Through-holes stay open, because their empty voxels reach the outside.
 //!
 //! Why these two constants (both directions of the deviation bound):
 //! - *Wrapped → original ≤ h everywhere on the wrapped surface, not just at its vertices.* Every
@@ -20,11 +26,14 @@
 //!   0.717 h`, so it is occupied — the band encloses the whole original surface and bridges any
 //!   gap narrower than about `2t`.
 //!
-//! **Deviation report.** The largest deviation is measured, not assumed: the symmetric
-//! (Hausdorff) distance between the two surfaces, over dense samples of *both* — every vertex,
-//! points along every edge, and face-interior points on a barycentric lattice whose spacing is
-//! `h / 16`. `wrapped_to_original` is the largest distance from a wrapped-surface sample to the
-//! original surface; `original_to_wrapped` the reverse; `largest_deviation` the larger of the two.
+//! **Deviation report.** Both deviations are measured, not assumed, over dense samples of the
+//! surface they start from — every vertex, points along every edge, and face-interior points on
+//! a barycentric lattice whose spacing is `h / 16`. `wrapped_to_original` is the largest distance
+//! from a wrapped-surface sample to the original surface, and is the bound (`<= h`) that
+//! TOR-01-puC1MPt requires; `largest_deviation` is that value. `original_to_wrapped` is the
+//! reverse, reported separately: it can exceed `h` where the original has walls buried inside
+//! the wrapped solid (overlapping parts) or features the wrap bridged over, so it is shown
+//! rather than bounded.
 //!
 //! **Performance.** Point-to-surface queries go through a uniform-grid triangle index
 //! (`TriangleIndex`, cell size `h`), so a band query visits at most 27 grid cells instead of
@@ -77,13 +86,15 @@ impl std::fmt::Display for WrapError {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WrapReport {
-    /// The symmetric (Hausdorff) deviation between the wrapped surface and the original, in the
-    /// mesh's own length unit: `max(wrapped_to_original, original_to_wrapped)`.
+    /// The largest deviation of the wrapped surface from the original, in the mesh's own length
+    /// unit: `wrapped_to_original`, the value TOR-01-puC1MPt bounds by the wrap resolution.
     pub largest_deviation: f64,
     /// The largest distance from any sample of the wrapped surface to the original surface.
     #[serde(default)]
     pub wrapped_to_original: f64,
-    /// The largest distance from any sample of the original surface to the wrapped surface.
+    /// The largest distance from any sample of the original surface to the wrapped surface:
+    /// reported next to the bounded deviation, not bounded by it (buried or bridged original
+    /// walls are farther than the wrap resolution from the one remaining surface).
     #[serde(default)]
     pub original_to_wrapped: f64,
     /// The wrapped surface's open-edge-loop count after wrapping — always 0 for a mesh this
@@ -488,6 +499,103 @@ pub fn measure_deviation(
     Ok((wrapped_to_original, original_to_wrapped))
 }
 
+/// Issue #44: the empty voxels the occupied band encloses, found without visiting the band's
+/// whole bounding volume (the cost scales with the band, like the rest of the wrap).
+///
+/// Each voxel column `(i, j)` holding band voxels is split along `k` into occupied runs and the
+/// empty *gaps* between them. The gap below a column's first run and the one above its last
+/// run reach infinity, so they are outside. Each finite gap joins (union-find) every gap of a
+/// face-adjacent column `(i±1, j)` / `(i, j±1)` whose `k` range overlaps it, since those
+/// voxels are face neighbours. A neighbour column with no band voxels at all is empty from top
+/// to bottom, so it is outside too. Within a column two gaps are always separated by occupied
+/// voxels, so every face-connected path of empty voxels is followed. A finite gap that never
+/// joins the outside is enclosed by the band: its voxels are interior.
+/// A finite empty run in one voxel column: its first and last `k` (inclusive) and a union-find
+/// id.
+type Gap = (i64, i64, usize);
+
+struct InteriorGaps {
+    /// Per column, its finite interior gaps as inclusive `k` ranges, sorted.
+    interior: HashMap<(i64, i64), Vec<(i64, i64)>>,
+}
+
+impl InteriorGaps {
+    fn new(occupied: &[Cell]) -> Self {
+        // Occupied k values per column, sorted (`occupied` is sorted by (i, j, k)).
+        let mut columns: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+        for &(i, j, k) in occupied {
+            columns.entry((i, j)).or_default().push(k);
+        }
+        // Each column's finite gaps, with a union-find id; id 0 is "outside".
+        let mut gaps: HashMap<(i64, i64), Vec<Gap>> = HashMap::new();
+        let mut parent: Vec<usize> = vec![0];
+        for (&column, ks) in &columns {
+            let mut list = Vec::new();
+            for pair in ks.windows(2) {
+                if pair[1] > pair[0] + 1 {
+                    list.push((pair[0] + 1, pair[1] - 1, parent.len()));
+                    parent.push(parent.len());
+                }
+            }
+            gaps.insert(column, list);
+        }
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let (ra, rb) = (find(parent, a), find(parent, b));
+            // Keep "outside" (0) as the root so it is easy to test.
+            if ra < rb {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+        for (&(i, j), list) in &gaps {
+            for &(lo, hi, id) in list {
+                for neighbour in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+                    let Some(ks) = columns.get(&neighbour) else {
+                        union(&mut parent, id, 0);
+                        continue;
+                    };
+                    // The neighbour's infinite gaps are outside.
+                    if lo < ks[0] || hi > ks[ks.len() - 1] {
+                        union(&mut parent, id, 0);
+                    }
+                    for &(nlo, nhi, nid) in &gaps[&neighbour] {
+                        if nlo <= hi && lo <= nhi {
+                            union(&mut parent, id, nid);
+                        }
+                    }
+                }
+            }
+        }
+        let mut interior: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+        for (&column, list) in &gaps {
+            let inside: Vec<(i64, i64)> = list
+                .iter()
+                .filter(|&&(_, _, id)| find(&mut parent, id) != 0)
+                .map(|&(lo, hi, _)| (lo, hi))
+                .collect();
+            if !inside.is_empty() {
+                interior.insert(column, inside);
+            }
+        }
+        Self { interior }
+    }
+
+    /// Whether the empty voxel `cell` is enclosed by the band.
+    fn contains(&self, (i, j, k): Cell) -> bool {
+        self.interior
+            .get(&(i, j))
+            .is_some_and(|ranges| ranges.iter().any(|&(lo, hi)| lo <= k && k <= hi))
+    }
+}
+
 /// Floor division for possibly-negative grid indices.
 fn div_floor(a: i64, b: i64) -> i64 {
     let q = a / b;
@@ -639,6 +747,15 @@ pub fn wrap_surface_with_control(
     let mut occupied: Vec<Cell> = parts.ok_or(WrapError::Cancelled)?.concat();
     occupied.sort_unstable();
     let occupied_set: HashSet<Cell> = occupied.iter().copied().collect();
+    if control.cancelled.load(Ordering::Relaxed) {
+        return Err(WrapError::Cancelled);
+    }
+    // Issue #44: the band encloses the body's core but does not fill it, so its boundary was a
+    // double shell: the outer surface plus an inner one around a cavity. Fill every empty
+    // region the band encloses before extracting the surface, so only the outer surface is
+    // emitted.
+    let interior = InteriorGaps::new(&occupied);
+    let solid = |c: Cell| occupied_set.contains(&c) || interior.contains(c);
 
     let mut vertex_of: HashMap<Cell, u32> = HashMap::new();
     let mut vertices: Vec<[f32; 3]> = Vec::new();
@@ -667,7 +784,7 @@ pub fn wrap_surface_with_control(
     for cell in &occupied {
         for (dir, corners) in &FACES {
             let neighbour = (cell.0 + dir[0], cell.1 + dir[1], cell.2 + dir[2]);
-            if occupied_set.contains(&neighbour) {
+            if solid(neighbour) {
                 continue;
             }
             let idx = corners.map(|c| vertex_index((cell.0 + c[0], cell.1 + c[1], cell.2 + c[2])));
@@ -691,7 +808,7 @@ pub fn wrap_surface_with_control(
     Ok((
         wrapped,
         WrapReport {
-            largest_deviation: wrapped_to_original.max(original_to_wrapped),
+            largest_deviation: wrapped_to_original,
             wrapped_to_original,
             original_to_wrapped,
             remaining_open_loops,
@@ -783,12 +900,15 @@ mod tests {
         out
     }
 
-    /// TOR-01-gjbVCHn: an STL of two overlapping parts with gaps that still has 3 open-edge
-    /// loops after Repair, wrapped at 2 mm, is watertight (0 loops), and its reported largest
-    /// deviation is no greater than 2 mm and equals an independent brute-force point-to-surface
-    /// measurement (both directions, a different sampler and distance construction) within 1%.
+    /// TOR-01-puC1MPt: an STL of two overlapping parts with gaps that still has 3 open-edge
+    /// loops after Repair, wrapped at 2 mm, is watertight (0 loops). The reported deviation of
+    /// the wrapped surface from the original is no greater than 2 mm, and each reported
+    /// deviation (wrapped→original, and original→wrapped) equals an independent brute-force
+    /// point-to-surface measurement (a different sampler and distance construction) within 1%.
+    /// The original→wrapped value is not bounded: the overlapping parts' buried walls make it
+    /// larger than the wrap resolution.
     #[test]
-    fn test_tor_01_gjbvchn_wrap_closes_repaired_surface_within_bound_and_independent_check() {
+    fn test_tor_01_puc1mpt_wrap_closes_repaired_surface_within_bound_and_independent_check() {
         let mut original = two_overlapping_parts_with_gaps();
         let repair = crate::repair::repair(&mut original);
         assert_eq!(
@@ -807,6 +927,7 @@ mod tests {
             "largest deviation {} must not exceed 2 mm",
             report.largest_deviation
         );
+        assert_eq!(report.largest_deviation, report.wrapped_to_original);
 
         // Independent measurement: densely sampled both ways, brute force over every triangle.
         let wrapped_to_original = independent_samples(&wrapped, 12)
@@ -817,14 +938,31 @@ mod tests {
             .into_iter()
             .map(|p| brute_force_distance(p, &wrapped))
             .fold(0.0, f64::max);
-        let independent = wrapped_to_original.max(original_to_wrapped);
-        let relative = (independent - report.largest_deviation).abs() / independent;
+        for (name, reported, independent) in [
+            (
+                "wrapped to original",
+                report.wrapped_to_original,
+                wrapped_to_original,
+            ),
+            (
+                "original to wrapped",
+                report.original_to_wrapped,
+                original_to_wrapped,
+            ),
+        ] {
+            let relative = (independent - reported).abs() / independent;
+            assert!(
+                relative <= 0.01,
+                "{name}: reported {reported} vs independent {independent}: {:.3}% apart",
+                relative * 100.0
+            );
+        }
+        // The overlapping parts' buried walls are why the reverse value is reported, not
+        // bounded.
         assert!(
-            relative <= 0.01,
-            "reported {} vs independent {independent} ({wrapped_to_original} / \
-             {original_to_wrapped}): {:.3}% apart",
-            report.largest_deviation,
-            relative * 100.0
+            report.original_to_wrapped > 2.0,
+            "expected buried walls beyond 2 mm: {}",
+            report.original_to_wrapped
         );
     }
 
@@ -903,5 +1041,319 @@ mod tests {
         for corner in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
             assert!(points.contains(&corner), "{corner:?}");
         }
+    }
+
+    /// A closed axis-aligned box from `min` to `max`, outward-wound.
+    fn closed_box(min: [f32; 3], max: [f32; 3]) -> TriangleMesh {
+        let v = |x: usize, y: usize, z: usize| {
+            [
+                if x == 0 { min[0] } else { max[0] },
+                if y == 0 { min[1] } else { max[1] },
+                if z == 0 { min[2] } else { max[2] },
+            ]
+        };
+        TriangleMesh {
+            vertices: vec![
+                v(0, 0, 0),
+                v(1, 0, 0),
+                v(1, 1, 0),
+                v(0, 1, 0),
+                v(0, 0, 1),
+                v(1, 0, 1),
+                v(1, 1, 1),
+                v(0, 1, 1),
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        }
+    }
+
+    /// Several closed boxes in one (overlapping) mesh.
+    fn union_of(boxes: &[([f32; 3], [f32; 3])]) -> TriangleMesh {
+        let mut out = TriangleMesh {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+        };
+        for (min, max) in boxes {
+            let b = closed_box(*min, *max);
+            let base = out.vertices.len() as u32;
+            out.vertices.extend(b.vertices);
+            out.triangles
+                .extend(b.triangles.iter().map(|t| t.map(|i| i + base)));
+        }
+        out
+    }
+
+    /// The volume a closed, consistently outward-wound surface encloses (divergence theorem).
+    fn enclosed_volume(mesh: &TriangleMesh) -> f64 {
+        mesh.triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| to64(mesh.vertices[i as usize]));
+                (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                    / 6.0
+            })
+            .sum()
+    }
+
+    /// How many vertex-connected pieces the surface is made of.
+    fn connected_pieces(mesh: &TriangleMesh) -> usize {
+        let mut parent: Vec<usize> = (0..mesh.vertices.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for t in &mesh.triangles {
+            let [a, b, c] = t.map(|i| i as usize);
+            for (u, v) in [(a, b), (b, c)] {
+                let (ru, rv) = (find(&mut parent, u), find(&mut parent, v));
+                parent[ru] = rv;
+            }
+        }
+        let used: HashSet<usize> = mesh
+            .triangles
+            .iter()
+            .flatten()
+            .map(|&i| i as usize)
+            .collect();
+        used.into_iter()
+            .map(|v| find(&mut parent, v))
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// Issue #44 on TOR-01-puC1MPt's own fixture (two overlapping parts with gaps, still 3
+    /// open-edge loops after Repair, wrapped at 2 mm): the wrap is one connected outer shell,
+    /// and a material point in the core of either part, or in their overlap, is rejected by
+    /// TOR-02-LHT4CV6's inside-geometry check. Before, that core was an empty cavity inside a
+    /// second shell, so the point read as outside.
+    #[test]
+    fn test_issue_44_fixture_wrap_is_one_shell_and_core_material_points_are_rejected() {
+        let mut original = two_overlapping_parts_with_gaps();
+        crate::repair::repair(&mut original);
+        assert_eq!(crate::watertight::open_edge_loops(&original).len(), 3);
+        let (wrapped, report) = wrap_surface(&original, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&wrapped), 1, "one outer shell, no cavity");
+        let (domain_min, domain_max) = ([-50.0; 3], [50.0; 3]);
+        for (what, point) in [
+            ("core of part A", [2.0, 2.0, 2.0]),
+            ("core of part B", [5.5, 2.25, 2.25]),
+            ("overlap of A and B", [3.75, 2.0, 2.0]),
+        ] {
+            assert_eq!(
+                crate::domain::check_material_point(point, &wrapped, domain_min, domain_max),
+                Some(crate::domain::MaterialPointProblem::InsideGeometry),
+                "{what}"
+            );
+        }
+        // A point well outside the parts, inside the domain, is accepted.
+        assert_eq!(
+            crate::domain::check_material_point(
+                [-20.0, 2.0, 2.0],
+                &wrapped,
+                domain_min,
+                domain_max
+            ),
+            None
+        );
+    }
+
+    /// Issue #44: a closed 20 mm cube wrapped at 2 mm is one outer surface. Before, the voxel
+    /// band (about 2.9 mm thick) left the cube's core empty, so the wrap had a second, inner
+    /// shell around a cavity, about twice the triangles, and a point at the cube's centre
+    /// tested as outside the wrapped surface (TOR-02-LHT4CV6's inside check passed it). Now the
+    /// wrap is one connected piece enclosing at least the cube's volume, and the centre is
+    /// inside it.
+    #[test]
+    fn test_issue_44_wrap_is_one_outer_shell_and_its_core_is_inside() {
+        let cube = closed_box([0.0; 3], [20.0; 3]);
+        let (wrapped, report) = wrap_surface(&cube, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&wrapped), 1, "one shell, no cavity");
+        let volume = enclosed_volume(&wrapped);
+        assert!(volume > 8000.0, "encloses the cube: {volume}");
+        assert!(volume < 24.0f64.powi(3), "within the 2 mm band: {volume}");
+        assert!(crate::domain::point_in_mesh([10.0, 10.0, 10.0], &wrapped));
+        assert!(crate::domain::point_in_mesh([3.0, 3.0, 3.0], &wrapped));
+        assert!(!crate::domain::point_in_mesh([-5.0, 10.0, 10.0], &wrapped));
+        assert!(report.largest_deviation <= 2.0, "{report:?}");
+    }
+
+    /// Issue #44: filling the interior never fills a through-hole. A square ring (30 mm outer,
+    /// 10 mm hole, 6 mm thick) is wrapped at 2 mm with its hole along Z, and again rotated so
+    /// the hole runs along X (the fill's column scans are along Z, so that hole is only reached
+    /// across columns). In both, the hole's centre stays outside the wrap and the ring's
+    /// material inside it, and the ring's own core is filled.
+    #[test]
+    fn test_issue_44_wrap_keeps_through_holes_open() {
+        // Four bars around a 10 x 10 hole centred at (15, 15), in the XY plane, 6 mm thick.
+        let ring_z = union_of(&[
+            ([0.0, 0.0, 0.0], [30.0, 10.0, 6.0]),
+            ([0.0, 20.0, 0.0], [30.0, 30.0, 6.0]),
+            ([0.0, 0.0, 0.0], [10.0, 30.0, 6.0]),
+            ([20.0, 0.0, 0.0], [30.0, 30.0, 6.0]),
+        ]);
+        // The same ring standing in the YZ plane: (x, y, z) -> (z, y, x).
+        let mut ring_x = ring_z.clone();
+        for v in &mut ring_x.vertices {
+            *v = [v[2], v[1], v[0]];
+        }
+        for t in &mut ring_x.triangles {
+            t.swap(1, 2);
+        }
+        // And with the hole along Y: (x, y, z) -> (x, z, y).
+        let mut ring_y = ring_z.clone();
+        for v in &mut ring_y.vertices {
+            *v = [v[0], v[2], v[1]];
+        }
+        for t in &mut ring_y.triangles {
+            t.swap(1, 2);
+        }
+        for (label, ring, hole, material) in [
+            ("hole along Z", &ring_z, [15.0, 15.0, 3.0], [5.0, 15.0, 3.0]),
+            ("hole along X", &ring_x, [3.0, 15.0, 15.0], [3.0, 15.0, 5.0]),
+            ("hole along Y", &ring_y, [15.0, 3.0, 15.0], [5.0, 3.0, 15.0]),
+        ] {
+            let (wrapped, report) = wrap_surface(ring, 2.0).unwrap();
+            assert_eq!(report.remaining_open_loops, 0, "{label}");
+            assert!(
+                !crate::domain::point_in_mesh(hole, &wrapped),
+                "{label}: the hole stays open"
+            );
+            assert!(
+                crate::domain::point_in_mesh(material, &wrapped),
+                "{label}: the ring's material is inside"
+            );
+            assert!(enclosed_volume(&wrapped) > 0.0, "{label}");
+        }
+    }
+
+    /// A square plate (30 x 30 mm, 6 mm thick) with a centred through-hole `width` wide along Z.
+    fn plate_with_hole(width: f32) -> TriangleMesh {
+        let (lo, hi) = (15.0 - width / 2.0, 15.0 + width / 2.0);
+        union_of(&[
+            ([0.0, 0.0, 0.0], [30.0, lo, 6.0]),
+            ([0.0, hi, 0.0], [30.0, 30.0, 6.0]),
+            ([0.0, 0.0, 0.0], [lo, 30.0, 6.0]),
+            ([hi, 0.0, 0.0], [30.0, 30.0, 6.0]),
+        ])
+    }
+
+    /// Issue #44: a bent channel stays open. A 30 x 30 x 10 mm block holds an L-shaped tunnel,
+    /// 10 mm wide and 6 mm high, entering from the -X face and leaving by the +Y face; it has
+    /// lids above and below, so the tunnel is reached only from those two faces. The wrap fills
+    /// the block's core but not the tunnel: points in both arms and the bend stay outside, the
+    /// block's walls and lids are inside.
+    #[test]
+    fn test_issue_44_wrap_keeps_a_bent_channel_open() {
+        let block = union_of(&[
+            // Lids.
+            ([0.0, 0.0, 0.0], [30.0, 30.0, 2.0]),
+            ([0.0, 0.0, 8.0], [30.0, 30.0, 10.0]),
+            // Walls around the tunnel (x 0..20 along y 10..20, then y 10..30 along x 10..20).
+            ([0.0, 0.0, 2.0], [30.0, 10.0, 8.0]),
+            ([20.0, 10.0, 2.0], [30.0, 30.0, 8.0]),
+            ([0.0, 20.0, 2.0], [10.0, 30.0, 8.0]),
+        ]);
+        let (wrapped, report) = wrap_surface(&block, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&wrapped), 1);
+        for (what, point) in [
+            ("the entry arm", [4.3, 15.1, 5.2]),
+            ("the bend", [15.1, 15.2, 5.1]),
+            ("the exit arm", [15.2, 26.3, 4.9]),
+        ] {
+            assert!(
+                !crate::domain::point_in_mesh(point, &wrapped),
+                "{what}: the tunnel stays open"
+            );
+        }
+        for (what, point) in [
+            ("the wall beside the exit arm", [25.1, 25.2, 5.1]),
+            ("the wall between the arms", [4.2, 25.3, 5.2]),
+            ("the bottom wall", [15.1, 4.3, 5.2]),
+            ("the lid", [15.1, 15.2, 9.0]),
+        ] {
+            assert!(
+                crate::domain::point_in_mesh(point, &wrapped),
+                "{what}: solid is inside"
+            );
+        }
+    }
+
+    /// Issue #44: a diagonal through-hole stays open. A 30 x 30 x 6 mm plate is built from four
+    /// stacked 1.5 mm layers, each with an 8 x 8 mm hole whose centre moves 2 mm in X per layer,
+    /// so the hole runs diagonally through the plate (each layer's hole overlaps the next).
+    /// The hole's centre line stays outside the wrap in every layer; the plate stays inside.
+    #[test]
+    fn test_issue_44_wrap_keeps_a_diagonal_hole_open() {
+        // Each layer is the 30 x 30 plate minus its hole, as four bars.
+        let mut parts: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        for layer in 0..4 {
+            let (z0, z1) = (layer as f32 * 1.5, (layer + 1) as f32 * 1.5);
+            let cx = 11.0 + layer as f32 * 2.0;
+            let (lo, hi) = (cx - 4.0, cx + 4.0);
+            parts.push(([0.0, 0.0, z0], [30.0, 11.0, z1]));
+            parts.push(([0.0, 19.0, z0], [30.0, 30.0, z1]));
+            parts.push(([0.0, 11.0, z0], [lo, 19.0, z1]));
+            parts.push(([hi, 11.0, z0], [30.0, 19.0, z1]));
+        }
+        let plate = union_of(&parts);
+        let (wrapped, report) = wrap_surface(&plate, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        // The hole's centre line (15, 15) at each layer's mid height, x = 11 + 2 * layer + 0.1.
+        for layer in 0..4 {
+            let point = [11.1 + layer as f32 * 2.0, 15.1, (layer as f32 + 0.5) * 1.5];
+            assert!(
+                !crate::domain::point_in_mesh(point, &wrapped),
+                "layer {layer}: the diagonal hole stays open at {point:?}"
+            );
+        }
+        for (what, point) in [
+            ("the plate's corner", [3.1, 3.2, 3.0]),
+            ("beside the hole", [26.1, 15.2, 3.1]),
+        ] {
+            assert!(crate::domain::point_in_mesh(point, &wrapped), "{what}");
+        }
+    }
+
+    /// Issue #44: a hole about one band width wide is bridged by design. The band reaches
+    /// `t = h - s/sqrt(2)` (1.43 mm at 2 mm) from the surface, so a gap narrower than `2t`
+    /// (2.86 mm) is closed: a 1.5 mm hole fills in (its centre reads inside the wrap), and a
+    /// 4 mm hole, wider than `2t`, stays open. Neither leaves a cavity or a second shell.
+    #[test]
+    fn test_issue_44_hole_of_one_band_width_is_bridged_and_a_wider_one_stays_open() {
+        let centre = [15.1, 15.2, 3.1];
+        let (bridged, report) = wrap_surface(&plate_with_hole(1.5), 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&bridged), 1);
+        assert!(
+            crate::domain::point_in_mesh(centre, &bridged),
+            "a 1.5 mm hole is bridged (documented: gaps under 2t close)"
+        );
+        let (open, report) = wrap_surface(&plate_with_hole(4.0), 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&open), 1);
+        assert!(
+            !crate::domain::point_in_mesh(centre, &open),
+            "a 4 mm hole stays open"
+        );
     }
 }
