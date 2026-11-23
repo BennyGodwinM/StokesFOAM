@@ -11357,6 +11357,18 @@ fn test_issue_149_save_anyway_and_switch_asks_first_and_never_leaks() {
     assert!(app.switch_confirm.is_none(), "the default choice is Cancel");
     assert_eq!(app.open_project_name.as_deref(), Some(alpha));
     assert!(!change_history::behind_marker_path(&dir, alpha).exists());
+    // Cancel changes nothing: the refusal and its action come back, and its action has focus.
+    assert_eq!(
+        app.project_banner.as_ref(),
+        Some(&banner),
+        "the refusal is back"
+    );
+    assert!(app.banner_action.is_some(), "with its action");
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        ctx.memory(|m| m.focused()).is_some(),
+        "focus returned to the banner's action, not lost"
+    );
 
     // Again, and Escape cancels too.
     app.open_project_file(&gamma_file);
@@ -12888,10 +12900,13 @@ fn test_issue_149_discarding_the_unrecorded_record_asks_first() {
         "Enter on the default kept the list"
     );
 
-    // Escape keeps it too.
+    // Escape keeps it too, and focus goes back to the button that opened the dialog.
     let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_DISCARD_LABEL]);
     click(&ctx, &mut app, &output, UNRECORDED_DISCARD_LABEL);
     frames_until_visible(&ctx, &mut app, &[UNRECORDED_CONFIRM_TITLE]);
+    let invoker = app
+        .unrecorded_confirm_return
+        .expect("the dialog remembers its invoker");
     frame(
         &ctx,
         &mut app,
@@ -12900,6 +12915,11 @@ fn test_issue_149_discarding_the_unrecorded_record_asks_first() {
     frame(&ctx, &mut app, vec![]);
     assert!(!app.unrecorded_confirm_open);
     assert_eq!(app.unrecorded_history.len(), 2, "Escape kept the list");
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(invoker),
+        "Cancel returns focus to \"{UNRECORDED_DISCARD_LABEL}\""
+    );
 
     // The strip can be hidden without clearing anything, and shown again.
     let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_HIDE_LABEL]);

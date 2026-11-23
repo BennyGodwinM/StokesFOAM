@@ -562,6 +562,8 @@ struct StokesFoamApp {
     unrecorded_collapsed: bool,
     unrecorded_confirm_open: bool,
     unrecorded_confirm_needs_focus: bool,
+    /// UX Baseline: the control that opened the discard confirmation, focused again on Cancel.
+    unrecorded_confirm_return: Option<egui::Id>,
     /// Issue #149: set while the user-confirmed "save anyway and switch" runs.
     force_switch: bool,
     /// Issue #149: what the project banner's action does, kept with the banner it belongs to —
@@ -571,6 +573,10 @@ struct StokesFoamApp {
     /// Escape cancels), and whether it still has to take focus.
     switch_confirm: Option<SwitchTarget>,
     switch_confirm_needs_focus: bool,
+    /// The refusal banner and action that opened the switch confirmation, restored on Cancel.
+    switch_confirm_banner: Option<(ErrorBanner, BannerAction)>,
+    /// Set when the switch confirmation is cancelled: the restored banner's action takes focus.
+    refocus_project_banner: bool,
     /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
     /// step clears it (and nothing else).
     undo_refusal: Option<ErrorBanner>,
@@ -876,10 +882,13 @@ impl StokesFoamApp {
             unrecorded_collapsed: false,
             unrecorded_confirm_open: false,
             unrecorded_confirm_needs_focus: false,
+            unrecorded_confirm_return: None,
             force_switch: false,
             banner_action: None,
             switch_confirm: None,
             switch_confirm_needs_focus: false,
+            switch_confirm_banner: None,
+            refocus_project_banner: false,
             undo_refusal: None,
             case_files_as_written: None,
             case_activity: None,
@@ -2418,7 +2427,9 @@ impl StokesFoamApp {
                         if ui.button(UNRECORDED_HIDE_LABEL).clicked() {
                             self.unrecorded_collapsed = true;
                         }
-                        if ui.button(UNRECORDED_DISCARD_LABEL).clicked() {
+                        let discard = ui.button(UNRECORDED_DISCARD_LABEL);
+                        if discard.clicked() {
+                            self.unrecorded_confirm_return = Some(discard.id);
                             self.unrecorded_confirm_open = true;
                             self.unrecorded_confirm_needs_focus = true;
                         }
@@ -2442,17 +2453,21 @@ impl StokesFoamApp {
                         }
                     }
                     if let Some(banner) = self.project_banner.clone() {
-                        if ui
-                            .push_id("project_banner", |ui| banner.ui(ui))
-                            .inner
-                            .clicked()
-                        {
+                        let response = ui.push_id("project_banner", |ui| banner.ui(ui)).inner;
+                        // UX Baseline: a cancelled confirmation returns focus to its invoker.
+                        if std::mem::take(&mut self.refocus_project_banner) {
+                            response.request_focus();
+                        }
+                        if response.clicked() {
                             let clicked = self.project_banner.take();
                             // Issue #149: the action belongs to the banner it was made for.
                             if let (Some(clicked), Some((banner, action))) =
                                 (clicked, self.banner_action.take())
                             {
                                 if clicked == banner {
+                                    // Kept so Cancel in the confirmation can put it back.
+                                    self.switch_confirm_banner =
+                                        Some((banner.clone(), action.clone()));
                                     self.run_banner_action(action);
                                 }
                             }
@@ -3776,8 +3791,12 @@ impl StokesFoamApp {
             tracing::warn!("the unrecorded-edits record was discarded by the user");
             self.unrecorded_history.clear();
             self.unrecorded_confirm_open = false;
+            self.unrecorded_confirm_return = None;
         } else if cancelled {
             self.unrecorded_confirm_open = false;
+            if let Some(id) = self.unrecorded_confirm_return.take() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
         }
     }
 
@@ -3817,9 +3836,17 @@ impl StokesFoamApp {
             });
         if confirmed {
             self.switch_confirm = None;
+            self.switch_confirm_banner = None;
             self.switch_anyway(target);
         } else if cancelled {
+            // Cancel changes nothing: the refusal banner and its "Save anyway and switch…"
+            // action (the invoker, used up by the click) come back as they were.
             self.switch_confirm = None;
+            if let Some((banner, action)) = self.switch_confirm_banner.take() {
+                self.project_banner = Some(banner.clone());
+                self.banner_action = Some((banner, action));
+                self.refocus_project_banner = true;
+            }
         }
     }
 
