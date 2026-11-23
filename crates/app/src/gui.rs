@@ -421,6 +421,9 @@ struct StokesFoamApp {
     /// Issue #149: the exclusive lock on the open project (`project_store::lock`), held until the
     /// project is left or the app exits cleanly; the OS drops it with the process however that ends.
     project_lock: Option<project_store::lock::ProjectLock>,
+    /// Issue #149: the window's repaint handle (`wake_on_write_failure`), for failures noticed on
+    /// the UI thread itself.
+    wake_ctx: Option<egui::Context>,
     open_project_name: Option<String>,
     /// TOR-08-9pSr1Ek: the project an unclean shutdown left behind, while the "Recover
     /// Project?" dialog decides its fate. Nothing is saved or autosaved meanwhile.
@@ -695,6 +698,7 @@ impl StokesFoamApp {
             reduced_motion,
             open_project_dir: None,
             project_lock: None,
+            wake_ctx: None,
             open_project_name: None,
             pending_recovery: None,
             last_autosave: Instant::now(),
@@ -848,7 +852,10 @@ impl StokesFoamApp {
     /// A failed project save or autosave wakes the UI at once, so its banner
     /// (`report_write_failures`) shows without waiting for other input — an idle window no
     /// longer repaints on its own (issue #50).
-    fn wake_on_write_failure(&self, ctx: &egui::Context) {
+    fn wake_on_write_failure(&mut self, ctx: &egui::Context) {
+        // Issue #149: also kept, so a change-history write that fails on the UI thread (where the
+        // project save then waits for it) wakes an idle window the same way.
+        self.wake_ctx = Some(ctx.clone());
         let ctx = ctx.clone();
         self.writer.on_failure(move || ctx.request_repaint());
     }
@@ -1321,6 +1328,11 @@ impl StokesFoamApp {
                     ));
                 } else {
                     self.last_state_edit_at = Some(self.now());
+                    // The save waits for this entry: nothing is queued on the writer thread to
+                    // fail and wake an idle window, so the retry frame is asked for here.
+                    if let Some(ctx) = &self.wake_ctx {
+                        ctx.request_repaint();
+                    }
                 }
                 self.pending_state_edits.requeue(entries);
                 false
