@@ -218,7 +218,9 @@ fn test_issue_153_real_compressed_case_is_refused_with_a_named_error_on_both_ver
         assert!(!case.join("constant/polyMesh/points").exists(), "{label}");
         assert_eq!(
             load(&case).err(),
-            Some(CaseLoadError::Compressed),
+            Some(CaseLoadError::Compressed(
+                "constant/polyMesh/points".to_string()
+            )),
             "{label}"
         );
         println!("{label}: compressed case refused");

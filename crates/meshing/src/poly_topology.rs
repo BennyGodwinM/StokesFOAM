@@ -48,14 +48,11 @@ impl PolyTopology {
     /// is in range, so later lookups can't panic on a truncated or hand-edited mesh.
     pub fn load(case_dir: &Path) -> Result<Self, String> {
         let dir = case_dir.join("constant").join("polyMesh");
-        let points = foam_files::read_points(&dir.join("points"))
-            .map_err(|e| foam_files::named("constant/polyMesh/points", e))?;
-        let faces = foam_files::read_faces(&dir.join("faces"))
-            .map_err(|e| foam_files::named("constant/polyMesh/faces", e))?;
-        let owner = foam_files::read_labels(&dir.join("owner"))
-            .map_err(|e| foam_files::named("constant/polyMesh/owner", e))?;
-        let neighbour = foam_files::read_labels(&dir.join("neighbour"))
-            .map_err(|e| foam_files::named("constant/polyMesh/neighbour", e))?;
+        let points = foam_files::read_points(&dir.join("points")).map_err(|e| e.to_string())?;
+        let faces = foam_files::read_faces(&dir.join("faces")).map_err(|e| e.to_string())?;
+        let owner = foam_files::read_labels(&dir.join("owner")).map_err(|e| e.to_string())?;
+        let neighbour =
+            foam_files::read_labels(&dir.join("neighbour")).map_err(|e| e.to_string())?;
         let topology = Self {
             points,
             faces,
@@ -201,8 +198,7 @@ pub fn failed_cells_for_check(
         .join("polyMesh")
         .join("sets")
         .join(set_name);
-    let ids = foam_files::read_set(&path)
-        .map_err(|e| foam_files::named(&format!("constant/polyMesh/sets/{set_name}"), e))?;
+    let ids = foam_files::read_set(&path).map_err(|e| e.to_string())?;
     match kind {
         SetKind::Face => topology.cells_of_faces(&ids),
         SetKind::Cell => {

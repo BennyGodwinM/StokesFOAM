@@ -53,8 +53,7 @@ pub fn parse_cell_level(text: &str, n_cells: usize) -> Result<Vec<u32>, String> 
 /// Reads `<case_dir>/<time>/cellLevel`.
 pub fn read_cell_level(case_dir: &Path, time: &str, n_cells: usize) -> Result<Vec<u32>, String> {
     let path = case_dir.join(time).join("cellLevel");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {} ({e})", path.display()))?;
+    let text = crate::foam_files::read_case_text(&path)?;
     parse_cell_level(&text, n_cells)
 }
 

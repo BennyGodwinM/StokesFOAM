@@ -4,7 +4,6 @@
 //! against a real mesh this session — the same disclaimer `meshing::quality_parser` carries for
 //! `checkMesh` output; real-mesh confirmation is the nightly/weekly validation gate's job.
 
-use crate::field_reader::classify;
 use crate::foam_files;
 use crate::PostProcessingError;
 use std::path::Path;
@@ -438,10 +437,10 @@ fn validate_boundary_consistency(
 pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> {
     let dir = case_dir.join("constant").join("polyMesh");
     // Issue #153: the format-aware readers (ascii and binary), shared with the meshing crate.
-    let points = foam_files::read_points(&dir.join("points")).map_err(classify)?;
-    let faces = foam_files::read_faces(&dir.join("faces")).map_err(classify)?;
-    let owner = foam_files::read_labels(&dir.join("owner")).map_err(classify)?;
-    let neighbour = foam_files::read_labels(&dir.join("neighbour")).map_err(classify)?;
+    let points = foam_files::read_points(&dir.join("points"))?;
+    let faces = foam_files::read_faces(&dir.join("faces"))?;
+    let owner = foam_files::read_labels(&dir.join("owner"))?;
+    let neighbour = foam_files::read_labels(&dir.join("neighbour"))?;
     validate_mesh_consistency(&points, &faces, &owner, &neighbour)?;
 
     let cell_centers = compute_cell_centers(&points, &faces, &owner, &neighbour);

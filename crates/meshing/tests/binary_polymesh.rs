@@ -83,7 +83,9 @@ fn test_issue_112_compressed_mesh_files_are_refused_with_the_fix() {
     }
     let err = PolyTopology::load(&dir).unwrap_err();
     assert!(
-        err.contains("points is compressed (.gz)") && err.contains("writeCompression off"),
+        err.starts_with("constant/polyMesh/points: it exists only as a compressed .gz file")
+            && err.contains("writeCompression off")
+            && !err.contains(dir.to_str().unwrap()),
         "{err}"
     );
     let _ = std::fs::remove_dir_all(&dir);
