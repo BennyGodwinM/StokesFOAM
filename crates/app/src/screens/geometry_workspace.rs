@@ -251,6 +251,9 @@ pub struct GeometryWorkspace {
     pub selected_faces: Vec<u32>,
     /// The preview's screen-to-model mapping from the last frame it was drawn.
     pub preview_transform: Option<PreviewTransform>,
+    /// Where the top-down preview was last painted: the box-select surface (issue #123 tests
+    /// start their drags on its edges).
+    pub preview_rect: Option<egui::Rect>,
     pub preview_drag_start: Option<egui::Pos2>,
     pub patches: PatchSet,
     pub patch_naming_dialog_open: bool,
@@ -328,6 +331,7 @@ impl Default for GeometryWorkspace {
             repair_started_at: None,
             selected_faces: Vec::new(),
             preview_transform: None,
+            preview_rect: None,
             preview_drag_start: None,
             patches: PatchSet::default(),
             patch_naming_dialog_open: false,
@@ -1636,6 +1640,7 @@ impl GeometryWorkspace {
             );
         }
         self.preview_transform = Some(transform);
+        self.preview_rect = Some(response.rect);
         if response.drag_stopped() {
             if let (Some(start), Some(end)) = (self.preview_drag_start.take(), current) {
                 self.box_select_screen(start, end);

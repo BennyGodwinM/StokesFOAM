@@ -635,6 +635,22 @@ fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
 /// reaches into the panels (issue #123).
 const DOCK_SEPARATOR_WIDTH: f32 = 5.0;
 
+/// The dock's style (issue #123). A separator's grab zone is the gutter itself and never reaches
+/// into a panel beside it. egui_dock rounds the panel edges to whole physical pixels but not the
+/// grab zone, so the zone can poke up to half a pixel into a panel; shrinking it by one physical
+/// pixel (a negative `extra_interact_width`, which egui_dock applies as `expand2`) keeps it inside
+/// the rounded gutter at every scale (the rounded edge is never more than half a physical pixel
+/// from the exact one, so the zone, trimmed by half a pixel a side, always lies inside it). The
+/// gutter is 5 points, so the zone stays about 4 points wide. The other half of "does not reach
+/// into the panels" is `INTERACT_RADIUS`: egui snaps a press within 5 points of a small
+/// click-and-drag widget (the separator) over the panel background under the pointer.
+fn dock_style(ui_style: &egui::Style, pixels_per_point: f32) -> egui_dock::Style {
+    let mut dock_style = egui_dock::Style::from_egui(ui_style);
+    dock_style.separator.width = DOCK_SEPARATOR_WIDTH;
+    dock_style.separator.extra_interact_width = -1.0 / pixels_per_point;
+    dock_style
+}
+
 fn default_dock_layout() -> DockState<String> {
     let mut state = DockState::new(vec!["3D Viewport".to_string()]);
     let surface = state.main_surface_mut();
@@ -1743,6 +1759,7 @@ impl StokesFoamApp {
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
+        apply_interact_radius(ctx);
         self.apply_theme(ctx);
 
         // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
@@ -1929,13 +1946,10 @@ impl StokesFoamApp {
                     if active_tab == 0 {
                         let mut dock_state =
                             std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
-                        // Issue #123: the grab zone of a separator is the gutter itself — it
-                        // does not reach into the panels beside it (the default zone reaches
-                        // `extra_interact_width` into them), so a selection box starting at a
-                        // panel's edge selects instead of resizing the panels.
-                        let mut dock_style = egui_dock::Style::from_egui(ui.style().as_ref());
-                        dock_style.separator.width = DOCK_SEPARATOR_WIDTH;
-                        dock_style.separator.extra_interact_width = 0.0;
+                        // Issue #123: the separator's grab zone stays inside its gutter (see
+                        // `dock_style`), so a press at a panel's edge goes to the panel.
+                        let dock_style =
+                            dock_style(ui.style().as_ref(), ui.ctx().pixels_per_point());
                         DockArea::new(&mut dock_state)
                             .style(dock_style)
                             .show_inside(ui, &mut GeometryDockViewer { app });
@@ -2172,6 +2186,20 @@ fn visuals_are_ours(ctx: &egui::Context, mode: Mode) -> bool {
     let visuals = ctx.style().visuals.clone();
     visuals.panel_fill == theme::color32(mode.tokens().fill)
         && visuals.error_fg_color == theme::color32(mode.tokens().error)
+}
+
+/// Issue #123: how far from a widget a press still goes to it, in points. egui's default is 5: a
+/// small click-and-drag widget within that distance of the pointer wins over the big drag
+/// background the pointer is on, so a press 4 pt inside a panel grabbed the dock separator beside
+/// it instead of the panel. A desktop mouse needs no help hitting a widget, so a press goes to
+/// the widget under the pointer.
+const INTERACT_RADIUS: f32 = 0.0;
+
+/// Sets `INTERACT_RADIUS` (only when it differs, so an idle frame does not rewrite the style).
+fn apply_interact_radius(ctx: &egui::Context) {
+    if ctx.style().interaction.interact_radius != INTERACT_RADIUS {
+        ctx.style_mut(|style| style.interaction.interact_radius = INTERACT_RADIUS);
+    }
 }
 
 fn apply_reduced_motion(ctx: &egui::Context, reduced_motion: bool) {
