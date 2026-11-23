@@ -55,6 +55,11 @@ pub struct MeshState {
     /// was entered) — the live value is then left as it is.
     #[serde(default)]
     pub num_cores: Option<u32>,
+    /// Issue #57: the stamp of the mesh files on disk when `last_outcome` was made
+    /// (`case_files::mesh_stamp`) — what Undo/Redo checks before restoring this state. `None`
+    /// in files saved before it was recorded.
+    #[serde(default)]
+    pub disk_stamp: Option<u64>,
 }
 
 /// The Case Setup Wizard's (S-03) state.
@@ -64,6 +69,10 @@ pub struct CaseSetupState {
     pub step_index: usize,
     pub solved: bool,
     pub chord_m: Option<f64>,
+    /// Issue #57: the stamp of the files Case Setup wrote (`case_files::setup_stamp`) — Undo/Redo
+    /// writes them again from this state when the disk no longer matches.
+    #[serde(default)]
+    pub written_stamp: Option<u64>,
 }
 
 /// Run & Monitoring's (S-04) settings.
@@ -291,12 +300,14 @@ impl ProjectState {
                 mesh_settings: mesh.settings_for_save(),
                 material_point: mesh.material_point,
                 num_cores: mesh.cores.value,
+                disk_stamp: mesh.disk_stamp,
             },
             case_setup: CaseSetupState {
                 wizard: case_setup.wizard.clone(),
                 step_index: case_setup.step_index,
                 solved: case_setup.solved,
                 chord_m: case_setup.chord_m,
+                written_stamp: case_setup.written_stamp,
             },
             run: RunSettingsState {
                 num_cores: run.cores.value,
@@ -341,6 +352,7 @@ impl ProjectState {
         mesh.override_recorded = self.mesh.override_recorded;
         mesh.restore_settings(&self.mesh.mesh_settings);
         mesh.material_point = self.mesh.material_point;
+        mesh.disk_stamp = self.mesh.disk_stamp;
         // Issue #38: a restored mesh is in metres; its highlight converts back to this unit.
         mesh.length_unit = self.project.as_ref().map(|p| p.units.into());
         if let Some(n) = self.mesh.num_cores {
@@ -363,6 +375,7 @@ impl ProjectState {
         case_setup.step_index = self.case_setup.step_index;
         case_setup.solved = self.case_setup.solved;
         case_setup.chord_m = self.case_setup.chord_m;
+        case_setup.written_stamp = self.case_setup.written_stamp;
         case_setup.error_messages.clear();
         case_setup.show_step_errors = false;
         case_setup.state = if case_setup.wizard.solver_family.is_some() {
@@ -400,9 +413,11 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         mesh_settings: MeshSettings,
         mesh_material_point: [f32; 3],
         mesh_num_cores: Option<u32>,
+        mesh_disk_stamp: Option<u64>,
         wizard: &'a WizardState,
         step_index: usize,
         solved: bool,
+        written_stamp: Option<u64>,
         chord_m: Option<f64>,
         run_num_cores: Option<u32>,
     }
@@ -444,9 +459,11 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         mesh_settings: mesh.settings_for_save(),
         mesh_material_point: mesh.material_point,
         mesh_num_cores: mesh.cores.value,
+        mesh_disk_stamp: mesh.disk_stamp,
         wizard: &case_setup.wizard,
         step_index: case_setup.step_index,
         solved: case_setup.solved,
+        written_stamp: case_setup.written_stamp,
         chord_m: case_setup.chord_m,
         run_num_cores: run.cores.value,
     };
@@ -563,6 +580,7 @@ pub(crate) mod tests {
                 },
                 material_point: [0.25, 0.5, 0.0],
                 num_cores: Some(3),
+                disk_stamp: Some(0x5eed_0001),
             },
             case_setup: CaseSetupState {
                 wizard: WizardState {
@@ -581,6 +599,7 @@ pub(crate) mod tests {
                 step_index: 2,
                 solved: false,
                 chord_m: Some(1.0),
+                written_stamp: Some(0x5eed_0002),
             },
             run: RunSettingsState { num_cores: Some(5) },
             history_files: Some(HistoryFiles::for_project("Wing Study")),
