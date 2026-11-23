@@ -5924,6 +5924,92 @@ fn test_tor_04_gavlft0_run_refused_when_chosen_is_missing() {
     );
 }
 
+/// In S-07 (already open): chooses OpenFOAM 11, saves, and closes the screen with Escape.
+fn choose_v11_in_settings(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    let output = shown(ctx, app, &["OpenFOAM 11   /opt/openfoam11"]);
+    let output = click(ctx, app, &output, "OpenFOAM 11   /opt/openfoam11");
+    click(ctx, app, &output, "Save");
+    assert_eq!(app.openfoam.choice.chosen, Some(v11()));
+    frame(
+        ctx,
+        app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(ctx, app, vec![]);
+    assert!(!app.openfoam.open);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-b66ezBU) — Given "Mesh" was refused because no
+/// installation was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM through the
+/// banner's "Open Settings" action, Then S-02 drops the stale refusal at once and offers "Mesh"
+/// again, And that Mesh runs with OpenFOAM 11 — no relaunch.
+#[test]
+fn test_issue_98_mesh_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    let refusal = app.mesh.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_ne!(app.mesh.state, MeshState::Error);
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v11()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-Dlcn7iN) — Given "Run" was refused because no installation
+/// was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM, Then S-04 drops the
+/// stale refusal at once and offers "Run" again, And that Run starts a solver.
+#[test]
+fn test_issue_98_run_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-run");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    let refusal = app.run_monitoring.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_eq!(app.run_monitoring.state, RunScreenState::Empty);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the solver started");
+    assert_ne!(app.run_monitoring.state, RunScreenState::Error);
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 — a refusal that still holds (detection still finds several installations and none
+/// is chosen) is not cleared by closing Settings without choosing.
+#[test]
+fn test_issue_98_refusal_stays_while_still_unusable() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-stays", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.error.as_ref().unwrap().opens_settings());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// TOR-04-YpbpMsh — with OpenFOAM 11 chosen, meshing and the S-04 run both use it: each backend
 /// is made for /opt/openfoam11 (its bashrc is what the bridge sources) and the solver is
 /// `foamRun -solver incompressibleFluid`; with v2406 chosen instead, the convergence study is
@@ -7846,4 +7932,309 @@ fn cube_with_one_hole_stl() -> String {
     let start = cube.find("facet normal").unwrap();
     let end = cube.find("endfacet\n").unwrap() + "endfacet\n".len();
     format!("{}{}", &cube[..start], &cube[end..])
+}
+
+/// Issue #100 (TOR-02-5mrbAla): on the Mesh Workspace (S-02), the Box zone row's bounds follow
+/// the S-01 box. Moving or resizing the box (same box count, same geometry) shows the new
+/// bounds on the next frame.
+#[test]
+fn test_issue_100_s02_box_bounds_follow_a_moved_or_resized_s01_box() {
+    let dir = unique_dir("issue-100-box");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.refinement_boxes = vec![geometry::domain::RefinementBox {
+        center: [0.5, 0.5, 0.5],
+        half_extents: [1.0, 1.0, 1.0],
+    }];
+    app.active_tab = 1;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Geometry box 1 (Box)",
+            "from (-0.5, -0.5, -0.5) to (1.5, 1.5, 1.5) m",
+        ],
+    );
+    app.geometry.refinement_boxes[0].center[0] = 2.5;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, "from (1.5, -0.5, -0.5) to (3.5, 1.5, 1.5) m"),
+        "moved: {:?}",
+        text_list(&output)
+    );
+    app.geometry.refinement_boxes[0].half_extents[1] = 0.25;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, "from (1.5, 0.25, -0.5) to (3.5, 0.75, 1.5) m"),
+        "resized: {:?}",
+        text_list(&output)
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #98 review: runs frames until the running detection has settled, asserting `during`
+/// on every frame while it still runs (each detection here takes `DETECTION_DELAY`).
+fn frames_while_detecting(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    mut during: impl FnMut(&StokesFoamApp, &egui::FullOutput),
+) -> egui::FullOutput {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut busy_frames = 0;
+    loop {
+        let busy = app.openfoam.is_busy();
+        let output = frame(ctx, app, vec![]);
+        if !busy && !app.openfoam.is_busy() {
+            assert!(
+                busy_frames > 0,
+                "the detection was still running for some frames"
+            );
+            return output;
+        }
+        busy_frames += 1;
+        during(app, &output);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detection never settled"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long each detection takes in the review tests below: long enough for several frames
+/// to run while it is still going.
+const DETECTION_DELAY: Duration = Duration::from_millis(300);
+
+const CHOSEN_11_MISSING: &str = "The chosen OpenFOAM installation 'Ubuntu:11' is missing.";
+
+/// Issue #98 review (TOR-04-GAvLFt0) — Given the chosen OpenFOAM 11 is missing (v2406 remains)
+/// and "Mesh" was refused, When the user opens Settings > OpenFOAM from the banner (a fresh
+/// detection runs) and closes it without choosing, Then the refusal stays on S-02 throughout —
+/// while the detection runs, after the screen closes, and once the detection finishes with 11
+/// still missing — and no mesher starts.
+#[test]
+fn test_issue_98_chosen_missing_refusal_survives_open_settings_and_close() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-missing", 1);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    with_installations(&mut app, &probe, Some(v11()));
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert!(app.mesh.showing_refusal());
+    let output = shown(&ctx, &mut app, &[CHOSEN_11_MISSING, "Open Settings"]);
+    probe.set_delay(DETECTION_DELAY);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    assert!(app.openfoam.open);
+    assert!(app.openfoam.is_busy(), "opening S-07 started a detection");
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(app.mesh.showing_refusal(), "kept while the detection runs");
+    });
+    assert!(
+        app.mesh.showing_refusal(),
+        "kept once it finds 11 still missing"
+    );
+
+    // Refresh again, then close S-07 (Escape) while it runs, choosing nothing.
+    app.openfoam.start_detection();
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.openfoam.open);
+    let output = frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(
+            app.mesh.showing_refusal(),
+            "kept after closing S-07 mid-detection"
+        );
+    });
+    assert!(app.mesh.showing_refusal());
+    assert!(
+        painted(&output, CHOSEN_11_MISSING),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(!painted(&output, "Mesh") || app.mesh.state == MeshState::Error);
+    assert!(seen.lock().unwrap().is_empty(), "no mesher started");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review (TOR-04-GAvLFt0, Run) — the same on S-04: a ChosenMissing refusal survives a
+/// detection (Refresh) that finishes with the chosen installation still missing, and no solver
+/// starts.
+#[test]
+fn test_issue_98_run_refusal_stays_when_detection_finds_it_still_missing() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-run-missing");
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    with_installations(&mut app, &probe, Some(v11()));
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    probe.set_delay(DETECTION_DELAY);
+    app.openfoam.start_detection();
+    let output = frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    });
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    assert!(
+        painted(&output, CHOSEN_11_MISSING),
+        "{:?}",
+        text_list(&output)
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "no solver started");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review (TOR-04-bUeOlDv) — Given "Mesh" was refused because no installation was
+/// found, When OpenFOAM v2406 is installed and a detection (Refresh) finds it as the only one,
+/// Then it is chosen automatically, the refusal clears without the user saving anything, And
+/// Mesh runs with v2406.
+#[test]
+fn test_issue_98_refusal_clears_on_the_automatic_single_installation_choice() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-auto", 1);
+    let probe = FixtureProbe::new().with_distribution("Ubuntu");
+    with_installations(&mut app, &probe, None);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert!(app.mesh.showing_refusal());
+    probe.install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    probe.set_delay(DETECTION_DELAY);
+    app.openfoam.start_detection();
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(
+            app.mesh.showing_refusal(),
+            "nothing is chosen until it settles"
+        );
+    });
+    assert_eq!(
+        app.openfoam.choice.chosen,
+        Some(v2406()),
+        "chosen automatically"
+    );
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, "Open Settings"));
+    assert!(!app.mesh.showing_refusal());
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v2406()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review — a probe that finishes later: Given the startup detection is still running
+/// (a slow WSL2 start) when the user clicks "Mesh", Then Mesh is refused as still looking and
+/// stays refused while the probe runs, And when the probe finishes and finds one installation,
+/// that one is chosen and the refusal clears on its own.
+#[test]
+fn test_issue_98_refusal_waits_for_a_probe_that_finishes_later() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-late", 1);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    app.openfoam.set_probe(Arc::new(probe.clone()));
+    app.openfoam.choice.chosen = None;
+    // Any detection already in flight finishes first, so the slow one below is the one that runs.
+    settle_detection(&mut app);
+    app.openfoam.choice.chosen = None;
+    // Long enough that the Mesh click (several frames of a tall S-02) lands while it runs.
+    probe.set_delay(Duration::from_secs(3));
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    app.openfoam.start_detection();
+    assert!(app.openfoam.is_busy());
+    let seen = record_mesh_installations(&mut app);
+    // Clicked while the probe runs (`click_mesh_button` would wait for it to finish).
+    let output = frames_until_visible(&ctx, &mut app, &["Mesh"]);
+    let button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    press_and_release_at(&ctx, &mut app, button.center());
+    assert!(app.openfoam.is_busy(), "the probe is still running");
+    assert!(app.mesh.showing_refusal());
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "StokesFOAM is still looking for OpenFOAM installations in WSL2.",
+            "Open Settings",
+        ],
+    );
+    assert!(app.openfoam.is_busy(), "{:?}", text_list(&output));
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(app.mesh.showing_refusal(), "kept while the probe runs");
+    });
+    assert_eq!(app.openfoam.choice.chosen, Some(v2406()));
+    shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!app.mesh.showing_refusal());
+    assert!(seen.lock().unwrap().is_empty(), "nothing ran by itself");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The id of the widget with keyboard focus, and the rect of the widget it belongs to.
+fn focused_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let id = ctx.memory(|m| m.focused())?;
+    ctx.read_response(id).map(|r| r.rect)
+}
+
+/// Issue #98 review (UX Baseline "Keyboard & focus") — Given "Mesh" (then "Run") was refused
+/// and the user opened Settings > OpenFOAM from the banner's "Open Settings", When they choose
+/// OpenFOAM 11, save and close the screen, Then focus lands on the restored Mesh (Run) button —
+/// the "Open Settings" control that opened the screen no longer exists.
+#[test]
+fn test_issue_98_focus_moves_to_the_restored_control_when_settings_closes() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-focus-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let mesh_button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the Mesh button");
+    let focused = focused_rect(&ctx).expect("something has focus");
+    assert!(
+        focused.contains(mesh_button.center()),
+        "focus is on the Mesh button: {focused:?} vs {mesh_button:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-focus-run");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let run_button = rect_of(&output, RUN_BUTTON);
+    let focused = focused_rect(&ctx).expect("something has focus");
+    assert!(
+        focused.contains(run_button.center()),
+        "focus is on the Run button: {focused:?} vs {run_button:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Presses and releases the pointer at `pos` over three frames (the click lands in the last).
+fn press_and_release_at(ctx: &egui::Context, app: &mut StokesFoamApp, pos: egui::Pos2) {
+    frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    frame(ctx, app, vec![pointer(pos, true)]);
+    frame(ctx, app, vec![pointer(pos, false)]);
 }

@@ -869,6 +869,8 @@ mod tests {
         let rows: Vec<(&str, &str, bool, Vec<usize>)> = outcome
             .checks
             .iter()
+            // The gating rows; the advisory -allGeometry rows (issue #81) are parser-tested.
+            .filter(|c| c.advisory.is_none())
             .map(|c| {
                 (
                     c.name.as_str(),

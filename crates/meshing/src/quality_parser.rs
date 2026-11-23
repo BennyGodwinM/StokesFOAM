@@ -49,6 +49,45 @@ pub const MIN_VOLUME: &str = "Min volume";
 /// a fully passing mesh.
 pub const OTHER_CHECKMESH_FAILURES: &str = "Other checkMesh checks";
 
+/// Issue #81: the `-allGeometry`-only checks that `checkMesh` counts in "Failed N mesh checks"
+/// but plain `checkMesh` never runs (`checkGeometry.C`, the same in v2406 and OpenFOAM 11):
+/// face tets, cell determinant, concave cells, and face interpolation weight. They are
+/// advisory here. snappyHexMesh's split-hex cells at every refinement-level transition have
+/// coplanar subdivided faces that the face-plane concavity test flags, so a good snappy mesh
+/// always "fails" concave cells, while plain `checkMesh` reports `Mesh OK.` for the same mesh.
+/// The gate passes or fails on what plain `checkMesh` treats as an error, plus the named rows
+/// above (which include `-allGeometry`'s volume ratio, with its own limit). Each entry is the
+/// start of the `***` line that check prints when it fails.
+///
+/// The four are still shown, as advisory rows (`QualityCheck::advisory`) with their measured
+/// value and threshold (MSH-32, TOR-02-O3QQncJ): they never fail the gate, but a user can see
+/// them. Face tets and cell determinant matter most, since they can affect solver stability.
+/// Face tets fires both on low-quality and on negative-volume decomposition tets
+/// (`polyMeshTetDecomposition::checkFaceTets`, "faces with low quality or negative volume
+/// decomposition tets").
+pub const ALL_GEOMETRY_ADVISORY_FAILURES: [&str; 4] = [
+    "Error in face tets:",
+    "Cells with small determinant (<",
+    "Concave cells (using face planes) found",
+    "Faces with small interpolation weight (<",
+];
+
+/// Advisory row names (issue #81 review), shown after the gating rows in this order.
+pub const FACE_TETS: &str = "Face tets";
+pub const CELL_DETERMINANT: &str = "Cell determinant";
+pub const CONCAVE_CELLS: &str = "Concave cells";
+pub const INTERPOLATION_WEIGHT: &str = "Interpolation weight";
+/// `primitiveMesh::checkCellDeterminant`'s `warnDet` (printed as "(< 0.001)").
+pub const CELL_DETERMINANT_MIN: f64 = 0.001;
+/// The `minWeight` checkMesh passes to `checkFaceWeight` (`checkGeometry.C`).
+pub const INTERPOLATION_WEIGHT_MIN: f64 = 0.05;
+
+/// The text the Mesh Check table shows in an advisory row's Status column when its value is
+/// outside its threshold.
+pub const ADVISORY_OUTSIDE_LIMIT: &str = "Advisory, not a failure";
+/// The Status text of an advisory row within its threshold.
+pub const ADVISORY_WITHIN_LIMIT: &str = "Pass (advisory)";
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QualityCheck {
     pub name: String,
@@ -76,6 +115,24 @@ pub struct QualityCheck {
     /// checks StokesFOAM computes itself (TOR-02-EioUsOx).
     #[serde(default)]
     pub problem: Option<String>,
+    /// Issue #81: `Some(outside_limit)` for an advisory `-allGeometry` row (face tets, cell
+    /// determinant, concave cells, interpolation weight). An advisory row never fails the gate
+    /// (`passed` is always `true`). `outside_limit` says whether its value is past its
+    /// threshold, which the table shows as "Advisory, not a failure". `None` for a gating row.
+    #[serde(default)]
+    pub advisory: Option<bool>,
+}
+
+impl QualityCheck {
+    /// The Mesh Check table's Status text for this row.
+    pub fn status_text(&self) -> &'static str {
+        match (self.advisory, self.passed) {
+            (Some(true), _) => ADVISORY_OUTSIDE_LIMIT,
+            (Some(false), _) => ADVISORY_WITHIN_LIMIT,
+            (None, true) => "Pass",
+            (None, false) => "Fail",
+        }
+    }
 }
 
 /// TOR-02-EioUsOx: the row added for patches named on the Geometry Workspace that the mesh
@@ -216,12 +273,74 @@ pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityPa
     let mut found: Vec<QualityCheck> = Vec::new();
     let mut summary_failed: Option<u32> = None;
     let mut summary_seen = false;
+    let mut advisory_failures: u32 = 0;
+    let mut advisory_rows: Vec<QualityCheck> = Vec::new();
+    // (name, OK line, key of the measured value, threshold) for the advisory rows. A count row
+    // reads 0 from its OK line and the count from its `***` line. A minimum row reads its value
+    // from the line printed whether or not the check passed.
+    let advisory_patterns: [(&'static str, Option<&str>, &str, Limit); 4] = [
+        (
+            FACE_TETS,
+            Some("Face tets OK."),
+            "Error in face tets:",
+            Limit::Max(0.0),
+        ),
+        (
+            CELL_DETERMINANT,
+            None,
+            "Cell determinant (wellposedness) : minimum:",
+            Limit::Min(CELL_DETERMINANT_MIN),
+        ),
+        (
+            CONCAVE_CELLS,
+            Some("Concave cell check OK."),
+            "Concave cells (using face planes) found, number of cells:",
+            Limit::Max(0.0),
+        ),
+        (
+            INTERPOLATION_WEIGHT,
+            None,
+            "Face interpolation weight : minimum:",
+            Limit::Min(INTERPOLATION_WEIGHT_MIN),
+        ),
+    ];
 
     // Only the last checkMesh run in the text counts (the combined log could, in principle,
     // hold an earlier one).
     let start = text.rfind("Checking geometry...").unwrap_or(0);
     for line in text[start..].lines() {
         let trimmed = line.trim().trim_start_matches('*').trim();
+        for (name, ok_line, key, limit) in &advisory_patterns {
+            let (value, value_text) = if *ok_line == Some(trimmed) {
+                (0.0, "0")
+            } else if let Some(parsed) = value_after(trimmed, key) {
+                parsed.map_err(|()| QualityParseError::UnreadableValue {
+                    check: name,
+                    line: line.to_string(),
+                })?
+            } else {
+                continue;
+            };
+            advisory_rows.retain(|c| c.name != *name);
+            advisory_rows.push(QualityCheck {
+                name: name.to_string(),
+                value,
+                value_text: value_text.to_string(),
+                limit: limit.text(),
+                passed: true,
+                advisory: Some(!limit.passes(value)),
+                ..QualityCheck::default()
+            });
+            break;
+        }
+        if line.trim_start().starts_with("***")
+            && ALL_GEOMETRY_ADVISORY_FAILURES
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix))
+        {
+            advisory_failures += 1;
+            continue;
+        }
         if trimmed == "Mesh OK." {
             summary_seen = true;
             summary_failed = Some(0);
@@ -258,6 +377,7 @@ pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityPa
                 failed_cells_problem: None,
                 overridable_blocked: false,
                 problem: None,
+                advisory: None,
             });
             break;
         }
@@ -280,7 +400,10 @@ pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityPa
     }
     found.sort_by_key(|c| order.iter().position(|n| *n == c.name));
 
-    let failed_count = summary_failed.unwrap_or(0);
+    // Issue #81: checkMesh's own count, less the advisory `-allGeometry` failures.
+    let failed_count = summary_failed
+        .unwrap_or(0)
+        .saturating_sub(advisory_failures);
     if failed_count > 0 && found.iter().all(|c| c.passed) {
         found.push(QualityCheck {
             name: OTHER_CHECKMESH_FAILURES.to_string(),
@@ -292,8 +415,18 @@ pub fn parse_checkmesh_output(text: &str) -> Result<Vec<QualityCheck>, QualityPa
             failed_cells_problem: None,
             overridable_blocked: false,
             problem: None,
+            advisory: None,
         });
     }
+    // Issue #81 review: the advisory rows follow the gating rows, in a fixed order.
+    let advisory_order = [
+        FACE_TETS,
+        CELL_DETERMINANT,
+        CONCAVE_CELLS,
+        INTERPOLATION_WEIGHT,
+    ];
+    advisory_rows.sort_by_key(|c| advisory_order.iter().position(|n| *n == c.name));
+    found.extend(advisory_rows);
     Ok(found)
 }
 
@@ -367,7 +500,10 @@ pub fn parse_label_list(text: &str) -> Result<Vec<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stub_backend::fixtures::{CHECKMESH_FAIL_3, CHECKMESH_PASS};
+    use stub_backend::fixtures::{
+        CHECKMESH_ALLGEOMETRY_SHEARED_V2406, CHECKMESH_ALLGEOMETRY_SNAPPY_OF11,
+        CHECKMESH_ALLGEOMETRY_SNAPPY_V2406, CHECKMESH_FAIL_3, CHECKMESH_PASS,
+    };
 
     /// TOR-02-O3QQncJ: the real-format failing golden fixture produces one row per check with
     /// the exact value checkMesh printed and OpenFOAM's own limit, and each value above its limit
@@ -377,6 +513,7 @@ mod tests {
         let checks = parse_checkmesh_output(CHECKMESH_FAIL_3).unwrap();
         let rows: Vec<(&str, &str, &str, bool)> = checks
             .iter()
+            .filter(|c| c.advisory.is_none())
             .map(|c| {
                 (
                     c.name.as_str(),
@@ -403,7 +540,9 @@ mod tests {
     #[test]
     fn test_parse_real_checkmesh_passing_output() {
         let checks = parse_checkmesh_output(CHECKMESH_PASS).unwrap();
-        assert_eq!(checks.len(), 5);
+        // 5 gating rows, then the 4 advisory ones (issue #81).
+        assert_eq!(checks.len(), 9);
+        assert_eq!(checks.iter().filter(|c| c.advisory.is_some()).count(), 4);
         assert!(checks.iter().all(|c| c.passed));
         assert_eq!(checks[1].value_text, "1.2e-16");
     }
@@ -457,9 +596,147 @@ mod tests {
     fn test_checkmesh_failure_without_named_row_adds_failing_row() {
         let text = CHECKMESH_PASS.replace("Mesh OK.", "Failed 1 mesh checks.");
         let checks = parse_checkmesh_output(&text).unwrap();
-        let last = checks.last().unwrap();
+        // The last gating row (advisory rows follow it).
+        let last = checks.iter().rfind(|c| c.advisory.is_none()).unwrap();
         assert_eq!(last.name, OTHER_CHECKMESH_FAILURES);
         assert!(!last.passed);
+    }
+
+    /// Issue #81: a real snappyHexMesh mesh whose only checkMesh failure is an `-allGeometry`
+    /// advisory check (concave cells at refinement transitions), on v2406 and OpenFOAM 11,
+    /// passes the gate: every named row passes and no "Other checkMesh checks" row is added.
+    #[test]
+    fn test_issue_81_allgeometry_advisory_failures_do_not_fail_the_gate() {
+        for (label, text) in [
+            ("v2406", CHECKMESH_ALLGEOMETRY_SNAPPY_V2406),
+            ("of11", CHECKMESH_ALLGEOMETRY_SNAPPY_OF11),
+        ] {
+            assert!(text.contains("***Concave cells (using face planes) found"));
+            assert!(text.contains("Failed 1 mesh checks."));
+            let checks = parse_checkmesh_output(text).unwrap();
+            assert!(checks.iter().all(|c| c.passed), "{label}: {checks:?}");
+            assert!(
+                !checks.iter().any(|c| c.name == OTHER_CHECKMESH_FAILURES),
+                "{label}: {checks:?}"
+            );
+        }
+    }
+
+    /// Issue #81 review (MSH-32, TOR-02-O3QQncJ): the four advisory checks are listed after
+    /// the gating rows with their measured value and threshold, never gating: real v2406 and
+    /// OF11 snappy output shows concave cells (237 / 243) outside its threshold and the other
+    /// three within theirs.
+    #[test]
+    fn test_issue_81_advisory_rows_are_listed_with_value_and_threshold() {
+        for (text, concave) in [
+            (CHECKMESH_ALLGEOMETRY_SNAPPY_V2406, "237"),
+            (CHECKMESH_ALLGEOMETRY_SNAPPY_OF11, "243"),
+        ] {
+            let checks = parse_checkmesh_output(text).unwrap();
+            let advisory: Vec<(&str, &str, &str, Option<bool>, bool)> = checks
+                .iter()
+                .filter(|c| c.advisory.is_some())
+                .map(|c| {
+                    (
+                        c.name.as_str(),
+                        c.value_text.as_str(),
+                        c.limit.as_str(),
+                        c.advisory,
+                        c.passed,
+                    )
+                })
+                .collect();
+            assert_eq!(advisory.len(), 4, "{advisory:?}");
+            assert_eq!(
+                advisory.iter().map(|r| r.0).collect::<Vec<_>>(),
+                [
+                    FACE_TETS,
+                    CELL_DETERMINANT,
+                    CONCAVE_CELLS,
+                    INTERPOLATION_WEIGHT
+                ]
+            );
+            assert_eq!(advisory[0], (FACE_TETS, "0", "max 0", Some(false), true));
+            assert_eq!(advisory[1].2, "min 0.001");
+            assert_eq!(advisory[1].3, Some(false));
+            assert_eq!(
+                advisory[2],
+                (CONCAVE_CELLS, concave, "max 0", Some(true), true)
+            );
+            assert_eq!(advisory[3].2, "min 0.05");
+            assert_eq!(advisory[3].3, Some(false));
+            assert_eq!(checks[7].status_text(), ADVISORY_OUTSIDE_LIMIT);
+            assert_eq!(checks[5].status_text(), ADVISORY_WITHIN_LIMIT);
+            // The gating rows come first and are unchanged.
+            assert!(checks[..5].iter().all(|c| c.advisory.is_none()));
+        }
+    }
+
+    /// Issue #81 review: a real bad mesh (v2406's checkMesh -allGeometry of a sheared hex
+    /// block) still fails the gate on its named rows, and its advisory determinant row (minimum
+    /// 0) is shown outside its threshold but does not decide the verdict.
+    #[test]
+    fn test_issue_81_real_sheared_mesh_still_fails_the_gate() {
+        let checks = parse_checkmesh_output(CHECKMESH_ALLGEOMETRY_SHEARED_V2406).unwrap();
+        let row = |name: &str| checks.iter().find(|c| c.name == name).unwrap();
+        assert!(!row(NON_ORTHOGONALITY).passed);
+        assert_eq!(row(NON_ORTHOGONALITY).value_text, "80.5377");
+        assert!(!row(SKEWNESS).passed);
+        assert_eq!(row(SKEWNESS).value_text, "6");
+        let det = row(CELL_DETERMINANT);
+        assert_eq!((det.value_text.as_str(), det.advisory), ("0", Some(true)));
+        assert!(det.passed);
+        assert!(!checks.iter().any(|c| c.name == OTHER_CHECKMESH_FAILURES));
+        assert!(checks.iter().any(|c| !c.passed), "the gate fails");
+    }
+
+    /// Issue #81: a failure plain `checkMesh` also counts still fails the gate next to an
+    /// advisory one — here face pyramids (the real `***Error in face pyramids` line) added to
+    /// the real snappy output, so checkMesh reports 2 failed checks and 1 of them counts.
+    #[test]
+    fn test_issue_81_plain_check_failure_still_fails_next_to_an_advisory_one() {
+        for text in [
+            CHECKMESH_ALLGEOMETRY_SNAPPY_V2406,
+            CHECKMESH_ALLGEOMETRY_SNAPPY_OF11,
+        ] {
+            let text = text
+                .replace(
+                    "    Face pyramids OK.",
+                    " ***Error in face pyramids: 4 faces are incorrectly oriented.\n  <<Writing 4 faces with incorrect orientation to set wrongOrientedFaces",
+                )
+                .replace("Failed 1 mesh checks.", "Failed 2 mesh checks.");
+            let checks = parse_checkmesh_output(&text).unwrap();
+            let other = checks
+                .iter()
+                .find(|c| c.name == OTHER_CHECKMESH_FAILURES)
+                .expect("an Other checkMesh checks row");
+            assert!(!other.passed);
+            assert_eq!(other.value_text, "1 failed");
+        }
+    }
+
+    /// Issue #81: each of the four `-allGeometry`-only checks checkMesh counts (face tets, cell
+    /// determinant, concave cells, interpolation weight) is advisory, with the line text both
+    /// versions print (`polyMeshTetDecomposition.C`, `primitiveMeshCheck.C`,
+    /// `polyMeshCheck.C`); four of them with "Failed 4 mesh checks." pass the gate.
+    #[test]
+    fn test_issue_81_every_allgeometry_advisory_line_is_recognised() {
+        let text = CHECKMESH_ALLGEOMETRY_SNAPPY_V2406
+            .replace(
+                "    Face tets OK.",
+                " ***Error in face tets: 12 faces with low quality or negative volume decomposition tets.",
+            )
+            .replace(
+                "    Cell determinant check OK.",
+                " ***Cells with small determinant (< 0.001) found, number of cells: 8",
+            )
+            .replace(
+                "    Face interpolation weight check OK.",
+                " ***Faces with small interpolation weight (< 0.05) found, number of faces: 3",
+            )
+            .replace("Failed 1 mesh checks.", "Failed 4 mesh checks.");
+        let checks = parse_checkmesh_output(&text).unwrap();
+        assert!(checks.iter().all(|c| c.passed), "{checks:?}");
     }
 
     #[test]

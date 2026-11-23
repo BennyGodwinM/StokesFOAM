@@ -553,6 +553,7 @@ pub(crate) mod tests {
                         passed: true,
                         failed_cells: vec![],
                         failed_cells_problem: None,
+                        advisory: None,
                         overridable_blocked: false,
                         problem: None,
                     }],
