@@ -213,12 +213,14 @@ Scenario: [TOR-01-uyJdbzz] The Geometry Workspace shall add a refinement box aro
 # Surface Wrap
 # --------------------------------------------------------------------------------------------------
 
-Scenario: [TOR-01-gjbVCHn] The Geometry Workspace shall replace a surface that Repair cannot close with a watertight wrapped surface at the user's wrap resolution, and report its largest deviation from the original
+Scenario: [TOR-01-puC1MPt] The Geometry Workspace shall replace a surface that Repair cannot close with a watertight wrapped surface at the user's wrap resolution, and report its largest deviation from the original in each direction
     Given an imported STL of two overlapping parts with gaps, which still has 3 open-edge loops after "Repair"
     When the user clicks "Wrap Surface" on the Geometry Workspace (S-01), sets the wrap resolution to 2 mm, and confirms
     Then the watertight check should report 0 open-edge loops for the wrapped surface
-    And the panel should report the largest deviation of the wrapped surface from the original
-    And the reported largest deviation should be no greater than 2 mm and equal an independent point-to-surface measurement within 1 percent
+    And the panel should report the largest deviation of the wrapped surface from the original, labelled as such
+    And the panel should report the largest deviation of the original surface from the wrapped surface, labelled separately
+    And the reported largest deviation of the wrapped surface from the original should be no greater than 2 mm
+    And each reported deviation should equal an independent point-to-surface measurement within 1 percent
 
 Scenario: [TOR-01-15Ha9W0] The Geometry Workspace shall reject a wrap resolution that is zero or negative, naming the problem and the fix, and run no wrap
     Given the "Wrap Surface" panel is open on the Geometry Workspace (S-01)
