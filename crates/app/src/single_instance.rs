@@ -7,6 +7,8 @@ use std::net::{TcpListener, TcpStream};
 
 pub struct InstanceGuard {
     _lock: SingleInstance,
+    /// The lock name this guard was taken under — what its listener acknowledges (`focus_ack`).
+    lock_name: String,
     pub is_first: bool,
     /// Bound only when `is_first` — the port a second launch signals to ask this instance to
     /// focus and restore its window.
@@ -52,6 +54,7 @@ pub fn acquire(lock_name: &str) -> InstanceGuard {
     };
     InstanceGuard {
         _lock: lock,
+        lock_name: lock_name.to_string(),
         is_first,
         listener,
     }
@@ -73,10 +76,45 @@ pub fn signal_focus(lock_name: &str) -> bool {
     // would use up the whole wait of `acquire_or_focus` in one try: a running instance answers
     // well within this.
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    match TcpStream::connect_timeout(&address, std::time::Duration::from_millis(250)) {
-        Ok(mut stream) => stream.write_all(&[1u8]).is_ok(),
-        Err(_) => false,
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&address, std::time::Duration::from_millis(250))
+    else {
+        return false;
+    };
+    // Issue #155: the recorded port may by now belong to someone else (a killed instance's port
+    // is free for the OS to hand out again), so connecting proves nothing. Only this lock's
+    // listener sends this lock's acknowledgement; anything else — silence, another answer,
+    // another StokesFOAM instance's — is "no running instance", and the launch carries on with
+    // the stale-lock path of issue #53.
+    let _ = stream.set_read_timeout(Some(ACK_WAIT));
+    let _ = stream.set_write_timeout(Some(ACK_WAIT));
+    if stream.write_all(&focus_request(lock_name)).is_err() {
+        return false;
     }
+    read_line_limited(&stream).is_some_and(|line| line == focus_ack(lock_name))
+}
+
+/// How long either side waits for the other's line of the focus exchange.
+const ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Issue #155: what a second launch sends: this lock's name, on one line.
+fn focus_request(lock_name: &str) -> Vec<u8> {
+    format!("stokesfoam focus {lock_name}\n").into_bytes()
+}
+
+/// Issue #155: what only this lock's listener answers a valid request with.
+fn focus_ack(lock_name: &str) -> Vec<u8> {
+    format!("stokesfoam focused {lock_name}\n").into_bytes()
+}
+
+/// One line (with its newline) from `stream`, or `None` if it does not arrive in time, is
+/// longer than a lock name could make it, or the connection ends first.
+fn read_line_limited(stream: &TcpStream) -> Option<Vec<u8>> {
+    use std::io::BufRead;
+    let mut line = Vec::new();
+    let mut reader = std::io::BufReader::new(stream.take(256));
+    reader.read_until(b'\n', &mut line).ok()?;
+    line.ends_with(b"\n").then_some(line)
 }
 
 /// What a launch should do, decided by `acquire_or_focus`.
@@ -121,11 +159,19 @@ pub fn acquire_or_focus(lock_name: &str, wait: std::time::Duration) -> Launch {
 /// not the first (no listener was bound).
 pub fn spawn_focus_listener(guard: &mut InstanceGuard, on_signal: impl Fn() + Send + 'static) {
     if let Some(listener) = guard.listener.take() {
+        let lock_name = guard.lock_name.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let mut buf = [0u8; 1];
-                let _ = stream.read(&mut buf);
-                on_signal();
+                // Issue #155: only a request for this lock is answered and acted on — another
+                // program that connects to the port gets neither an acknowledgement nor a
+                // focused window, and cannot hold the listener (every wait has a timeout).
+                let _ = stream.set_read_timeout(Some(ACK_WAIT));
+                let _ = stream.set_write_timeout(Some(ACK_WAIT));
+                let valid = read_line_limited(&stream)
+                    .is_some_and(|line| line == focus_request(&lock_name));
+                if valid && stream.write_all(&focus_ack(&lock_name)).is_ok() {
+                    on_signal();
+                }
             }
         });
     }
@@ -241,6 +287,105 @@ mod tests {
         assert!(matches!(launch, Launch::Focused));
         rx.recv_timeout(std::time::Duration::from_secs(2))
             .expect("the running instance got the focus signal");
+    }
+
+    /// A listener that is not this app's: it accepts every connection and reads what it is
+    /// sent, but never sends the acknowledgement. Returns its port and a flag set once anything
+    /// has connected.
+    fn decoy_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&connected);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+            }
+        });
+        (port, connected)
+    }
+
+    /// Issue #155 — Given the port a killed instance recorded now belongs to some other
+    /// listener (the OS hands freed ports out again), When a second launch signals focus, Then
+    /// the stranger's silence is not "focused": `signal_focus` is false. The same for a stranger
+    /// that answers with something other than this lock's acknowledgement, and for another
+    /// StokesFOAM instance (a different lock name) — whose window is not focused either.
+    #[test]
+    fn test_issue_155_a_stranger_on_the_recorded_port_is_not_the_instance() {
+        let lock_name = format!("stokesfoam-test-stranger-{}", std::process::id());
+
+        // 1. A listener that never answers.
+        let (port, connected) = decoy_listener();
+        std::fs::write(port_file(&lock_name), port.to_string()).unwrap();
+        assert!(
+            !signal_focus(&lock_name),
+            "silence is not an acknowledgement"
+        );
+        assert!(connected.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. A listener that answers with the wrong acknowledgement.
+        let wrong = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        std::fs::write(
+            port_file(&lock_name),
+            wrong.local_addr().unwrap().port().to_string(),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            for mut stream in wrong.incoming().flatten() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"1");
+            }
+        });
+        assert!(!signal_focus(&lock_name), "an old-style one-byte answer");
+
+        // 3. Another StokesFOAM instance, under another lock name: it must not be focused.
+        let other_name = format!("stokesfoam-test-other-{}", std::process::id());
+        let mut other = acquire(&other_name);
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_focus_listener(&mut other, move || {
+            let _ = tx.send(());
+        });
+        std::fs::copy(port_file(&other_name), port_file(&lock_name)).unwrap();
+        assert!(!signal_focus(&lock_name), "not this lock's instance");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the other instance's window was not asked to focus"
+        );
+        // Its own launch still focuses it.
+        assert!(signal_focus(&other_name));
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the right instance is focused");
+    }
+
+    /// Issue #155 — the flake this fixes, deterministically: the killed instance's recorded
+    /// port is now a stranger's, and its lock is released 300 ms later. The launch waits it out
+    /// and starts (the issue #53 path); it never reports "focused" and exits.
+    #[test]
+    fn test_issue_155_launch_does_not_exit_on_a_stale_port_file() {
+        let lock_name = format!("stokesfoam-test-stale-port-{}", std::process::id());
+        let mut dead = acquire(&lock_name);
+        assert!(dead.is_first);
+        drop(dead.listener.take());
+        let (port, connected) = decoy_listener();
+        std::fs::write(port_file(&lock_name), port.to_string()).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(dead);
+        });
+        let launch = acquire_or_focus(&lock_name, FOCUS_WAIT);
+        releaser.join().unwrap();
+        assert!(
+            matches!(launch, Launch::First(ref guard) if guard.is_first),
+            "the launch starts once the lock is free"
+        );
+        assert!(
+            connected.load(std::sync::atomic::Ordering::SeqCst),
+            "the stranger was tried"
+        );
     }
 
     #[test]
