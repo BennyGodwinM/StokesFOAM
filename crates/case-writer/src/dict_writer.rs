@@ -177,8 +177,11 @@ fn wall_patch_names(state: &WizardState) -> Vec<String> {
 /// TOR-03-U7VCOFp: removes the force function objects StokesFOAM writes — `forceCoeffs1` and
 /// `<patch>_forces` (`forces_entry_name`) for every patch of this case, whatever its role now —
 /// from the case's `controlDict` (monitoring switched off), and restores the `writePrecision`
-/// they raised. A function object the user wrote themselves (e.g. `myprobe_forces`) is left
-/// alone, as is every other entry.
+/// they raised. Issue #97: any other `*_forces` entry whose block carries the StokesFOAM marker
+/// comment (`DENSITY_MARKER`, written into every force function object since Epic KkBQccl) is
+/// removed too, so an entry for a patch that has since left the mesh does not linger. A function
+/// object the user wrote themselves (e.g. `myprobe_forces`, no marker) is left alone, as is every
+/// other entry.
 fn remove_force_function_objects(
     control_dict_path: &Path,
     state: &WizardState,
@@ -190,8 +193,13 @@ fn remove_force_function_objects(
         .map(|p| crate::forces_function_object::forces_entry_name(&p.patch_name))
         .chain([FORCE_COEFFS_ENTRY.to_string()])
         .collect();
+    let written_by_us = |text: &str, name: &str| {
+        name.ends_with("_forces")
+            && crate::functions_block::functions_entry_body(text, name)
+                .is_some_and(|b| b.contains(crate::forces_function_object::DENSITY_MARKER))
+    };
     for name in crate::functions_block::functions_entry_names(&text) {
-        if ours.contains(&name) {
+        if ours.contains(&name) || written_by_us(&text, &name) {
             text = crate::functions_block::remove_functions_entry(&text, &name);
         }
     }
@@ -247,25 +255,53 @@ fn map_top_level_entry(text: &str, key: &str, mut f: impl FnMut(&str) -> String)
     (out, found)
 }
 
-/// `key value;` at top level set to at least `minimum`: an existing smaller or unreadable value
-/// is replaced in place, a missing one is appended — each recording the previous value with
-/// `PRECISION_MARKER`; a line already raised (marked) or already at least `minimum` is kept.
+/// Splits a top-level `key value; trailing` line (no newline) into its value and whatever
+/// follows the `;` — a trailing `// …` or `/* … */` comment the user wrote, kept verbatim.
+fn split_top_level_line<'a>(line: &'a str, key: &str) -> (&'a str, &'a str) {
+    let body = line.trim_start()[key.len()..].trim_end_matches(['\n', '\r']);
+    match body.find(';') {
+        Some(semi) => (body[..semi].trim(), body[semi + 1..].trim()),
+        None => {
+            let comment = [body.find("//"), body.find("/*")]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(body.len());
+            (body[..comment].trim(), body[comment..].trim())
+        }
+    }
+}
+
+/// `text` then, when `trailing` is not empty, one space and `trailing`, then a newline.
+fn with_trailing(text: &str, trailing: &str) -> String {
+    if trailing.is_empty() {
+        format!("{text}\n")
+    } else {
+        format!("{text} {trailing}\n")
+    }
+}
+
+/// `key value;` at top level set to at least `minimum`: an existing smaller value is replaced in
+/// place, a missing one is appended — each recording the previous value with `PRECISION_MARKER`
+/// (`unset`, or `unreadable` for a value that is not an integer, which is never restored); a
+/// line already raised (marked) or already at least `minimum` is kept. A trailing comment on the
+/// replaced line is kept after the marker (issue #97).
 fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
     let (mut out, found) = map_top_level_entry(text, key, |line| {
         if line.contains(PRECISION_MARKER) {
             return line.to_string();
         }
-        let value = line.trim_start()[key.len()..]
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(';')
-            .trim();
-        if value.parse::<u32>().is_ok_and(|c| c >= minimum) {
-            line.to_string()
-        } else {
-            format!("{key:<16}{minimum}; {PRECISION_MARKER}{value})\n")
+        let (value, trailing) = split_top_level_line(line, key);
+        match value.parse::<u32>() {
+            Ok(current) if current >= minimum => line.to_string(),
+            Ok(current) => with_trailing(
+                &format!("{key:<16}{minimum}; {PRECISION_MARKER}{current})"),
+                trailing,
+            ),
+            Err(_) => with_trailing(
+                &format!("{key:<16}{minimum}; {PRECISION_MARKER}unreadable)"),
+                trailing,
+            ),
         }
     });
     if !found {
@@ -277,22 +313,34 @@ fn set_top_level_minimum(text: &str, key: &str, minimum: u32) -> String {
     out
 }
 
-/// Undoes `set_top_level_minimum` for `writePrecision`: a marked line goes back to the value it
-/// records, or is dropped when it was unset. Unmarked lines are the user's and are kept.
+/// Undoes `set_top_level_minimum` for `writePrecision` (issue #97). A marked line that still
+/// holds the value StokesFOAM wrote (`FORCE_OUTPUT_PRECISION`) goes back to the value it records
+/// — only when that is an integer — or is dropped when it was unset. Otherwise (the user has
+/// edited the value since, or the record is corrupted or unreadable) the line's current value is
+/// kept and only the marker is removed, so nothing invalid is written and it is never restored
+/// later. A trailing comment is kept either way. Unmarked lines are the user's and are kept.
 fn restore_write_precision(text: &str) -> String {
     let key = "writePrecision";
+    let ours = crate::forces_function_object::FORCE_OUTPUT_PRECISION;
     map_top_level_entry(text, key, |line| {
         let Some(at) = line.find(PRECISION_MARKER) else {
             return line.to_string();
         };
-        let was = line[at + PRECISION_MARKER.len()..]
-            .trim()
-            .trim_end_matches(')')
-            .trim();
-        if was == "unset" || was.is_empty() {
-            String::new()
-        } else {
-            format!("{key:<16}{was};\n")
+        let before = &line[..at];
+        let after = line[at + PRECISION_MARKER.len()..].trim_end_matches(['\n', '\r']);
+        let (was, trailing) = match after.find(')') {
+            Some(close) => (after[..close].trim(), after[close + 1..].trim()),
+            None => (after.trim(), ""),
+        };
+        let (current, _) = split_top_level_line(before, key);
+        let still_ours = current.parse::<u32>() == Ok(ours);
+        match (still_ours, was) {
+            (true, "unset") if trailing.is_empty() => String::new(),
+            (true, "unset") => format!("{trailing}\n"),
+            (true, was) if was.parse::<u32>().is_ok() => {
+                with_trailing(&format!("{key:<16}{was};"), trailing)
+            }
+            _ => with_trailing(before.trim_end(), trailing),
         }
     })
     .0
@@ -1218,6 +1266,108 @@ mod tests {
         assert!(!control.contains("walls_forces"), "{control}");
         assert!(!control.contains("forceCoeffs1"), "{control}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #97: a `<patch>_forces` entry StokesFOAM wrote for a patch that has since left the
+    /// mesh (so it is in no `patch_roles` row) is still removed when monitoring is switched off —
+    /// it is recognised by the StokesFOAM marker comment inside its block. A user's own
+    /// `<name>_forces` entry (no marker) for a patch not in the mesh is kept.
+    #[test]
+    fn test_issue_97_monitoring_off_removes_orphaned_patch_forces() {
+        let dir = meshed_case_dir("orphan-forces");
+        write_case(&dir, &valid_state(), M).unwrap();
+        let refs = valid_state().force_references(M).unwrap().unwrap();
+        let control = read(&dir, "system/controlDict");
+        let control = crate::functions_block::insert_or_append_functions_entry(
+            control,
+            &crate::forces_function_object::forces_function_object_text(
+                &["oldwing".to_string()],
+                &refs,
+            ),
+        );
+        let control = crate::functions_block::insert_or_append_functions_entry(
+            control,
+            "    gone_forces\n    {\n        type forces;\n        patches (gone);\n    }\n",
+        );
+        std::fs::write(dir.join("system/controlDict"), control).unwrap();
+        let off = WizardState {
+            force_monitoring: false,
+            ..valid_state()
+        };
+        write_case(&dir, &off, M).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(!control.contains("oldwing_forces"), "{control}");
+        assert!(!control.contains("walls_forces"), "{control}");
+        assert!(
+            !control.contains(crate::forces_function_object::DENSITY_MARKER),
+            "{control}"
+        );
+        assert!(
+            control.contains("gone_forces"),
+            "user entry kept: {control}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #97: the old `writePrecision` is restored only while the marked line still holds the
+    /// value StokesFOAM wrote; a value the user has since edited is theirs and is kept (the
+    /// marker is dropped so it is never restored later).
+    #[test]
+    fn test_issue_97_restore_skips_user_edited_precision() {
+        let edited = format!("writePrecision  8; {PRECISION_MARKER}6)\n");
+        assert_eq!(restore_write_precision(&edited), "writePrecision  8;\n");
+        let edited_unset = format!("writePrecision  14; {PRECISION_MARKER}unset)\n");
+        assert_eq!(
+            restore_write_precision(&edited_unset),
+            "writePrecision  14;\n"
+        );
+        // Still the value StokesFOAM wrote: restored.
+        let ours = format!("writePrecision  12; {PRECISION_MARKER}6)\n");
+        assert_eq!(restore_write_precision(&ours), "writePrecision  6;\n");
+    }
+
+    /// Issue #97: the recorded previous value is restored only when it is an integer; a
+    /// corrupted `(was: …)` is never copied into the dictionary — the raised value is kept and
+    /// the marker dropped.
+    #[test]
+    fn test_issue_97_corrupted_marker_is_not_restored() {
+        for was in ["6; startTime 0", "abc", "-3", "6 7", "1e3"] {
+            let line = format!("writePrecision  12; {PRECISION_MARKER}{was})\n");
+            assert_eq!(
+                restore_write_precision(&line),
+                "writePrecision  12;\n",
+                "was = {was:?}"
+            );
+        }
+    }
+
+    /// Issue #97: a trailing comment on the user's original `writePrecision` line survives the
+    /// raise and the restore.
+    #[test]
+    fn test_issue_97_trailing_comment_kept_through_raise_and_restore() {
+        let original = "writePrecision 6; // field output digits\nfunctions\n{\n}\n";
+        let raised = set_top_level_minimum(original, "writePrecision", 12);
+        assert!(raised.contains("// field output digits"), "{raised}");
+        assert!(
+            raised.contains(&format!("{PRECISION_MARKER}6)")),
+            "{raised}"
+        );
+        assert_eq!(
+            restore_write_precision(&raised),
+            "writePrecision  6; // field output digits\nfunctions\n{\n}\n"
+        );
+        // A block comment, and a user edit with the comment still there.
+        let block = "writePrecision 6; /* was six */\n";
+        let raised = set_top_level_minimum(block, "writePrecision", 12);
+        assert_eq!(
+            restore_write_precision(&raised),
+            "writePrecision  6; /* was six */\n"
+        );
+        let edited = raised.replacen("12;", "9;", 1);
+        assert_eq!(
+            restore_write_precision(&edited),
+            "writePrecision  9; /* was six */\n"
+        );
     }
 
     /// A re-Solve with a changed moment centre rewrites every force function object (before Epic

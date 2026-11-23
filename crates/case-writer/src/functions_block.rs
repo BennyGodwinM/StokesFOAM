@@ -83,6 +83,22 @@ pub fn insert_or_append_functions_entry(existing: String, entry: &str) -> String
 /// block) from `text`, if present — so a re-written entry replaces, never duplicates, an
 /// earlier one.
 pub fn remove_functions_entry(text: &str, name: &str) -> String {
+    match entry_span(text, name) {
+        Some((start, _, end)) => format!("{}{}", &text[..start], &text[end..]),
+        None => text.to_string(),
+    }
+}
+
+/// The `{ ... }` block (braces included) of the function-object entry `name`, if present — so a
+/// caller can tell an entry StokesFOAM wrote (it carries a StokesFOAM marker comment) from one
+/// the user wrote under a similar name.
+pub fn functions_entry_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    entry_span(text, name).map(|(_, open, end)| text[open..end].trim_end_matches('\n'))
+}
+
+/// `(start of the name line, index of the opening brace, end of the block including one
+/// trailing newline)` of the entry `name` (a line holding only `name`, then its `{ ... }`).
+fn entry_span(text: &str, name: &str) -> Option<(usize, usize, usize)> {
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         if line.trim() == name {
@@ -114,11 +130,11 @@ pub fn remove_functions_entry(text: &str, name: &str) -> String {
             if text[end..].starts_with('\n') {
                 end += 1;
             }
-            return format!("{}{}", &text[..offset], &text[end..]);
+            return Some((offset, after + open_rel, end));
         }
         offset += line.len();
     }
-    text.to_string()
+    None
 }
 
 /// The names of the entries directly inside `text`'s top-level `functions { ... }` block (each a
@@ -177,6 +193,20 @@ mod tests {
             vec!["wing_forces", "forceCoeffs1"]
         );
         assert!(functions_entry_names("application simpleFoam;\n").is_empty());
+    }
+
+    #[test]
+    fn test_functions_entry_body_returns_that_entrys_block_only() {
+        let text = "functions\n{\n    a\n    {\n        x { y 1; }\n    }\n    b\n    {\n        // marker\n    }\n}\n";
+        assert_eq!(
+            functions_entry_body(text, "a"),
+            Some("{\n        x { y 1; }\n    }")
+        );
+        assert_eq!(
+            functions_entry_body(text, "b"),
+            Some("{\n        // marker\n    }")
+        );
+        assert_eq!(functions_entry_body(text, "c"), None);
     }
 
     #[test]
