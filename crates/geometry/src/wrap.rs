@@ -1,7 +1,7 @@
 //! Surface wrap: replaces a surface `Repair` cannot close with a new, structurally-guaranteed
 //! watertight surface built from a voxel band at the user's wrap resolution, and reports the
-//! largest point-to-surface deviation between the wrapped surface and the original. TOR-01-gjbVCHn /
-//! TOR-01-15Ha9W0.
+//! deviation of the wrapped surface from the original (and, separately, of the original from the
+//! wrapped surface). TOR-01-puC1MPt / TOR-01-15Ha9W0.
 //!
 //! **Algorithm ("voxel band wrap").** With wrap resolution `h`, the surface is voxelised on an
 //! internal grid of cubic cells of edge `s = h / 2.5`. A cell is *occupied* when all 8 of its
@@ -9,6 +9,12 @@
 //! quad faces (two triangles each) between an occupied and a non-occupied cell, with corners
 //! welded by grid index — the boundary of a voxel set, which is always closed, so the watertight
 //! check reports 0 open-edge loops for any input (including one `Repair` left open).
+//!
+//! **Interior fill (issue #44).** The band alone does not fill a body's core, so its boundary
+//! was a double shell: the outer surface plus an inner one around a cavity (about twice the
+//! triangles, and a material point in the core tested as outside). Before the surface is
+//! extracted, every empty voxel the band encloses is filled (`InteriorGaps`), so only the outer
+//! surface is emitted. Through-holes stay open, because their empty voxels reach the outside.
 //!
 //! Why these two constants (both directions of the deviation bound):
 //! - *Wrapped → original ≤ h everywhere on the wrapped surface, not just at its vertices.* Every
@@ -20,11 +26,14 @@
 //!   0.717 h`, so it is occupied — the band encloses the whole original surface and bridges any
 //!   gap narrower than about `2t`.
 //!
-//! **Deviation report.** The largest deviation is measured, not assumed: the symmetric
-//! (Hausdorff) distance between the two surfaces, over dense samples of *both* — every vertex,
-//! points along every edge, and face-interior points on a barycentric lattice whose spacing is
-//! `h / 16`. `wrapped_to_original` is the largest distance from a wrapped-surface sample to the
-//! original surface; `original_to_wrapped` the reverse; `largest_deviation` the larger of the two.
+//! **Deviation report.** Both deviations are measured, not assumed, over dense samples of the
+//! surface they start from — every vertex, points along every edge, and face-interior points on
+//! a barycentric lattice whose spacing is `h / 16`. `wrapped_to_original` is the largest distance
+//! from a wrapped-surface sample to the original surface, and is the bound (`<= h`) that
+//! TOR-01-puC1MPt requires; `largest_deviation` is that value. `original_to_wrapped` is the
+//! reverse, reported separately: it can exceed `h` where the original has walls buried inside
+//! the wrapped solid (overlapping parts) or features the wrap bridged over, so it is shown
+//! rather than bounded.
 //!
 //! **Performance.** Point-to-surface queries go through a uniform-grid triangle index
 //! (`TriangleIndex`, cell size `h`), so a band query visits at most 27 grid cells instead of
@@ -77,13 +86,15 @@ impl std::fmt::Display for WrapError {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WrapReport {
-    /// The symmetric (Hausdorff) deviation between the wrapped surface and the original, in the
-    /// mesh's own length unit: `max(wrapped_to_original, original_to_wrapped)`.
+    /// The largest deviation of the wrapped surface from the original, in the mesh's own length
+    /// unit: `wrapped_to_original`, the value TOR-01-puC1MPt bounds by the wrap resolution.
     pub largest_deviation: f64,
     /// The largest distance from any sample of the wrapped surface to the original surface.
     #[serde(default)]
     pub wrapped_to_original: f64,
-    /// The largest distance from any sample of the original surface to the wrapped surface.
+    /// The largest distance from any sample of the original surface to the wrapped surface:
+    /// reported next to the bounded deviation, not bounded by it (buried or bridged original
+    /// walls are farther than the wrap resolution from the one remaining surface).
     #[serde(default)]
     pub original_to_wrapped: f64,
     /// The wrapped surface's open-edge-loop count after wrapping — always 0 for a mesh this
@@ -500,6 +511,10 @@ pub fn measure_deviation(
 /// to bottom, so it is outside too. Within a column two gaps are always separated by occupied
 /// voxels, so every face-connected path of empty voxels is followed. A finite gap that never
 /// joins the outside is enclosed by the band: its voxels are interior.
+/// A finite empty run in one voxel column: its first and last `k` (inclusive) and a union-find
+/// id.
+type Gap = (i64, i64, usize);
+
 struct InteriorGaps {
     /// Per column, its finite interior gaps as inclusive `k` ranges, sorted.
     interior: HashMap<(i64, i64), Vec<(i64, i64)>>,
@@ -513,7 +528,7 @@ impl InteriorGaps {
             columns.entry((i, j)).or_default().push(k);
         }
         // Each column's finite gaps, with a union-find id; id 0 is "outside".
-        let mut gaps: HashMap<(i64, i64), Vec<(i64, i64, usize)>> = HashMap::new();
+        let mut gaps: HashMap<(i64, i64), Vec<Gap>> = HashMap::new();
         let mut parent: Vec<usize> = vec![0];
         for (&column, ks) in &columns {
             let mut list = Vec::new();
@@ -793,7 +808,7 @@ pub fn wrap_surface_with_control(
     Ok((
         wrapped,
         WrapReport {
-            largest_deviation: wrapped_to_original.max(original_to_wrapped),
+            largest_deviation: wrapped_to_original,
             wrapped_to_original,
             original_to_wrapped,
             remaining_open_loops,
@@ -885,12 +900,15 @@ mod tests {
         out
     }
 
-    /// TOR-01-gjbVCHn: an STL of two overlapping parts with gaps that still has 3 open-edge
-    /// loops after Repair, wrapped at 2 mm, is watertight (0 loops), and its reported largest
-    /// deviation is no greater than 2 mm and equals an independent brute-force point-to-surface
-    /// measurement (both directions, a different sampler and distance construction) within 1%.
+    /// TOR-01-puC1MPt: an STL of two overlapping parts with gaps that still has 3 open-edge
+    /// loops after Repair, wrapped at 2 mm, is watertight (0 loops). The reported deviation of
+    /// the wrapped surface from the original is no greater than 2 mm, and each reported
+    /// deviation (wrapped→original, and original→wrapped) equals an independent brute-force
+    /// point-to-surface measurement (a different sampler and distance construction) within 1%.
+    /// The original→wrapped value is not bounded: the overlapping parts' buried walls make it
+    /// larger than the wrap resolution.
     #[test]
-    fn test_tor_01_gjbvchn_wrap_closes_repaired_surface_within_bound_and_independent_check() {
+    fn test_tor_01_puc1mpt_wrap_closes_repaired_surface_within_bound_and_independent_check() {
         let mut original = two_overlapping_parts_with_gaps();
         let repair = crate::repair::repair(&mut original);
         assert_eq!(
@@ -909,6 +927,7 @@ mod tests {
             "largest deviation {} must not exceed 2 mm",
             report.largest_deviation
         );
+        assert_eq!(report.largest_deviation, report.wrapped_to_original);
 
         // Independent measurement: densely sampled both ways, brute force over every triangle.
         let wrapped_to_original = independent_samples(&wrapped, 12)
@@ -919,14 +938,31 @@ mod tests {
             .into_iter()
             .map(|p| brute_force_distance(p, &wrapped))
             .fold(0.0, f64::max);
-        let independent = wrapped_to_original.max(original_to_wrapped);
-        let relative = (independent - report.largest_deviation).abs() / independent;
+        for (name, reported, independent) in [
+            (
+                "wrapped to original",
+                report.wrapped_to_original,
+                wrapped_to_original,
+            ),
+            (
+                "original to wrapped",
+                report.original_to_wrapped,
+                original_to_wrapped,
+            ),
+        ] {
+            let relative = (independent - reported).abs() / independent;
+            assert!(
+                relative <= 0.01,
+                "{name}: reported {reported} vs independent {independent}: {:.3}% apart",
+                relative * 100.0
+            );
+        }
+        // The overlapping parts' buried walls are why the reverse value is reported, not
+        // bounded.
         assert!(
-            relative <= 0.01,
-            "reported {} vs independent {independent} ({wrapped_to_original} / \
-             {original_to_wrapped}): {:.3}% apart",
-            report.largest_deviation,
-            relative * 100.0
+            report.original_to_wrapped > 2.0,
+            "expected buried walls beyond 2 mm: {}",
+            report.original_to_wrapped
         );
     }
 
@@ -1100,6 +1136,43 @@ mod tests {
             .map(|v| find(&mut parent, v))
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    /// Issue #44 on TOR-01-puC1MPt's own fixture (two overlapping parts with gaps, still 3
+    /// open-edge loops after Repair, wrapped at 2 mm): the wrap is one connected outer shell,
+    /// and a material point in the core of either part, or in their overlap, is rejected by
+    /// TOR-02-LHT4CV6's inside-geometry check. Before, that core was an empty cavity inside a
+    /// second shell, so the point read as outside.
+    #[test]
+    fn test_issue_44_fixture_wrap_is_one_shell_and_core_material_points_are_rejected() {
+        let mut original = two_overlapping_parts_with_gaps();
+        crate::repair::repair(&mut original);
+        assert_eq!(crate::watertight::open_edge_loops(&original).len(), 3);
+        let (wrapped, report) = wrap_surface(&original, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&wrapped), 1, "one outer shell, no cavity");
+        let (domain_min, domain_max) = ([-50.0; 3], [50.0; 3]);
+        for (what, point) in [
+            ("core of part A", [2.0, 2.0, 2.0]),
+            ("core of part B", [5.5, 2.25, 2.25]),
+            ("overlap of A and B", [3.75, 2.0, 2.0]),
+        ] {
+            assert_eq!(
+                crate::domain::check_material_point(point, &wrapped, domain_min, domain_max),
+                Some(crate::domain::MaterialPointProblem::InsideGeometry),
+                "{what}"
+            );
+        }
+        // A point well outside the parts, inside the domain, is accepted.
+        assert_eq!(
+            crate::domain::check_material_point(
+                [-20.0, 2.0, 2.0],
+                &wrapped,
+                domain_min,
+                domain_max
+            ),
+            None
+        );
     }
 
     /// Issue #44: a closed 20 mm cube wrapped at 2 mm is one outer surface. Before, the voxel

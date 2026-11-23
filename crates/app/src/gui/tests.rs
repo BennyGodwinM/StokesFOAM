@@ -3764,14 +3764,14 @@ fn independent_point_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
     segment(a, b).min(segment(b, c)).min(segment(c, a))
 }
 
-/// Independent (test-only) Hausdorff distance between two triangle meshes: brute force over
-/// every triangle, each sampled on a barycentric lattice of `per_edge_*` subdivisions.
-fn independent_hausdorff(
+/// Independent (test-only) deviations between two triangle meshes, `(a to b, b to a)`: brute
+/// force over every triangle, each sampled on a barycentric lattice of `per_edge_*` subdivisions.
+fn independent_deviations(
     a: &geometry::mesh::TriangleMesh,
     b: &geometry::mesh::TriangleMesh,
     per_edge_a: usize,
     per_edge_b: usize,
-) -> f64 {
+) -> (f64, f64) {
     fn corners(m: &geometry::mesh::TriangleMesh, t: &[u32; 3]) -> [[f64; 3]; 3] {
         t.map(|i| {
             let v = m.vertices[i as usize];
@@ -3806,17 +3806,19 @@ fn independent_hausdorff(
             }
             worst
         };
-    one_way(a, b, per_edge_a).max(one_way(b, a, per_edge_b))
+    (one_way(a, b, per_edge_a), one_way(b, a, per_edge_b))
 }
 
-/// TOR-01-gjbVCHn — Given an imported STL of two overlapping parts with gaps which still has 3
+/// TOR-01-puC1MPt: Given an imported STL of two overlapping parts with gaps which still has 3
 /// open-edge loops after "Repair", When the user clicks "Wrap Surface" on S-01, sets the wrap
 /// resolution to 2 mm, and confirms, Then the watertight check reports 0 open-edge loops for
-/// the wrapped surface, And the panel reports the largest deviation, And it is no greater than
-/// 2 mm and equals an independent point-to-surface measurement (a brute-force sampler and
-/// distance written here) within 1 percent.
+/// the wrapped surface, And the panel reports the largest deviation of the wrapped surface from
+/// the original, labelled as such, And the largest deviation of the original from the wrapped
+/// surface, labelled separately, And the first is no greater than 2 mm, And each equals an
+/// independent point-to-surface measurement (a brute-force sampler and distance written here)
+/// within 1 percent.
 #[test]
-fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_independent() {
+fn test_tor_01_puc1mpt_wrap_surface_2mm_watertight_and_both_deviations_match_independent() {
     let dir = unique_dir("s01-wrap");
     let mut app = test_app();
     project_in(
@@ -3867,26 +3869,52 @@ fn test_tor_01_gjbvchn_wrap_surface_2mm_watertight_and_deviation_matches_indepen
         "{:?}",
         text_list(&output)
     );
-    // And the panel reports the largest deviation (in mm).
-    let prefix = "Wrapped surface: 0 open-edge loops · largest deviation ";
-    let report = text_list(&output)
-        .into_iter()
-        .find(|t| t.starts_with(prefix))
-        .expect("the deviation report line");
-    let reported_mm: f64 = report
-        .trim_start_matches(prefix)
-        .trim_end_matches(" mm")
-        .parse()
-        .expect("a number of mm");
-    // And it is at most 2 mm, and equals an independent measurement within 1 percent.
-    assert!(reported_mm <= 2.0, "{reported_mm} mm");
-    let independent_mm = independent_hausdorff(&wrapped, &original, 8, 24); // mesh unit = mm
-    let relative = (reported_mm - independent_mm).abs() / independent_mm;
-    assert!(
-        relative <= 0.01,
-        "reported {reported_mm} mm vs independent {independent_mm} mm ({:.3}%)",
-        relative * 100.0
+    // And the panel reports the largest deviation of the wrapped surface from the original,
+    // labelled as such, and (separately labelled) the original's from the wrapped surface (mm).
+    let mm_after = |output: &egui::FullOutput, prefix: &str| -> f64 {
+        text_list(output)
+            .into_iter()
+            .find(|t| t.starts_with(prefix))
+            .unwrap_or_else(|| panic!("the report line {prefix:?}"))
+            .trim_start_matches(prefix)
+            .trim_end_matches(" mm")
+            .parse()
+            .expect("a number of mm")
+    };
+    let wrapped_to_original_mm = mm_after(
+        &output,
+        "Wrapped surface: 0 open-edge loops · largest deviation of the wrapped surface from the \
+         original ",
     );
+    let original_to_wrapped_mm = mm_after(
+        &output,
+        "Largest deviation of the original surface from the wrapped surface: ",
+    );
+    // The wrapped surface's deviation is at most 2 mm; the original's is reported, not bounded
+    // (the overlapping parts' buried walls are farther from the one remaining surface).
+    assert!(wrapped_to_original_mm <= 2.0, "{wrapped_to_original_mm} mm");
+    assert!(original_to_wrapped_mm > 2.0, "{original_to_wrapped_mm} mm");
+    // And each equals an independent measurement within 1 percent.
+    let (independent_w2o, independent_o2w) = independent_deviations(&wrapped, &original, 8, 40); // mesh unit = mm
+    for (name, reported, independent) in [
+        (
+            "wrapped to original",
+            wrapped_to_original_mm,
+            independent_w2o,
+        ),
+        (
+            "original to wrapped",
+            original_to_wrapped_mm,
+            independent_o2w,
+        ),
+    ] {
+        let relative = (reported - independent).abs() / independent;
+        assert!(
+            relative <= 0.01,
+            "{name}: reported {reported} mm vs independent {independent} mm ({:.3}%)",
+            relative * 100.0
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
