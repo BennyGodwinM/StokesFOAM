@@ -96,14 +96,28 @@ impl Mode {
     pub fn follow_system() -> Mode {
         #[cfg(windows)]
         {
-            if dark_light::detect() == dark_light::Mode::Dark {
-                Mode::Dark
-            } else {
-                Mode::Light
-            }
+            Mode::from_detected(dark_light::detect())
         }
         #[cfg(not(windows))]
         Mode::Dark
+    }
+
+    /// The colours for what the system reported. A system that reports nothing (Windows before
+    /// 10 version 1809 has no app-theme setting) gets the light colours — and the log says that
+    /// this is a stand-in, so the choice is never silent. Issue #73 review.
+    #[cfg(windows)]
+    pub fn from_detected(detected: dark_light::Mode) -> Mode {
+        match detected {
+            dark_light::Mode::Dark => Mode::Dark,
+            dark_light::Mode::Light => Mode::Light,
+            dark_light::Mode::Default => {
+                tracing::warn!(
+                    "Windows did not report whether apps use the dark or the light theme; \
+                     using the light theme. Choose Dark or Light in Settings > General to set it."
+                );
+                Mode::Light
+            }
+        }
     }
 
     pub fn tokens(self) -> Tokens {
@@ -229,6 +243,16 @@ pub fn egui_visuals(tokens: Tokens, mode: Mode) -> egui::Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #73 review: what Windows reports maps to the colours it names; a system that
+    /// reports nothing gets the light colours (with a WARN in the log, which says so).
+    #[cfg(windows)]
+    #[test]
+    fn test_detected_system_theme_maps_to_the_colours() {
+        assert_eq!(Mode::from_detected(dark_light::Mode::Dark), Mode::Dark);
+        assert_eq!(Mode::from_detected(dark_light::Mode::Light), Mode::Light);
+        assert_eq!(Mode::from_detected(dark_light::Mode::Default), Mode::Light);
+    }
 
     /// TOR-01-BFxMmJO: body text >= 4.5:1, control/focus boundaries >= 3:1, in both themes —
     /// measured against `fill`, the color `egui_visuals` actually sets as `panel_fill` /
