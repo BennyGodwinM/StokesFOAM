@@ -274,11 +274,10 @@ mod tests {
         std::fs::rename(case_dir.join("1000/p.gz"), &p).unwrap();
 
         // A binary p of a type the reader does not know.
-        let mut bytes = format!(
-            "FoamFile\n{{\n    format binary;\n    class volSymmTensorField;\n    object p;\n}}\n\
+        let mut bytes =
+            b"FoamFile\n{\n    format binary;\n    class volSymmTensorField;\n    object p;\n}\n\
              dimensions [0 0 0 0 0 0 0];\ninternalField nonuniform List<symmTensor> \n1\n("
-        )
-        .into_bytes();
+                .to_vec();
         bytes.extend([0u8; 48]);
         bytes.extend(b")\n;\n");
         std::fs::write(&p, bytes).unwrap();

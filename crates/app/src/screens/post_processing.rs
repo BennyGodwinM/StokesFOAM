@@ -1896,29 +1896,52 @@ mod tests {
         }
     }
 
+    /// The `FoamFile` header every real OpenFOAM mesh and field file starts with.
+    fn foam_header(class: &str, object: &str) -> String {
+        format!(
+            "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       {class};\n    object      {object};\n}}\n\n"
+        )
+    }
+
     fn write_poly_mesh(case_dir: &Path) {
         let dir = case_dir.join("constant").join("polyMesh");
         std::fs::create_dir_all(&dir).unwrap();
+        // Every real OpenFOAM mesh and field file starts with a `FoamFile` header.
+        let with_header =
+            |object: &str, body: &str| format!("{}{body}", foam_header("dictionary", object));
         std::fs::write(
             dir.join("points"),
-            "8\n(\n(0 0 0)\n(1 0 0)\n(1 1 0)\n(0 1 0)\n(0 0 1)\n(1 0 1)\n(1 1 1)\n(0 1 1)\n)\n",
+            with_header(
+                "points",
+                "8\n(\n(0 0 0)\n(1 0 0)\n(1 1 0)\n(0 1 0)\n(0 0 1)\n(1 0 1)\n(1 1 1)\n(0 1 1)\n)\n",
+            ),
         )
         .unwrap();
-        std::fs::write(dir.join("faces"), "1\n(\n4(0 1 2 3)\n)\n").unwrap();
-        std::fs::write(dir.join("owner"), "1\n(\n0\n)\n").unwrap();
-        std::fs::write(dir.join("neighbour"), "0\n(\n)\n").unwrap();
+        std::fs::write(
+            dir.join("faces"),
+            with_header("faces", "1\n(\n4(0 1 2 3)\n)\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("owner"), with_header("owner", "1\n(\n0\n)\n")).unwrap();
+        std::fs::write(dir.join("neighbour"), with_header("neighbour", "0\n(\n)\n")).unwrap();
     }
 
     fn write_fields(time_dir: &Path) {
         std::fs::create_dir_all(time_dir).unwrap();
         std::fs::write(
             time_dir.join("p"),
-            "dimensions [1 -1 -2 0 0 0 0];\ninternalField nonuniform List<scalar>\n1\n(\n-142.3\n)\n;",
+            format!(
+                "{}dimensions [1 -1 -2 0 0 0 0];\ninternalField nonuniform List<scalar>\n1\n(\n-142.3\n)\n;",
+                foam_header("volScalarField", "p")
+            ),
         )
         .unwrap();
         std::fs::write(
             time_dir.join("U"),
-            "dimensions [0 1 -1 0 0 0 0];\ninternalField nonuniform List<vector>\n1\n(\n(18.1 0.2 -0.4)\n)\n;",
+            format!(
+                "{}dimensions [0 1 -1 0 0 0 0];\ninternalField nonuniform List<vector>\n1\n(\n(18.1 0.2 -0.4)\n)\n;",
+                foam_header("volVectorField", "U")
+            ),
         )
         .unwrap();
     }
