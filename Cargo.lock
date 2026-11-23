@@ -2973,6 +2973,7 @@ dependencies = [
 name = "numerical-trust"
 version = "0.1.0"
 dependencies = [
+ "change-history",
  "meshing",
  "post-processing",
  "project-store",
@@ -2980,6 +2981,8 @@ dependencies = [
  "serde",
  "serde_json",
  "stub-backend",
+ "tracing",
+ "tracing-subscriber",
  "wsl2-bridge",
 ]
 

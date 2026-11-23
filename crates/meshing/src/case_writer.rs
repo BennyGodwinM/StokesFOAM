@@ -846,7 +846,21 @@ fn snappy_hex_mesh_dict_text(
 /// the whole mesh. Errors (rather than writing an unrefined copy) when the dict has no `hex`
 /// block or a block's cell counts cannot be read.
 pub fn rescale_block_mesh_cells(dict_text: &str, factor: f64) -> std::io::Result<String> {
+    rescale_block_mesh_cells_except(dict_text, factor, None)
+}
+
+/// `rescale_block_mesh_cells`, leaving every block's cell count along local axis `keep_axis`
+/// (0, 1 or 2: the hex's x1, x2, x3 directions) as it is — issue #41: a 2D case's one-cell
+/// direction must stay one cell thick when the convergence study refines it.
+pub fn rescale_block_mesh_cells_except(
+    dict_text: &str,
+    factor: f64,
+    keep_axis: Option<usize>,
+) -> std::io::Result<String> {
     let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
+    if keep_axis.is_some_and(|k| k > 2) {
+        return Err(invalid("the axis to keep must be 0, 1 or 2"));
+    }
     if !(factor.is_finite() && factor > 0.0) {
         return Err(invalid("refinement factor must be a positive number"));
     }
@@ -884,7 +898,14 @@ pub fn rescale_block_mesh_cells(dict_text: &str, factor: f64) -> std::io::Result
         }
         let scaled: Vec<String> = counts
             .iter()
-            .map(|&n| ((n as f64 * factor).round() as u64).max(1).to_string())
+            .enumerate()
+            .map(|(axis, &n)| {
+                if Some(axis) == keep_axis {
+                    n.to_string()
+                } else {
+                    ((n as f64 * factor).round() as u64).max(1).to_string()
+                }
+            })
             .collect();
         out.push_str(&tail[..c_open]);
         out.push_str(&format!("({})", scaled.join(" ")));
@@ -1511,6 +1532,53 @@ mod tests {
             original,
             "only the cell counts change"
         );
+    }
+
+    /// Issue #41: `rescale_block_mesh_cells` is now a wrapper; its output is unchanged —
+    /// byte for byte what the pre-#41 implementation wrote (every count scaled, rounded, at
+    /// least 1) and what the new function writes with no axis kept.
+    #[test]
+    fn test_issue_41_rescale_block_mesh_cells_output_unchanged() {
+        let dict = "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (18 30 1) simpleGrading (1 1 1)\n    \
+                    hex (1 8 9 2 5 10 11 6) (180 30 1) simpleGrading (1 1 1)\n);\n";
+        let want_root2 =
+            "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (25 42 1) simpleGrading (1 1 1)\n    \
+                          hex (1 8 9 2 5 10 11 6) (255 42 1) simpleGrading (1 1 1)\n);\n";
+        let want_two = "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (36 60 2) simpleGrading (1 1 1)\n    \
+                        hex (1 8 9 2 5 10 11 6) (360 60 2) simpleGrading (1 1 1)\n);\n";
+        assert_eq!(
+            rescale_block_mesh_cells(dict, std::f64::consts::SQRT_2).unwrap(),
+            want_root2
+        );
+        assert_eq!(rescale_block_mesh_cells(dict, 2.0).unwrap(), want_two);
+        for factor in [std::f64::consts::SQRT_2, 2.0, 4.0, 1e-6] {
+            assert_eq!(
+                rescale_block_mesh_cells(dict, factor).unwrap(),
+                rescale_block_mesh_cells_except(dict, factor, None).unwrap()
+            );
+        }
+    }
+
+    /// Issue #41: a 2D case's one-cell axis (here x3, in every block) stays at 1 while the two
+    /// in-plane axes are refined; any other kept axis is left as it is too, and an axis index
+    /// above 2 is an error.
+    #[test]
+    fn test_issue_41_kept_axis_stays_one_cell_thick() {
+        let dict = "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (18 30 1) simpleGrading (1 1 1)\n    \
+                    hex (1 8 9 2 5 10 11 6) (180 30 1) simpleGrading (1 1 1)\n);\n";
+        let r2 = rescale_block_mesh_cells_except(dict, 2.0, Some(2)).unwrap();
+        assert!(
+            r2.contains("(36 60 1)") && r2.contains("(360 60 1)"),
+            "{r2}"
+        );
+        let r4 = rescale_block_mesh_cells_except(dict, 4.0, Some(2)).unwrap();
+        assert!(
+            r4.contains("(72 120 1)") && r4.contains("(720 120 1)"),
+            "{r4}"
+        );
+        let kept_x = rescale_block_mesh_cells_except(dict, 2.0, Some(0)).unwrap();
+        assert!(kept_x.contains("(18 60 2)"), "{kept_x}");
+        assert!(rescale_block_mesh_cells_except(dict, 2.0, Some(3)).is_err());
     }
 
     #[test]

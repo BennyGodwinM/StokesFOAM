@@ -48,6 +48,21 @@ pub fn format_count(n: usize) -> String {
     out
 }
 
+/// Issue #53: a count with its noun in the right number — "1 loop", "2 loops", "1,000 loops".
+pub fn count_of(n: usize, singular: &str, plural: &str) -> String {
+    format!(
+        "{} {}",
+        format_count(n),
+        if n == 1 { singular } else { plural }
+    )
+}
+
+/// TOR-01-aTvQGp0: the watertight-check count as the panel reads it — "5 open-edge loops",
+/// "0 open-edge loops", and (issue #53) "1 open-edge loop".
+pub fn open_edge_loops_text(n: usize) -> String {
+    count_of(n, "open-edge loop", "open-edge loops")
+}
+
 /// Maps the mesh's XY bounding box (top-down orthographic view) into a screen rectangle and
 /// back, with Y flipped so model +Y points up on screen.
 #[derive(Clone, Copy, Debug)]
@@ -425,6 +440,12 @@ impl GeometryWorkspace {
         self.import_started_at = None;
         match outcome.result {
             Ok((mesh, loops)) => {
+                tracing::info!(
+                    "geometry: imported {} ({} triangles, {})",
+                    outcome.file_name.as_deref().unwrap_or("geometry"),
+                    format_count(mesh.triangles.len()),
+                    open_edge_loops_text(loops)
+                );
                 self.watertight_loop_count = loops;
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
@@ -437,6 +458,7 @@ impl GeometryWorkspace {
                 self.state = ScreenState::Populated;
             }
             Err(e) => {
+                tracing::error!("geometry: import failed: the STL data is unreadable ({e})");
                 self.error = Some(ErrorBanner::new(
                     format!("Could not import this file: the STL data is unreadable ({e})."),
                     "Choose a valid STL file.",
@@ -489,6 +511,12 @@ impl GeometryWorkspace {
         };
         match rx.try_recv() {
             Ok((mesh, report)) => {
+                tracing::info!(
+                    "geometry: repaired {}; {} remain; volume change {:.2}%",
+                    count_of(report.loops_fixed, "loop", "loops"),
+                    open_edge_loops_text(report.remaining_open_loops),
+                    report.volume_change_percent()
+                );
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
                 self.watertight_loop_count = report.remaining_open_loops;
@@ -617,6 +645,11 @@ impl GeometryWorkspace {
     fn finish_wrap(&mut self, result: Result<(TriangleMesh, WrapReport), WrapError>, units: Units) {
         match result {
             Ok((wrapped, report)) => {
+                tracing::info!(
+                    "geometry: wrapped surface: {} triangles, {}",
+                    format_count(wrapped.triangles.len()),
+                    open_edge_loops_text(report.remaining_open_loops)
+                );
                 self.watertight_loop_count = report.remaining_open_loops;
                 self.wrap_report = Some((report, units));
                 self.imported_mesh = Some(wrapped);
@@ -638,9 +671,11 @@ impl GeometryWorkspace {
                 self.wrap_focus_resolution_field = true;
             }
             Err(WrapError::Cancelled) => {
+                tracing::info!("geometry: wrap cancelled");
                 self.wrap_problem = Some(Self::WRAP_CANCELLED.to_string());
             }
             Err(e @ WrapError::TooFine { .. }) => {
+                tracing::warn!("geometry: wrap refused: {e}");
                 self.wrap_problem = Some(format!(
                     "Cannot wrap: {e}. Enter a coarser wrap resolution and confirm again."
                 ));
@@ -659,8 +694,8 @@ impl GeometryWorkspace {
     pub fn wrap_report_text(&self) -> Option<String> {
         let (report, units) = self.wrap_report.as_ref()?;
         Some(format!(
-            "Wrapped surface: {} open-edge loops · largest deviation {:.4} mm",
-            report.remaining_open_loops,
+            "Wrapped surface: {} · largest deviation {:.4} mm",
+            open_edge_loops_text(report.remaining_open_loops),
             mesh_length_in_mm(report.largest_deviation, *units)
         ))
     }
@@ -737,8 +772,8 @@ impl GeometryWorkspace {
                 format_count(mesh.triangles.len())
             ),
             format!(
-                "Watertight check: {} open-edge loops",
-                format_count(self.watertight_loop_count)
+                "Watertight check: {}",
+                open_edge_loops_text(self.watertight_loop_count)
             ),
         ];
         for patch in &self.patches.patches {
@@ -959,6 +994,17 @@ impl GeometryWorkspace {
 
     /// Replaces the imported mesh (project load, recovery, undo/redo), bumping its revision.
     pub fn set_shared_mesh(&mut self, mesh: Option<Arc<TriangleMesh>>) {
+        // Issue #53: the wrap report and wrap notice describe the surface on screen. When
+        // undo/redo or a load puts another surface there, they no longer apply.
+        let same_surface = match (self.shared_mesh(), &mesh) {
+            (Some(current), Some(new)) => Arc::ptr_eq(&current, new) || *current == **new,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_surface {
+            self.wrap_report = None;
+            self.wrap_problem = None;
+        }
         self.mesh_revision += 1;
         self.imported_mesh = mesh.as_deref().cloned();
         *self.shared_mesh_cache.get_mut() = mesh.map(|m| (self.mesh_revision, m));
@@ -1094,12 +1140,12 @@ impl GeometryWorkspace {
         }
         if let Some(report) = &self.repair_report {
             ui.label(format!(
-                "Repaired: {} loop(s) closed · volume change {:.2}%",
-                report.loops_fixed,
+                "Repaired: {} closed · volume change {:.2}%",
+                count_of(report.loops_fixed, "loop", "loops"),
                 report.volume_change_percent()
             ));
         }
-        ui.label(format!("{} open-edge loops", self.watertight_loop_count));
+        ui.label(open_edge_loops_text(self.watertight_loop_count));
 
         if self.pending_repair.is_some() {
             if !self.poll_repair() {
@@ -1272,7 +1318,7 @@ impl GeometryWorkspace {
         self.render_refinement_boxes(ui);
 
         ui.separator();
-        ui.label("Material point (checked before meshing — TOR-02-LHT4CV6)");
+        ui.label("Material point (checked before meshing)");
         ui.horizontal(|ui| {
             ui.label("X");
             ui.add(egui::DragValue::new(&mut self.material_point[0]).speed(0.1));
