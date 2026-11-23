@@ -1,5 +1,5 @@
 //! Headless sweep execution for `run-script --headless`. TOR-04-QSCqMYm / TOR-04-UKZ58Gn /
-//! TOR-04-S1KOUGW.
+//! TOR-04-dOtQK8Z.
 //!
 //! A sweep file is TOML:
 //!
@@ -7,8 +7,8 @@
 //! project = "Wing Study.stokesfoam.json"   # the project whose Run History records the runs
 //! base_case = "wing-case"                  # copied once per combination
 //! concurrency = 2                          # at most this many cases run at once
-//! case_timeout_minutes = 120               # optional: stop a case still meshing or solving
-//!                                          # this long after it started (issue #92)
+//! case_timeout_minutes = 120               # optional: ONE budget for the whole case (mesh plus
+//!                                          # solve), counted from when it started (issue #92)
 //!
 //! [[combinations]]
 //! end_time = 500
@@ -428,6 +428,16 @@ fn minutes_text(timeout: Option<Duration>) -> String {
     }
 }
 
+/// The meshing stage a case was in when it was stopped: the program named by the last
+/// `=== <program> ===` marker of its mesh.log (blockMesh, snappyHexMesh or checkMesh).
+fn meshing_stage(mesh_log: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(mesh_log).ok()?;
+    text.lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("=== ")?.strip_suffix(" ==="))
+        .map(str::to_string)
+}
+
 /// The failure text of a stopped case: the cause, what it was doing, and the next action.
 fn stop_text(stop: CaseStop, doing: &str, timeout: Option<Duration>) -> String {
     match stop {
@@ -586,14 +596,16 @@ fn run_one_case(
     let meshed = pre_solve(&outcome.dir, installation, &mut *backend, &stop);
     let mesh_log = Some(outcome.dir.join("mesh.log")).filter(|p| p.is_file());
     if let Some(why) = stopped() {
-        let doing = if mesh_log.is_some() {
-            "while meshing (see mesh.log)"
-        } else {
-            "before its solver started"
+        let doing = match &mesh_log {
+            Some(path) => match meshing_stage(path) {
+                Some(stage) => format!("while meshing with {stage} (see mesh.log)"),
+                None => "while meshing (see mesh.log)".to_string(),
+            },
+            None => "before its solver started".to_string(),
         };
         outcome.mesh_log_path = mesh_log;
         outcome.stopped = Some(why);
-        outcome.failure = Some(stop_text(why, doing, control.case_timeout));
+        outcome.failure = Some(stop_text(why, &doing, control.case_timeout));
         return outcome;
     }
     match meshed {
@@ -1356,10 +1368,9 @@ mod pre_solve_tests {
         let case = &report.cases[0];
         assert_eq!(case.stopped, Some(CaseStop::TimedOut));
         assert!(
-            case.failure
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("timed out after 0.004 minutes while meshing (see mesh.log)"),
+            case.failure.as_deref().unwrap_or_default().starts_with(
+                "timed out after 0.004 minutes while meshing with snappyHexMesh (see mesh.log)"
+            ),
             "{:?}",
             case.failure
         );

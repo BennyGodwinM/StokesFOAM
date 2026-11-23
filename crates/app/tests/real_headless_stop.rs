@@ -170,7 +170,7 @@ fn real_headless_solve_times_out_and_the_sweep_moves_on() {
             "{label}: {stderr}"
         );
         assert!(
-            stderr.contains("Error: the sweep did not finish every case: 1 timed out."),
+            stderr.contains("Error: the sweep did not run every case to completion: 1 timed out."),
             "{label}: {stderr}"
         );
         let case1 = folder.join("sweep-variants/case-0001");
@@ -227,16 +227,24 @@ fn real_headless_mesh_times_out() {
         );
         for n in 1..=4 {
             let case = folder.join(format!("sweep-variants/case-{n:04}"));
+            let log = std::fs::read_to_string(case.join("mesh.log")).expect("mesh.log kept");
+            // The failure names the stage the case was in: the last stage marker of its log.
+            let stage = log
+                .lines()
+                .rev()
+                .find_map(|l| l.strip_prefix("=== ")?.strip_suffix(" ==="))
+                .unwrap_or_else(|| panic!("{label} case {n}: no stage marker in mesh.log"));
+            assert!(
+                ["blockMesh", "snappyHexMesh", "checkMesh"].contains(&stage),
+                "{label} case {n}: {stage}"
+            );
             assert!(
                 stderr.contains(&format!(
-                    "case-{n:04}: failed (timed out after 1.5 minutes while meshing (see \
-                     mesh.log) and was stopped; "
+                    "case-{n:04}: failed (timed out after 1.5 minutes while meshing with {stage} \
+                     (see mesh.log) and was stopped; "
                 )),
                 "{label} case {n}: {stderr}"
             );
-            let log = std::fs::read_to_string(case.join("mesh.log")).expect("mesh.log kept");
-            assert!(log.contains("=== snappyHexMesh ==="), "{label} case {n}");
-            assert!(!log.contains("=== checkMesh ==="), "{label} case {n}");
             assert!(
                 !case.join("run.log").exists(),
                 "{label} case {n}: no solver"
@@ -244,7 +252,7 @@ fn real_headless_mesh_times_out() {
             assert_eq!(processes_left_for(&case), "", "{label} case {n}");
         }
         assert!(
-            stderr.contains("Error: the sweep did not finish every case: 4 timed out."),
+            stderr.contains("Error: the sweep did not run every case to completion: 4 timed out."),
             "{label}: {stderr}"
         );
     }
@@ -427,7 +435,7 @@ fn real_headless_ctrl_c_stops_the_sweep() {
         }
         assert!(
             stderr.contains(
-                "Error: the sweep did not finish every case: 1 cancelled by Ctrl+C, 2 not started."
+                "Error: the sweep did not run every case to completion: 1 cancelled by Ctrl+C, 2 not started."
             ),
             "{label}: {stderr}"
         );

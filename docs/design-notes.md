@@ -496,16 +496,19 @@ dictionaries: `end_time` to `system/controlDict` `endTime`, `delta_t` to `deltaT
 and a message that lists the allowed names. The explicit list keeps the sweep to parameters the user can name
 and check, not arbitrary dictionary injection.
 
-## 37. Sweep Exit Code Reflects Invocation Validity Only, Never a Case's Own Outcome
+## 37. Sweep Exit Code: 0 When Every Case Ran to Completion, 1 When Any Failed, Timed Out or Was Cancelled
 
-**Decision:** `run-script --headless`'s exit code is non-zero only when the sweep script itself
-can't be read or parsed; it is 0 whenever the sweep actually ran, regardless of any case
-converging, not converging, or crashing.
+**Decision:** `run-script --headless` exits 0 when every case ran to completion, whether or not it
+converged; 1 when any case failed (its mesh failed the quality gate, its solver crashed or could
+not start), timed out or was cancelled (also on a setup failure); 2 on an invalid invocation (a
+missing or invalid sweep file, a bad flag). A case that ran to completion without converging is
+not a failure.
 
-**Rationale:** TOR-04-S1KOUGW's Then ties "non-zero" only to "an invocation or setup error", and
-TOR-04-UKZ58Gn's Then for a crashed case says only that the other cases should still complete,
-naming no exit-code consequence. CLAUDE.md's own exit-code convention reserves 1 for an
-operational failure and 2 for invalid invocation — neither is "a case didn't converge".
+**Rationale:** This is the exit-code scenario TOR-04-dOtQK8Z, which superseded the earlier exit-code scenario
+(Change Record CR-hK3vYm9). The earlier reading (exit 0 whatever each case's outcome) hid failed
+and stopped cases from automation. It matches CLAUDE.md's convention: 1 is an operational failure
+(solver crash, mesh refused), 2 is an invalid invocation. stdout stays the one result line per
+case; stderr names each failure and a summary error with the next action.
 
 ## 38. `meshing::case_writer`'s `controlDict` `endTime` Raised From 1 to 1000
 

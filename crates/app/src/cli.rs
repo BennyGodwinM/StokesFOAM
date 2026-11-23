@@ -26,7 +26,7 @@ pub struct Cli {
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Run one or more cases with no GUI (automation mode). TOR-04-QSCqMYm / TOR-04-UKZ58Gn /
-    /// TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn.
+    /// TOR-04-dOtQK8Z / TOR-01-wCJb3Tc / TOR-01-3Vko3rn.
     ///
     /// A case that has no mesh yet but has a system/blockMeshDict is meshed before its solver
     /// runs: with snappyHexMesh when it also has a system/snappyHexMeshDict (a case the app
@@ -42,11 +42,15 @@ pub enum Command {
     /// each snappyHexMesh gets that count divided by them, rounded down, and at least 1. A case
     /// left with 1 core meshes serially. The solver of every case runs on 1 core.
     ///
-    /// Stopping: with `case_timeout_minutes = <minutes>` in the sweep file, a case still
+    /// Stopping: `case_timeout_minutes = <minutes>` in the sweep file is one budget for the
+    /// whole case, meshing plus solving, counted from when the case started; a case still
     /// meshing or solving that long after it started is stopped (its OpenFOAM process too) and
     /// fails as timed out; the sweep moves on to the next case. Ctrl+C stops every running case
     /// and starts no more; a second Ctrl+C quits at once. Each case still prints its result
-    /// line, and the sweep exits 1 when any case was stopped.
+    /// line. Exit code: 0 when every case ran to completion (converged or not), 1 when any case
+    /// failed (its mesh failed the quality gate, its solver crashed or could not start), timed
+    /// out or was cancelled, 2 for an invalid invocation (a missing or invalid sweep file, a
+    /// bad flag). stdout holds only the result lines; stderr names each failure.
     ///
     /// Meshing replaces the case's mesh: it deletes the case's `constant/polyMesh` folder and every
     /// `processor<N>` folder, including the results of a parallel run that were never
@@ -73,6 +77,13 @@ pub enum Command {
         #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         stub_installations: Option<String>,
+        /// With `--stub-backend`: each case's fixed outcome, comma-separated in case order
+        /// (`fail`, `complete` or `hang`; a case past the list completes) instead of the
+        /// default (the first case fails, the rest complete). `hang` keeps running until the
+        /// sweep's `case_timeout_minutes` stops it. Debug builds only.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true, requires = "stub_backend")]
+        stub_outcomes: Option<String>,
         /// The app state file to read the saved choice from instead of %APPDATA%. Debug
         /// builds only (the CLI tests).
         #[cfg(debug_assertions)]
@@ -98,11 +109,13 @@ impl Command {
                 if let Command::RunScript {
                     stub_backend,
                     stub_installations,
+                    stub_outcomes,
                     app_state,
                     ..
                 } = self
                 {
                     options.stub_backend = *stub_backend;
+                    options.stub_outcomes = stub_outcomes.clone();
                     options.stub_installations = stub_installations.clone();
                     options.app_state = app_state.clone();
                 }
@@ -120,6 +133,8 @@ pub struct HeadlessOptions {
     pub openfoam: Option<String>,
     /// Debug builds only: the deterministic stub sweep.
     pub stub_backend: bool,
+    /// Debug builds only: each stub case's fixed outcome (see `--stub-outcomes`).
+    pub stub_outcomes: Option<String>,
     /// Debug builds only: the fixture probe's installations (see `fixture_probe`).
     pub stub_installations: Option<String>,
     /// Debug builds only: the app state file holding the saved choice.
@@ -293,17 +308,16 @@ pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
     }
 }
 
-/// TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn:
+/// TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-dOtQK8Z / TOR-01-wCJb3Tc / TOR-01-3Vko3rn:
 /// validates the sweep script, generates one case variant per combination (each with its own
 /// parameter values written into its dictionaries), runs them respecting the configured
 /// concurrency limit (one failure never stops the rest), prints exactly one result line per case
 /// to stdout (`result_line` — nothing else; progress and diagnostics go to stderr), records
-/// every case in the named project's Run History, and returns the exit code: 0 whenever the
-/// sweep ran (whatever each case's own outcome), 2 for an invalid invocation (the sweep file
-/// missing or invalid), 1 for a setup failure (the case variants could not be made) or when a
-/// case was stopped before it finished (issue #92: its `case_timeout_minutes`, or Ctrl+C).
+/// every case in the named project's Run History, and returns the exit code: 0 when every
+/// case ran to completion (converged or not); 1 when any case failed, timed out or was cancelled (`unfinished_cases_message`), or on a setup failure (the case
+/// variants could not be made); 2 for an invalid invocation (the sweep file missing or
+/// invalid). TOR-04-dOtQK8Z.
 pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
-    let stub_backend = options.stub_backend;
     let sweep_path = std::path::Path::new(file);
     let sweep = match run_control::sweep::parse_sweep_file(sweep_path) {
         Ok(sweep) => sweep,
@@ -389,8 +403,9 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
         &variants,
         sweep.concurrency,
         &installation,
-        stub_backend,
+        options,
         on_progress,
+        &control,
     ) {
         Some(report) => report,
         None => run_control::sweep::run_sweep_controlled(
@@ -419,35 +434,43 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
     );
 
     if let Err(e) = record_headless_history(&sweep, &sweep_stem, &script_name(sweep_path), &cases) {
-        // The sweep itself ran (exit 0 stands); only its history entry could not be saved.
+        // The sweep itself ran (its exit code stands); only its history entry could not be saved.
         eprintln!(
             "Warning: the sweep's runs could not be added to the project's Run History ({e}). \
              Check the project folder is writable; the case logs are in each case folder."
         );
     }
 
-    if let Some(message) = stopped_cases_message(&cases) {
+    if let Some(message) = unfinished_cases_message(&cases) {
         eprintln!("{message}");
         return EXIT_OPERATIONAL_FAILURE;
     }
     EXIT_SUCCESS
 }
 
-/// Issue #92: when any case was stopped — timed out, cancelled by Ctrl+C, or never started
-/// because of it — the stderr error that goes with exit 1, naming how many and the next
-/// action. `None` when no case was stopped (the sweep exits 0, whatever each case's outcome).
-pub fn stopped_cases_message(cases: &[run_control::sweep::CaseOutcome]) -> Option<String> {
+/// TOR-04-dOtQK8Z: when any case failed (its mesh failed the quality gate, its solver crashed
+/// or could not start), timed out, was cancelled by Ctrl+C or never started because of it —
+/// the stderr error that goes with exit 1, naming how many of each and the next action. `None`
+/// when every case ran to completion (the sweep exits 0, converged or not).
+pub fn unfinished_cases_message(cases: &[run_control::sweep::CaseOutcome]) -> Option<String> {
     use run_control::sweep::CaseStop;
     let count = |stop: CaseStop| cases.iter().filter(|c| c.stopped == Some(stop)).count();
+    let failed = cases
+        .iter()
+        .filter(|c| c.failed && c.stopped.is_none())
+        .count();
     let (timed_out, cancelled, not_started) = (
         count(CaseStop::TimedOut),
         count(CaseStop::Cancelled),
         count(CaseStop::NotStarted),
     );
-    if timed_out + cancelled + not_started == 0 {
+    if failed + timed_out + cancelled + not_started == 0 {
         return None;
     }
     let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
     if timed_out > 0 {
         parts.push(format!("{timed_out} timed out"));
     }
@@ -460,12 +483,15 @@ pub fn stopped_cases_message(cases: &[run_control::sweep::CaseOutcome]) -> Optio
     let next = if timed_out > 0 {
         "check the timed-out cases or raise case_timeout_minutes in the sweep file, then run \
          the sweep again"
+    } else if failed > 0 {
+        "fix the failed cases (their mesh.log and run.log are in each case folder), then run \
+         the sweep again"
     } else {
         "run the sweep again to finish them"
     };
     Some(format!(
-        "Error: the sweep did not finish every case: {}. Each one's line above names the \
-         cause; {next}.",
+        "Error: the sweep did not run every case to completion: {}. Each one's line above \
+         names the cause; {next}.",
         parts.join(", ")
     ))
 }
@@ -524,25 +550,37 @@ fn stub_sweep(
     variants: &[std::path::PathBuf],
     concurrency: usize,
     installation: &wsl2_bridge::OpenFoamInstallation,
-    stub_backend: bool,
+    options: &HeadlessOptions,
     on_progress: impl Fn(run_control::sweep::SweepProgress) + Send + Sync + 'static,
+    control: &run_control::sweep::SweepControl,
 ) -> Option<run_control::sweep::SweepReport> {
-    if !stub_backend {
+    if !options.stub_backend {
         return None;
     }
     let unreachable = installation.distribution.clone();
-    Some(run_control::sweep::run_sweep(
+    let outcomes: Option<Vec<String>> = options
+        .stub_outcomes
+        .as_ref()
+        .map(|list| list.split(',').map(|s| s.trim().to_string()).collect());
+    Some(run_control::sweep::run_sweep_controlled(
         variants,
         concurrency,
         installation,
         move |index| {
-            if index == 0 {
-                Box::new(stub_backend::StubBackend::forced_unreachable(&unreachable))
-            } else {
-                Box::new(stub_backend::StubBackend::new().with_exit_code(0))
+            let outcome = match &outcomes {
+                Some(list) => list.get(index).map(String::as_str).unwrap_or("complete"),
+                None if index == 0 => "fail",
+                None => "complete",
+            };
+            match outcome {
+                "fail" => Box::new(stub_backend::StubBackend::forced_unreachable(&unreachable)),
+                "hang" => Box::new(stub_backend::StubBackend::new().with_keeps_running()),
+                _ => Box::new(stub_backend::StubBackend::new().with_exit_code(0)),
             }
         },
         on_progress,
+        std::sync::Arc::new(|_, _, _, _| Ok(None)),
+        control,
     ))
 }
 
@@ -551,8 +589,9 @@ fn stub_sweep(
     _variants: &[std::path::PathBuf],
     _concurrency: usize,
     _installation: &wsl2_bridge::OpenFoamInstallation,
-    _stub_backend: bool,
+    _options: &HeadlessOptions,
     _on_progress: impl Fn(run_control::sweep::SweepProgress) + Send + Sync + 'static,
+    _control: &run_control::sweep::SweepControl,
 ) -> Option<run_control::sweep::SweepReport> {
     None
 }
@@ -1055,51 +1094,75 @@ mod tests {
         }
     }
 
-    /// Issue #92: a sweep with any stopped case exits 1 with an error naming how many were
-    /// stopped and why; otherwise (whatever each case's outcome) no error and exit 0.
+    /// TOR-04-dOtQK8Z: every case that ran to completion (converged or not) leaves no error
+    /// (exit 0); a case that failed, timed out or was cancelled gives an error naming how many
+    /// and the next action (exit 1).
     #[test]
-    fn test_issue_92_stopped_cases_make_the_sweep_exit_1() {
+    fn test_tor_04_dotqk8z_unfinished_cases_message_per_outcome() {
         use run_control::sweep::{CaseOutcome, CaseStop};
-        let case = |stopped: Option<CaseStop>, failed: bool| CaseOutcome {
+        let case = |stopped: Option<CaseStop>, failed: bool, converged: bool| CaseOutcome {
             index: 0,
             dir: std::path::PathBuf::from(r"C:\s\case-0001"),
             failed,
-            converged: false,
+            converged,
             started_at: std::time::SystemTime::now(),
             failure: None,
             log_path: None,
             mesh_log_path: None,
             stopped,
         };
+        // Ran to completion, 2 of 3 not converged: no error.
         assert_eq!(
-            stopped_cases_message(&[case(None, true), case(None, false)]),
+            unfinished_cases_message(&[
+                case(None, false, false),
+                case(None, false, true),
+                case(None, false, false)
+            ]),
             None
         );
-        let message = stopped_cases_message(&[
-            case(Some(CaseStop::TimedOut), true),
-            case(Some(CaseStop::TimedOut), true),
-            case(None, false),
-            case(Some(CaseStop::Cancelled), true),
-            case(Some(CaseStop::NotStarted), true),
+        // One failed case (mesh gate, solver crash, refused start).
+        assert_eq!(
+            unfinished_cases_message(&[case(None, true, false), case(None, false, false)])
+                .as_deref(),
+            Some(
+                "Error: the sweep did not run every case to completion: 1 failed. Each one's \
+                 line above names the cause; fix the failed cases (their mesh.log and run.log \
+                 are in each case folder), then run the sweep again."
+            )
+        );
+        // One timed out.
+        assert_eq!(
+            unfinished_cases_message(&[case(Some(CaseStop::TimedOut), true, false)]).as_deref(),
+            Some(
+                "Error: the sweep did not run every case to completion: 1 timed out. Each one's \
+                 line above names the cause; check the timed-out cases or raise \
+                 case_timeout_minutes in the sweep file, then run the sweep again."
+            )
+        );
+        // One cancelled.
+        assert_eq!(
+            unfinished_cases_message(&[case(Some(CaseStop::Cancelled), true, false)]).as_deref(),
+            Some(
+                "Error: the sweep did not run every case to completion: 1 cancelled by Ctrl+C. \
+                 Each one's line above names the cause; run the sweep again to finish them."
+            )
+        );
+        // A mix.
+        let message = unfinished_cases_message(&[
+            case(Some(CaseStop::TimedOut), true, false),
+            case(Some(CaseStop::TimedOut), true, false),
+            case(None, false, false),
+            case(None, true, false),
+            case(Some(CaseStop::Cancelled), true, false),
+            case(Some(CaseStop::NotStarted), true, false),
         ])
-        .expect("stopped cases");
+        .expect("unfinished cases");
         assert_eq!(
             message,
-            "Error: the sweep did not finish every case: 2 timed out, 1 cancelled by Ctrl+C, 1 \
-             not started. Each one's line above names the cause; check the timed-out cases or \
-             raise case_timeout_minutes in the sweep file, then run the sweep again."
-        );
-        assert_eq!(
-            stopped_cases_message(&[
-                case(Some(CaseStop::Cancelled), true),
-                case(Some(CaseStop::NotStarted), true),
-            ])
-            .as_deref(),
-            Some(
-                "Error: the sweep did not finish every case: 1 cancelled by Ctrl+C, 1 not \
-                 started. Each one's line above names the cause; run the sweep again to finish \
-                 them."
-            )
+            "Error: the sweep did not run every case to completion: 1 failed, 2 timed out, 1 \
+             cancelled by Ctrl+C, 1 not started. Each one's line above names the cause; check \
+             the timed-out cases or raise case_timeout_minutes in the sweep file, then run the \
+             sweep again."
         );
     }
 
