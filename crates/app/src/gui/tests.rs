@@ -6933,7 +6933,7 @@ fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
 
         // A stopped parallel run, then Resume: nothing it computed is lost.
         set_end_time(&case_dir, "2000");
-        real_parallel_run(&mut app, label, Some(8));
+        real_parallel_run(&mut app, label, Some(10));
         assert_eq!(
             app.run_monitoring.run_status(),
             Some(run_control::session::RunStatus::Stopped)
@@ -6961,12 +6961,36 @@ fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
             .max()
             .expect("the stopped run's processor times");
         assert!(stopped_at > 40, "{label}: {stopped:?}");
+        // Every time the stopped run wrote only inside the processor folders (none of them
+        // reconstructed): at least 3 parallel writes (issue #79 review round 1).
+        let mut unreconstructed: Vec<String> = std::fs::read_dir(case_dir.join("processor0"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.parse::<f64>().is_ok_and(|v| v > 0.0) && !case_dir.join(n).exists())
+            .collect();
+        unreconstructed.sort_by(|a, b| {
+            a.parse::<f64>()
+                .unwrap()
+                .total_cmp(&b.parse::<f64>().unwrap())
+        });
+        assert!(
+            unreconstructed.len() >= 3,
+            "{label}: at least 3 times written only in the processor folders: {unreconstructed:?}"
+        );
         set_end_time(&case_dir, &(stopped_at + 10).to_string());
         let resume_log = real_parallel_run(&mut app, label, None);
         assert!(
-            resume_log.contains(&format!("Reconstructing time {stopped_at}")),
+            resume_log.contains("Reconstructing times ")
+                && resume_log.contains(&format!("{stopped_at},")),
             "{label}\n{resume_log}"
         );
+        for t in &unreconstructed {
+            assert!(
+                case_dir.join(t).join("U").is_file() && case_dir.join(t).join("p").is_file(),
+                "{label}: time {t} (written only in the processor folders) is at the case root\n{resume_log}"
+            );
+        }
         let first = app.run_monitoring.samples().first().map(|s| s.iteration);
         assert_eq!(
             first,

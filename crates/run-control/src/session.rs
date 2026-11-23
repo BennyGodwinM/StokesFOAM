@@ -136,8 +136,8 @@ pub enum RunEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     /// Issue #79: a previous parallel run left results in `processor<N>` that were never
-    /// reconstructed (it was stopped). `reconstructPar -latestTime` brings its last time to the
-    /// case root before the `processor<N>` folders are replaced, so a resume continues from it.
+    /// reconstructed (it was stopped). `reconstructPar -newTimes` brings every such time to the
+    /// case root before the `processor<N>` folders are replaced, so a resume continues from the last.
     RecoveringResults,
     Decomposing,
     Solving,
@@ -160,6 +160,8 @@ pub struct RunSession {
     case_dir_arg: String,
     num_cores: u32,
     stage: Stage,
+    /// Issue #79: the times the recovery reconstruct must have written at the case root.
+    recovering_times: Vec<String>,
     accumulator: ResidualAccumulator,
     samples: Vec<ResidualSample>,
     force_coeff_samples: Vec<ForceCoeffSample>,
@@ -325,17 +327,71 @@ fn latest_time_dir(dir: &Path) -> Option<(f64, String)> {
         .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
-/// Issue #79: the latest time a previous parallel run wrote only inside its `processor<N>`
-/// folders — newer than every time directory at the case root, and past the initial time — or
-/// `None` when the `processor<N>` folders hold nothing that is not already at the root (the
-/// mesh-only folders a parallel snappyHexMesh leaves, or a run that was reconstructed).
-pub fn unreconstructed_latest_time(case_dir: &Path) -> Option<String> {
-    let (value, name) = processor_dirs(case_dir)
-        .iter()
-        .filter_map(|p| latest_time_dir(p))
-        .max_by(|a, b| a.0.total_cmp(&b.0))?;
-    let root = latest_time_dir(case_dir).map(|(v, _)| v);
-    (value > 0.0 && root.is_none_or(|root| value > root)).then_some(name)
+/// Every time directory (a folder whose name is a finite number) directly under `dir`, with its
+/// name as written.
+fn time_dirs(dir: &Path) -> Vec<(f64, String)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let value = name.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some((value, name))
+        })
+        .collect()
+}
+
+/// Issue #79: every time a previous parallel run wrote only inside its `processor<N>` folders —
+/// each time directory in any of them that is absent from the case root — oldest first, with
+/// the names exactly as written (issue #84's marker names them). Times are compared by value,
+/// so `0.5` at the root covers `0.50` in a processor folder. The initial time (value 0 or less)
+/// is not a result and is left out, so the mesh-only folders a parallel snappyHexMesh leaves
+/// count as nothing. Only presence at the root decides: processor-only times below a stale,
+/// newer root time are still found.
+pub fn unreconstructed_times(case_dir: &Path) -> Vec<String> {
+    let root = time_dirs(case_dir);
+    let mut missing: Vec<(f64, String)> = Vec::new();
+    for processor in processor_dirs(case_dir) {
+        for (value, name) in time_dirs(&processor) {
+            let at_root = root.iter().any(|(v, _)| *v == value);
+            let listed = missing.iter().any(|(v, _)| *v == value);
+            if value > 0.0 && !at_root && !listed {
+                missing.push((value, name));
+            }
+        }
+    }
+    missing.sort_by(|a, b| a.0.total_cmp(&b.0));
+    missing.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Whether `name` is a collated or ranged processor layout — `processors<N>` or
+/// `processors<N>_<first>-<last>` (`decomposePar -fileHandler collated`).
+fn is_collated_dir_name(name: &str) -> bool {
+    name.strip_prefix("processors")
+        .is_some_and(|rest| rest.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+}
+
+/// Every collated/ranged processor folder directly under `case_dir`, sorted.
+///
+/// This app writes and reads only the uncollated `processor<N>` layout. A case holding
+/// `processors<N>` folders is refused before a parallel run (never deleted, never reconstructed
+/// from): the recovery that protects results before `processor<N>` folders are replaced cannot
+/// see times inside them, so going on could lose them silently.
+fn collated_dirs(case_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(case_dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| is_collated_dir_name(n))
+        .collect();
+    names.sort();
+    names
 }
 
 /// Issue #79: removes every `processor<N>` folder of `case_dir` ahead of a parallel solve's
@@ -401,19 +457,28 @@ fn latest_time_name(dir: &Path) -> Option<String> {
 /// that time is already at the root, when `-newTimes` writes nothing. A marker left by an
 /// earlier, unfinished reconstruct is acted on first (`discard_incomplete_reconstruct`).
 pub fn begin_reconstruct_marker(case_dir: &Path) -> Result<(), String> {
+    let times: Vec<String> = latest_time_name(&case_dir.join("processor0"))
+        .filter(|time| !case_dir.join(time).exists())
+        .into_iter()
+        .collect();
+    begin_reconstruct_marker_for(case_dir, &times)
+}
+
+/// Issue #79 / #84: like `begin_reconstruct_marker`, for a reconstruct of several times: the
+/// marker names every time (one per line) the reconstruct will write at the case root, so
+/// `discard_incomplete_reconstruct` removes all of them if it is stopped or fails. `times` must
+/// be times absent from the root; with none, no marker is written.
+pub fn begin_reconstruct_marker_for(case_dir: &Path, times: &[String]) -> Result<(), String> {
     discard_incomplete_reconstruct(case_dir).map_err(|e| {
         format!(
             "an earlier incomplete reconstruct could not be cleaned up ({e}). Close any program \
              using the case folder, then try again."
         )
     })?;
-    let Some(time) = latest_time_name(&case_dir.join("processor0")) else {
-        return Ok(());
-    };
-    if case_dir.join(&time).exists() {
+    if times.is_empty() {
         return Ok(());
     }
-    std::fs::write(case_dir.join(RECONSTRUCT_MARKER), &time).map_err(|e| {
+    std::fs::write(case_dir.join(RECONSTRUCT_MARKER), times.join("\n")).map_err(|e| {
         format!(
             "could not write {RECONSTRUCT_MARKER} in the case folder ({e}). Check the project \
              folder is writable, then try again."
@@ -421,30 +486,35 @@ pub fn begin_reconstruct_marker(case_dir: &Path) -> Result<(), String> {
     })
 }
 
-/// Issue #84: removes the root time folder `RECONSTRUCT_MARKER` names (the marker stays) and
-/// returns its name. Only a plain time name (a number) is ever acted on.
+/// Issue #84: removes every root time folder `RECONSTRUCT_MARKER` names (the marker stays) and
+/// returns their names joined by ", ". Only plain time names (numbers) are ever acted on.
 fn remove_marked_time(case_dir: &Path) -> std::io::Result<Option<String>> {
     let marker = case_dir.join(RECONSTRUCT_MARKER);
-    let time = match std::fs::read_to_string(&marker) {
-        Ok(text) => text.trim().to_string(),
+    let text = match std::fs::read_to_string(&marker) {
+        Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if time.parse::<f64>().map_or(true, |v| !v.is_finite()) {
-        return Ok(None);
+    let mut removed = Vec::new();
+    for time in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if time.parse::<f64>().map_or(true, |v| !v.is_finite()) {
+            continue;
+        }
+        let folder = case_dir.join(time);
+        if folder.is_dir() {
+            std::fs::remove_dir_all(&folder)?;
+        }
+        removed.push(time.to_string());
     }
-    let folder = case_dir.join(&time);
-    if folder.is_dir() {
-        std::fs::remove_dir_all(&folder)?;
-    }
-    Ok(Some(time))
+    Ok((!removed.is_empty()).then(|| removed.join(", ")))
 }
 
-/// Issue #84: a reconstruct that was stopped or failed may have left its final time
-/// half-written at the case root, and `-newTimes` would then skip that time on every later
+/// Issue #84: a reconstruct that was stopped or failed may have left its final time(s)
+/// half-written at the case root, and `-newTimes` would then skip them on every later
 /// reconstruct, leaving the results silently incomplete. If `RECONSTRUCT_MARKER` is present,
-/// removes the root time folder it names, then the marker, and returns the time; the processor
-/// folders still hold the complete time, so the next reconstruct rebuilds it whole.
+/// removes the root time folders it names, then the marker, and returns the times (joined by
+/// ", "); the processor folders still hold the complete times, so the next reconstruct rebuilds
+/// them whole.
 pub fn discard_incomplete_reconstruct(case_dir: &Path) -> std::io::Result<Option<String>> {
     let removed = remove_marked_time(case_dir)?;
     match std::fs::remove_file(case_dir.join(RECONSTRUCT_MARKER)) {
@@ -468,6 +538,13 @@ pub fn reconstruct_args(case_dir_arg: String) -> Vec<String> {
         "-case".to_string(),
         case_dir_arg,
     ]
+}
+
+/// Issue #79: the arguments of the recovery `reconstructPar` — `-newTimes -case <case>`, with no
+/// `-latestTime`, so every time that exists only in the `processor<N>` folders is rebuilt at the
+/// case root before those folders are replaced.
+pub fn recovery_reconstruct_args(case_dir_arg: String) -> Vec<String> {
+    vec!["-newTimes".to_string(), "-case".to_string(), case_dir_arg]
 }
 
 impl RunSession {
@@ -516,26 +593,43 @@ impl RunSession {
                 )))
             }
         }
+        let mut recovering_times = Vec::new();
         let stage = if num_cores > 1 {
-            if let Some(time) = unreconstructed_latest_time(case_dir) {
-                // Issue #79: a stopped parallel run's last time exists only in `processor<N>`,
-                // which the decomposition replaces — bring it to the case root first.
+            // Issue #79: collated/ranged layouts are not handled — refused, never deleted.
+            let collated = collated_dirs(case_dir);
+            if !collated.is_empty() {
+                return Err(BackendError::ProcessError(format!(
+                    "the case folder holds collated processor folders ({}), and StokesFOAM does \
+                     not handle collated decompositions, so a parallel run could lose their \
+                     results. Nothing was changed. Reconstruct them with reconstructPar in the \
+                     OpenFOAM shell and remove them yourself, or run the case on one core.",
+                    collated.join(", ")
+                )));
+            }
+            let missing = unreconstructed_times(case_dir);
+            if !missing.is_empty() {
+                // Issue #79: a stopped parallel run's times exist only in `processor<N>`, which
+                // the decomposition replaces — bring every one of them to the case root first.
+                let plural = if missing.len() == 1 { "time" } else { "times" };
                 log_text.push_str(&format!(
-                    "Reconstructing time {time}, which the previous parallel run left only in \
-                     the processor folders\n"
+                    "Reconstructing {plural} {}, which the previous parallel run left only in \
+                     the processor folders\n",
+                    missing.join(", ")
                 ));
                 // Issue #84: marked like any reconstruct, so a stop part-way never leaves a
                 // half-written root time that would then look reconstructed (and let the
                 // processor folders holding the only complete copy be replaced).
-                begin_reconstruct_marker(case_dir).map_err(BackendError::ProcessError)?;
+                begin_reconstruct_marker_for(case_dir, &missing)
+                    .map_err(BackendError::ProcessError)?;
                 if let Err(e) = backend.start(
                     distribution,
                     "reconstructPar",
-                    &reconstruct_args(case_dir_arg.clone()),
+                    &recovery_reconstruct_args(case_dir_arg.clone()),
                 ) {
                     let _ = std::fs::remove_file(case_dir.join(RECONSTRUCT_MARKER));
                     return Err(e);
                 }
+                recovering_times = missing;
                 Stage::RecoveringResults
             } else {
                 start_decompose(
@@ -563,6 +657,7 @@ impl RunSession {
             case_dir_arg,
             num_cores,
             stage,
+            recovering_times,
             accumulator: ResidualAccumulator::default(),
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
@@ -798,7 +893,22 @@ impl RunSession {
         self.drain_output_into_log();
         match self.backend.try_wait() {
             Some(Ok(0)) => {
-                // Issue #84: the recovered time is complete at the case root.
+                // Issue #79: the processor folders are replaced only once every time they held
+                // alone is at the case root.
+                let absent: Vec<String> = self
+                    .recovering_times
+                    .iter()
+                    .filter(|t| !self.case_dir.join(t).is_dir())
+                    .cloned()
+                    .collect();
+                if !absent.is_empty() {
+                    self.discard_incomplete_reconstruct_into_log();
+                    return self.fail_recovery(format!(
+                        "reconstructPar finished but did not write time(s) {} at the case root",
+                        absent.join(", ")
+                    ));
+                }
+                // Issue #84: the recovered times are complete at the case root.
                 let _ = std::fs::remove_file(self.case_dir.join(RECONSTRUCT_MARKER));
                 match start_decompose(
                     self.backend.as_mut(),
@@ -816,10 +926,18 @@ impl RunSession {
             }
             Some(Ok(code)) => {
                 self.discard_incomplete_reconstruct_into_log();
-                self.fail(RunFailure::ProgramExited {
-                    program: "reconstructPar".to_string(),
-                    code,
-                })
+                match classify_exit(
+                    RunFailure::ProgramExited {
+                        program: "reconstructPar".to_string(),
+                        code,
+                    },
+                    &self.installation,
+                ) {
+                    RunFailure::ProgramExited { code, .. } => {
+                        self.fail_recovery(format!("reconstructPar exited with code {code}"))
+                    }
+                    other => self.fail(other),
+                }
             }
             Some(Err(_)) => {
                 self.discard_incomplete_reconstruct_into_log();
@@ -827,6 +945,17 @@ impl RunSession {
             }
             None => RunEvent::NoChange,
         }
+    }
+
+    /// Issue #79: the run fails because the stopped run's results could not be recovered. The
+    /// `processor<N>` folders were not touched, so the results are still there.
+    fn fail_recovery(&mut self, cause: String) -> RunEvent {
+        let times = self.recovering_times.join(", ");
+        self.fail(RunFailure::StartFailed(format!(
+            "Could not recover the stopped run's results (times {times} exist only in the \
+             processor folders): {cause}. The processor folders were left untouched. Read the \
+             run log for the cause, fix it, then run again."
+        )))
     }
 
     fn poll_decomposing(&mut self) -> RunEvent {
@@ -1508,7 +1637,8 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
                 "reconstructPar"
             ]
         );
-        assert_eq!(observations[0].args[0], "-latestTime");
+        assert_eq!(observations[0].args[0], "-newTimes");
+        assert!(!observations[0].args.iter().any(|a| a == "-latestTime"));
         assert_eq!(observations[0].processor_dirs, 2, "reconstructed from them");
         assert_eq!(observations[1].processor_dirs, 0, "then replaced");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1541,7 +1671,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         session.cancel().unwrap();
         assert!(!dir.join("37").exists(), "incomplete root copy removed");
         assert!(dir.join("processor0/37/U").is_file(), "processor copy kept");
-        assert_eq!(unreconstructed_latest_time(&dir).as_deref(), Some("37"));
+        assert_eq!(unreconstructed_times(&dir), ["37"]);
         let next = RunSession::start(
             &v2406(),
             &dir,
@@ -1553,31 +1683,225 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #79: which processor-folder times count as not yet reconstructed.
+    /// Issue #79: which processor-folder times count as not yet reconstructed — every one absent
+    /// from the root, compared by value, named as written.
     #[test]
-    fn test_unreconstructed_latest_time() {
+    fn test_unreconstructed_times() {
         let dir = unique_dir("issue-79-times");
-        assert_eq!(unreconstructed_latest_time(&dir), None, "no case folder");
+        assert!(unreconstructed_times(&dir).is_empty(), "no case folder");
         touch(&dir, "0/U");
         touch(&dir, "processor0/constant/polyMesh/owner");
         touch(&dir, "processor0/0/U");
-        assert_eq!(
-            unreconstructed_latest_time(&dir),
-            None,
+        assert!(
+            unreconstructed_times(&dir).is_empty(),
             "mesh-only leftovers"
         );
-        touch(&dir, "processor0/0.5/U");
+        touch(&dir, "processor0/10/U");
+        touch(&dir, "processor0/2/U");
+        touch(&dir, "processor0/notatime/ignored");
         touch(&dir, "processor1/0.25/U");
-        assert_eq!(unreconstructed_latest_time(&dir).as_deref(), Some("0.5"));
-        touch(&dir, "0.5/U");
+        touch(&dir, "processor1/2/U");
         assert_eq!(
-            unreconstructed_latest_time(&dir),
-            None,
-            "already at the root"
+            unreconstructed_times(&dir),
+            ["0.25", "2", "10"],
+            "numeric order, each once"
         );
+        touch(&dir, "2.0/U");
+        assert_eq!(unreconstructed_times(&dir), ["0.25", "10"], "by value");
+        touch(&dir, "0.25/U");
+        touch(&dir, "10/U");
+        assert!(unreconstructed_times(&dir).is_empty(), "all at the root");
         touch(&dir, "processor3/1e+01/U");
-        assert_eq!(unreconstructed_latest_time(&dir).as_deref(), Some("1e+01"));
+        touch(&dir, "processor3/1e+02/U");
+        assert_eq!(unreconstructed_times(&dir), ["1e+02"], "1e+01 is 10");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: a stopped run wrote 10, 20 and 30 only in the processor folders. All three
+    /// are rebuilt (no `-latestTime`), the marker names all three while that runs, and the
+    /// processor folders are replaced only afterwards.
+    #[test]
+    fn test_issue_79_every_unreconstructed_time_is_recovered_before_the_folders_go() {
+        let dir = unique_dir("issue-79-several");
+        touch(&dir, "0/U");
+        for i in 0..2 {
+            for t in ["0", "10", "20", "30"] {
+                touch(&dir, &format!("processor{i}/{t}/U"));
+            }
+        }
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_delay_polls(2)
+            .with_simulated_decomposition(2, "30")
+            .with_program_files(
+                "reconstructPar",
+                ["10", "20", "30"]
+                    .map(|t| (format!("{t}/U"), String::new()))
+                    .to_vec(),
+            );
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        assert!(session
+            .log_text()
+            .contains("Reconstructing times 10, 20, 30,"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECONSTRUCT_MARKER)).unwrap(),
+            "10\n20\n30"
+        );
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished, "{:?}", session.failure);
+        for t in ["10", "20", "30"] {
+            assert!(dir.join(t).is_dir(), "time {t} at the root");
+        }
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+        let observations = obs.lock().unwrap().clone();
+        assert_eq!(observations[0].program, "reconstructPar");
+        assert!(!observations[0].args.iter().any(|a| a == "-latestTime"));
+        assert_eq!(observations[0].processor_dirs, 2);
+        assert_eq!(observations[1].program, "decomposePar");
+        assert_eq!(
+            observations[1].processor_dirs, 0,
+            "replaced only afterwards"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: a stale root time newer than the processor times (from an earlier run) does
+    /// not hide them: the processor-only times are still recovered.
+    #[test]
+    fn test_issue_79_a_stale_newer_root_time_does_not_hide_processor_only_times() {
+        let dir = unique_dir("issue-79-stale-root");
+        touch(&dir, "0/U");
+        touch(&dir, "500/U");
+        for i in 0..2 {
+            for t in ["0", "10", "20"] {
+                touch(&dir, &format!("processor{i}/{t}/U"));
+            }
+        }
+        assert_eq!(unreconstructed_times(&dir), ["10", "20"]);
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(2, "20")
+            .with_program_files(
+                "reconstructPar",
+                ["10", "20"]
+                    .map(|t| (format!("{t}/U"), String::new()))
+                    .to_vec(),
+            );
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 2).unwrap();
+        assert!(session.log_text().contains("Reconstructing times 10, 20,"));
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished, "{:?}", session.failure);
+        assert!(dir.join("10").is_dir() && dir.join("20").is_dir());
+        assert!(dir.join("500").is_dir(), "the root's own time stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: a recovery that fails (a non-zero exit, or an exit 0 that leaves a time
+    /// unwritten) fails the run with a named error and leaves every processor folder alone.
+    #[test]
+    fn test_issue_79_failed_recovery_keeps_the_processor_folders_and_names_the_error() {
+        let make = |label: &str| {
+            let dir = unique_dir(label);
+            touch(&dir, "0/U");
+            for i in 0..2 {
+                for t in ["10", "20", "30"] {
+                    touch(&dir, &format!("processor{i}/{t}/U"));
+                }
+            }
+            dir
+        };
+        // reconstructPar exits 1 after writing a partial time 10.
+        let dir = make("issue-79-failed-recovery");
+        let backend = StubBackend::new()
+            .with_simulated_decomposition(2, "30")
+            .with_program_exit_code("reconstructPar", 1)
+            .with_program_files("reconstructPar", vec![("10/U".to_string(), String::new())]);
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Failed);
+        let Some(RunFailure::StartFailed(message)) = session.failure.clone() else {
+            panic!("{:?}", session.failure);
+        };
+        for needle in [
+            "Could not recover the stopped run's results",
+            "times 10, 20, 30",
+            "reconstructPar exited with code 1",
+            "processor folders were left untouched",
+            "run again",
+        ] {
+            assert!(message.contains(needle), "{needle}: {message}");
+        }
+        for i in 0..2 {
+            for t in ["10", "20", "30"] {
+                assert!(dir.join(format!("processor{i}/{t}/U")).is_file());
+            }
+        }
+        assert!(!dir.join("10").exists(), "the partial root time is removed");
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+        let observations = obs.lock().unwrap().clone();
+        assert_eq!(observations.len(), 1, "decomposePar never started");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Exit 0 but time 30 missing at the root.
+        let dir = make("issue-79-incomplete-recovery");
+        let backend = StubBackend::new()
+            .with_simulated_decomposition(2, "constant/polyMesh")
+            .with_program_files(
+                "reconstructPar",
+                vec![
+                    ("10/U".to_string(), String::new()),
+                    ("20/U".to_string(), String::new()),
+                ],
+            );
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Failed);
+        let Some(RunFailure::StartFailed(message)) = session.failure.clone() else {
+            panic!("{:?}", session.failure);
+        };
+        assert!(message.contains("did not write time(s) 30"), "{message}");
+        assert!(dir.join("processor0/30/U").is_file());
+        assert!(!dir.join("10").exists() && !dir.join("20").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #79: collated or ranged processor folders are refused with a named error before
+    /// anything starts, and left exactly as they were.
+    #[test]
+    fn test_issue_79_collated_processor_folders_are_refused_not_deleted() {
+        for name in ["processors2", "processors4_0-1"] {
+            let dir = unique_dir("issue-79-collated");
+            touch(&dir, "0/U");
+            touch(&dir, &format!("{name}/10/U"));
+            touch(&dir, "processor0/20/U");
+            let backend = StubBackend::new().with_simulated_decomposition(2, "20");
+            let obs = backend.observations();
+            let Err(BackendError::ProcessError(message)) =
+                RunSession::start(&v2406(), &dir, Box::new(backend), 2)
+            else {
+                panic!("{name}: should be refused");
+            };
+            assert!(message.contains(name), "{message}");
+            assert!(
+                message.contains("does not handle collated decompositions"),
+                "{message}"
+            );
+            assert!(message.contains("run the case on one core"), "{message}");
+            assert!(dir.join(format!("{name}/10/U")).is_file(), "{name} kept");
+            assert!(dir.join("processor0/20/U").is_file(), "processor0 kept");
+            assert!(obs.lock().unwrap().is_empty(), "nothing started");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A case set up for a 2-core run whose solver writes time 1000 into each processor folder,
