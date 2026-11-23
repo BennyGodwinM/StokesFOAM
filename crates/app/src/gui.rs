@@ -898,7 +898,7 @@ impl StokesFoamApp {
             if let Err(previous) = self.restore_step(previous, UndoDirection::Undo) {
                 // Refused: put the stacks back exactly as they were (the current state returns
                 // to the redo stack's top and comes back off it).
-                let _ = self.undo.redo(previous);
+                let _ = self.undo.redo(*previous);
             }
         }
     }
@@ -908,14 +908,14 @@ impl StokesFoamApp {
         let current = self.current_project_state();
         if let Some(next) = self.undo.redo(current) {
             if let Err(next) = self.restore_step(next, UndoDirection::Redo) {
-                let _ = self.undo.undo(next);
+                let _ = self.undo.undo(*next);
             }
         }
     }
 
     /// Issue #57 (TOR-08-DCa18VD, TOR-04-alxx3vv's "a validated case ready to solve"): restores
     /// an undo/redo state only when the case files on disk can match it. Otherwise it changes
-    /// nothing, names the reason in the project banner, and hands `target` back.
+    /// nothing, names the reason in the project banner, and hands `target` back (boxed: it is large).
     ///
     /// - The mesh: a state that describes a mesh run whose files have since been replaced (a
     ///   later re-mesh) is refused, because undo cannot bring back an earlier mesh.
@@ -927,7 +927,7 @@ impl StokesFoamApp {
         &mut self,
         target: ProjectState,
         direction: UndoDirection,
-    ) -> Result<(), ProjectState> {
+    ) -> Result<(), Box<ProjectState>> {
         match self.reconcile_case_files(target.clone(), direction) {
             Ok(target) => {
                 // A refusal shown by an earlier step no longer holds once a step succeeds.
@@ -947,7 +947,7 @@ impl StokesFoamApp {
                 tracing::warn!("{}: refused — {}", direction.verb(), banner.problem);
                 self.undo_refusal = Some(banner.clone());
                 self.project_banner = Some(banner);
-                Err(target)
+                Err(Box::new(target))
             }
         }
     }
