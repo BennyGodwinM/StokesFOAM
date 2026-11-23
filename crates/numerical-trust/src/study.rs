@@ -440,7 +440,7 @@ pub struct StudyGeometry {
 }
 
 /// Issue #41: reads the geometry of the case in `case_dir`. It is 2D when its mesh
-/// (`constant/polyMesh/boundary`) has an `empty` patch (planar 2D) or a `wedge` patch
+/// (`constant/polyMesh/boundary`) has an `empty` patch (planar 2D) or a `wedge` patch, with faces,
 /// (axisymmetric) — one cell thick, the front and back not solved — and 3D otherwise. A 2D
 /// case's one-cell direction is the local hex axis whose cell count is 1 in every block of its
 /// `system/blockMeshDict`; a 2D case without exactly one such axis is an error naming the
@@ -458,9 +458,11 @@ pub fn study_geometry(case_dir: &Path) -> io::Result<StudyGeometry> {
     let patches = post_processing::poly_mesh::parse_boundary(&boundary_text).map_err(|_| {
         invalid("the case's constant/polyMesh/boundary file could not be read".to_string())
     })?;
+    // Only a patch that has faces makes the case 2D: an `empty` or `wedge` patch with no faces
+    // (e.g. a leftover default patch) is in a 3D mesh too (PR #119 review).
     let two_d = patches
         .iter()
-        .any(|p| p.patch_type == "empty" || p.patch_type == "wedge");
+        .any(|p| p.n_faces > 0 && (p.patch_type == "empty" || p.patch_type == "wedge"));
     if !two_d {
         return Ok(StudyGeometry {
             dimension: 3,
@@ -1955,6 +1957,34 @@ pub(crate) mod tests {
             err.to_string()
                 .contains("one direction that is one cell thick"),
             "{err}"
+        );
+        // PR #119 review: a 3D case whose mesh lists an `empty` or `wedge` patch with no faces
+        // (e.g. a leftover default patch) is still 3D — refined in every direction.
+        let zero_face = root.join("zero-face-empty");
+        write_base_case(&zero_face, 1_000);
+        write_boundary(
+            &zero_face,
+            &[
+                ("inlet", "patch"),
+                ("walls", "wall"),
+                ("defaultFaces", "empty"),
+            ],
+        );
+        let boundary = zero_face.join("constant/polyMesh/boundary");
+        let text = std::fs::read_to_string(&boundary).unwrap();
+        let at = text.find("defaultFaces").unwrap();
+        let text = format!(
+            "{}{}",
+            &text[..at],
+            text[at..].replacen("nFaces          10;", "nFaces          0;", 1)
+        );
+        std::fs::write(&boundary, text).unwrap();
+        assert_eq!(
+            study_geometry(&zero_face).unwrap(),
+            StudyGeometry {
+                dimension: 3,
+                one_cell_axis: None
+            }
         );
         // No mesh at all.
         let bare = root.join("bare");
