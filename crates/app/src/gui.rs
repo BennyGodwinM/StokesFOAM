@@ -506,6 +506,8 @@ struct StokesFoamApp {
     last_snapshot: ProjectState,
     last_fingerprint: u64,
     reduced_motion: bool,
+    /// Issue #146: whether the "first frame drawn" log line has been written.
+    first_frame_logged: bool,
     /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: the open project's directory/name (the dir doubles as
     /// where the lock file, recovery segments, and `<name>.stokesfoam.json` all live), and when
     /// autosave last ran.
@@ -631,6 +633,26 @@ fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
 
 /// TOR-01-vMMxqON (docking half): the model tree / 3D viewport / properties / log panel
 /// arrangement every later UI epic's screen composes into, via `egui_dock`.
+/// The gutter between docked panels, in points: wide enough to grab without a grab zone that
+/// reaches into the panels (issue #123).
+const DOCK_SEPARATOR_WIDTH: f32 = 5.0;
+
+/// The dock's style (issue #123). A separator's grab zone is the gutter itself and never reaches
+/// into a panel beside it. egui_dock rounds the panel edges to whole physical pixels but not the
+/// grab zone, so the zone can poke up to half a pixel into a panel; shrinking it by one physical
+/// pixel (a negative `extra_interact_width`, which egui_dock applies as `expand2`) keeps it inside
+/// the rounded gutter at every scale (the rounded edge is never more than half a physical pixel
+/// from the exact one, so the zone, trimmed by half a pixel a side, always lies inside it). The
+/// gutter is 5 points, so the zone stays about 4 points wide. The other half of "does not reach
+/// into the panels" is `set_interact_radius`: egui snaps a press within 5 points of a small
+/// click-and-drag widget (the separator) over the panel background under the pointer.
+fn dock_style(ui_style: &egui::Style, pixels_per_point: f32) -> egui_dock::Style {
+    let mut dock_style = egui_dock::Style::from_egui(ui_style);
+    dock_style.separator.width = DOCK_SEPARATOR_WIDTH;
+    dock_style.separator.extra_interact_width = -1.0 / pixels_per_point;
+    dock_style
+}
+
 fn default_dock_layout() -> DockState<String> {
     let mut state = DockState::new(vec!["3D Viewport".to_string()]);
     let surface = state.main_surface_mut();
@@ -687,13 +709,14 @@ impl StokesFoamApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         instance_guard: single_instance::InstanceGuard,
+        state_file: Option<StateFile>,
     ) -> Self {
         let mode = Mode::follow_system();
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
         Self::from_state_file(
-            StateFile::in_app_data(),
+            state_file,
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
@@ -794,6 +817,7 @@ impl StokesFoamApp {
             last_snapshot,
             last_fingerprint: 0,
             reduced_motion,
+            first_frame_logged: false,
             open_project_dir: None,
             open_project_name: None,
             pending_recovery: None,
@@ -1925,7 +1949,12 @@ impl StokesFoamApp {
                     if active_tab == 0 {
                         let mut dock_state =
                             std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
+                        // Issue #123: the separator's grab zone stays inside its gutter (see
+                        // `dock_style`), so a press at a panel's edge goes to the panel.
+                        let dock_style =
+                            dock_style(ui.style().as_ref(), ui.ctx().pixels_per_point());
                         DockArea::new(&mut dock_state)
+                            .style(dock_style)
                             .show_inside(ui, &mut GeometryDockViewer { app });
                         app.dock_state = dock_state;
                         return;
@@ -2185,6 +2214,82 @@ fn visuals_are_ours(ctx: &egui::Context, mode: Mode) -> bool {
         && visuals.error_fg_color == theme::color32(mode.tokens().error)
 }
 
+/// Issue #123: egui lets a press within `interact_radius` (5 points) of a small click-and-drag
+/// widget go to that widget instead of the big drag background under the pointer. For the dock
+/// separator that means a press up to 5 points inside a panel grabs the gutter beside it (and
+/// starts no box selection or panel drag). The radius is therefore 0 only where it does harm: a
+/// press inside a dock panel's body within `GUTTER_REACH` of a gutter. Everywhere else egui's
+/// default stays, so small controls (checkboxes, sliders, tab close buttons) keep their snap.
+const GUTTER_REACH: f32 = 5.0;
+
+/// Whether `pos` is inside a panel's body (not its tab bar) and within `GUTTER_REACH` of a gutter,
+/// by the rectangles egui_dock laid out last frame.
+fn inside_a_panel_beside_a_gutter(dock: &DockState<String>, pos: egui::Pos2) -> bool {
+    use egui_dock::Node;
+    let mut in_a_body = false;
+    let mut beside_a_gutter = false;
+    for node in dock.main_surface().iter() {
+        match node {
+            Node::Leaf { viewport, .. } => in_a_body |= viewport.contains(pos),
+            Node::Horizontal { rect, fraction } => {
+                let x = rect.min.x + rect.width() * fraction;
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(x - DOCK_SEPARATOR_WIDTH / 2.0, rect.min.y),
+                    egui::pos2(x + DOCK_SEPARATOR_WIDTH / 2.0, rect.max.y),
+                );
+                beside_a_gutter |= band.distance_to_pos(pos) <= GUTTER_REACH;
+            }
+            Node::Vertical { rect, fraction } => {
+                let y = rect.min.y + rect.height() * fraction;
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x, y - DOCK_SEPARATOR_WIDTH / 2.0),
+                    egui::pos2(rect.max.x, y + DOCK_SEPARATOR_WIDTH / 2.0),
+                );
+                beside_a_gutter |= band.distance_to_pos(pos) <= GUTTER_REACH;
+            }
+            Node::Empty => {}
+        }
+    }
+    in_a_body && beside_a_gutter
+}
+
+/// Sets egui's snap radius for this frame's hit test (it reads the style as the frame begins, so
+/// this runs from `raw_input_hook`): 0 inside a panel beside a gutter, egui's default elsewhere.
+/// The position is the press origin while a button is down, else the pointer's latest position.
+fn set_interact_radius(
+    ctx: &egui::Context,
+    dock: &DockState<String>,
+    on_dock_tab: bool,
+    raw: &egui::RawInput,
+) {
+    let pointer = raw
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(*pos),
+            _ => None,
+        })
+        .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    let position = ctx
+        .input(|i| {
+            i.pointer
+                .any_down()
+                .then(|| i.pointer.press_origin())
+                .flatten()
+        })
+        .or(pointer);
+    let wanted = if on_dock_tab && position.is_some_and(|p| inside_a_panel_beside_a_gutter(dock, p))
+    {
+        0.0
+    } else {
+        egui::Style::default().interaction.interact_radius
+    };
+    if ctx.style().interaction.interact_radius != wanted {
+        ctx.style_mut(|style| style.interaction.interact_radius = wanted);
+    }
+}
+
 fn apply_reduced_motion(ctx: &egui::Context, reduced_motion: bool) {
     if reduced_motion {
         ctx.style_mut(|style| style.animation_time = 0.0);
@@ -2227,7 +2332,8 @@ extern "system" {
 impl eframe::App for StokesFoamApp {
     /// Keyboard & focus: while a modal dialog is open, Tab is handled by the dialog itself so
     /// focus can never leave it.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        set_interact_radius(ctx, &self.dock_state, self.active_tab == 0, raw_input);
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
@@ -2257,6 +2363,12 @@ impl eframe::App for StokesFoamApp {
         self.note_system_theme(frame.info().system_theme);
         let wgpu_render_state = frame.wgpu_render_state().cloned();
         self.ui_frame(ctx, wgpu_render_state.as_ref());
+        // Issue #146: the first completed frame says so, with the window's state, so a system
+        // check can tell a process that is drawing from one that is not.
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            tracing::info!("{FIRST_FRAME_DRAWN} ({})", window_note(ctx));
+        }
     }
 }
 
@@ -3037,28 +3149,58 @@ const UNRESPONSIVE_INSTANCE_MESSAGE: (&str, &str) = (
     "Close StokesFOAM (end it in Task Manager if no window is open), then start it again.",
 );
 
-pub fn run() {
+/// Issue #146: the log line written after the first frame the window draws; the system check
+/// requires it, so a process that is up but not drawing cannot pass for one that is.
+pub const FIRST_FRAME_DRAWN: &str = "first frame drawn";
+
+/// Issue #146: what the window looks like to the system as a frame is drawn: whether it is
+/// minimized and how big it is. A prompt "painted" into a minimized or zero-size window is not
+/// visible, so the system check reads this off the log line too.
+pub fn window_note(ctx: &egui::Context) -> String {
+    ctx.input(|i| {
+        let viewport = i.viewport();
+        let size = viewport.inner_rect.map_or_else(
+            || "unknown size".to_string(),
+            |r| format!("{}x{}", r.width(), r.height()),
+        );
+        format!("window minimized: {:?}, {size}", viewport.minimized)
+    })
+}
+
+/// Launches the GUI. Issue #146: `app_data` (the `--app-data` flag, listed in `--help` under
+/// "Advanced/testing") puts the saved state in that folder and the single-instance lock under a
+/// name of its own (one per folder, however the folder is spelled); `None` is a normal launch.
+pub fn run(app_data: Option<std::path::PathBuf>) {
+    let lock_name = match &app_data {
+        Some(dir) => single_instance::lock_name_for(dir).unwrap_or_else(|message| {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }),
+        None => single_instance::DEFAULT_LOCK_NAME.to_string(),
+    };
+    let state_file = match &app_data {
+        Some(dir) => Some(StateFile::at(dir.join(crate::state_file::STATE_FILE_NAME))),
+        None => StateFile::in_app_data(),
+    };
     // TOR-01-mT5p854: acquire the single-instance lock before anything else. A second launch
     // signals the first instance and exits here — it never creates a window. Issue #53: a lock
     // still held by an instance that was just killed is waited out, not taken as a running one.
-    let mut instance_guard = match single_instance::acquire_or_focus(
-        single_instance::DEFAULT_LOCK_NAME,
-        single_instance::FOCUS_WAIT,
-    ) {
-        single_instance::Launch::First(guard) => guard,
-        single_instance::Launch::Focused => return,
-        single_instance::Launch::Unresponsive => {
-            let (problem, next) = UNRESPONSIVE_INSTANCE_MESSAGE;
-            tracing::error!("{problem} {next}");
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("StokesFOAM")
-                .set_description(format!("{problem}\n\n{next}"))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
-            std::process::exit(1);
-        }
-    };
+    let mut instance_guard =
+        match single_instance::acquire_or_focus(&lock_name, single_instance::FOCUS_WAIT) {
+            single_instance::Launch::First(guard) => guard,
+            single_instance::Launch::Focused => return,
+            single_instance::Launch::Unresponsive => {
+                let (problem, next) = UNRESPONSIVE_INSTANCE_MESSAGE;
+                tracing::error!("{problem} {next}");
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("StokesFOAM")
+                    .set_description(format!("{problem}\n\n{next}"))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                std::process::exit(1);
+            }
+        };
 
     let _ = eframe::run_native(
         APP_ID,
@@ -3070,7 +3212,7 @@ pub fn run() {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 egui_ctx.request_repaint();
             });
-            Ok(Box::new(StokesFoamApp::new(cc, instance_guard)))
+            Ok(Box::new(StokesFoamApp::new(cc, instance_guard, state_file)))
         }),
     );
 }

@@ -103,14 +103,43 @@ fn test_issue_118_e6505f1_project_loads_with_every_field_intact() {
     let outcome = m.last_outcome.as_ref().expect("the mesh run");
     assert_eq!(outcome.stage_failed, None);
     assert_eq!(outcome.failure_cause, None);
-    assert_eq!(outcome.log_text, "=== blockMesh ===\nok\n");
+    assert!(
+        outcome
+            .log_text
+            .starts_with("=== blockMesh ===\n=== decomposePar ===\n=== snappyHexMesh ===\n"),
+        "the real stub run's log"
+    );
+    assert!(outcome.log_text.contains("=== checkMesh ===\n"));
     assert!(!outcome.cancelled);
     assert!(outcome.layer_coverage.is_empty());
-    assert_eq!(outcome.checks.len(), 1);
-    assert_eq!(outcome.checks[0].name, "Skewness");
-    assert_eq!(outcome.checks[0].value, 2.0);
-    assert_eq!(outcome.checks[0].limit, "max 4");
-    assert!(outcome.checks[0].passed);
+    // The five checks the run parsed from checkMesh, with every per-check field.
+    let checks: Vec<_> = outcome
+        .checks
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.value,
+                c.value_text.as_str(),
+                c.limit.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            ("Non-orthogonality", 0.0, "0", "max 70"),
+            ("Skewness", 1.2e-16, "1.2e-16", "max 4"),
+            ("Aspect ratio", 1.0, "1", "max 1000"),
+            ("Min volume", 1.0, "1", "> 0"),
+            ("Volume ratio", 1.0, "1", "min 0.01"),
+        ]
+    );
+    for check in &outcome.checks {
+        assert!(check.passed, "{}", check.name);
+        assert!(check.failed_cells.is_empty(), "{}", check.name);
+        assert_eq!(check.failed_cells_problem, None, "{}", check.name);
+    }
     assert!(!m.override_recorded);
     // The file predates the resolution fields: only the old single level pair is there.
     assert_eq!(m.mesh_settings.legacy_levels(), Some((2, 4)));
@@ -136,6 +165,13 @@ fn test_issue_118_e6505f1_project_loads_with_every_field_intact() {
     assert_eq!(c.wizard.turbulence_intensity_text, "1");
     assert_eq!(c.wizard.turbulence_length_scale_text, "0.07");
     assert_eq!(c.wizard.kinematic_viscosity_text, "1.5e-5");
+    assert_eq!(
+        c.wizard.schemes.turbulence_model,
+        case_writer::wizard_state::TurbulenceModel::KEpsilon
+    );
+    assert_eq!(c.wizard.schemes.div_scheme, "Gauss upwind");
+    assert_eq!(c.wizard.schemes.grad_scheme, "Gauss linear");
+    assert_eq!(c.wizard.schemes.laplacian_scheme, "Gauss linear corrected");
     assert_eq!(c.step_index, 2);
     assert!(!c.solved);
     assert_eq!(c.chord_m, Some(1.0));
@@ -160,13 +196,26 @@ fn test_issue_118_e6505f1_project_loads_with_every_field_intact() {
     );
 }
 
-/// The same file with a failed mesh run: the failed stage and its cause (enum variants with
-/// data) load as written.
+/// The same project after a real stub-backend run whose snappyHexMesh exited with an error: the
+/// failed stage and its cause load as written.
 #[test]
 fn test_issue_118_e6505f1_failed_mesh_run_keeps_its_stage_and_cause() {
     let state = load_project("e6505f1", "Failed Mesh");
     let outcome = state.mesh.last_outcome.as_ref().expect("the mesh run");
     assert_eq!(outcome.stage_failed, Some(MeshStage::SnappyHexMesh));
+    assert_eq!(outcome.failure_cause, Some(FailureCause::ExitedWithError));
+    assert!(outcome.log_text.ends_with("on 1 processes\n"));
+    assert!(outcome.checks.is_empty());
+    assert!(!outcome.cancelled);
+    let _ = open(&state);
+}
+
+/// A real run on a distribution that could not be reached: the failure cause with data.
+#[test]
+fn test_issue_118_e6505f1_unreachable_distribution_keeps_its_cause_data() {
+    let state = load_project("e6505f1", "Unreachable Mesh");
+    let outcome = state.mesh.last_outcome.as_ref().expect("the mesh run");
+    assert_eq!(outcome.stage_failed, Some(MeshStage::BlockMesh));
     assert_eq!(
         outcome.failure_cause,
         Some(FailureCause::DistributionUnreachable {
@@ -195,16 +244,35 @@ fn test_issue_118_e6505f1_run_and_change_history_load_intact() {
     assert_eq!(r[2].status, RunStatusRecord::Stopped);
     assert_eq!(r[2].log_path, None);
     assert_eq!(r[0].started_at, "2026-11-17T09:14:00Z");
+    for record in r {
+        assert_eq!(record.case_dir, None, "defaulted");
+        assert_eq!(record.final_iteration, None, "defaulted");
+    }
 
     let log = change_history::ChangeLog::load(&dir, "Wing Study").expect("the change history");
     assert_eq!(log.len(), 2);
-    assert_eq!(log.entries()[0].kind, "mesh_quality_override");
-    assert_eq!(
-        log.entries()[0].description,
-        "Accepted skewness 2 over limit"
-    );
-    assert_eq!(log.entries()[1].kind, "case_setup");
-    assert_eq!(log.entries()[1].timestamp, "2026-11-17T09:00:00Z");
+    // Every entry, every field (the optional ones were unset when written).
+    for (entry, kind, description) in [
+        (
+            &log.entries()[0],
+            "mesh_quality_override",
+            "Accepted skewness 2 over limit",
+        ),
+        (&log.entries()[1], "case_setup", "Solver family set"),
+    ] {
+        assert_eq!(entry.timestamp, "2026-11-17T09:00:00Z");
+        assert_eq!(entry.kind, kind);
+        assert_eq!(entry.description, description);
+        assert_eq!(entry.justification, None);
+        assert_eq!(entry.field, None);
+        assert_eq!(entry.old_value, None);
+        assert_eq!(entry.new_value, None);
+        assert_eq!(entry.patch_created, None);
+        assert_eq!(entry.patch_referenced, None);
+        assert_eq!(entry.suppresses, None);
+        assert_eq!(entry.resolves, None);
+        assert_eq!(entry.restores, None);
+    }
 }
 
 /// Every variant of every persisted enum the golden files were written with still deserializes
@@ -283,6 +351,12 @@ fn test_issue_118_7c0afdb_first_format_project_loads_with_every_field_intact() {
     assert_eq!(outcome.checks[0].limit, "4");
     assert_eq!(outcome.checks[0].value_text, "", "defaulted");
     assert!(outcome.checks[0].passed);
+    assert!(outcome.checks[0].failed_cells.is_empty(), "defaulted");
+    assert_eq!(outcome.checks[0].failed_cells_problem, None, "defaulted");
+    assert_eq!(outcome.checks[0].advisory, None, "defaulted");
+    assert!(!outcome.checks[0].overridable_blocked, "defaulted");
+    assert_eq!(outcome.checks[0].problem, None, "defaulted");
+    assert_eq!(outcome.snappy_processes, None, "defaulted");
     assert!(!state.mesh.override_recorded);
     assert_eq!(state.mesh.num_cores, None);
     assert_eq!(state.case_setup.wizard.solver_family, None);

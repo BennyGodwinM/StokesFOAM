@@ -684,3 +684,84 @@ fn test_missing_wsl_is_named_not_reported_as_no_installation() {
     nothing_started(&folder);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+fn app_data_scratch(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "stokesfoam-app-data-{label}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Issue #146: `--app-data` is documented in `--help` under "Advanced/testing", not hidden.
+#[test]
+fn test_issue_146_help_documents_app_data_under_advanced_testing() {
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Advanced/testing:"))
+        .stdout(predicate::str::contains("--app-data <DIR>"));
+}
+
+/// Issue #146: a `--app-data` that is a file is an invalid invocation (exit 2) that names the
+/// folder and the fix, never the whole path.
+#[test]
+fn test_issue_146_app_data_that_is_a_file_exits_2() {
+    let dir = app_data_scratch("file");
+    let file = dir.join("not-a-folder.txt");
+    std::fs::write(&file, "x").unwrap();
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .arg("--app-data")
+        .arg(&file)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "Error: --app-data 'not-a-folder.txt' is a file, not a folder. Give --app-data a folder",
+        ))
+        .stderr(predicate::str::contains(dir.to_str().unwrap()).not());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #146: a `--app-data` folder that cannot be created (here under a file) exits 2 with the
+/// problem and the fix.
+#[test]
+fn test_issue_146_app_data_that_cannot_be_created_exits_2() {
+    let dir = app_data_scratch("uncreatable");
+    let file = dir.join("blocker");
+    std::fs::write(&file, "x").unwrap();
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .arg("--app-data")
+        .arg(file.join("sub"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "Error: --app-data folder 'sub' could not be created",
+        ))
+        .stderr(predicate::str::contains(
+            "Give --app-data a folder you can write to.",
+        ))
+        .stderr(predicate::str::contains(dir.to_str().unwrap()).not());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #146: `--app-data` is for the GUI; with `--headless` it is an invalid invocation.
+#[test]
+fn test_issue_146_app_data_with_headless_exits_2() {
+    let dir = app_data_scratch("headless");
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .arg("--headless")
+        .arg("sweep.toml")
+        .arg("--app-data")
+        .arg(&dir)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--app-data"));
+    let _ = std::fs::remove_dir_all(dir);
+}

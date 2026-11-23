@@ -1341,6 +1341,24 @@ and an explicit monitoring-off empty state.
 moment about another point is different data, so the centre is shown on screen (TOR-05-V23A6L9, TOR-05-iCIHWPF,
 TOR-05-38fDxPS, TOR-05-OmeMQqU).
 
+## 111. Refinement Shells Merge With the Automatic Near-Surface Block as a Union; the Block Stays Visible
+
+snappyHexMesh takes one `refinementRegions … mode distance` entry per geometry, and StokesFOAM already
+writes one: the automatic near-surface block (`case_writer::near_surface_refinement`, Epic wrFr73e), added so
+the surface levels are reached. User shells (Epic hjPfSiw, issue #76) go into the same entry, so
+`refinement_shells::merged_levels` writes at every distance the **higher** of the two levels, then drops entries
+that repeat the level of the one before (the wing box at 100 mm / ratio 5 / 3 writes `(0.015625 5) (0.1 4)
+(0.5 3) (2.5 2)`). A shell can therefore only ever refine more than the automatic block, never less, so the
+surface levels are still reached. The block stays on S-02 as a separate read-only row, so the user sees what is
+added beyond their shells. Shells are per surface (the geometry), off by default (`MeshSettings::shells` is `None`,
+which a project saved before the epic also loads as), at most 5, and shell `k` is at `d0·r^(k−1)` and level
+`Max level − k`, where Max level is the lowest Max level of any surface region (the geometry-wide `level`).
+Before any file is written, `estimate_cells` (the domain at the base size plus each distance band, from the
+geometry's bounding box grown by the band distance and clipped to the domain) is checked against
+`MAX_GLOBAL_CELLS`; the bounding box overstates a thin body's near bands, so the estimate errs high and the
+message says "about". "Chord" is the geometry's X extent, the definition the domain box uses; the shells, like
+the domain, assume +X is the chord axis.
+
 ## Known Issues and Deferred Work
 
 - **Repair assumes planar or convex holes:** fan triangulation does not orient the new triangles'

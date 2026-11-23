@@ -10910,6 +10910,359 @@ fn test_issue_124_an_undrawn_layout_loads_and_an_out_of_range_active_tab_does_no
     );
 }
 
+/// A dock app on the Geometry tab with a cube imported (so the preview, the box-select
+/// surface, is painted), settled for a few frames.
+fn dock_app(label: &str) -> (PathBuf, StokesFoamApp, egui::Context) {
+    let dir = unique_dir(label);
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Edge Study", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    for _ in 0..4 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    (dir, app, ctx)
+}
+
+/// The rectangle a dock panel was laid out in.
+fn dock_panel(app: &StokesFoamApp, panel: &str) -> egui::Rect {
+    let (surface, node, _) = app.dock_state.find_tab(&panel.to_string()).unwrap();
+    app.dock_state[surface][node].rect().expect("laid out")
+}
+
+/// Every split fraction of the dock, in tree order.
+fn dock_fractions(app: &StokesFoamApp) -> Vec<f32> {
+    use egui_dock::Node;
+    app.dock_state
+        .main_surface()
+        .iter()
+        .filter_map(|n| match n {
+            Node::Horizontal { fraction, .. } | Node::Vertical { fraction, .. } => Some(*fraction),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Sets the dock's split fractions (tree order) and lays out again.
+fn set_dock_fractions(app: &mut StokesFoamApp, ctx: &egui::Context, values: &[f32]) {
+    use egui_dock::Node;
+    let mut values = values.iter();
+    for node in app.dock_state.main_surface_mut().iter_mut() {
+        if let Node::Horizontal { fraction, .. } | Node::Vertical { fraction, .. } = node {
+            *fraction = *values.next().expect("a value for every split");
+        }
+    }
+    for _ in 0..3 {
+        frame(ctx, app, vec![]);
+    }
+}
+
+/// The three gutters of the Geometry dock as `(name, centre, along-x)`: Model Tree | Viewport,
+/// Viewport | Properties, and Viewport / Log.
+fn dock_gutters(app: &StokesFoamApp) -> Vec<(&'static str, egui::Pos2, bool)> {
+    let tree = dock_panel(app, "Model Tree");
+    let viewport = dock_panel(app, "3D Viewport");
+    let properties = dock_panel(app, "Properties");
+    let log = dock_panel(app, "Log");
+    vec![
+        (
+            "Model Tree | Viewport",
+            egui::pos2((tree.max.x + viewport.min.x) / 2.0, viewport.center().y),
+            true,
+        ),
+        (
+            "Viewport | Properties",
+            egui::pos2(
+                (viewport.max.x + properties.min.x) / 2.0,
+                viewport.center().y,
+            ),
+            true,
+        ),
+        (
+            "Viewport / Log",
+            egui::pos2(viewport.center().x, (viewport.max.y + log.min.y) / 2.0),
+            false,
+        ),
+    ]
+}
+
+/// Presses at `from`, drags to `to` in steps, releases there, and lets the layout settle.
+fn drag(ctx: &egui::Context, app: &mut StokesFoamApp, from: egui::Pos2, to: egui::Pos2) {
+    frame(ctx, app, vec![egui::Event::PointerMoved(from)]);
+    frame(ctx, app, vec![pointer(from, true)]);
+    for step in 1..=4 {
+        let at = from + (to - from) * (step as f32 / 4.0);
+        frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+    }
+    frame(ctx, app, vec![pointer(to, false)]);
+    for _ in 0..2 {
+        frame(ctx, app, vec![]);
+    }
+}
+
+/// Issue #123: a selection box dragged from the edge of the box-select surface (the top-down
+/// preview) into each dock gutter selects faces and does not resize the panels. Each drag starts
+/// 0.25 pt inside the preview's own edge and ends in the gutter, so the box covers the mesh.
+/// (The preview sits a tab-body margin inside its panel, so its edge is never within a
+/// separator's reach; `test_issue_123_the_grab_zone_stays_inside_the_gutter` covers presses at
+/// the panels' own edges.)
+#[test]
+fn test_issue_123_box_select_into_a_dock_gutter_selects_and_does_not_resize_the_panels() {
+    let (dir, mut app, ctx) = dock_app("issue123-select");
+    let preview = app.geometry.preview_rect.expect("the preview was painted");
+    let before = dock_fractions(&app);
+    let gutters = dock_gutters(&app);
+    let drags = [
+        // Model Tree | Viewport: from the preview's top-right corner into the gutter on its left.
+        (
+            egui::pos2(preview.max.x - 0.25, preview.min.y + 0.25),
+            egui::pos2(gutters[0].1.x, preview.max.y - 0.25),
+        ),
+        // Viewport | Properties: from the top-left corner into the gutter on its right.
+        (
+            egui::pos2(preview.min.x + 0.25, preview.min.y + 0.25),
+            egui::pos2(gutters[1].1.x, preview.max.y - 0.25),
+        ),
+        // Viewport / Log: from the top-left corner down into the gutter below.
+        (
+            egui::pos2(preview.min.x + 0.25, preview.min.y + 0.25),
+            egui::pos2(preview.max.x - 0.25, gutters[2].1.y),
+        ),
+    ];
+    for ((name, _, _), (from, to)) in gutters.iter().zip(drags) {
+        app.geometry.selected_faces.clear();
+        drag(&ctx, &mut app, from, to);
+        assert!(
+            !app.geometry.selected_faces.is_empty(),
+            "the box dragged from {from:?} into the {name} gutter selected faces"
+        );
+        assert_eq!(
+            dock_fractions(&app),
+            before,
+            "the box dragged into the {name} gutter left the panels where they were"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #123: a separator's grab zone stays inside its gutter. A press 0.25 pt inside the panel
+/// on either side of every gutter goes to that panel, not the separator, at split positions whose
+/// pixel rounding differs (egui_dock rounds the panel edges but not the grab zone).
+#[test]
+fn test_issue_123_the_grab_zone_stays_inside_the_gutter() {
+    let (dir, mut app, ctx) = dock_app("issue123-zone");
+    for (ppp, inset) in [1.0_f32, 1.25, 1.5, 1.75, 2.0]
+        .into_iter()
+        .flat_map(|p| [0.25_f32, 3.0].map(move |i| (p, i)))
+    {
+        ctx.set_pixels_per_point(ppp);
+        for (i, fractions) in [
+            [0.7123_f32, 0.2371, 0.7219],
+            [0.7311, 0.2402, 0.7013],
+            [0.6999, 0.2519, 0.7342],
+            [0.7455, 0.2287, 0.7101],
+            [0.7208, 0.2633, 0.6927],
+        ]
+        .iter()
+        .enumerate()
+        {
+            set_dock_fractions(&mut app, &ctx, fractions);
+            let before = dock_fractions(&app);
+            let tree = dock_panel(&app, "Model Tree");
+            let viewport = dock_panel(&app, "3D Viewport");
+            let properties = dock_panel(&app, "Properties");
+            let starts = [
+                (
+                    "Model Tree, right edge",
+                    egui::pos2(tree.max.x - inset, tree.center().y),
+                    egui::vec2(-60.0, 0.0),
+                ),
+                (
+                    "Viewport, left edge",
+                    egui::pos2(viewport.min.x + inset, viewport.center().y),
+                    egui::vec2(60.0, 0.0),
+                ),
+                (
+                    "Viewport, right edge",
+                    egui::pos2(viewport.max.x - inset, viewport.center().y),
+                    egui::vec2(-60.0, 0.0),
+                ),
+                (
+                    "Properties, left edge",
+                    egui::pos2(properties.min.x + inset, properties.center().y),
+                    egui::vec2(60.0, 0.0),
+                ),
+                (
+                    "Viewport, bottom edge",
+                    egui::pos2(viewport.center().x, viewport.max.y - 0.25),
+                    egui::vec2(0.0, -60.0),
+                ),
+            ];
+            for (name, from, inward) in starts {
+                drag(&ctx, &mut app, from, from + inward);
+                assert_eq!(
+                dock_fractions(&app),
+                before,
+                "at {ppp} pixels per point, a press {inset} pt inside, split set {i}: a drag from the {name} ({from:?}) resized the panels"
+            );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #123: every gutter is still grabbed where it is drawn. A deliberate drag from the
+/// middle of each one resizes the panels beside it.
+#[test]
+fn test_issue_123_every_gutter_still_resizes_the_panels() {
+    let (dir, mut app, ctx) = dock_app("issue123-resize");
+    let gutters = dock_gutters(&app);
+    // The panel that grows when its gutter moves in the given direction.
+    let cases = [
+        ("Model Tree", egui::vec2(30.0, 0.0)),
+        ("Properties", egui::vec2(-30.0, 0.0)),
+        ("Log", egui::vec2(0.0, -30.0)),
+    ];
+    for ((name, centre, along_x), (panel, by)) in gutters.iter().zip(cases) {
+        let before = dock_panel(&app, panel);
+        drag(&ctx, &mut app, *centre, *centre + by);
+        let after = dock_panel(&app, panel);
+        let grew = if *along_x {
+            after.width() - before.width()
+        } else {
+            after.height() - before.height()
+        };
+        assert!(
+            grew > 20.0,
+            "dragging the {name} gutter by {by:?} resized {panel} by {grew}"
+        );
+        // Put the layout back for the next gutter.
+        drag(&ctx, &mut app, *centre + by, *centre);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #123: a gutter still resizes from the keyboard. With the gutter focused, Shift or Ctrl
+/// with the arrow keys moves it (UX Baseline: operable by keyboard alone). The gutter's widget is
+/// found by pressing on it (`Context::dragged_id`) and focused through `Memory::request_focus`;
+/// egui_dock 0.13's separators are not in the Tab order (checked: 24 stops, none a gutter), which
+/// this change does not touch.
+#[test]
+fn test_issue_123_a_focused_gutter_resizes_with_ctrl_or_shift_and_the_arrow_keys() {
+    let (dir, mut app, ctx) = dock_app("issue123-keys");
+    let step = |app: &mut StokesFoamApp,
+                ctx: &egui::Context,
+                modifiers: egui::Modifiers,
+                events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(app, ctx, &mut input);
+        let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
+    };
+    // Find the Model Tree | Viewport gutter widget by dragging it a few points.
+    let (_, centre, _) = dock_gutters(&app)[0];
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(centre)]);
+    frame(&ctx, &mut app, vec![pointer(centre, true)]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(centre + egui::vec2(12.0, 0.0))],
+    );
+    let gutter = ctx.dragged_id().expect("the gutter is being dragged");
+    frame(
+        &ctx,
+        &mut app,
+        vec![pointer(centre + egui::vec2(12.0, 0.0), false)],
+    );
+    // On Windows egui-winit reports Ctrl as both `ctrl` and `command`.
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+    for modifiers in [egui::Modifiers::SHIFT, ctrl] {
+        ctx.memory_mut(|m| m.request_focus(gutter));
+        // The modifier is held for a frame before the key, as a person's hand does.
+        step(&mut app, &ctx, modifiers, vec![]);
+        step(&mut app, &ctx, modifiers, vec![]);
+        let before = dock_panel(&app, "Model Tree").width();
+        step(
+            &mut app,
+            &ctx,
+            modifiers,
+            vec![key(egui::Key::ArrowRight, modifiers)],
+        );
+        step(&mut app, &ctx, modifiers, vec![]);
+        step(&mut app, &ctx, modifiers, vec![]);
+        let after_right = dock_panel(&app, "Model Tree").width();
+        assert!(
+            after_right - before > 10.0,
+            "{modifiers:?}+ArrowRight on the focused gutter grew the Model Tree by {}",
+            after_right - before
+        );
+        step(
+            &mut app,
+            &ctx,
+            modifiers,
+            vec![key(egui::Key::ArrowLeft, modifiers)],
+        );
+        step(&mut app, &ctx, modifiers, vec![]);
+        step(&mut app, &ctx, modifiers, vec![]);
+        let back = dock_panel(&app, "Model Tree").width();
+        assert!(
+            (back - before).abs() < 1.5,
+            "{modifiers:?}+ArrowLeft undid the move ({before} -> {back})"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #123 / UX Baseline "Layout floor": with the wider gutters, the Geometry dock at the
+/// 1024 x 768 minimum window still holds its four panels inside the window, apart by their
+/// gutters, with no text cut at a side or shortened.
+#[test]
+fn test_issue_123_the_dock_fits_the_minimum_window() {
+    let (dir, mut app, ctx) = dock_app("issue123-floor");
+    frame_at(&ctx, &mut app, MIN_CLIENT, vec![]);
+    let output = frame_at(&ctx, &mut app, MIN_CLIENT, vec![]);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, MIN_CLIENT);
+    let panels: Vec<(&str, egui::Rect)> = ["Model Tree", "3D Viewport", "Properties", "Log"]
+        .iter()
+        .map(|p| (*p, dock_panel(&app, p)))
+        .collect();
+    for (name, rect) in &panels {
+        assert!(
+            window.contains_rect(*rect),
+            "{name} {rect:?} is inside the window"
+        );
+        assert!(
+            rect.width() > 60.0 && rect.height() > 40.0,
+            "{name} {rect:?} is usable"
+        );
+    }
+    let (tree, viewport, properties, log) = (panels[0].1, panels[1].1, panels[2].1, panels[3].1);
+    let gutter = DOCK_SEPARATOR_WIDTH - 0.5;
+    assert!(tree.max.x + gutter <= viewport.min.x, "tree | viewport");
+    assert!(
+        viewport.max.x + gutter <= properties.min.x,
+        "viewport | properties"
+    );
+    assert!(viewport.max.y + gutter <= log.min.y, "viewport / log");
+    let cut: Vec<_> = clipped_texts(&output)
+        .into_iter()
+        .filter(|(kind, _)| *kind != Clip::Vertical)
+        .collect();
+    assert!(cut.is_empty(), "text cut at the minimum window: {cut:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #151 review: the banner for a Run History log that cannot be opened names the log by
 /// its path relative to the case (not a made-up "run folder"), and carries no absolute path.
 #[test]
@@ -10959,7 +11312,7 @@ fn test_issue_151_mesh_log_message_names_the_file_that_was_written() {
 #[test]
 fn test_issue_118_state_file_from_before_the_dock_layout_still_loads() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/golden/e80eb5f-parent/stokesfoam-state.json");
+        .join("tests/golden/e80eb5f-parent/app-state.json");
     let bytes = std::fs::read(path).unwrap();
     let state: PersistedState = serde_json::from_slice(&bytes)
         .unwrap_or_else(|e| panic!("the old app state file no longer loads: {e}"));
@@ -10980,5 +11333,110 @@ fn test_issue_118_state_file_from_before_the_dock_layout_still_loads() {
     assert_eq!(
         layout_to_json(&restored_layout(state.layout.as_ref())),
         None
+    );
+}
+
+/// Issue #118: the oldest app state file that can be built from history — 89ca4b3 (2026-11-22),
+/// when the crash-safe `app-state.json` replaced eframe's storage — holds only the window, the
+/// active tab and the last project. Every field added since (`openfoam`, `layout`, `general`,
+/// and any later one such as the unrecorded-history marker) must default when it is missing, so a
+/// state file written by any earlier version still opens.
+#[test]
+fn test_issue_118_oldest_app_state_file_still_loads_and_later_fields_default() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/89ca4b3/app-state.json");
+    let bytes = std::fs::read(path).unwrap();
+    let state: PersistedState = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("the oldest app state file no longer loads: {e}"));
+    let window = state.window.expect("the window placement");
+    assert_eq!(window.normal, [100, 80, 1380, 860]);
+    assert!(window.maximized);
+    assert_eq!(
+        window.dpi, 0,
+        "defaulted: saved before the DPI was recorded"
+    );
+    assert_eq!(state.active_tab, 1);
+    assert_eq!(
+        state.last_project_dir,
+        Some(std::path::PathBuf::from("C:/projects/wing"))
+    );
+    assert_eq!(state.last_project_name.as_deref(), Some("Wing Study"));
+    // Everything added after 89ca4b3 is at its default.
+    let expected = PersistedState {
+        window: state.window,
+        active_tab: 1,
+        last_project_dir: state.last_project_dir.clone(),
+        last_project_name: state.last_project_name.clone(),
+        ..PersistedState::default()
+    };
+    assert_eq!(state, expected);
+    // And it round-trips through today's writer and reader.
+    let rewritten = serde_json::to_vec_pretty(&state).unwrap();
+    let reread: PersistedState = serde_json::from_slice(&rewritten).unwrap();
+    assert_eq!(reread, state);
+}
+
+/// Issue #123 (review): the snap radius is scoped, not global. A control that is not beside a
+/// dock gutter keeps egui's 5 pt snap: a press 3 pt below a dock tab's close button (in the panel
+/// body, far from any gutter) still closes the tab, and a press 3 pt above a checkbox still
+/// toggles it. A global radius of 0 would fail both.
+#[test]
+fn test_issue_123_controls_away_from_a_gutter_keep_their_snap() {
+    // The Model Tree tab's close button sits at the right end of its tab; 3 pt under the tab bar.
+    let (dir, mut app, ctx) = dock_app("issue123-snap-close");
+    let tree = dock_panel(&app, "Model Tree");
+    let near_close = egui::pos2(tree.min.x + 92.0, tree.min.y + 24.0 + 3.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(near_close)]);
+    frame(&ctx, &mut app, vec![pointer(near_close, true)]);
+    frame(&ctx, &mut app, vec![pointer(near_close, false)]);
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        app.dock_state.find_tab(&"Model Tree".to_string()).is_none(),
+        "a press 3 pt off the close button, away from every gutter, closed the tab"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    // S-04's "Stop on monitored quantity" checkbox.
+    let (dir, _name, _case, mut app, ctx) = s04_app("issue123-snap-checkbox");
+    frame(&ctx, &mut app, vec![]);
+    let output = frame(&ctx, &mut app, vec![]);
+    let label = rect_of(&output, "Stop on monitored quantity");
+    let before = app.run_monitoring.convergence_enabled;
+    let above = egui::pos2(label.center().x, label.min.y - 3.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(above)]);
+    frame(&ctx, &mut app, vec![pointer(above, true)]);
+    frame(&ctx, &mut app, vec![pointer(above, false)]);
+    assert_ne!(
+        app.run_monitoring.convergence_enabled, before,
+        "a press 3 pt above the checkbox toggled it"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #118: the key tree of a fully populated current `PersistedState` (the app state file)
+/// matches the recorded snapshot; a field added, removed or renamed fails with its path.
+#[test]
+fn test_issue_118_app_state_keys_match_the_recorded_snapshot() {
+    use wsl2_bridge::installation::{OpenFoamInstallation, OpenFoamVersion};
+    let installation = OpenFoamInstallation::new("Ubuntu", "/opt/openfoam", OpenFoamVersion::V2406);
+    let state = PersistedState {
+        window: Some(window_placement::Placement {
+            normal: [100, 80, 1380, 860],
+            maximized: true,
+            dpi: 144,
+        }),
+        active_tab: 1,
+        last_project_dir: Some(std::path::PathBuf::from("C:/projects/wing")),
+        last_project_name: Some("Wing Study".to_string()),
+        openfoam: OpenFoamChoice {
+            chosen: Some(installation.clone()),
+            added: vec![installation],
+        },
+        layout: Some(serde_json::json!("an opaque egui_dock value")),
+        general: GeneralSettings::default(),
+    };
+    crate::project_state::schema_guard_tests::assert_key_tree(
+        "PersistedState",
+        &serde_json::to_value(&state).unwrap(),
     );
 }
