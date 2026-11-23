@@ -34,6 +34,12 @@ fn main() {
         }
         None => {
             logging::init();
+            if let Some(dir) = &cli.app_data {
+                if let Err(message) = cli::prepare_app_data(dir) {
+                    eprintln!("{message}");
+                    std::process::exit(cli::EXIT_INVALID_INVOCATION);
+                }
+            }
             gui::run(cli.app_data);
         }
     }
