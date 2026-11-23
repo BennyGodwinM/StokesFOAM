@@ -47,7 +47,8 @@ pub struct StubBackend {
     /// `-case <dir>` argument: `decomposePar` creates `processor0..processor(n-1)`;
     /// `reconstructParMesh`/`reconstructPar` creates the given marker path (a mesh test passes
     /// `constant/polyMesh`, a solve test passes the final time directory's name) under the case
-    /// root. This is what lets a fast test assert on-disk decomposition/reconstruction state
+    /// root, and so does a serial `snappyHexMesh` (no `-parallel`, issue #80), which writes its
+    /// mesh at the case root itself. This is what lets a fast test assert on-disk decomposition/reconstruction state
     /// without installing OpenFOAM.
     simulate_decomposition: Option<(u32, String)>,
     /// What happens once the configured output/delay is used up: exit with the configured
@@ -386,6 +387,11 @@ impl Backend for StubBackend {
                         }
                     }
                     "reconstructParMesh" | "reconstructPar" => {
+                        let _ = std::fs::create_dir_all(case_dir.join(marker));
+                    }
+                    // Issue #80: a serial snappyHexMesh (launched directly, not under mpirun)
+                    // writes its mesh at the case root itself.
+                    "snappyHexMesh" if !args.iter().any(|a| a == "-parallel") => {
                         let _ = std::fs::create_dir_all(case_dir.join(marker));
                     }
                     _ => {}

@@ -6146,23 +6146,9 @@ fn test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_version
             app.mesh.error,
             outcome.log_text
         );
-        if installation.version == wsl2_bridge::OpenFoamVersion::V11 {
-            // Work-around for issue #95 (a meshing-runner bug found here): on OpenFOAM 11
-            // `reconstructParMesh` is a stub that only prints "superseded by reconstructPar" and
-            // leaves the case root at the blockMesh background, so the app's parallel mesh never
-            // reaches the root. OpenFOAM 11's own `reconstructPar -constant` brings it back; the
-            // force function objects under test are unaffected.
-            let case_wsl = wsl2_bridge::windows_to_wsl_path(&case_dir).unwrap();
-            let bashrc = installation.bashrc();
-            let out = wsl_script(
-                r#"env_file="$1"; case_dir="$2"; set --; . "$env_file"; reconstructPar -constant -case "$case_dir" > "$case_dir/log.reconstructPar" 2>&1"#,
-                &[bashrc.as_str(), case_wsl.as_str()],
-            );
-            assert!(
-                out.status.success(),
-                "{label}: reconstructPar failed: {out:?}"
-            );
-        }
+        // Issue #95: the app's own parallel mesh reaches the case root on both versions
+        // (OpenFOAM 11 reconstructs with `reconstructPar -constant`), so `wing` is read from
+        // the mesh the app made, with no hand-run reconstruct.
         let patches =
             crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
                 .expect("mesh patches");
