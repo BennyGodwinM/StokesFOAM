@@ -1,5 +1,6 @@
 //! Drives `blockMesh`, then `decomposePar` → `snappyHexMesh -parallel` → `reconstructParMesh`,
-//! then `checkMesh` in sequence over the `Backend` trait, reporting progress and the failing
+//! then `checkMesh` in sequence over the `Backend` trait (one core: `snappyHexMesh` serially,
+//! with no decompose or reconstruct — issue #80), reporting progress and the failing
 //! stage, and honoring cancellation. TOR-02-yyvFKQN / TOR-02-eWkXWt8 / TOR-02-8ZWRzWX /
 //! TOR-02-beIdTso / TOR-02-u3UOhXx.
 //!
@@ -248,9 +249,9 @@ fn attach_failed_cells(case_dir: &Path, checks: &mut [QualityCheck], log_text: &
 /// `num_cores` processes → `reconstructParMesh`, then `checkMesh -allGeometry`, in `case_dir`, in
 /// sequence, polling `backend` until each exits before starting the next. Checks `cancelled`
 /// between polls so a long-running stage is stopped promptly (TOR-02-eWkXWt8) rather than only
-/// at stage boundaries. `num_cores` of 1 still goes through decompose/reconstruct — a degenerate
-/// but correct single-processor "parallel" run — so there is exactly one code path regardless
-/// of core count.
+/// at stage boundaries. A `num_cores` of 1 runs serially instead (issue #80): blockMesh →
+/// `snappyHexMesh -overwrite` → checkMesh, with no decomposePar, mpirun, `-parallel` or
+/// reconstruct, because real v2406 aborts a one-process `mpirun … -parallel` run.
 pub fn run_mesh_sequence(
     backend: &mut (impl Backend + ?Sized),
     installation: &OpenFoamInstallation,
@@ -280,6 +281,11 @@ pub fn run_mesh_sequence_with_progress(
 ) -> MeshRunOutcome {
     let distribution = installation.distribution.as_str();
     let num_cores = num_cores.max(1);
+    // Issue #80: one core meshes serially. Real v2406 aborts `mpirun -np 1 snappyHexMesh
+    // -parallel` in `UPstream::init`, so a core count of 1 skips decomposeParDict,
+    // decomposePar, mpirun, `-parallel` and the reconstruct: snappyHexMesh writes the mesh at
+    // the case root itself.
+    let serial = num_cores == 1;
     let case_dir_arg = match wsl2_bridge::windows_to_wsl_path(case_dir) {
         Ok(path) => path,
         Err(e) => {
@@ -291,7 +297,13 @@ pub fn run_mesh_sequence_with_progress(
             );
         }
     };
-    if let Err(e) = case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores) {
+    // Nothing decomposes a serial mesh (the parallel solve writes its own decomposeParDict).
+    let decompose_dict = if serial {
+        Ok(())
+    } else {
+        case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores)
+    };
+    if let Err(e) = decompose_dict {
         return MeshRunOutcome::failed(
             MeshStage::DecomposePar,
             FailureCause::Setup(format!(
@@ -317,17 +329,39 @@ pub fn run_mesh_sequence_with_progress(
     let mut log_text = String::new();
     let mut checks = Vec::new();
 
-    for stage in [
-        MeshStage::BlockMesh,
-        MeshStage::DecomposePar,
-        MeshStage::SnappyHexMesh,
-        MeshStage::ReconstructParMesh,
-        MeshStage::CheckMesh,
-    ] {
+    let stages: &[MeshStage] = if serial {
+        &[
+            MeshStage::BlockMesh,
+            MeshStage::SnappyHexMesh,
+            MeshStage::CheckMesh,
+        ]
+    } else {
+        &[
+            MeshStage::BlockMesh,
+            MeshStage::DecomposePar,
+            MeshStage::SnappyHexMesh,
+            MeshStage::ReconstructParMesh,
+            MeshStage::CheckMesh,
+        ]
+    };
+
+    for &stage in stages {
         on_stage(stage);
         log_text.push_str(&format!("=== {} ===\n", stage.program()));
 
         let start_result = match stage {
+            MeshStage::SnappyHexMesh if serial => {
+                log_text.push_str("Running snappyHexMesh serially on 1 core\n");
+                backend.start(
+                    distribution,
+                    "snappyHexMesh",
+                    &[
+                        "-overwrite".to_string(),
+                        "-case".to_string(),
+                        case_dir_arg.clone(),
+                    ],
+                )
+            }
             MeshStage::SnappyHexMesh => {
                 log_text.push_str(&format!(
                     "Running snappyHexMesh in parallel on {num_cores} processes\n"
@@ -866,6 +900,51 @@ mod tests {
         assert!(decompose_dict.contains("numberOfSubdomains 4;"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #80 (seen on real v2406, which aborts `mpirun -np 1 snappyHexMesh -parallel` in
+    /// `UPstream::init`): a core count of 1 meshes serially — blockMesh → `snappyHexMesh
+    /// -overwrite` → checkMesh, with no decomposePar, no mpirun, no `-parallel` and no
+    /// reconstruct — on both installation versions, and the mesh is at the case root when
+    /// checkMesh starts.
+    #[test]
+    fn test_issue_80_one_core_meshes_serially_without_mpirun_or_decomposition() {
+        for installation in [v2406(), v11()] {
+            let dir = unique_case_dir("serial");
+            std::fs::create_dir_all(&dir).unwrap();
+            let backend = StubBackend::new()
+                .with_exit_code(0)
+                .with_simulated_decomposition(1, "constant/polyMesh");
+            let observations = backend.observations();
+            let mut backend = backend;
+
+            let outcome = run_mesh_sequence(
+                &mut backend,
+                &installation,
+                &dir,
+                1,
+                &AtomicBool::new(false),
+            );
+
+            assert_eq!(outcome.stage_failed, None, "{:?}", installation.version);
+            let observed = observations.lock().unwrap().clone();
+            let launched: Vec<&str> = observed.iter().map(|o| o.launched.as_str()).collect();
+            assert_eq!(launched, ["blockMesh", "snappyHexMesh", "checkMesh"]);
+            let snappy = &observed[1];
+            let case = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
+            assert_eq!(snappy.args, ["-overwrite", "-case", case.as_str()]);
+            assert_eq!(snappy.processor_dirs, 0, "never decomposed");
+            assert!(
+                observed[2].case_root_poly_mesh,
+                "the serial mesh is at the case root before checkMesh"
+            );
+            assert!(outcome.log_text.contains("Running snappyHexMesh serially"));
+            assert!(
+                !dir.join("system/decomposeParDict").exists(),
+                "a serial mesh writes no decomposeParDict"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// TOR-02-u3UOhXx: the golden real-format snappyHexMesh log's layer summary table becomes
