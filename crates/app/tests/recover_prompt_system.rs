@@ -8,9 +8,16 @@
 //! stderr: the frame that first draws the prompt writes `Recover Project? prompt painted`
 //! (`RECOVER_PROMPT_PAINTED`). The clock runs from just before the process is spawned to the
 //! moment that line is read, so process creation, state load, window and GPU set-up are all in
-//! the time. The log line is written by the frame that builds the prompt, so it precedes the
-//! pixels reaching the screen by about one frame (16 ms at 60 Hz); that is the one thing the
-//! measurement does not include.
+//! the time. The log line is written while the frame that builds the prompt is built, so the
+//! time is a LOWER BOUND: the pixels reach the screen one to two frames later (about 16 to 33 ms
+//! at 60 Hz) and the measurement does not include that. The line also carries the window's state
+//! (`window_note`): a run whose window is minimized or has no size fails, so the prompt was in a
+//! window that could be seen; whether that window is on the display the log cannot say, and the
+//! 1920x1080 reference display is not set up by the test.
+//!
+//! Every launch is warm: the binary, the graphics driver and the shader caches have been used a
+//! moment before by the previous launch, as in the later launches of a working session. A first
+//! launch after a reboot or an install is slower and is not what this measures.
 //!
 //! It opens a real window per run, so it needs a desktop session and is `#[ignore]`d in the
 //! ordinary `cargo test`. The validation pass runs it against the release build:
@@ -85,6 +92,8 @@ fn launch(app_data: &Path) -> (Child, Instant, mpsc::Receiver<(Instant, String)>
     let mut child = Command::new(binary())
         .arg("--app-data")
         .arg(app_data)
+        // The line is INFO: a `RUST_LOG` in the developer's environment must not hide it.
+        .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -168,10 +177,33 @@ fn wait_for_quiet_machine() -> f64 {
     }
 }
 
-/// Force-stops the process, as a crash or Task Manager would: no clean exit, no lock release.
-fn force_stop(mut child: Child) {
+/// Force-stops the process, as a crash or Task Manager would: no clean exit, no lock release. The
+/// launch's loopback-port file (one per lock name, in the temp folder) is removed so 20 launches
+/// leave nothing behind.
+fn force_stop(mut child: Child, app_data: &Path) {
     let _ = child.kill();
     let _ = child.wait();
+    let lock_name = app::single_instance::lock_name_for(app_data)
+        .expect("the app-data folder exists, so its lock name resolves");
+    let _ = std::fs::remove_file(app::single_instance::port_file(&lock_name));
+}
+
+/// The window the frame was drawn into is real: not minimized and not zero-sized, as the app's
+/// own log line says (`window_note`). The line is the last frame-drawn line seen.
+fn assert_window_is_shown(seen: &[String]) {
+    let line = seen
+        .iter()
+        .rev()
+        .find(|l| l.contains(app::gui::FIRST_FRAME_DRAWN) || l.contains(PROMPT_LINE))
+        .unwrap_or_else(|| panic!("no frame-drawn line to read the window from: {seen:#?}"));
+    assert!(
+        !line.contains("minimized: Some(true)"),
+        "the window was minimized when the frame was drawn: {line}"
+    );
+    assert!(
+        !line.contains("0x0") && !line.contains("unknown size"),
+        "the window had no size when the frame was drawn: {line}"
+    );
 }
 
 #[test]
@@ -184,10 +216,11 @@ fn test_issue_146_the_recover_prompt_is_painted_within_3_s_of_process_launch() {
         let (child, started, lines) = launch(&app_data);
         let mut seen = Vec::new();
         let time = prompt_time(started, &lines, GIVE_UP, &mut seen);
-        force_stop(child);
+        force_stop(child, &app_data);
         let time = time.unwrap_or_else(|| {
             panic!("run {n}: no \"{PROMPT_LINE}\" line within {GIVE_UP:?}; stderr was {seen:#?}")
         });
+        assert_window_is_shown(&seen);
         eprintln!(
             "run {n:2}: prompt painted {:.3} s after launch (CPU load {load}% before)",
             time.as_secs_f64()
@@ -222,22 +255,34 @@ fn test_issue_146_the_recover_prompt_is_painted_within_3_s_of_process_launch() {
 }
 
 /// The control: the same launch with no lock file (a clean shutdown) shows no prompt, so the log
-/// line is the prompt and not something every start-up writes.
+/// line is the prompt and not something every start-up writes. It must also prove the process is
+/// drawing frames (the "first frame drawn" line) and still alive at the end of the wait, so a
+/// binary that dies at window creation cannot pass it by showing nothing.
 #[test]
 #[ignore = "opens a real window; the validation pass runs it with --ignored on the release build"]
 fn test_issue_146_a_clean_shutdown_shows_no_recover_prompt() {
+    const WAIT: Duration = Duration::from_secs(6);
     let app_data = leave_state("clean", 0, false);
-    let (child, started, lines) = launch(&app_data);
+    let (mut child, started, lines) = launch(&app_data);
     let mut seen = Vec::new();
-    let time = prompt_time(started, &lines, Duration::from_secs(6), &mut seen);
-    force_stop(child);
+    let time = prompt_time(started, &lines, WAIT, &mut seen);
+    let alive = child
+        .try_wait()
+        .expect("the process can be queried")
+        .is_none();
+    force_stop(child, &app_data);
     assert!(
         time.is_none(),
         "a clean shutdown must not show the prompt; stderr was {seen:#?}"
     );
     assert!(
-        seen.iter().any(|l| l.contains("starting")),
-        "the process did start and log: {seen:#?}"
+        seen.iter().any(|l| l.contains(app::gui::FIRST_FRAME_DRAWN)),
+        "the process never drew a frame, so the missing prompt proves nothing: {seen:#?}"
     );
+    assert!(
+        alive,
+        "the process was no longer running after {WAIT:?}; stderr was {seen:#?}"
+    );
+    assert_window_is_shown(&seen);
     let _ = std::fs::remove_dir_all(app_data.parent().unwrap());
 }

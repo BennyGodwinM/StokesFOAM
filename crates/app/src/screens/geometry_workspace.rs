@@ -1299,7 +1299,10 @@ impl GeometryWorkspace {
         if self.recover_needs_initial_focus {
             // Issue #146: the frame that first draws the prompt says so, so a system check can
             // time the launch to the prompt from outside the process (a log line on stderr).
-            tracing::info!("{RECOVER_PROMPT_PAINTED}");
+            tracing::info!(
+                "{RECOVER_PROMPT_PAINTED} ({})",
+                crate::gui::window_note(ctx)
+            );
             recover.request_focus();
             self.recover_needs_initial_focus = false;
         }

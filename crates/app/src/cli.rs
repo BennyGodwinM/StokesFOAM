@@ -888,10 +888,6 @@ pub fn record_headless_history(
     history.save(&history_path)
 }
 
-/// Parses argv, handling `--version`/`--help` via clap's own exit (stdout, code 0), and
-/// printing a StokesFOAM-specific usage hint on any other parse failure before exiting 2.
-///
-/// Satisfies TOR-01-SXtfmvw (--version) and TOR-01-WdZJz4m (exit 2 on invalid invocation).
 /// The `--app-data` folder made ready (created if it does not exist). A folder that cannot be
 /// created, or a path that is a file, is an invalid invocation (exit 2): the message names the
 /// folder (its name, never the whole path) and the fix.
@@ -914,6 +910,10 @@ pub fn prepare_app_data(dir: &std::path::Path) -> Result<(), String> {
     })
 }
 
+/// Parses argv, handling `--version`/`--help` via clap's own exit (stdout, code 0), and
+/// printing a StokesFOAM-specific usage hint on any other parse failure before exiting 2.
+///
+/// Satisfies TOR-01-SXtfmvw (--version) and TOR-01-WdZJz4m (exit 2 on invalid invocation).
 pub fn parse() -> Cli {
     match Cli::try_parse() {
         Ok(cli) => cli,
