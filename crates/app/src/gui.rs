@@ -1499,6 +1499,7 @@ impl StokesFoamApp {
         // Keyboard & focus: a modal dialog disables every other control so Tab can only move
         // between the dialog's own controls.
         let modal_open = self.any_modal_open();
+        self.geometry.modal_open = modal_open;
         egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
             // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
             // drop to a second line at the 1024px minimum width instead of clipping.

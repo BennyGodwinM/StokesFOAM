@@ -254,6 +254,9 @@ pub struct GeometryWorkspace {
     /// Issue #83 review: the field to focus on the next frame (set when Mesh on S-02 refused an
     /// invalid S-01 value), or `None`.
     pub focus_request: Option<S01Field>,
+    /// Issue #125: `gui.rs` sets this each frame — a modal dialog is open, so no field may take
+    /// focus (the dock's tab bodies are not disabled by the modal's `add_enabled_ui`).
+    pub modal_open: bool,
 
     /// TOR-02-LHT4CV6: the material point the Mesh Workspace (S-02) checks before meshing.
     pub material_point: [f32; 3],
@@ -322,6 +325,7 @@ impl Default for GeometryWorkspace {
             refinement_boxes: Vec::new(),
             add_box_problem: None,
             focus_request: None,
+            modal_open: false,
             material_point: [0.0, 0.0, 0.0],
             wrap_dialog_open: false,
             wrap_resolution_mm: String::new(),
@@ -956,6 +960,12 @@ impl GeometryWorkspace {
     /// #83 review: values are not clamped. A half-size that is not greater than 0 (or any
     /// non-finite value) shows its problem and fix next to the field, and `write_case` refuses
     /// to mesh with it.
+    /// Issue #125: whether a pending S-01 focus request may be applied now — not while a modal
+    /// dialog is open or the UI is disabled; the request stays pending until it can be.
+    fn can_take_focus(&self, ui: &egui::Ui) -> bool {
+        ui.is_enabled() && !self.modal_open
+    }
+
     fn render_refinement_boxes(&mut self, ui: &mut egui::Ui) {
         let speed = self
             .imported_mesh
@@ -991,7 +1001,9 @@ impl GeometryWorkspace {
                         } else {
                             S01Field::BoxCentre { index: i, axis }
                         };
-                        if self.focus_request == Some(field) {
+                        // Issue #125: kept while a modal disables the screen, so the focus is
+                        // given once it can be used, not lost.
+                        if self.focus_request == Some(field) && self.can_take_focus(ui) {
                             response.request_focus();
                             self.focus_request = None;
                         }
@@ -1013,6 +1025,15 @@ impl GeometryWorkspace {
                 }
             }
             ui.label(bounds);
+        }
+        // Issue #125: a request naming a box that is gone can never be met — dropped, rather
+        // than left pending to take focus the next time a box has that number.
+        if let Some(S01Field::BoxHalfSize { index, .. } | S01Field::BoxCentre { index, .. }) =
+            self.focus_request
+        {
+            if index >= self.refinement_boxes.len() {
+                self.focus_request = None;
+            }
         }
     }
 
@@ -1442,7 +1463,7 @@ impl GeometryWorkspace {
             let response = ui
                 .add(egui::DragValue::new(&mut self.domain.upstream_chords))
                 .labelled_by(label.id);
-            if self.focus_request == Some(S01Field::Upstream) {
+            if self.focus_request == Some(S01Field::Upstream) && self.can_take_focus(ui) {
                 response.request_focus();
                 self.focus_request = None;
             }
@@ -1455,7 +1476,7 @@ impl GeometryWorkspace {
             let response = ui
                 .add(egui::DragValue::new(&mut self.domain.downstream_chords))
                 .labelled_by(label.id);
-            if self.focus_request == Some(S01Field::Downstream) {
+            if self.focus_request == Some(S01Field::Downstream) && self.can_take_focus(ui) {
                 response.request_focus();
                 self.focus_request = None;
             }

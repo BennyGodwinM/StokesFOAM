@@ -8535,3 +8535,46 @@ fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_f
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Issue #125 (#131 re-review) — Given a focus request for an S-01 field is pending while a
+/// modal (Settings > OpenFOAM) disables the screen, When frames run, Then the request is kept —
+/// not spent on a disabled field — and is applied once the modal closes. And a request that
+/// names a refinement box that no longer exists is dropped, not left to fire later.
+#[test]
+fn test_issue_125_s01_focus_request_waits_for_a_modal_and_drops_with_a_deleted_box() {
+    use crate::screens::geometry_workspace::S01Field;
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue125-s01-focus", 1);
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    app.active_tab = 0;
+    app.geometry.focus_request = Some(S01Field::Downstream);
+    app.openfoam.open = true;
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(app.any_modal_open());
+    assert_eq!(
+        app.geometry.focus_request,
+        Some(S01Field::Downstream),
+        "kept while the modal disables the screen"
+    );
+    app.openfoam.open = false;
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.geometry.focus_request, None, "applied once usable");
+    assert!(ctx.memory(|m| m.focused()).is_some(), "the field has focus");
+
+    // A request naming a box that was deleted first is dropped.
+    app.geometry.add_refinement_box();
+    assert_eq!(app.geometry.refinement_boxes.len(), 1);
+    app.geometry.focus_request = Some(S01Field::BoxHalfSize { index: 0, axis: 1 });
+    app.geometry.refinement_boxes.clear();
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        app.geometry.focus_request, None,
+        "no pending request for a gone box"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
