@@ -315,13 +315,28 @@ impl ConvergenceStudyPanel {
             }
         };
 
+        // Issue #41: a 2D case (one cell thick, empty or wedge front and back) is studied with
+        // d = 2 and refined in-plane only (`prepare_study` keeps the one-cell direction).
+        let geometry = match numerical_trust::study::study_geometry(&self.base_case) {
+            Ok(geometry) => geometry,
+            Err(e) => {
+                self.start_error = Some(ErrorBanner::new(
+                    format!("Cannot start the convergence study: {e}."),
+                    "Generate the mesh on the Mesh Workspace (S-02) from a blockMeshDict whose \
+                     blocks are refinable, then start the study again.",
+                    "OK",
+                ));
+                return false;
+            }
+        };
+
         let id = self.store.next_id();
         let study_dir = self
             .base_case
             .parent()
             .unwrap_or(&self.base_case)
             .join(format!("convergence-study-{id}"));
-        let study = ConvergenceStudy::new(
+        let mut study = ConvergenceStudy::new(
             id,
             &self.base_case,
             planned_case_dirs(&study_dir),
@@ -330,6 +345,7 @@ impl ConvergenceStudyPanel {
             tolerance,
         )
         .covering(Some(run_id));
+        study.dimension = geometry.dimension;
         self.store.upsert(study.clone());
         self.save_store("started");
         self.current = Some(study.clone());
@@ -739,7 +755,71 @@ pub(crate) mod tests {
         // startFrom so the run can be resumed.
         std::fs::write(case_dir.join("system/controlDict"), "endTime 1000;\n").unwrap();
         std::fs::write(case_dir.join("constant/polyMesh/owner"), "2\n(\n0\n1\n)\n").unwrap();
+        write_boundary(case_dir, "patch");
         record_run(case_dir, "run-1", RunStatusRecord::Converged);
+    }
+
+    /// The case's `constant/polyMesh/boundary`, in OpenFOAM's format: `inlet`, `walls`, and a
+    /// `frontAndBack` patch of type `back_type` (`empty` makes the case 2D).
+    fn write_boundary(case_dir: &Path, back_type: &str) {
+        let mut text = String::from(
+            "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       \
+             polyBoundaryMesh;\n    object      boundary;\n}\n\n3\n(\n",
+        );
+        for (i, (name, kind)) in [
+            ("inlet", "patch"),
+            ("walls", "wall"),
+            ("frontAndBack", back_type),
+        ]
+        .iter()
+        .enumerate()
+        {
+            text.push_str(&format!(
+                "    {name}\n    {{\n        type            {kind};\n        nFaces          \
+                 1;\n        startFace       {i};\n    }}\n"
+            ));
+        }
+        text.push_str(")\n");
+        std::fs::write(case_dir.join("constant/polyMesh/boundary"), text).unwrap();
+    }
+
+    /// Issue #41: a study started from S-06 on a 2D case (an `empty` front and back, one cell
+    /// thick along x3) is a d = 2 study, saved as such; a 3D case stays d = 3.
+    #[test]
+    fn test_issue_41_2d_case_starts_a_d2_study() {
+        for (back, blocks, want) in [("empty", "(20 20 1)", 2), ("patch", "(20 20 20)", 3)] {
+            let root = unique_dir(&format!("issue-41-{back}"));
+            let base = root.join("case");
+            write_case(&base);
+            write_boundary(&base, back);
+            std::fs::write(
+                base.join("system/blockMeshDict"),
+                format!(
+                    "blocks\n(\n    hex (0 1 2 3 4 5 6 7) {blocks} simpleGrading (1 1 1)\n);\n"
+                ),
+            )
+            .unwrap();
+            let mut panel = stalled_panel();
+            panel.open(&root, "proj", &base);
+            panel.open_form();
+            assert!(panel.submit_form(), "{:?}", panel.start_error);
+            assert_eq!(panel.current.as_ref().unwrap().dimension, want, "{back}");
+            assert_eq!(
+                StudyStore::load(&root, "proj").unwrap().studies[0].dimension,
+                want
+            );
+            wait_until(|| {
+                panel.poll();
+                !panel.preparing
+            });
+            let mesh_2 = panel.current.as_ref().unwrap().cases[2].dir.clone();
+            let refined = std::fs::read_to_string(mesh_2.join("system/blockMeshDict")).unwrap();
+            // The default ratio is √2, so mesh-2 is refined by 2 in each refined direction.
+            let want_blocks = if want == 2 { "(40 40 1)" } else { "(40 40 40)" };
+            assert!(refined.contains(want_blocks), "{back}: {refined}");
+            cancel_and_wait(&mut panel);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// Issue #40: appends run `id` of `case_dir`, started now (after its mesh was written), to
