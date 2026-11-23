@@ -7,6 +7,10 @@ pub struct ErrorBanner {
     pub next_action: String,
     /// Label of the banner's one action button.
     pub action_label: String,
+    /// Issue #98 review: an OpenFOAM-installation refusal (TOR-04-b66ezBU / oIYjuop / Dlcn7iN /
+    /// RwbAli4 / GAvLFt0) — made only by `open_settings`, so a refusal is known by its kind,
+    /// never by its button label.
+    pub refusal: bool,
 }
 
 impl ErrorBanner {
@@ -19,6 +23,7 @@ impl ErrorBanner {
             problem: problem.into(),
             next_action: next_action.into(),
             action_label: action_label.into(),
+            refusal: false,
         }
     }
 
@@ -83,7 +88,10 @@ impl ErrorBanner {
     /// TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-Dlcn7iN / TOR-04-RwbAli4 / TOR-04-GAvLFt0: a
     /// refusal whose one action opens Settings > OpenFOAM (S-07).
     pub fn open_settings(problem: impl Into<String>, next_action: impl Into<String>) -> Self {
-        Self::new(problem, next_action, OPEN_SETTINGS_LABEL)
+        Self {
+            refusal: true,
+            ..Self::new(problem, next_action, OPEN_SETTINGS_LABEL)
+        }
     }
 
     /// The single-sentence form shown on screen: problem, then the next action.
@@ -101,6 +109,11 @@ impl ErrorBanner {
     /// (Retry, Re-mesh) for it: the click already asked for the screen.
     pub fn opens_settings(&self) -> bool {
         self.action_label == OPEN_SETTINGS_LABEL
+    }
+
+    /// Whether this is an OpenFOAM-installation refusal (see `refusal`).
+    pub fn is_refusal(&self) -> bool {
+        self.refusal
     }
 
     /// Renders the banner; returns the action button's response so the caller decides what

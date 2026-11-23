@@ -36,8 +36,13 @@ pub enum Command {
     /// $FOAM_TUTORIALS/resources/blockMesh/<name>' needs that file copied to
     /// system/blockMeshDict first. A case whose only mesh is decomposed (processor<N>
     /// folders, no constant/polyMesh) fails rather than being re-meshed; reconstruct it first.
-    /// Meshing
-    /// replaces the case's mesh: it deletes the case's `constant/polyMesh` folder and every
+    ///
+    /// Cores: the machine's default meshing core count (physical cores − 1) is shared between
+    /// the cases that run at once (the sweep's concurrency, or its number of cases if fewer):
+    /// each snappyHexMesh gets that count divided by them, rounded down, and at least 1. A case
+    /// left with 1 core meshes serially. The solver of every case runs on 1 core.
+    ///
+    /// Meshing replaces the case's mesh: it deletes the case's `constant/polyMesh` folder and every
     /// `processor<N>` folder, including the results of a parallel run that were never
     /// reconstructed.
     RunScript {
@@ -355,7 +360,11 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
     let on_progress =
         |event: run_control::sweep::SweepProgress| eprintln!("{}", progress_line(&event));
     let bridge_installation = installation.clone();
-    let pre_solve: run_control::sweep::PreSolve = std::sync::Arc::new(headless_mesh);
+    let concurrent = concurrent_cases(sweep.concurrency, variants.len());
+    let pre_solve: run_control::sweep::PreSolve =
+        std::sync::Arc::new(move |case_dir, installation, backend| {
+            headless_mesh(case_dir, installation, backend, concurrent)
+        });
     let report = match stub_sweep(
         &variants,
         sweep.concurrency,
@@ -476,10 +485,15 @@ fn stub_sweep(
 /// Meshing first clears the case's previous mesh (`runner::clear_previous_mesh`): the
 /// `constant/polyMesh` folder and every `processor<N>` folder, including a parallel run's
 /// unreconstructed results. The `run-script` help says so.
+///
+/// Issue #93: `concurrent_cases` is how many cases mesh at once. The snappy mesher gets
+/// `mesh_cores_per_case` of the default core count, so concurrent cases share the cores rather
+/// than each taking them all.
 pub fn headless_mesh(
     case_dir: &std::path::Path,
     installation: &wsl2_bridge::OpenFoamInstallation,
     backend: &mut dyn wsl2_bridge::Backend,
+    concurrent_cases: usize,
 ) -> Result<Option<std::path::PathBuf>, String> {
     if has_poly_mesh(&case_dir.join("constant/polyMesh")) {
         return Ok(None);
@@ -519,13 +533,15 @@ pub fn headless_mesh(
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let mut outcome = if has_snappy_dict {
         // The same default core count the Mesh Workspace starts from (physical cores − 1,
-        // TOR-02-beIdTso); a machine that cannot report its cores fails the case, never a guess.
-        let cores = wsl2_bridge::detected_default_core_count().map_err(|e| {
+        // TOR-02-beIdTso), shared between the cases meshing at once (issue #93); a machine that
+        // cannot report its cores fails the case, never a guess.
+        let default_cores = wsl2_bridge::detected_default_core_count().map_err(|e| {
             format!(
                 "the meshing core count could not be determined ({e}); mesh the case in the \
                  app, then run again"
             )
         })?;
+        let cores = mesh_cores_per_case(default_cores, concurrent_cases);
         meshing::runner::run_mesh_sequence(backend, installation, case_dir, cores, &cancelled)
     } else {
         // Issue #94: a blockMesh-only case (the pitzDaily tutorial) — blockMesh, then the
@@ -607,6 +623,22 @@ fn decomposed_mesh_folder(case_dir: &std::path::Path) -> Option<String> {
     found.sort();
     found.into_iter().next()
 }
+
+/// Issue #93: the cores one headless case meshes on when `concurrent_cases` cases mesh at once —
+/// the machine's default meshing core count (physical cores − 1) divided between them, rounded
+/// down, and never less than 1 (one core meshes serially, issue #80). The sweep's cases together
+/// never exceed the default.
+pub fn mesh_cores_per_case(default_cores: u32, concurrent_cases: usize) -> u32 {
+    let cases = u32::try_from(concurrent_cases.max(1)).unwrap_or(u32::MAX);
+    (default_cores / cases).max(1)
+}
+
+/// How many of a sweep's cases run (and so mesh) at once: its concurrency limit, or fewer when
+/// it has fewer cases than that.
+pub fn concurrent_cases(concurrency: usize, cases: usize) -> usize {
+    concurrency.min(cases).max(1)
+}
+
 /// TOR-01-3Vko3rn / TOR-01-WdZJz4m: the stderr text for an invalid command line — the problem
 /// named (which option, command or argument), then the usage hint.
 pub fn invalid_invocation_message(err: &clap::Error) -> String {
@@ -832,7 +864,7 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check 'Named patches' (see mesh.log): "),
             "{why}"
@@ -860,7 +892,7 @@ mod tests {
         )
         .unwrap();
         let mut backend = failing_checkmesh();
-        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check 'Named patches' (see mesh.log): "),
             "{why}"
@@ -885,7 +917,7 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let log = headless_mesh(&dir, &v11(), &mut backend).expect("passes the gate");
+        let log = headless_mesh(&dir, &v11(), &mut backend, 1).expect("passes the gate");
         assert_eq!(log, Some(dir.join("mesh.log")));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -922,7 +954,7 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let log = headless_mesh(&dir, &v11(), &mut backend).expect("passes the gate");
+        let log = headless_mesh(&dir, &v11(), &mut backend, 1).expect("passes the gate");
         assert_eq!(log, Some(dir.join("mesh.log")));
         let programs: Vec<&str> = backend
             .programs_started
@@ -934,6 +966,70 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("mesh.log")).unwrap();
         assert!(text.contains("=== checkMesh ==="), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #93: concurrent cases share the default meshing cores — divided, rounded down, at
+    /// least 1 each — so together they never exceed the default.
+    #[test]
+    fn test_issue_93_mesh_cores_are_divided_between_concurrent_cases() {
+        assert_eq!(mesh_cores_per_case(7, 1), 7);
+        assert_eq!(mesh_cores_per_case(7, 2), 3);
+        assert_eq!(mesh_cores_per_case(7, 3), 2);
+        assert_eq!(mesh_cores_per_case(7, 4), 1);
+        assert_eq!(mesh_cores_per_case(7, 20), 1);
+        assert_eq!(mesh_cores_per_case(1, 1), 1);
+        assert_eq!(mesh_cores_per_case(15, 4), 3);
+        for default in 1..=64u32 {
+            for cases in 1..=64usize {
+                let each = mesh_cores_per_case(default, cases);
+                assert!(each >= 1);
+                if default as usize >= cases {
+                    assert!(
+                        each as usize * cases <= default as usize,
+                        "{default}/{cases}"
+                    );
+                }
+            }
+        }
+        // The cases that actually run at once: never more than the sweep has.
+        assert_eq!(concurrent_cases(4, 20), 4);
+        assert_eq!(concurrent_cases(8, 2), 2);
+        assert_eq!(concurrent_cases(3, 0), 1);
+    }
+
+    /// Issue #93: headless meshing runs snappyHexMesh on the divided count — `-np <cores>` in
+    /// parallel, or serially (issue #80) when a case is left with 1 core.
+    #[test]
+    fn test_issue_93_headless_mesh_uses_the_divided_core_count() {
+        use stub_backend::fixtures;
+        let default = wsl2_bridge::detected_default_core_count().expect("cores on Windows");
+        for concurrent in [1usize, 2, 64] {
+            let dir = unmeshed_case(&format!("cores-{concurrent}"));
+            let mut backend = stub_backend::StubBackend::new()
+                .with_exit_code(0)
+                .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
+                .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
+            headless_mesh(&dir, &v11(), &mut backend, concurrent).expect("passes the gate");
+            let each = mesh_cores_per_case(default, concurrent);
+            let started = &backend.programs_started;
+            if each == 1 {
+                let programs: Vec<&str> = started.iter().map(|(p, _)| p.as_str()).collect();
+                assert_eq!(
+                    programs,
+                    ["blockMesh", "snappyHexMesh", "checkMesh"],
+                    "{concurrent}"
+                );
+            } else {
+                let (program, args) = &started[2];
+                assert_eq!(program, "mpirun");
+                assert_eq!(
+                    args[..2],
+                    ["-np".to_string(), each.to_string()],
+                    "{concurrent}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Issue #94: an unmeshed case with a blockMeshDict and no snappyHexMeshDict (the pitzDaily
@@ -949,7 +1045,7 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let log = headless_mesh(&dir, &v11(), &mut backend).expect("meshed and passes the gate");
+        let log = headless_mesh(&dir, &v11(), &mut backend, 1).expect("meshed and passes the gate");
         assert_eq!(log, Some(dir.join("mesh.log")));
         let programs: Vec<&str> = backend
             .programs_started
@@ -964,7 +1060,7 @@ mod tests {
         let dir = unmeshed_case("block-only-fails");
         std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
         let mut backend = failing_checkmesh();
-        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check '"),
             "{why}"
@@ -981,7 +1077,7 @@ mod tests {
         let mut backend = stub_backend::StubBackend::new()
             .with_exit_code(0)
             .with_program_exit_code("blockMesh", 1);
-        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
         assert_eq!(
             why,
             "meshing failed at blockMesh (see mesh.log); fix system/blockMeshDict, then run again"
@@ -998,7 +1094,7 @@ mod tests {
         std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
         std::fs::remove_file(dir.join("system/blockMeshDict")).unwrap();
         let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
         assert!(
             why.starts_with(
                 "the case has no mesh and no system/blockMeshDict to make one; put the case's \
@@ -1019,7 +1115,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("constant/polyMesh")).unwrap();
         std::fs::write(dir.join("constant/polyMesh/faces.gz"), "gz").unwrap();
         let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-        assert_eq!(headless_mesh(&dir, &v11(), &mut backend), Ok(None));
+        assert_eq!(headless_mesh(&dir, &v11(), &mut backend, 1), Ok(None));
         assert!(backend.programs_started.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1043,7 +1139,7 @@ mod tests {
                 std::fs::write(processor.join("100/U"), "result").unwrap();
             }
             let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-            let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+            let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
             assert!(
                 why.starts_with(
                     "the case has no mesh in constant/polyMesh but a decomposed one in \
@@ -1066,7 +1162,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("processors4/constant/polyMesh")).unwrap();
         std::fs::write(dir.join("processors4/constant/polyMesh/faces"), "faces").unwrap();
         let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
         assert!(why.contains("a decomposed one in processors4"), "{why}");
         assert!(backend.programs_started.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1078,7 +1174,7 @@ mod tests {
     fn test_tor_04_mvwryn1_failed_quality_gate_refuses_to_solve() {
         let dir = unmeshed_case("gate-fails");
         let mut backend = failing_checkmesh();
-        let why = headless_mesh(&dir, &v11(), &mut backend).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check '"),
             "{why}"
@@ -1102,7 +1198,7 @@ mod tests {
                 Box::new(backend) as Box<dyn wsl2_bridge::Backend + Send>
             },
             |_| {},
-            std::sync::Arc::new(headless_mesh),
+            std::sync::Arc::new(|c, i, b| headless_mesh(c, i, b, 1)),
         );
         let case = &report.cases[0];
         assert!(case.failed);

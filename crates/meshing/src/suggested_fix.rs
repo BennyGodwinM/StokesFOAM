@@ -229,6 +229,7 @@ mod tests {
             passed: false,
             failed_cells: cells,
             failed_cells_problem: None,
+            advisory: None,
             overridable_blocked: false,
             problem: None,
         }]

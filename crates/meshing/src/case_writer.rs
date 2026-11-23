@@ -548,6 +548,24 @@ pub fn write_case(
             "the material point has a coordinate that is not a finite number",
         ));
     }
+    // Issue #83 review: no silent fallback for a domain or S-01 box that cannot be meshed.
+    if let Some(problem) = domain
+        .upstream_problem()
+        .or_else(|| domain.downstream_problem())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{problem} (Domain & Refinement, Geometry Workspace S-01)"),
+        ));
+    }
+    for (i, b) in refinement_boxes.iter().enumerate() {
+        if let Some(problem) = b.problem(i + 1) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{problem} (Domain & Refinement, Geometry Workspace S-01)"),
+            ));
+        }
+    }
     settings
         .validate()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -1497,6 +1515,65 @@ mod tests {
             )
             .expect_err("must be refused");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!dir.join("system/snappyHexMeshDict").exists());
+        }
+    }
+
+    /// Issue #83 review (no silent fallback): an S-01 box with a half-size of 0, a negative
+    /// value, infinity, or NaN, or a domain chord value that is not greater than 0, is refused
+    /// with the problem and its place named, and nothing is written.
+    #[test]
+    fn test_issue_83_write_case_refuses_invalid_box_or_domain() {
+        let (mesh, patches) = wing_fuselage();
+        let good_domain = DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 1.0,
+        };
+        let good_box = RefinementBox {
+            center: [0.0, 0.0, 0.0],
+            half_extents: [1.0, 1.0, 1.0],
+        };
+        let mut cases: Vec<(DomainBox, RefinementBox, &str)> = Vec::new();
+        for bad in [0.0f32, -1.0, f32::INFINITY, f32::NAN] {
+            let mut b = good_box;
+            b.half_extents[2] = bad;
+            cases.push((
+                good_domain,
+                b,
+                "Box 1 half-size Z must be a number greater than 0. Enter a positive size. \
+                 (Domain & Refinement, Geometry Workspace S-01)",
+            ));
+        }
+        for bad in [-1.0f64, f64::NAN] {
+            cases.push((
+                DomainBox {
+                    upstream_chords: 1.0,
+                    downstream_chords: bad,
+                },
+                good_box,
+                "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of \
+                 chords. (Domain & Refinement, Geometry Workspace S-01)",
+            ));
+        }
+        for (i, (domain, b, message)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "stokesfoam-case-writer-issue-83-{}-{i}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Metre,
+                &domain,
+                &[b],
+                &patches,
+                [-1.0, 0.0, 0.0],
+                &settings_for(&mesh, &patches),
+            )
+            .expect_err("must be refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), message);
             assert!(!dir.join("system/snappyHexMeshDict").exists());
         }
     }

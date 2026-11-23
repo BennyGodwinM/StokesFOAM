@@ -57,6 +57,73 @@ pub fn count_of(n: usize, singular: &str, plural: &str) -> String {
     )
 }
 
+/// Issue #83 review: `v` to `figures` significant figures, with no trailing zeros
+/// ("2500", "-0.5", "0.01234"), so a small body in metres never reads as 0.00. Non-finite
+/// values read as checked by the field validation ("inf", "NaN").
+pub fn significant(v: f64, figures: i32) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return format!("{v}");
+    }
+    let magnitude = v.abs().log10().floor() as i32;
+    let decimals = (figures - 1 - magnitude).max(0) as usize;
+    let text = format!("{v:.decimals$}");
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    };
+    if text == "-0" {
+        "0".to_string()
+    } else {
+        text
+    }
+}
+
+/// Issue #83 review: an S-01 "Domain & Refinement" field, so a refusal elsewhere (Mesh on
+/// S-02) can move focus to the field it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S01Field {
+    Upstream,
+    Downstream,
+    /// Refinement box `index` (0-based) centre on `axis` (0..3).
+    BoxCentre {
+        index: usize,
+        axis: usize,
+    },
+    /// Refinement box `index` (0-based) half-size on `axis` (0..3).
+    BoxHalfSize {
+        index: usize,
+        axis: usize,
+    },
+}
+
+/// Issue #83 review: the first invalid S-01 domain or refinement-box field, in screen order,
+/// with the same message the field shows next to itself.
+pub fn first_invalid_s01_field(
+    domain: &DomainBox,
+    boxes: &[RefinementBox],
+) -> Option<(S01Field, String)> {
+    if let Some(p) = domain.upstream_problem() {
+        return Some((S01Field::Upstream, p));
+    }
+    if let Some(p) = domain.downstream_problem() {
+        return Some((S01Field::Downstream, p));
+    }
+    for (index, b) in boxes.iter().enumerate() {
+        for axis in 0..3 {
+            if let Some(p) = b.centre_problem(index + 1, axis) {
+                return Some((S01Field::BoxCentre { index, axis }, p));
+            }
+        }
+        for axis in 0..3 {
+            if let Some(p) = b.half_size_problem(index + 1, axis) {
+                return Some((S01Field::BoxHalfSize { index, axis }, p));
+            }
+        }
+    }
+    None
+}
+
 /// TOR-01-aTvQGp0: the watertight-check count as the panel reads it — "5 open-edge loops",
 /// "0 open-edge loops", and (issue #53) "1 open-edge loop".
 pub fn open_edge_loops_text(n: usize) -> String {
@@ -181,6 +248,12 @@ pub struct GeometryWorkspace {
     /// imported mesh's bounding-box X-extent) and every refinement box added so far.
     pub domain: DomainBox,
     pub refinement_boxes: Vec<RefinementBox>,
+    /// Issue #83 review: why the last "Add Refinement Box" added no box (shown next to the
+    /// button), or `None`.
+    pub add_box_problem: Option<String>,
+    /// Issue #83 review: the field to focus on the next frame (set when Mesh on S-02 refused an
+    /// invalid S-01 value), or `None`.
+    pub focus_request: Option<S01Field>,
 
     /// TOR-02-LHT4CV6: the material point the Mesh Workspace (S-02) checks before meshing.
     pub material_point: [f32; 3],
@@ -247,6 +320,8 @@ impl Default for GeometryWorkspace {
                 downstream_chords: 20.0,
             },
             refinement_boxes: Vec::new(),
+            add_box_problem: None,
+            focus_request: None,
             material_point: [0.0, 0.0, 0.0],
             wrap_dialog_open: false,
             wrap_resolution_mm: String::new(),
@@ -454,6 +529,7 @@ impl GeometryWorkspace {
                 self.patches = PatchSet::default();
                 self.selected_faces.clear();
                 self.refinement_boxes.clear();
+                self.add_box_problem = None;
                 self.error = None;
                 self.state = ScreenState::Populated;
             }
@@ -800,11 +876,143 @@ impl GeometryWorkspace {
         }
     }
 
-    /// TOR-01-uyJdbzz: adds one refinement box sized from the imported mesh's bounding box.
-    /// A no-op when nothing has been imported.
+    /// TOR-01-uyJdbzz: adds one refinement box around the imported body. Issue #83: the box is
+    /// the body's bounds plus a margin (`geometry::domain::REFINEMENT_BOX_MARGIN_CHORDS`
+    /// upstream and on every side, `REFINEMENT_BOX_WAKE_CHORDS` downstream), clipped to the
+    /// domain, so it holds fluid cells to refine. A box the size of the body held none. The
+    /// screen shows its bounds and lets the user edit its centre and half-size. A no-op when
+    /// nothing has been imported.
     pub fn add_refinement_box(&mut self) {
-        if let Some(mesh) = &self.imported_mesh {
-            self.refinement_boxes.push(RefinementBox::around_mesh(mesh));
+        let Some(mesh) = &self.imported_mesh else {
+            return;
+        };
+        match RefinementBox::around_body(mesh, &self.domain) {
+            Some(b) => {
+                self.refinement_boxes.push(b);
+                self.add_box_problem = None;
+            }
+            None => {
+                // Issue #83 review: never an inverted or empty box, and never silently.
+                self.add_box_problem = Some(
+                    match self
+                        .domain
+                        .upstream_problem()
+                        .or_else(|| self.domain.downstream_problem())
+                    {
+                        Some(problem) => format!("No box was added. {problem}"),
+                        None => "No box was added: the domain leaves no room around the body. \
+                                 Increase Upstream or Downstream (chords), then try again."
+                            .to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Issue #83: the text S-01 shows for refinement box `index` (0-based): its corners, to 4
+    /// significant figures (issue #83 review: fixed decimals showed a small body in metres as
+    /// 0.00), in the project's length unit when one is set.
+    pub fn refinement_box_bounds_text(&self, index: usize) -> Option<String> {
+        let rb = self.refinement_boxes.get(index)?;
+        let (min, max) = rb.bounds();
+        let units = self
+            .length_units()
+            .map(|u| format!(" {u}"))
+            .unwrap_or_default();
+        let f = |v: f32| significant(v as f64, 4);
+        Some(format!(
+            "From ({}, {}, {}) to ({}, {}, {}){units}",
+            f(min[0]),
+            f(min[1]),
+            f(min[2]),
+            f(max[0]),
+            f(max[1]),
+            f(max[2])
+        ))
+    }
+
+    /// Issue #83: the note under "Add Refinement Box" saying how a new box is sized.
+    pub fn refinement_box_sizing_note() -> String {
+        format!(
+            "A new box covers the body plus {} chord upstream and on each side and {} chords \
+             downstream for the wake, inside the domain. Downstream is always +X (as for the \
+             domain); the flow direction set in Case Setup is not used. Edit its centre and \
+             half-size below.",
+            geometry::domain::REFINEMENT_BOX_MARGIN_CHORDS,
+            geometry::domain::REFINEMENT_BOX_WAKE_CHORDS
+        )
+    }
+
+    /// Issue #83 review: the warning shown next to box `number`'s centre fields when part of
+    /// the box lies outside the domain.
+    pub fn box_leaves_domain_warning(number: usize) -> String {
+        format!(
+            "Box {number} extends outside the domain; the part outside refines nothing. Move it \
+             or shrink its half-size to keep it inside."
+        )
+    }
+
+    /// Issue #83: each refinement box's bounds and its editable centre and half-size. Issue
+    /// #83 review: values are not clamped. A half-size that is not greater than 0 (or any
+    /// non-finite value) shows its problem and fix next to the field, and `write_case` refuses
+    /// to mesh with it.
+    fn render_refinement_boxes(&mut self, ui: &mut egui::Ui) {
+        let speed = self
+            .imported_mesh
+            .as_ref()
+            .map(|m| (m.bounding_box().extent(0) as f64 * 0.01).max(1e-6))
+            .unwrap_or(0.01);
+        let error = ui.visuals().error_fg_color;
+        let warn = ui.visuals().warn_fg_color;
+        for i in 0..self.refinement_boxes.len() {
+            let number = i + 1;
+            let bounds = self.refinement_box_bounds_text(i).unwrap_or_default();
+            let leaves = self.imported_mesh.as_ref().is_some_and(|m| {
+                self.refinement_boxes[i].problem(number).is_none()
+                    && self.refinement_boxes[i].leaves_domain(m, &self.domain)
+            });
+            ui.label(format!("Refinement box {number}"));
+            for half_size in [false, true] {
+                let title = if half_size { "half-size" } else { "centre" };
+                ui.horizontal(|ui| {
+                    for (axis, name) in geometry::domain::AXES.iter().enumerate() {
+                        let rb = &mut self.refinement_boxes[i];
+                        let value = if half_size {
+                            &mut rb.half_extents[axis]
+                        } else {
+                            &mut rb.center[axis]
+                        };
+                        let label = ui.label(format!("Box {number} {title} {name}"));
+                        let response = ui
+                            .add(egui::DragValue::new(value).speed(speed))
+                            .labelled_by(label.id);
+                        let field = if half_size {
+                            S01Field::BoxHalfSize { index: i, axis }
+                        } else {
+                            S01Field::BoxCentre { index: i, axis }
+                        };
+                        if self.focus_request == Some(field) {
+                            response.request_focus();
+                            self.focus_request = None;
+                        }
+                    }
+                });
+                let rb = self.refinement_boxes[i];
+                for axis in 0..3 {
+                    let problem = if half_size {
+                        rb.half_size_problem(number, axis)
+                    } else {
+                        rb.centre_problem(number, axis)
+                    };
+                    if let Some(problem) = problem {
+                        ui.colored_label(error, problem);
+                    }
+                }
+                if !half_size && leaves {
+                    ui.colored_label(warn, Self::box_leaves_domain_warning(number));
+                }
+            }
+            ui.label(bounds);
         }
     }
 
@@ -1226,14 +1434,35 @@ impl GeometryWorkspace {
 
         ui.separator();
         ui.label("Domain & Refinement");
+        // Issue #83 review: a chord value that is not greater than 0 shows its problem and fix
+        // next to the field (and write_case refuses to mesh with it).
+        let error = ui.visuals().error_fg_color;
         ui.horizontal(|ui| {
-            ui.label("Upstream (chords)");
-            ui.add(egui::DragValue::new(&mut self.domain.upstream_chords));
+            let label = ui.label("Upstream (chords)");
+            let response = ui
+                .add(egui::DragValue::new(&mut self.domain.upstream_chords))
+                .labelled_by(label.id);
+            if self.focus_request == Some(S01Field::Upstream) {
+                response.request_focus();
+                self.focus_request = None;
+            }
         });
+        if let Some(problem) = self.domain.upstream_problem() {
+            ui.colored_label(error, problem);
+        }
         ui.horizontal(|ui| {
-            ui.label("Downstream (chords)");
-            ui.add(egui::DragValue::new(&mut self.domain.downstream_chords));
+            let label = ui.label("Downstream (chords)");
+            let response = ui
+                .add(egui::DragValue::new(&mut self.domain.downstream_chords))
+                .labelled_by(label.id);
+            if self.focus_request == Some(S01Field::Downstream) {
+                response.request_focus();
+                self.focus_request = None;
+            }
         });
+        if let Some(problem) = self.domain.downstream_problem() {
+            ui.colored_label(error, problem);
+        }
         match (self.domain_dimensions(), self.length_units()) {
             (Some((upstream, downstream)), Some(units)) => {
                 ui.label(format!(
@@ -1254,9 +1483,11 @@ impl GeometryWorkspace {
         if ui.button("Add Refinement Box").clicked() {
             self.add_refinement_box();
         }
-        for label in self.refinement_box_labels() {
-            ui.label(label);
+        if let Some(problem) = &self.add_box_problem {
+            ui.colored_label(error, problem);
         }
+        ui.label(Self::refinement_box_sizing_note());
+        self.render_refinement_boxes(ui);
 
         ui.separator();
         ui.label("Material point (checked before meshing)");
@@ -2037,7 +2268,22 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
-    /// TOR-01-uyJdbzz: "Add Refinement Box" produces exactly one box sized from the mesh.
+    /// Issue #83 review: bounds read to 4 significant figures with no trailing zeros, so small
+    /// bodies in metres never read as 0.00.
+    #[test]
+    fn test_issue_83_bounds_use_significant_figures() {
+        assert_eq!(significant(2500.0, 4), "2500");
+        assert_eq!(significant(-0.5, 4), "-0.5");
+        assert_eq!(significant(0.012345, 4), "0.01235");
+        assert_eq!(significant(0.0004, 4), "0.0004");
+        assert_eq!(significant(123456.0, 4), "123456");
+        assert_eq!(significant(0.0, 4), "0");
+        assert_eq!(significant(-0.00001, 1), "-0.00001");
+    }
+
+    /// TOR-01-uyJdbzz: "Add Refinement Box" produces exactly one box around the mesh. Issue #83:
+    /// for the unit cube (chord 1) the box is the cube plus 0.5 upstream and on each side and
+    /// 1.5 downstream, (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5), and S-01 shows those bounds.
     #[test]
     fn test_add_refinement_box_after_import() {
         let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
@@ -2051,10 +2297,22 @@ endsolid cube
         screen.add_refinement_box();
 
         assert_eq!(screen.refinement_boxes.len(), 1);
-        let rb = screen.refinement_boxes[0];
-        for half_extent in rb.half_extents {
-            assert!((half_extent - 0.5).abs() < 0.01);
+        let (min, max) = screen.refinement_boxes[0].bounds();
+        let body = screen.imported_mesh.as_ref().unwrap().bounding_box();
+        let chord = body.extent(0);
+        for a in 0..3 {
+            assert!(
+                (min[a] - (body.min[a] - 0.5 * chord)).abs() < 0.01,
+                "{min:?}"
+            );
+            let margin = if a == 0 { 1.5 } else { 0.5 };
+            assert!(
+                (max[a] - (body.max[a] + margin * chord)).abs() < 0.01,
+                "{max:?}"
+            );
         }
+        let text = screen.refinement_box_bounds_text(0).unwrap();
+        assert!(text.starts_with("From ("), "{text}");
         assert!(
             screen
                 .geometry_tree_lines()

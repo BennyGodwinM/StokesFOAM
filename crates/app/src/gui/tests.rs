@@ -1487,6 +1487,11 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
     }
 
     // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
+    // First let the writer finish what opening the project queued (its first project-file
+    // save): under load it can still be writing — a temp file renamed into `dir` — while the
+    // folder is being deleted, and `remove_dir_all` then fails with "directory not empty".
+    // The app itself always flushes before it lets go of a project (`open_project`, `on_exit`).
+    app.writer.flush();
     std::fs::remove_dir_all(&dir).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
     app.writer.flush();
@@ -5924,6 +5929,92 @@ fn test_tor_04_gavlft0_run_refused_when_chosen_is_missing() {
     );
 }
 
+/// In S-07 (already open): chooses OpenFOAM 11, saves, and closes the screen with Escape.
+fn choose_v11_in_settings(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    let output = shown(ctx, app, &["OpenFOAM 11   /opt/openfoam11"]);
+    let output = click(ctx, app, &output, "OpenFOAM 11   /opt/openfoam11");
+    click(ctx, app, &output, "Save");
+    assert_eq!(app.openfoam.choice.chosen, Some(v11()));
+    frame(
+        ctx,
+        app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(ctx, app, vec![]);
+    assert!(!app.openfoam.open);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-b66ezBU) — Given "Mesh" was refused because no
+/// installation was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM through the
+/// banner's "Open Settings" action, Then S-02 drops the stale refusal at once and offers "Mesh"
+/// again, And that Mesh runs with OpenFOAM 11 — no relaunch.
+#[test]
+fn test_issue_98_mesh_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    let refusal = app.mesh.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_ne!(app.mesh.state, MeshState::Error);
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v11()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 (TOR-04-YpbpMsh, TOR-04-Dlcn7iN) — Given "Run" was refused because no installation
+/// was chosen, When the user chooses OpenFOAM 11 in Settings > OpenFOAM, Then S-04 drops the
+/// stale refusal at once and offers "Run" again, And that Run starts a solver.
+#[test]
+fn test_issue_98_run_refusal_clears_once_an_installation_is_chosen() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-run");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    let refusal = app.run_monitoring.error.clone().unwrap().problem;
+    let output = shown(&ctx, &mut app, &[refusal.as_str(), "Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    choose_v11_in_settings(&ctx, &mut app);
+
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    assert!(!painted(&output, &refusal), "the stale refusal is gone");
+    assert!(!painted(&output, "Open Settings"));
+    assert_eq!(app.run_monitoring.state, RunScreenState::Empty);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the solver started");
+    assert_ne!(app.run_monitoring.state, RunScreenState::Error);
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 — a refusal that still holds (detection still finds several installations and none
+/// is chosen) is not cleared by closing Settings without choosing.
+#[test]
+fn test_issue_98_refusal_stays_while_still_unusable() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-stays", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    click_mesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Error);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.state, MeshState::Error);
+    assert!(app.mesh.error.as_ref().unwrap().opens_settings());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// TOR-04-YpbpMsh — with OpenFOAM 11 chosen, meshing and the S-04 run both use it: each backend
 /// is made for /opt/openfoam11 (its bashrc is what the bridge sources) and the solver is
 /// `foamRun -solver incompressibleFluid`; with v2406 chosen instead, the convergence study is
@@ -6879,6 +6970,576 @@ fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Issue #83 (TOR-01-uyJdbzz): on S-01, "Add Refinement Box" adds a box around the body with
+/// room for fluid: the screen states how it is sized, shows its bounds (the unit cube plus 0.5
+/// upstream and on each side and 1.5 downstream, in the project's unit), and offers labelled
+/// centre and half-size fields for each axis. Editing the box's centre moves the bounds shown.
+#[test]
+fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
+    let dir = unique_dir("issue-83-box");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Add Refinement Box"]);
+    assert!(painted(
+        &output,
+        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note()
+    ));
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    let bounds = "From (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5) m";
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Refinement box 1",
+            bounds,
+            "Box 1 centre X",
+            "Box 1 centre Y",
+            "Box 1 centre Z",
+            "Box 1 half-size X",
+            "Box 1 half-size Y",
+            "Box 1 half-size Z",
+        ],
+    );
+    assert!(painted(&output, bounds));
+    app.geometry.refinement_boxes[0].center[0] += 1.0;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &["From (0.5, -0.5, -0.5) to (3.5, 1.5, 1.5) m"],
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #83 review (Forms, no silent fallback): on S-01 a box half-size of 0, a negative
+/// value, infinity, or NaN is not clamped. The field keeps the value and the problem and fix
+/// are shown next to it. A box moved partly out of the domain shows a warning by its centre
+/// fields. A domain chord value that is not greater than 0 shows its problem next to its
+/// field, and "Add Refinement Box" then adds no box and says why.
+#[test]
+fn test_issue_83_s01_invalid_box_and_domain_values_are_named_not_clamped() {
+    use crate::screens::geometry_workspace::GeometryWorkspace;
+    let dir = unique_dir("issue-83-invalid");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.geometry.add_refinement_box();
+    let good = app.geometry.refinement_boxes[0];
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    frames_until_visible(&ctx, &mut app, &["Box 1 half-size X"]);
+
+    let problem = "Box 1 half-size X must be a number greater than 0. Enter a positive size.";
+    for bad in [0.0f32, -2.0, f32::INFINITY, f32::NAN] {
+        app.geometry.refinement_boxes[0] = good;
+        app.geometry.refinement_boxes[0].half_extents[0] = bad;
+        frames_until_visible(&ctx, &mut app, &[problem]);
+        // Never clamped into a valid size. (egui's DragValue itself turns NaN into infinity,
+        // which is just as invalid and still shows the problem.)
+        let kept = app.geometry.refinement_boxes[0].half_extents[0];
+        assert!(
+            kept.to_bits() == bad.to_bits() || (bad.is_nan() && kept.is_infinite()),
+            "{bad} was changed to {kept}"
+        );
+        assert!(
+            app.geometry.refinement_boxes[0]
+                .half_size_problem(1, 0)
+                .is_some(),
+            "{bad} -> {kept} must stay a named problem"
+        );
+    }
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.refinement_boxes[0].center[0] = -1.0e6;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[GeometryWorkspace::box_leaves_domain_warning(1).as_str()],
+    );
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.domain.upstream_chords = -1.0;
+    let upstream = "Upstream (chords) must be a number of 0 or more. Enter 0 or a positive number \
+                    of chords.";
+    let output = frames_until_visible(&ctx, &mut app, &[upstream]);
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    frames_until_visible(&ctx, &mut app, &[&format!("No box was added. {upstream}")]);
+    assert_eq!(app.geometry.refinement_boxes.len(), 1, "no box was added");
+
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Presses Ctrl+Z (`shift`: Ctrl+Shift+Z) as one real keyboard frame.
+fn press_undo_keys(ctx: &egui::Context, app: &mut StokesFoamApp, shift: bool) {
+    let modifiers = if shift {
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::COMMAND
+    };
+    let size = WINDOW_SIZE.with(|s| s.get());
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![key(egui::Key::Z, modifiers)],
+        modifiers,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
+}
+
+/// Issue #57: meshes on S-02, then sets up the case on S-03 and clicks Solve. `second_mesh` is
+/// the stub the next (re-)mesh run gets. Returns the `fvSchemes` Solve wrote.
+fn mesh_then_solve(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    case_dir: &Path,
+    second_mesh: StubBackend,
+) -> String {
+    use case_writer::wizard_state::PatchRole;
+    mesh_through_s02(ctx, app);
+    let slot = Mutex::new(Some(second_mesh));
+    app.mesh_backend = Box::new(move |_| {
+        Box::new(
+            slot.lock()
+                .unwrap()
+                .take()
+                .expect("one re-mesh run per test"),
+        )
+    });
+    app.mesh.override_recorded = true; // the Case Setup tab is unlocked whatever the checks say
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[
+                MeshPatch {
+                    name: "wing".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "domain".to_string(),
+                    patch_type: Some("patch".to_string()),
+                },
+            ],
+        );
+        let w = &mut app.case_setup.wizard;
+        w.patch_roles[0].role = Some(PatchRole::Wall);
+        w.patch_roles[1].role = Some(PatchRole::Freestream);
+        w.inlet_velocity_text = "25".to_string();
+        w.turbulence_intensity_text = "5".to_string();
+        w.turbulence_length_scale_text = "0.01".to_string();
+        app.case_setup.step_index = 3;
+    });
+    app.active_tab = 2;
+    let output = frames_until_visible(ctx, app, &["Solve"]);
+    click(ctx, app, &output, "Solve");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert!(app.tab_enabled(3));
+    std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap()
+}
+
+/// Issue #57 — re-meshing replaces Case Setup's controlDict/fvSchemes/fvSolution with the
+/// meshing versions. Given the re-mesh left the same mesh on disk, When the user presses Ctrl+Z
+/// back to the solved step, Then the Case Setup files are written again from that step (the
+/// case on disk is the one Solve wrote), And F5 then starts the solver on it.
+#[test]
+fn test_issue_57_undo_past_a_remesh_rewrites_the_case_setup_files_then_f5_runs() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-same-mesh", 1);
+    let solved_schemes = mesh_then_solve(
+        &ctx,
+        &mut app,
+        &case_dir,
+        StubBackend::new()
+            .with_simulated_decomposition(1, "constant/polyMesh")
+            .with_golden_snappy_log(),
+    );
+    let solved_solution = std::fs::read_to_string(case_dir.join("system/fvSolution")).unwrap();
+
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    assert!(!app.case_setup.solved, "the re-mesh locked Run");
+    let meshing_schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+    assert_ne!(
+        meshing_schemes, solved_schemes,
+        "the re-mesh replaced fvSchemes"
+    );
+
+    for _ in 0..4 {
+        if app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    assert!(app.case_setup.solved, "Ctrl+Z reached the solved step");
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        solved_schemes,
+        "the case on disk is the one Solve wrote"
+    );
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSolution")).unwrap(),
+        solved_solution
+    );
+
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "F5 started the solver");
+    app.run_monitoring.stop();
+    frame(&ctx, &mut app, vec![]);
+
+    // Ctrl+Shift+Z goes forward again to the unsolved steps: Run locks again.
+    while app.undo.can_redo() {
+        press_undo_keys(&ctx, &mut app, true);
+    }
+    assert!(!app.case_setup.solved);
+    assert!(!app.tab_enabled(3));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 — Given the re-mesh left a different mesh on disk, When the user presses Ctrl+Z,
+/// Then the undo is refused with the reason and the next action, the case files are untouched,
+/// Run stays locked, And F5 starts no solver (it would run the meshing dictionaries).
+#[test]
+fn test_issue_57_undo_past_a_remesh_that_changed_the_mesh_is_refused_and_f5_does_nothing() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-new-mesh", 1);
+    let owner = "FoamFile\n{\n    note        \"nPoints:64 nCells:27 nFaces:108\";\n}\n";
+    mesh_then_solve(
+        &ctx,
+        &mut app,
+        &case_dir,
+        StubBackend::new()
+            .with_simulated_decomposition(1, "constant/polyMesh")
+            .with_golden_snappy_log()
+            .with_program_files(
+                "snappyHexMesh",
+                vec![("constant/polyMesh/owner".to_string(), owner.to_string())],
+            ),
+    );
+
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    assert!(!app.case_setup.solved);
+    let meshing_schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("the undo was refused");
+    assert_eq!(
+        banner.display_text(),
+        "Cannot undo: the mesh on disk is from a different mesh run than the one this step \
+         shows, and undo cannot bring a mesh back. To use other mesh settings, change them on \
+         the Mesh Workspace (S-02) and click Re-mesh."
+    );
+    let output = shown(&ctx, &mut app, &[banner.problem.as_str()]);
+    assert!(painted(&output, &banner.next_action));
+    assert!(!app.case_setup.solved);
+    assert!(!app.tab_enabled(3));
+    assert!(app.undo.can_undo(), "the undo stack is unchanged");
+    assert!(!app.undo.can_redo(), "nothing was undone");
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        meshing_schemes,
+        "no file was rewritten"
+    );
+
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "F5 started no solver");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 — an undo back to a solved step needs the Case Setup files written again; while
+/// meshing runs (the mesher is using the case files) it is refused, naming what to wait for.
+#[test]
+fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_meshing_runs() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-busy", 1);
+    mesh_then_solve(
+        &ctx,
+        &mut app,
+        &case_dir,
+        StubBackend::new()
+            .with_simulated_decomposition(1, "constant/polyMesh")
+            .with_golden_snappy_log()
+            .with_delay_polls(1_000_000),
+    );
+    app.active_tab = 1;
+    click_remesh_button(&ctx, &mut app);
+    assert_eq!(app.mesh.state, MeshState::Loading);
+    assert!(!app.case_setup.solved);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo while meshing is running"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(!app.case_setup.solved);
+    // Once meshing is cancelled, the same Ctrl+Z goes through and the refusal goes away.
+    app.mesh.cancel_mesh();
+    frame(&ctx, &mut app, vec![]);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.case_setup.solved, "{:?}", app.project_banner);
+    assert!(app.project_banner.is_none(), "the stale refusal is cleared");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Clicks "Re-mesh" on a meshed S-02 (the Populated state's button).
+fn click_remesh_button(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    let output = frames_until_visible(ctx, app, &[crate::screens::mesh_workspace::REMESH_LABEL]);
+    let pos = rect_of(&output, crate::screens::mesh_workspace::REMESH_LABEL).center();
+    frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    frame(ctx, app, vec![pointer(pos, true)]);
+    frame(ctx, app, vec![pointer(pos, false)]);
+    frame(ctx, app, vec![]);
+}
+
+/// Clicks "Re-mesh" and runs frames until that run has finished.
+fn remesh_through_s02(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    click_remesh_button(ctx, app);
+    frames_until(ctx, app, "the re-mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+}
+
+/// Issue #57, against the real solvers (v2406 and OpenFOAM 11, WSL `Ubuntu`, 1 core): mesh →
+/// Case Setup "Solve" → re-mesh with the same settings (the meshing dictionaries replace the
+/// solver's) → Ctrl+Z back to the solved step → the case files are the ones Solve wrote → F5
+/// runs the real solver to "End". Then a re-mesh with a coarser base cell size → Ctrl+Z is
+/// refused with its reason, Run stays locked, and F5 starts nothing.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_57_real_undo_past_a_remesh_on_both_versions() {
+    let evidence = std::env::var_os("STOKESFOAM_EVIDENCE_DIR").map(PathBuf::from);
+    let mut report = String::new();
+    for installation in [v2406(), v11()] {
+        let label = installation.version.label();
+        let (dir, case_dir, mut app, ctx, _) = s02_app(&format!("real-issue57-{label}"), 1);
+        app.mesh_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+        app.openfoam
+            .set_probe(Arc::new(wsl2_bridge::installation::WslProbe));
+        app.openfoam.choice.chosen = Some(installation.clone());
+        app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+        settle_detection(&mut app);
+        assert_eq!(app.openfoam.usable(), Ok(installation.clone()));
+        let wait_mesh = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(900);
+            while app.mesh.state == MeshState::Loading {
+                frame(ctx, app, vec![]);
+                assert!(std::time::Instant::now() < deadline, "meshing timed out");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let outcome = app.mesh.last_outcome.clone().unwrap();
+            assert!(
+                outcome.stage_failed.is_none(),
+                "{label}: meshing failed: {:?}\n{}",
+                app.mesh.error,
+                outcome.log_text
+            );
+        };
+
+        // Mesh (coarse, to keep the run short), then Case Setup's Solve through S-03.
+        app.mesh.resolution.base = "0.3".to_string();
+        app.mesh.resolution.base_derived = false;
+        click_mesh_button(&ctx, &mut app);
+        wait_mesh(&ctx, &mut app);
+        let patches =
+            crate::screens::case_setup_wizard::mesh_patches(&case_dir, &app.geometry.patches)
+                .expect("mesh patches");
+        app.mesh.override_recorded = true;
+        app.with_undo_snapshot(|app| {
+            app.case_setup.start(
+                case_writer::wizard_state::SolverFamily::SteadyIncompressibleRans,
+                &patches,
+            );
+            let wizard = &mut app.case_setup.wizard;
+            wizard.inlet_velocity_text = "10".to_string();
+            wizard.turbulence_intensity_text = "5".to_string();
+            wizard.turbulence_length_scale_text = "0.1".to_string();
+            wizard.kinematic_viscosity_text = "1.5e-5".to_string();
+            for role in &mut wizard.patch_roles {
+                if role.constraint_type().is_some() {
+                    continue;
+                }
+                let name = role.patch_name.to_lowercase();
+                role.role = Some(if name.contains("inlet") {
+                    case_writer::wizard_state::PatchRole::Inlet
+                } else if name.contains("outlet") {
+                    case_writer::wizard_state::PatchRole::Outlet
+                } else if name == "wing" || name == "fuselage" {
+                    case_writer::wizard_state::PatchRole::Wall
+                } else {
+                    case_writer::wizard_state::PatchRole::Freestream
+                });
+            }
+            app.case_setup.step_index = 3;
+        });
+        app.active_tab = 2;
+        let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+        click(&ctx, &mut app, &output, "Solve");
+        assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+        let read = |name: &str| std::fs::read_to_string(case_dir.join(name)).unwrap();
+        let solved = [
+            read("system/controlDict"),
+            read("system/fvSchemes"),
+            read("system/fvSolution"),
+        ];
+
+        // Re-mesh with the same settings: Run locks; the meshing dictionaries are on disk.
+        app.active_tab = 1;
+        click_remesh_button(&ctx, &mut app);
+        wait_mesh(&ctx, &mut app);
+        assert!(!app.case_setup.solved, "{label}: the re-mesh locked Run");
+        assert_ne!(
+            read("system/fvSchemes"),
+            solved[1],
+            "{label}: meshing fvSchemes"
+        );
+
+        // Ctrl+Z back to the solved step: the files are the ones Solve wrote.
+        for _ in 0..6 {
+            if app.case_setup.solved || app.project_banner.is_some() {
+                break;
+            }
+            press_undo_keys(&ctx, &mut app, false);
+        }
+        assert!(
+            app.case_setup.solved,
+            "{label}: {:?}",
+            app.project_banner.as_ref().map(|b| b.display_text())
+        );
+        assert_eq!(
+            read("system/controlDict"),
+            solved[0],
+            "{label}: controlDict"
+        );
+        assert_eq!(read("system/fvSchemes"), solved[1], "{label}: fvSchemes");
+        assert_eq!(read("system/fvSolution"), solved[2], "{label}: fvSolution");
+
+        // F5 runs the real solver on it (a short run).
+        let control =
+            run_control::sweep::set_top_level_entry(&read("system/controlDict"), "endTime", "20")
+                .expect("endTime set");
+        std::fs::write(case_dir.join("system/controlDict"), control).unwrap();
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+        );
+        assert!(
+            app.run_monitoring.is_running(),
+            "{label}: F5 started the solver"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+        while app.run_monitoring.is_running() {
+            app.run_monitoring.poll();
+            assert!(std::time::Instant::now() < deadline, "solve timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let record = app.run_monitoring.history.records.last().unwrap().clone();
+        let run_log =
+            std::fs::read_to_string(record.log_path.as_ref().expect("a solver log")).unwrap();
+        assert!(
+            app.run_monitoring.error.is_none(),
+            "{label}: {:?}\n{run_log}",
+            app.run_monitoring.error
+        );
+        let last_line = run_log
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(last_line, "End", "{label}: the solver log ends with End");
+        let runs_after_f5 = app.run_monitoring.history.records.len();
+        report.push_str(&format!(
+            "{label}: same-mesh re-mesh -> Ctrl+Z restored solved files (controlDict, fvSchemes, \
+             fvSolution byte-equal) -> F5 solver log ends '{last_line}' ({} lines)\n",
+            run_log.lines().count()
+        ));
+
+        // A re-mesh with a coarser base cell size, then Ctrl+Z: refused, Run stays locked.
+        app.active_tab = 1;
+        app.mesh.resolution.base = "0.4".to_string();
+        app.mesh.resolution.base_derived = false;
+        frame(&ctx, &mut app, vec![]);
+        click_remesh_button(&ctx, &mut app);
+        wait_mesh(&ctx, &mut app);
+        assert!(!app.case_setup.solved);
+        let meshing_schemes = read("system/fvSchemes");
+        app.project_banner = None;
+        press_undo_keys(&ctx, &mut app, false);
+        let banner = app
+            .project_banner
+            .clone()
+            .unwrap_or_else(|| panic!("{label}: the undo past a changed mesh was refused"));
+        assert!(
+            banner.problem.starts_with("Cannot undo: the mesh on disk"),
+            "{label}: {}",
+            banner.display_text()
+        );
+        assert!(!app.case_setup.solved && !app.tab_enabled(3));
+        assert_eq!(
+            read("system/fvSchemes"),
+            meshing_schemes,
+            "{label}: untouched"
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+        );
+        assert!(
+            !app.run_monitoring.is_running(),
+            "{label}: F5 started nothing"
+        );
+        assert_eq!(app.run_monitoring.history.records.len(), runs_after_f5);
+        report.push_str(&format!(
+            "{label}: changed-mesh re-mesh -> Ctrl+Z refused: \"{}\"; Run locked; F5 started \
+             nothing\n",
+            banner.display_text()
+        ));
+        if let Some(evidence) = &evidence {
+            let out = evidence.join(label);
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("run.log"), &run_log).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    eprintln!("{report}");
+    if let Some(evidence) = &evidence {
+        std::fs::write(evidence.join("summary.txt"), &report).unwrap();
+    }
+}
+
 /// Issue #91: menu labels read while other threads allocate and fill memory (what a parallel
 /// test run does) must always be the real labels. `labels` is the reader under test.
 #[cfg(windows)]
@@ -6932,6 +7593,257 @@ fn test_issue_91_native_menu_labels_hold_under_allocation_churn() {
         wrong.len(),
         wrong.first()
     );
+}
+
+/// Issue #57 review: a stub re-mesh that leaves the same mesh as `s02_app`'s first run.
+fn same_mesh_again() -> StubBackend {
+    StubBackend::new()
+        .with_simulated_decomposition(1, "constant/polyMesh")
+        .with_golden_snappy_log()
+}
+
+/// Issue #57 review: makes one edit that writes no file (the domain), so Ctrl+Z goes back to
+/// the solved step without anything else changing.
+fn unrelated_edit(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords += 1.0);
+    frame(ctx, app, vec![]);
+}
+
+/// Issue #57 review — Given a solved case whose `0/U` was then edited by hand in a text editor,
+/// When the user undoes an unrelated edit back to the solved step (which would write the Case
+/// Setup files again), Then the undo is refused naming `0/U` and the next action, And the hand
+/// edit is still on disk — never overwritten silently.
+#[test]
+fn test_issue_57_undo_never_overwrites_a_hand_edit() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-hand-edit", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let hand = format!(
+        "{}\n// edited by hand\n",
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap()
+    );
+    std::fs::write(case_dir.join("0/U"), &hand).unwrap();
+    unrelated_edit(&ctx, &mut app);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert_eq!(
+        banner.problem,
+        "Cannot undo: this step needs the Case Setup files written again, and 0/U changed \
+         outside StokesFOAM since it last wrote it."
+    );
+    assert!(banner
+        .next_action
+        .contains("click Solve on Case Setup (S-03)"));
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        hand,
+        "the hand edit is kept"
+    );
+    assert!(
+        app.undo.can_undo() && !app.undo.can_redo(),
+        "nothing was undone"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given a solved case that a stopped run left set to resume (`startFrom
+/// latestTime;` in its controlDict), When the user undoes an unrelated edit back to the solved
+/// step, Then nothing is refused or rewritten, And the controlDict still resumes from the latest
+/// time.
+#[test]
+fn test_issue_57_undo_keeps_resume_start_from() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-resume", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let control = std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap();
+    let resumed = run_control::sweep::set_top_level_entry(&control, "startFrom", "latestTime")
+        .expect("startFrom set");
+    std::fs::write(case_dir.join("system/controlDict"), &resumed).unwrap();
+    let schemes = std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap();
+    unrelated_edit(&ctx, &mut app);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/controlDict")).unwrap(),
+        resumed,
+        "Resume's startFrom is kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        schemes
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given a same-mesh re-mesh replaced the solver dictionaries, When the
+/// rewrite Ctrl+Z needs fails part-way (`0/nut` cannot be written), Then the undo is refused
+/// with the reason, every Case Setup file is put back exactly as it was (all-or-nothing), And
+/// Run stays locked.
+#[test]
+fn test_issue_57_failed_rewrite_puts_every_file_back() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-rollback", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    let before: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    let nut = case_dir.join("0/nut");
+    let mut readonly = std::fs::metadata(&nut).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&nut, readonly).unwrap();
+    for _ in 0..4 {
+        if app.project_banner.is_some() || app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    let mut writable = std::fs::metadata(&nut).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&nut, writable).unwrap();
+    let banner = app.project_banner.clone().expect("the rewrite failed");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo: the case files for that step could not be written again"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(
+        banner
+            .problem
+            .ends_with("Every file was put back as it was."),
+        "{}",
+        banner.problem
+    );
+    let after: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    assert_eq!(after, before, "every Case Setup file is as it was");
+    assert!(!app.case_setup.solved && !app.tab_enabled(3));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Redo is checked like Undo: Given Ctrl+Z went back past a same-mesh
+/// re-mesh, When the mesh on disk is then replaced (another program, another run) and the user
+/// presses Ctrl+Shift+Z, Then the redo is refused with the reason, And nothing changes (the
+/// step can still be redone, Run stays as it was).
+#[test]
+fn test_issue_57_redo_is_refused_when_the_mesh_changed() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-redo", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    for _ in 0..4 {
+        if app.case_setup.solved {
+            break;
+        }
+        press_undo_keys(&ctx, &mut app, false);
+    }
+    assert!(app.case_setup.solved && app.project_banner.is_none());
+    while app.undo.can_redo() {
+        let redone = app.undo.can_redo();
+        std::fs::write(
+            case_dir.join("constant/polyMesh/owner"),
+            "FoamFile\n{\n    note        \"nCells:64\";\n}\n",
+        )
+        .unwrap();
+        press_undo_keys(&ctx, &mut app, true);
+        if app.project_banner.is_some() {
+            assert!(redone);
+            break;
+        }
+    }
+    let banner = app.project_banner.clone().expect("a redo was refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot redo: the mesh on disk is from a different mesh run"),
+        "{}",
+        banner.display_text()
+    );
+    assert!(app.undo.can_redo(), "the refused step can still be redone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — a state saved before the stamps were recorded (`disk_stamp` and
+/// `written_stamp` both `None`, as in a project from before issue #57): its mesh cannot be
+/// checked, so that check is skipped (documented in `reconcile_case_files`), and as it says
+/// the case was written, the Case Setup files are written again from it — unless one was
+/// edited by hand, which the other tests cover.
+#[test]
+fn test_issue_57_legacy_state_without_stamps_skips_the_mesh_check_and_rewrites() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-legacy", 1);
+    let solved_schemes = mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    let mut legacy = app.current_project_state();
+    legacy.mesh.disk_stamp = None;
+    legacy.case_setup.written_stamp = None;
+    app.active_tab = 1;
+    remesh_through_s02(&ctx, &mut app);
+    frame(&ctx, &mut app, vec![]);
+    // A different mesh on disk: with no stamp, the legacy step cannot tell.
+    std::fs::write(
+        case_dir.join("constant/polyMesh/owner"),
+        "FoamFile\n{\n    note        \"nCells:64\";\n}\n",
+    )
+    .unwrap();
+    app.undo.push(legacy);
+    press_undo_keys(&ctx, &mut app, false);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("system/fvSchemes")).unwrap(),
+        solved_schemes,
+        "written again from the legacy step"
+    );
+    assert!(app.case_setup.written_stamp.is_some(), "stamped now");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #57 review — Given the solver is running, When Ctrl+Z goes to a step whose Case Setup
+/// files must be written again, Then it is refused while the run uses them, naming what to wait
+/// for, And no file is touched.
+#[test]
+fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_the_solver_runs() {
+    let (dir, case_dir, mut app, ctx, _) = s02_app("issue57-solving", 1);
+    mesh_then_solve(&ctx, &mut app, &case_dir, same_mesh_again());
+    frame(&ctx, &mut app, vec![]);
+    let mut legacy = app.current_project_state();
+    legacy.case_setup.written_stamp = None;
+    queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F5, egui::Modifiers::NONE)],
+    );
+    assert!(app.run_monitoring.is_running());
+    let before: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    app.undo.push(legacy);
+    press_undo_keys(&ctx, &mut app, false);
+    let banner = app.project_banner.clone().expect("refused");
+    assert!(
+        banner
+            .problem
+            .starts_with("Cannot undo while the solver is running"),
+        "{}",
+        banner.display_text()
+    );
+    let after: Vec<Option<Vec<u8>>> = crate::case_files::SETUP_FILES
+        .iter()
+        .map(|f| std::fs::read(case_dir.join(f)).ok())
+        .collect();
+    assert_eq!(after, before, "no file touched");
+    app.run_monitoring.stop();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Issue #53 / Layout floor: the window's client area at the 1024 x 768 minimum (the native
@@ -7142,4 +8054,377 @@ fn cube_with_one_hole_stl() -> String {
     let start = cube.find("facet normal").unwrap();
     let end = cube.find("endfacet\n").unwrap() + "endfacet\n".len();
     format!("{}{}", &cube[..start], &cube[end..])
+}
+
+/// Issue #100 (TOR-02-5mrbAla): on the Mesh Workspace (S-02), the Box zone row's bounds follow
+/// the S-01 box. Moving or resizing the box (same box count, same geometry) shows the new
+/// bounds on the next frame.
+#[test]
+fn test_issue_100_s02_box_bounds_follow_a_moved_or_resized_s01_box() {
+    let dir = unique_dir("issue-100-box");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.refinement_boxes = vec![geometry::domain::RefinementBox {
+        center: [0.5, 0.5, 0.5],
+        half_extents: [1.0, 1.0, 1.0],
+    }];
+    app.active_tab = 1;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Geometry box 1 (Box)",
+            "from (-0.5, -0.5, -0.5) to (1.5, 1.5, 1.5) m",
+        ],
+    );
+    app.geometry.refinement_boxes[0].center[0] = 2.5;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, "from (1.5, -0.5, -0.5) to (3.5, 1.5, 1.5) m"),
+        "moved: {:?}",
+        text_list(&output)
+    );
+    app.geometry.refinement_boxes[0].half_extents[1] = 0.25;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, "from (1.5, 0.25, -0.5) to (3.5, 0.75, 1.5) m"),
+        "resized: {:?}",
+        text_list(&output)
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #98 review: runs frames until the running detection has settled, asserting `during`
+/// on every frame while it still runs (each detection here takes `DETECTION_DELAY`).
+fn frames_while_detecting(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    mut during: impl FnMut(&StokesFoamApp, &egui::FullOutput),
+) -> egui::FullOutput {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut busy_frames = 0;
+    loop {
+        let busy = app.openfoam.is_busy();
+        let output = frame(ctx, app, vec![]);
+        if !busy && !app.openfoam.is_busy() {
+            assert!(
+                busy_frames > 0,
+                "the detection was still running for some frames"
+            );
+            return output;
+        }
+        busy_frames += 1;
+        during(app, &output);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detection never settled"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long each detection takes in the review tests below: long enough for several frames
+/// to run while it is still going.
+const DETECTION_DELAY: Duration = Duration::from_millis(300);
+
+const CHOSEN_11_MISSING: &str = "The chosen OpenFOAM installation 'Ubuntu:11' is missing.";
+
+/// Issue #98 review (TOR-04-GAvLFt0) — Given the chosen OpenFOAM 11 is missing (v2406 remains)
+/// and "Mesh" was refused, When the user opens Settings > OpenFOAM from the banner (a fresh
+/// detection runs) and closes it without choosing, Then the refusal stays on S-02 throughout —
+/// while the detection runs, after the screen closes, and once the detection finishes with 11
+/// still missing — and no mesher starts.
+#[test]
+fn test_issue_98_chosen_missing_refusal_survives_open_settings_and_close() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-missing", 1);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    with_installations(&mut app, &probe, Some(v11()));
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert!(app.mesh.showing_refusal());
+    let output = shown(&ctx, &mut app, &[CHOSEN_11_MISSING, "Open Settings"]);
+    probe.set_delay(DETECTION_DELAY);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    assert!(app.openfoam.open);
+    assert!(app.openfoam.is_busy(), "opening S-07 started a detection");
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(app.mesh.showing_refusal(), "kept while the detection runs");
+    });
+    assert!(
+        app.mesh.showing_refusal(),
+        "kept once it finds 11 still missing"
+    );
+
+    // Refresh again, then close S-07 (Escape) while it runs, choosing nothing.
+    app.openfoam.start_detection();
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.openfoam.open);
+    let output = frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(
+            app.mesh.showing_refusal(),
+            "kept after closing S-07 mid-detection"
+        );
+    });
+    assert!(app.mesh.showing_refusal());
+    assert!(
+        painted(&output, CHOSEN_11_MISSING),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(!painted(&output, "Mesh") || app.mesh.state == MeshState::Error);
+    assert!(seen.lock().unwrap().is_empty(), "no mesher started");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review (TOR-04-GAvLFt0, Run) — the same on S-04: a ChosenMissing refusal survives a
+/// detection (Refresh) that finishes with the chosen installation still missing, and no solver
+/// starts.
+#[test]
+fn test_issue_98_run_refusal_stays_when_detection_finds_it_still_missing() {
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-run-missing");
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    with_installations(&mut app, &probe, Some(v11()));
+    let taken = queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    probe.set_delay(DETECTION_DELAY);
+    app.openfoam.start_detection();
+    let output = frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    });
+    assert_eq!(app.run_monitoring.state, RunScreenState::Error);
+    assert!(
+        painted(&output, CHOSEN_11_MISSING),
+        "{:?}",
+        text_list(&output)
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "no solver started");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review (TOR-04-bUeOlDv) — Given "Mesh" was refused because no installation was
+/// found, When OpenFOAM v2406 is installed and a detection (Refresh) finds it as the only one,
+/// Then it is chosen automatically, the refusal clears without the user saving anything, And
+/// Mesh runs with v2406.
+#[test]
+fn test_issue_98_refusal_clears_on_the_automatic_single_installation_choice() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-auto", 1);
+    let probe = FixtureProbe::new().with_distribution("Ubuntu");
+    with_installations(&mut app, &probe, None);
+    let seen = record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    assert!(app.mesh.showing_refusal());
+    probe.install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    probe.set_delay(DETECTION_DELAY);
+    app.openfoam.start_detection();
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(
+            app.mesh.showing_refusal(),
+            "nothing is chosen until it settles"
+        );
+    });
+    assert_eq!(
+        app.openfoam.choice.chosen,
+        Some(v2406()),
+        "chosen automatically"
+    );
+    let output = shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!painted(&output, "Open Settings"));
+    assert!(!app.mesh.showing_refusal());
+    click_mesh_button(&ctx, &mut app);
+    frames_until(&ctx, &mut app, "the mesh run finishing", |app| {
+        app.mesh.state != MeshState::Loading
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![v2406()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #98 review — a probe that finishes later: Given the startup detection is still running
+/// (a slow WSL2 start) when the user clicks "Mesh", Then Mesh is refused as still looking and
+/// stays refused while the probe runs, And when the probe finishes and finds one installation,
+/// that one is chosen and the refusal clears on its own.
+#[test]
+fn test_issue_98_refusal_waits_for_a_probe_that_finishes_later() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-late", 1);
+    let probe =
+        FixtureProbe::new().with_install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    app.openfoam.set_probe(Arc::new(probe.clone()));
+    app.openfoam.choice.chosen = None;
+    // Any detection already in flight finishes first, so the slow one below is the one that runs.
+    settle_detection(&mut app);
+    app.openfoam.choice.chosen = None;
+    // Long enough that the Mesh click (several frames of a tall S-02) lands while it runs.
+    probe.set_delay(Duration::from_secs(3));
+    app.openfoam.detection = crate::screens::openfoam_settings::DetectionState::NotStarted;
+    app.openfoam.start_detection();
+    assert!(app.openfoam.is_busy());
+    let seen = record_mesh_installations(&mut app);
+    // Clicked while the probe runs (`click_mesh_button` would wait for it to finish).
+    let output = frames_until_visible(&ctx, &mut app, &["Mesh"]);
+    let button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    press_and_release_at(&ctx, &mut app, button.center());
+    assert!(app.openfoam.is_busy(), "the probe is still running");
+    assert!(app.mesh.showing_refusal());
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "StokesFOAM is still looking for OpenFOAM installations in WSL2.",
+            "Open Settings",
+        ],
+    );
+    assert!(app.openfoam.is_busy(), "{:?}", text_list(&output));
+    frames_while_detecting(&ctx, &mut app, |app, _| {
+        assert!(app.mesh.showing_refusal(), "kept while the probe runs");
+    });
+    assert_eq!(app.openfoam.choice.chosen, Some(v2406()));
+    shown(&ctx, &mut app, &["Mesh"]);
+    assert!(!app.mesh.showing_refusal());
+    assert!(seen.lock().unwrap().is_empty(), "nothing ran by itself");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The id of the widget with keyboard focus, and the rect of the widget it belongs to.
+fn focused_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let id = ctx.memory(|m| m.focused())?;
+    ctx.read_response(id).map(|r| r.rect)
+}
+
+/// Issue #98 review (UX Baseline "Keyboard & focus") — Given "Mesh" (then "Run") was refused
+/// and the user opened Settings > OpenFOAM from the banner's "Open Settings", When they choose
+/// OpenFOAM 11, save and close the screen, Then focus lands on the restored Mesh (Run) button —
+/// the "Open Settings" control that opened the screen no longer exists.
+#[test]
+fn test_issue_98_focus_moves_to_the_restored_control_when_settings_closes() {
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue98-focus-mesh", 1);
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    record_mesh_installations(&mut app);
+    click_mesh_button(&ctx, &mut app);
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let mesh_button = texts(&output)
+        .into_iter()
+        .filter(|(t, _)| t == "Mesh")
+        .map(|(_, r)| r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the Mesh button");
+    let focused = focused_rect(&ctx).expect("something has focus");
+    assert!(
+        focused.contains(mesh_button.center()),
+        "focus is on the Mesh button: {focused:?} vs {mesh_button:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (dir, _, _, mut app, ctx) = s04_app("issue98-focus-run");
+    with_installations(&mut app, &FixtureProbe::reference(), None);
+    let output = shown(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, "Run");
+    let output = shown(&ctx, &mut app, &["Open Settings"]);
+    press_and_release(&ctx, &mut app, &output, "Open Settings");
+    settle_detection(&mut app);
+    choose_v11_in_settings(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let run_button = rect_of(&output, RUN_BUTTON);
+    let focused = focused_rect(&ctx).expect("something has focus");
+    assert!(
+        focused.contains(run_button.center()),
+        "focus is on the Run button: {focused:?} vs {run_button:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Presses and releases the pointer at `pos` over three frames (the click lands in the last).
+fn press_and_release_at(ctx: &egui::Context, app: &mut StokesFoamApp, pos: egui::Pos2) {
+    frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    frame(ctx, app, vec![pointer(pos, true)]);
+    frame(ctx, app, vec![pointer(pos, false)]);
+}
+
+/// Issue #83 review: Mesh on S-02 with an invalid S-01 refinement-box half-size or domain
+/// chord value is refused with the field's own message (not "the case files could not be
+/// written", and not "material point outside the domain"), starts no process, writes no case,
+/// switches to the Geometry Workspace, and moves focus to the first invalid field there.
+#[test]
+fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_focuses_it() {
+    for (label, invalid_box) in [("box", true), ("chord", false)] {
+        let (dir, case_dir, mut app, ctx, observations) = s02_app(&format!("issue-83-{label}"), 1);
+        app.geometry.domain = geometry::domain::DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        app.geometry.add_refinement_box();
+        // The chord case also puts the material point outside the (inverted) domain: the
+        // chord problem must still be the one named.
+        let expected = if invalid_box {
+            app.geometry.refinement_boxes[0].half_extents[1] = 0.0;
+            "Box 1 half-size Y must be a number greater than 0. Enter a positive size."
+        } else {
+            app.geometry.domain.downstream_chords = -1.0;
+            app.geometry.material_point = [1.0e6, 0.5, 0.5];
+            "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of \
+             chords."
+        };
+        app.start_mesh_run();
+        assert_eq!(app.mesh.state, MeshState::Error, "{label}");
+        let banner = app.mesh.error.as_ref().expect("a banner").display_text();
+        assert!(
+            banner.starts_with(&format!("Cannot mesh: {expected}")),
+            "{label}: {banner}"
+        );
+        assert!(
+            banner.contains("Geometry Workspace (S-01)"),
+            "{label}: {banner}"
+        );
+        assert!(!banner.contains("written"), "{label}: {banner}");
+        assert!(
+            observations.lock().unwrap().is_empty(),
+            "{label}: no process started"
+        );
+        assert!(
+            !case_dir.join("system/snappyHexMeshDict").exists(),
+            "{label}: no case written"
+        );
+        // Focus moves to the first invalid S-01 field: the Geometry tab, and the field.
+        assert_eq!(app.active_tab, 0, "{label}");
+        let want = if invalid_box {
+            crate::screens::geometry_workspace::S01Field::BoxHalfSize { index: 0, axis: 1 }
+        } else {
+            crate::screens::geometry_workspace::S01Field::Downstream
+        };
+        assert_eq!(app.geometry.focus_request, Some(want), "{label}");
+        WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.geometry.focus_request, None,
+            "{label}: focus was applied"
+        );
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(
+            painted(&output, expected),
+            "{label}: shown next to the field"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -54,3 +54,21 @@ Scenario: [TOR-08-HqCeiax] The application shall refuse to re-run or delete a lo
     When the user attempts to re-run or delete it
     Then the action should be refused
     And the reason "this run is locked" should be shown
+
+# --------------------------------------------------------------------------------------------------
+# Autosave Interval Setting
+# --------------------------------------------------------------------------------------------------
+
+Scenario: [TOR-08-UzI6Vgm] The application shall autosave at the interval of 1 to 60 seconds set in Settings > General and keep that interval after a restart
+    Given the user sets "Autosave interval (seconds)" to 45 in Settings > General (S-08), activates "Save", and relaunches the application
+    When the user edits the case and then makes no further edit
+    Then no autosave should be written 20 seconds after the edit
+    And an autosave should be written within 55 seconds of the edit
+    And Settings > General should still show an autosave interval of 45 seconds
+
+Scenario: [TOR-08-etZNIuv] The Settings > General screen shall refuse an autosave interval that is not a whole number of seconds from 1 to 60, naming the problem and the fix next to the field
+    Given Settings > General (S-08) is open with an autosave interval of 30 seconds
+    When the user enters "0", and then "61", in "Autosave interval (seconds)" and activates "Save" each time
+    Then each time text next to the field should name the problem and the allowed range of 1 to 60 seconds
+    And focus should move to the "Autosave interval (seconds)" field
+    And the saved autosave interval should still be 30 seconds
