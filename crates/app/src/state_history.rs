@@ -8,11 +8,14 @@
 //! (`mesh_resolution`) and an override its justification. Those are not repeated here. The
 //! entries made here have their own kind (`PROJECT_EDIT_KIND`), so the History & Trust replay,
 //! which rebuilds Case Setup values, never takes them for Case Setup fields.
+//!
+//! Every value is a short sentence a person reads in the History & Trust table: never a path
+//! (a project folder holds a user name — Security Baseline) and never raw JSON.
 
 use crate::project_state::ProjectState;
 use crate::screens::geometry_workspace::{count_of, open_edge_loops_text};
 use change_history::ChangeEntry;
-use std::collections::BTreeMap;
+use meshing::refinement_zone::{RefinementZone, ZoneShape};
 
 /// The kind of every entry made here.
 pub const PROJECT_EDIT_KIND: &str = "project_edit";
@@ -23,8 +26,12 @@ const NONE: &str = "—";
 /// The suffix of a value that is still the geometry-derived default.
 const DERIVED: &str = " (geometry-derived default)";
 
-/// One field's value in a state, as the change history shows it.
-type Fields = BTreeMap<String, String>;
+/// Said of a geometry that kept its name and size but is a different surface (a same-name
+/// re-import after the file changed).
+const DIFFERENT_GEOMETRY: &str = " (different geometry)";
+
+/// The field of the one entry a patch rename makes.
+const PATCH_NAME_FIELD: &str = "Patch name";
 
 fn number(v: f64) -> String {
     format!("{v}")
@@ -34,11 +41,59 @@ fn point(p: [f32; 3]) -> String {
     format!("({}, {}, {})", p[0], p[1], p[2])
 }
 
-/// Every recorded field of `state`, keyed by the name the history shows. Keys are ordered as
-/// the user meets them on screen (geometry first) by a numeric prefix the table never shows.
-fn fields(state: &ProjectState) -> Vec<(String, String)> {
+fn point64(p: [f64; 3]) -> String {
+    format!("({}, {}, {})", p[0], p[1], p[2])
+}
+
+/// A refinement zone as a person reads it: its shape, its numbers and its level. A closed
+/// surface is named by its file name only — the folder it came from (the user's own) is never
+/// recorded.
+pub fn zone_label(zone: &RefinementZone) -> String {
+    let level = zone.level;
+    match &zone.shape {
+        ZoneShape::Box { min, max } => format!(
+            "Box, min {}, max {}, level {level}",
+            point64(*min),
+            point64(*max)
+        ),
+        ZoneShape::Sphere { centre, radius } => format!(
+            "Sphere, centre {}, radius {}, level {level}",
+            point64(*centre),
+            number(*radius)
+        ),
+        ZoneShape::Cylinder {
+            point1,
+            point2,
+            radius,
+        } => format!(
+            "Cylinder, from {} to {}, radius {}, level {level}",
+            point64(*point1),
+            point64(*point2),
+            number(*radius)
+        ),
+        ZoneShape::ClosedSurface { source } => format!(
+            "Closed surface {}, level {level}",
+            source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "surface".to_string())
+        ),
+    }
+}
+
+/// One recorded thing in a state: a single value, or an ordered list of them (refinement boxes
+/// and zones, whose indexes shift when one is deleted).
+enum Section {
+    Scalar(String),
+    List(Vec<String>),
+}
+
+/// Every recorded section of `state`, keyed by the name the history shows, in the order the user
+/// meets them on screen (geometry first).
+fn sections(state: &ProjectState) -> Vec<(String, Section)> {
     let g = &state.geometry;
     let m = &state.mesh;
+    let scalar = |key: &str, value: String| (key.to_string(), Section::Scalar(value));
     let mut out = Vec::new();
     let geometry = match &g.imported_mesh {
         None => NONE.to_string(),
@@ -49,32 +104,37 @@ fn fields(state: &ProjectState) -> Vec<(String, String)> {
             open_edge_loops_text(g.watertight_loop_count)
         ),
     };
-    out.push(("Geometry".to_string(), geometry));
+    out.push(scalar("Geometry", geometry));
     for patch in &g.patches.patches {
-        out.push((
-            format!("Patch '{}'", patch.name),
+        out.push(scalar(
+            &format!("Patch '{}'", patch.name),
             count_of(patch.face_indices.len(), "face", "faces"),
         ));
     }
-    out.push((
-        "Domain upstream (chords)".to_string(),
+    out.push(scalar(
+        "Domain upstream (chords)",
         number(g.domain.upstream_chords),
     ));
-    out.push((
-        "Domain downstream (chords)".to_string(),
+    out.push(scalar(
+        "Domain downstream (chords)",
         number(g.domain.downstream_chords),
     ));
-    for (i, b) in g.refinement_boxes.iter().enumerate() {
-        out.push((
-            format!("Refinement box {}", i + 1),
-            format!(
-                "centre {}, half-extents {}",
-                point(b.center),
-                point(b.half_extents)
-            ),
-        ));
-    }
-    out.push(("Material point".to_string(), point(g.material_point)));
+    out.push((
+        "Refinement box".to_string(),
+        Section::List(
+            g.refinement_boxes
+                .iter()
+                .map(|b| {
+                    format!(
+                        "centre {}, half-extents {}",
+                        point(b.center),
+                        point(b.half_extents)
+                    )
+                })
+                .collect(),
+        ),
+    ));
+    out.push(scalar("Material point", point(g.material_point)));
 
     let s = &m.mesh_settings;
     if let Some(base) = s.base_cell_size {
@@ -83,86 +143,200 @@ fn fields(state: &ProjectState) -> Vec<(String, String)> {
         } else {
             ""
         };
-        out.push(("Base cell size".to_string(), format!("{base}{derived}")));
+        out.push(scalar("Base cell size", format!("{base}{derived}")));
     }
     for levels in &s.surface_levels {
         let derived = if levels.derived { DERIVED } else { "" };
-        out.push((
-            format!("Surface levels '{}'", levels.patch),
+        out.push(scalar(
+            &format!("Surface levels '{}'", levels.patch),
             format!("{}–{}{derived}", levels.min, levels.max),
         ));
     }
-    for (i, zone) in s.zones.iter().enumerate() {
-        out.push((
-            format!("Refinement zone {}", i + 1),
-            serde_json::to_string(zone).unwrap_or_default(),
-        ));
-    }
+    out.push((
+        "Refinement zone".to_string(),
+        Section::List(s.zones.iter().map(zone_label).collect()),
+    ));
     for (i, level) in s.geometry_box_levels.iter().enumerate() {
         if let Some(level) = level {
-            out.push((format!("Refinement box {} level", i + 1), level.to_string()));
+            out.push(scalar(
+                &format!("Refinement box {} level", i + 1),
+                level.to_string(),
+            ));
         }
     }
     let l = &s.layers;
-    out.push(("Layers".to_string(), l.n_surface_layers.to_string()));
-    out.push((
-        "Layer expansion ratio".to_string(),
-        number(l.expansion_ratio),
-    ));
-    out.push((
-        "Final layer thickness".to_string(),
+    out.push(scalar("Layers", l.n_surface_layers.to_string()));
+    out.push(scalar("Layer expansion ratio", number(l.expansion_ratio)));
+    out.push(scalar(
+        "Final layer thickness",
         number(l.final_layer_thickness),
     ));
-    out.push((
-        "Minimum layer thickness".to_string(),
-        number(l.min_thickness),
-    ));
+    out.push(scalar("Minimum layer thickness", number(l.min_thickness)));
     if let Some(cores) = m.num_cores {
-        out.push(("Core count".to_string(), cores.to_string()));
+        out.push(scalar("Core count", cores.to_string()));
     }
     out
 }
 
+/// `(field, old, new)` for a list that changed. With the same number of items they are compared
+/// place by place (a box moved or resized); otherwise by value, so deleting item 1 of three says
+/// "item 1 removed" and not "items 1, 2 and 3 changed", and an added item says so.
+fn list_changes(label: &str, before: &[String], after: &[String]) -> Vec<(String, String, String)> {
+    let name = |i: usize| format!("{label} {}", i + 1);
+    if before.len() == after.len() {
+        return before
+            .iter()
+            .zip(after)
+            .enumerate()
+            .filter(|(_, (b, a))| b != a)
+            .map(|(i, (b, a))| (name(i), b.clone(), a.clone()))
+            .collect();
+    }
+    let mut unmatched_after: Vec<(usize, &String)> = after.iter().enumerate().collect();
+    let mut out = Vec::new();
+    for (i, b) in before.iter().enumerate() {
+        match unmatched_after.iter().position(|(_, a)| *a == b) {
+            Some(p) => {
+                unmatched_after.remove(p);
+            }
+            None => out.push((name(i), b.clone(), NONE.to_string())),
+        }
+    }
+    for (j, a) in unmatched_after {
+        out.push((name(j), NONE.to_string(), a.clone()));
+    }
+    out
+}
+
+/// Patches renamed between two states: same faces, other name (`(old, new)`).
+fn renamed_patches(before: &ProjectState, after: &ProjectState) -> Vec<(String, String)> {
+    let has = |state: &ProjectState, name: &str| {
+        state
+            .geometry
+            .patches
+            .patches
+            .iter()
+            .any(|p| p.name == name)
+    };
+    let mut out = Vec::new();
+    for old in &before.geometry.patches.patches {
+        if has(after, &old.name) || old.face_indices.is_empty() {
+            continue;
+        }
+        let new = after.geometry.patches.patches.iter().find(|p| {
+            !has(before, &p.name)
+                && p.face_indices == old.face_indices
+                && !out.iter().any(|(_, n): &(String, String)| *n == p.name)
+        });
+        if let Some(new) = new {
+            out.push((old.name.clone(), new.name.clone()));
+        }
+    }
+    out
+}
+
+/// Whether two states hold different surfaces (their text can still read the same).
+fn geometry_differs(before: &ProjectState, after: &ProjectState) -> bool {
+    match (
+        &before.geometry.imported_mesh,
+        &after.geometry.imported_mesh,
+    ) {
+        (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b) && a != b,
+        _ => false,
+    }
+}
+
+fn entry(field: String, old_value: String, new_value: String, timestamp: &str) -> ChangeEntry {
+    ChangeEntry {
+        timestamp: timestamp.to_string(),
+        kind: PROJECT_EDIT_KIND.to_string(),
+        description: format!("{field}: {old_value} → {new_value}"),
+        justification: None,
+        field: Some(field),
+        old_value: Some(old_value),
+        new_value: Some(new_value),
+        ..ChangeEntry::default()
+    }
+}
+
 /// The entries for going from `before` to `after`: one per field whose value changed, in the
 /// order the fields are shown (a field added or removed reads "—" on the side it is missing).
+/// A patch rename is one entry; deleting a box or zone is one entry, not one per later item.
 pub fn changes(before: &ProjectState, after: &ProjectState, timestamp: &str) -> Vec<ChangeEntry> {
-    let old: Fields = fields(before).into_iter().collect();
-    let new_fields = fields(after);
-    let new: Fields = new_fields.iter().cloned().collect();
-    // Fields in `after`'s order, then any that only `before` had (removed ones).
-    let mut order: Vec<String> = new_fields.into_iter().map(|(k, _)| k).collect();
-    for (key, _) in fields(before) {
-        if !new.contains_key(&key) {
+    let sb = sections(before);
+    let sa = sections(after);
+    let lookup = |list: &'_ [(String, Section)], key: &str| -> Option<usize> {
+        list.iter().position(|(k, _)| k == key)
+    };
+    // Keys in `after`'s order, then any that only `before` had (removed ones).
+    let mut order: Vec<&String> = sa.iter().map(|(k, _)| k).collect();
+    for (key, _) in &sb {
+        if lookup(&sa, key).is_none() {
             order.push(key);
         }
     }
+    let renames = renamed_patches(before, after);
+    let boxes_resized =
+        before.geometry.refinement_boxes.len() != after.geometry.refinement_boxes.len();
     // A geometry-derived default following the geometry is not an edit; an edit is a change to
     // or from a value the user set.
     let user_set = |v: Option<&String>| v.is_some_and(|v| !v.ends_with(DERIVED));
-    order
-        .into_iter()
-        .filter(|key| old.get(key) != new.get(key))
-        .filter(|key| user_set(old.get(key)) || user_set(new.get(key)))
-        .map(|field| {
-            let old_value = old.get(&field).cloned().unwrap_or_else(|| NONE.to_string());
-            let new_value = new.get(&field).cloned().unwrap_or_else(|| NONE.to_string());
-            ChangeEntry {
-                timestamp: timestamp.to_string(),
-                kind: PROJECT_EDIT_KIND.to_string(),
-                description: format!("{field}: {old_value} → {new_value}"),
-                justification: None,
-                field: Some(field),
-                old_value: Some(old_value),
-                new_value: Some(new_value),
-                ..ChangeEntry::default()
+    let mut out = Vec::new();
+    for key in order {
+        if let Some((old, new)) = renames
+            .iter()
+            .find(|(old, new)| key == &format!("Patch '{old}'") || key == &format!("Patch '{new}'"))
+        {
+            // The rename is one entry, made where the new name would have been listed.
+            if key == &format!("Patch '{new}'") {
+                out.push(entry(
+                    PATCH_NAME_FIELD.to_string(),
+                    old.clone(),
+                    new.clone(),
+                    timestamp,
+                ));
             }
-        })
-        .collect()
+            continue;
+        }
+        // Adding or deleting a box shifts the numbers of the boxes after it; their levels
+        // follow their boxes, which is not an edit.
+        if boxes_resized && key.starts_with("Refinement box ") && key.ends_with(" level") {
+            continue;
+        }
+        let old = lookup(&sb, key).map(|i| &sb[i].1);
+        let new = lookup(&sa, key).map(|i| &sa[i].1);
+        match (old, new) {
+            (Some(Section::List(b)), Some(Section::List(a))) => {
+                for (field, o, n) in list_changes(key, b, a) {
+                    out.push(entry(field, o, n, timestamp));
+                }
+            }
+            _ => {
+                let text = |s: Option<&Section>| match s {
+                    Some(Section::Scalar(v)) => Some(v.clone()),
+                    _ => None,
+                };
+                let (o, mut n) = (text(old), text(new));
+                if key == "Geometry" && o == n && o.is_some() && geometry_differs(before, after) {
+                    n = n.map(|v| format!("{v}{DIFFERENT_GEOMETRY}"));
+                }
+                if o != n && (user_set(o.as_ref()) || user_set(n.as_ref())) {
+                    out.push(entry(
+                        key.clone(),
+                        o.unwrap_or_else(|| NONE.to_string()),
+                        n.unwrap_or_else(|| NONE.to_string()),
+                        timestamp,
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Entries waiting to be written, with consecutive edits of one field (a drag, a value typed
-/// key by key) merged into one entry: its first old value and its latest new value and time.
-/// An edit that ends where it started is dropped.
+/// Entries waiting to be written, with edits of one field made in one interaction (a drag, a
+/// value typed key by key) merged into one entry per field: its first old value and its latest
+/// new value and time. An edit that ends where it started is dropped.
 #[derive(Default)]
 pub struct PendingEdits {
     entries: Vec<ChangeEntry>,
@@ -171,28 +345,24 @@ pub struct PendingEdits {
 impl PendingEdits {
     pub fn push(&mut self, entries: Vec<ChangeEntry>) {
         for entry in entries {
-            match self.entries.last_mut() {
-                Some(last) if last.field == entry.field => {
-                    last.new_value = entry.new_value;
-                    last.timestamp = entry.timestamp;
-                    last.description = format!(
+            match self.entries.iter().rposition(|e| e.field == entry.field) {
+                Some(at) => {
+                    let existing = &mut self.entries[at];
+                    existing.new_value = entry.new_value;
+                    existing.timestamp = entry.timestamp;
+                    existing.description = format!(
                         "{}: {} → {}",
-                        last.field.as_deref().unwrap_or_default(),
-                        last.old_value.as_deref().unwrap_or(NONE),
-                        last.new_value.as_deref().unwrap_or(NONE)
+                        existing.field.as_deref().unwrap_or_default(),
+                        existing.old_value.as_deref().unwrap_or(NONE),
+                        existing.new_value.as_deref().unwrap_or(NONE)
                     );
-                    if last.old_value == last.new_value {
-                        self.entries.pop();
+                    if existing.old_value == existing.new_value {
+                        self.entries.remove(at);
                     }
                 }
-                _ => self.entries.push(entry),
+                None => self.entries.push(entry),
             }
         }
-    }
-
-    /// The entries waiting to be written, oldest first.
-    pub fn entries(&self) -> &[ChangeEntry] {
-        &self.entries
     }
 
     pub fn is_empty(&self) -> bool {
@@ -352,14 +522,15 @@ mod tests {
                 )
             })
             .collect();
+        // One entry per field, in the order each field was first changed.
         assert_eq!(
             rows,
             vec![
                 (
                     "Domain upstream (chords)".into(),
                     "2".into(),
-                    "3".into(),
-                    "t2".into()
+                    "4".into(),
+                    "t4".into()
                 ),
                 (
                     "Material point".into(),
@@ -367,14 +538,221 @@ mod tests {
                     "(1, 0, 0)".into(),
                     "t3".into()
                 ),
-                (
-                    "Domain upstream (chords)".into(),
-                    "3".into(),
-                    "4".into(),
-                    "t4".into()
-                ),
             ]
         );
         assert!(pending.is_empty());
+    }
+
+    fn rows(entries: &[ChangeEntry]) -> Vec<(String, String, String)> {
+        entries
+            .iter()
+            .map(|e| {
+                (
+                    e.field.clone().unwrap(),
+                    e.old_value.clone().unwrap(),
+                    e.new_value.clone().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn pending_entry(field: &str, old: &str, new: &str) -> ChangeEntry {
+        ChangeEntry {
+            timestamp: "t".into(),
+            kind: PROJECT_EDIT_KIND.into(),
+            field: Some(field.into()),
+            old_value: Some(old.into()),
+            new_value: Some(new.into()),
+            ..ChangeEntry::default()
+        }
+    }
+
+    /// Review: two fields changed together (a drag that moves both) merge per field, not only
+    /// against the entry made last.
+    #[test]
+    fn test_issue_49_two_fields_changed_together_still_merge() {
+        let mut pending = PendingEdits::default();
+        for step in 1..=5 {
+            pending.push(vec![
+                pending_entry(
+                    "Domain upstream (chords)",
+                    &step.to_string(),
+                    &(step + 1).to_string(),
+                ),
+                pending_entry(
+                    "Domain downstream (chords)",
+                    &(10 + step).to_string(),
+                    &(11 + step).to_string(),
+                ),
+            ]);
+        }
+        let taken = pending.take();
+        assert_eq!(taken.len(), 2, "{taken:?}");
+        assert_eq!(taken[0].old_value.as_deref(), Some("1"));
+        assert_eq!(taken[0].new_value.as_deref(), Some("6"));
+        assert_eq!(taken[1].old_value.as_deref(), Some("11"));
+        assert_eq!(taken[1].new_value.as_deref(), Some("16"));
+    }
+
+    /// Review (Security Baseline): a closed-surface zone is recorded by its file name and its
+    /// numbers, never by the path it came from and never as JSON.
+    #[test]
+    fn test_issue_49_zone_values_are_labels_not_paths_or_json() {
+        use meshing::refinement_zone::{RefinementZone, ZoneShape};
+        let mut after = ProjectState::default();
+        after.mesh.mesh_settings.zones = vec![
+            RefinementZone {
+                shape: ZoneShape::ClosedSurface {
+                    source: std::path::PathBuf::from(r"C:\Users\benny\cases\wing.stl"),
+                },
+                level: 3,
+            },
+            RefinementZone {
+                shape: ZoneShape::Box {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 2.0, 3.0],
+                },
+                level: 2,
+            },
+            RefinementZone {
+                shape: ZoneShape::Sphere {
+                    centre: [1.0, 1.0, 1.0],
+                    radius: 0.5,
+                },
+                level: 4,
+            },
+            RefinementZone {
+                shape: ZoneShape::Cylinder {
+                    point1: [0.0, 0.0, 0.0],
+                    point2: [0.0, 0.0, 2.0],
+                    radius: 0.25,
+                },
+                level: 1,
+            },
+        ];
+        let rows = rows(&changes(&ProjectState::default(), &after, "t"));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0],
+            (
+                "Refinement zone 1".into(),
+                "—".into(),
+                "Closed surface wing.stl, level 3".into()
+            )
+        );
+        assert_eq!(rows[1].2, "Box, min (0, 0, 0), max (1, 2, 3), level 2");
+        assert_eq!(rows[2].2, "Sphere, centre (1, 1, 1), radius 0.5, level 4");
+        assert_eq!(
+            rows[3].2,
+            "Cylinder, from (0, 0, 0) to (0, 0, 2), radius 0.25, level 1"
+        );
+    }
+
+    /// Review: no value any field of a fully populated state can record holds a path, a user
+    /// name, or JSON.
+    #[test]
+    fn test_issue_49_no_recorded_value_holds_a_path_or_json() {
+        use meshing::refinement_zone::{RefinementZone, ZoneShape};
+        let mut after = ProjectState::default();
+        after.geometry.imported_file_name = Some("wing.stl".into());
+        after.geometry.patches.name_patch(&[0, 1], "wing");
+        after.geometry.refinement_boxes.push(RefinementBox {
+            center: [0.5, 0.5, 0.5],
+            half_extents: [1.0, 1.0, 1.0],
+        });
+        after.mesh.mesh_settings.base_cell_size = Some(0.25);
+        after.mesh.mesh_settings.geometry_box_levels = vec![Some(3)];
+        after.mesh.num_cores = Some(4);
+        after.mesh.mesh_settings.zones = vec![RefinementZone {
+            shape: ZoneShape::ClosedSurface {
+                source: std::path::PathBuf::from(r"C:\Users\someone\secret folder\body.stl"),
+            },
+            level: 2,
+        }];
+        let entries = changes(&ProjectState::default(), &after, "t");
+        assert_eq!(entries.len(), 5, "{entries:?}");
+        for e in entries {
+            for v in [
+                e.old_value.as_deref(),
+                e.new_value.as_deref(),
+                Some(e.description.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let bad = [":\\", "Users", "someone", "secret", "/", "{", "\""];
+                assert!(!bad.iter().any(|b| v.contains(b)), "{v:?} in {e:?}");
+            }
+        }
+    }
+
+    /// Review: a patch renamed to another name keeps its faces and is one entry.
+    #[test]
+    fn test_issue_49_renaming_a_patch_is_one_entry() {
+        let mut before = ProjectState::default();
+        before.geometry.patches.name_patch(&[0, 1, 2], "wing");
+        let mut after = before.clone();
+        after.geometry.patches.patches[0].name = "main_wing".into();
+        assert_eq!(
+            rows(&changes(&before, &after, "t")),
+            vec![("Patch name".into(), "wing".into(), "main_wing".into())]
+        );
+    }
+
+    /// Review: deleting the first of three refinement boxes records that box as removed, not a
+    /// change to every box after it (nor to their levels).
+    #[test]
+    fn test_issue_49_deleting_box_one_does_not_record_the_later_boxes() {
+        let boxes: Vec<RefinementBox> = (0..3)
+            .map(|i| RefinementBox {
+                center: [i as f32, 0.0, 0.0],
+                half_extents: [1.0, 1.0, 1.0],
+            })
+            .collect();
+        let mut before = ProjectState::default();
+        before.geometry.refinement_boxes = boxes;
+        before.mesh.mesh_settings.geometry_box_levels = vec![Some(2), Some(3), Some(4)];
+        let mut after = before.clone();
+        after.geometry.refinement_boxes.remove(0);
+        after.mesh.mesh_settings.geometry_box_levels = vec![Some(3), Some(4)];
+        assert_eq!(
+            rows(&changes(&before, &after, "t")),
+            vec![(
+                "Refinement box 1".into(),
+                "centre (0, 0, 0), half-extents (1, 1, 1)".into(),
+                "—".into()
+            )]
+        );
+        // Moving one box in place is one entry for that box.
+        let mut moved = before.clone();
+        moved.geometry.refinement_boxes[1].center = [9.0, 0.0, 0.0];
+        assert_eq!(changes(&before, &moved, "t").len(), 1);
+    }
+
+    /// Review: re-importing a file of the same name and size whose surface is different still
+    /// records an entry.
+    #[test]
+    fn test_issue_49_a_same_name_reimport_with_other_geometry_is_recorded() {
+        use geometry::mesh::TriangleMesh;
+        use std::sync::Arc;
+        let state = |x: f32| {
+            let mut s = ProjectState::default();
+            s.geometry.imported_mesh = Some(Arc::new(TriangleMesh {
+                vertices: vec![[0.0, 0.0, 0.0], [x, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                triangles: vec![[0, 1, 2]],
+            }));
+            s.geometry.imported_file_name = Some("wing.stl".into());
+            s.geometry.watertight_loop_count = 1;
+            s
+        };
+        let entries = changes(&state(1.0), &state(2.0), "t");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0]
+            .new_value
+            .as_deref()
+            .unwrap()
+            .ends_with("(different geometry)"));
+        // The same surface (a fresh copy of equal data) is not an edit.
+        assert!(changes(&state(1.0), &state(1.0), "t").is_empty());
     }
 }

@@ -35,6 +35,11 @@ pub const EMPTY_STATE_TEXT: &str = "No changes recorded yet for this case.";
 
 /// The row action that opens the suppress flow (TOR-06-iTPXv3J / TOR-06-XJQfbcf).
 pub const SUPPRESS_BUTTON: &str = "Suppress this change";
+
+/// Issue #49 review: shown under the table when a row's Actions cell reads "—".
+pub const UNSUPPRESSIBLE_LEGEND: &str =
+    "— means the entry cannot be suppressed: only Case Setup values can be, because the case is \
+     rebuilt from them.";
 /// The row action that undoes a suppression.
 pub const RESTORE_BUTTON: &str = "Restore this change";
 /// TOR-06-yOALijI: the conflict dialog's resolving action.
@@ -329,6 +334,7 @@ impl HistoryTrust {
         let mut suppress_clicked: Option<u64> = None;
         let mut restore_clicked: Option<u64> = None;
         let mut row_action_ids = BTreeMap::new();
+        let mut any_unsuppressible = false;
         // Issue #53 / Layout floor: the Field and Old → New cells wrap within a share of the
         // screen's width, so a long entry (a mesh run's resolution) is read in full, not cut off
         // at the panel edge.
@@ -367,6 +373,7 @@ impl HistoryTrust {
                         // A mesh run, an override, a geometry or mesh-setting edit (issue #49),
                         // or a suppression/restoration record: the replay rebuilds Case Setup
                         // values only, so there is nothing of this entry to leave out of it.
+                        any_unsuppressible = true;
                         ui.label("—").on_hover_text(
                             "Only Case Setup values can be suppressed: the case is rebuilt from \
                              them.",
@@ -400,6 +407,11 @@ impl HistoryTrust {
                 }
             });
         self.row_action_ids = row_action_ids;
+        // UX Baseline "Keyboard & focus": what the dash means is written out, not only a hover
+        // tip a keyboard user cannot reach.
+        if any_unsuppressible {
+            ui.label(UNSUPPRESSIBLE_LEGEND);
+        }
 
         if let Some(id) = suppress_clicked {
             self.request_suppress(id);

@@ -421,6 +421,13 @@ struct StokesFoamApp {
     /// history, and when the last one was made (they are written once edits pause).
     pending_state_edits: crate::state_history::PendingEdits,
     last_state_edit_at: Option<Instant>,
+    /// Issue #49 review: a mouse button is down or a text field has focus — an edit may still
+    /// be going on (a drag, a typed value), so its history entry and its project-file save are
+    /// held back and written together when it ends (`flush_settled_state_history`).
+    interaction_active: bool,
+    /// The project state whose save waits for its change-history entries (see above): history
+    /// and state are always written together, so after a crash they agree.
+    deferred_save: Option<ProjectState>,
     /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
     /// step clears it (and nothing else).
     undo_refusal: Option<ErrorBanner>,
@@ -676,6 +683,8 @@ impl StokesFoamApp {
             project_banner: None,
             pending_state_edits: Default::default(),
             last_state_edit_at: None,
+            interaction_active: false,
+            deferred_save: None,
             undo_refusal: None,
             case_files_as_written: None,
             case_activity: None,
@@ -888,15 +897,12 @@ impl StokesFoamApp {
     /// open project's own files hold them.
     #[cfg(test)]
     fn full_project_state(&self) -> crate::project_state::FullProjectState {
-        let mut change_history = match (&self.open_project_dir, &self.open_project_name) {
+        let change_history = match (&self.open_project_dir, &self.open_project_name) {
             (Some(dir), Some(name)) => change_history::ChangeLog::load(dir, name)
                 .map(|log| log.entries().to_vec())
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        // Issue #49: edits made but not yet written (they are written when edits pause, and
-        // on exit) are part of the project's history all the same.
-        change_history.extend(self.pending_state_edits.entries().iter().cloned());
         crate::project_state::FullProjectState {
             state: self.current_project_state(),
             change_history,
@@ -930,8 +936,18 @@ impl StokesFoamApp {
         // Issue #49 / TOR-06-euXu5ZG: the edit's fields, old and new, for the change history.
         self.record_state_edits(&before, &after);
         self.undo.push(before);
-        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick.
-        self.save_project_file(after);
+        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick. While a drag
+        // or a typed value is still going on, the save waits for the edit's history entry (one
+        // per edit, written when it ends) so the saved project and its history agree after a
+        // crash (issue #49 review); anything else is saved at once, after earlier entries.
+        if self.interaction_active && !self.pending_state_edits.is_empty() {
+            self.deferred_save = Some(after);
+        } else {
+            self.deferred_save = None;
+            self.last_state_edit_at = None;
+            self.append_pending_state_history();
+            self.save_project_file(after);
+        }
     }
 
     /// Queues an atomic save of `state` to the open project's file on the background writer.
@@ -1191,21 +1207,30 @@ impl StokesFoamApp {
         }
     }
 
-    /// How long edits must pause before they are written (a drag or a typed value is one
-    /// entry, not one per frame).
-    const STATE_EDIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(800);
+    /// The fallback for an interaction that stays open without editing (a text field left
+    /// focused, a button held): its queued edit is written after this long with no further edit.
+    /// The normal end of an edit is the mouse release or the field losing focus.
+    const STATE_EDIT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
 
-    /// Writes the queued edits once they have settled, and keeps frames coming until then (an
-    /// idle window does not repaint by itself).
+    /// Whether an edit may still be going on: a mouse button is down (a drag) or a text field
+    /// has focus (a value being typed).
+    fn interaction_in_progress(ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input()
+    }
+
+    /// Writes the queued edits (and the saved state waiting for them) when the interaction that
+    /// made them ends — the mouse released, the field no longer focused — so a slow drag or slow
+    /// typing is one entry; after `STATE_EDIT_FALLBACK` otherwise. Keeps frames coming until
+    /// then (an idle window does not repaint by itself).
     fn flush_settled_state_history(&mut self, ctx: &egui::Context) {
         let Some(at) = self.last_state_edit_at else {
             return;
         };
         let waited = self.now().saturating_duration_since(at);
-        if waited >= Self::STATE_EDIT_SETTLE {
+        if !Self::interaction_in_progress(ctx) || waited >= Self::STATE_EDIT_FALLBACK {
             self.flush_state_history();
         } else {
-            ctx.request_repaint_after(Self::STATE_EDIT_SETTLE - waited);
+            ctx.request_repaint_after(Self::STATE_EDIT_FALLBACK - waited);
         }
     }
 
@@ -1214,6 +1239,16 @@ impl StokesFoamApp {
     /// action, and the edits are written ahead of the next ones.
     fn flush_state_history(&mut self) {
         self.last_state_edit_at = None;
+        self.append_pending_state_history();
+        // The state whose save waited for these entries goes to disk right after them, so a
+        // crash never leaves the saved project ahead of its change history.
+        if let Some(state) = self.deferred_save.take() {
+            self.save_project_file(state);
+        }
+    }
+
+    /// Appends the queued state edits to the change history file (see `flush_state_history`).
+    fn append_pending_state_history(&mut self) {
         if self.pending_state_edits.is_empty() {
             return;
         }
@@ -1412,6 +1447,11 @@ impl StokesFoamApp {
     /// the writer thread, so the frame never waits on the disk.
     fn maybe_autosave_at(&mut self, now: Instant) {
         if !self.autosave_active() {
+            return;
+        }
+        // An edit still going on has not reached the change history: a recovery segment now
+        // would put the recovered project ahead of its history. It is autosaved a moment later.
+        if self.deferred_save.is_some() {
             return;
         }
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
@@ -1735,6 +1775,8 @@ impl StokesFoamApp {
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
             }
             app.sync_project_core_count();
+            // Issue #49 review: read after this frame's widgets ran, for the next edit's save.
+            app.interaction_active = Self::interaction_in_progress(ctx);
         });
         self.flush_case_history();
         self.flush_settled_state_history(ctx);

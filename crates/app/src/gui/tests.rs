@@ -8192,10 +8192,13 @@ fn test_issue_49_geometry_mesh_and_core_count_edits_are_recorded_in_order() {
     app.with_undo_snapshot(|app| {
         app.geometry.patches.name_patch(&[0, 1], "wing");
     });
+    // A drag: the mouse is down for all four values; the next frame, with it released, writes
+    // the one entry (see `test_issue_49_a_drag_is_one_entry_written_on_release`).
     for upstream in [2.5, 3.0, 3.5, 4.0] {
+        app.interaction_active = true;
         app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = upstream);
-        frame(&ctx, &mut app, vec![]);
     }
+    frame(&ctx, &mut app, vec![]);
     settle(&ctx, &mut app);
     app.with_undo_snapshot(|app| {
         app.geometry
@@ -8850,4 +8853,200 @@ fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_f
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The state-edit entries in the change history file on disk, as (field, old, new).
+fn recorded_state_edits(dir: &Path, name: &str) -> Vec<(String, String, String)> {
+    change_history::ChangeLog::load(dir, name)
+        .map(|log| {
+            log.entries()
+                .iter()
+                .filter(|e| e.kind == crate::state_history::PROJECT_EDIT_KIND)
+                .map(|e| {
+                    (
+                        e.field.clone().unwrap_or_default(),
+                        e.old_value.clone().unwrap_or_default(),
+                        e.new_value.clone().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The project state as the project file on disk holds it now (what a crash would leave).
+fn saved_project_state(app: &mut StokesFoamApp, dir: &Path, name: &str) -> ProjectState {
+    app.writer.flush();
+    project_store::autosave::load_stamped::<ProjectState>(&project_path(dir, name))
+        .expect("the project file")
+        .0
+}
+
+/// Issue #49 review — Given the mouse is held down on a drag (S-01's domain distance moves
+/// three times, a slow drag, 3 s between values), Then nothing of the drag is in the change
+/// history and the saved project is still as it was — a crash now leaves history and state in
+/// agreement — And on the mouse release the history gets exactly one entry (first old value,
+/// last new value) and the project file the last value, written together.
+#[test]
+fn test_issue_49_a_slow_drag_is_one_entry_written_on_release_and_agrees_with_the_saved_state() {
+    let dir = unique_dir("issue49-drag");
+    let name = "Drag Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let before = app.geometry.domain.upstream_chords;
+    let away = egui::pos2(1200.0, 880.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(away)]);
+    frame(&ctx, &mut app, vec![pointer(away, true)]);
+    assert!(app.interaction_active, "the mouse is down");
+    for step in 1..=3 {
+        app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = before + step as f64);
+        app.clock_offset += Duration::from_secs(3);
+        frame(&ctx, &mut app, vec![]);
+    }
+    // A crash here: the saved project and its history still agree (neither has the drag).
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name)
+            .geometry
+            .domain
+            .upstream_chords,
+        before
+    );
+    assert!(recorded_state_edits(&dir, name).is_empty());
+
+    frame(&ctx, &mut app, vec![pointer(away, false)]);
+    assert_eq!(
+        recorded_state_edits(&dir, name),
+        vec![(
+            "Domain upstream (chords)".to_string(),
+            format!("{before}"),
+            format!("{}", before + 3.0)
+        )],
+        "one entry for the whole drag"
+    );
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name)
+            .geometry
+            .domain
+            .upstream_chords,
+        before + 3.0
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #49 review — the fallback: a mouse held down with no further edit for 5 seconds writes
+/// the queued entry and the saved state (so an interaction that never ends loses nothing).
+#[test]
+fn test_issue_49_an_interaction_that_never_ends_is_written_after_the_fallback() {
+    let dir = unique_dir("issue49-fallback");
+    let name = "Fallback Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let before = app.geometry.domain.upstream_chords;
+    let away = egui::pos2(1200.0, 880.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(away)]);
+    frame(&ctx, &mut app, vec![pointer(away, true)]);
+    app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = before + 1.0);
+    app.clock_offset += Duration::from_secs(4);
+    frame(&ctx, &mut app, vec![]);
+    assert!(recorded_state_edits(&dir, name).is_empty(), "not yet");
+    app.clock_offset += Duration::from_secs(2);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(recorded_state_edits(&dir, name).len(), 1);
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name)
+            .geometry
+            .domain
+            .upstream_chords,
+        before + 1.0
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #49 review — Given a core count typed slowly in the S-04 field (3, then, 3 s later, 30),
+/// Then the history has nothing while the field has focus, And one entry, "Core count" 1 → 30,
+/// the moment it loses focus.
+#[test]
+fn test_issue_49_a_slowly_typed_value_is_one_entry_written_on_focus_loss() {
+    let (dir, name, _case_dir, mut app, ctx) = s04_app("issue49-typed");
+    app.interaction_active = false;
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    let field = ctx
+        .read_response(run_core_count_field_id())
+        .expect("the core count field")
+        .rect;
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(field.center())],
+    );
+    frame(&ctx, &mut app, vec![pointer(field.center(), true)]);
+    frame(&ctx, &mut app, vec![pointer(field.center(), false)]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::A, egui::Modifiers::COMMAND)],
+    );
+    frame(&ctx, &mut app, vec![egui::Event::Text("3".to_string())]);
+    app.clock_offset += Duration::from_secs(3);
+    frame(&ctx, &mut app, vec![egui::Event::Text("0".to_string())]);
+    app.clock_offset += Duration::from_secs(1);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.run_monitoring.cores.value, Some(30));
+    assert!(app.interaction_active, "the field has focus");
+    assert!(recorded_state_edits(&dir, name).is_empty(), "still typing");
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name).run.num_cores,
+        Some(1),
+        "the saved project agrees with its history"
+    );
+
+    // Focus moves away: a click on empty window area.
+    let away = egui::pos2(1200.0, 880.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(away)]);
+    frame(&ctx, &mut app, vec![pointer(away, true)]);
+    frame(&ctx, &mut app, vec![pointer(away, false)]);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        recorded_state_edits(&dir, name),
+        vec![("Core count".to_string(), "1".to_string(), "30".to_string())]
+    );
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name).run.num_cores,
+        Some(30)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #49 review (UX Baseline "Keyboard & focus") — Given the change history holds an entry
+/// that cannot be suppressed (a geometry edit), When History & Trust is shown, Then what its "—"
+/// means is written out on screen (not only in a hover tip).
+#[test]
+fn test_issue_49_the_dash_is_explained_on_screen() {
+    let dir = unique_dir("issue49-legend");
+    let name = "Legend Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords += 1.0);
+    open_history_tab(&ctx, &mut app, TALL_WINDOW);
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &[
+            "1 changes recorded",
+            crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND,
+        ],
+    );
+    assert!(painted(
+        &output,
+        crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND
+    ));
+    let _ = std::fs::remove_dir_all(dir);
 }
