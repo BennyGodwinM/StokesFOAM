@@ -7914,19 +7914,41 @@ fn test_issue_57_undo_that_needs_a_rewrite_is_refused_while_the_solver_runs() {
 /// menu bar takes 20 px of it).
 const MIN_CLIENT: egui::Vec2 = egui::vec2(1024.0, 748.0);
 
-/// Issue #53 / Layout floor: every painted text cut short at the left or right edge of the
-/// area it is drawn in (a field too narrow for its value, a label running off a panel). Text
-/// scrolled out of view vertically is not counted.
-fn horizontally_clipped_texts(output: &egui::FullOutput) -> Vec<String> {
-    fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+/// How a painted text loses part of itself (issue #125).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clip {
+    /// Cut at the left or right edge of the area it is drawn in.
+    Side,
+    /// A row cut through by the top or bottom edge of its area, so only part of it shows.
+    /// (A row scrolled out of view altogether is not a defect and is not counted.)
+    Vertical,
+    /// Shortened with an ellipsis (`Label::truncate`, a wrapping row limit): the rest is gone.
+    Elided,
+}
+
+/// Issue #125: every painted text that loses part of itself, and how — cut at a side, cut
+/// through vertically, or elided (`Galley::elided`, what `.truncate()` produces).
+fn clipped_texts(output: &egui::FullOutput) -> Vec<(Clip, String)> {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(Clip, String)>) {
         match shape {
             egui::Shape::Text(t) => {
                 let rect = t.galley.rect.translate(t.pos.to_vec2());
                 let text = t.galley.text().to_string();
+                if text.trim().is_empty() {
+                    return;
+                }
                 let visible_rows = rect.max.y > clip.min.y && rect.min.y < clip.max.y;
-                let cut = rect.max.x > clip.max.x + 1.0 || rect.min.x < clip.min.x - 1.0;
-                if !text.trim().is_empty() && visible_rows && cut {
-                    out.push(text);
+                if !visible_rows {
+                    return;
+                }
+                if rect.max.x > clip.max.x + 1.0 || rect.min.x < clip.min.x - 1.0 {
+                    out.push((Clip::Side, text.clone()));
+                }
+                if rect.min.y < clip.min.y - 1.0 || rect.max.y > clip.max.y + 1.0 {
+                    out.push((Clip::Vertical, text.clone()));
+                }
+                if t.galley.elided {
+                    out.push((Clip::Elided, text));
                 }
             }
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, out)),
@@ -7967,8 +7989,12 @@ fn test_issue_53_no_text_is_clipped_or_names_a_requirement_at_the_minimum_window
     WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
     let mut problems = Vec::new();
     let mut seen = |label: String, output: &egui::FullOutput| {
-        for text in horizontally_clipped_texts(output) {
-            problems.push(format!("{label}: clipped {text:?}"));
+        // At the minimum size a screen scrolls, so only side cuts and elision count; a row cut
+        // through vertically is a defect only where nothing needs to scroll (`TALL_WINDOW`).
+        for (kind, text) in clipped_texts(output) {
+            if kind != Clip::Vertical {
+                problems.push(format!("{label}: {kind:?} {text:?}"));
+            }
         }
         for text in text_list(output) {
             if text.contains("TOR-") {
@@ -7988,6 +8014,26 @@ fn test_issue_53_no_text_is_clipped_or_names_a_requirement_at_the_minimum_window
         frame(&ctx, &mut app, vec![]);
         let output = frame(&ctx, &mut app, vec![]);
         seen(format!("Case Setup step {step}"), &output);
+    }
+    // Issue #125: the same screens at a tall window, where nothing scrolls and a row cut
+    // through vertically is a defect too.
+    for tab in [0, 1, 3, 4, 5] {
+        app.active_tab = tab;
+        let heading = page_heading_for_tab(tab);
+        probe_clipping(
+            &ctx,
+            &mut app,
+            &format!("tab {tab}"),
+            heading,
+            &mut problems,
+        );
+    }
+    app.active_tab = 2;
+    for step in 0..4 {
+        app.case_setup.step_index = step;
+        let heading = page_heading_for_tab(2);
+        let label = format!("Case Setup step {step}");
+        probe_clipping(&ctx, &mut app, &label, heading, &mut problems);
     }
     WINDOW_SIZE.with(|s| s.set(SCREEN));
     assert!(problems.is_empty(), "{problems:#?}");
@@ -8699,4 +8745,253 @@ fn test_issue_125_box_sizing_note_explains_a_zero_upstream_box() {
     let both = GeometryWorkspace::refinement_box_sizing_note(&app.geometry.domain);
     assert!(both.contains("With Upstream at 0") && both.contains("With Downstream at 0"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #125: renders the app as it is now at the minimum window (side cuts and elision count:
+/// the screen scrolls there) and at a tall one (nothing needs to scroll, so a row cut through
+/// vertically is a defect too), and records every clipped text under `label`.
+fn probe_clipping(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    label: &str,
+    expect: &str,
+    problems: &mut Vec<String>,
+) {
+    for (size, vertical) in [(MIN_CLIENT, false), (TALL_WINDOW, true)] {
+        WINDOW_SIZE.with(|s| s.set(size));
+        frame(ctx, app, vec![]);
+        let output = frame(ctx, app, vec![]);
+        // A probe of a state that is not on screen proves nothing.
+        if !text_list(&output).iter().any(|t| t.contains(expect)) {
+            problems.push(format!("{label} at {size:?}: {expect:?} is not on screen"));
+        }
+        for (kind, text) in clipped_texts(&output) {
+            if kind != Clip::Vertical || vertical {
+                problems.push(format!("{label} at {size:?}: {kind:?} {text:?}"));
+            }
+        }
+    }
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+}
+
+/// Issue #125 (#120 review) — The clip probe sees the states the populated-screens test does
+/// not: each screen's empty state, error banners, and every dialog — at the minimum window and
+/// at a tall one — and no text in them is cut at a side, cut through vertically, or elided.
+#[test]
+fn test_issue_125_no_text_is_clipped_in_empty_error_and_dialog_states() {
+    let mut problems = Vec::new();
+
+    // Empty states: a project with nothing in it, on every tab it can show.
+    let dir = unique_dir("issue125-clip-empty");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Clip Empty", crate::project::Units::Meters);
+    let ctx = egui::Context::default();
+    for tab in [0, 1, 4, 5] {
+        app.active_tab = tab;
+        probe_clipping(
+            &ctx,
+            &mut app,
+            &format!("empty, tab {tab}"),
+            page_heading_for_tab(tab),
+            &mut problems,
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Error states and banners, on an app with a mesh and a case set up.
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue125-clip-errors", 1);
+    let long = "the chosen OpenFOAM installation 'Ubuntu:11' at /opt/openfoam11 is missing, so \
+                nothing could be started";
+    app.active_tab = 1;
+    app.mesh.show_refusal(ErrorBanner::new(
+        format!("Mesh was refused: {long}."),
+        "Open Settings > OpenFOAM to choose another, then click Mesh.",
+        "Open Settings",
+    ));
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "mesh refusal banner",
+        "Mesh was refused",
+        &mut problems,
+    );
+    app.mesh.clear_refusal();
+    app.mesh.error = Some(MeshWorkspace::s01_field_banner(
+        "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of chords.",
+    ));
+    app.mesh.state = MeshState::Error;
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "mesh S-01 field banner",
+        "Cannot mesh: Downstream",
+        &mut problems,
+    );
+    app.mesh.error = None;
+    app.mesh.state = MeshState::Empty;
+    app.active_tab = 3;
+    app.case_setup.solved = true;
+    app.run_monitoring.show_refusal(ErrorBanner::new(
+        format!("Run was refused: {long}."),
+        "Open Settings > OpenFOAM to choose another, then click Run.",
+        "Open Settings",
+    ));
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "run refusal banner",
+        "Run was refused",
+        &mut problems,
+    );
+    app.active_tab = 0;
+    app.project_banner = Some(ErrorBanner::new(
+        "The project could not be saved: the folder is not writable (access is denied).",
+        "Check the project folder is writable, then make another change.",
+        "Dismiss",
+    ));
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "project banner",
+        "The project could not be saved",
+        &mut problems,
+    );
+    app.project_banner = None;
+    app.geometry.error = Some(ErrorBanner::wsl2_unreachable("Ubuntu"));
+    app.geometry.state = ScreenState::Error;
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "geometry error banner",
+        "WSL2",
+        &mut problems,
+    );
+
+    // Dialogs.
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Clip Dialogs",
+        crate::project::Units::Meters,
+    );
+    app.active_tab = 0;
+    app.geometry.new_project_dialog_open = true;
+    app.geometry.new_project_name_error = Some(
+        "A project named 'Alpha Study' already exists. Choose a different name, or open it with Open Project….".to_string(),
+    );
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "New Project dialog",
+        "A project named",
+        &mut problems,
+    );
+    app.geometry.new_project_dialog_open = false;
+    // The Wrap Surface dialog is only offered for an imported surface.
+    let stl = dir.join("clip-cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.wrap_dialog_open = true;
+    app.geometry.wrap_resolution_error = Some(GeometryWorkspace::WRAP_RESOLUTION_ERROR.to_string());
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Wrap Surface dialog",
+        "Enter a wrap resolution",
+        &mut problems,
+    );
+    app.geometry.wrap_dialog_open = false;
+    app.openfoam.open = true;
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Settings > OpenFOAM",
+        "OpenFOAM",
+        &mut problems,
+    );
+    app.openfoam.open = false;
+    app.active_tab = 5;
+    app.history_trust.convergence.open_form();
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "New Convergence Study form",
+        "Refinement ratio",
+        &mut problems,
+    );
+    let persisted = force_stopped_mid_edit(&dir, "Clip Recover", 0);
+    let mut app = relaunch(persisted);
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "Recover Project? dialog",
+        RECOVER_DIALOG_TITLE,
+        &mut problems,
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Issue #125 (#120 review) — The clip probe is not vacuous: given a label deliberately cut at
+/// its side, one cut through vertically, and one elided with `.truncate()`, it reports each of
+/// them — and reports nothing for a label that fits.
+#[test]
+fn test_issue_125_clip_probe_catches_a_deliberately_clipped_label() {
+    fn render(build: impl Fn(&mut egui::Ui)) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let mut output = None;
+        for _ in 0..2 {
+            ctx.begin_frame(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| build(ui));
+            output = Some(ctx.end_frame());
+        }
+        output.unwrap()
+    }
+    const LONG: &str = "a label that is far too long for the room it is given";
+
+    // Nothing cut: nothing reported.
+    let fits = render(|ui| {
+        ui.label("fits");
+    });
+    assert_eq!(clipped_texts(&fits), vec![]);
+
+    // Cut at the side: the clip rect is narrower than the text.
+    let side = render(|ui| {
+        ui.scope(|ui| {
+            let clip = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(30.0, 40.0));
+            ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+            ui.label(LONG);
+        });
+    });
+    assert_eq!(clipped_texts(&side), vec![(Clip::Side, LONG.to_string())]);
+
+    // Cut through vertically: the clip rect ends halfway down the row.
+    let vertical = render(|ui| {
+        ui.scope(|ui| {
+            let clip = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(380.0, 6.0));
+            ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+            ui.label("a row cut in half");
+        });
+    });
+    assert_eq!(
+        clipped_texts(&vertical),
+        vec![(Clip::Vertical, "a row cut in half".to_string())]
+    );
+
+    // Elided: `.truncate()` in a narrow area replaces the rest with an ellipsis.
+    let elided = render(|ui| {
+        ui.allocate_ui(egui::vec2(60.0, 20.0), |ui| {
+            ui.add(egui::Label::new(LONG).truncate());
+        });
+    });
+    let kinds: Vec<Clip> = clipped_texts(&elided).into_iter().map(|(k, _)| k).collect();
+    assert!(kinds.contains(&Clip::Elided), "{kinds:?}");
 }
