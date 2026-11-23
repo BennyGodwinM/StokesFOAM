@@ -38,7 +38,7 @@ wgpu = "0.20"
 glow = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
-egui_dock = "0.13"
+egui_dock = { version = "0.13", features = ["serde"] }
 muda = "0.13"
 rfd = "0.14"
 single-instance = "0.3"

@@ -105,6 +105,7 @@ fn test_restores_size_position_clamped() {
         last_project_dir: None,
         last_project_name: None,
         openfoam: OpenFoamChoice::default(),
+        layout: None,
         general: GeneralSettings::default(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
@@ -150,6 +151,7 @@ fn test_state_saved_to_disk_as_soon_as_it_changes() {
     let mut app = launch_with(&file);
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.saves_queued, 0, "nothing changed, nothing queued");
     assert_eq!(
         file.load::<PersistedState>(),
         None,
@@ -3482,7 +3484,7 @@ fn test_tor_05_7bqk6wh_export_report_writes_case_values_and_metadata() {
     let first = std::fs::read_to_string(dir.join("report-1.txt")).expect("the report exists");
     assert!(first.contains("Point readout: no point picked on the cut plane.\n"));
     assert!(!first.contains("Point ("), "no fabricated point");
-    let written = format!("Report written to {}.", dir.join("report-1.txt").display());
+    let written = "Report written to report-1.txt in the folder you chose.".to_string();
     assert!(painted(&output, &written), "{:?}", text_list(&output));
 
     // Pick a point, then export again.
@@ -3639,11 +3641,11 @@ fn test_tor_05_ndyx1ws_half_written_time_directory_shows_error_and_retry_loads()
     let output = open_s05(&ctx, &mut app, &[RETRY_LABEL]);
     assert!(painted(
         &output,
-        "Could not read the result fields: the time directory is incomplete."
+        "Could not read the case: 1000/U is incomplete: the file is not in the time directory (OpenFOAM may not have written it yet)."
     ));
     assert!(painted(
         &output,
-        "Wait for the run to finish writing, then retry."
+        "Wait for the run to finish writing it, then retry."
     ));
 
     write_reference_case(&case_dir); // the solver finishes writing U.
@@ -11589,4 +11591,393 @@ fn test_issue_149_a_legacy_bare_project_file_is_stamped_by_its_modification_time
     assert_eq!(notes(&dir, "Legacy Before"), 0);
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Issue #124: the docking layout is saved and restored (TOR-01-2br2JLj) --------------------
+
+use egui_dock::{Node, Split, TabInsert};
+
+/// Where each panel of the Geometry Workspace's dock is drawn: its leaf's rectangle, by panel.
+fn dock_rects(app: &StokesFoamApp) -> std::collections::BTreeMap<String, egui::Rect> {
+    app.dock_state
+        .iter_all_tabs()
+        .map(|((surface, node), tab)| {
+            let rect = app.dock_state[surface][node]
+                .rect()
+                .unwrap_or_else(|| panic!("{tab} has not been laid out"));
+            (tab.clone(), rect)
+        })
+        .collect()
+}
+
+/// Which panels share a leaf (as tabs), as sorted groups, in the order they are in the leaf.
+fn dock_groups(app: &StokesFoamApp) -> Vec<Vec<String>> {
+    dock_groups_of(&app.dock_state)
+}
+
+/// Sets a separator to `fraction`: the `index`-th in tree order, counting round to the first
+/// when the layout has fewer (tabbing panels together removes separators).
+fn set_separator(app: &mut StokesFoamApp, index: usize, fraction: f32) {
+    let count = app
+        .dock_state
+        .main_surface()
+        .iter()
+        .filter(|n| matches!(n, Node::Horizontal { .. } | Node::Vertical { .. }))
+        .count();
+    assert!(count > 0, "the layout has no separator");
+    let wanted = index % count;
+    let mut seen = 0;
+    for node in app.dock_state.main_surface_mut().iter_mut() {
+        if let Node::Horizontal { fraction: f, .. } | Node::Vertical { fraction: f, .. } = node {
+            if seen == wanted {
+                *f = fraction;
+                return;
+            }
+            seen += 1;
+        }
+    }
+}
+
+fn move_panel(app: &mut StokesFoamApp, panel: &str, to: &str, how: TabInsert) {
+    let from = app
+        .dock_state
+        .find_tab(&panel.to_string())
+        .expect("the panel is docked");
+    let (surface, node, _) = app
+        .dock_state
+        .find_tab(&to.to_string())
+        .expect("the target panel is docked");
+    app.dock_state.move_tab(from, (surface, node, how));
+}
+
+/// TOR-01-2br2JLj — Given 10 scripted moves have docked, resized and tabbed the 3D Viewport,
+/// Model Tree, Properties and Log panels on the Geometry Workspace (S-01), When the user closes
+/// and relaunches the application, Then every panel is in the same dock position as before, And
+/// within 1 pixel of its size and position before the restart (the real state file, the same
+/// window size).
+#[test]
+fn test_tor_01_2br2jlj_the_dock_layout_is_restored_within_a_pixel() {
+    let (dir, file) = temp_state_file("issue124-layout");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    let default_rects = dock_rects(&app);
+    let default_groups = dock_groups(&app);
+
+    let settle = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+        frame(ctx, app, vec![]);
+        frame(ctx, app, vec![]);
+    };
+    // 10 scripted moves: separators resized, panels tabbed together, split out, tabbed again.
+    set_separator(&mut app, 0, 0.64); // 1
+    settle(&ctx, &mut app);
+    set_separator(&mut app, 1, 0.31); // 2
+    settle(&ctx, &mut app);
+    set_separator(&mut app, 2, 0.58); // 3
+    settle(&ctx, &mut app);
+    move_panel(&mut app, "Log", "Properties", TabInsert::Append); // 4: Log tabbed with Properties
+    settle(&ctx, &mut app);
+    let (surface, node, tab) = app.dock_state.find_tab(&"Log".to_string()).unwrap();
+    app.dock_state.set_active_tab((surface, node, tab)); // 5: Log is the one showing
+    settle(&ctx, &mut app);
+    set_separator(&mut app, 0, 0.7); // 6
+    settle(&ctx, &mut app);
+    move_panel(
+        &mut app,
+        "Properties",
+        "Model Tree",
+        TabInsert::Split(Split::Below),
+    ); // 7: Properties under the Model Tree
+    settle(&ctx, &mut app);
+    set_separator(&mut app, 1, 0.37); // 8
+    settle(&ctx, &mut app);
+    move_panel(&mut app, "Log", "3D Viewport", TabInsert::Append); // 9: Log tabbed with the viewport
+    settle(&ctx, &mut app);
+    set_separator(&mut app, 2, 0.46); // 10
+    settle(&ctx, &mut app);
+    let before = dock_rects(&app);
+    let before_groups = dock_groups(&app);
+    assert_ne!(
+        before_groups, default_groups,
+        "the script re-arranged the panels"
+    );
+    assert!(
+        before.iter().any(|(panel, r)| {
+            let d = default_rects[panel];
+            (r.min - d.min).abs().max_elem() > 5.0 || (r.max - d.max).abs().max_elem() > 5.0
+        }),
+        "the script moved panels"
+    );
+    force_stop_launch(app);
+
+    let mut app = launch_with(&file);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    let after = dock_rects(&app);
+    assert_eq!(
+        dock_groups(&app),
+        before_groups,
+        "the same panels share the same docks"
+    );
+    assert_eq!(after.len(), 4);
+    for (panel, rect) in &before {
+        let restored = after[panel];
+        let (dmin, dmax) = (
+            (restored.min - rect.min).abs().max_elem(),
+            (restored.max - rect.max).abs().max_elem(),
+        );
+        assert!(
+            dmin <= 1.0 && dmax <= 1.0,
+            "{panel}: {rect:?} before, {restored:?} after the restart"
+        );
+    }
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #124 — a saved layout that cannot be used (not the four panels, once each; not a layout
+/// at all) is not used: the default layout comes up, and the next save replaces the bad one.
+#[test]
+fn test_issue_124_an_unusable_saved_layout_gives_the_default_layout() {
+    let default = layout_to_json(&default_dock_layout());
+    let missing_panels = layout_to_json(&DockState::new(vec!["Log".to_string()]));
+    let mut twice = default_dock_layout();
+    twice.push_to_focused_leaf("Log".to_string());
+    for (what, saved) in [
+        ("a layout with one panel", missing_panels),
+        ("a panel twice", layout_to_json(&twice)),
+        (
+            "not a layout",
+            Some(serde_json::json!({"surfaces": "none"})),
+        ),
+        ("a number", Some(serde_json::json!(7))),
+    ] {
+        let app = StokesFoamApp::from_persisted(
+            PersistedState {
+                layout: saved,
+                ..PersistedState::default()
+            },
+            Mode::Dark,
+            false,
+            None,
+        );
+        assert_eq!(
+            layout_to_json(&app.dock_state),
+            default,
+            "{what}: the default layout"
+        );
+        assert!(layout_has_each_panel_once(&app.dock_state));
+    }
+    // And with nothing saved, the default.
+    assert_eq!(
+        layout_to_json(&restored_layout(None)),
+        layout_to_json(&default_dock_layout())
+    );
+}
+
+/// Issue #124 — View > Reset Layout is saved too: after it, a relaunch comes up with the default
+/// layout, not the one that was reset.
+#[test]
+fn test_issue_124_reset_layout_is_what_a_relaunch_restores() {
+    let (dir, file) = temp_state_file("issue124-reset");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    set_separator(&mut app, 0, 0.5);
+    move_panel(&mut app, "Log", "Properties", TabInsert::Append);
+    frame(&ctx, &mut app, vec![]);
+    assert_ne!(
+        layout_to_json(&app.dock_state),
+        layout_to_json(&default_dock_layout())
+    );
+    let id = app.native_menu.reset_layout_id.clone();
+    app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    force_stop_launch(app);
+
+    let app = launch_with(&file);
+    assert_eq!(
+        dock_groups_of(&app.dock_state),
+        dock_groups_of(&default_dock_layout())
+    );
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn dock_groups_of(layout: &DockState<String>) -> Vec<Vec<String>> {
+    let mut groups: std::collections::BTreeMap<(usize, usize), Vec<String>> = Default::default();
+    for ((surface, node), tab) in layout.iter_all_tabs() {
+        groups
+            .entry((surface.0, node.0))
+            .or_default()
+            .push(tab.clone());
+    }
+    let mut groups: Vec<Vec<String>> = groups.into_values().collect();
+    groups.sort();
+    groups
+}
+
+fn settle_frames(ctx: &egui::Context, app: &mut StokesFoamApp, n: usize) {
+    for _ in 0..n {
+        frame(ctx, app, vec![]);
+    }
+}
+
+/// Issue #124 (review) — the default layout is never written on its own: launching, drawing and
+/// resizing the window with an unchanged layout queue no save, however many frames run, and
+/// leave no state file. Moving a separator is a change, and is written; a resize after that
+/// changes nothing on disk.
+#[test]
+fn test_issue_124_only_a_changed_layout_is_written_not_a_resized_window() {
+    let (dir, file) = temp_state_file("issue124-writes");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    settle_frames(&ctx, &mut app, 4);
+    assert_eq!(app.saves_queued, 0, "launching queues no save");
+    for size in [egui::vec2(1500.0, 900.0), egui::vec2(1100.0, 800.0)] {
+        WINDOW_SIZE.with(|s| s.set(size));
+        settle_frames(&ctx, &mut app, 3);
+        assert_eq!(
+            app.saves_queued, 0,
+            "resizing the window to {size:?} queues no save"
+        );
+    }
+    set_separator(&mut app, 0, 0.6);
+    settle_frames(&ctx, &mut app, 3);
+    assert_eq!(app.saves_queued, 1, "moving a separator is saved, once");
+    for size in [egui::vec2(1400.0, 850.0), egui::vec2(1200.0, 800.0)] {
+        WINDOW_SIZE.with(|s| s.set(size));
+        settle_frames(&ctx, &mut app, 3);
+    }
+    assert_eq!(
+        app.saves_queued, 1,
+        "resizing afterwards queues nothing more"
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    force_stop_launch(app);
+    let saved: PersistedState = file.load().expect("the moved layout is on disk");
+    assert!(saved.layout.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #124 (review) — the saved layout keeps fractions, not pixels: a relaunch in a window of
+/// another size keeps every separator's fraction and lays the rectangles out again.
+#[test]
+fn test_issue_124_a_relaunch_at_another_window_size_keeps_the_fractions() {
+    let (dir, file) = temp_state_file("issue124-size");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    settle_frames(&ctx, &mut app, 2);
+    set_separator(&mut app, 0, 0.6);
+    set_separator(&mut app, 1, 0.3);
+    settle_frames(&ctx, &mut app, 3);
+    let fractions = |app: &StokesFoamApp| -> Vec<f32> {
+        app.dock_state
+            .main_surface()
+            .iter()
+            .filter_map(|n| match n {
+                Node::Horizontal { fraction, .. } | Node::Vertical { fraction, .. } => {
+                    Some(*fraction)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let before = fractions(&app);
+    let rects_before = dock_rects(&app);
+    force_stop_launch(app);
+
+    WINDOW_SIZE.with(|s| s.set(egui::vec2(1500.0, 900.0)));
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    settle_frames(&ctx, &mut app, 3);
+    assert_eq!(fractions(&app), before, "the fractions are kept");
+    assert_ne!(
+        dock_rects(&app),
+        rects_before,
+        "the rectangles were laid out again"
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #124 (review) — a layout saved before its first layout frame (no measured rectangles)
+/// still loads, and one whose active tab is out of range does not.
+#[test]
+fn test_issue_124_an_undrawn_layout_loads_and_an_out_of_range_active_tab_does_not() {
+    let mut moved = default_dock_layout();
+    if let Some(Node::Horizontal { fraction, .. }) = moved
+        .main_surface_mut()
+        .iter_mut()
+        .find(|n| matches!(n, Node::Horizontal { .. }))
+    {
+        *fraction = 0.5;
+    }
+    let json = layout_to_json(&moved).expect("a changed layout is kept");
+    let restored = restored_layout(Some(&json));
+    assert_eq!(
+        layout_to_json(&restored),
+        Some(json.clone()),
+        "undrawn layout loads"
+    );
+
+    let mut bad = json;
+    let text = bad.to_string().replacen("\"active\":0", "\"active\":5", 1);
+    bad = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        layout_to_json(&restored_layout(Some(&bad))),
+        None,
+        "the default layout comes up"
+    );
+}
+
+/// Issue #151 review: the banner for a Run History log that cannot be opened names the log by
+/// its path relative to the case (not a made-up "run folder"), and carries no absolute path.
+#[test]
+fn test_issue_151_run_log_banner_names_the_log_relative_to_the_case() {
+    let dir = unique_dir("issue-151-run-log");
+    let case_dir = dir.join("case");
+    std::fs::create_dir_all(case_dir.join("system")).unwrap();
+    std::fs::write(case_dir.join("system/controlDict"), "x").unwrap();
+    let banner = run_log_open_banner(
+        "run-3",
+        "access denied",
+        &case_dir.join("postProcessing").join("run-3.log"),
+    );
+    assert!(banner.problem.contains("run-3"), "{}", banner.problem);
+    assert_eq!(
+        banner.next_action,
+        "Open postProcessing/run-3.log in the case folder in a text editor."
+    );
+    assert!(!banner.next_action.contains("run folder"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #151 review: the Notepad-failure message for the mesh log names the file the GUI
+/// really writes (`mesh-run.log`), taken from the returned path — and the GUI's own writer
+/// still produces that name.
+#[test]
+fn test_issue_151_mesh_log_message_names_the_file_that_was_written() {
+    let written = unique_dir("issue-151-mesh-log")
+        .join("case")
+        .join(crate::screens::mesh_workspace::MESH_RUN_LOG_FILE);
+    let message = mesh_log_open_problem("not found", &written);
+    assert!(
+        message.contains("Open mesh-run.log in the case folder"),
+        "{message}"
+    );
+    assert!(!message.contains("mesh.log"), "{message}");
+    assert!(
+        !message.contains("issue-151"),
+        "no absolute path: {message}"
+    );
 }
