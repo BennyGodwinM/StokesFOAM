@@ -1487,6 +1487,11 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
     }
 
     // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
+    // First let the writer finish what opening the project queued (its first project-file
+    // save): under load it can still be writing — a temp file renamed into `dir` — while the
+    // folder is being deleted, and `remove_dir_all` then fails with "directory not empty".
+    // The app itself always flushes before it lets go of a project (`open_project`, `on_exit`).
+    app.writer.flush();
     std::fs::remove_dir_all(&dir).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
     app.writer.flush();
