@@ -376,6 +376,68 @@ fn real_full_pipeline_wing_has_faces_and_layer_report() {
     }
 }
 
+/// The number after the last `<prefix>cells:` in `log` (snappyHexMesh's `… mesh : cells:N` and
+/// checkMesh's `cells:            N` both print a global total, serial or parallel).
+fn last_cells_after(log: &str, prefix: &str) -> usize {
+    log.lines()
+        .filter_map(|line| {
+            let at = line.find(prefix)? + prefix.len();
+            line[at..].trim_start().split_whitespace().next()?.parse().ok()
+        })
+        .last()
+        .unwrap_or_else(|| panic!("no `{prefix}` line in:\n{log}"))
+}
+
+/// Issue #95: a parallel mesh (2 cores) made by StokesFOAM's own runner ends with the snappy
+/// mesh at the case root on real v2406 and OpenFOAM 11, not the blockMesh background. On
+/// OpenFOAM 11 `reconstructParMesh` is a stub that reconstructs nothing, so the runner must use
+/// `reconstructPar -constant` there (`runner::reconstruct_program`). checkMesh, which reads the
+/// case root, reports exactly the cell count snappyHexMesh's final mesh had across its
+/// processors, which differs from the background's, and `wing` has faces at the root.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_issue_95_parallel_mesh_reaches_the_case_root_on_both_versions() {
+    use meshing::runner::{stage_log, MeshStage};
+    for (version, installation) in installations() {
+        let dir = scratch(version, "parallel-root");
+        write(&dir, &wing_settings(250.0, 2, 2), &[]);
+        let mut bridge = Wsl2Bridge::for_installation(&installation);
+        let outcome =
+            run_mesh_sequence(&mut bridge, &installation, &dir, 2, &AtomicBool::new(false));
+        std::fs::write(dir.join("stokesfoam-mesh.log"), &outcome.log_text).unwrap();
+        assert_eq!(
+            outcome.stage_failed, None,
+            "{version}: {:?}\n{}",
+            outcome.failure_cause, outcome.log_text
+        );
+        assert_eq!(outcome.snappy_processes, Some(2), "{version}: snappy nProcs");
+        let snappy = stage_log(&outcome.log_text, MeshStage::SnappyHexMesh);
+        let background = last_cells_after(snappy, "Initial mesh : cells:");
+        let snappy_cells = last_cells_after(snappy, "mesh : cells:");
+        let root_cells = last_cells_after(
+            stage_log(&outcome.log_text, MeshStage::CheckMesh),
+            "    cells:",
+        );
+        assert_ne!(
+            snappy_cells, background,
+            "{version}: snappyHexMesh changed the background mesh"
+        );
+        assert_eq!(
+            root_cells, snappy_cells,
+            "{version}: checkMesh at the case root has {root_cells} cells; snappyHexMesh's final \
+             mesh has {snappy_cells} (background {background})"
+        );
+        let boundary = read_boundary(&dir).unwrap();
+        let wing = boundary.iter().find(|p| p.name == "wing").expect("wing");
+        assert!(wing.n_faces > 0, "{version}: wing faces at the root");
+        println!(
+            "{version}: 2-core mesh, case root {root_cells} cells = snappy {snappy_cells} \
+             (background {background}), wing {} faces",
+            wing.n_faces
+        );
+    }
+}
+
 /// TOR-02-MJCfHfs / TOR-02-5mrbAla: base 250 mm, `wing` at level 0, the four fixture zones, and
 /// one S-01 box around the wing at level 3. Castellated cells whose centres lie inside each zone
 /// measure the achieved size ÷ 2^level within 1%; cells more than 1000 mm from every zone and
