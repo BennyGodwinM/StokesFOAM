@@ -10212,3 +10212,37 @@ fn test_issue_149_a_failed_history_flush_refuses_the_switch_and_never_leaks() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #149 — Given a folder still holding files an earlier project named "Zed Study" left
+/// behind (here its change history), When the user creates a project with that name in the New
+/// Project dialog, Then the dialog stays open with a message at the name field naming the
+/// problem (not a path), and no project file is made.
+#[test]
+fn test_issue_149_new_project_dialog_refuses_a_name_with_leftover_files() {
+    let dir = unique_dir("new-project-leftovers");
+    let name = "Zed Study";
+    std::fs::write(change_history::history_path(&dir, name), "{}\n").unwrap();
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    app.geometry.new_project_name = name.to_string();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    let output = frame(&ctx, &mut app, vec![]);
+    let painted_error = text_list(&output)
+        .into_iter()
+        .find(|t| t.contains("files left by an earlier project named 'Zed Study'"))
+        .unwrap_or_else(|| panic!("{:?}", text_list(&output)));
+    assert!(painted_error.contains("change history"), "{painted_error}");
+    assert!(
+        !painted_error.contains(&*dir.to_string_lossy()),
+        "{painted_error}"
+    );
+    assert!(app.geometry.new_project_dialog_open);
+    assert!(app.geometry.project.is_none());
+    assert!(!project_file_path(&dir, name).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

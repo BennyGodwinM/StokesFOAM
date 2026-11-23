@@ -4,7 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-fn lock_path(project_path: &Path) -> PathBuf {
+pub fn lock_path(project_path: &Path) -> PathBuf {
     let mut name = project_path.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
