@@ -159,7 +159,9 @@ pub struct MeshRunOutcome {
     /// set checkMesh wrote for it — empty if `checkMesh` never ran or its report was unreadable.
     pub checks: Vec<QualityCheck>,
     /// TOR-02-u3UOhXx: parsed from the layer-addition log — empty if layer addition never ran or
-    /// produced no named rows.
+    /// produced no named rows. An outcome saved before this field existed (pre-#24 projects)
+    /// reads as "no coverage rows" rather than failing to load.
+    #[serde(default)]
     pub layer_coverage: Vec<LayerCoverage>,
     /// TOR-02-beIdTso: the process count snappyHexMesh's own banner reported (`nProcs : N`) —
     /// read from its log, not assumed from the count it was asked to run on.
