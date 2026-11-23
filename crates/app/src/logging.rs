@@ -55,6 +55,14 @@ impl RecentLines {
         }
         self.lines.push_back(line.to_string());
     }
+
+    /// Only the lines at `rows` (oldest first), clamped to what is held — never panics on a
+    /// range that has outgrown the buffer.
+    fn rows(&self, rows: std::ops::Range<usize>) -> Vec<String> {
+        let end = rows.end.min(self.lines.len());
+        let start = rows.start.min(end);
+        self.lines.range(start..end).cloned().collect()
+    }
 }
 
 static RECENT_LINES: Mutex<RecentLines> = Mutex::new(RecentLines::new(RECENT_LINE_LIMIT));
@@ -64,6 +72,24 @@ pub fn recent_lines() -> Vec<String> {
     RECENT_LINES
         .lock()
         .map(|recent| recent.lines.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Issue #125: how many lines the buffer holds now — what the Log panel sizes its scroll area by.
+pub fn recent_line_count() -> usize {
+    RECENT_LINES
+        .lock()
+        .map(|recent| recent.lines.len())
+        .unwrap_or_default()
+}
+
+/// Issue #125: only the lines at `rows` (oldest first; clamped to what the buffer holds now) —
+/// the Log panel copies just the rows it draws, not all `RECENT_LINE_LIMIT` of them every frame,
+/// and never holds the buffer's lock while it paints (an event logged then would wait on it).
+pub fn recent_lines_in(rows: std::ops::Range<usize>) -> Vec<String> {
+    RECENT_LINES
+        .lock()
+        .map(|recent| recent.rows(rows))
         .unwrap_or_default()
 }
 
@@ -152,5 +178,14 @@ mod tests {
             recent.push(&format!("line {i}"));
         }
         assert_eq!(recent.lines, ["line 2", "line 3", "line 4"]);
+
+        // Issue #125: the Log panel copies only the rows it draws, clamped to the buffer.
+        assert_eq!(recent.rows(0..2), ["line 2", "line 3"]);
+        assert_eq!(recent.rows(1..99), ["line 3", "line 4"]);
+        assert_eq!(recent.rows(2..3), ["line 4"]);
+        assert!(recent.rows(5..9).is_empty());
+        // A reversed range (a stale row count) is empty, not a panic.
+        assert!(recent.rows(std::ops::Range { start: 2, end: 1 }).is_empty());
+        assert!(recent.rows(0..0).is_empty());
     }
 }
