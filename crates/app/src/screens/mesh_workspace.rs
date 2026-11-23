@@ -353,6 +353,21 @@ impl MeshWorkspace {
             return false;
         };
 
+        // Epic hjPfSiw (TOR-02-EOJS2ka): shells whose estimated cell count is above the case's
+        // limit are refused here, before any file is written or process started.
+        // `write_case` repeats this check for every other route; here it shows the banner.
+        if let Err(message) = meshing::case_writer::check_shell_cell_limit(mesh, domain, &settings)
+        {
+            let (problem, fix) = message
+                .split_once(" Use fewer")
+                .map_or((message.clone(), String::new()), |(p, rest)| {
+                    (p.to_string(), format!("Use fewer{rest}"))
+                });
+            self.error = Some(ErrorBanner::new(problem, fix, "OK"));
+            self.state = ScreenState::Error;
+            return false;
+        }
+
         self.mesh_settings = settings;
         if let Err(e) = meshing::case_writer::write_case(
             &self.case_dir,
@@ -3383,3 +3398,8 @@ mod refusal_tests {
         assert_eq!(ws.error, Some(failure));
     }
 }
+
+/// Epic hjPfSiw (issue #76): the distance refinement shells requirements.
+#[cfg(test)]
+#[path = "mesh_workspace_shells_tests.rs"]
+mod shells_tests;
