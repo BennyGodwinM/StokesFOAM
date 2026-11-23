@@ -26,7 +26,7 @@ pub struct Cli {
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Run one or more cases with no GUI (automation mode). TOR-04-QSCqMYm / TOR-04-UKZ58Gn /
-    /// TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn.
+    /// TOR-04-dOtQK8Z / TOR-01-wCJb3Tc / TOR-01-3Vko3rn.
     ///
     /// A case that has no mesh yet but has a system/blockMeshDict is meshed before its solver
     /// runs: with snappyHexMesh when it also has a system/snappyHexMeshDict (a case the app
@@ -41,6 +41,16 @@ pub enum Command {
     /// the cases that run at once (the sweep's concurrency, or its number of cases if fewer):
     /// each snappyHexMesh gets that count divided by them, rounded down, and at least 1. A case
     /// left with 1 core meshes serially. The solver of every case runs on 1 core.
+    ///
+    /// Stopping: `case_timeout_minutes = <minutes>` in the sweep file is one budget for the
+    /// whole case, meshing plus solving, counted from when the case started; a case still
+    /// meshing or solving that long after it started is stopped (its OpenFOAM process too) and
+    /// fails as timed out; the sweep moves on to the next case. Ctrl+C stops every running case
+    /// and starts no more; a second Ctrl+C quits at once. Each case still prints its result
+    /// line. Exit code: 0 when every case ran to completion (converged or not), 1 when any case
+    /// failed (its mesh failed the quality gate, its solver crashed or could not start), timed
+    /// out or was cancelled, 2 for an invalid invocation (a missing or invalid sweep file, a
+    /// bad flag). stdout holds only the result lines; stderr names each failure.
     ///
     /// Meshing replaces the case's mesh: it deletes the case's `constant/polyMesh` folder and every
     /// `processor<N>` folder, including the results of a parallel run that were never
@@ -67,6 +77,13 @@ pub enum Command {
         #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         stub_installations: Option<String>,
+        /// With `--stub-backend`: each case's fixed outcome, comma-separated in case order
+        /// (`fail`, `complete` or `hang`; a case past the list completes) instead of the
+        /// default (the first case fails, the rest complete). `hang` keeps running until the
+        /// sweep's `case_timeout_minutes` stops it. Debug builds only.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true, requires = "stub_backend")]
+        stub_outcomes: Option<String>,
         /// The app state file to read the saved choice from instead of %APPDATA%. Debug
         /// builds only (the CLI tests).
         #[cfg(debug_assertions)]
@@ -92,11 +109,13 @@ impl Command {
                 if let Command::RunScript {
                     stub_backend,
                     stub_installations,
+                    stub_outcomes,
                     app_state,
                     ..
                 } = self
                 {
                     options.stub_backend = *stub_backend;
+                    options.stub_outcomes = stub_outcomes.clone();
                     options.stub_installations = stub_installations.clone();
                     options.app_state = app_state.clone();
                 }
@@ -114,6 +133,8 @@ pub struct HeadlessOptions {
     pub openfoam: Option<String>,
     /// Debug builds only: the deterministic stub sweep.
     pub stub_backend: bool,
+    /// Debug builds only: each stub case's fixed outcome (see `--stub-outcomes`).
+    pub stub_outcomes: Option<String>,
     /// Debug builds only: the fixture probe's installations (see `fixture_probe`).
     pub stub_installations: Option<String>,
     /// Debug builds only: the app state file holding the saved choice.
@@ -287,16 +308,16 @@ pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
     }
 }
 
-/// TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-S1KOUGW / TOR-01-wCJb3Tc / TOR-01-3Vko3rn:
+/// TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-dOtQK8Z / TOR-01-wCJb3Tc / TOR-01-3Vko3rn:
 /// validates the sweep script, generates one case variant per combination (each with its own
 /// parameter values written into its dictionaries), runs them respecting the configured
 /// concurrency limit (one failure never stops the rest), prints exactly one result line per case
 /// to stdout (`result_line` — nothing else; progress and diagnostics go to stderr), records
-/// every case in the named project's Run History, and returns the exit code: 0 whenever the
-/// sweep ran (whatever each case's own outcome), 2 for an invalid invocation (the sweep file
-/// missing or invalid), 1 for a setup failure (the case variants could not be made).
+/// every case in the named project's Run History, and returns the exit code: 0 when every
+/// case ran to completion (converged or not); 1 when any case failed, timed out or was cancelled (`unfinished_cases_message`), or on a setup failure (the case
+/// variants could not be made); 2 for an invalid invocation (the sweep file missing or
+/// invalid). TOR-04-dOtQK8Z.
 pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
-    let stub_backend = options.stub_backend;
     let sweep_path = std::path::Path::new(file);
     let sweep = match run_control::sweep::parse_sweep_file(sweep_path) {
         Ok(sweep) => sweep,
@@ -362,18 +383,32 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
     let bridge_installation = installation.clone();
     let concurrent = concurrent_cases(sweep.concurrency, variants.len());
     let pre_solve: run_control::sweep::PreSolve =
-        std::sync::Arc::new(move |case_dir, installation, backend| {
-            headless_mesh(case_dir, installation, backend, concurrent)
+        std::sync::Arc::new(move |case_dir, installation, backend, stop| {
+            headless_mesh(case_dir, installation, backend, concurrent, stop)
         });
+    // Issue #92: Ctrl+C and the sweep's case timeout stop the cases cleanly.
+    let control = run_control::sweep::SweepControl {
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        case_timeout: sweep.case_timeout,
+    };
+    install_ctrl_c(std::sync::Arc::clone(&control.cancel));
+    if let Some(timeout) = sweep.case_timeout {
+        eprintln!(
+            "Each case is stopped if it is still meshing or solving {} minute(s) after it \
+             started (case_timeout_minutes).",
+            timeout.as_secs_f64() / 60.0
+        );
+    }
     let report = match stub_sweep(
         &variants,
         sweep.concurrency,
         &installation,
-        stub_backend,
+        options,
         on_progress,
+        &control,
     ) {
         Some(report) => report,
-        None => run_control::sweep::run_sweep_with(
+        None => run_control::sweep::run_sweep_controlled(
             &variants,
             sweep.concurrency,
             &installation,
@@ -384,6 +419,7 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
             },
             on_progress,
             pre_solve,
+            &control,
         ),
     };
 
@@ -398,14 +434,91 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
     );
 
     if let Err(e) = record_headless_history(&sweep, &sweep_stem, &script_name(sweep_path), &cases) {
-        // The sweep itself ran (exit 0 stands); only its history entry could not be saved.
+        // The sweep itself ran (its exit code stands); only its history entry could not be saved.
         eprintln!(
             "Warning: the sweep's runs could not be added to the project's Run History ({e}). \
              Check the project folder is writable; the case logs are in each case folder."
         );
     }
 
+    if let Some(message) = unfinished_cases_message(&cases) {
+        eprintln!("{message}");
+        return EXIT_OPERATIONAL_FAILURE;
+    }
     EXIT_SUCCESS
+}
+
+/// TOR-04-dOtQK8Z: when any case failed (its mesh failed the quality gate, its solver crashed
+/// or could not start), timed out, was cancelled by Ctrl+C or never started because of it —
+/// the stderr error that goes with exit 1, naming how many of each and the next action. `None`
+/// when every case ran to completion (the sweep exits 0, converged or not).
+pub fn unfinished_cases_message(cases: &[run_control::sweep::CaseOutcome]) -> Option<String> {
+    use run_control::sweep::CaseStop;
+    let count = |stop: CaseStop| cases.iter().filter(|c| c.stopped == Some(stop)).count();
+    let failed = cases
+        .iter()
+        .filter(|c| c.failed && c.stopped.is_none())
+        .count();
+    let (timed_out, cancelled, not_started) = (
+        count(CaseStop::TimedOut),
+        count(CaseStop::Cancelled),
+        count(CaseStop::NotStarted),
+    );
+    if failed + timed_out + cancelled + not_started == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if timed_out > 0 {
+        parts.push(format!("{timed_out} timed out"));
+    }
+    if cancelled > 0 {
+        parts.push(format!("{cancelled} cancelled by Ctrl+C"));
+    }
+    if not_started > 0 {
+        parts.push(format!("{not_started} not started"));
+    }
+    let next = if timed_out > 0 {
+        "check the timed-out cases or raise case_timeout_minutes in the sweep file, then run \
+         the sweep again"
+    } else if failed > 0 {
+        "fix the failed cases (their mesh.log and run.log are in each case folder), then run \
+         the sweep again"
+    } else {
+        "run the sweep again to finish them"
+    };
+    Some(format!(
+        "Error: the sweep did not run every case to completion: {}. Each one's line above \
+         names the cause; {next}.",
+        parts.join(", ")
+    ))
+}
+
+/// Issue #92: the first Ctrl+C sets `cancel` — the sweep stops its running cases (and their
+/// OpenFOAM processes), starts no more, prints its results and exits 1. A second Ctrl+C quits
+/// at once.
+fn install_ctrl_c(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let result = ctrlc::set_handler(move || {
+        if cancel.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            eprintln!(
+                "Error: a second Ctrl+C quit the sweep at once; its OpenFOAM processes may \
+                 still be running in WSL2. Run 'wsl --shutdown' in a terminal to end them."
+            );
+            std::process::exit(EXIT_OPERATIONAL_FAILURE);
+        }
+        eprintln!(
+            "Ctrl+C: stopping the running cases; no further case will start. Press Ctrl+C \
+             again to quit at once."
+        );
+    });
+    if let Err(e) = result {
+        eprintln!(
+            "Warning: Ctrl+C could not be set up to stop the sweep cleanly ({e}); Ctrl+C will \
+             end the program at once, and its OpenFOAM processes may keep running."
+        );
+    }
 }
 
 /// The CLI tests' fixture probe (`--stub-installations`, or the stub sweep's own machine: v2406
@@ -437,25 +550,37 @@ fn stub_sweep(
     variants: &[std::path::PathBuf],
     concurrency: usize,
     installation: &wsl2_bridge::OpenFoamInstallation,
-    stub_backend: bool,
+    options: &HeadlessOptions,
     on_progress: impl Fn(run_control::sweep::SweepProgress) + Send + Sync + 'static,
+    control: &run_control::sweep::SweepControl,
 ) -> Option<run_control::sweep::SweepReport> {
-    if !stub_backend {
+    if !options.stub_backend {
         return None;
     }
     let unreachable = installation.distribution.clone();
-    Some(run_control::sweep::run_sweep(
+    let outcomes: Option<Vec<String>> = options
+        .stub_outcomes
+        .as_ref()
+        .map(|list| list.split(',').map(|s| s.trim().to_string()).collect());
+    Some(run_control::sweep::run_sweep_controlled(
         variants,
         concurrency,
         installation,
         move |index| {
-            if index == 0 {
-                Box::new(stub_backend::StubBackend::forced_unreachable(&unreachable))
-            } else {
-                Box::new(stub_backend::StubBackend::new().with_exit_code(0))
+            let outcome = match &outcomes {
+                Some(list) => list.get(index).map(String::as_str).unwrap_or("complete"),
+                None if index == 0 => "fail",
+                None => "complete",
+            };
+            match outcome {
+                "fail" => Box::new(stub_backend::StubBackend::forced_unreachable(&unreachable)),
+                "hang" => Box::new(stub_backend::StubBackend::new().with_keeps_running()),
+                _ => Box::new(stub_backend::StubBackend::new().with_exit_code(0)),
             }
         },
         on_progress,
+        std::sync::Arc::new(|_, _, _, _| Ok(None)),
+        control,
     ))
 }
 
@@ -464,8 +589,9 @@ fn stub_sweep(
     _variants: &[std::path::PathBuf],
     _concurrency: usize,
     _installation: &wsl2_bridge::OpenFoamInstallation,
-    _stub_backend: bool,
+    _options: &HeadlessOptions,
     _on_progress: impl Fn(run_control::sweep::SweepProgress) + Send + Sync + 'static,
+    _control: &run_control::sweep::SweepControl,
 ) -> Option<run_control::sweep::SweepReport> {
     None
 }
@@ -494,6 +620,7 @@ pub fn headless_mesh(
     installation: &wsl2_bridge::OpenFoamInstallation,
     backend: &mut dyn wsl2_bridge::Backend,
     concurrent_cases: usize,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<std::path::PathBuf>, String> {
     if has_poly_mesh(&case_dir.join("constant/polyMesh")) {
         return Ok(None);
@@ -530,7 +657,6 @@ pub fn headless_mesh(
     } else {
         ("fix system/blockMeshDict", "improve system/blockMeshDict")
     };
-    let cancelled = std::sync::atomic::AtomicBool::new(false);
     let mut outcome = if has_snappy_dict {
         // The same default core count the Mesh Workspace starts from (physical cores − 1,
         // TOR-02-beIdTso), shared between the cases meshing at once (issue #93); a machine that
@@ -542,11 +668,11 @@ pub fn headless_mesh(
             )
         })?;
         let cores = mesh_cores_per_case(default_cores, concurrent_cases);
-        meshing::runner::run_mesh_sequence(backend, installation, case_dir, cores, &cancelled)
+        meshing::runner::run_mesh_sequence(backend, installation, case_dir, cores, stop)
     } else {
         // Issue #94: a blockMesh-only case (the pitzDaily tutorial) — blockMesh, then the
         // same checkMesh quality gate.
-        meshing::runner::run_block_mesh_sequence(backend, installation, case_dir, &cancelled)
+        meshing::runner::run_block_mesh_sequence(backend, installation, case_dir, stop)
     };
     // TOR-02-EioUsOx / TOR-02-JUj2d4X: the same "Named patches" check the Mesh Workspace adds —
     // every patch the case's geometry names must end up with faces in the mesh.
@@ -565,6 +691,11 @@ pub fn headless_mesh(
             log_path.display()
         )
     })?;
+    if outcome.cancelled {
+        // Issue #92: the case's stop flag (timeout or Ctrl+C) stopped the mesher's process;
+        // the sweep names which one.
+        return Err("meshing was stopped (see mesh.log)".to_string());
+    }
     if let Some(stage) = outcome.stage_failed {
         return Err(format!(
             "meshing failed at {} (see mesh.log); {fix_stage}, then run again",
@@ -716,7 +847,11 @@ pub fn record_headless_history(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => RunHistory::default(),
         Err(e) => return Err(e),
     };
-    for case in cases {
+    // Issue #92: a case the cancelled sweep never started has no run to record.
+    let ran = cases
+        .iter()
+        .filter(|c| c.stopped != Some(run_control::sweep::CaseStop::NotStarted));
+    for case in ran {
         let started_at = rfc3339(case.started_at);
         let started_secs = case
             .started_at
@@ -864,7 +999,7 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check 'Named patches' (see mesh.log): "),
             "{why}"
@@ -892,7 +1027,7 @@ mod tests {
         )
         .unwrap();
         let mut backend = failing_checkmesh();
-        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check 'Named patches' (see mesh.log): "),
             "{why}"
@@ -917,9 +1052,118 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let log = headless_mesh(&dir, &v11(), &mut backend, 1).expect("passes the gate");
+        let log =
+            headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).expect("passes the gate");
         assert_eq!(log, Some(dir.join("mesh.log")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop flag that is never set: the case runs to its end.
+    fn no_stop() -> std::sync::atomic::AtomicBool {
+        std::sync::atomic::AtomicBool::new(false)
+    }
+
+    /// Issue #92: a set stop flag (timeout or Ctrl+C) stops headless meshing — its process is
+    /// cancelled, its log kept — and the case fails without its quality gate.
+    #[test]
+    fn test_issue_92_stopped_headless_mesh_fails_and_keeps_its_log() {
+        for snappy in [true, false] {
+            let dir = unmeshed_case(&format!("stopped-{snappy}"));
+            if !snappy {
+                std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
+            }
+            let mut backend = stub_backend::StubBackend::new().with_keeps_running();
+            let running = backend.running_flag();
+            let stop = std::sync::atomic::AtomicBool::new(true);
+            let why = headless_mesh(&dir, &v11(), &mut backend, 64, &stop).unwrap_err();
+            assert_eq!(why, "meshing was stopped (see mesh.log)");
+            assert!(dir.join("mesh.log").is_file());
+            assert!(
+                !running.load(std::sync::atomic::Ordering::SeqCst),
+                "process stopped"
+            );
+            assert!(
+                !backend
+                    .programs_started
+                    .iter()
+                    .any(|(p, _)| p == "checkMesh"),
+                "{:?}",
+                backend.programs_started
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// TOR-04-dOtQK8Z: every case that ran to completion (converged or not) leaves no error
+    /// (exit 0); a case that failed, timed out or was cancelled gives an error naming how many
+    /// and the next action (exit 1).
+    #[test]
+    fn test_tor_04_dotqk8z_unfinished_cases_message_per_outcome() {
+        use run_control::sweep::{CaseOutcome, CaseStop};
+        let case = |stopped: Option<CaseStop>, failed: bool, converged: bool| CaseOutcome {
+            index: 0,
+            dir: std::path::PathBuf::from(r"C:\s\case-0001"),
+            failed,
+            converged,
+            started_at: std::time::SystemTime::now(),
+            failure: None,
+            log_path: None,
+            mesh_log_path: None,
+            stopped,
+        };
+        // Ran to completion, 2 of 3 not converged: no error.
+        assert_eq!(
+            unfinished_cases_message(&[
+                case(None, false, false),
+                case(None, false, true),
+                case(None, false, false)
+            ]),
+            None
+        );
+        // One failed case (mesh gate, solver crash, refused start).
+        assert_eq!(
+            unfinished_cases_message(&[case(None, true, false), case(None, false, false)])
+                .as_deref(),
+            Some(
+                "Error: the sweep did not run every case to completion: 1 failed. Each one's \
+                 line above names the cause; fix the failed cases (their mesh.log and run.log \
+                 are in each case folder), then run the sweep again."
+            )
+        );
+        // One timed out.
+        assert_eq!(
+            unfinished_cases_message(&[case(Some(CaseStop::TimedOut), true, false)]).as_deref(),
+            Some(
+                "Error: the sweep did not run every case to completion: 1 timed out. Each one's \
+                 line above names the cause; check the timed-out cases or raise \
+                 case_timeout_minutes in the sweep file, then run the sweep again."
+            )
+        );
+        // One cancelled.
+        assert_eq!(
+            unfinished_cases_message(&[case(Some(CaseStop::Cancelled), true, false)]).as_deref(),
+            Some(
+                "Error: the sweep did not run every case to completion: 1 cancelled by Ctrl+C. \
+                 Each one's line above names the cause; run the sweep again to finish them."
+            )
+        );
+        // A mix.
+        let message = unfinished_cases_message(&[
+            case(Some(CaseStop::TimedOut), true, false),
+            case(Some(CaseStop::TimedOut), true, false),
+            case(None, false, false),
+            case(None, true, false),
+            case(Some(CaseStop::Cancelled), true, false),
+            case(Some(CaseStop::NotStarted), true, false),
+        ])
+        .expect("unfinished cases");
+        assert_eq!(
+            message,
+            "Error: the sweep did not run every case to completion: 1 failed, 2 timed out, 1 \
+             cancelled by Ctrl+C, 1 not started. Each one's line above names the cause; check \
+             the timed-out cases or raise case_timeout_minutes in the sweep file, then run the \
+             sweep again."
+        );
     }
 
     fn v11() -> wsl2_bridge::OpenFoamInstallation {
@@ -954,7 +1198,8 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let log = headless_mesh(&dir, &v11(), &mut backend, 1).expect("passes the gate");
+        let log =
+            headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).expect("passes the gate");
         assert_eq!(log, Some(dir.join("mesh.log")));
         let programs: Vec<&str> = backend
             .programs_started
@@ -1009,7 +1254,8 @@ mod tests {
                 .with_exit_code(0)
                 .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
                 .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-            headless_mesh(&dir, &v11(), &mut backend, concurrent).expect("passes the gate");
+            headless_mesh(&dir, &v11(), &mut backend, concurrent, &no_stop())
+                .expect("passes the gate");
             let each = mesh_cores_per_case(default, concurrent);
             let started = &backend.programs_started;
             if each == 1 {
@@ -1045,7 +1291,8 @@ mod tests {
             .with_exit_code(0)
             .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS))
             .with_program_files("checkMesh", fixtures::block_row_polymesh_files(6));
-        let log = headless_mesh(&dir, &v11(), &mut backend, 1).expect("meshed and passes the gate");
+        let log = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop())
+            .expect("meshed and passes the gate");
         assert_eq!(log, Some(dir.join("mesh.log")));
         let programs: Vec<&str> = backend
             .programs_started
@@ -1060,7 +1307,7 @@ mod tests {
         let dir = unmeshed_case("block-only-fails");
         std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
         let mut backend = failing_checkmesh();
-        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check '"),
             "{why}"
@@ -1077,7 +1324,7 @@ mod tests {
         let mut backend = stub_backend::StubBackend::new()
             .with_exit_code(0)
             .with_program_exit_code("blockMesh", 1);
-        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
         assert_eq!(
             why,
             "meshing failed at blockMesh (see mesh.log); fix system/blockMeshDict, then run again"
@@ -1094,7 +1341,7 @@ mod tests {
         std::fs::remove_file(dir.join("system/snappyHexMeshDict")).unwrap();
         std::fs::remove_file(dir.join("system/blockMeshDict")).unwrap();
         let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
         assert!(
             why.starts_with(
                 "the case has no mesh and no system/blockMeshDict to make one; put the case's \
@@ -1115,7 +1362,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("constant/polyMesh")).unwrap();
         std::fs::write(dir.join("constant/polyMesh/faces.gz"), "gz").unwrap();
         let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-        assert_eq!(headless_mesh(&dir, &v11(), &mut backend, 1), Ok(None));
+        assert_eq!(
+            headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()),
+            Ok(None)
+        );
         assert!(backend.programs_started.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1139,7 +1389,7 @@ mod tests {
                 std::fs::write(processor.join("100/U"), "result").unwrap();
             }
             let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-            let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+            let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
             assert!(
                 why.starts_with(
                     "the case has no mesh in constant/polyMesh but a decomposed one in \
@@ -1162,7 +1412,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("processors4/constant/polyMesh")).unwrap();
         std::fs::write(dir.join("processors4/constant/polyMesh/faces"), "faces").unwrap();
         let mut backend = stub_backend::StubBackend::new().with_exit_code(0);
-        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
         assert!(why.contains("a decomposed one in processors4"), "{why}");
         assert!(backend.programs_started.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1174,7 +1424,7 @@ mod tests {
     fn test_tor_04_mvwryn1_failed_quality_gate_refuses_to_solve() {
         let dir = unmeshed_case("gate-fails");
         let mut backend = failing_checkmesh();
-        let why = headless_mesh(&dir, &v11(), &mut backend, 1).unwrap_err();
+        let why = headless_mesh(&dir, &v11(), &mut backend, 1, &no_stop()).unwrap_err();
         assert!(
             why.starts_with("the mesh failed the quality check '"),
             "{why}"
@@ -1198,7 +1448,7 @@ mod tests {
                 Box::new(backend) as Box<dyn wsl2_bridge::Backend + Send>
             },
             |_| {},
-            std::sync::Arc::new(|c, i, b| headless_mesh(c, i, b, 1)),
+            std::sync::Arc::new(|c, i, b, s| headless_mesh(c, i, b, 1, s)),
         );
         let case = &report.cases[0];
         assert!(case.failed);
