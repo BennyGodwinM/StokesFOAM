@@ -125,7 +125,13 @@ fn real_headless_mesh_resolved_wing_passes_named_patches() {
     for (version, installation) in installations() {
         let dir = write_wing_case(version, "headless-resolved", 250.0, 5);
         let mut bridge = Wsl2Bridge::for_installation(&installation);
-        let result = app::cli::headless_mesh(&dir, &installation, &mut bridge, at_most_4_cores());
+        let result = app::cli::headless_mesh(
+            &dir,
+            &installation,
+            &mut bridge,
+            at_most_4_cores(),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
         eprintln!("{version}: {result:?}");
         if let Err(why) = &result {
             assert!(!why.contains("Named patches"), "{version}: {why}");
@@ -156,8 +162,14 @@ fn real_headless_mesh_unresolved_wing_fails_named_patches() {
     for (version, installation) in installations() {
         let dir = write_wing_case(version, "headless-unresolved", 20000.0, 0);
         let mut bridge = Wsl2Bridge::for_installation(&installation);
-        let why = app::cli::headless_mesh(&dir, &installation, &mut bridge, at_most_4_cores())
-            .unwrap_err();
+        let why = app::cli::headless_mesh(
+            &dir,
+            &installation,
+            &mut bridge,
+            at_most_4_cores(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap_err();
         eprintln!("{version}: {why}");
         assert!(
             why.starts_with("the mesh failed the quality check 'Named patches' (see mesh.log): "),
@@ -182,7 +194,13 @@ fn real_headless_mesh_case_not_written_by_the_app_skips_named_patches() {
         assert!(text.contains(SI_LENGTHS_MARKER));
         std::fs::write(&dict, text.replace(SI_LENGTHS_MARKER, "// a prepared case")).unwrap();
         let mut bridge = Wsl2Bridge::for_installation(&installation);
-        let result = app::cli::headless_mesh(&dir, &installation, &mut bridge, at_most_4_cores());
+        let result = app::cli::headless_mesh(
+            &dir,
+            &installation,
+            &mut bridge,
+            at_most_4_cores(),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
         eprintln!("{version}: {result:?}");
         if let Err(why) = &result {
             assert!(!why.contains("Named patches"), "{version}: {why}");

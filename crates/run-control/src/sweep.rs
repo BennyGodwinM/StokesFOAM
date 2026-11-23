@@ -7,6 +7,8 @@
 //! project = "Wing Study.stokesfoam.json"   # the project whose Run History records the runs
 //! base_case = "wing-case"                  # copied once per combination
 //! concurrency = 2                          # at most this many cases run at once
+//! case_timeout_minutes = 120               # optional: stop a case still meshing or solving
+//!                                          # this long after it started (issue #92)
 //!
 //! [[combinations]]
 //! end_time = 500
@@ -20,7 +22,7 @@
 use crate::session::{RunSession, RunStatus};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation};
@@ -86,6 +88,10 @@ pub struct SweepFile {
     /// Resolved against the sweep file's folder when written as a relative path.
     pub base_case: PathBuf,
     pub concurrency: usize,
+    /// Issue #92: `case_timeout_minutes` — a case still meshing or solving this long after it
+    /// started is stopped and fails as timed out. `None` (the key left out) sets no limit; a
+    /// running sweep can then still be stopped with Ctrl+C.
+    pub case_timeout: Option<Duration>,
     pub combinations: Vec<toml::Table>,
 }
 
@@ -95,6 +101,7 @@ struct RawSweepFile {
     project: PathBuf,
     base_case: PathBuf,
     concurrency: usize,
+    case_timeout_minutes: Option<toml::Value>,
     combinations: Vec<toml::Table>,
 }
 
@@ -120,6 +127,26 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
                 .to_string(),
         ));
     }
+    let case_timeout = match &raw.case_timeout_minutes {
+        None => None,
+        Some(value) => {
+            let minutes = match value {
+                toml::Value::Integer(i) => Some(*i as f64),
+                toml::Value::Float(f) => Some(*f),
+                _ => None,
+            }
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .and_then(|m| Duration::try_from_secs_f64(m * 60.0).ok())
+            .filter(|d| !d.is_zero());
+            Some(minutes.ok_or_else(|| {
+                SweepError(format!(
+                    "sweep file is invalid: case_timeout_minutes is {value}, which is not a \
+                     positive number of minutes. Give it a number greater than 0, or remove it \
+                     for no time limit, then try again."
+                ))
+            })?)
+        }
+    };
     if raw.combinations.is_empty() {
         return Err(SweepError(
             "sweep file is invalid: it lists no [[combinations]]. Add at least one combination \
@@ -182,6 +209,7 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
         project_name,
         base_case: resolve(raw.base_case),
         concurrency: raw.concurrency,
+        case_timeout,
         combinations: raw.combinations,
     })
 }
@@ -363,6 +391,109 @@ pub struct CaseOutcome {
     /// TOR-04-MVwrYN1: where this case's meshing log was written (`<dir>/mesh.log`), when the
     /// case was meshed before its solve.
     pub mesh_log_path: Option<PathBuf>,
+    /// Issue #92: why the case was stopped before it finished — `None` when it was not.
+    pub stopped: Option<CaseStop>,
+}
+
+/// Issue #92: why a headless case was stopped before it finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseStop {
+    /// It was still meshing or solving `case_timeout_minutes` after it started.
+    TimedOut,
+    /// The sweep was cancelled (Ctrl+C) while it was meshing or solving.
+    Cancelled,
+    /// The sweep was cancelled before this case started; nothing of it ran.
+    NotStarted,
+}
+
+/// Issue #92: how a running sweep is stopped. `cancel` set (Ctrl+C) stops every running case
+/// and starts no more; `case_timeout` stops a case still meshing or solving that long after it
+/// started. Stopping a case stops its OpenFOAM process (`Backend::cancel`), and the sweep moves on.
+#[derive(Clone, Debug, Default)]
+pub struct SweepControl {
+    pub cancel: Arc<AtomicBool>,
+    pub case_timeout: Option<Duration>,
+}
+
+/// How often a case's watchdog checks for Ctrl+C and its timeout.
+const WATCHDOG_INTERVAL: Duration = Duration::from_millis(50);
+
+/// `case_timeout_minutes` as the failure text names it.
+fn minutes_text(timeout: Option<Duration>) -> String {
+    let minutes = timeout.map(|t| t.as_secs_f64() / 60.0).unwrap_or_default();
+    if minutes == 1.0 {
+        "1 minute".to_string()
+    } else {
+        format!("{minutes} minutes")
+    }
+}
+
+/// The failure text of a stopped case: the cause, what it was doing, and the next action.
+fn stop_text(stop: CaseStop, doing: &str, timeout: Option<Duration>) -> String {
+    match stop {
+        CaseStop::TimedOut => format!(
+            "timed out after {} {doing} and was stopped; check the case, or raise \
+             case_timeout_minutes in the sweep file, then run it again",
+            minutes_text(timeout)
+        ),
+        CaseStop::Cancelled => {
+            format!("cancelled by Ctrl+C {doing} and was stopped; run the sweep again to finish it")
+        }
+        CaseStop::NotStarted => "not started: the sweep was cancelled by Ctrl+C; run the sweep \
+                                 again to finish it"
+            .to_string(),
+    }
+}
+
+/// Sets a case's stop flag when the sweep is cancelled or the case's time is up, and records
+/// why. Stops watching when dropped (the case is done).
+struct Watchdog {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn start(
+        control: &SweepControl,
+        stop: Arc<AtomicBool>,
+        cause: Arc<Mutex<Option<CaseStop>>>,
+    ) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let watching = Arc::clone(&done);
+        let cancel = Arc::clone(&control.cancel);
+        let deadline = control.case_timeout.map(|t| std::time::Instant::now() + t);
+        let handle = std::thread::spawn(move || loop {
+            if watching.load(Ordering::SeqCst) {
+                return;
+            }
+            let why = if cancel.load(Ordering::SeqCst) {
+                Some(CaseStop::Cancelled)
+            } else if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                Some(CaseStop::TimedOut)
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                *cause.lock().unwrap() = Some(why);
+                stop.store(true, Ordering::SeqCst);
+                return;
+            }
+            std::thread::sleep(WATCHDOG_INTERVAL);
+        });
+        Self {
+            done,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -400,20 +531,29 @@ fn start_error_text(error: &BackendError) -> String {
 /// What runs before a case's solver, on the case's own backend: `Ok(Some(log))` when it
 /// meshed the case (the log it wrote), `Ok(None)` when there was nothing to do, `Err(why)` to
 /// fail the case without starting its solver. The app supplies the headless one (meshing an
-/// unmeshed case with the shared mesher and quality gate — `app::cli::headless_mesh`).
+/// unmeshed case with the shared mesher and quality gate — `app::cli::headless_mesh`). The
+/// `&AtomicBool` is the case's stop flag (issue #92): once it is set the step stops its
+/// process (`Backend::cancel`) and returns.
 pub type PreSolve = Arc<
-    dyn Fn(&Path, &OpenFoamInstallation, &mut dyn Backend) -> Result<Option<PathBuf>, String>
+    dyn Fn(
+            &Path,
+            &OpenFoamInstallation,
+            &mut dyn Backend,
+            &AtomicBool,
+        ) -> Result<Option<PathBuf>, String>
         + Send
         + Sync,
 >;
 
-/// Runs one case to completion on the calling worker thread.
+/// Runs one case to completion on the calling worker thread, stopping it (issue #92) when
+/// `control` says so.
 fn run_one_case(
     index: usize,
     dir: PathBuf,
     installation: &OpenFoamInstallation,
     mut backend: Box<dyn Backend + Send>,
     pre_solve: &PreSolve,
+    control: &SweepControl,
 ) -> CaseOutcome {
     let started_at = SystemTime::now();
     let mut outcome = CaseOutcome {
@@ -425,11 +565,41 @@ fn run_one_case(
         failure: None,
         log_path: None,
         mesh_log_path: None,
+        stopped: None,
     };
-    match pre_solve(&outcome.dir, installation, &mut *backend) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let cause = Arc::new(Mutex::new(None));
+    let _watchdog = Watchdog::start(control, Arc::clone(&stop), Arc::clone(&cause));
+    // Why the case was stopped, if it was. A Ctrl+C in the console also reaches the WSL2
+    // processes themselves, which can end before the watchdog sees the flag: a case that fails
+    // while the sweep is cancelled was cancelled.
+    let stopped = || -> Option<CaseStop> {
+        let recorded = *cause.lock().unwrap();
+        recorded.or_else(|| {
+            control
+                .cancel
+                .load(Ordering::SeqCst)
+                .then_some(CaseStop::Cancelled)
+        })
+    };
+
+    let meshed = pre_solve(&outcome.dir, installation, &mut *backend, &stop);
+    let mesh_log = Some(outcome.dir.join("mesh.log")).filter(|p| p.is_file());
+    if let Some(why) = stopped() {
+        let doing = if mesh_log.is_some() {
+            "while meshing (see mesh.log)"
+        } else {
+            "before its solver started"
+        };
+        outcome.mesh_log_path = mesh_log;
+        outcome.stopped = Some(why);
+        outcome.failure = Some(stop_text(why, doing, control.case_timeout));
+        return outcome;
+    }
+    match meshed {
         Ok(mesh_log) => outcome.mesh_log_path = mesh_log,
         Err(why) => {
-            outcome.mesh_log_path = Some(outcome.dir.join("mesh.log")).filter(|p| p.is_file());
+            outcome.mesh_log_path = mesh_log;
             outcome.failure = Some(why);
             return outcome;
         }
@@ -443,7 +613,13 @@ fn run_one_case(
             return outcome;
         }
     };
+    let mut stop_problem = None;
     while session.status == RunStatus::Running {
+        if stop.load(Ordering::SeqCst) {
+            // Issue #92: stop the solver process; its time directories stay on disk.
+            stop_problem = session.cancel().err();
+            break;
+        }
         // Item 9: block between polls instead of spinning a core at 100%.
         if session.poll() == crate::session::RunEvent::NoChange {
             std::thread::sleep(SWEEP_POLL_INTERVAL);
@@ -459,15 +635,25 @@ fn run_one_case(
             outcome.converged = true;
         }
         RunStatus::Finished => outcome.failed = false,
-        _ => {
-            outcome.failure = Some(
-                session
-                    .failure
-                    .as_ref()
-                    .map(|f| f.to_string())
-                    .unwrap_or_else(|| "the run stopped".to_string()),
-            );
-        }
+        _ => match stopped() {
+            Some(why) => {
+                let mut text = stop_text(why, "while solving (see run.log)", control.case_timeout);
+                if let Some(problem) = stop_problem {
+                    text.push_str(&format!("; {problem}"));
+                }
+                outcome.stopped = Some(why);
+                outcome.failure = Some(text);
+            }
+            None => {
+                outcome.failure = Some(
+                    session
+                        .failure
+                        .as_ref()
+                        .map(|f| f.to_string())
+                        .unwrap_or_else(|| "the run stopped".to_string()),
+                );
+            }
+        },
     }
     outcome
 }
@@ -489,7 +675,7 @@ pub fn run_sweep(
         installation,
         make_backend,
         on_progress,
-        Arc::new(|_, _, _| Ok(None)),
+        Arc::new(|_, _, _, _| Ok(None)),
     )
 }
 
@@ -501,6 +687,30 @@ pub fn run_sweep_with(
     make_backend: impl Fn(usize) -> Box<dyn Backend + Send> + Send + Sync + 'static,
     on_progress: impl Fn(SweepProgress) + Send + Sync + 'static,
     pre_solve: PreSolve,
+) -> SweepReport {
+    run_sweep_controlled(
+        variant_dirs,
+        concurrency,
+        installation,
+        make_backend,
+        on_progress,
+        pre_solve,
+        &SweepControl::default(),
+    )
+}
+
+/// `run_sweep_with`, stopped as `control` says (issue #92): a case still meshing or solving
+/// `control.case_timeout` after it started is stopped and fails as timed out, and the sweep
+/// moves on; once `control.cancel` is set (Ctrl+C) every running case is stopped and no other
+/// starts (each fails as not started).
+pub fn run_sweep_controlled(
+    variant_dirs: &[PathBuf],
+    concurrency: usize,
+    installation: &OpenFoamInstallation,
+    make_backend: impl Fn(usize) -> Box<dyn Backend + Send> + Send + Sync + 'static,
+    on_progress: impl Fn(SweepProgress) + Send + Sync + 'static,
+    pre_solve: PreSolve,
+    control: &SweepControl,
 ) -> SweepReport {
     let queue: VecDeque<(usize, PathBuf)> = variant_dirs.iter().cloned().enumerate().collect();
     let queue = Arc::new(Mutex::new(queue));
@@ -522,6 +732,7 @@ pub fn run_sweep_with(
         let on_progress = Arc::clone(&on_progress);
         let pre_solve = Arc::clone(&pre_solve);
         let installation = installation.clone();
+        let control = control.clone();
         let completed = Arc::clone(&completed);
         let failed = Arc::clone(&failed);
         let converged = Arc::clone(&converged);
@@ -529,12 +740,27 @@ pub fn run_sweep_with(
         handles.push(std::thread::spawn(move || loop {
             let next = queue.lock().unwrap().pop_front();
             let Some((index, dir)) = next else { break };
-            on_progress(SweepProgress::Started {
-                index,
-                dir: dir.clone(),
-            });
-            let backend = make_backend(index);
-            let outcome = run_one_case(index, dir, &installation, backend, &pre_solve);
+            let outcome = if control.cancel.load(Ordering::SeqCst) {
+                // Issue #92: the sweep was cancelled — nothing of this case runs.
+                CaseOutcome {
+                    index,
+                    dir,
+                    failed: true,
+                    converged: false,
+                    started_at: SystemTime::now(),
+                    failure: Some(stop_text(CaseStop::NotStarted, "", None)),
+                    log_path: None,
+                    mesh_log_path: None,
+                    stopped: Some(CaseStop::NotStarted),
+                }
+            } else {
+                on_progress(SweepProgress::Started {
+                    index,
+                    dir: dir.clone(),
+                });
+                let backend = make_backend(index);
+                run_one_case(index, dir, &installation, backend, &pre_solve, &control)
+            };
             if outcome.failed {
                 failed.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -931,7 +1157,7 @@ mod pre_solve_tests {
         let record = Arc::clone(&seen);
         let observations = Arc::new(Mutex::new(None));
         let keep = Arc::clone(&observations);
-        let pre_solve: PreSolve = Arc::new(move |case, installation, backend| {
+        let pre_solve: PreSolve = Arc::new(move |case, installation, backend, _stop| {
             record
                 .lock()
                 .unwrap()
@@ -989,7 +1215,7 @@ mod pre_solve_tests {
                 Box::new(backend) as Box<dyn Backend + Send>
             },
             |_| {},
-            Arc::new(|_, _, _| Err("the mesh failed the quality check".to_string())),
+            Arc::new(|_, _, _, _| Err("the mesh failed the quality check".to_string())),
         );
         let case = &report.cases[0];
         assert!(case.failed);
@@ -1000,5 +1226,210 @@ mod pre_solve_tests {
         let obs = observations.lock().unwrap().clone().unwrap();
         assert!(obs.lock().unwrap().is_empty(), "no solver started");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #92: `case_timeout_minutes` is optional; when given it must be a positive number.
+    #[test]
+    fn test_issue_92_case_timeout_minutes_is_parsed_and_validated() {
+        let folder = case_dir("timeout-parse");
+        let parse = |extra: &str| {
+            std::fs::write(
+                folder.join("sweep.toml"),
+                format!(
+                    "project = \"P.stokesfoam.json\"\nbase_case = \"b\"\nconcurrency = 1\n\
+                     {extra}\n[[combinations]]\nend_time = 1\n"
+                ),
+            )
+            .unwrap();
+            parse_sweep_file(&folder.join("sweep.toml"))
+        };
+        assert_eq!(parse("").unwrap().case_timeout, None);
+        assert_eq!(
+            parse("case_timeout_minutes = 2").unwrap().case_timeout,
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse("case_timeout_minutes = 0.5").unwrap().case_timeout,
+            Some(Duration::from_secs(30))
+        );
+        for bad in ["0", "-1", "\"long\"", "nan"] {
+            let err = parse(&format!("case_timeout_minutes = {bad}")).unwrap_err();
+            assert!(
+                err.0
+                    .starts_with("sweep file is invalid: case_timeout_minutes is "),
+                "{bad}: {err}"
+            );
+            assert!(err.0.ends_with("then try again."), "{bad}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn control(timeout_ms: Option<u64>) -> SweepControl {
+        SweepControl {
+            cancel: Arc::new(AtomicBool::new(false)),
+            case_timeout: timeout_ms.map(Duration::from_millis),
+        }
+    }
+
+    /// Issue #92: a solver that never exits is stopped at the case timeout — its process is
+    /// cancelled, the case fails naming the timeout — and the sweep moves on to the next case.
+    #[test]
+    fn test_issue_92_hung_solver_times_out_and_the_sweep_moves_on() {
+        let dirs = [case_dir("hung-solve-0"), case_dir("hung-solve-1")];
+        let running = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&running);
+        let report = run_sweep_controlled(
+            &dirs,
+            1,
+            &v11(),
+            move |index| {
+                if index == 0 {
+                    let backend = StubBackend::new().with_keeps_running();
+                    *keep.lock().unwrap() = Some(backend.running_flag());
+                    Box::new(backend) as Box<dyn Backend + Send>
+                } else {
+                    Box::new(StubBackend::new().with_exit_code(0))
+                }
+            },
+            |_| {},
+            Arc::new(|_, _, _, _| Ok(None)),
+            &control(Some(300)),
+        );
+        let mut cases = report.cases.clone();
+        cases.sort_by_key(|c| c.index);
+        assert!(cases[0].failed);
+        assert_eq!(cases[0].stopped, Some(CaseStop::TimedOut));
+        let why = cases[0].failure.as_deref().unwrap_or_default();
+        assert!(
+            why.starts_with(
+                "timed out after 0.005 minutes while solving (see run.log) and was stopped; "
+            ),
+            "{why}"
+        );
+        assert!(why.contains("raise case_timeout_minutes"), "{why}");
+        assert!(cases[0].log_path.is_some(), "the solver log is kept");
+        let flag = running.lock().unwrap().clone().unwrap();
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "the hung solver process was stopped"
+        );
+        assert!(!cases[1].failed, "{:?}", cases[1].failure);
+        assert_eq!(cases[1].stopped, None);
+        for dir in &dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Issue #92: meshing that never finishes is stopped at the case timeout (the pre-solve
+    /// step sees the stop flag and cancels its process); the case fails as timed out while
+    /// meshing, its mesh log kept, and no solver starts.
+    #[test]
+    fn test_issue_92_hung_mesher_times_out_and_no_solver_starts() {
+        let dir = case_dir("hung-mesh");
+        let observations = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&observations);
+        let pre_solve: PreSolve = Arc::new(|case, installation, backend, stop| {
+            backend
+                .start(&installation.distribution, "snappyHexMesh", &[])
+                .map_err(|e| format!("{e:?}"))?;
+            while !stop.load(Ordering::SeqCst) {
+                assert!(backend.try_wait().is_none(), "keeps running");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            backend.cancel().map_err(|e| format!("{e:?}"))?;
+            std::fs::write(case.join("mesh.log"), "=== snappyHexMesh ===\n").unwrap();
+            Err("meshing was stopped (see mesh.log)".to_string())
+        });
+        let report = run_sweep_controlled(
+            std::slice::from_ref(&dir),
+            1,
+            &v11(),
+            move |_| {
+                let backend = StubBackend::new().with_keeps_running();
+                *keep.lock().unwrap() = Some(backend.observations());
+                Box::new(backend) as Box<dyn Backend + Send>
+            },
+            |_| {},
+            pre_solve,
+            &control(Some(240)),
+        );
+        let case = &report.cases[0];
+        assert_eq!(case.stopped, Some(CaseStop::TimedOut));
+        assert!(
+            case.failure
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("timed out after 0.004 minutes while meshing (see mesh.log)"),
+            "{:?}",
+            case.failure
+        );
+        assert_eq!(case.mesh_log_path, Some(dir.join("mesh.log")));
+        let obs = observations.lock().unwrap().clone().unwrap();
+        let started: Vec<String> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.launched.clone())
+            .collect();
+        assert_eq!(started, ["snappyHexMesh"], "no solver started");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #92: Ctrl+C (the cancel flag) stops the running case — named as cancelled — and
+    /// no further case starts; each fails as not started, with no backend made for it.
+    #[test]
+    fn test_issue_92_ctrl_c_stops_the_running_case_and_starts_no_more() {
+        let dirs: Vec<PathBuf> = (0..3).map(|i| case_dir(&format!("ctrl-c-{i}"))).collect();
+        let sweep_control = control(None);
+        let cancel = Arc::clone(&sweep_control.cancel);
+        let made = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&made);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let report = run_sweep_controlled(
+            &dirs,
+            1,
+            &v11(),
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Box::new(StubBackend::new().with_keeps_running()) as Box<dyn Backend + Send>
+            },
+            |_| {},
+            Arc::new(|_, _, _, _| Ok(None)),
+            &sweep_control,
+        );
+        stopper.join().unwrap();
+        let mut cases = report.cases.clone();
+        cases.sort_by_key(|c| c.index);
+        assert_eq!(cases[0].stopped, Some(CaseStop::Cancelled));
+        assert_eq!(
+            cases[0].failure.as_deref(),
+            Some(
+                "cancelled by Ctrl+C while solving (see run.log) and was stopped; run the sweep \
+                 again to finish it"
+            )
+        );
+        for case in &cases[1..] {
+            assert!(case.failed);
+            assert_eq!(case.stopped, Some(CaseStop::NotStarted));
+            assert_eq!(
+                case.failure.as_deref(),
+                Some(
+                    "not started: the sweep was cancelled by Ctrl+C; run the sweep again to \
+                     finish it"
+                )
+            );
+        }
+        assert_eq!(
+            made.load(Ordering::SeqCst),
+            1,
+            "no backend for the cases never started"
+        );
+        assert_eq!(report.failed, 3);
+        for dir in &dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
