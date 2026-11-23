@@ -200,6 +200,20 @@ pub fn clear_leftovers(dir: &Path, name: &str) -> Result<usize, String> {
             "a project named '{name}' exists in this folder, so its files are not leftovers"
         ));
     }
+    // A project open in any window — this one or another — holds its lock: its files are in use.
+    match project_store::lock::is_held(&dir.join(format!("{name}.stokesfoam.json"))) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(format!(
+                "'{name}' is open in a StokesFOAM window; close it there before clearing its files"
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "it could not be checked whether '{name}' is open in a window ({e})"
+            ))
+        }
+    }
     let mut removed = 0;
     let mut left: Vec<String> = Vec::new();
     for path in leftover_files(dir, name) {
@@ -207,22 +221,6 @@ pub fn clear_leftovers(dir: &Path, name: &str) -> Result<usize, String> {
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if path.extension().is_some_and(|ext| ext == "lock") {
-            let project_file = dir.join(format!("{name}.stokesfoam.json"));
-            match project_store::lock::is_held(&project_file) {
-                Ok(false) => {}
-                Ok(true) => {
-                    left.push(format!(
-                        "{file} (a StokesFOAM window has this project open)"
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    left.push(format!("{file} ({e})"));
-                    continue;
-                }
-            }
-        }
         let result = if path.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
@@ -401,25 +399,21 @@ mod tests {
             assert!(text.contains(&file), "{kind}: {text}");
         }
         assert_eq!(leftover_files(&dir, name).len(), leftovers.len());
-        // A lock a live process holds is not cleared: the project is open in a window.
+        // A project open in a window — its project file gone, its lock held — is not cleared at
+        // all: its files are in use, so not one of them is removed.
+        std::fs::remove_file(project_store::lock::lock_path(&project_file)).unwrap();
         let held = project_store::lock::acquire_lock(&project_file).unwrap();
+        let before = leftover_files(&dir, name).len();
+        assert!(before >= leftovers.len(), "{before}");
         let problem = clear_leftovers(&dir, name).unwrap_err();
         assert!(
-            problem.contains("a StokesFOAM window has this project open")
+            problem.contains("is open in a StokesFOAM window")
                 && !problem.contains(&*dir.to_string_lossy()),
             "{problem}"
         );
-        assert!(
-            project_store::lock::lock_path(&project_file).exists(),
-            "the held lock stays"
-        );
-        assert_eq!(
-            leftover_files(&dir, name).len(),
-            1,
-            "everything else was cleared"
-        );
+        assert_eq!(leftover_files(&dir, name).len(), before, "nothing removed");
         held.release();
-        assert_eq!(clear_leftovers(&dir, name), Ok(0));
+        assert!(clear_leftovers(&dir, name).unwrap() > 0);
         assert!(leftover_files(&dir, name).is_empty());
         assert_eq!(clear_leftovers(&dir, name), Ok(0), "nothing left to clear");
         for (path, _) in &leftovers {

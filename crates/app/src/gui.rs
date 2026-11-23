@@ -913,41 +913,31 @@ impl StokesFoamApp {
                 }
             }
         }
-        app.note_unrecorded_history(&persisted.unrecorded_history);
+        app.carry_unrecorded_history(&persisted.unrecorded_history);
         app.pending_restore = Some(persisted);
         app
     }
 
-    /// Issue #149 review: edits the last session saved in a project but could neither add to its
-    /// change history nor record in a marker file, named on a banner. The list is not carried
-    /// forward: it is said once, as the app's state file is rewritten without it.
-    fn note_unrecorded_history(&mut self, unrecorded: &[UnrecordedHistory]) {
-        if unrecorded.is_empty() {
-            return;
+    /// Issue #149 review: edits an earlier session saved in a project but could neither add to its
+    /// change history nor record in a marker file. They are carried — written back to the state
+    /// file with everything else — and shown on a strip until the user has seen them, so opening
+    /// or recovering a project (which have banners of their own) never loses them.
+    fn carry_unrecorded_history(&mut self, unrecorded: &[UnrecordedHistory]) {
+        for u in unrecorded {
+            tracing::warn!(
+                "'{}' was saved with edits missing from its change history: {}",
+                u.project_name,
+                u.edits.join("; ")
+            );
         }
-        let described: Vec<String> = unrecorded
+        self.unrecorded_history = unrecorded
             .iter()
-            .map(|u| format!("'{}' ({})", u.project_name, u.edits.join("; ")))
+            .cloned()
+            .map(|mut u| {
+                u.earlier_session = true;
+                u
+            })
             .collect();
-        let problem = format!(
-            "The last session ended with edits saved in a project but missing from its change \
-             history, and the record of them could not be written: {}.",
-            described.join(", ")
-        );
-        tracing::warn!("{problem}");
-        let banner = match self.recovery_banner.take() {
-            Some(mut earlier) => {
-                earlier.problem = format!("{} {problem}", earlier.problem);
-                earlier
-            }
-            None => ErrorBanner::new(
-                problem,
-                "The project is newer than its change history: check the History & Trust \
-                 screen, and add what is missing by hand if you need the record complete.",
-                "Dismiss",
-            ),
-        };
-        self.recovery_banner = Some(banner);
     }
 
     /// The state `save()` persists. TOR-08-9pSr1Ek: while the Recover Project? prompt is
@@ -1548,8 +1538,11 @@ impl StokesFoamApp {
             Ok(()) => {
                 self.history_behind = false;
                 self.marker_from_earlier_session = false;
-                self.unrecorded_history
-                    .retain(|u| !(u.project_dir == dir && u.project_name == name));
+                // Only what this run recorded: an earlier session's list is the user's to
+                // acknowledge.
+                self.unrecorded_history.retain(|u| {
+                    u.earlier_session || !(u.project_dir == dir && u.project_name == name)
+                });
             }
             Err(e) => tracing::warn!("history marker could not be settled: {e}"),
         }
@@ -1586,6 +1579,11 @@ impl StokesFoamApp {
             .deferred_save
             .take()
             .unwrap_or_else(|| self.current_project_state());
+        // Anything the writer still holds from before — and any failure it already reported —
+        // is shown for what it is and set apart, so only this save's result counts below.
+        self.writer.flush();
+        let earlier = self.writer.drain_reports();
+        self.show_write_reports(earlier);
         self.save_project_file(state.clone());
         self.writer.flush();
         let reports = self.writer.drain_reports();
@@ -1599,13 +1597,24 @@ impl StokesFoamApp {
         }
         self.history_hold = false;
         let marker = if entries.is_empty() {
-            Ok(())
+            Ok(None)
         } else {
             change_history::write_behind_marker(&dir, &name, &entries)
         };
         match &marker {
-            Ok(()) if entries.is_empty() => {}
-            Ok(()) => {
+            Ok(None) if entries.is_empty() => {}
+            Ok(set_aside) => {
+                let unreadable_note = set_aside
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|file| {
+                        format!(
+                            " An earlier marker of missing edits could not be read; it was set \
+                             aside as '{}' in the project folder.",
+                            file.to_string_lossy()
+                        )
+                    })
+                    .unwrap_or_default();
                 self.history_behind = true;
                 tracing::warn!(
                     "project saved ahead of its change history ({} edit(s) pending)",
@@ -1620,16 +1629,20 @@ impl StokesFoamApp {
                             format!("{} edits are", entries.len())
                         }
                     ),
-                    "They are kept beside the project and added to the history as soon as it can \
-                     be written, or when the project is next opened.",
+                    format!(
+                        "They are kept beside the project and added to the history as soon as it \
+                         can be written, or when the project is next opened.{unreadable_note}"
+                    ),
                     "Dismiss",
                 ));
             }
             Err(e) => {
                 tracing::error!("history marker could not be written: {e}");
-                self.unrecorded_history
-                    .retain(|u| !(u.project_dir == dir && u.project_name == name));
+                self.unrecorded_history.retain(|u| {
+                    u.earlier_session || !(u.project_dir == dir && u.project_name == name)
+                });
                 self.unrecorded_history.push(UnrecordedHistory {
+                    earlier_session: false,
                     project_dir: dir.clone(),
                     project_name: name.clone(),
                     edits: entries
@@ -1649,7 +1662,7 @@ impl StokesFoamApp {
                 ));
             }
         }
-        marker
+        marker.map(|_| ())
     }
 
     /// Issue #149: the open project is being left although its change history cannot be written
@@ -2337,6 +2350,31 @@ impl StokesFoamApp {
             });
         }
 
+        // Issue #149 review: edits that no history and no marker records, kept until seen. Its own
+        // strip: opening or recovering a project cannot overwrite it.
+        if !self.unrecorded_history.is_empty() {
+            egui::TopBottomPanel::top("unrecorded_history_strip").show(ctx, |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, UNRECORDED_TITLE);
+                    for u in &self.unrecorded_history {
+                        ui.label(format!(
+                            "'{}' was saved with edits its change history does not have: {}.",
+                            u.project_name,
+                            u.edits.join("; ")
+                        ));
+                    }
+                    ui.label(
+                        "The history could not be written and neither could the record of what \
+                         it is missing. Check the History & Trust screen and add what you need \
+                         by hand.",
+                    );
+                    if ui.button(UNRECORDED_ACK_LABEL).clicked() {
+                        self.unrecorded_history.clear();
+                    }
+                });
+            });
+        }
+
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
         if self.recovery_banner.is_some() || self.project_banner.is_some() {
             egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
@@ -2768,11 +2806,18 @@ struct UnrecordedHistory {
     project_dir: PathBuf,
     project_name: String,
     edits: Vec<String>,
+    /// Read from the state file at launch, not made by this run: such an entry stays until the
+    /// user has seen it (the strip's button), however the project is opened or recovered.
+    #[serde(default)]
+    earlier_session: bool,
 }
 
 /// Issue #149 review: the strip shown while the project save is held.
 const HISTORY_HOLD_TITLE: &str = "Project saves are held (change history unwritable)";
 const SAVE_ANYWAY_LABEL: &str = "Save project anyway";
+/// Issue #149 review: the strip for edits no history and no marker records.
+const UNRECORDED_TITLE: &str = "Change history is behind the saved project";
+const UNRECORDED_ACK_LABEL: &str = "I have checked the history";
 
 /// What a project banner's one action does, when it is more than "Dismiss" (issue #149).
 #[derive(Clone, Debug)]

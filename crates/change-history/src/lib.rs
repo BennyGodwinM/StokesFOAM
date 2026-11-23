@@ -195,20 +195,35 @@ pub fn behind_marker_path(project_dir: &Path, project_name: &str) -> std::path::
 /// earlier marker already named (a session that could not apply it, then ended with the history
 /// still unwritable, must not lose its edits): the marker written holds the earlier entries and
 /// then the new ones, each once. A marker that cannot be read is kept aside under the same name
-/// with `.unreadable` added, never overwritten. Written through a temporary file and renamed, so
-/// a crash leaves the old marker or the new one.
+/// with `.unreadable` added (`.unreadable.2`, `.unreadable.3`, … when one is already there: an
+/// earlier aside is never replaced), never overwritten; the path it was set aside under is
+/// returned so the user can be told. Written through a temporary file and renamed, so a crash
+/// leaves the old marker or the new one.
 pub fn write_behind_marker(
     project_dir: &Path,
     project_name: &str,
     entries: &[ChangeEntry],
-) -> io::Result<()> {
+) -> io::Result<Option<std::path::PathBuf>> {
+    let mut set_aside = None;
     let path = behind_marker_path(project_dir, project_name);
     let mut all = match read_behind_marker(project_dir, project_name) {
         Ok(earlier) => earlier.unwrap_or_default(),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            let mut aside = path.clone().into_os_string();
-            aside.push(".unreadable");
-            std::fs::rename(&path, std::path::PathBuf::from(aside))?;
+            let named = |n: u32| {
+                let mut aside = path.clone().into_os_string();
+                aside.push(if n == 1 {
+                    ".unreadable".to_string()
+                } else {
+                    format!(".unreadable.{n}")
+                });
+                std::path::PathBuf::from(aside)
+            };
+            let aside = (1..)
+                .map(named)
+                .find(|candidate| !candidate.exists())
+                .expect("an unused name");
+            std::fs::rename(&path, &aside)?;
+            set_aside = Some(aside);
             Vec::new()
         }
         Err(e) => return Err(e),
@@ -227,7 +242,8 @@ pub fn write_behind_marker(
     file.write_all(&json)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&temp, &path)
+    std::fs::rename(&temp, &path)?;
+    Ok(set_aside)
 }
 
 /// The entries the marker says the history is missing; `None` when there is no marker.
@@ -1281,12 +1297,40 @@ mod tests {
         let news: Vec<_> = all.iter().filter_map(|x| x.new_value.as_deref()).collect();
         assert_eq!(news, ["1", "2", "3"], "earlier first, each once");
 
-        std::fs::write(behind_marker_path(&dir, name), "garbage").unwrap();
-        write_behind_marker(&dir, name, &second).unwrap();
+        assert_eq!(
+            write_behind_marker(&dir, name, &second).unwrap(),
+            None,
+            "nothing was set aside"
+        );
+
+        // An unreadable marker is kept aside and named — and a second one, later, does not
+        // replace the first: it takes the next free name.
+        let marker = behind_marker_path(&dir, name);
+        let aside_of = |suffix: &str| {
+            let mut aside = marker.clone().into_os_string();
+            aside.push(suffix);
+            std::path::PathBuf::from(aside)
+        };
+        std::fs::write(&marker, "garbage one").unwrap();
+        let first_aside = write_behind_marker(&dir, name, &second).unwrap();
+        assert_eq!(first_aside, Some(aside_of(".unreadable")));
         assert_eq!(read_behind_marker(&dir, name).unwrap().unwrap().len(), 2);
-        let mut aside = behind_marker_path(&dir, name).into_os_string();
-        aside.push(".unreadable");
-        assert_eq!(std::fs::read_to_string(aside).unwrap(), "garbage");
+        std::fs::write(&marker, "garbage two").unwrap();
+        let second_aside = write_behind_marker(&dir, name, &second).unwrap();
+        assert_eq!(second_aside, Some(aside_of(".unreadable.2")));
+        std::fs::write(&marker, "garbage three").unwrap();
+        assert_eq!(
+            write_behind_marker(&dir, name, &second).unwrap(),
+            Some(aside_of(".unreadable.3"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(aside_of(".unreadable")).unwrap(),
+            "garbage one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(aside_of(".unreadable.2")).unwrap(),
+            "garbage two"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
