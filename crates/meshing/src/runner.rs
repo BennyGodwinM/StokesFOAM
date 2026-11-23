@@ -281,6 +281,11 @@ pub fn run_mesh_sequence_with_progress(
 ) -> MeshRunOutcome {
     let distribution = installation.distribution.as_str();
     let num_cores = num_cores.max(1);
+    // Issue #80: one core meshes serially. Real v2406 aborts `mpirun -np 1 snappyHexMesh
+    // -parallel` in `UPstream::init`, so a core count of 1 skips decomposeParDict,
+    // decomposePar, mpirun, `-parallel` and the reconstruct: snappyHexMesh writes the mesh at
+    // the case root itself.
+    let serial = num_cores == 1;
     let case_dir_arg = match wsl2_bridge::windows_to_wsl_path(case_dir) {
         Ok(path) => path,
         Err(e) => {
@@ -292,7 +297,13 @@ pub fn run_mesh_sequence_with_progress(
             );
         }
     };
-    if let Err(e) = case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores) {
+    // Nothing decomposes a serial mesh (the parallel solve writes its own decomposeParDict).
+    let decompose_dict = if serial {
+        Ok(())
+    } else {
+        case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores)
+    };
+    if let Err(e) = decompose_dict {
         return MeshRunOutcome::failed(
             MeshStage::DecomposePar,
             FailureCause::Setup(format!(
@@ -318,10 +329,6 @@ pub fn run_mesh_sequence_with_progress(
     let mut log_text = String::new();
     let mut checks = Vec::new();
 
-    // Issue #80: one core meshes serially. Real v2406 aborts `mpirun -np 1 snappyHexMesh
-    // -parallel` in `UPstream::init`, so a core count of 1 skips decomposePar, mpirun,
-    // `-parallel` and the reconstruct: snappyHexMesh writes the mesh at the case root itself.
-    let serial = num_cores == 1;
     let stages: &[MeshStage] = if serial {
         &[
             MeshStage::BlockMesh,
@@ -932,6 +939,10 @@ mod tests {
                 "the serial mesh is at the case root before checkMesh"
             );
             assert!(outcome.log_text.contains("Running snappyHexMesh serially"));
+            assert!(
+                !dir.join("system/decomposeParDict").exists(),
+                "a serial mesh writes no decomposeParDict"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
