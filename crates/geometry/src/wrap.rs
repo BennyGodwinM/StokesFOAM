@@ -489,6 +489,99 @@ pub fn measure_deviation(
 }
 
 /// Floor division for possibly-negative grid indices.
+/// Issue #44: the empty voxels the occupied band encloses, found without visiting the band's
+/// whole bounding volume (the cost scales with the band, like the rest of the wrap).
+///
+/// Each voxel column `(i, j)` holding band voxels is split along `k` into occupied runs and the
+/// empty *gaps* between them. The gap below a column's first run and the one above its last
+/// run reach infinity, so they are outside. Each finite gap joins (union-find) every gap of a
+/// face-adjacent column `(i±1, j)` / `(i, j±1)` whose `k` range overlaps it, since those
+/// voxels are face neighbours. A neighbour column with no band voxels at all is empty from top
+/// to bottom, so it is outside too. Within a column two gaps are always separated by occupied
+/// voxels, so every face-connected path of empty voxels is followed. A finite gap that never
+/// joins the outside is enclosed by the band: its voxels are interior.
+struct InteriorGaps {
+    /// Per column, its finite interior gaps as inclusive `k` ranges, sorted.
+    interior: HashMap<(i64, i64), Vec<(i64, i64)>>,
+}
+
+impl InteriorGaps {
+    fn new(occupied: &[Cell]) -> Self {
+        // Occupied k values per column, sorted (`occupied` is sorted by (i, j, k)).
+        let mut columns: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+        for &(i, j, k) in occupied {
+            columns.entry((i, j)).or_default().push(k);
+        }
+        // Each column's finite gaps, with a union-find id; id 0 is "outside".
+        let mut gaps: HashMap<(i64, i64), Vec<(i64, i64, usize)>> = HashMap::new();
+        let mut parent: Vec<usize> = vec![0];
+        for (&column, ks) in &columns {
+            let mut list = Vec::new();
+            for pair in ks.windows(2) {
+                if pair[1] > pair[0] + 1 {
+                    list.push((pair[0] + 1, pair[1] - 1, parent.len()));
+                    parent.push(parent.len());
+                }
+            }
+            gaps.insert(column, list);
+        }
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let (ra, rb) = (find(parent, a), find(parent, b));
+            // Keep "outside" (0) as the root so it is easy to test.
+            if ra < rb {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+        for (&(i, j), list) in &gaps {
+            for &(lo, hi, id) in list {
+                for neighbour in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+                    let Some(ks) = columns.get(&neighbour) else {
+                        union(&mut parent, id, 0);
+                        continue;
+                    };
+                    // The neighbour's infinite gaps are outside.
+                    if lo < ks[0] || hi > ks[ks.len() - 1] {
+                        union(&mut parent, id, 0);
+                    }
+                    for &(nlo, nhi, nid) in &gaps[&neighbour] {
+                        if nlo <= hi && lo <= nhi {
+                            union(&mut parent, id, nid);
+                        }
+                    }
+                }
+            }
+        }
+        let mut interior: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+        for (&column, list) in &gaps {
+            let inside: Vec<(i64, i64)> = list
+                .iter()
+                .filter(|&&(_, _, id)| find(&mut parent, id) != 0)
+                .map(|&(lo, hi, _)| (lo, hi))
+                .collect();
+            if !inside.is_empty() {
+                interior.insert(column, inside);
+            }
+        }
+        Self { interior }
+    }
+
+    /// Whether the empty voxel `cell` is enclosed by the band.
+    fn contains(&self, (i, j, k): Cell) -> bool {
+        self.interior
+            .get(&(i, j))
+            .is_some_and(|ranges| ranges.iter().any(|&(lo, hi)| lo <= k && k <= hi))
+    }
+}
+
 fn div_floor(a: i64, b: i64) -> i64 {
     let q = a / b;
     if (a % b != 0) && ((a < 0) != (b < 0)) {
@@ -639,6 +732,15 @@ pub fn wrap_surface_with_control(
     let mut occupied: Vec<Cell> = parts.ok_or(WrapError::Cancelled)?.concat();
     occupied.sort_unstable();
     let occupied_set: HashSet<Cell> = occupied.iter().copied().collect();
+    if control.cancelled.load(Ordering::Relaxed) {
+        return Err(WrapError::Cancelled);
+    }
+    // Issue #44: the band encloses the body's core but does not fill it, so its boundary was a
+    // double shell: the outer surface plus an inner one around a cavity. Fill every empty
+    // region the band encloses before extracting the surface, so only the outer surface is
+    // emitted.
+    let interior = InteriorGaps::new(&occupied);
+    let solid = |c: Cell| occupied_set.contains(&c) || interior.contains(c);
 
     let mut vertex_of: HashMap<Cell, u32> = HashMap::new();
     let mut vertices: Vec<[f32; 3]> = Vec::new();
@@ -667,7 +769,7 @@ pub fn wrap_surface_with_control(
     for cell in &occupied {
         for (dir, corners) in &FACES {
             let neighbour = (cell.0 + dir[0], cell.1 + dir[1], cell.2 + dir[2]);
-            if occupied_set.contains(&neighbour) {
+            if solid(neighbour) {
                 continue;
             }
             let idx = corners.map(|c| vertex_index((cell.0 + c[0], cell.1 + c[1], cell.2 + c[2])));
@@ -902,6 +1004,162 @@ mod tests {
         assert_eq!(points.len(), 28);
         for corner in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
             assert!(points.contains(&corner), "{corner:?}");
+        }
+    }
+
+    /// A closed axis-aligned box from `min` to `max`, outward-wound.
+    fn closed_box(min: [f32; 3], max: [f32; 3]) -> TriangleMesh {
+        let v = |x: usize, y: usize, z: usize| {
+            [
+                if x == 0 { min[0] } else { max[0] },
+                if y == 0 { min[1] } else { max[1] },
+                if z == 0 { min[2] } else { max[2] },
+            ]
+        };
+        TriangleMesh {
+            vertices: vec![
+                v(0, 0, 0),
+                v(1, 0, 0),
+                v(1, 1, 0),
+                v(0, 1, 0),
+                v(0, 0, 1),
+                v(1, 0, 1),
+                v(1, 1, 1),
+                v(0, 1, 1),
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        }
+    }
+
+    /// Several closed boxes in one (overlapping) mesh.
+    fn union_of(boxes: &[([f32; 3], [f32; 3])]) -> TriangleMesh {
+        let mut out = TriangleMesh {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+        };
+        for (min, max) in boxes {
+            let b = closed_box(*min, *max);
+            let base = out.vertices.len() as u32;
+            out.vertices.extend(b.vertices);
+            out.triangles
+                .extend(b.triangles.iter().map(|t| t.map(|i| i + base)));
+        }
+        out
+    }
+
+    /// The volume a closed, consistently outward-wound surface encloses (divergence theorem).
+    fn enclosed_volume(mesh: &TriangleMesh) -> f64 {
+        mesh.triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| to64(mesh.vertices[i as usize]));
+                (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                    / 6.0
+            })
+            .sum()
+    }
+
+    /// How many vertex-connected pieces the surface is made of.
+    fn connected_pieces(mesh: &TriangleMesh) -> usize {
+        let mut parent: Vec<usize> = (0..mesh.vertices.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for t in &mesh.triangles {
+            let [a, b, c] = t.map(|i| i as usize);
+            for (u, v) in [(a, b), (b, c)] {
+                let (ru, rv) = (find(&mut parent, u), find(&mut parent, v));
+                parent[ru] = rv;
+            }
+        }
+        let used: HashSet<usize> = mesh
+            .triangles
+            .iter()
+            .flatten()
+            .map(|&i| i as usize)
+            .collect();
+        used.into_iter()
+            .map(|v| find(&mut parent, v))
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// Issue #44: a closed 20 mm cube wrapped at 2 mm is one outer surface. Before, the voxel
+    /// band (about 2.9 mm thick) left the cube's core empty, so the wrap had a second, inner
+    /// shell around a cavity, about twice the triangles, and a point at the cube's centre
+    /// tested as outside the wrapped surface (TOR-02-LHT4CV6's inside check passed it). Now the
+    /// wrap is one connected piece enclosing at least the cube's volume, and the centre is
+    /// inside it.
+    #[test]
+    fn test_issue_44_wrap_is_one_outer_shell_and_its_core_is_inside() {
+        let cube = closed_box([0.0; 3], [20.0; 3]);
+        let (wrapped, report) = wrap_surface(&cube, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&wrapped), 1, "one shell, no cavity");
+        let volume = enclosed_volume(&wrapped);
+        assert!(volume > 8000.0, "encloses the cube: {volume}");
+        assert!(volume < 24.0f64.powi(3), "within the 2 mm band: {volume}");
+        assert!(crate::domain::point_in_mesh([10.0, 10.0, 10.0], &wrapped));
+        assert!(crate::domain::point_in_mesh([3.0, 3.0, 3.0], &wrapped));
+        assert!(!crate::domain::point_in_mesh([-5.0, 10.0, 10.0], &wrapped));
+        assert!(report.largest_deviation <= 2.0, "{report:?}");
+    }
+
+    /// Issue #44: filling the interior never fills a through-hole. A square ring (30 mm outer,
+    /// 10 mm hole, 6 mm thick) is wrapped at 2 mm with its hole along Z, and again rotated so
+    /// the hole runs along X (the fill's column scans are along Z, so that hole is only reached
+    /// across columns). In both, the hole's centre stays outside the wrap and the ring's
+    /// material inside it, and the ring's own core is filled.
+    #[test]
+    fn test_issue_44_wrap_keeps_through_holes_open() {
+        // Four bars around a 10 x 10 hole centred at (15, 15), in the XY plane, 6 mm thick.
+        let ring_z = union_of(&[
+            ([0.0, 0.0, 0.0], [30.0, 10.0, 6.0]),
+            ([0.0, 20.0, 0.0], [30.0, 30.0, 6.0]),
+            ([0.0, 0.0, 0.0], [10.0, 30.0, 6.0]),
+            ([20.0, 0.0, 0.0], [30.0, 30.0, 6.0]),
+        ]);
+        // The same ring standing in the YZ plane: (x, y, z) -> (z, y, x).
+        let mut ring_x = ring_z.clone();
+        for v in &mut ring_x.vertices {
+            *v = [v[2], v[1], v[0]];
+        }
+        for t in &mut ring_x.triangles {
+            t.swap(1, 2);
+        }
+        for (label, ring, hole, material) in [
+            ("hole along Z", &ring_z, [15.0, 15.0, 3.0], [5.0, 15.0, 3.0]),
+            ("hole along X", &ring_x, [3.0, 15.0, 15.0], [3.0, 15.0, 5.0]),
+        ] {
+            let (wrapped, report) = wrap_surface(ring, 2.0).unwrap();
+            assert_eq!(report.remaining_open_loops, 0, "{label}");
+            assert!(
+                !crate::domain::point_in_mesh(hole, &wrapped),
+                "{label}: the hole stays open"
+            );
+            assert!(
+                crate::domain::point_in_mesh(material, &wrapped),
+                "{label}: the ring's material is inside"
+            );
+            assert!(enclosed_volume(&wrapped) > 0.0, "{label}");
         }
     }
 }
