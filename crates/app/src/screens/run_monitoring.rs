@@ -456,11 +456,25 @@ impl RunMonitoring {
         self.session.as_ref().map(|s| s.samples()).unwrap_or(&[])
     }
 
+    /// Issue #84: the stage a running parallel run is in when it is not iterating the solver
+    /// ("Decomposing the case", "Reconstructing the final time").
+    pub fn stage_text(&self) -> Option<&'static str> {
+        self.session.as_ref().and_then(|s| s.stage_text())
+    }
+
     /// TOR-04-TOXhzlQ / TOR-04-J9U9MFT: the status line, derived from the run's own status.
     pub fn status_text(&self) -> String {
         let iteration = self.samples().last().map(|s| s.iteration);
         match (self.run_status(), iteration) {
             (None, _) => EMPTY_STATE_TEXT.to_string(),
+            // Issue #84: a parallel run's decompose and reconstruct stages are named.
+            (Some(RunStatus::Running), i) if self.stage_text().is_some() => {
+                let stage = self.stage_text().unwrap_or_default();
+                match i {
+                    Some(i) => format!("Iteration {i} · Status: {stage}…"),
+                    None => format!("Status: {stage}…"),
+                }
+            }
             (Some(RunStatus::Running), _) if self.converged_criterion_name().is_some() => format!(
                 "Status: {} converged — writing the final time step",
                 self.converged_criterion_name().unwrap_or_default()
@@ -588,7 +602,14 @@ impl RunMonitoring {
                 self.run_message = None;
             }
         }
-        ui.label(self.status_text());
+        ui.horizontal(|ui| {
+            ui.label(self.status_text());
+            // Issue #84 / UX Baseline "Progress feedback": a decompose or reconstruct stage
+            // shows a progress indicator; Stop (below) cancels it.
+            if self.stage_text().is_some() {
+                ui.spinner();
+            }
+        });
         if let Some(note) = self
             .session
             .as_ref()
@@ -1268,6 +1289,45 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         }
         assert!(dir.join("1000").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #84 / UX Baseline "Progress feedback": a parallel run names its decompose and
+    /// reconstruct stages in the status line (not a bare "Running"), and Stop cancels the run
+    /// while it reconstructs.
+    #[test]
+    fn test_parallel_run_names_its_reconstruct_stage_and_stop_cancels_it() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(2),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("reconstruct-stage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_delay_polls(3)
+            .with_simulated_decomposition(2, "1000");
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-22T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert_eq!(screen.status_text(), "Status: Decomposing the case…");
+        let mut polls = 0;
+        while screen.stage_text() != Some("Reconstructing the final time") {
+            screen.poll();
+            polls += 1;
+            assert!(polls < 50, "never reached the reconstruct stage");
+        }
+        assert_eq!(
+            screen.status_text(),
+            "Status: Reconstructing the final time…"
+        );
+        assert!(screen.is_running());
+        screen.stop();
+        assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
+        assert_eq!(screen.stage_text(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
