@@ -329,6 +329,16 @@ impl HistoryTrust {
         let mut suppress_clicked: Option<u64> = None;
         let mut restore_clicked: Option<u64> = None;
         let mut row_action_ids = BTreeMap::new();
+        // Issue #53 / Layout floor: the Field and Old → New cells wrap within a share of the
+        // screen's width, so a long entry (a mesh run's resolution) is read in full, not cut off
+        // at the panel edge.
+        let text_column = (ui.available_width() * 0.32).max(160.0);
+        let wrapped = |ui: &mut egui::Ui, text: String| {
+            ui.scope(|ui| {
+                ui.set_max_width(text_column);
+                ui.add(egui::Label::new(text).wrap());
+            });
+        };
         egui::Grid::new("history_trust_change_table")
             .striped(true)
             .show(ui, |ui| {
@@ -342,12 +352,15 @@ impl HistoryTrust {
                 for (idx, entry) in self.log.entries().iter().enumerate() {
                     let id = idx as u64 + 1;
                     ui.label(id.to_string());
-                    ui.label(row_field_text(entry));
-                    ui.label(format!(
-                        "{} → {}",
-                        shown_value(entry.old_value.as_deref()),
-                        shown_value(entry.new_value.as_deref())
-                    ));
+                    wrapped(ui, row_field_text(entry));
+                    wrapped(
+                        ui,
+                        format!(
+                            "{} → {}",
+                            shown_value(entry.old_value.as_deref()),
+                            shown_value(entry.new_value.as_deref())
+                        ),
+                    );
                     ui.label(shown_time(&entry.timestamp))
                         .on_hover_text(format!("{} (UTC)", entry.timestamp));
                     if !entry.is_suppressible() {

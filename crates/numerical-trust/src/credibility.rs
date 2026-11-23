@@ -3,7 +3,7 @@
 //! marked "Not Done" rather than left out. TOR-07-96GojK7 / TOR-07-vX3k9qZ / TOR-07-6iiNBJ9.
 
 use crate::reference_library::{self, ReferenceCase};
-use crate::study::ConvergenceStudy;
+use crate::study::MeshStudy;
 use run_control::history::{RunRecord, RunStatusRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -44,12 +44,20 @@ impl ItemKind {
 pub enum ItemStatus {
     Done(String),
     NotDone,
+    /// Not Done, with the reason shown after it (issue #40: why no study counts for the run) —
+    /// the whole text, starting with `NOT_DONE`.
+    NotDoneBecause(String),
 }
 
 impl ItemStatus {
+    /// Not Done, followed by `reason`.
+    pub fn not_done_because(reason: &str) -> Self {
+        ItemStatus::NotDoneBecause(format!("{NOT_DONE} — {reason}"))
+    }
+
     pub fn text(&self) -> &str {
         match self {
-            ItemStatus::Done(detail) => detail,
+            ItemStatus::Done(detail) | ItemStatus::NotDoneBecause(detail) => detail,
             ItemStatus::NotDone => NOT_DONE,
         }
     }
@@ -157,17 +165,30 @@ fn basis_status(id: &Option<String>) -> Result<ItemStatus, UnknownReference> {
     }
 }
 
-/// TOR-07-96GojK7: builds the four-item record for `run`. Mesh convergence comes from the
-/// latest completed convergence study for the run's case (if any); iterative convergence from
-/// the run's own status (only a run that met its convergence criteria counts); the two bases
-/// from the references recorded for the run.
+fn other_run_status(other: &str) -> ItemStatus {
+    ItemStatus::not_done_because(&format!(
+        "the latest convergence study of this case covers run {other}, not this run"
+    ))
+}
+
+/// Issue #40: the mesh-convergence item's text when no study counts for the run.
+pub const NO_STUDY_REASON: &str = "no completed convergence study for this case";
+pub const LEGACY_STUDY_REASON: &str = "the latest convergence study was saved by an earlier \
+     StokesFOAM version that did not record its run; start a new study";
+
+/// TOR-07-96GojK7: builds the four-item record for `run`. Mesh convergence comes from `mesh`
+/// (`StudyStore::mesh_study_for_run`): Done only for a completed study that covers this very
+/// run; otherwise Not Done, saying why — no study, a study of another run, or a study saved
+/// before studies recorded their run (issue #40). Iterative convergence comes from the run's
+/// own status (only a run that met its convergence criteria counts); the two bases from the
+/// references recorded for the run.
 pub fn build_record(
     run: &RunRecord,
-    study: Option<&ConvergenceStudy>,
+    mesh: MeshStudy<'_>,
     bases: &RunBases,
 ) -> Result<CredibilityRecord, UnknownReference> {
-    let mesh = match study.filter(|s| s.is_complete()) {
-        Some(s) => {
+    let mesh = match mesh {
+        MeshStudy::Covers(s) if s.is_complete() && s.run_id.as_deref() == Some(&run.id) => {
             let first = &s.results[0];
             ItemStatus::Done(format!(
                 "Done — {:.1}% ({}), verdict {} (tolerance {}%)",
@@ -177,7 +198,14 @@ pub fn build_record(
                 s.tolerance_percent
             ))
         }
-        None => ItemStatus::NotDone,
+        MeshStudy::Covers(s) => match &s.run_id {
+            Some(other) if s.is_complete() => other_run_status(other),
+            Some(_) => ItemStatus::not_done_because(NO_STUDY_REASON),
+            None => ItemStatus::not_done_because(LEGACY_STUDY_REASON),
+        },
+        MeshStudy::NoStudy => ItemStatus::not_done_because(NO_STUDY_REASON),
+        MeshStudy::OtherRun(other) => other_run_status(other),
+        MeshStudy::Unbound => ItemStatus::not_done_because(LEGACY_STUDY_REASON),
     };
     let iterative = if run.status == RunStatusRecord::Converged {
         ItemStatus::Done("Done".to_string())
@@ -204,7 +232,7 @@ pub fn build_record(
 pub(crate) mod tests {
     use super::*;
     use crate::gci::{compute_gci, GciInput, SAFETY_FACTOR_THREE_GRID};
-    use crate::study::{OutputQuantity, QuantityResult, RefinementRatio};
+    use crate::study::{ConvergenceStudy, OutputQuantity, QuantityResult, RefinementRatio};
     use crate::verdict::{asymptotic_range_check, verdict};
     use run_control::history::RunSource;
 
@@ -246,7 +274,70 @@ pub(crate) mod tests {
             verdict: verdict(gci.gci_fine21, 3.0).unwrap(),
             asymptotic: asymptotic_range_check(gci.asymptotic_ratio),
         }];
-        s
+        // Issue #40: the study covers run-7, the run the record tests open.
+        s.covering(Some("run-7".to_string()))
+    }
+
+    /// Issue #40: a completed study counts as mesh convergence only for the run it covers. Any
+    /// other record shows Mesh convergence as Not Done and says why: no study of the case, the
+    /// case's latest study covers another run, or that study was saved before studies recorded
+    /// their run — whether the reason comes from the store lookup or a study passed directly.
+    #[test]
+    fn test_issue_40_mesh_convergence_done_only_for_the_covered_run() {
+        let base = Path::new("case");
+        let study = completed_study(base);
+        let bases = RunBases::default();
+        let mesh_text = |run: &str, mesh: MeshStudy<'_>| {
+            build_record(&converged_run(run), mesh, &bases)
+                .unwrap()
+                .item(ItemKind::MeshConvergence)
+                .status
+                .clone()
+        };
+        assert!(mesh_text("run-7", MeshStudy::Covers(&study)).is_done());
+        let other_reason =
+            "Not Done — the latest convergence study of this case covers run run-7, not this run";
+        assert_eq!(
+            mesh_text("run-3", MeshStudy::Covers(&study)).text(),
+            other_reason
+        );
+        let legacy = study.clone().covering(None);
+        let legacy_reason = format!("Not Done — {LEGACY_STUDY_REASON}");
+        assert_eq!(
+            mesh_text("run-7", MeshStudy::Covers(&legacy)).text(),
+            legacy_reason
+        );
+
+        // Through the store, as S-06 asks.
+        let mut store = crate::study::StudyStore::default();
+        let lookup = |store: &crate::study::StudyStore, run: &str| {
+            let status = mesh_text(run, store.mesh_study_for_run(base, run));
+            (status.is_done(), status.text().to_string())
+        };
+        assert_eq!(
+            lookup(&store, "run-7"),
+            (false, format!("Not Done — {NO_STUDY_REASON}"))
+        );
+        store.upsert(legacy.clone());
+        assert_eq!(lookup(&store, "run-7"), (false, legacy_reason.clone()));
+        let mut bound = study.clone();
+        bound.id = 2;
+        store.upsert(bound);
+        assert!(lookup(&store, "run-7").0);
+        assert_eq!(lookup(&store, "run-3"), (false, other_reason.to_string()));
+        // A study of another case is no study of this one.
+        assert_eq!(
+            build_record(
+                &converged_run("run-7"),
+                store.mesh_study_for_run(Path::new("elsewhere"), "run-7"),
+                &bases
+            )
+            .unwrap()
+            .item(ItemKind::MeshConvergence)
+            .status
+            .text(),
+            format!("Not Done — {NO_STUDY_REASON}")
+        );
     }
 
     /// TOR-07-96GojK7: Given a run with mesh convergence and iterative convergence complete,
@@ -260,7 +351,8 @@ pub(crate) mod tests {
             code_verification: Some("roache-gci".to_string()),
             validation: None,
         };
-        let record = build_record(&converged_run("run-7"), Some(&study), &bases).unwrap();
+        let record =
+            build_record(&converged_run("run-7"), MeshStudy::Covers(&study), &bases).unwrap();
         let labels: Vec<_> = record.items.iter().map(|i| i.kind.label()).collect();
         assert_eq!(
             labels,
@@ -291,9 +383,12 @@ pub(crate) mod tests {
     fn test_record_with_nothing_done_still_lists_all_four_items() {
         let mut run = converged_run("run-1");
         run.status = RunStatusRecord::Finished;
-        let record = build_record(&run, None, &RunBases::default()).unwrap();
+        let record = build_record(&run, MeshStudy::NoStudy, &RunBases::default()).unwrap();
         assert_eq!(record.items.len(), 4);
-        assert!(record.items.iter().all(|i| i.status.text() == NOT_DONE));
+        assert!(record
+            .items
+            .iter()
+            .all(|i| !i.status.is_done() && i.status.text().starts_with(NOT_DONE)));
     }
 
     /// TOR-07-vX3k9qZ: Given a record whose code-verification basis cites a library reference
@@ -305,7 +400,7 @@ pub(crate) mod tests {
             code_verification: Some("roache-gci".to_string()),
             validation: Some("flat-plate-forces".to_string()),
         };
-        let record = build_record(&converged_run("run-7"), None, &bases).unwrap();
+        let record = build_record(&converged_run("run-7"), MeshStudy::NoStudy, &bases).unwrap();
         let code = record
             .item(ItemKind::CodeVerificationBasis)
             .status
@@ -329,7 +424,7 @@ pub(crate) mod tests {
             validation: None,
         };
         assert_eq!(
-            build_record(&converged_run("r"), None, &bases),
+            build_record(&converged_run("r"), MeshStudy::NoStudy, &bases),
             Err(UnknownReference("made-up".to_string()))
         );
     }
@@ -337,7 +432,12 @@ pub(crate) mod tests {
     /// TOR-07-6iiNBJ9: the report lines carry every item.
     #[test]
     fn test_tor_07_6iinbj9_report_lines_carry_every_item() {
-        let record = build_record(&converged_run("run-7"), None, &RunBases::default()).unwrap();
+        let record = build_record(
+            &converged_run("run-7"),
+            MeshStudy::NoStudy,
+            &RunBases::default(),
+        )
+        .unwrap();
         let lines = record.report_lines();
         assert_eq!(lines[0], "Credibility record — run run-7");
         assert_eq!(lines.len(), 5);
