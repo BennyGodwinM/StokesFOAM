@@ -7041,9 +7041,13 @@ fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
             resume_log.contains("Earlier parallel results kept in .stokesfoam-decompositions/"),
             "{label}\n{resume_log}"
         );
+        // Wall-clock on a real solver: under load a single-time reconstruct has taken ~300 s on
+        // OF11. 600 s still separates it from the pre-#79 behaviour (rebuilding every written
+        // time took 28-56 min, #84) without failing on a busy machine.
         assert!(
-            resume_solving_ms < 120_000,
-            "{label}: the resume reached its solver in {resume_solving_ms} ms"
+            resume_solving_ms < 600_000,
+            "{label}: the resume took {resume_solving_ms} ms to reach its solver \
+             (rebuilding every time would take tens of minutes)"
         );
         let first = app.run_monitoring.samples().first().map(|s| s.iteration);
         assert_eq!(
