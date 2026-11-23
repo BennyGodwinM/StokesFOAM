@@ -2,10 +2,12 @@
 //! sets `checkMesh` writes under `constant/polyMesh/sets/` — what turns a Mesh Check row into
 //! exactly the cells that failed it, and those cells into viewport geometry. TOR-02-Yo3vqyT.
 //!
-//! `points`/`faces` reuse `post_processing::poly_mesh`'s readers; label lists (`owner`,
-//! `neighbour`, and the sets) use `quality_parser::parse_label_list`, which also reads the
-//! one-line `N(a b c)` layout OpenFOAM writes for lists of 10 or fewer entries.
+//! Every file is read by `foam_files`, which reads `format ascii;` (through
+//! `post_processing::poly_mesh`'s readers and `quality_parser::parse_label_list`, which also
+//! reads the one-line `N(a b c)` layout OpenFOAM writes for lists of 10 or fewer entries) and
+//! `format binary;` (issue #112).
 
+use crate::foam_files;
 use crate::quality_parser::{self, QualityCheck, SetKind};
 use geometry::mesh::TriangleMesh;
 use std::collections::BTreeSet;
@@ -30,10 +32,6 @@ pub struct CellHighlight {
     pub mesh: TriangleMesh,
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))
-}
-
 impl PolyTopology {
     /// Issue #38: the case is written in metres, but the geometry it overlays in the viewport
     /// (and the sharp feature edges Suggested Fix measures against) stays in the project's
@@ -50,14 +48,14 @@ impl PolyTopology {
     /// is in range, so later lookups can't panic on a truncated or hand-edited mesh.
     pub fn load(case_dir: &Path) -> Result<Self, String> {
         let dir = case_dir.join("constant").join("polyMesh");
-        let points = post_processing::poly_mesh::parse_points(&read(&dir.join("points"))?)
-            .map_err(|_| "constant/polyMesh/points is incomplete or unreadable".to_string())?;
-        let faces = post_processing::poly_mesh::parse_faces(&read(&dir.join("faces"))?)
-            .map_err(|_| "constant/polyMesh/faces is incomplete or unreadable".to_string())?;
-        let owner = quality_parser::parse_label_list(&read(&dir.join("owner"))?)
-            .map_err(|e| format!("constant/polyMesh/owner: {e}"))?;
-        let neighbour = quality_parser::parse_label_list(&read(&dir.join("neighbour"))?)
-            .map_err(|e| format!("constant/polyMesh/neighbour: {e}"))?;
+        let points = foam_files::read_points(&dir.join("points"))
+            .map_err(|e| foam_files::named("constant/polyMesh/points", " ", e))?;
+        let faces = foam_files::read_faces(&dir.join("faces"))
+            .map_err(|e| foam_files::named("constant/polyMesh/faces", " ", e))?;
+        let owner = foam_files::read_labels(&dir.join("owner"))
+            .map_err(|e| foam_files::named("constant/polyMesh/owner", ": ", e))?;
+        let neighbour = foam_files::read_labels(&dir.join("neighbour"))
+            .map_err(|e| foam_files::named("constant/polyMesh/neighbour", ": ", e))?;
         let topology = Self {
             points,
             faces,
@@ -203,8 +201,8 @@ pub fn failed_cells_for_check(
         .join("polyMesh")
         .join("sets")
         .join(set_name);
-    let ids = quality_parser::parse_label_list(&read(&path)?)
-        .map_err(|e| format!("constant/polyMesh/sets/{set_name}: {e}"))?;
+    let ids = foam_files::read_set(&path)
+        .map_err(|e| foam_files::named(&format!("constant/polyMesh/sets/{set_name}"), ": ", e))?;
     match kind {
         SetKind::Face => topology.cells_of_faces(&ids),
         SetKind::Cell => {
