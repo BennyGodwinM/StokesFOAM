@@ -1599,12 +1599,12 @@ impl GeometryWorkspace {
                     });
                 }
             });
-        if ui
-            .add_enabled(
-                !self.selected_faces.is_empty(),
-                egui::Button::new("Name selection as patch…"),
-            )
-            .clicked()
+        if crate::widgets::skippable::add_enabled_skippable(
+            ui,
+            !self.selected_faces.is_empty(),
+            egui::Button::new("Name selection as patch…"),
+        )
+        .clicked()
         {
             self.patch_naming_dialog_open = true;
         }

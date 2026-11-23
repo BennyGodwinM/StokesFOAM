@@ -562,6 +562,8 @@ struct StokesFoamApp {
     unrecorded_collapsed: bool,
     unrecorded_confirm_open: bool,
     unrecorded_confirm_needs_focus: bool,
+    /// Issue #177: Tab stays inside the "Discard this record?" confirmation while it is open.
+    unrecorded_confirm_focus: crate::widgets::modal::ModalFocus,
     /// UX Baseline: the control that opened the discard confirmation, focused again on Cancel.
     unrecorded_confirm_return: Option<egui::Id>,
     /// Issue #149: set while the user-confirmed "save anyway and switch" runs.
@@ -573,6 +575,8 @@ struct StokesFoamApp {
     /// Escape cancels), and whether it still has to take focus.
     switch_confirm: Option<SwitchTarget>,
     switch_confirm_needs_focus: bool,
+    /// Issue #177: Tab stays inside the "Save anyway and switch?" confirmation while it is open.
+    switch_confirm_focus: crate::widgets::modal::ModalFocus,
     /// The refusal banner and action that opened the switch confirmation, restored on Cancel.
     switch_confirm_banner: Option<(ErrorBanner, BannerAction)>,
     /// Set when the switch confirmation is cancelled: the restored banner's action takes focus.
@@ -688,10 +692,18 @@ const DOCK_SEPARATOR_WIDTH: f32 = 5.0;
 /// gutter is 5 points, so the zone stays about 4 points wide. The other half of "does not reach
 /// into the panels" is `set_interact_radius`: egui snaps a press within 5 points of a small
 /// click-and-drag widget (the separator) over the panel background under the pointer.
-fn dock_style(ui_style: &egui::Style, pixels_per_point: f32) -> egui_dock::Style {
+fn dock_style(
+    ui_style: &egui::Style,
+    pixels_per_point: f32,
+    focus_color: egui::Color32,
+) -> egui_dock::Style {
     let mut dock_style = egui_dock::Style::from_egui(ui_style);
     dock_style.separator.width = DOCK_SEPARATOR_WIDTH;
     dock_style.separator.extra_interact_width = -1.0 / pixels_per_point;
+    // Issue #177: egui_dock draws a focused gutter in its "hovered" colour; it is the theme's
+    // focus colour (`theme::gutter_focus_color`), so keyboard focus on a gutter is visible.
+    dock_style.separator.color_hovered = focus_color;
+    dock_style.separator.color_dragged = focus_color;
     dock_style
 }
 
@@ -882,11 +894,13 @@ impl StokesFoamApp {
             unrecorded_collapsed: false,
             unrecorded_confirm_open: false,
             unrecorded_confirm_needs_focus: false,
+            unrecorded_confirm_focus: crate::widgets::modal::ModalFocus::default(),
             unrecorded_confirm_return: None,
             force_switch: false,
             banner_action: None,
             switch_confirm: None,
             switch_confirm_needs_focus: false,
+            switch_confirm_focus: crate::widgets::modal::ModalFocus::default(),
             switch_confirm_banner: None,
             refocus_project_banner: false,
             undo_refusal: None,
@@ -2341,7 +2355,7 @@ impl StokesFoamApp {
         egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
             // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
             // drop to a second line at the 1024px minimum width instead of clipping.
-            ui.add_enabled_ui(!modal_open, |ui| {
+            crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
                     // has exactly one `ui.heading`, rendered in the central panel below.
@@ -2355,7 +2369,7 @@ impl StokesFoamApp {
                         // Tab back to the first tab and make every control after it
                         // unreachable by keyboard.
                         if !self.tab_enabled(i) {
-                            ui.add_enabled(false, egui::Label::new(*tab));
+                            crate::widgets::skippable::add_disabled_label(ui, *tab);
                             continue;
                         }
                         if crate::widgets::selectable::selectable_label(ui, selected, *tab)
@@ -2378,7 +2392,7 @@ impl StokesFoamApp {
         // from the flag itself — a later message on the banner slot cannot hide it.
         if self.history_hold {
             egui::TopBottomPanel::top("history_hold_strip").show(ctx, |ui| {
-                ui.add_enabled_ui(!modal_open, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                     ui.colored_label(ui.visuals().error_fg_color, HISTORY_HOLD_TITLE);
                     ui.label(format!(
                         "The change history cannot be written ({}). Your edits are kept in \
@@ -2397,7 +2411,7 @@ impl StokesFoamApp {
         // strip: opening or recovering a project cannot overwrite it.
         if !self.unrecorded_history.is_empty() {
             egui::TopBottomPanel::top("unrecorded_history_strip").show(ctx, |ui| {
-                ui.add_enabled_ui(!modal_open, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                     ui.colored_label(ui.visuals().error_fg_color, UNRECORDED_TITLE);
                     if self.unrecorded_collapsed {
                         // Out of the way, but kept: the record is not cleared by hiding it.
@@ -2442,7 +2456,7 @@ impl StokesFoamApp {
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
         if self.recovery_banner.is_some() || self.project_banner.is_some() {
             egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
-                ui.add_enabled_ui(!modal_open, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                     if let Some(banner) = self.recovery_banner.clone() {
                         if ui
                             .push_id("recovery_banner", |ui| banner.ui(ui))
@@ -2519,15 +2533,18 @@ impl StokesFoamApp {
             egui::CentralPanel::default().show(ctx, |ui| {
                 // Keyboard & focus: while a modal dialog is open, nothing behind it can take
                 // focus or clicks.
-                ui.add_enabled_ui(!modal_open, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                     ui.heading(page_heading_for_tab(active_tab));
                     if active_tab == 0 {
                         let mut dock_state =
                             std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
                         // Issue #123: the separator's grab zone stays inside its gutter (see
                         // `dock_style`), so a press at a panel's edge goes to the panel.
-                        let dock_style =
-                            dock_style(ui.style().as_ref(), ui.ctx().pixels_per_point());
+                        let dock_style = dock_style(
+                            ui.style().as_ref(),
+                            ui.ctx().pixels_per_point(),
+                            theme::gutter_focus_color(&app.mode.tokens()),
+                        );
                         DockArea::new(&mut dock_state)
                             .style(dock_style)
                             .show_inside(ui, &mut GeometryDockViewer { app });
@@ -2909,6 +2926,12 @@ impl eframe::App for StokesFoamApp {
     /// focus can never leave it.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         set_interact_radius(ctx, &self.dock_state, self.active_tab == 0, raw_input);
+        if self.unrecorded_confirm_open {
+            self.unrecorded_confirm_focus.filter_input(raw_input);
+        }
+        if self.switch_confirm.is_some() {
+            self.switch_confirm_focus.filter_input(raw_input);
+        }
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
@@ -3751,6 +3774,7 @@ impl StokesFoamApp {
             self.unrecorded_confirm_open = false;
             return;
         }
+        let mut order = Vec::new();
         let mut confirmed = false;
         let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Window::new(UNRECORDED_CONFIRM_TITLE)
@@ -3782,11 +3806,14 @@ impl StokesFoamApp {
                     if cancel.clicked() {
                         cancelled = true;
                     }
-                    if ui.button(UNRECORDED_CONFIRM_LABEL).clicked() {
+                    let discard = ui.button(UNRECORDED_CONFIRM_LABEL);
+                    order = vec![cancel.id, discard.id];
+                    if discard.clicked() {
                         confirmed = true;
                     }
                 });
             });
+        self.unrecorded_confirm_focus.cycle(ctx, &order);
         if confirmed {
             tracing::warn!("the unrecorded-edits record was discarded by the user");
             self.unrecorded_history.clear();
@@ -3807,6 +3834,7 @@ impl StokesFoamApp {
             return;
         };
         let current = self.open_project_name.clone().unwrap_or_default();
+        let mut order = Vec::new();
         let mut confirmed = false;
         let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Window::new("Save anyway and switch?")
@@ -3829,11 +3857,14 @@ impl StokesFoamApp {
                     if cancel.clicked() {
                         cancelled = true;
                     }
-                    if ui.button("Save anyway and switch").clicked() {
+                    let save = ui.button("Save anyway and switch");
+                    order = vec![cancel.id, save.id];
+                    if save.clicked() {
                         confirmed = true;
                     }
                 });
             });
+        self.switch_confirm_focus.cycle(ctx, &order);
         if confirmed {
             self.switch_confirm = None;
             self.switch_confirm_banner = None;

@@ -180,9 +180,12 @@ impl CredibilityPanel {
                 }
             }
             let can_attach = self.visible && self.record.is_some();
-            if ui
-                .add_enabled(can_attach, egui::Button::new("Attach to Report"))
-                .clicked()
+            if crate::widgets::skippable::add_enabled_skippable(
+                ui,
+                can_attach,
+                egui::Button::new("Attach to Report"),
+            )
+            .clicked()
             {
                 self.attach_to_report(now);
             }

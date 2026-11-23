@@ -1249,7 +1249,9 @@ impl MeshWorkspace {
     pub fn render_populated_state(&mut self, ui: &mut egui::Ui) -> PopulatedAction {
         let mut action = PopulatedAction::default();
         let enabled = !self.modal_open();
-        ui.add_enabled_ui(enabled, |ui| self.render_populated_body(ui, &mut action));
+        crate::widgets::skippable::add_enabled_ui_behind_modal(ui, !enabled, |ui| {
+            self.render_populated_body(ui, &mut action)
+        });
         action
     }
 
@@ -1561,18 +1563,22 @@ impl MeshWorkspace {
                 if self.render_populated_state(ui).apply_fix {
                     action.start_mesh = true;
                 }
-                ui.add_enabled_ui(!self.modal_open(), |ui| {
-                    // Issue #55: the resolution is editable here, so a new run with it must be
-                    // one click away (seen on screen: no way to mesh again otherwise).
-                    let remesh = ui.button(REMESH_LABEL);
-                    self.take_restored_focus(ui, &remesh);
-                    if remesh.clicked() {
-                        action.start_mesh = true;
-                    }
-                    self.render_core_count_field(ui);
-                    action.browse_zone = self.render_resolution(ui).browse_zone;
-                    self.render_layer_settings(ui);
-                });
+                crate::widgets::skippable::add_enabled_ui_behind_modal(
+                    ui,
+                    self.modal_open(),
+                    |ui| {
+                        // Issue #55: the resolution is editable here, so a new run with it must be
+                        // one click away (seen on screen: no way to mesh again otherwise).
+                        let remesh = ui.button(REMESH_LABEL);
+                        self.take_restored_focus(ui, &remesh);
+                        if remesh.clicked() {
+                            action.start_mesh = true;
+                        }
+                        self.render_core_count_field(ui);
+                        action.browse_zone = self.render_resolution(ui).browse_zone;
+                        self.render_layer_settings(ui);
+                    },
+                );
             }
         }
         action
@@ -1747,7 +1753,7 @@ pub(crate) mod tests {
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let modal = workspace.modal_open();
-                ui.add_enabled_ui(!modal, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         action = workspace.render_screen(ui, now);
                         workspace.render_yplus_calculator(ui);
