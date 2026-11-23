@@ -134,6 +134,9 @@ pub struct MeshWorkspace {
     pending_modal_tabs: Vec<bool>,
     /// "View log" could not write/open the log (problem + next action).
     pub log_problem: Option<String>,
+    /// Issue #57: the stamp of the mesh files when `last_outcome` was made
+    /// (`case_files::mesh_stamp`), saved with the project state.
+    pub disk_stamp: Option<u64>,
 
     pub case_dir: PathBuf,
 
@@ -196,6 +199,7 @@ impl Default for MeshWorkspace {
             override_button_id: None,
             pending_modal_tabs: Vec::new(),
             log_problem: None,
+            disk_stamp: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
             material_point: [0.0, 0.0, 0.0],
             length_unit: None,
@@ -428,6 +432,8 @@ impl MeshWorkspace {
             // clicking Cancel) is simply discarded.
             return;
         }
+        // Issue #57: whatever the run left at constant/polyMesh is what this outcome describes.
+        self.disk_stamp = Some(crate::case_files::mesh_stamp(&self.case_dir));
         if outcome.stage_failed.is_some() {
             self.error = Some(Self::failure_banner(&outcome, self.installation.as_ref()));
             self.last_outcome = Some(outcome);

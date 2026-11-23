@@ -268,6 +268,30 @@ fn stop_shortcut_pressed(input: &egui::InputState) -> bool {
 
 /// Whether F5 was pressed this frame with exactly `modifiers` held (read from the key event
 /// itself, so F5 and Shift+F5 are never confused).
+/// Issue #57: which way an undo-stack step goes — names the action and its shortcut in a
+/// refusal.
+#[derive(Clone, Copy)]
+enum UndoDirection {
+    Undo,
+    Redo,
+}
+
+impl UndoDirection {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+
+    fn shortcut(self) -> &'static str {
+        match self {
+            Self::Undo => "Ctrl+Z",
+            Self::Redo => "Ctrl+Shift+Z",
+        }
+    }
+}
+
 fn f5_pressed_with(input: &egui::InputState, modifiers: egui::Modifiers) -> bool {
     input.events.iter().any(|event| {
         matches!(
@@ -372,6 +396,9 @@ struct StokesFoamApp {
     recovery_banner: Option<ErrorBanner>,
     /// A failed open/save/autosave/lock: the problem and the next action.
     project_banner: Option<ErrorBanner>,
+    /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
+    /// step clears it (and nothing else).
+    undo_refusal: Option<ErrorBanner>,
     _instance_guard: Option<single_instance::InstanceGuard>,
     native_menu: NativeMenu,
     native_menu_attached: bool,
@@ -600,6 +627,7 @@ impl StokesFoamApp {
             writer,
             recovery_banner: None,
             project_banner: None,
+            undo_refusal: None,
             _instance_guard: instance_guard,
             native_menu: build_native_menu(),
             native_menu_attached: false,
@@ -867,11 +895,11 @@ impl StokesFoamApp {
         self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(previous) = self.undo.undo(current) {
-            self.apply_state(&previous);
-            // An undone Case Setup value is still an edit to the case: recorded like any other.
-            self.case_setup.commit_edits();
-            self.resync_snapshot();
-            self.save_project_file(previous);
+            if let Err(previous) = self.restore_step(previous, UndoDirection::Undo) {
+                // Refused: put the stacks back exactly as they were (the current state returns
+                // to the redo stack's top and comes back off it).
+                let _ = self.undo.redo(previous);
+            }
         }
     }
 
@@ -879,10 +907,126 @@ impl StokesFoamApp {
         self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(next) = self.undo.redo(current) {
-            self.apply_state(&next);
-            self.case_setup.commit_edits();
-            self.resync_snapshot();
-            self.save_project_file(next);
+            if let Err(next) = self.restore_step(next, UndoDirection::Redo) {
+                let _ = self.undo.undo(next);
+            }
+        }
+    }
+
+    /// Issue #57 (TOR-08-DCa18VD, TOR-04-alxx3vv's "a validated case ready to solve"): restores
+    /// an undo/redo state only when the case files on disk can match it. Otherwise it changes
+    /// nothing, names the reason in the project banner, and hands `target` back.
+    ///
+    /// - The mesh: a state that describes a mesh run whose files have since been replaced (a
+    ///   later re-mesh) is refused, because undo cannot bring back an earlier mesh.
+    /// - The Case Setup files: when `target` says the case was written ("Solve") but the files
+    ///   on disk differ (a re-mesh replaced controlDict, fvSchemes, and fvSolution with their
+    ///   meshing versions), they are written again from `target`'s Case Setup values — exactly
+    ///   what "Solve" writes — so Run starts a case that matches the screen.
+    fn restore_step(
+        &mut self,
+        target: ProjectState,
+        direction: UndoDirection,
+    ) -> Result<(), ProjectState> {
+        match self.reconcile_case_files(target.clone(), direction) {
+            Ok(target) => {
+                // A refusal shown by an earlier step no longer holds once a step succeeds.
+                if self.project_banner.is_some() && self.project_banner == self.undo_refusal {
+                    self.project_banner = None;
+                }
+                self.undo_refusal = None;
+                self.apply_state(&target);
+                // An undone Case Setup value is still an edit to the case: recorded like any
+                // other.
+                self.case_setup.commit_edits();
+                self.resync_snapshot();
+                self.save_project_file(target);
+                Ok(())
+            }
+            Err(banner) => {
+                tracing::warn!("{}: refused — {}", direction.verb(), banner.problem);
+                self.undo_refusal = Some(banner.clone());
+                self.project_banner = Some(banner);
+                Err(target)
+            }
+        }
+    }
+
+    /// Issue #57: checks (and, for the Case Setup files, writes) the case directory so it
+    /// matches `target`. Returns `target` with its stamps updated, or the refusal.
+    fn reconcile_case_files(
+        &self,
+        mut target: ProjectState,
+        direction: UndoDirection,
+    ) -> Result<ProjectState, ErrorBanner> {
+        let case_dir = self.mesh.case_dir.clone();
+        let verb = direction.verb();
+        let shortcut = direction.shortcut();
+        if target.mesh.last_outcome.is_some() {
+            if let Some(stamp) = target.mesh.disk_stamp {
+                if crate::case_files::mesh_stamp(&case_dir) != stamp {
+                    return Err(ErrorBanner::new(
+                        format!(
+                            "Cannot {verb}: the mesh on disk is from a different mesh run than \
+                             the one this step shows, and {verb} cannot bring a mesh back."
+                        ),
+                        "To use other mesh settings, change them on the Mesh Workspace (S-02) \
+                         and click Re-mesh.",
+                        "Dismiss",
+                    ));
+                }
+            }
+        }
+        let needs_write = target.case_setup.solved
+            && target.case_setup.written_stamp != Some(crate::case_files::setup_stamp(&case_dir));
+        if !needs_write {
+            return Ok(target);
+        }
+        let busy = if self.mesh.state == MeshScreenState::Loading {
+            Some("meshing is running")
+        } else if self.run_monitoring.is_running() {
+            Some("the solver is running")
+        } else {
+            None
+        };
+        if let Some(busy) = busy {
+            return Err(ErrorBanner::new(
+                format!(
+                    "Cannot {verb} while {busy}: this step needs the case files written again, \
+                     and the run is using them."
+                ),
+                format!("Wait for it to finish or stop it, then press {shortcut} again."),
+                "Dismiss",
+            ));
+        }
+        match case_writer::dict_writer::write_case(
+            &case_dir,
+            &target.case_setup.wizard,
+            self.case_setup.length_unit,
+        ) {
+            Ok(()) => {
+                tracing::info!("{verb}: Case Setup files written again to match the case");
+                target.case_setup.written_stamp = Some(crate::case_files::setup_stamp(&case_dir));
+                Ok(target)
+            }
+            Err(errors) => {
+                let reason = errors
+                    .into_iter()
+                    .next()
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "the case could not be written".to_string());
+                Err(ErrorBanner::new(
+                    format!(
+                        "Cannot {verb}: the case files for that step could not be written again \
+                         ({reason})."
+                    ),
+                    format!(
+                        "Fix the problem named above, then press {shortcut} again; or click \
+                         Solve on Case Setup (S-03)."
+                    ),
+                    "Dismiss",
+                ))
+            }
         }
     }
 
