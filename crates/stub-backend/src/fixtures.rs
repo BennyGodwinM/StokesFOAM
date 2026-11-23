@@ -18,6 +18,23 @@ pub const CHECKMESH_PASS: &str = include_str!("../fixtures/checkMesh-pass.txt");
 /// lines naming the sets `checkMesh` writes for them.
 pub const CHECKMESH_FAIL_3: &str = include_str!("../fixtures/checkMesh-fail-3.txt");
 
+/// Issue #81: real `checkMesh -allGeometry` output, copied verbatim from a StokesFOAM serial
+/// mesh of the wing box (base 250 mm, `wing` 2/2, snap and layers) on OpenFOAM v2406 in WSL2.
+/// Every named check is OK. The only `***` line is `Concave cells (using face planes)` (237
+/// cells, snappyHexMesh's refinement-transition cells), so it ends with "Failed 1 mesh checks.".
+pub const CHECKMESH_ALLGEOMETRY_SNAPPY_V2406: &str =
+    include_str!("../fixtures/checkMesh-allGeometry-snappy-v2406.txt");
+
+/// Issue #81 review: real `checkMesh -allGeometry` output (v2406, WSL2) of a bad mesh: a
+/// blockMesh hex block sheared 80.5 degrees. Non-orthogonality 80.5, `***Max skewness = 6`,
+/// and the advisory `***Cells with small determinant` (minimum 0); "Failed 2 mesh checks.".
+pub const CHECKMESH_ALLGEOMETRY_SHEARED_V2406: &str =
+    include_str!("../fixtures/checkMesh-allGeometry-sheared-v2406.txt");
+
+/// Issue #81: the same case on OpenFOAM 11 (243 concave cells, "Failed 1 mesh checks.").
+pub const CHECKMESH_ALLGEOMETRY_SNAPPY_OF11: &str =
+    include_str!("../fixtures/checkMesh-allGeometry-snappy-of11.txt");
+
 /// TOR-02-beIdTso / TOR-02-u3UOhXx: a parallel `snappyHexMesh -parallel -overwrite` run as
 /// OpenFOAM v2406 prints it: the banner with its own `nProcs : 4` line, the castellation and
 /// snap phases, and layer addition on the wall patches `wing` and `fuselage` ending in the
