@@ -360,51 +360,130 @@ fn real_issue_81_motorbike_gate_agrees_with_plain_checkmesh_on_both_versions() {
     }
 }
 
+/// Writes a bad case into `dir`: a 4 x 4 x 1 blockMesh hex block sheared 80.5 degrees (x
+/// shifts by 6 per unit of y), with OpenFOAM writing its mesh and sets in `write_format`
+/// (`ascii` or `binary`). checkMesh reads fvSchemes and fvSolution; empty dictionaries are
+/// enough for it.
+fn write_sheared_case(dir: &Path, write_format: &str) {
+    let header = |class: &str, object: &str| {
+        format!(
+            "FoamFile\n{{\n    format      ascii;\n    class       {class};\n    object      {object};\n}}\n"
+        )
+    };
+    std::fs::create_dir_all(dir.join("system")).unwrap();
+    std::fs::write(
+        dir.join("system/fvSchemes"),
+        header("dictionary", "fvSchemes")
+            + "ddtSchemes {}\ngradSchemes {}\ndivSchemes {}\nlaplacianSchemes {}\n\
+               interpolationSchemes {}\nsnGradSchemes {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("system/fvSolution"),
+        header("dictionary", "fvSolution"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("system/controlDict"),
+        header("dictionary", "controlDict")
+            + &format!(
+                "application blockMesh;\nstartFrom startTime;\nstartTime 0;\nstopAt endTime;\n\
+                 endTime 1;\ndeltaT 1;\nwriteControl timeStep;\nwriteInterval 1;\n\
+                 writeFormat {write_format};\nwriteCompression off;\n"
+            ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("system/blockMeshDict"),
+        header("dictionary", "blockMeshDict")
+            + "convertToMeters 1;\nvertices\n(\n    (0 0 0) (1 0 0) (7 1 0) (6 1 0)\n    \
+               (0 0 1) (1 0 1) (7 1 1) (6 1 1)\n);\nblocks\n(\n    hex (0 1 2 3 4 5 6 7) \
+               (4 4 1) simpleGrading (1 1 1)\n);\nboundary\n(\n    walls\n    {\n        \
+               type wall;\n        faces\n        (\n            (0 4 7 3) (1 2 6 5) \
+               (0 1 5 4) (3 7 6 2) (0 3 2 1) (4 5 6 7)\n        );\n    }\n);\n",
+    )
+    .unwrap();
+}
+
+/// Issue #112: a case OpenFOAM wrote in binary format highlights the same failed cells as the
+/// same case written in ascii, on real v2406 and OpenFOAM 11. The sheared block is meshed and
+/// checked by the real `blockMesh` and `checkMesh -allGeometry` in both formats; the
+/// binary files are confirmed to really be binary; StokesFOAM's reader then loads the mesh and
+/// each failed check's set, and the topology and the highlighted cells equal the ascii case's.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_issue_112_binary_case_highlights_the_same_cells_as_ascii_on_both_versions() {
+    use meshing::poly_topology::{failed_cells_for_check, PolyTopology};
+    for (version, installation, _) in installations() {
+        let mut loaded = Vec::new();
+        for format in ["ascii", "binary"] {
+            let dir = scratch(version, &format!("sheared-{format}"));
+            write_sheared_case(&dir, format);
+            let case = wsl_path(&dir);
+            let mut bridge = Wsl2Bridge::for_installation(&installation);
+            let (code, log) = run(&mut bridge, "blockMesh", &["-case", &case]);
+            assert_eq!(code, 0, "{version} {format}: blockMesh:\n{log}");
+            let (_, log) = run(&mut bridge, "checkMesh", &["-allGeometry", "-case", &case]);
+            std::fs::write(dir.join("log.checkMesh"), &log).unwrap();
+            let checks = parse_checkmesh_output(&log).unwrap_or_else(|e| panic!("{e}\n{log}"));
+            // The files are the format asked for (a vacuous test would compare ascii twice).
+            let owner = std::fs::read(dir.join("constant/polyMesh/owner")).unwrap();
+            let owner_head = String::from_utf8_lossy(&owner[..owner.len().min(1200)]).into_owned();
+            assert!(
+                owner_head.contains(&format!("format      {format};")),
+                "{version}: the owner file is not {format}"
+            );
+            let topology = PolyTopology::load(&dir)
+                .unwrap_or_else(|e| panic!("{version} {format}: loading the mesh: {e}"));
+            assert_eq!(topology.n_cells(), 16, "{version} {format}");
+            let mut failed = Vec::new();
+            for name in ["Non-orthogonality", "Skewness"] {
+                let check = checks.iter().find(|c| c.name == name).expect("a row");
+                assert!(!check.passed, "{version} {format}: {name} should fail");
+                let cells = failed_cells_for_check(&dir, &topology, check)
+                    .unwrap_or_else(|e| panic!("{version} {format}: {name} cells: {e}"));
+                assert!(
+                    !cells.is_empty(),
+                    "{version} {format}: {name} has failed cells"
+                );
+                failed.push((name, cells));
+            }
+            loaded.push((format, topology, failed));
+        }
+        let (ascii, binary) = (&loaded[0], &loaded[1]);
+        assert_eq!(ascii.1.faces, binary.1.faces, "{version}: faces");
+        assert_eq!(ascii.1.owner, binary.1.owner, "{version}: owner");
+        assert_eq!(
+            ascii.1.neighbour, binary.1.neighbour,
+            "{version}: neighbour"
+        );
+        for (a, b) in ascii.1.points.iter().zip(&binary.1.points) {
+            for i in 0..3 {
+                // The ascii case writes 6 significant digits; the binary one the full double.
+                assert!(
+                    (a[i] - b[i]).abs() < 1e-5,
+                    "{version}: point {a:?} vs {b:?}"
+                );
+            }
+        }
+        assert_eq!(ascii.2, binary.2, "{version}: highlighted cells");
+        println!(
+            "{version}: binary and ascii agree: {} faces; highlighted {:?}",
+            ascii.1.faces.len(),
+            binary.2
+        );
+    }
+}
+
 /// A bad mesh still fails: a blockMesh hex block sheared 80 degrees (non-orthogonality about
 /// 80 degrees between its cells, above the 70-degree limit), checked by real `checkMesh
 /// -allGeometry` and read by StokesFOAM's parser, fails the Non-orthogonality row.
 #[test]
 #[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
 fn real_issue_81_a_bad_mesh_still_fails_the_gate_on_both_versions() {
-    let header = |class: &str, object: &str| {
-        format!(
-            "FoamFile\n{{\n    format      ascii;\n    class       {class};\n    object      {object};\n}}\n"
-        )
-    };
     for (version, installation, _) in installations() {
         let dir = scratch(version, "gate-bad");
-        std::fs::create_dir_all(dir.join("system")).unwrap();
-        // checkMesh reads fvSchemes and fvSolution; empty dictionaries are enough for it.
-        std::fs::write(
-            dir.join("system/fvSchemes"),
-            header("dictionary", "fvSchemes")
-                + "ddtSchemes {}\ngradSchemes {}\ndivSchemes {}\nlaplacianSchemes {}\n\
-                   interpolationSchemes {}\nsnGradSchemes {}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("system/fvSolution"),
-            header("dictionary", "fvSolution"),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("system/controlDict"),
-            header("dictionary", "controlDict")
-                + "application blockMesh;\nstartFrom startTime;\nstartTime 0;\nstopAt endTime;\n\
-                   endTime 1;\ndeltaT 1;\nwriteControl timeStep;\nwriteInterval 1;\n",
-        )
-        .unwrap();
-        // x shifts by 6 per unit of y: an 80.5-degree shear.
-        std::fs::write(
-            dir.join("system/blockMeshDict"),
-            header("dictionary", "blockMeshDict")
-                + "convertToMeters 1;\nvertices\n(\n    (0 0 0) (1 0 0) (7 1 0) (6 1 0)\n    \
-                   (0 0 1) (1 0 1) (7 1 1) (6 1 1)\n);\nblocks\n(\n    hex (0 1 2 3 4 5 6 7) \
-                   (4 4 1) simpleGrading (1 1 1)\n);\nboundary\n(\n    walls\n    {\n        \
-                   type wall;\n        faces\n        (\n            (0 4 7 3) (1 2 6 5) \
-                   (0 1 5 4) (3 7 6 2) (0 3 2 1) (4 5 6 7)\n        );\n    }\n);\n",
-        )
-        .unwrap();
+        write_sheared_case(&dir, "ascii");
         let case = wsl_path(&dir);
         let mut bridge = Wsl2Bridge::for_installation(&installation);
         let (code, log) = run(&mut bridge, "blockMesh", &["-case", &case]);
