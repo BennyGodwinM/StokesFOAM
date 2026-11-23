@@ -352,6 +352,58 @@ struct PersistedState {
     /// added there with Browse… (also read by `run-script --headless`).
     #[serde(default)]
     openfoam: OpenFoamChoice,
+    /// Issue #124 (BAS-14, UIX-26, TOR-01-2br2JLj): how the Geometry Workspace's panels are
+    /// docked, resized and tabbed — `egui_dock`'s own state as JSON (a `Value`, so the state
+    /// file can tell a changed layout from an unchanged one) — restored on the next start.
+    #[serde(default)]
+    layout: Option<serde_json::Value>,
+}
+
+/// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
+const DOCK_PANELS: [&str; 4] = ["3D Viewport", "Model Tree", "Properties", "Log"];
+
+/// The dock layout as the state file keeps it.
+fn layout_to_json(layout: &DockState<String>) -> Option<serde_json::Value> {
+    match serde_json::to_value(layout) {
+        Ok(json) => Some(json),
+        Err(e) => {
+            tracing::error!("the dock layout could not be saved: {e}");
+            None
+        }
+    }
+}
+
+/// The layout saved by the last run, or — with none saved, or a saved one that cannot be used
+/// (unreadable, or not holding each panel exactly once: a file from another version, a hand
+/// edit) — the default layout. A saved layout that is refused is said so in the log.
+fn restored_layout(saved: Option<&serde_json::Value>) -> DockState<String> {
+    let Some(saved) = saved else {
+        return default_dock_layout();
+    };
+    match serde_json::from_value::<DockState<String>>(saved.clone()) {
+        Ok(layout) if layout_has_each_panel_once(&layout) => layout,
+        Ok(_) => {
+            tracing::warn!(
+                "the saved dock layout does not hold each panel exactly once; using the default \
+                 layout"
+            );
+            default_dock_layout()
+        }
+        Err(e) => {
+            tracing::warn!(
+                "the saved dock layout could not be read ({e}); using the default layout"
+            );
+            default_dock_layout()
+        }
+    }
+}
+
+fn layout_has_each_panel_once(layout: &DockState<String>) -> bool {
+    let mut tabs: Vec<&str> = layout.iter_all_tabs().map(|(_, t)| t.as_str()).collect();
+    tabs.sort_unstable();
+    let mut wanted = DOCK_PANELS;
+    wanted.sort_unstable();
+    tabs == wanted
 }
 
 /// How installations are found: `wsl.exe` in the app. Unit tests never touch the machine's
@@ -698,7 +750,7 @@ impl StokesFoamApp {
             menu_events,
             menu_event_sender,
             last_title: String::new(),
-            dock_state: default_dock_layout(),
+            dock_state: restored_layout(persisted.layout.as_ref()),
             window: persisted.window,
             hwnd: None,
             pending_restore: None,
@@ -760,6 +812,7 @@ impl StokesFoamApp {
             last_project_dir,
             last_project_name,
             openfoam: self.openfoam.choice.clone(),
+            layout: layout_to_json(&self.dock_state),
         }
     }
 
