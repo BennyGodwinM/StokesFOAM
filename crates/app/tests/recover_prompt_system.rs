@@ -80,7 +80,8 @@ fn leave_state(label: &str, n: usize, unclean: bool) -> PathBuf {
     let project_file = project_dir.join(format!("{PROJECT_NAME}.stokesfoam.json"));
     if unclean {
         project_store::lock::acquire_lock(&project_file).unwrap();
-        assert!(project_store::lock::was_unclean_shutdown(&project_file));
+        assert!(project_store::lock::was_unclean_shutdown(&project_file)
+            .expect("the lock can be examined"));
     }
     app_data
 }
