@@ -215,6 +215,19 @@ struct GeometryContext {
 /// plus the unnamed region when the patches hold fewer faces than the mesh.
 type GeometryProbe = (u64, Vec<(String, usize)>);
 
+/// Issue #100: the part of the panel's change key that stands for the S-01 boxes: their count
+/// and every box's exact centre and half-extents, so moving or resizing a box (same count)
+/// refreshes the bounds shown on the next frame.
+fn boxes_probe(boxes: &[RefinementBox]) -> String {
+    let mut probe = boxes.len().to_string();
+    for b in boxes {
+        for v in b.center.iter().chain(b.half_extents.iter()) {
+            probe.push_str(&format!(",{:08x}", v.to_bits()));
+        }
+    }
+    probe
+}
+
 fn geometry_probe(mesh_revision: u64, patches: &PatchSet) -> GeometryProbe {
     (
         mesh_revision,
@@ -373,7 +386,7 @@ impl ResolutionPanel {
             regions.clone(),
             domain.upstream_chords.to_bits(),
             domain.downstream_chords.to_bits(),
-            format!("{}|{}|{}", self.base, self.base_derived, boxes.len()),
+            format!("{}|{}|{}", self.base, self.base_derived, boxes_probe(boxes)),
         );
         if self.context.as_ref().is_some_and(|c| c.key == key) {
             return;
@@ -428,7 +441,7 @@ impl ResolutionPanel {
         // The key is taken after the base text may have been filled in, so the next frame does
         // not re-run this for the same values.
         let key = (key.0, key.1, key.2, key.3, key.4, {
-            format!("{}|{}|{}", self.base, self.base_derived, boxes.len())
+            format!("{}|{}|{}", self.base, self.base_derived, boxes_probe(boxes))
         });
         self.context = Some(GeometryContext {
             key,
@@ -1233,6 +1246,41 @@ pub(crate) mod tests {
         assert_eq!(panel.rows[0].max, "4");
         assert!(!panel.rows[0].derived);
         assert!(panel.base_derived);
+    }
+
+    /// Issue #100 (TOR-02-5mrbAla): moving or resizing an S-01 box, with the box count and
+    /// the geometry unchanged, refreshes the bounds the panel shows on the next per-frame
+    /// sync. Before, the change probe held only the box count, so the old bounds stayed.
+    #[test]
+    fn test_issue_100_moved_or_resized_box_refreshes_its_bounds() {
+        let (mesh, patches, domain) = wing_box();
+        let mut panel = ResolutionPanel::default();
+        let mut boxes = [RefinementBox {
+            center: [500.0, 50.0, 100.0],
+            half_extents: [1000.0, 500.0, 500.0],
+        }];
+        panel.sync_cached(&mesh, 7, &domain, &patches, &boxes);
+        let shown = |panel: &ResolutionPanel| panel.context.as_ref().unwrap().boxes.clone();
+        assert_eq!(
+            shown(&panel),
+            vec![([-500.0, -450.0, -400.0], [1500.0, 550.0, 600.0])]
+        );
+
+        boxes[0].center[0] += 250.0;
+        panel.sync_cached(&mesh, 7, &domain, &patches, &boxes);
+        assert_eq!(
+            shown(&panel),
+            vec![([-250.0, -450.0, -400.0], [1750.0, 550.0, 600.0])],
+            "moved"
+        );
+
+        boxes[0].half_extents[2] = 100.0;
+        panel.sync_cached(&mesh, 7, &domain, &patches, &boxes);
+        assert_eq!(
+            shown(&panel),
+            vec![([-250.0, -450.0, 0.0], [1750.0, 550.0, 200.0])],
+            "resized"
+        );
     }
 
     /// TOR-02-5mrbAla: an S-01 box gets a level field showing the default until edited.
