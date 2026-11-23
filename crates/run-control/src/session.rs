@@ -287,6 +287,21 @@ fn restore_stop_at_line(case_dir: &Path, original: Option<String>) -> Result<(),
     std::fs::write(&path, out).map_err(|e| format!("system/controlDict could not be written ({e})"))
 }
 
+/// TOR-04-RGQuJRC / issue #84: the arguments of a parallel run's `reconstructPar` —
+/// `-latestTime -newTimes -case <case>`. `-latestTime` reconstructs the final time directory
+/// only: the app's cases write every iteration, and reconstructing them all took 10+ minutes on
+/// the real solvers. `-newTimes` skips a time already at the case root, so reconstructing an
+/// unchanged case again does no work. Both versions (v2406 and OpenFOAM 11) take both options,
+/// and exit 0 when there is nothing new (measured on the real solvers).
+pub fn reconstruct_args(case_dir_arg: String) -> Vec<String> {
+    vec![
+        "-latestTime".to_string(),
+        "-newTimes".to_string(),
+        "-case".to_string(),
+        case_dir_arg,
+    ]
+}
+
 impl RunSession {
     /// TOR-04-g5MAzhl: a backend whose `start` fails (e.g. `BackendError::Unreachable`) never
     /// produces a `RunSession` — the caller surfaces the error directly, the same shape REIorbV
@@ -478,7 +493,7 @@ impl RunSession {
             match self.backend.start(
                 &self.distribution,
                 "reconstructPar",
-                &["-case".to_string(), case_dir_arg],
+                &reconstruct_args(case_dir_arg),
             ) {
                 Ok(()) => {
                     self.stage = Stage::Reconstructing;
@@ -567,8 +582,8 @@ impl RunSession {
             Some(Ok(0)) => {
                 let case_dir_arg = self.case_dir_arg.clone();
                 self.log_text.push_str(&format!(
-                    "Running simpleFoam in parallel on {} processes\n",
-                    self.num_cores
+                    "Running {} in parallel on {} processes\n",
+                    self.solver.program, self.num_cores
                 ));
                 let mut args = vec![
                     "-np".to_string(),
@@ -651,7 +666,7 @@ impl RunSession {
                     let start_result = self.backend.start(
                         &self.distribution,
                         "reconstructPar",
-                        &["-case".to_string(), case_dir_arg],
+                        &reconstruct_args(case_dir_arg),
                     );
                     match start_result {
                         Ok(()) => {
@@ -712,6 +727,21 @@ impl RunSession {
             )
         })?;
         ensure_resumable(&self.case_dir)
+    }
+
+    /// Issue #84 / UX Baseline "Progress feedback": what a running parallel run is doing while
+    /// it is not iterating the solver — `Some` while it decomposes the case or reconstructs the
+    /// final time, so S-04 can show that stage (with Stop still available) instead of a bare
+    /// "Running".
+    pub fn stage_text(&self) -> Option<&'static str> {
+        if self.status != RunStatus::Running {
+            return None;
+        }
+        match self.stage {
+            Stage::Decomposing => Some("Decomposing the case"),
+            Stage::Reconstructing => Some("Reconstructing the final time"),
+            Stage::Solving | Stage::FinalWrite { .. } => None,
+        }
     }
 
     /// The case directory this run solves.
@@ -1110,6 +1140,43 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #84 / TOR-04-RGQuJRC: the post-solve reconstruct asks for the final time only, and
+    /// only if it is not already at the case root (`reconstructPar -latestTime -newTimes`); the
+    /// run names its decompose and reconstruct stages while they run; the parallel log line
+    /// names the version's own solver.
+    #[test]
+    fn test_issue_84_reconstructs_only_the_new_final_time_and_names_each_stage() {
+        let dir = unique_dir("issue-84");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(2, "1000");
+        let obs = backend.observations();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 2).unwrap();
+        assert_eq!(session.stage_text(), Some("Decomposing the case"));
+        assert_eq!(session.poll(), RunEvent::Progress);
+        assert_eq!(session.stage_text(), None, "iterating the solver");
+        assert_eq!(session.poll(), RunEvent::Progress);
+        assert_eq!(session.stage_text(), Some("Reconstructing the final time"));
+        assert_eq!(session.poll(), RunEvent::FinishedNotConverged);
+        assert_eq!(session.stage_text(), None);
+        let programs = started(&obs);
+        assert_eq!(programs[2].0, "reconstructPar");
+        assert_eq!(
+            programs[2].1,
+            [
+                "-latestTime",
+                "-newTimes",
+                "-case",
+                programs[0].1[1].as_str()
+            ]
+        );
+        assert!(session
+            .log_text()
+            .contains("Running foamRun in parallel on 2 processes"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TOR-04-PAzJ5Rl: a forceCoeffs output file written to the case directory is tailed into
     /// live Cl/Cd/Cm samples, and the last sample matches the file's last row once the run ends.
     #[test]
@@ -1288,6 +1355,11 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             .map(|o| o.program.clone())
             .collect();
         assert_eq!(programs, ["decomposePar", "simpleFoam", "reconstructPar"]);
+        // Issue #84: the final write is reconstructed alone, not every written time.
+        assert_eq!(
+            observations.lock().unwrap()[2].args[..2],
+            ["-latestTime", "-newTimes"]
+        );
         assert_eq!(session.converged_criterion_name.as_deref(), Some("Cd"));
 
         let _ = std::fs::remove_dir_all(&dir);

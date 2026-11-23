@@ -265,3 +265,209 @@ fn test_tor_04_vlvhbd1_real_app_stops_the_solver_on_its_own_criterion_on_both_ve
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Runs `program args` to completion through the bridge; returns its exit code and output.
+fn run_program(
+    installation: &OpenFoamInstallation,
+    program: &str,
+    args: &[String],
+) -> (i32, String) {
+    let mut bridge = Wsl2Bridge::for_installation(installation);
+    bridge
+        .start(&installation.distribution, program, args)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3600);
+    let mut log = String::new();
+    loop {
+        for line in bridge.poll_output() {
+            log.push_str(&line);
+            log.push('\n');
+        }
+        if let Some(code) = bridge.try_wait() {
+            std::thread::sleep(Duration::from_millis(200));
+            for line in bridge.poll_output() {
+                log.push_str(&line);
+                log.push('\n');
+            }
+            return (code.unwrap(), log);
+        }
+        assert!(Instant::now() < deadline, "{program} timed out");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The time directories directly under `dir`, sorted by value.
+fn time_dirs(dir: &std::path::Path) -> Vec<String> {
+    let mut times: Vec<(f64, String)> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            Some((name.parse::<f64>().ok()?, name))
+        })
+        .collect();
+    times.sort_by(|a, b| a.0.total_cmp(&b.0));
+    times.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Copies a folder recursively (files only).
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Issue #84 / TOR-04-RGQuJRC on OpenFOAM v2406 and OpenFOAM 11 — each version's steady
+/// pitzDaily on 2 cores, writing every iteration (`writeInterval 1`, as the app's own cases do)
+/// to iteration 150:
+/// - the run's reconstruct stage rebuilds only the final time: the case root then holds `0` and
+///   `150` and nothing in between, and the stage is named while it runs;
+/// - reconstructing the unchanged case again (the run's own `reconstruct_args`) exits 0 and
+///   reconstructs no time;
+/// - the reconstructed `150` fields are byte-identical to the ones a plain `reconstructPar` (the
+///   old every-time reconstruct, timed here for comparison) writes for a copy of the case.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_84_real_reconstruct_rebuilds_only_the_new_final_time_on_both_versions() {
+    let mut report = String::new();
+    for (installation, tutorial) in [
+        (
+            OpenFoamInstallation::new(
+                "Ubuntu",
+                "/usr/lib/openfoam/openfoam2406",
+                OpenFoamVersion::V2406,
+            ),
+            "/usr/lib/openfoam/openfoam2406/tutorials/incompressible/simpleFoam/pitzDaily",
+        ),
+        (
+            OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11),
+            "/opt/openfoam11/tutorials/incompressibleFluid/pitzDailySteady",
+        ),
+    ] {
+        let label = installation.version.label();
+        let dir = case_dir(&format!("reconstruct-{label}"));
+        prepare(&installation, tutorial, &dir);
+        let case = dir.join("case");
+        remove_residual_control(&case);
+        let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+        let control = run_control::sweep::set_top_level_entry(&control, "endTime", "150")
+            .and_then(|c| run_control::sweep::set_top_level_entry(&c, "writeInterval", "1"))
+            .expect("endTime and writeInterval set");
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+
+        let mut session = RunSession::start(
+            &installation,
+            &case,
+            Box::new(Wsl2Bridge::for_installation(&installation)),
+            2,
+        )
+        .expect("the parallel run starts");
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        let mut reconstruct_started = None;
+        while session.status == RunStatus::Running {
+            if let RunEvent::Failed(f) = session.poll() {
+                panic!("{label}: {f}\n{}", session.log_text());
+            }
+            if reconstruct_started.is_none()
+                && session.stage_text() == Some("Reconstructing the final time")
+            {
+                reconstruct_started = Some(Instant::now());
+            }
+            assert!(Instant::now() < deadline, "{label}: run timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let reconstruct_secs = reconstruct_started
+            .expect("the reconstruct stage was named while it ran")
+            .elapsed()
+            .as_secs_f64();
+        assert_eq!(session.status, RunStatus::Finished, "{label}");
+        assert_eq!(
+            session.samples().last().map(|s| s.iteration),
+            Some(150),
+            "{label}"
+        );
+        let processor_times = time_dirs(&case.join("processor0"));
+        assert_eq!(
+            processor_times.len(),
+            151,
+            "{label}: every iteration written"
+        );
+        assert_eq!(
+            time_dirs(&case),
+            ["0", "150"],
+            "{label}: only the final time is reconstructed"
+        );
+
+        // Reconstructing the unchanged case again does no work.
+        let case_arg = wsl2_bridge::windows_to_wsl_path(&case).unwrap();
+        let before = std::fs::metadata(case.join("150/U"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let started = Instant::now();
+        let (code, again) = run_program(
+            &installation,
+            "reconstructPar",
+            &run_control::session::reconstruct_args(case_arg.clone()),
+        );
+        let again_secs = started.elapsed().as_secs_f64();
+        assert_eq!(code, 0, "{label}: second reconstruct\n{again}");
+        assert!(
+            !again.lines().any(|l| l.starts_with("Time = ")),
+            "{label}: the second reconstruct reconstructed a time\n{again}"
+        );
+        let after = std::fs::metadata(case.join("150/U"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before, after, "{label}: 150/U untouched");
+
+        // The fields are those a plain (every-time) reconstructPar writes.
+        let full = dir.join("full");
+        copy_dir(&case, &full);
+        std::fs::remove_dir_all(full.join("150")).unwrap();
+        let full_arg = wsl2_bridge::windows_to_wsl_path(&full).unwrap();
+        let started = Instant::now();
+        let (code, full_log) = run_program(
+            &installation,
+            "reconstructPar",
+            &["-case".to_string(), full_arg],
+        );
+        let full_secs = started.elapsed().as_secs_f64();
+        assert_eq!(code, 0, "{label}: plain reconstructPar\n{full_log}");
+        assert_eq!(time_dirs(&full).len(), 151, "{label}: every time rebuilt");
+        let mut fields: Vec<String> = std::fs::read_dir(case.join("150"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        fields.sort();
+        for field in ["U", "p", "k", "nut"] {
+            assert!(fields.iter().any(|f| f == field), "{label}: {fields:?}");
+        }
+        for field in &fields {
+            assert_eq!(
+                std::fs::read(case.join("150").join(field)).unwrap(),
+                std::fs::read(full.join("150").join(field)).unwrap(),
+                "{label}: 150/{field} differs from a plain reconstructPar"
+            );
+        }
+        let line = format!(
+            "{label}: 151 written times; reconstruct stage {reconstruct_secs:.1} s for time 150 \
+             only; second reconstruct {again_secs:.1} s, no time; plain reconstructPar of all \
+             times {full_secs:.1} s; fields {fields:?} byte-identical\n"
+        );
+        eprint!("{line}");
+        report.push_str(&line);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    eprintln!("{report}");
+}
