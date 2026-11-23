@@ -96,6 +96,9 @@ pub struct MeshWorkspace {
     /// TOR-02-Yo3vqyT: which Mesh Check row is selected, if any — drives the viewport's
     /// highlighted cells.
     pub highlighted_check: Option<usize>,
+    /// Issue #83 review: the S-01 field a refused Mesh named, for gui.rs to switch to S-01 and
+    /// focus it (taken once), or `None`.
+    pub s01_focus: Option<crate::screens::geometry_workspace::S01Field>,
     /// TOR-02-Yo3vqyT: the viewport geometry for exactly the selected check's failed cells.
     pub highlight: Option<CellHighlight>,
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
@@ -192,6 +195,7 @@ impl Default for MeshWorkspace {
             current_stage: Arc::new(Mutex::new(None)),
             last_outcome: None,
             highlighted_check: None,
+            s01_focus: None,
             highlight: None,
             highlight_problem: None,
             topology: None,
@@ -258,6 +262,18 @@ impl MeshWorkspace {
         project: Option<(&std::path::Path, &str)>,
         make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
     ) -> bool {
+        // Issue #83 review: an invalid S-01 domain or refinement-box value is named first, with
+        // the field's own message (an invalid chord would otherwise read as "material point
+        // outside the domain", and an invalid box as an unwritable folder). `s01_focus` tells
+        // gui.rs which S-01 field to focus.
+        if let Some((field, problem)) =
+            crate::screens::geometry_workspace::first_invalid_s01_field(domain, refinement_boxes)
+        {
+            self.error = Some(Self::s01_field_banner(&problem));
+            self.state = ScreenState::Error;
+            self.s01_focus = Some(field);
+            return false;
+        }
         if let Some(banner) = Self::check_material_point(mesh, domain, self.material_point) {
             self.error = Some(banner);
             self.state = ScreenState::Error;
@@ -626,6 +642,18 @@ impl MeshWorkspace {
 
     /// TOR-02-LHT4CV6: the exact banner to show (and block meshing with) when the material
     /// point is placed wrong — checked before any case is written or mesher process started.
+    /// Issue #83 review: the banner for an invalid S-01 domain or refinement-box value. The
+    /// problem carries the field's own message; the next action points to S-01, where the
+    /// field is focused.
+    pub fn s01_field_banner(field_problem: &str) -> ErrorBanner {
+        ErrorBanner::new(
+            format!("Cannot mesh: {field_problem}"),
+            "Correct it under Domain & Refinement on the Geometry Workspace (S-01); the field is \
+             selected there. Then click Mesh.",
+            "OK",
+        )
+    }
+
     pub fn check_material_point(
         mesh: &TriangleMesh,
         domain: &DomainBox,

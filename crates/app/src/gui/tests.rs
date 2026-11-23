@@ -6970,6 +6970,123 @@ fn test_s04_shows_a_notice_when_residuals_cannot_be_read() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Issue #83 (TOR-01-uyJdbzz): on S-01, "Add Refinement Box" adds a box around the body with
+/// room for fluid: the screen states how it is sized, shows its bounds (the unit cube plus 0.5
+/// upstream and on each side and 1.5 downstream, in the project's unit), and offers labelled
+/// centre and half-size fields for each axis. Editing the box's centre moves the bounds shown.
+#[test]
+fn test_issue_83_s01_refinement_box_is_shown_with_its_bounds_and_editable() {
+    let dir = unique_dir("issue-83-box");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Add Refinement Box"]);
+    assert!(painted(
+        &output,
+        &crate::screens::geometry_workspace::GeometryWorkspace::refinement_box_sizing_note()
+    ));
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    let bounds = "From (-0.5, -0.5, -0.5) to (2.5, 1.5, 1.5) m";
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[
+            "Refinement box 1",
+            bounds,
+            "Box 1 centre X",
+            "Box 1 centre Y",
+            "Box 1 centre Z",
+            "Box 1 half-size X",
+            "Box 1 half-size Y",
+            "Box 1 half-size Z",
+        ],
+    );
+    assert!(painted(&output, bounds));
+    app.geometry.refinement_boxes[0].center[0] += 1.0;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &["From (0.5, -0.5, -0.5) to (3.5, 1.5, 1.5) m"],
+    );
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #83 review (Forms, no silent fallback): on S-01 a box half-size of 0, a negative
+/// value, infinity, or NaN is not clamped. The field keeps the value and the problem and fix
+/// are shown next to it. A box moved partly out of the domain shows a warning by its centre
+/// fields. A domain chord value that is not greater than 0 shows its problem next to its
+/// field, and "Add Refinement Box" then adds no box and says why.
+#[test]
+fn test_issue_83_s01_invalid_box_and_domain_values_are_named_not_clamped() {
+    use crate::screens::geometry_workspace::GeometryWorkspace;
+    let dir = unique_dir("issue-83-invalid");
+    let mut app = test_app();
+    project_in(&mut app, &dir, "Box", crate::project::Units::Meters);
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.domain = geometry::domain::DomainBox {
+        upstream_chords: 10.0,
+        downstream_chords: 20.0,
+    };
+    app.geometry.add_refinement_box();
+    let good = app.geometry.refinement_boxes[0];
+    app.active_tab = 0;
+    WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+    let ctx = egui::Context::default();
+    frames_until_visible(&ctx, &mut app, &["Box 1 half-size X"]);
+
+    let problem = "Box 1 half-size X must be a number greater than 0. Enter a positive size.";
+    for bad in [0.0f32, -2.0, f32::INFINITY, f32::NAN] {
+        app.geometry.refinement_boxes[0] = good;
+        app.geometry.refinement_boxes[0].half_extents[0] = bad;
+        frames_until_visible(&ctx, &mut app, &[problem]);
+        // Never clamped into a valid size. (egui's DragValue itself turns NaN into infinity,
+        // which is just as invalid and still shows the problem.)
+        let kept = app.geometry.refinement_boxes[0].half_extents[0];
+        assert!(
+            kept.to_bits() == bad.to_bits() || (bad.is_nan() && kept.is_infinite()),
+            "{bad} was changed to {kept}"
+        );
+        assert!(
+            app.geometry.refinement_boxes[0]
+                .half_size_problem(1, 0)
+                .is_some(),
+            "{bad} -> {kept} must stay a named problem"
+        );
+    }
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.refinement_boxes[0].center[0] = -1.0e6;
+    frames_until_visible(
+        &ctx,
+        &mut app,
+        &[GeometryWorkspace::box_leaves_domain_warning(1).as_str()],
+    );
+
+    app.geometry.refinement_boxes[0] = good;
+    app.geometry.domain.upstream_chords = -1.0;
+    let upstream = "Upstream (chords) must be a number of 0 or more. Enter 0 or a positive number \
+                    of chords.";
+    let output = frames_until_visible(&ctx, &mut app, &[upstream]);
+    press_and_release(&ctx, &mut app, &output, "Add Refinement Box");
+    frames_until_visible(&ctx, &mut app, &[&format!("No box was added. {upstream}")]);
+    assert_eq!(app.geometry.refinement_boxes.len(), 1, "no box was added");
+
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Presses Ctrl+Z (`shift`: Ctrl+Shift+Z) as one real keyboard frame.
 fn press_undo_keys(ctx: &egui::Context, app: &mut StokesFoamApp, shift: bool) {
     let modifiers = if shift {
@@ -8242,4 +8359,72 @@ fn press_and_release_at(ctx: &egui::Context, app: &mut StokesFoamApp, pos: egui:
     frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
     frame(ctx, app, vec![pointer(pos, true)]);
     frame(ctx, app, vec![pointer(pos, false)]);
+}
+
+/// Issue #83 review: Mesh on S-02 with an invalid S-01 refinement-box half-size or domain
+/// chord value is refused with the field's own message (not "the case files could not be
+/// written", and not "material point outside the domain"), starts no process, writes no case,
+/// switches to the Geometry Workspace, and moves focus to the first invalid field there.
+#[test]
+fn test_issue_83_mesh_refused_for_invalid_s01_box_or_chord_names_the_field_and_focuses_it() {
+    for (label, invalid_box) in [("box", true), ("chord", false)] {
+        let (dir, case_dir, mut app, ctx, observations) = s02_app(&format!("issue-83-{label}"), 1);
+        app.geometry.domain = geometry::domain::DomainBox {
+            upstream_chords: 10.0,
+            downstream_chords: 20.0,
+        };
+        app.geometry.add_refinement_box();
+        // The chord case also puts the material point outside the (inverted) domain: the
+        // chord problem must still be the one named.
+        let expected = if invalid_box {
+            app.geometry.refinement_boxes[0].half_extents[1] = 0.0;
+            "Box 1 half-size Y must be a number greater than 0. Enter a positive size."
+        } else {
+            app.geometry.domain.downstream_chords = -1.0;
+            app.geometry.material_point = [1.0e6, 0.5, 0.5];
+            "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of \
+             chords."
+        };
+        app.start_mesh_run();
+        assert_eq!(app.mesh.state, MeshState::Error, "{label}");
+        let banner = app.mesh.error.as_ref().expect("a banner").display_text();
+        assert!(
+            banner.starts_with(&format!("Cannot mesh: {expected}")),
+            "{label}: {banner}"
+        );
+        assert!(
+            banner.contains("Geometry Workspace (S-01)"),
+            "{label}: {banner}"
+        );
+        assert!(!banner.contains("written"), "{label}: {banner}");
+        assert!(
+            observations.lock().unwrap().is_empty(),
+            "{label}: no process started"
+        );
+        assert!(
+            !case_dir.join("system/snappyHexMeshDict").exists(),
+            "{label}: no case written"
+        );
+        // Focus moves to the first invalid S-01 field: the Geometry tab, and the field.
+        assert_eq!(app.active_tab, 0, "{label}");
+        let want = if invalid_box {
+            crate::screens::geometry_workspace::S01Field::BoxHalfSize { index: 0, axis: 1 }
+        } else {
+            crate::screens::geometry_workspace::S01Field::Downstream
+        };
+        assert_eq!(app.geometry.focus_request, Some(want), "{label}");
+        WINDOW_SIZE.with(|s| s.set(TALL_WINDOW));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.geometry.focus_request, None,
+            "{label}: focus was applied"
+        );
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(
+            painted(&output, expected),
+            "{label}: shown next to the field"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
