@@ -1570,8 +1570,8 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
         immediate.load(Ordering::SeqCst),
         "the failure woke the UI from the writer thread"
     );
-    assert!(app.project_banner.is_none(), "not shown until a frame runs");
-
+    // Issue #149: the failure was the change history's (the folder is gone), which holds the
+    // project save and says so at once; the woken frame keeps showing it.
     frame(&ctx, &mut app, vec![]);
     assert!(
         app.project_banner.is_some(),
@@ -10241,7 +10241,16 @@ fn test_issue_149_new_project_dialog_refuses_a_name_with_leftover_files() {
         .into_iter()
         .find(|t| t.contains("files left by an earlier project named 'Zed Study'"))
         .unwrap_or_else(|| panic!("{:?}", text_list(&output)));
-    assert!(painted_error.contains("change history"), "{painted_error}");
+    let history_file = change_history::history_path(&dir, name);
+    let file_name = history_file
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        painted_error.contains(&file_name),
+        "the file is named: {painted_error}"
+    );
     assert!(
         !painted_error.contains(&*dir.to_string_lossy()),
         "{painted_error}"
@@ -10249,6 +10258,68 @@ fn test_issue_149_new_project_dialog_refuses_a_name_with_leftover_files() {
     assert!(app.geometry.new_project_dialog_open);
     assert!(app.geometry.project.is_none());
     assert!(!project_file_path(&dir, name).exists());
+
+    // "Clear leftovers…" asks first, listing the file; Cancel is the default and Escape cancels
+    // the confirmation only, not the dialog behind it.
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    let confirm = frames_until_visible(&ctx, &mut app, &["Clear leftover files?", "Cancel"]);
+    assert!(
+        text_list(&confirm).iter().any(|t| t.trim() == file_name),
+        "the dialog lists the file: {:?}",
+        text_list(&confirm)
+    );
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        !app.geometry.clear_leftovers_confirm_open,
+        "Enter chose Cancel"
+    );
+    assert!(history_file.exists(), "nothing was deleted");
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    frames_until_visible(&ctx, &mut app, &["Clear leftover files?"]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.geometry.clear_leftovers_confirm_open);
+    assert!(
+        app.geometry.new_project_dialog_open,
+        "Escape closed the confirmation, not the dialog"
+    );
+    assert!(history_file.exists());
+
+    // Confirming deletes it; the same name then creates the project.
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    let confirm = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Clear leftover files?", "Clear leftovers"],
+    );
+    click(&ctx, &mut app, &confirm, "Clear leftovers");
+    assert!(!history_file.exists(), "the leftover was cleared");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.contains("Cleared 1 leftover file")),
+        "{:?}",
+        text_list(&output)
+    );
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        project_file_path(&dir, name).is_file(),
+        "the project was created"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10411,10 +10482,11 @@ fn test_issue_149_a_failed_history_write_holds_the_project_save() {
             .contains("The change history could not be saved")
             && banner
                 .problem
-                .contains("so the project is not saved either"),
+                .contains("so the project file is not being updated"),
         "{}",
         banner.problem
     );
+    assert_eq!(banner.action_label, "Save project anyway");
 
     // 2. The problem goes away and the user edits again: history first, then the project.
     std::fs::remove_dir_all(&log).unwrap();
@@ -11029,4 +11101,492 @@ fn test_issue_73_general_settings_is_a_modal_dialog_that_pairs_with_settings_ope
     );
     assert!(!app.general.open);
     assert_eq!(app.general.saved, GeneralSettings::default());
+}
+
+// ---- Issue #149 (review of the first PR): consistency never costs data -------------------------
+
+/// A project whose change history cannot be written (a folder stands where its file would be) and
+/// that has had one edit (downstream chords 41), so its save is held. Returns the app, its
+/// context, the project's file and the history path.
+fn project_with_unwritable_history(
+    dir: &Path,
+    name: &str,
+) -> (StokesFoamApp, egui::Context, PathBuf, PathBuf) {
+    let file = project_file_path(dir, name);
+    let log = change_history::history_path(dir, name);
+    let mut app = test_app();
+    app.geometry.project_dir = dir.to_path_buf();
+    open_test_project(&mut app, dir, name);
+    app.writer.flush();
+    let _ = std::fs::remove_file(&log);
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 41.0);
+    app.writer.flush();
+    (app, egui::Context::default(), file, log)
+}
+
+fn saved_chords_of(file: &Path) -> f64 {
+    let (state, _) = project_store::autosave::load_stamped::<ProjectState>(file).unwrap();
+    state.geometry.domain.downstream_chords
+}
+
+/// Issue #149 review (HIGH) — Given the change history cannot be written and the project save is
+/// held, Then recovery copies keep being written (a crash during the hold loses nothing); the
+/// banner stays and offers "Save project anyway"; clicking it saves the project at once, writes a
+/// marker naming what the history is missing, and once the history can be written again it catches
+/// up and the marker goes.
+#[test]
+fn test_issue_149_save_project_anyway_during_a_history_hold() {
+    let dir = unique_dir("hold-save-anyway");
+    let name = "Hold Study";
+    let (mut app, ctx, file, log) = project_with_unwritable_history(&dir, name);
+    assert_eq!(saved_chords_of(&file), 20.0, "the project save is held");
+    assert!(app.history_hold);
+
+    // Recovery copies keep being written during the hold.
+    app.maybe_autosave_at(Instant::now() + Duration::from_secs(120));
+    app.writer.flush();
+    let segment =
+        project_store::autosave::segment_path(&dir, name, project_store::autosave::Generation::A);
+    assert!(segment.is_file(), "an autosave segment was written");
+    let (recovered, _) = project_store::autosave::load_stamped::<ProjectState>(&segment).unwrap();
+    assert_eq!(recovered.geometry.domain.downstream_chords, 41.0);
+
+    // The banner stays across frames and offers the action; click it.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let shown = frames_until_visible(&ctx, &mut app, &["Save project anyway"]);
+    click(&ctx, &mut app, &shown, "Save project anyway");
+    app.writer.flush();
+    assert_eq!(saved_chords_of(&file), 41.0, "the project was saved");
+    let marker = change_history::read_behind_marker(&dir, name)
+        .unwrap()
+        .expect("a marker names the missing history");
+    assert_eq!(marker.len(), 1);
+    assert_eq!(
+        marker[0].field.as_deref(),
+        Some("Domain downstream (chords)")
+    );
+    assert!(!app.history_hold && app.history_behind);
+    let banner = app.project_banner.clone().expect("the saved-ahead notice");
+    assert!(
+        banner
+            .problem
+            .contains("The project was saved, but 1 edit is not in its change history"),
+        "{}",
+        banner.problem
+    );
+
+    // The history can be written again: the next edit catches it up, and the marker goes.
+    std::fs::remove_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 42.0);
+    app.writer.flush();
+    assert!(
+        !change_history::behind_marker_path(&dir, name).exists(),
+        "the marker is removed once the history has caught up"
+    );
+    assert!(!app.history_behind);
+    assert_eq!(saved_chords_of(&file), 42.0);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("\"42\""), "one merged entry, 20 → 42: {text}");
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review (HIGH) — Given the change history still cannot be written when the app
+/// exits, Then the project is saved anyway (nothing is lost), a marker names the missing edits,
+/// and the next open adds them to the history and says so — or, if the history still cannot be
+/// written then, keeps the marker and says that.
+#[test]
+fn test_issue_149_exit_with_a_failing_history_saves_the_project_and_marks_it() {
+    let dir = unique_dir("hold-exit");
+    let name = "Exit Study";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    assert_eq!(saved_chords_of(&file), 20.0);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    assert_eq!(saved_chords_of(&file), 41.0, "the exit saved the project");
+    let marker = change_history::read_behind_marker(&dir, name)
+        .unwrap()
+        .expect("a marker");
+    assert_eq!(marker.len(), 1);
+
+    // 1. Reopened with the history still unwritable: reported, and the marker stays.
+    let mut again = test_app();
+    again.open_project_file(&file);
+    let banner = again.recovery_banner.clone().expect("reported");
+    assert!(
+        banner.problem.contains("could not be added to it now"),
+        "{}",
+        banner.problem
+    );
+    assert!(change_history::behind_marker_path(&dir, name).exists());
+    eframe::App::on_exit(&mut again, None);
+    drop(again);
+
+    // 2. Reopened once it can be written: the missing edit is added, named, and the marker goes.
+    std::fs::remove_dir_all(&log).unwrap();
+    let mut again = test_app();
+    again.open_project_file(&file);
+    let banner = again.recovery_banner.clone().expect("named");
+    assert!(
+        banner
+            .problem
+            .contains("1 edit was saved in the project but not in its history")
+            && banner.problem.contains("Domain downstream (chords)"),
+        "{}",
+        banner.problem
+    );
+    assert!(!change_history::behind_marker_path(&dir, name).exists());
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log_text.contains("\"41\"") && log_text.contains("recovery_note"),
+        "{log_text}"
+    );
+    // Opened a third time: nothing more to say.
+    eframe::App::on_exit(&mut again, None);
+    drop(again);
+    let mut third = test_app();
+    third.open_project_file(&file);
+    assert!(third.recovery_banner.is_none());
+    drop(third);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review (HIGH) — Given the change history cannot be written and the app is killed
+/// (no clean exit), Then "Recover" restores the held edit from the autosave segments.
+#[test]
+fn test_issue_149_a_crash_during_a_history_hold_is_recoverable_from_the_segments() {
+    let dir = unique_dir("hold-crash");
+    let name = "Crash Hold Study";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    app.maybe_autosave_at(Instant::now() + Duration::from_secs(120));
+    app.writer.flush();
+    let persisted = app.persisted_state();
+    drop(app); // killed: no clean exit
+    assert_eq!(
+        saved_chords_of(&file),
+        20.0,
+        "the project file never got the edit"
+    );
+    std::fs::remove_dir_all(&log).unwrap();
+    let (recovered, _ctx, _) = relaunch_and_click_recover(persisted);
+    assert_eq!(
+        recovered.geometry.domain.downstream_chords, 41.0,
+        "the held edit came back from the recovery segment"
+    );
+    drop(recovered);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opens "Alpha Study" with its change history unwritable and two edits queued (a Case Setup
+/// field and a domain value), ready for a switch to be refused.
+fn alpha_with_edits_that_cannot_be_logged(dir: &Path) -> (StokesFoamApp, egui::Context, PathBuf) {
+    let alpha = "Alpha Study";
+    let mut app = test_app();
+    app.geometry.project_dir = dir.to_path_buf();
+    open_test_project(&mut app, dir, alpha);
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+    });
+    app.writer.flush();
+    let alpha_log = change_history::history_path(dir, alpha);
+    let _ = std::fs::remove_file(&alpha_log);
+    std::fs::create_dir_all(&alpha_log).unwrap();
+    app.with_undo_snapshot(|app| {
+        assert_eq!(
+            app.case_setup
+                .wizard
+                .apply_history_field("Inlet velocity (m/s)", "7.5"),
+            Ok(true)
+        );
+        app.geometry.domain.downstream_chords = 41.0;
+    });
+    app.case_setup.commit_edits();
+    app.writer.flush();
+    app.active_tab = 0;
+    (app, egui::Context::default(), alpha_log)
+}
+
+/// Issue #149 review (HIGH) — Given a switch was refused because the open project's history
+/// cannot be written, Then the banner offers "Save anyway and switch…", which asks first: Cancel
+/// is the default and Escape cancels; confirming saves the open project as it is, keeps what its
+/// history is missing in a marker beside it, and opens the other project with none of it.
+#[test]
+fn test_issue_149_save_anyway_and_switch_asks_first_and_never_leaks() {
+    let dir = unique_dir("switch-anyway");
+    let (alpha, gamma) = ("Alpha Study", "Gamma Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let gamma_file = project_file_path(&dir, gamma);
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, gamma);
+    other.writer.flush();
+    drop(other);
+
+    let (mut app, ctx, alpha_log) = alpha_with_edits_that_cannot_be_logged(&dir);
+    // The failed Case Setup write puts its own banner up first: let it settle.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha), "refused");
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert_eq!(banner.action_label, "Save anyway and switch…");
+
+    // Enter on the default button cancels: the dialog's focus starts on Cancel.
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    frames_until_visible(&ctx, &mut app, &["Save anyway and switch?", "Cancel"]);
+    assert!(app.switch_confirm.is_some() && app.any_modal_open());
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.switch_confirm.is_none(), "the default choice is Cancel");
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert!(!change_history::behind_marker_path(&dir, alpha).exists());
+
+    // Again, and Escape cancels too.
+    app.open_project_file(&gamma_file);
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    frames_until_visible(&ctx, &mut app, &["Save anyway and switch?"]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.switch_confirm.is_none());
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert!(!change_history::behind_marker_path(&dir, alpha).exists());
+    assert!(!app.pending_state_edits.is_empty(), "nothing was dropped");
+
+    // A marker that cannot be written refuses the switch: nothing may be lost.
+    let marker_path = change_history::behind_marker_path(&dir, alpha);
+    let temp_marker = marker_path.with_extension("json.tmp");
+    std::fs::create_dir_all(&temp_marker).unwrap();
+    app.switch_anyway(SwitchTarget::Open {
+        dir: dir.clone(),
+        name: gamma.to_string(),
+    });
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert!(!app.pending_state_edits.is_empty(), "the edits stay queued");
+    std::fs::remove_dir_all(&temp_marker).unwrap();
+
+    // Confirmed: Alpha is saved as it is, its marker names both missing edits, Gamma opens clean.
+    app.open_project_file(&gamma_file);
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    let dialog = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Save anyway and switch?", "Save anyway and switch"],
+    );
+    click(&ctx, &mut app, &dialog, "Save anyway and switch");
+    assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    app.writer.flush();
+    assert_eq!(
+        saved_chords_of(&alpha_file),
+        41.0,
+        "Alpha was saved as it is"
+    );
+    let marker = change_history::read_behind_marker(&dir, alpha)
+        .unwrap()
+        .unwrap();
+    let fields: Vec<_> = marker.iter().filter_map(|e| e.field.as_deref()).collect();
+    assert!(
+        fields.contains(&"Inlet velocity (m/s)") && fields.contains(&"Domain downstream (chords)"),
+        "{fields:?}"
+    );
+    assert!(app.pending_state_edits.is_empty());
+    let gamma_log = change_history::history_path(&dir, gamma);
+    assert!(
+        !gamma_log.exists()
+            || !std::fs::read_to_string(&gamma_log)
+                .unwrap()
+                .contains("Inlet"),
+        "nothing of Alpha's reached Gamma's log"
+    );
+    assert!(alpha_log.is_dir(), "Alpha's own log was not touched");
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    // Alpha reopened once its history can be written: its edits are added and named.
+    std::fs::remove_dir_all(&alpha_log).unwrap();
+    let mut again = test_app();
+    again.open_project_file(&alpha_file);
+    assert!(again.recovery_banner.is_some());
+    let text = std::fs::read_to_string(&alpha_log).unwrap();
+    assert!(
+        text.contains("Inlet velocity") && text.contains("recovery_note"),
+        "{text}"
+    );
+    assert!(!change_history::behind_marker_path(&dir, alpha).exists());
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review (HIGH) — The same "Save anyway and switch" for New Project: the refused new
+/// project is created when the user confirms, and the open project is saved as it is.
+#[test]
+fn test_issue_149_save_anyway_and_switch_to_a_new_project() {
+    let dir = unique_dir("switch-anyway-new");
+    let (alpha, beta) = ("Alpha Study", "Beta Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let beta_file = project_file_path(&dir, beta);
+    let (mut app, ctx, _alpha_log) = alpha_with_edits_that_cannot_be_logged(&dir);
+    app.geometry.new_project_name = beta.to_string();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha), "refused");
+    assert!(!beta_file.exists());
+
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    let dialog = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Save anyway and switch?", "Save anyway and switch"],
+    );
+    click(&ctx, &mut app, &dialog, "Save anyway and switch");
+    assert_eq!(app.open_project_name.as_deref(), Some(beta));
+    app.writer.flush();
+    assert!(beta_file.is_file(), "the new project was created");
+    assert_eq!(saved_chords_of(&alpha_file), 41.0);
+    assert_eq!(
+        change_history::read_behind_marker(&dir, alpha)
+            .unwrap()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(app.pending_state_edits.is_empty());
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review — Given the new project's file cannot be taken back after a refused switch
+/// (another program has it open), Then the banner names the file and the log says so, instead of
+/// claiming nothing changed.
+#[cfg(windows)]
+#[test]
+fn test_issue_149_a_refused_new_project_names_a_file_it_could_not_remove() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = unique_dir("switch-remove-fails");
+    let (alpha, beta) = ("Alpha Study", "Beta Study");
+    let beta_file = project_file_path(&dir, beta);
+    let (mut app, ctx, _alpha_log) = alpha_with_edits_that_cannot_be_logged(&dir);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    // The dialog made the new project's file; another program holds it open without allowing
+    // it to be deleted, so taking it back fails.
+    crate::project::create(&dir, beta, crate::project::Units::Meters).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE: no delete
+        .open(&beta_file)
+        .unwrap();
+    let project = crate::project::Project {
+        name: beta.to_string(),
+        units: crate::project::Units::Meters,
+    };
+    let previous = app.geometry.project.clone();
+    app.geometry.project = Some(project.clone());
+    app.switch_to_new_project(project, previous);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha), "refused");
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner.next_action.contains("Beta Study.stokesfoam.json")
+            && banner.next_action.contains("could not be removed")
+            && !banner.next_action.contains("Nothing was changed"),
+        "{}",
+        banner.next_action
+    );
+    drop(held);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review — Given a legacy project file (a bare state with no stamp inside it), When it
+/// is opened, Then the file's modification time stands for its save time: a history entry made
+/// after it is noted as not in the project, and one made before it is not.
+#[test]
+fn test_issue_149_a_legacy_bare_project_file_is_stamped_by_its_modification_time() {
+    let entry = |at: std::time::SystemTime| change_history::ChangeEntry {
+        timestamp: change_history::rfc3339_from_system_time(at),
+        kind: crate::state_history::PROJECT_EDIT_KIND.to_string(),
+        description: "Domain downstream (chords): 20 → 99".to_string(),
+        field: Some("Domain downstream (chords)".to_string()),
+        old_value: Some("20".to_string()),
+        new_value: Some("99".to_string()),
+        ..change_history::ChangeEntry::default()
+    };
+    let notes = |dir: &Path, name: &str| -> usize {
+        change_history::ChangeLog::load(dir, name)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|e| e.kind == change_history::RECOVERY_NOTE_KIND)
+            .count()
+    };
+    let make_legacy = |dir: &Path, name: &str, modified: std::time::SystemTime| {
+        let mut app = test_app();
+        open_test_project(&mut app, dir, name);
+        let state = app.current_project_state();
+        app.writer.flush();
+        eframe::App::on_exit(&mut app, None);
+        drop(app);
+        let file = project_file_path(dir, name);
+        // The pre-stamp format: the state itself, with nothing around it.
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        file
+    };
+    let now = std::time::SystemTime::now();
+    let minute = std::time::Duration::from_secs(60);
+
+    // An edit recorded after the file's modification time is noted.
+    let dir = unique_dir("legacy-stamp");
+    let after = make_legacy(&dir, "Legacy After", now - minute);
+    change_history::append_entries(&dir, "Legacy After", &[entry(now)]).unwrap();
+    let mut app = test_app();
+    app.open_project_file(&after);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert_eq!(notes(&dir, "Legacy After"), 1);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    // One recorded before it is part of the project: no note.
+    let before = make_legacy(&dir, "Legacy Before", now);
+    change_history::append_entries(&dir, "Legacy Before", &[entry(now - minute)]).unwrap();
+    let mut app = test_app();
+    app.open_project_file(&before);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert_eq!(notes(&dir, "Legacy Before"), 0);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
 }

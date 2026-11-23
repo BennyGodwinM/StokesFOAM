@@ -447,6 +447,21 @@ struct StokesFoamApp {
     /// The project state whose save waits for its change-history entries (see above): history
     /// and state are always written together, so after a crash they agree.
     deferred_save: Option<ProjectState>,
+    /// Issue #149: the change history cannot be written, so the project save is held (its file
+    /// never gets ahead of its history) until it can, or the user saves anyway.
+    history_hold: bool,
+    /// Issue #149: the project was saved ahead of its history (save anyway); the marker file
+    /// naming what the history is missing is on disk until the history catches up.
+    history_behind: bool,
+    /// Issue #149: set while the user-confirmed "save anyway and switch" runs.
+    force_switch: bool,
+    /// Issue #149: what the project banner's action does, kept with the banner it belongs to —
+    /// a click acts only while that same banner is still the one showing.
+    banner_action: Option<(ErrorBanner, BannerAction)>,
+    /// Issue #149: the open "Save anyway and switch?" confirmation (Cancel is the default,
+    /// Escape cancels), and whether it still has to take focus.
+    switch_confirm: Option<SwitchTarget>,
+    switch_confirm_needs_focus: bool,
     /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
     /// step clears it (and nothing else).
     undo_refusal: Option<ErrorBanner>,
@@ -710,6 +725,12 @@ impl StokesFoamApp {
             last_state_edit_at: None,
             interaction_active: false,
             deferred_save: None,
+            history_hold: false,
+            history_behind: false,
+            force_switch: false,
+            banner_action: None,
+            switch_confirm: None,
+            switch_confirm_needs_focus: false,
             undo_refusal: None,
             case_files_as_written: None,
             case_activity: None,
@@ -1320,21 +1341,13 @@ impl StokesFoamApp {
         match change_history::append_entries(&dir, &name, &entries) {
             Ok(()) => {
                 tracing::info!("change history: {} edit(s) recorded", entries.len());
+                self.history_caught_up();
                 true
             }
             Err(e) => {
                 tracing::error!("change history: edits could not be recorded: {e}");
-                if report {
-                    self.project_banner = Some(ErrorBanner::new(
-                        format!(
-                            "The change history could not be saved ({e}), so the project is not \
-                             saved either: its file never gets ahead of its history."
-                        ),
-                        "Check the project folder is writable and the disk is not full; the edits \
-                         and the project will be saved with your next change.",
-                        "Dismiss",
-                    ));
-                } else {
+                self.hold_project_save(&e);
+                if !report {
                     self.last_state_edit_at = Some(self.now());
                     // The save waits for this entry: nothing is queued on the writer thread to
                     // fail and wake an idle window, so the retry frame is asked for here.
@@ -1346,6 +1359,144 @@ impl StokesFoamApp {
                 false
             }
         }
+    }
+
+    /// Issue #149: the change history cannot be written, so the project save waits for it (the
+    /// saved project is never ahead of its history). Says so on a banner that stays until the
+    /// history catches up or the user saves anyway; recovery copies keep being written meanwhile.
+    fn hold_project_save(&mut self, error: &std::io::Error) {
+        self.history_hold = true;
+        let banner = ErrorBanner::new(
+            format!(
+                "The change history could not be saved ({error}), so the project file is not \
+                 being updated: it never gets ahead of its history. Recovery copies are still \
+                 being written."
+            ),
+            "Make the project folder writable or free disk space and the edits are saved with \
+             your next change, or click Save project anyway to save the project now and record \
+             what the history is missing when it can be written.",
+            "Save project anyway",
+        );
+        // Shown whenever nothing else is: another banner (a refused switch, with its own action)
+        // is not replaced by every retry, and the hold's banner comes back once it is gone.
+        let hold_banner_showing = matches!(
+            &self.banner_action,
+            Some((shown, BannerAction::SaveProjectAnyway))
+                if self.project_banner.as_ref() == Some(shown)
+        );
+        if self.project_banner.is_none() || hold_banner_showing {
+            self.banner_action = Some((banner.clone(), BannerAction::SaveProjectAnyway));
+            self.project_banner = Some(banner);
+        }
+    }
+
+    /// Issue #149: the change history was written: lifts the hold, and — when the project had
+    /// been saved ahead of it — removes the marker once nothing is left unwritten.
+    fn history_caught_up(&mut self) {
+        if self.history_hold {
+            self.history_hold = false;
+            if let Some((banner, BannerAction::SaveProjectAnyway)) = &self.banner_action {
+                if self.project_banner.as_ref() == Some(banner) {
+                    self.project_banner = None;
+                }
+                self.banner_action = None;
+            }
+        }
+        if self.history_behind && self.unwritten_history().is_empty() {
+            if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
+                if let Err(e) = change_history::clear_behind_marker(dir, name) {
+                    tracing::warn!("history marker could not be removed: {e}");
+                }
+            }
+            self.history_behind = false;
+        }
+    }
+
+    /// Every change-history entry queued for the open project and not yet written, without
+    /// taking them.
+    fn unwritten_history(&mut self) -> Vec<change_history::ChangeEntry> {
+        let mut entries = self.pending_state_edits.take();
+        self.pending_state_edits.requeue(entries.clone());
+        let case = self.case_setup.take_all_history();
+        self.case_setup.requeue_pending_history(case.clone());
+        entries.extend(case);
+        entries
+    }
+
+    /// Issue #149: saves the project although its change history could not be written, so work
+    /// is never lost to a history that cannot be. What the history is missing is written to a
+    /// marker file beside the project (read, applied and removed the next time it is opened, or
+    /// removed once the history catches up). The project is saved even when the marker cannot be
+    /// written; that failure is returned (and shown), and the entries stay queued.
+    fn save_project_anyway(&mut self) -> std::io::Result<()> {
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return Ok(());
+        };
+        let entries = self.unwritten_history();
+        let state = self
+            .deferred_save
+            .take()
+            .unwrap_or_else(|| self.current_project_state());
+        let marker = if entries.is_empty() {
+            Ok(())
+        } else {
+            change_history::write_behind_marker(&dir, &name, &entries)
+        };
+        self.save_project_file(state);
+        self.history_hold = false;
+        match &marker {
+            Ok(()) if entries.is_empty() => {}
+            Ok(()) => {
+                self.history_behind = true;
+                tracing::warn!(
+                    "project saved ahead of its change history ({} edit(s) pending)",
+                    entries.len()
+                );
+                self.project_banner = Some(ErrorBanner::new(
+                    format!(
+                        "The project was saved, but {} not in its change history yet.",
+                        if entries.len() == 1 {
+                            "1 edit is".to_string()
+                        } else {
+                            format!("{} edits are", entries.len())
+                        }
+                    ),
+                    "They are kept beside the project and added to the history as soon as it can \
+                     be written, or when the project is next opened.",
+                    "Dismiss",
+                ));
+            }
+            Err(e) => {
+                tracing::error!("history marker could not be written: {e}");
+                self.project_banner = Some(ErrorBanner::new(
+                    format!(
+                        "The project was saved, but its change history is behind and the record \
+                         of the missing edits could not be written either ({e})."
+                    ),
+                    "Make the project folder writable; the missing edits stay queued and are \
+                     written as soon as the history can be.",
+                    "Dismiss",
+                ));
+            }
+        }
+        marker
+    }
+
+    /// Issue #149: the open project is being left although its change history cannot be written
+    /// (the user confirmed): saves it as it is, keeps what the history is missing in its marker
+    /// file, and empties the queues so nothing reaches the next project's log. Fails — leaving
+    /// everything queued — if the marker cannot be written.
+    fn leave_ahead_of_history(&mut self) -> std::io::Result<()> {
+        self.save_project_anyway()?;
+        let _ = self.pending_state_edits.take();
+        let _ = self.case_setup.take_all_history();
+        self.last_state_edit_at = None;
+        self.history_behind = false;
+        self.history_hold = false;
+        Ok(())
     }
 
     /// TOR-06-euXu5ZG: appends the Case Setup's committed field edits to the project's change
@@ -1363,6 +1514,7 @@ impl StokesFoamApp {
         match change_history::append_entries(&dir, &name, &entries) {
             Ok(()) => {
                 tracing::info!("change history: {} field edit(s) recorded", entries.len());
+                self.history_caught_up();
             }
             Err(e) => {
                 tracing::error!("change history: field edits could not be recorded: {e}");
@@ -1383,6 +1535,16 @@ impl StokesFoamApp {
     /// On a failed write it stops with every unwritten entry still queued, so the caller refuses
     /// the switch: nothing is lost, and nothing can be appended to the next project's log.
     fn settle_open_project_history(&mut self) -> std::io::Result<()> {
+        match self.settle_queued_history() {
+            Err(e) if self.force_switch => {
+                tracing::warn!("leaving the open project ahead of its change history: {e}");
+                self.leave_ahead_of_history()
+            }
+            result => result,
+        }
+    }
+
+    fn settle_queued_history(&mut self) -> std::io::Result<()> {
         let (Some(dir), Some(name)) = (
             self.open_project_dir.clone(),
             self.open_project_name.clone(),
@@ -1427,6 +1589,53 @@ impl StokesFoamApp {
             ),
             Err(e) => tracing::error!("change history: unsaved edits could not be noted: {e}"),
         }
+    }
+
+    /// Issue #149 (review): a project saved ahead of its change history (the history could not be
+    /// written, and the project was saved anyway, or the app was closed that way) left a marker
+    /// naming the edits the history is missing. Opening the project writes them to the log with
+    /// a note and says which they were; a marker that cannot be applied stays for the next open,
+    /// and is reported.
+    fn reconcile_history_marker(&mut self, dir: &Path, name: &str) {
+        let banner =
+            match change_history::reconcile_behind_marker(dir, name) {
+                Ok(missing) if missing.is_empty() => return,
+                Ok(missing) => {
+                    tracing::warn!(
+                        "change history: {} edit(s) the last session could not record were added",
+                        missing.len()
+                    );
+                    ErrorBanner::new(
+                        format!(
+                        "The last session ended with this project's change history unwritable, \
+                         so {} saved in the project but not in its history: {}. {} added to the \
+                         history now.",
+                        if missing.len() == 1 {
+                            "1 edit was".to_string()
+                        } else {
+                            format!("{} edits were", missing.len())
+                        },
+                        missing.join("; "),
+                        if missing.len() == 1 { "It was" } else { "They were" },
+                    ),
+                        "Check the change history in History & Trust if you need to review them.",
+                        "Dismiss",
+                    )
+                }
+                Err(e) => {
+                    tracing::error!("change history: the missing edits could not be added: {e}");
+                    ErrorBanner::new(
+                        format!(
+                        "This project was saved while its change history could not be written, \
+                         and the edits the history is missing could not be added to it now ({e})."
+                    ),
+                        "Make the project folder writable and reopen the project; the list of \
+                     missing edits is kept next to the project until then.",
+                        "Dismiss",
+                    )
+                }
+            };
+        self.recovery_banner = Some(banner);
     }
 
     /// Issue #98: clears S-02/S-04 refusals once a usable installation is chosen and no
@@ -1597,15 +1806,26 @@ impl StokesFoamApp {
                 tracing::error!(
                     "open refused: the open project's change history could not be written: {e}"
                 );
-                return Err(ErrorBanner::new(
+                let banner = ErrorBanner::new(
                     format!(
                         "Could not open project '{name}': the change history of '{current}' \
                          could not be saved ({e})."
                     ),
-                    "Check the project folder is writable and the disk is not full, then open the \
-                     project again. Nothing was changed.",
-                    "Dismiss",
+                    format!(
+                        "Check the project folder is writable and the disk is not full, then open \
+                         the project again; or save '{current}' as it is and switch. Nothing was \
+                         changed."
+                    ),
+                    "Save anyway and switch…",
+                );
+                self.banner_action = Some((
+                    banner.clone(),
+                    BannerAction::SaveAnywayAndSwitch(SwitchTarget::Open {
+                        dir: dir.to_path_buf(),
+                        name: name.to_string(),
+                    }),
                 ));
+                return Err(banner);
             }
         }
         self.apply_state(&state);
@@ -1616,6 +1836,7 @@ impl StokesFoamApp {
         self.resync_snapshot();
         // Issue #149: edits the history got but the project never did (a crash between the two).
         self.note_unsaved_history(dir, name, saved_at);
+        self.reconcile_history_marker(dir, name);
         tracing::info!("project opened");
         Ok(())
     }
@@ -1654,7 +1875,10 @@ impl StokesFoamApp {
         }
         // An edit still going on has not reached the change history: a recovery segment now
         // would put the recovered project ahead of its history. It is autosaved a moment later.
-        if self.deferred_save.is_some() {
+        // Issue #149: not while the history cannot be written at all — recovery copies must keep
+        // being written then (a crash would otherwise lose everything since the last project
+        // save); the note a recovery adds names the edits the history never got.
+        if self.deferred_save.is_some() && !self.history_hold {
             return;
         }
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
@@ -1753,6 +1977,7 @@ impl StokesFoamApp {
             || self.general.open
             || self.mesh.modal_open()
             || self.geometry.recover_dialog_open
+            || self.switch_confirm.is_some()
             || self.run_monitoring.modal_open()
             || self.history_trust.modal_open()
             || self.history_trust.convergence.modal_open()
@@ -1932,12 +2157,22 @@ impl StokesFoamApp {
                             .inner
                             .clicked()
                         {
-                            self.project_banner = None;
+                            let clicked = self.project_banner.take();
+                            // Issue #149: the action belongs to the banner it was made for.
+                            if let (Some(clicked), Some((banner, action))) =
+                                (clicked, self.banner_action.take())
+                            {
+                                if clicked == banner {
+                                    self.run_banner_action(action);
+                                }
+                            }
                         }
                     }
                 });
             });
         }
+
+        self.render_switch_confirm(ctx);
 
         // TOR-08-DCa18VD: a single generic hook catches every mutating action on every screen
         // without per-action special-casing — see `with_undo_snapshot`.
@@ -2278,6 +2513,13 @@ impl eframe::App for StokesFoamApp {
     /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         self.flush_state_history();
+        // Issue #149: a history that still cannot be written never costs the project's edits:
+        // the project is saved as it is, and a marker names what its history is missing.
+        if self.history_hold {
+            if let Err(e) = self.save_project_anyway() {
+                tracing::error!("exiting with the change history behind and no marker: {e}");
+            }
+        }
         self.writer.flush();
         self.save_state_if_changed();
         if let Some(saver) = &mut self.state_saver {
@@ -2294,6 +2536,24 @@ impl eframe::App for StokesFoamApp {
         let wgpu_render_state = frame.wgpu_render_state().cloned();
         self.ui_frame(ctx, wgpu_render_state.as_ref());
     }
+}
+
+/// What a project banner's one action does, when it is more than "Dismiss" (issue #149).
+#[derive(Clone, Debug)]
+enum BannerAction {
+    /// The change history cannot be written and the project save is held: save the project now
+    /// anyway, and record what the history is missing in a marker file.
+    SaveProjectAnyway,
+    /// A switch to another project was refused because the open project's change history could
+    /// not be written: asks to save the open project as it is and switch.
+    SaveAnywayAndSwitch(SwitchTarget),
+}
+
+/// The project a refused switch was going to (issue #149).
+#[derive(Clone, Debug)]
+enum SwitchTarget {
+    Open { dir: PathBuf, name: String },
+    New { project: crate::project::Project },
 }
 
 /// Issue #149: the project's lock file could not be examined, so the project is not opened on a
@@ -2961,21 +3221,43 @@ impl StokesFoamApp {
             let current = self.open_project_name.clone().unwrap_or_default();
             // The dialog already made the new project's file and named it on S-01: undo both.
             self.geometry.project = previous;
-            let _ =
-                std::fs::remove_file(project_file_path(&self.geometry.project_dir, &project.name));
+            // Issue #149 review: a file that cannot be taken back is named, not ignored.
+            let leftover = project_file_path(&self.geometry.project_dir, &project.name);
+            let removal_failed = std::fs::remove_file(&leftover).err();
+            if let Some(remove_error) = &removal_failed {
+                tracing::warn!(
+                    "the new project's file could not be removed after the switch was refused: \
+                     {remove_error}"
+                );
+            }
             tracing::error!(
                 "new project refused: the open project's change history could not be written: {e}"
             );
-            self.project_banner = Some(ErrorBanner::new(
+            let banner = ErrorBanner::new(
                 format!(
                     "Could not create project '{}': the change history of '{current}' could not \
                      be saved ({e}).",
                     project.name
                 ),
-                "Check the project folder is writable and the disk is not full, then create the \
-                 project again. Nothing was changed.",
-                "Dismiss",
+                format!(
+                    "Check the project folder is writable and the disk is not full, then create \
+                     the project again; or save '{current}' as it is and switch.{}",
+                    match &removal_failed {
+                        None => " Nothing was changed.".to_string(),
+                        Some(remove_error) => format!(
+                            " The new project's file '{}.stokesfoam.json' could not be removed \
+                             ({remove_error}); delete it by hand before using that name again.",
+                            project.name
+                        ),
+                    }
+                ),
+                "Save anyway and switch…",
+            );
+            self.banner_action = Some((
+                banner.clone(),
+                BannerAction::SaveAnywayAndSwitch(SwitchTarget::New { project }),
             ));
+            self.project_banner = Some(banner);
             return;
         }
         let name = project.name.clone();
@@ -2994,6 +3276,89 @@ impl StokesFoamApp {
         let state = self.current_project_state();
         self.save_project_file(state);
         tracing::info!("switched to a new project");
+    }
+
+    /// Issue #149: carries out a project banner's action.
+    fn run_banner_action(&mut self, action: BannerAction) {
+        match action {
+            BannerAction::SaveProjectAnyway => {
+                let _ = self.save_project_anyway();
+            }
+            BannerAction::SaveAnywayAndSwitch(target) => {
+                self.switch_confirm = Some(target);
+                self.switch_confirm_needs_focus = true;
+            }
+        }
+    }
+
+    /// Issue #149: the "Save anyway and switch?" confirmation. The safe choice, Cancel, is the
+    /// default (it takes focus) and Escape cancels.
+    fn render_switch_confirm(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.switch_confirm.clone() else {
+            return;
+        };
+        let current = self.open_project_name.clone().unwrap_or_default();
+        let mut confirmed = false;
+        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new("Save anyway and switch?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "The change history of '{current}' cannot be written. Switching now saves \
+                     '{current}' as it is and keeps the history edits it is missing in a file \
+                     beside it; they are added to its history the next time it is opened. Cancel \
+                     keeps '{current}' open and changes nothing."
+                ));
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel");
+                    if self.switch_confirm_needs_focus {
+                        cancel.request_focus();
+                        self.switch_confirm_needs_focus = false;
+                    }
+                    if cancel.clicked() {
+                        cancelled = true;
+                    }
+                    if ui.button("Save anyway and switch").clicked() {
+                        confirmed = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.switch_confirm = None;
+            self.switch_anyway(target);
+        } else if cancelled {
+            self.switch_confirm = None;
+        }
+    }
+
+    /// Issue #149: the switch the user confirmed, with the open project saved as it is.
+    fn switch_anyway(&mut self, target: SwitchTarget) {
+        self.force_switch = true;
+        match target {
+            SwitchTarget::Open { dir, name } => {
+                self.project_banner = self.load_project(&dir, &name).err();
+            }
+            SwitchTarget::New { project } => {
+                let dir = self.geometry.project_dir.clone();
+                match crate::project::create(&dir, &project.name, project.units) {
+                    Ok(_) => {
+                        let previous = self.geometry.project.clone();
+                        self.geometry.project = Some(project.clone());
+                        self.switch_to_new_project(project, previous);
+                    }
+                    Err(e) => {
+                        self.project_banner = Some(ErrorBanner::new(
+                            format!("Could not create project '{}' ({e}).", project.name),
+                            "Choose New Project again with another name. Nothing was changed.",
+                            "Dismiss",
+                        ));
+                    }
+                }
+            }
+        }
+        self.force_switch = false;
     }
 
     /// Issue #149: removes the stale lock a recovery decision leaves behind; a failure is logged
@@ -3058,6 +3423,12 @@ impl StokesFoamApp {
                                  that time.",
                                 "Dismiss",
                             ));
+                        }
+                        if let (Some(dir), Some(name)) = (
+                            self.open_project_dir.clone(),
+                            self.open_project_name.clone(),
+                        ) {
+                            self.reconcile_history_marker(&dir, &name);
                         }
                     }
                     None => {

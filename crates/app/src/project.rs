@@ -106,11 +106,11 @@ pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> 
     // Issue #149: a project of this name that was deleted can leave its lock, recovery data,
     // histories and analysis files behind. They are keyed on the name alone, so a new project
     // would pick them up (a stale lock, a recovery prompt, someone else's change history).
-    let leftovers = leftover_kinds(dir, name);
+    let leftovers = leftover_file_names(dir, name);
     if !leftovers.is_empty() {
         return Err(std::io::Error::other(format!(
-            "files left by an earlier project named '{name}' are still in this folder (its {}); \
-             remove them or choose another name",
+            "files left by an earlier project named '{name}' are still in this folder: {}; clear \
+             them or choose another name",
             leftovers.join(", ")
         )));
     }
@@ -143,41 +143,79 @@ pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> 
     Ok(path)
 }
 
-/// Issue #149: which kinds of file keyed on project `name` already sit in `dir` — what an earlier
-/// project of that name left behind. Named by kind only, never by path.
-fn leftover_kinds(dir: &Path, name: &str) -> Vec<&'static str> {
+/// Issue #149: the files keyed on project `name` that already sit in `dir` — what an earlier
+/// project of that name left behind (its lock, recovery data, change history, run history,
+/// convergence studies, credibility record).
+pub fn leftover_files(dir: &Path, name: &str) -> Vec<PathBuf> {
     use project_store::autosave::{segment_path, Generation};
     let project_file = dir.join(format!("{name}.stokesfoam.json"));
     [
-        (
-            project_store::lock::lock_path(&project_file).exists(),
-            "lock file",
-        ),
-        (
-            segment_path(dir, name, Generation::A).exists()
-                || segment_path(dir, name, Generation::B).exists(),
-            "recovery data",
-        ),
-        (
-            change_history::history_path(dir, name).exists(),
-            "change history",
-        ),
-        (
-            run_control::history::history_file_for_project(dir, name).exists(),
-            "run history",
-        ),
-        (
-            numerical_trust::study::StudyStore::path(dir, name).exists(),
-            "convergence studies",
-        ),
-        (
-            numerical_trust::credibility::CredibilityStore::path(dir, name).exists(),
-            "credibility record",
-        ),
+        project_store::lock::lock_path(&project_file),
+        segment_path(dir, name, Generation::A),
+        segment_path(dir, name, Generation::B),
+        change_history::history_path(dir, name),
+        change_history::behind_marker_path(dir, name),
+        run_control::history::history_file_for_project(dir, name),
+        numerical_trust::study::StudyStore::path(dir, name),
+        numerical_trust::credibility::CredibilityStore::path(dir, name),
     ]
     .into_iter()
-    .filter_map(|(found, kind)| found.then_some(kind))
+    .filter(|path| path.exists())
     .collect()
+}
+
+/// `leftover_files`, by file name only — never the folder, which a message must not show.
+pub fn leftover_file_names(dir: &Path, name: &str) -> Vec<String> {
+    leftover_files(dir, name)
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|file| file.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Issue #149 review: removes the files an earlier project of this name left behind, so the name
+/// can be used again. Returns how many were removed. A lock file a live process holds (the
+/// project is open in a window) is not removed, and neither is anything that cannot be: the
+/// error names every file left and why (by name, never by path), and the rest are still removed.
+pub fn clear_leftovers(dir: &Path, name: &str) -> Result<usize, String> {
+    let mut removed = 0;
+    let mut left: Vec<String> = Vec::new();
+    for path in leftover_files(dir, name) {
+        let file = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if path.extension().is_some_and(|ext| ext == "lock") {
+            let project_file = dir.join(format!("{name}.stokesfoam.json"));
+            match project_store::lock::is_held(&project_file) {
+                Ok(false) => {}
+                Ok(true) => {
+                    left.push(format!(
+                        "{file} (a StokesFOAM window has this project open)"
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    left.push(format!("{file} ({e})"));
+                    continue;
+                }
+            }
+        }
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => removed += 1,
+            Err(e) => left.push(format!("{file} ({e})")),
+        }
+    }
+    if left.is_empty() {
+        Ok(removed)
+    } else {
+        Err(format!("could not remove {}", left.join(", ")))
+    }
 }
 
 #[cfg(test)]
@@ -321,9 +359,10 @@ mod tests {
             std::fs::write(path, "x").unwrap();
             let err = create(&dir, name, Units::Meters).unwrap_err();
             let text = err.to_string();
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
             assert!(
                 text.contains("files left by an earlier project named 'Left Behind'")
-                    && text.contains(kind),
+                    && text.contains(&file),
                 "{kind}: {text}"
             );
             assert!(!text.contains(&*dir.to_string_lossy()), "no path: {text}");
@@ -335,12 +374,36 @@ mod tests {
             std::fs::write(path, "x").unwrap();
         }
         let text = create(&dir, name, Units::Meters).unwrap_err().to_string();
-        for (_, kind) in &leftovers {
-            assert!(text.contains(kind), "{kind}: {text}");
+        for (path, kind) in &leftovers {
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(text.contains(&file), "{kind}: {text}");
         }
+        assert_eq!(leftover_files(&dir, name).len(), leftovers.len());
+        // A lock a live process holds is not cleared: the project is open in a window.
+        let held = project_store::lock::acquire_lock(&project_file).unwrap();
+        let problem = clear_leftovers(&dir, name).unwrap_err();
+        assert!(
+            problem.contains("a StokesFOAM window has this project open")
+                && !problem.contains(&*dir.to_string_lossy()),
+            "{problem}"
+        );
+        assert!(
+            project_store::lock::lock_path(&project_file).exists(),
+            "the held lock stays"
+        );
+        assert_eq!(
+            leftover_files(&dir, name).len(),
+            1,
+            "everything else was cleared"
+        );
+        held.release();
+        assert_eq!(clear_leftovers(&dir, name), Ok(0));
+        assert!(leftover_files(&dir, name).is_empty());
+        assert_eq!(clear_leftovers(&dir, name), Ok(0), "nothing left to clear");
         for (path, _) in &leftovers {
-            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, "x").unwrap();
         }
+        assert_eq!(clear_leftovers(&dir, name), Ok(leftovers.len()));
         assert!(create(&dir, name, Units::Meters).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }

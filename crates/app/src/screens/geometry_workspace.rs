@@ -197,6 +197,13 @@ pub struct GeometryWorkspace {
     pub new_project_dialog_open: bool,
     pub new_project_name: String,
     pub new_project_name_error: Option<String>,
+    /// Issue #149 review: the names of the files an earlier project of this name left behind, when
+    /// that is why creating it was refused; the dialog then offers "Clear leftovers…".
+    pub new_project_leftovers: Vec<String>,
+    /// Issue #149 review: the "Clear leftover files?" confirmation is open (Cancel is the default
+    /// choice, Escape cancels it), and still has to take focus.
+    pub clear_leftovers_confirm_open: bool,
+    pub clear_leftovers_needs_focus: bool,
     /// TOR-01-KWk35x0: set when a failed submission should move focus to the name field;
     /// `gui.rs` requests focus and clears this the frame it is rendered.
     pub new_project_focus_name_field: bool,
@@ -306,6 +313,9 @@ impl Default for GeometryWorkspace {
             new_project_dialog_open: false,
             new_project_name: String::new(),
             new_project_name_error: None,
+            new_project_leftovers: Vec::new(),
+            clear_leftovers_confirm_open: false,
+            clear_leftovers_needs_focus: false,
             new_project_focus_name_field: false,
             recover_dialog_open: false,
             recover_needs_initial_focus: true,
@@ -397,6 +407,9 @@ pub fn wrap_resolution_field_id() -> egui::Id {
     egui::Id::new("stokesfoam.wrap.resolution_field")
 }
 
+/// Issue #149 review: the New Project dialog's action for a name an earlier project left files for.
+pub const CLEAR_LEFTOVERS_LABEL: &str = "Clear leftovers…";
+
 impl GeometryWorkspace {
     /// TOR-01-KWk35x0: validates the New Project form; returns the field error text (naming
     /// the problem and the fix) when invalid, or `None` when the submission may proceed.
@@ -406,6 +419,8 @@ impl GeometryWorkspace {
 
     /// Called when the user activates "Create" on the New Project dialog.
     pub fn submit_new_project(&mut self) -> bool {
+        // Issue #149 review: what a failed create found is stale once the name is submitted again.
+        self.new_project_leftovers.clear();
         match Self::validate_new_project_name(&self.new_project_name) {
             Some(err) => {
                 self.new_project_name_error = Some(err);
@@ -1157,6 +1172,13 @@ impl GeometryWorkspace {
         if let Some(err) = &self.new_project_name_error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
+        // Issue #149 review: Escape cancels the confirmation first, never the dialog behind it.
+        let confirm_was_open = self.clear_leftovers_confirm_open;
+        if !self.new_project_leftovers.is_empty() && ui.button(CLEAR_LEFTOVERS_LABEL).clicked() {
+            self.clear_leftovers_confirm_open = true;
+            self.clear_leftovers_needs_focus = true;
+        }
+        self.render_clear_leftovers_confirm(ui.ctx());
         if is_invalid && self.new_project_focus_name_field {
             name_field.request_focus();
             self.new_project_focus_name_field = false;
@@ -1182,6 +1204,10 @@ impl GeometryWorkspace {
                         self.new_project_dialog_open = true;
                         // Issue #138: a name already used by a project in this folder is named
                         // as such, with both ways out; nothing is written over that project.
+                        self.new_project_leftovers = project::leftover_file_names(
+                            &self.project_dir,
+                            self.new_project_name.trim(),
+                        );
                         self.new_project_name_error =
                             Some(if e.kind() == std::io::ErrorKind::AlreadyExists {
                                 format!(
@@ -1203,9 +1229,75 @@ impl GeometryWorkspace {
                 ui.memory_mut(|m| m.request_focus(return_focus_to));
             }
         });
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !confirm_was_open && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             self.new_project_dialog_open = false;
             ui.memory_mut(|m| m.request_focus(return_focus_to));
+        }
+    }
+
+    /// Issue #149 review: the destructive confirmation for "Clear leftovers…": it lists the files
+    /// by name, Cancel is the default (it takes focus) and Escape cancels. Confirming removes
+    /// them, so the name can be used; what could not be removed is named and the rest still goes.
+    fn render_clear_leftovers_confirm(&mut self, ctx: &egui::Context) {
+        if !self.clear_leftovers_confirm_open {
+            return;
+        }
+        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut confirmed = false;
+        egui::Window::new("Clear leftover files?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "An earlier project named '{}' left these files in this folder. Clearing them \
+                     deletes them for good — recovery copies, change and run history, studies and \
+                     credibility record belonging to that name:",
+                    self.new_project_name.trim()
+                ));
+                for file in &self.new_project_leftovers {
+                    ui.label(format!("  {file}"));
+                }
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel");
+                    if self.clear_leftovers_needs_focus {
+                        cancel.request_focus();
+                        self.clear_leftovers_needs_focus = false;
+                    }
+                    if cancel.clicked() {
+                        cancelled = true;
+                    }
+                    if ui.button("Clear leftovers").clicked() {
+                        confirmed = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.clear_leftovers_confirm_open = false;
+            let name = self.new_project_name.trim().to_string();
+            match project::clear_leftovers(&self.project_dir, &name) {
+                Ok(removed) => {
+                    tracing::info!("{removed} leftover file(s) of '{name}' cleared");
+                    self.new_project_leftovers.clear();
+                    self.new_project_name_error = Some(format!(
+                        "Cleared {removed} leftover file(s) of '{name}'. Click Create to make the \
+                         project."
+                    ));
+                }
+                Err(problem) => {
+                    tracing::warn!(
+                        "leftover files of '{name}' could not all be cleared: {problem}"
+                    );
+                    self.new_project_leftovers =
+                        project::leftover_file_names(&self.project_dir, &name);
+                    self.new_project_name_error = Some(format!(
+                        "The leftover files of '{name}' could not all be cleared: {problem}. Close \
+                         what is using them, or choose another name."
+                    ));
+                }
+            }
+        } else if cancelled {
+            self.clear_leftovers_confirm_open = false;
         }
     }
 

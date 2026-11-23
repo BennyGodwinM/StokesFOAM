@@ -183,6 +183,92 @@ pub fn note_unsaved_edits(
     Ok(unsaved.len())
 }
 
+/// Issue #149 (review): the file that says a project was saved *ahead of* its change history —
+/// the history could not be written (a read-only or full folder), and the edits were saved in the
+/// project anyway rather than lost. It holds the entries the history is missing, so the next open
+/// writes them and says so. Named by the project, in its folder.
+pub fn behind_marker_path(project_dir: &Path, project_name: &str) -> std::path::PathBuf {
+    project_dir.join(format!("{project_name}.history-behind.json"))
+}
+
+/// Writes (replacing any earlier one) the marker naming `entries` as missing from the history.
+/// Written through a temporary file and renamed, so a crash leaves the old marker or the new one.
+pub fn write_behind_marker(
+    project_dir: &Path,
+    project_name: &str,
+    entries: &[ChangeEntry],
+) -> io::Result<()> {
+    let path = behind_marker_path(project_dir, project_name);
+    let json = serde_json::to_vec_pretty(entries)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut temp = path.clone().into_os_string();
+    temp.push(".tmp");
+    let temp = std::path::PathBuf::from(temp);
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(&json)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, &path)
+}
+
+/// The entries the marker says the history is missing; `None` when there is no marker.
+pub fn read_behind_marker(
+    project_dir: &Path,
+    project_name: &str,
+) -> io::Result<Option<Vec<ChangeEntry>>> {
+    match std::fs::read(behind_marker_path(project_dir, project_name)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes the marker (the history has caught up). Not an error when there is none.
+pub fn clear_behind_marker(project_dir: &Path, project_name: &str) -> io::Result<()> {
+    match std::fs::remove_file(behind_marker_path(project_dir, project_name)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Issue #149 (review): catches the history up with what a marker names. Appends the marker's
+/// entries to the log, then one recovery note saying they were saved in the project while the
+/// history could not be written, and removes the marker. Returns the descriptions of the entries
+/// written (empty when there was no marker). On any failure the marker stays, so the next open
+/// tries again; entries already in the log (a previous try that failed after appending) are not
+/// written twice.
+pub fn reconcile_behind_marker(project_dir: &Path, project_name: &str) -> io::Result<Vec<String>> {
+    let Some(missing) = read_behind_marker(project_dir, project_name)? else {
+        return Ok(Vec::new());
+    };
+    let log = ChangeLog::load(project_dir, project_name)?;
+    let already: Vec<&ChangeEntry> = log.entries().iter().collect();
+    let to_write: Vec<ChangeEntry> = missing
+        .iter()
+        .filter(|entry| !already.contains(entry))
+        .cloned()
+        .collect();
+    let mut with_note = to_write.clone();
+    if !to_write.is_empty() {
+        with_note.push(ChangeEntry {
+            timestamp: now_rfc3339(),
+            kind: RECOVERY_NOTE_KIND.to_string(),
+            description: format!(
+                "{} above {} saved in the project while the change history could not be \
+                 written; they are added here when the project was opened again",
+                count_text(to_write.len(), "edit", "edits"),
+                if to_write.len() == 1 { "was" } else { "were" },
+            ),
+            ..ChangeEntry::default()
+        });
+        append_entries(project_dir, project_name, &with_note)?;
+    }
+    clear_behind_marker(project_dir, project_name)?;
+    Ok(missing.iter().map(|e| e.description.clone()).collect())
+}
+
 fn count_text(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -1098,6 +1184,59 @@ mod tests {
         assert_eq!(reloaded.len(), 51);
         assert!(reloaded.is_suppressed(37));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149 review: a project saved ahead of its history leaves a marker naming the entries
+    /// the history is missing; the next open writes them, adds a recovery note, and removes the
+    /// marker. A marker that could not be applied (an unwritable log) stays for the next try, and
+    /// entries a failed earlier try already wrote are not written twice.
+    #[test]
+    fn test_issue_149_a_behind_marker_catches_the_history_up_once() {
+        let dir = unique_dir("behind-marker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Behind Study";
+        assert!(read_behind_marker(&dir, name).unwrap().is_none());
+        assert!(reconcile_behind_marker(&dir, name).unwrap().is_empty());
+        clear_behind_marker(&dir, name).unwrap();
+
+        let missing = [
+            timed("project_edit", "Core count", "4", "2026-11-23T10:00:10Z"),
+            timed(
+                "field_edit",
+                "Inlet velocity (m/s)",
+                "30",
+                "2026-11-23T10:00:20Z",
+            ),
+        ];
+        write_behind_marker(&dir, name, &missing).unwrap();
+        assert_eq!(read_behind_marker(&dir, name).unwrap().unwrap(), missing);
+
+        // The log cannot be written: the marker stays and the error is reported.
+        std::fs::create_dir(history_path(&dir, name)).unwrap();
+        assert!(reconcile_behind_marker(&dir, name).is_err());
+        assert!(behind_marker_path(&dir, name).exists());
+        std::fs::remove_dir(history_path(&dir, name)).unwrap();
+
+        // One of the two got in before an earlier try failed: it is not written again.
+        append_entries(&dir, name, &missing[..1]).unwrap();
+        let named = reconcile_behind_marker(&dir, name).unwrap();
+        assert_eq!(named.len(), 2, "both are named to the user");
+        assert!(!behind_marker_path(&dir, name).exists());
+        let log = ChangeLog::load(&dir, name).unwrap();
+        let kinds: Vec<&str> = log.entries().iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["project_edit", "field_edit", RECOVERY_NOTE_KIND]);
+        assert!(log.entries()[2]
+            .description
+            .contains("1 edit above was saved"));
+
+        // Nothing is left to do the next time.
+        assert!(reconcile_behind_marker(&dir, name).unwrap().is_empty());
+        assert_eq!(ChangeLog::load(&dir, name).unwrap().len(), 3);
+
+        // A marker that cannot be read is an error, never "nothing missing".
+        std::fs::write(behind_marker_path(&dir, name), "not json").unwrap();
+        assert!(read_behind_marker(&dir, name).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
