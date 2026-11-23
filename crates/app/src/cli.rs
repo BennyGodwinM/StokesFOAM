@@ -345,7 +345,7 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
         };
     eprintln!(
         "Using {} in WSL2 distribution '{}'.",
-        installation.display(),
+        installation.display(), // path-ok: the OpenFOAM folder inside WSL2, not a Windows path
         installation.distribution
     );
 
@@ -687,8 +687,7 @@ pub fn headless_mesh(
     let log_path = case_dir.join("mesh.log");
     std::fs::write(&log_path, &outcome.log_text).map_err(|e| {
         format!(
-            "could not write {} ({e}); check the case folder is writable",
-            log_path.display()
+            "could not write mesh.log in the case folder ({e}); check the case folder is writable",
         )
     })?;
     if outcome.cancelled {
@@ -821,7 +820,7 @@ pub fn variants_dir_for(
 fn script_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
+        .unwrap_or_else(|| "the sweep file".to_string())
 }
 
 /// An RFC 3339 (UTC) timestamp for a `SystemTime`, in the same format the GUI records.

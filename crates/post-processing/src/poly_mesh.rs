@@ -441,16 +441,30 @@ pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> 
     let faces = foam_files::read_faces(&dir.join("faces"))?;
     let owner = foam_files::read_labels(&dir.join("owner"))?;
     let neighbour = foam_files::read_labels(&dir.join("neighbour"))?;
-    validate_mesh_consistency(&points, &faces, &owner, &neighbour)?;
+    validate_mesh_consistency(&points, &faces, &owner, &neighbour).map_err(|_| {
+        foam_files::FileProblem::new(
+            foam_files::FileErrorKind::Damaged,
+            "the points, faces, owner and neighbour files do not agree (a face names a point that does not exist, or an owner list does not match the faces)",
+        )
+        .for_file(&dir)
+    })?;
 
     let cell_centers = compute_cell_centers(&points, &faces, &owner, &neighbour);
     let cell_neighbours = compute_cell_neighbours(&owner, &neighbour);
 
     let boundary_path = dir.join("boundary");
     let wall_faces = if boundary_path.exists() {
-        let boundary = parse_boundary(&read(&boundary_path)?)?;
-        validate_boundary_consistency(&boundary, faces.len())?;
-        build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary)?
+        let damaged = |_| {
+            foam_files::FileProblem::new(
+                foam_files::FileErrorKind::Damaged,
+                "a patch entry is missing, or names faces the mesh does not have",
+            )
+            .for_file(&boundary_path)
+        };
+        let boundary =
+            parse_boundary(&foam_files::read_checked_text(&boundary_path)?).map_err(damaged)?;
+        validate_boundary_consistency(&boundary, faces.len()).map_err(damaged)?;
+        build_wall_faces(&points, &faces, &owner, &cell_centers, &boundary).map_err(damaged)?
     } else {
         std::collections::BTreeMap::new()
     };
@@ -472,10 +486,6 @@ pub fn load_poly_mesh(case_dir: &Path) -> Result<PolyMesh, PostProcessingError> 
         cell_neighbours,
         wall_faces,
     })
-}
-
-fn read(path: &Path) -> Result<String, PostProcessingError> {
-    std::fs::read_to_string(path).map_err(|e| PostProcessingError::Io(e.to_string()))
 }
 
 #[cfg(test)]
@@ -826,8 +836,13 @@ FoamFile
         std::fs::write(dir.join("neighbour"), format!("{header}0\n(\n)\n")).unwrap();
 
         let result = load_poly_mesh(&case_dir);
-        assert_eq!(result, Err(PostProcessingError::Incomplete));
-
+        match result {
+            Err(PostProcessingError::File(e)) => {
+                assert_eq!(e.kind, foam_files::FileErrorKind::Damaged);
+                assert_eq!(e.file, "constant/polyMesh");
+            }
+            other => panic!("a named mesh error, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 }

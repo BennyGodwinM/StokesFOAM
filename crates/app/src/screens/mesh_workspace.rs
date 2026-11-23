@@ -73,6 +73,9 @@ pub enum ScreenState {
     Populated,
 }
 
+/// The file "View log" writes in the case folder (issue #151: banners name it from here).
+pub const MESH_RUN_LOG_FILE: &str = "mesh-run.log";
+
 pub struct MeshWorkspace {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -701,7 +704,7 @@ impl MeshWorkspace {
             Some(stage) => meshing::runner::log_from_stage(&outcome.log_text, stage),
             None => &outcome.log_text,
         };
-        let path = self.case_dir.join("mesh-run.log");
+        let path = self.case_dir.join(MESH_RUN_LOG_FILE);
         std::fs::create_dir_all(&self.case_dir)
             .and_then(|()| std::fs::write(&path, text))
             .map_err(|e| format!("the mesh log could not be written ({e})"))?;
