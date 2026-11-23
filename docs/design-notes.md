@@ -1,6 +1,10 @@
 # StokesFOAM — Design Decision Notes
 
-> **Note:** Refreshed 2026-11-18 after Epic KbcEj8T (Numerical Trust) completed, on top of Epics
+> **Note:** Refreshed 2026-11-22 after Epics 5VCJdAl (Settings > OpenFOAM installation choice) and
+> KkBQccl (user-set force and moment references) completed. Decisions 96–102 record 5VCJdAl and 103–110
+> record KkBQccl. Decisions 55, 56, 72, 79, and 93 and the Known Issues were corrected to the as-built
+> state, and the moment-centre, `Ubuntu`-hardcoding, and coefficient-layout Known Issues were resolved.
+> Earlier refresh: Epic KbcEj8T (Numerical Trust) completed, on top of Epics
 > QS1WSmb (Results Depth — Derived Fields & Force Breakdown) and cWg5k62 (Geometry, Mesh & Run
 > Depth). The cWg5k62 wrapup corrections are reflected in decisions 25, 52–54 and 70–74 and the
 > Known Issues list. Epic OD4mavv's wrapup made the case writer a complete steady RANS case
@@ -330,7 +334,7 @@ by `case-writer` (decision 56), not by `meshing`, so `meshing` stays the owner o
 **Decision:** `crates/app/src/change_log.rs` appends one JSON line per override to
 `<project_dir>/<name>.history.jsonl`. `crates/change-history` (Epic notBBDU) is not built here.
 
-**Rationale:** TOR-02-U0wFzhR requires the override to be "record[ed] in the change history," but
+**Rationale:** TOR-02-JUj2d4X (the live successor recorded in CR-v5kztRF) requires the override to be "record[ed] in the change history," but
 the rich store is explicitly Epic notBBDU's (Phase 3), which depends on OD4mavv, which depends on
 this epic — building it here would create a backwards dependency. This matches `CLAUDE.md`'s
 already-stated Storage convention ("a JSON/TOML change-history log", PHY-35/PRJ-01); Epic
@@ -721,8 +725,10 @@ fallback keeps the UI from hanging. The residual criterion still works independe
 ## 55. Force Coefficients Are Parsed in Both OpenFOAM Layouts, Detected From the File Name
 
 **Decision:** `run_control::force_coeffs::ForceCoeffsFileFormat` reads OpenFOAM 11's `forceCoeffs.dat` (`Time Cm Cd Cl …`)
-and ESI OpenFOAM v2406's `coefficient.dat` (`Time Cd Cs Cl CmRoll CmPitch CmYaw …`). The format is detected from the file name.
+and ESI OpenFOAM v2406's `coefficient.dat`. The format is detected from the file name.
 `find_force_coeffs_file` looks for either name. v2406's aircraft pitching moment is the `CmPitch` column, not `Cm`.
+The real v2406 header is `Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch …`, not the documented column set, so the
+columns are read by name from the file's `# Time …` header (decision 106). Epic KkBQccl confirmed this on a real run.
 
 **Rationale:** The two versions write different layouts, and CLAUDE.md targets both. The v2406 column set comes from OpenFOAM's
 published function-object documentation, not a live v2406 run, so the nightly validation gate must confirm it.
@@ -731,12 +737,12 @@ published function-object documentation, not a live v2406 run, so the nightly va
 
 **Decision:** `case-writer` appends the `forces` function object (one block per Wall-role patch) and the `forceCoeffs`
 function object into one `functions {}` block via `case-writer::functions_block`. A second writer inserts into an existing block
-rather than adding a sibling. The forces moment centre is `dict_writer::MOMENT_CENTRE`, the origin, and the
-same constant is written as `CofR` in both the `forces` and `forceCoeffs1` blocks. The Review step and the
-Force Breakdown header show it; no control changes it (see Known Issues).
+rather than adding a sibling. The forces moment centre was first the origin constant `dict_writer::MOMENT_CENTRE`, and the same
+value was written as `CofR` in both blocks. Epic KkBQccl replaced the constant with the user's moment
+centre (decision 103), which both blocks now write as `CofR` when force monitoring is on.
 
 **Rationale:** OpenFOAM does not merge two sibling `functions {}` blocks. Two epics (QS1WSmb and cWg5k62) both write this file, so
-the merge rule makes them mergeable in either order. The moment centre is a parameter, so a later epic can expose it as a control
+the merge rule makes them mergeable in either order. The moment centre is a parameter, which Epic KkBQccl then exposed as a user control
 without rewriting the writer.
 
 ## 57. Derived Fields Use Divided Differences, and Wall Quantities Assume a No-Slip Linear Profile
@@ -902,15 +908,16 @@ its own Known Issue below.
 
 ## 72. `forceCoeffs1` Is Written From Wizard Inputs at Case Write
 
-**Decision:** `case-writer`'s `write_case` adds a `forceCoeffs1` function object to `controlDict` from the wizard's
-validated inputs. `magUInf` is the inlet velocity, `lRef` is prefilled from the chord (a declared default), `Aref` is
-required with no default, and the directions and centre of rotation are declared. `rhoInf` is 1, which the handoff
-records as not affecting the coefficients. A re-write replaces the earlier `forceCoeffs1`.
+**Decision (as built by Epic cWg5k62; amended by KkBQccl):** `case-writer`'s `write_case` adds a `forceCoeffs1` function
+object to `controlDict` from the wizard's validated inputs. `magUInf` is the inlet velocity. Epic KkBQccl made the
+force references user-entered with no chord prefill, and the object is written only when force monitoring is on
+(decision 103). `rhoInf` is now the user's freestream density, not a fixed 1. A re-write replaces the earlier
+`forceCoeffs1`.
 
 **Rationale:** The function-object helper existed but had no production caller, so no real run wrote `forceCoeffs`
 and the Cl/Cd/Cm plot stayed empty (TOR-04-PAzJ5Rl). Writing it from the same validated inputs as the solver's
 freestream means the coefficients are normalised with the case's own speed and reference length. A declared
-`lRef` default and a required `Aref` follow decision 60's rule that physical references are never silent.
+`lRef` and `Aref` are never silent: KkBQccl requires the user to enter them with no prefill, following decision 60's rule (decision 103).
 
 ## 73. The Default Core Count Is Physical Cores − 1, Shared, and Never Silently Guessed
 
@@ -992,8 +999,8 @@ read. Merging makes the two writers' order irrelevant (`crates/case-writer/src/f
 and then the other. If a patch's output exists in neither layout, the message names that patch and
 both expected paths.
 
-**Rationale:** `CLAUDE.md` targets both versions, and neither layout has been confirmed against a
-real run in this project. A silent empty table would look like zero force
+**Rationale:** `CLAUDE.md` targets both versions, and neither layout had been confirmed against a
+real run when this was written. Epic KkBQccl confirmed both on real v2406 and OpenFOAM 11 runs (decisions 103–106). A silent empty table would look like zero force
 (`crates/post-processing/src/forces_reader.rs`, `crates/run-control/src/force_coeffs.rs`).
 
 ## 80. Velocity Gradients Use Directional Divided Differences, Not Green-Gauss
@@ -1146,7 +1153,8 @@ Q-criterion, which is the silent fallback CLAUDE.md forbids (`crates/post-proces
 Reload Results). `ForceUnits` is chosen from `p`'s dimensions and `rhoInf`: a kinematic `p` with `rhoInf = 1`
 gives "per unit density" (m⁴/s², m⁵/s²); a kinematic `p` with another `rhoInf` gives newtons scaled by that
 density; a `p` in Pa gives newtons. A kinematic `p` with no `rho rhoInf;` entry, or a `p` in any other unit, is
-a named error rather than a guessed unit.
+a named error rather than a guessed unit. Since Epic KkBQccl, a `rhoInf 1` with the StokesFOAM density marker
+reads as newtons, and one without the marker reads as per unit density (decision 105).
 
 **Rationale:** The table header and units note must describe what the solver actually wrote, not an assumed
 setting. Reading `CofR` and `rhoInf` from the case, and refusing an unrecognised value, follows CLAUDE.md's rule
@@ -1174,6 +1182,148 @@ Refusing it, rather than converting, follows CLAUDE.md's no-silent-fallback rule
 (`crates/post-processing/src/derived_fields.rs`, `total_pressure` and its "unavailable" message).
 
 ---
+
+## 96. An OpenFOAM Installation Is Identified by Distribution and Linux Folder; Only v2406 and 11 Are Accepted
+
+**Decision:** An installation is the pair of WSL2 distribution and Linux folder (`OpenFoamInstallation`). Its version
+is read from that folder's own `etc/bashrc` (`WM_PROJECT_VERSION`), never from the folder name. Only v2406 and 11 are
+accepted: `FoundInstallation::supported` returns nothing for any other version, so it is never offered for meshing or running.
+
+**Rationale:** Folder names are chosen by the user or by a package and can mislead. Reading the version from the
+installation keeps the solver dialect (decision 101) tied to what is really there. Epic 5VCJdAl's Key Decisions;
+`crates/wsl2-bridge/src/installation.rs`.
+
+## 97. No Default Installation: Every Backend Is Built for an Explicit Installation
+
+**Decision:** `Wsl2Bridge::for_installation` is the only constructor. Refusals (no installation, several with none
+chosen, a missing choice) are decided before any backend exists, so no process starts in WSL.
+
+**Rationale:** The earlier code hardcoded the distribution `Ubuntu` and one bashrc (`DEFAULT_OPENFOAM_BASHRC`). A
+default would be a silent choice of solver version, which CLAUDE.md forbids for physical configuration. Epic 5VCJdAl
+removed both; the `Ubuntu` Known Issues below are resolved for that reason.
+
+## 98. The Choice Is One Atomic `app-state.json` Entry, Read by the GUI and the CLI
+
+**Decision:** The chosen installation and the added ones live under `openfoam: { chosen, added }` in the GUI's
+atomic `app-state.json`. The headless CLI reads the same file.
+
+**Rationale:** One store means a scripted run uses the installation the user picked in the GUI, with no second
+setting to keep in step. The file is written atomically, like the project file (decision 21).
+
+## 99. A Single Detected Installation Is Chosen Automatically; Several With None Chosen Is Refused
+
+**Decision:** At startup and on Refresh, if exactly one installation is found and none is chosen, it is chosen and
+saved. If several are found and none is chosen, nothing is chosen, and Mesh, Run, and `run-script --headless` refuse
+with text that says how to choose one.
+
+**Rationale:** Automatic choice removes a step when there is no real ambiguity (TOR-04-bUeOlDv). With several
+installations the application does not guess which version the user wants (TOR-04-b66ezBU, TOR-04-Dlcn7iN,
+TOR-04-LbVVre3).
+
+## 100. A Chosen Installation That Disappears Is Named Missing and Never Replaced
+
+**Decision:** If the chosen installation no longer exists, the screen, Mesh, Run, and headless runs name it as
+missing and say how to choose another. The application never switches to another installation by itself, even one of
+the same version.
+
+**Rationale:** Switching silently would change which solver and version produced the results. The user chose a
+specific installation (TOR-04-wjEjkTu, TOR-04-GAvLFt0, TOR-04-uNb7Htu). Verified on the real WSL2 install by removing
+the chosen one.
+
+## 101. Each Version Keeps Its Own Solver Command, Selected From the Installation
+
+**Decision:** `SolverCommand` maps the installation's version to its launch: `simpleFoam` for v2406, and
+`foamRun -solver incompressibleFluid` for OpenFOAM 11. Interactive runs, convergence studies, and headless runs all
+take the command from the chosen installation.
+
+**Rationale:** OpenFOAM 11 runs its incompressible solver through `foamRun`, so the v2406 name cannot be used for both.
+One case definition ran to `End` on both versions with relative L2 = 0 against a hand run (TOR-04-FYjFDY2,
+TOR-04-3mOGcaL).
+
+## 102. Probes Use Fixed Scripts; User Paths Are Positional Arguments and Never Shell Text
+
+**Decision:** Detection (`DETECT_SCRIPT`, `FOLDER_PROBE_SCRIPT`) is a fixed string. A folder chosen with Browse… is
+passed to it as a positional parameter. Browse… accepts only `\\wsl.localhost\<distribution>\…` folders that contain
+`etc/bashrc`, and it maps them to a Linux path.
+
+**Rationale:** The Security Baseline forbids interpolating user text into a shell string. A folder named with shell
+characters is run through the share listing, the probe, and blockMesh as data; a real test confirmed the marker file
+the name tried to create is never written (TOR-04-jhW5K1V).
+
+## 103. Force Monitoring Is an Explicit, Off-by-Default Case Setup Choice
+
+**Decision:** The wizard's "Monitor forces and moments" checkbox is off until the user turns it on. Off writes no
+force function object and removes the ones StokesFOAM wrote (`forceCoeffs1` and `<patch>_forces`), keeping any
+user-written function object (for example `myprobe_forces`). On, the wizard requires, with no prefill: the moment
+centre (project unit), freestream density, reference length and area, and the drag and lift directions. These are
+written in SI.
+
+**Rationale:** Force coefficients need references that only the user knows, so they are not guessed (CLAUDE.md, no
+silent fallbacks; TOR-03-U7VCOFp, TOR-03-N4s1gMg, TOR-03-vR41Xtr). This supersedes the origin-constant moment centre
+(decision 56) and the `rhoInf = 1` and chord-prefilled `lRef` of decision 72.
+
+## 104. The Pitch Axis Is Derived as Lift × Drag and Written Explicitly
+
+**Decision:** The user never enters the pitch axis. It is computed as lift × drag and written to `pitchAxis`, so
+OpenFOAM 11 uses the same frame OpenFOAM v2406 derives itself (`cartesian(CofR, e3=liftDir, e1=dragDir)`).
+
+**Rationale:** Left implicit, the two versions used different pitch axes and so different Cm signs (issue #63). On real
+runs the pitch axis is (0 1 0) on both versions, and Cm has the same sign on both (TOR-03-PgMEjaV).
+
+## 105. A Density Marker Tells a Deliberate Density Apart From a Legacy `rhoInf 1`
+
+**Decision:** Each force block written with monitoring on carries the comment line `// StokesFOAM: rhoInf is the
+freestream density …` (`DENSITY_MARKER`). The reader's copy of that string is pinned to the writer's by a test. A
+block with `rhoInf 1` and the marker means newtons. A block with `rhoInf 1` and no marker (a project written before
+this epic) means per unit density.
+
+**Rationale:** Without the marker, a deliberate density of exactly 1 kg/m³ and a legacy unit-density file cannot be
+told apart, so the units shown would be wrong for one of them (TOR-05-OmeMQqU).
+
+## 106. Coefficient and Force Columns Are Read by Name From the File Header
+
+**Decision:** The readers take columns from the `# Time …` header line of each output file, not from a fixed position.
+Real v2406 `coefficient.dat` is `Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch …`, which differs from the documented set
+in decision 55.
+
+**Rationale:** With the documented positions, the live plot showed Cd(r) as Cl and Cl(f) as Cm on v2406. Reading by
+name is correct for both versions' real layouts, and the test uses the real headers (TOR-05-vVxfHwY).
+
+## 107. Force Output Precision Is Raised for Both Versions, and the Earlier Value Is Recorded
+
+**Decision:** On v2406 each force object sets `writePrecision 12`. OpenFOAM 11 honours only the global `controlDict`
+`writePrecision`, so with monitoring on it is raised to 12, and the previous value is recorded in a
+`// StokesFOAM: raised for force output (was: …)` line. Switching monitoring off restores it.
+
+**Rationale:** The forces must carry at least 12 significant digits for the moment check to hold (TOR-05-V23A6L9).
+The trade-off is that field files are also written at 12 digits while monitoring is on.
+
+## 108. Solver Output Is Read Only Once a Line Is Complete
+
+**Decision:** The force readers parse only lines that end in a newline, so a line still being written is never read.
+v2406's `force.dat` and `moment.dat` are paired by their latest common time.
+
+**Rationale:** The solver writes these files while the GUI reads them (risk register, `docs/implementation-plan.md` §7.2).
+A half-written line would otherwise give a wrong force for one time step. The fix followed the PR #96 review.
+
+## 109. Legacy Metre References Are Converted Once; Monitoring Stays Off
+
+**Decision:** A project whose `lRef` and `Aref` were stored in metres is converted once to the project unit on load.
+Its monitoring stays off until the user switches it on, so re-solving an old project writes no force objects until
+the user enters the moment centre and density.
+
+**Rationale:** Old projects have no moment centre or density, and CLAUDE.md forbids supplying them silently
+(TOR-03-U7VCOFp).
+
+## 110. Moment Results Are Reported About the User's Centre, With Units From the Density Marker
+
+**Decision:** Post-Processing reports moments about the moment centre read from `CofR`, in N·m. Forces are in N for any
+density, including exactly 1 (with the marker). It adds an "Along the case axes" table (Drag, Lift, Pitching moment)
+and an explicit monitoring-off empty state.
+
+**Rationale:** The table header must describe the centre and units the solver actually used (decision 93). A
+moment about another point is different data, so the centre is shown on screen (TOR-05-V23A6L9, TOR-05-iCIHWPF,
+TOR-05-38fDxPS, TOR-05-OmeMQqU).
 
 ## Known Issues and Deferred Work
 
@@ -1206,12 +1356,9 @@ Refusing it, rather than converting, follows CLAUDE.md's no-silent-fallback rule
   fixture, not a live OpenFOAM v2406 or OpenFOAM 11 run.
 - **A monitored-quantity stop can time out its final write:** it waits up to 120 s (decision 54). On timeout the
   solver is stopped and the screen says so, so the last time directory may not contain the final state.
-- **`forceCoeffs1` reference inputs are the user's:** `lRef` is prefilled from the chord bounding-box X-extent
-  (decision 20) and `Aref` has no default, so the coefficients are only as meaningful as those inputs. No real run
-  has confirmed the coefficient values (decision 72).
-- **The moment centre has no control:** `dict_writer::MOMENT_CENTRE` is a constant at the origin (decision 56).
-  The forces and `forceCoeffs1` blocks both use it, and the Review step and the Force Breakdown header show it.
-  Nothing in the UI changes it, so moments about another point need a later epic.
+- **Force reference inputs are the user's:** with monitoring on, the moment centre, density, `lRef`, `Aref`, and the
+  directions have no default and no chord prefill (decision 103), so the coefficients are only as meaningful as those
+  inputs. KkBQccl checked one real case on v2406 and OpenFOAM 11, not every case.
 - **The 3D viewport has no depth testing:** the paint callback draws into `egui`'s own shared,
   color-only render pass, which has no depth attachment to give a depth-testing pipeline. A
   concave or self-occluding mesh may show triangles in submission order rather than true
@@ -1239,19 +1386,17 @@ Refusing it, rather than converting, follows CLAUDE.md's no-silent-fallback rule
   `snappyHexMesh -parallel`, `reconstructParMesh`, and the Decomposing/Solving/Reconstructing stages are
   exercised with simulated processor directories (`StubBackend::with_simulated_decomposition`). Their real
   behavior against OpenFOAM is the nightly validation gate's job.
-- **Derived fields and forces are verified against hand-written fixtures:** the forces output layouts
-  (decision 58) and the wall-model shear/y+ (decision 57) are exact for the analytic reference fixtures
-  but unconfirmed against a real OpenFOAM run.
-- **The written case is unverified against a real solver run:** `dict_writer` tests check file contents
-  by keyword (decision 59). The nightly WSL2 gate should confirm that `simpleFoam` (v2406) and the
-  `incompressibleFluid` module (OpenFOAM 11) accept the case, that SIMPLE vs PIMPLE settings are right
-  under OpenFOAM 11, and that OpenFOAM 11 provides `simpleFoam` at all (run-control launches it by name).
+- **Derived fields are verified against hand-written fixtures:** the wall-model shear/y+ (decision 57) is exact
+  for the analytic reference fixtures but unconfirmed against a real OpenFOAM run. The forces output layouts
+  (decision 58) were confirmed on real v2406 and OpenFOAM 11 runs in Epic KkBQccl.
+- **The written case is verified on one real case per version only:** Epic 5VCJdAl's headless run wrote the case
+  and ran it to `End` on v2406 (`simpleFoam`) and on OpenFOAM 11 (`foamRun -solver incompressibleFluid`, decision 101),
+  matching hand runs. The app launches OpenFOAM 11 through `foamRun`, not by the name `simpleFoam`. Whether the
+  SIMPLE vs PIMPLE settings are right under OpenFOAM 11 is not reviewed beyond that one run. The nightly gate should
+  add more cases.
 - **Wizard patch names are the real mesh's, not the geometry's:** the wizard reads
   `constant/polyMesh/boundary` after meshing, so it is unaffected by snappyHexMesh naming differences.
   Before meshing it uses the planned names, which may differ from the real ones.
-- **OpenFOAM distribution name is hardcoded to `"Ubuntu"`:** no Settings > OpenFOAM distribution
-  picker exists yet (`crates/app/src/screens/mesh_workspace.rs::DEFAULT_DISTRIBUTION`) — the same
-  gap the pre-existing "Simulate WSL2 error" debug button already had.
 - **Re-run on an unlocked run starts a new solver run in the current case folder,** not in the run's own
   case folder.
 - **Recovery banner times are UTC:** the project has no time-zone library, so "Changes after HH:MM:SS UTC"
@@ -1280,9 +1425,9 @@ Refusing it, rather than converting, follows CLAUDE.md's no-silent-fallback rule
 - **Layer-coverage log format is fixture-tested only:** `meshing::layer_coverage` recognizes one
   documented line shape. Real `snappyHexMesh` output varies across OpenFOAM versions and has not
   been checked against a real run.
-- **ESI v2406 `coefficient.dat` layout is from the published documentation:** it has not been
-  confirmed against a real v2406 run. The same applies to the `force.dat`/`moment.dat` layout
-  (decision 79).
+- **The v2406 coefficient layout is confirmed on one real run:** the documented `coefficient.dat` column set was
+  wrong, and the reader now reads the real header (decision 106). The `force.dat`/`moment.dat` layout was also
+  read from a real v2406 run (Epic KkBQccl). Other v2406 cases with other function objects are not covered by that test.
 - **2D cases are not supported by the GCI study:** `numerical-trust::study` hard-codes `dimension: 3`,
   and `rescale_block_mesh_cells` also refines the one-cell empty direction. A 2D case such as
   pitzDaily would get wrong refinement ratios and a two-cell-thick refined mesh. The fix needs a
@@ -1303,5 +1448,19 @@ Refusing it, rather than converting, follows CLAUDE.md's no-silent-fallback rule
 - **Intermittent menu test:** `gui::tests::test_standard_menus_and_roles` failed once in about six
   full `cargo test -p app` runs and passed on rerun. It builds a native `muda` menu, which the GCI
   epic does not touch. It may be a native menu race between parallel test threads.
-- **OpenFOAM distribution name is still hardcoded to `"Ubuntu"`** in both `MeshWorkspace` and
-  `RunMonitoring` (`DEFAULT_DISTRIBUTION`). Unchanged by Epic cWg5k62.
+- **Mesh or Run refusal banners stay stale until relaunch (issue #98):** after a Mesh or Run refusal, S-02 and
+  S-04 keep the refusal banner and their Mesh/Run control stays hidden, even once a usable installation is chosen.
+  Only a relaunch clears it. No anchor TOR states the after-fix behaviour (Epic 5VCJdAl review).
+- **Real-solver test work-arounds (issues #80, #95):** the real force test meshes on two cores, because a one-core
+  `snappyHexMesh -parallel` aborts on v2406 (#80). On OpenFOAM 11 it runs `reconstructPar -constant` by hand, because
+  `reconstructParMesh` only prints a deprecation notice (#95). Remove both work-arounds once those issues are fixed.
+- **Pre-existing solver issue (#79):** a parallel solve after a parallel mesh refuses stale `processor*` folders. The
+  convergence study hit it on its second solve, and S-02 hits it through the shared `%TEMP%\stokesfoam-case`.
+- **Not seen on screen (Epic 5VCJdAl):** the "no WSL2 distribution at all" state (TOR-04-AIcOrC3), which would mean
+  uninstalling WSL, and the S-04 Run refusals (TOR-04-Dlcn7iN, TOR-04-RwbAli4, TOR-04-GAvLFt0 Run). Both rest on the
+  egui-context tests and on inspection of the code path.
+- **Mesh with no geometry is a silent no-op, and a project saved before the `geometry` field can't be reopened:**
+  `start_mesh_run` returns early when no geometry is imported, and a project saved before the `geometry` field
+  existed fails to load with "missing field `geometry`" (observed in Epic 5VCJdAl's verification).
+- **The real-meshing test cube yields only a `domain` patch:** the ignored real tests pass, but they do not exercise
+  wall patches, so wall-based force output is covered only by the stub and fixture tests.
