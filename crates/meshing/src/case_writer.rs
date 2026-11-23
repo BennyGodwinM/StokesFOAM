@@ -548,6 +548,24 @@ pub fn write_case(
             "the material point has a coordinate that is not a finite number",
         ));
     }
+    // Issue #83 review: no silent fallback for a domain or S-01 box that cannot be meshed.
+    if let Some(problem) = domain
+        .upstream_problem()
+        .or_else(|| domain.downstream_problem())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{problem} (Domain & Refinement, Geometry Workspace S-01)"),
+        ));
+    }
+    for (i, b) in refinement_boxes.iter().enumerate() {
+        if let Some(problem) = b.problem(i + 1) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{problem} (Domain & Refinement, Geometry Workspace S-01)"),
+            ));
+        }
+    }
     settings
         .validate()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -846,7 +864,21 @@ fn snappy_hex_mesh_dict_text(
 /// the whole mesh. Errors (rather than writing an unrefined copy) when the dict has no `hex`
 /// block or a block's cell counts cannot be read.
 pub fn rescale_block_mesh_cells(dict_text: &str, factor: f64) -> std::io::Result<String> {
+    rescale_block_mesh_cells_except(dict_text, factor, None)
+}
+
+/// `rescale_block_mesh_cells`, leaving every block's cell count along local axis `keep_axis`
+/// (0, 1 or 2: the hex's x1, x2, x3 directions) as it is — issue #41: a 2D case's one-cell
+/// direction must stay one cell thick when the convergence study refines it.
+pub fn rescale_block_mesh_cells_except(
+    dict_text: &str,
+    factor: f64,
+    keep_axis: Option<usize>,
+) -> std::io::Result<String> {
     let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
+    if keep_axis.is_some_and(|k| k > 2) {
+        return Err(invalid("the axis to keep must be 0, 1 or 2"));
+    }
     if !(factor.is_finite() && factor > 0.0) {
         return Err(invalid("refinement factor must be a positive number"));
     }
@@ -884,7 +916,14 @@ pub fn rescale_block_mesh_cells(dict_text: &str, factor: f64) -> std::io::Result
         }
         let scaled: Vec<String> = counts
             .iter()
-            .map(|&n| ((n as f64 * factor).round() as u64).max(1).to_string())
+            .enumerate()
+            .map(|(axis, &n)| {
+                if Some(axis) == keep_axis {
+                    n.to_string()
+                } else {
+                    ((n as f64 * factor).round() as u64).max(1).to_string()
+                }
+            })
             .collect();
         out.push_str(&tail[..c_open]);
         out.push_str(&format!("({})", scaled.join(" ")));
@@ -1480,6 +1519,65 @@ mod tests {
         }
     }
 
+    /// Issue #83 review (no silent fallback): an S-01 box with a half-size of 0, a negative
+    /// value, infinity, or NaN, or a domain chord value that is not greater than 0, is refused
+    /// with the problem and its place named, and nothing is written.
+    #[test]
+    fn test_issue_83_write_case_refuses_invalid_box_or_domain() {
+        let (mesh, patches) = wing_fuselage();
+        let good_domain = DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 1.0,
+        };
+        let good_box = RefinementBox {
+            center: [0.0, 0.0, 0.0],
+            half_extents: [1.0, 1.0, 1.0],
+        };
+        let mut cases: Vec<(DomainBox, RefinementBox, &str)> = Vec::new();
+        for bad in [0.0f32, -1.0, f32::INFINITY, f32::NAN] {
+            let mut b = good_box;
+            b.half_extents[2] = bad;
+            cases.push((
+                good_domain,
+                b,
+                "Box 1 half-size Z must be a number greater than 0. Enter a positive size. \
+                 (Domain & Refinement, Geometry Workspace S-01)",
+            ));
+        }
+        for bad in [-1.0f64, f64::NAN] {
+            cases.push((
+                DomainBox {
+                    upstream_chords: 1.0,
+                    downstream_chords: bad,
+                },
+                good_box,
+                "Downstream (chords) must be a number of 0 or more. Enter 0 or a positive number of \
+                 chords. (Domain & Refinement, Geometry Workspace S-01)",
+            ));
+        }
+        for (i, (domain, b, message)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "stokesfoam-case-writer-issue-83-{}-{i}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Metre,
+                &domain,
+                &[b],
+                &patches,
+                [-1.0, 0.0, 0.0],
+                &settings_for(&mesh, &patches),
+            )
+            .expect_err("must be refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), message);
+            assert!(!dir.join("system/snappyHexMeshDict").exists());
+        }
+    }
+
     #[test]
     fn test_is_valid_openfoam_word() {
         assert!(is_valid_openfoam_word("inlet"));
@@ -1511,6 +1609,53 @@ mod tests {
             original,
             "only the cell counts change"
         );
+    }
+
+    /// Issue #41: `rescale_block_mesh_cells` is now a wrapper; its output is unchanged —
+    /// byte for byte what the pre-#41 implementation wrote (every count scaled, rounded, at
+    /// least 1) and what the new function writes with no axis kept.
+    #[test]
+    fn test_issue_41_rescale_block_mesh_cells_output_unchanged() {
+        let dict = "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (18 30 1) simpleGrading (1 1 1)\n    \
+                    hex (1 8 9 2 5 10 11 6) (180 30 1) simpleGrading (1 1 1)\n);\n";
+        let want_root2 =
+            "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (25 42 1) simpleGrading (1 1 1)\n    \
+                          hex (1 8 9 2 5 10 11 6) (255 42 1) simpleGrading (1 1 1)\n);\n";
+        let want_two = "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (36 60 2) simpleGrading (1 1 1)\n    \
+                        hex (1 8 9 2 5 10 11 6) (360 60 2) simpleGrading (1 1 1)\n);\n";
+        assert_eq!(
+            rescale_block_mesh_cells(dict, std::f64::consts::SQRT_2).unwrap(),
+            want_root2
+        );
+        assert_eq!(rescale_block_mesh_cells(dict, 2.0).unwrap(), want_two);
+        for factor in [std::f64::consts::SQRT_2, 2.0, 4.0, 1e-6] {
+            assert_eq!(
+                rescale_block_mesh_cells(dict, factor).unwrap(),
+                rescale_block_mesh_cells_except(dict, factor, None).unwrap()
+            );
+        }
+    }
+
+    /// Issue #41: a 2D case's one-cell axis (here x3, in every block) stays at 1 while the two
+    /// in-plane axes are refined; any other kept axis is left as it is too, and an axis index
+    /// above 2 is an error.
+    #[test]
+    fn test_issue_41_kept_axis_stays_one_cell_thick() {
+        let dict = "blocks\n(\n    hex (0 1 2 3 4 5 6 7) (18 30 1) simpleGrading (1 1 1)\n    \
+                    hex (1 8 9 2 5 10 11 6) (180 30 1) simpleGrading (1 1 1)\n);\n";
+        let r2 = rescale_block_mesh_cells_except(dict, 2.0, Some(2)).unwrap();
+        assert!(
+            r2.contains("(36 60 1)") && r2.contains("(360 60 1)"),
+            "{r2}"
+        );
+        let r4 = rescale_block_mesh_cells_except(dict, 4.0, Some(2)).unwrap();
+        assert!(
+            r4.contains("(72 120 1)") && r4.contains("(720 120 1)"),
+            "{r4}"
+        );
+        let kept_x = rescale_block_mesh_cells_except(dict, 2.0, Some(0)).unwrap();
+        assert!(kept_x.contains("(18 60 2)"), "{kept_x}");
+        assert!(rescale_block_mesh_cells_except(dict, 2.0, Some(3)).is_err());
     }
 
     #[test]

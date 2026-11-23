@@ -4,6 +4,7 @@ pub mod derived_fields;
 pub mod field_reader;
 pub mod forces_reader;
 pub mod poly_mesh;
+pub mod reconstruct_marker;
 pub mod report;
 
 #[derive(Clone, Debug, PartialEq)]

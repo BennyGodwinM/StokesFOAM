@@ -323,6 +323,12 @@ pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
             "Could not read the mesh: constant/polyMesh is damaged or inconsistent.",
             "Re-run the mesher for this case, then retry.",
         ),
+        CaseLoadError::Reconstructing => (
+            "Could not read the result fields: the final time is still being reconstructed, or a \
+             reconstruct was stopped before it finished.",
+            "Wait for the run to finish, or click Resume on Run & Monitor to reconstruct it \
+             again, then retry.",
+        ),
         CaseLoadError::Cancelled => (
             "Loading the result fields was cancelled.",
             "Click Retry to load them again.",
@@ -2119,6 +2125,53 @@ mod tests {
         screen.wait_for_load();
         assert_eq!(screen.state, ScreenState::Populated);
 
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Issue #134: a final time named by `.stokesfoam-reconstructing` that is not a whole copy of
+    /// the processor results is refused with its own message (not shown as the result) — even
+    /// though its `U` and `p` are complete — and once the time is whole (the marker is stale
+    /// after a crash and a by-hand reconstruct), it loads.
+    #[test]
+    fn test_issue_134_a_marked_partial_final_time_is_not_shown_as_the_result() {
+        let case_dir = unique_dir("marked-partial");
+        write_poly_mesh(&case_dir);
+        write_fields(&case_dir.join("500"));
+        write_fields(&case_dir.join("processor0").join("500"));
+        std::fs::write(
+            case_dir.join("processor0/500/phi"),
+            "x
+// ****
+",
+        )
+        .unwrap();
+        std::fs::write(
+            case_dir.join(post_processing::reconstruct_marker::MARKER),
+            "500",
+        )
+        .unwrap();
+
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "plane.stl");
+        assert_eq!(screen.state, ScreenState::Error);
+        assert_eq!(
+            screen.error.clone().unwrap().display_text(),
+            "Could not read the result fields: the final time is still being reconstructed, or a \
+             reconstruct was stopped before it finished. Wait for the run to finish, or click \
+             Resume on Run & Monitor to reconstruct it again, then retry."
+        );
+
+        // The same time, whole (reconstructed by hand): the stale marker no longer blocks it.
+        std::fs::write(
+            case_dir.join("500/phi"),
+            "x
+// ****
+",
+        )
+        .unwrap();
+        screen.retry(Instant::now());
+        screen.wait_for_load();
+        assert_eq!(screen.state, ScreenState::Populated);
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 

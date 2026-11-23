@@ -43,6 +43,9 @@ pub enum CaseLoadError {
     /// TOR-05-NdYX1ws: the final time directory is missing `U`/`p`, or a field file is
     /// truncated, mistyped, or shorter than the mesh — it is still being written.
     Incomplete,
+    /// Issue #134: the final time at the case root is named by `.stokesfoam-reconstructing` and
+    /// is not a whole reconstruction — a reconstruct is still writing it, or was stopped.
+    Reconstructing,
     /// The user cancelled the load.
     Cancelled,
 }
@@ -102,6 +105,9 @@ fn check(cancel: &AtomicBool) -> Result<(), CaseLoadError> {
 /// Loads `case_dir` for Post-Processing. Returns `Cancelled` as soon as `cancel` is seen set.
 pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, CaseLoadError> {
     check(cancel)?;
+    if crate::reconstruct_marker::incomplete_marked_time(case_dir).is_some() {
+        return Err(CaseLoadError::Reconstructing);
+    }
     let Some((time_dir, time_name)) = final_result_time_dir(case_dir) else {
         return Err(if has_processor_dirs(case_dir) {
             CaseLoadError::DecomposedOnly

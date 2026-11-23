@@ -22,6 +22,74 @@ pub const DENSITY_MARKER: &str =
 /// same value.
 pub const FORCE_OUTPUT_PRECISION: u32 = 12;
 
+/// Issue #97: the comment line every `<patch>_forces` block StokesFOAM writes carries, followed
+/// by that block's own entry name — so switching monitoring off removes exactly the entries the
+/// app wrote, even after their patch has left the mesh, and never a user's copy saved under
+/// another name (its marker still names the original).
+pub const OWNER_MARKER: &str = "// StokesFOAM: wrote this function object as ";
+
+/// Issue #97: whether the `functions` entry `name`, with block `body` (braces included), is a
+/// `forces` function object StokesFOAM wrote — in any of the forms it has written:
+/// - since issue #97: an `OWNER_MARKER` line naming `name` itself — and a block with any owner
+///   marker is decided by it alone (issue #108);
+/// - Epic KkBQccl (no owner marker): the `DENSITY_MARKER` line and `patches (<p>);` where
+///   `name` is `<p>_forces`;
+/// - before Epic KkBQccl (no marker): exactly the template written then for patch `<p>` —
+///   `type forces`, `libs ("libforces.so")`, `patches (<p>)`, `rho rhoInf`, `rhoInf 1`,
+///   `CofR (x y z)`, `writeControl writeTime`, `writeInterval 1`, and nothing else.
+///
+/// A block the user wrote or copied under another `_forces` name matches none of them.
+pub fn is_stokesfoam_forces_entry(name: &str, body: &str) -> bool {
+    let Some(patch) = name.strip_suffix("_forces") else {
+        return false;
+    };
+    let lines: Vec<String> = body
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    // Issue #108: a block that carries an owner marker is decided by it alone — a user's copy
+    // saved under another name (and perhaps pointed at another patch) still names the entry it
+    // was copied from, so it is the user's, whatever the older rules below would say.
+    let owner = OWNER_MARKER.trim_end();
+    let owners: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix(owner).map(str::trim))
+        .collect();
+    if !owners.is_empty() {
+        return owners.contains(&name);
+    }
+    let own_patches = format!("patches ({patch});");
+    if lines.iter().any(|l| l == DENSITY_MARKER) && lines.contains(&own_patches) {
+        return true;
+    }
+    let cofr_ok = |l: &str| {
+        l.strip_prefix("CofR (")
+            .and_then(|r| r.strip_suffix(");"))
+            .is_some_and(|v| {
+                let parts: Vec<&str> = v.split(' ').collect();
+                parts.len() == 3 && parts.iter().all(|p| p.parse::<f64>().is_ok())
+            })
+    };
+    let template = [
+        "{",
+        "type forces;",
+        "libs (\"libforces.so\");",
+        own_patches.as_str(),
+        "rho rhoInf;",
+        "rhoInf 1;",
+        "",
+        "writeControl writeTime;",
+        "writeInterval 1;",
+        "}",
+    ];
+    lines.len() == template.len()
+        && lines
+            .iter()
+            .zip(template)
+            .all(|(l, t)| if t.is_empty() { cofr_ok(l) } else { l == t })
+}
+
 /// The name of `patch`'s `forces` function object.
 pub fn forces_entry_name(patch: &str) -> String {
     format!("{patch}_forces")
@@ -43,6 +111,7 @@ pub fn forces_function_object_text(wall_patches: &[String], refs: &ForceReferenc
             concat!(
                 "    {name}\n",
                 "    {{\n",
+                "        {owner}{name}\n",
                 "        {marker}\n",
                 "        type            forces;\n",
                 "        libs            (\"libforces.so\");\n",
@@ -56,6 +125,7 @@ pub fn forces_function_object_text(wall_patches: &[String], refs: &ForceReferenc
                 "    }}\n",
             ),
             name = forces_entry_name(patch),
+            owner = OWNER_MARKER,
             marker = DENSITY_MARKER,
             patch = patch,
             rho = refs.rho_inf,
@@ -174,7 +244,7 @@ mod tests {
         write_forces_function_objects(&dir, &patches, &refs([0.5, 0.0, 0.0], 998.0)).unwrap();
 
         let text = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
-        assert_eq!(text.matches("wing_forces").count(), 1, "{text}");
+        assert_eq!(text.matches("\n    wing_forces\n").count(), 1, "{text}");
         assert!(text.contains("CofR            (0.5 0 0);"));
         assert!(text.contains("rhoInf          998;"));
         assert!(!text.contains("CofR            (0 0 0);"));

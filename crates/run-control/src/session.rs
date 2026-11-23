@@ -325,6 +325,122 @@ fn restore_stop_at_line(case_dir: &Path, original: Option<String>) -> Result<(),
     std::fs::write(&path, out).map_err(|e| format!("system/controlDict could not be written ({e})"))
 }
 
+/// Issue #84: the file in the case folder that names the final time a running reconstruct is
+/// writing at the case root, while that time is incomplete there. It exists only between the
+/// start of `reconstructPar` and its successful end.
+pub const RECONSTRUCT_MARKER: &str = post_processing::reconstruct_marker::MARKER;
+
+/// Issue #134: what `discard_incomplete_reconstruct` did with the time the marker names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconstructCleanup {
+    /// The root time was half-written (or absent files/footer): it was removed.
+    Removed(String),
+    /// The root time is a whole reconstruction of the processor copy (a by-hand
+    /// `reconstructPar` after a crash, say): it was kept, and only the stale marker went.
+    KeptWhole(String),
+}
+
+/// The latest time directory directly under `dir` (a folder whose name is a number), by value.
+fn latest_time_name(dir: &Path) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let value = name.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some((value, name))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, name)| name)
+}
+
+/// Issue #84: before `reconstructPar -latestTime -newTimes` starts, records the time it will
+/// write at the case root (the latest time in `processor0`) in `RECONSTRUCT_MARKER` — unless
+/// that time is already at the root, when `-newTimes` writes nothing. A marker left by an
+/// earlier, unfinished reconstruct is acted on first (`discard_incomplete_reconstruct`).
+pub fn begin_reconstruct_marker(case_dir: &Path) -> Result<(), String> {
+    discard_incomplete_reconstruct(case_dir).map_err(|e| {
+        format!(
+            "an earlier incomplete reconstruct could not be cleaned up ({e}). Close any program \
+             using the case folder, then try again."
+        )
+    })?;
+    let Some(time) = latest_time_name(&case_dir.join("processor0")) else {
+        return Ok(());
+    };
+    if case_dir.join(&time).exists() {
+        return Ok(());
+    }
+    std::fs::write(case_dir.join(RECONSTRUCT_MARKER), &time).map_err(|e| {
+        format!(
+            "could not write {RECONSTRUCT_MARKER} in the case folder ({e}). Check the project \
+             folder is writable, then try again."
+        )
+    })
+}
+
+/// Issue #84: removes the root time folder `RECONSTRUCT_MARKER` names (the marker stays) and
+/// returns its name. Only a plain time name (a number) is ever acted on.
+fn remove_marked_time(case_dir: &Path) -> std::io::Result<Option<ReconstructCleanup>> {
+    let marker = case_dir.join(RECONSTRUCT_MARKER);
+    let time = match std::fs::read_to_string(&marker) {
+        Ok(text) => text.trim().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if time.parse::<f64>().map_or(true, |v| !v.is_finite()) {
+        return Ok(None);
+    }
+    let folder = case_dir.join(&time);
+    if folder.is_dir() {
+        if post_processing::reconstruct_marker::time_folder_is_complete(case_dir, &time) {
+            return Ok(Some(ReconstructCleanup::KeptWhole(time)));
+        }
+        std::fs::remove_dir_all(&folder)?;
+    }
+    Ok(Some(ReconstructCleanup::Removed(time)))
+}
+
+/// Issue #84: a reconstruct that was stopped or failed may have left its final time
+/// half-written at the case root, and `-newTimes` would then skip that time on every later
+/// reconstruct, leaving the results silently incomplete. If `RECONSTRUCT_MARKER` is present,
+/// removes the root time folder it names — unless that folder is a whole reconstruction of the
+/// processor copy (issue #134: the user ran `reconstructPar` by hand after a crash), which is
+/// kept — then the marker. The processor folders still hold the complete time, so the next
+/// reconstruct rebuilds a removed one whole.
+pub fn discard_incomplete_reconstruct(
+    case_dir: &Path,
+) -> std::io::Result<Option<ReconstructCleanup>> {
+    let removed = remove_marked_time(case_dir)?;
+    match std::fs::remove_file(case_dir.join(RECONSTRUCT_MARKER)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(removed)
+}
+
+/// Issues #84 / #134: the log line for what `discard_incomplete_reconstruct` did (`origin` is
+/// appended after the time, e.g. " left by an earlier run"); empty when there was no marker.
+fn cleanup_log_line(result: std::io::Result<Option<ReconstructCleanup>>, origin: &str) -> String {
+    match result {
+        Ok(Some(ReconstructCleanup::Removed(time))) => format!(
+            "StokesFOAM: removed the incomplete reconstructed time {time}{origin}; it is \
+             reconstructed again from the processor folders next time\n"
+        ),
+        Ok(Some(ReconstructCleanup::KeptWhole(time))) => format!(
+            "StokesFOAM: kept the reconstructed time {time}{origin}: it is a whole copy of the \
+             processor results (reconstructed by hand?), so it is used as it is\n"
+        ),
+        Ok(None) => String::new(),
+        Err(e) => format!(
+            "StokesFOAM: the incomplete reconstructed time could not be removed ({e}); delete \
+             it from the case folder before post-processing\n"
+        ),
+    }
+}
+
 /// TOR-04-RGQuJRC / issue #84: the arguments of a parallel run's `reconstructPar` —
 /// `-latestTime -newTimes -case <case>`. `-latestTime` reconstructs the final time directory
 /// only: the app's cases write every iteration, and reconstructing them all took 10+ minutes on
@@ -370,6 +486,18 @@ impl RunSession {
         let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
             .map_err(|e| BackendError::ProcessError(e.to_string()))?;
 
+        // Issue #84: a reconstruct that was stopped or failed may have left its final time
+        // half-written at the case root; nothing runs (or resumes) from it.
+        let mut log_text = String::new();
+        match discard_incomplete_reconstruct(case_dir) {
+            Ok(found) => log_text.push_str(&cleanup_log_line(Ok(found), " left by an earlier run")),
+            Err(e) => {
+                return Err(BackendError::ProcessError(format!(
+                    "an incomplete reconstructed time could not be removed from the case folder \
+                     ({e}). Close any program using the case folder, then try again."
+                )))
+            }
+        }
         let stage = if num_cores > 1 {
             case_writer::dict_writer::write_decompose_par_dict(case_dir, num_cores).map_err(
                 |e| {
@@ -405,7 +533,7 @@ impl RunSession {
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
             force_coeffs_tail: ForceCoeffsTail::default(),
-            log_text: String::new(),
+            log_text,
             status: RunStatus::Running,
             failure: None,
             convergence_criterion: None,
@@ -536,21 +664,36 @@ impl RunSession {
             self.final_write_note = Some(e);
         }
         if self.num_cores > 1 {
-            let case_dir_arg = self.case_dir_arg.clone();
-            match self.backend.start(
-                &self.distribution,
-                "reconstructPar",
-                &reconstruct_args(case_dir_arg),
-            ) {
-                Ok(()) => {
-                    self.stage = Stage::Reconstructing;
-                    RunEvent::Progress
-                }
-                Err(e) => self.fail(RunFailure::from_start_error(e)),
-            }
+            self.start_reconstruct()
         } else {
             self.status = RunStatus::Converged;
             RunEvent::Converged
+        }
+    }
+
+    /// TOR-04-RGQuJRC / issue #84: starts `reconstructPar -latestTime -newTimes`. When the final
+    /// time is not at the case root yet, `RECONSTRUCT_MARKER` names it first, so a reconstruct
+    /// that is stopped or fails never leaves a half-written root time folder that `-newTimes`
+    /// would then skip on every later reconstruct (see `discard_incomplete_reconstruct`).
+    fn start_reconstruct(&mut self) -> RunEvent {
+        if let Err(e) = begin_reconstruct_marker(&self.case_dir) {
+            return self.fail(RunFailure::StartFailed(e));
+        }
+        let case_dir_arg = self.case_dir_arg.clone();
+        match self.backend.start(
+            &self.distribution,
+            "reconstructPar",
+            &reconstruct_args(case_dir_arg),
+        ) {
+            Ok(()) => {
+                self.stage = Stage::Reconstructing;
+                RunEvent::Progress
+            }
+            Err(e) => {
+                // Nothing started, so nothing was written.
+                let _ = std::fs::remove_file(self.case_dir.join(RECONSTRUCT_MARKER));
+                self.fail(RunFailure::from_start_error(e))
+            }
         }
     }
 
@@ -666,19 +809,34 @@ impl RunSession {
         self.drain_output_into_log();
         match self.backend.try_wait() {
             Some(Ok(0)) => {
+                // Issue #84: the final time is complete at the case root.
+                let _ = std::fs::remove_file(self.case_dir.join(RECONSTRUCT_MARKER));
                 self.finish_after_solve();
                 match self.status {
                     RunStatus::Converged => RunEvent::Converged,
                     _ => RunEvent::FinishedNotConverged,
                 }
             }
-            Some(Ok(code)) => self.fail(RunFailure::ProgramExited {
-                program: "reconstructPar".to_string(),
-                code,
-            }),
-            Some(Err(_)) => self.unreachable(),
+            Some(Ok(code)) => {
+                self.discard_incomplete_reconstruct_into_log();
+                self.fail(RunFailure::ProgramExited {
+                    program: "reconstructPar".to_string(),
+                    code,
+                })
+            }
+            Some(Err(_)) => {
+                self.discard_incomplete_reconstruct_into_log();
+                self.unreachable()
+            }
             None => RunEvent::NoChange,
         }
+    }
+
+    /// Issue #84: removes the root time folder an unfinished reconstruct was writing (see
+    /// `discard_incomplete_reconstruct`), and says so in the log.
+    fn discard_incomplete_reconstruct_into_log(&mut self) {
+        let line = cleanup_log_line(discard_incomplete_reconstruct(&self.case_dir), "");
+        self.log_text.push_str(&line);
     }
 
     fn poll_solving(&mut self) -> RunEvent {
@@ -714,19 +872,7 @@ impl RunSession {
                     });
                 }
                 if self.num_cores > 1 {
-                    let case_dir_arg = self.case_dir_arg.clone();
-                    let start_result = self.backend.start(
-                        &self.distribution,
-                        "reconstructPar",
-                        &reconstruct_args(case_dir_arg),
-                    );
-                    match start_result {
-                        Ok(()) => {
-                            self.stage = Stage::Reconstructing;
-                            RunEvent::Progress
-                        }
-                        Err(e) => self.fail(RunFailure::from_start_error(e)),
-                    }
+                    self.start_reconstruct()
                 } else {
                     self.finish_after_solve();
                     match self.status {
@@ -851,6 +997,9 @@ impl RunSession {
             }
         }
         self.drain_output_into_log();
+        // Issue #84: a reconstruct that was stopped has ended for good now, so its half-written
+        // root time goes (a whole one is kept, issue #134).
+        self.discard_incomplete_reconstruct_into_log();
         match then {
             AfterStop::Stopped => {
                 self.status = RunStatus::Stopped;
@@ -1360,6 +1509,153 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
 
         assert!(dir.join("1000").exists(), "final time dir reconstructed");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A case whose processor folders hold time 1000 (what the parallel solver wrote), with a
+    /// stub that "reconstructs" by creating `1000/` at the root as soon as reconstructPar starts.
+    fn reconstruct_case(label: &str) -> (PathBuf, StubBackend) {
+        let dir = unique_dir(label);
+        for i in 0..2 {
+            std::fs::create_dir_all(dir.join(format!("processor{i}/1000"))).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let backend = StubBackend::new().with_simulated_decomposition(2, "1000");
+        (dir, backend)
+    }
+
+    /// Polls until the run is in its reconstruct stage.
+    fn poll_to_reconstruct(session: &mut RunSession) {
+        let mut polls = 0;
+        while session.stage_text() != Some("Reconstructing the final time") {
+            session.poll();
+            polls += 1;
+            assert!(polls < 50, "never reached the reconstruct stage");
+        }
+    }
+
+    /// Issues #84 / #101 / #134: Stop during the reconstruct waits for the reconstructPar to
+    /// end (the half-written time stays, and the marker keeps Post-Processing off it), then
+    /// removes the incomplete root time and the marker, so `-newTimes` cannot skip it later.
+    #[test]
+    fn test_issue_84_stop_during_reconstruct_removes_the_incomplete_root_time() {
+        let (dir, backend) = reconstruct_case("issue-84-stop-reconstruct");
+        let backend = backend.with_delay_polls(3).with_exit_after_cancel_polls(2);
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        poll_to_reconstruct(&mut session);
+        assert!(dir.join("1000").is_dir(), "being written");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECONSTRUCT_MARKER)).unwrap(),
+            "1000"
+        );
+        session.cancel().unwrap();
+        // Stopping: the process has not ended, so nothing is removed yet, and the marked time
+        // is already refused by Post-Processing.
+        assert!(session.is_stopping());
+        assert!(dir.join("1000").is_dir());
+        assert_eq!(
+            post_processing::reconstruct_marker::incomplete_marked_time(&dir).as_deref(),
+            Some("1000")
+        );
+        let mut polls = 0;
+        while session.status == RunStatus::Running {
+            session.poll();
+            polls += 1;
+            assert!(polls < 20);
+        }
+        assert_eq!(session.status, RunStatus::Stopped);
+        assert!(!dir.join("1000").exists(), "incomplete time removed");
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists(), "marker cleared");
+        assert!(session
+            .log_text()
+            .contains("removed the incomplete reconstructed time 1000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #134: a stale marker left by a crash, with the time reconstructed by hand
+    /// afterwards (a whole copy of the processor results), does not discard that time: the next
+    /// run keeps it, clears the marker, and says so.
+    #[test]
+    fn test_issue_134_a_whole_hand_reconstructed_time_is_kept() {
+        let dir = unique_dir("issue-134-keep");
+        let whole = "FoamFile {}\n// ************************************ //\n";
+        for f in ["U", "p"] {
+            for sub in ["processor0/1000", "1000"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+                std::fs::write(dir.join(sub).join(f), whole).unwrap();
+            }
+        }
+        std::fs::write(dir.join(RECONSTRUCT_MARKER), "1000").unwrap();
+        let session = RunSession::start(&v2406(), &dir, Box::new(StubBackend::new()), 1).unwrap();
+        assert!(dir.join("1000/U").is_file(), "the whole time is kept");
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+        assert!(session
+            .log_text()
+            .contains("kept the reconstructed time 1000 left by an earlier run"));
+        // A cut-off copy of the same time is not kept.
+        std::fs::write(dir.join("1000/p"), "FoamFile {}\n(1 2").unwrap();
+        std::fs::write(dir.join(RECONSTRUCT_MARKER), "1000").unwrap();
+        let session = RunSession::start(&v2406(), &dir, Box::new(StubBackend::new()), 1).unwrap();
+        assert!(!dir.join("1000").exists());
+        assert!(session
+            .log_text()
+            .contains("removed the incomplete reconstructed time 1000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #84: a reconstruct that fails removes its incomplete root time and the marker; one
+    /// that succeeds keeps the time and removes the marker.
+    #[test]
+    fn test_issue_84_failed_reconstruct_removes_its_time_and_a_good_one_keeps_it() {
+        let (dir, backend) = reconstruct_case("issue-84-failed-reconstruct");
+        let backend = backend.with_program_exit_code("reconstructPar", 1);
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Failed);
+        assert!(!dir.join("1000").exists());
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+
+        let (dir2, backend) = reconstruct_case("issue-84-good-reconstruct");
+        let mut session = RunSession::start(&v2406(), &dir2, Box::new(backend), 2).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished);
+        assert!(dir2.join("1000").is_dir());
+        assert!(!dir2.join(RECONSTRUCT_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// Issue #84: no marker when the final time is already at the root (`-newTimes` writes
+    /// nothing then) or there is no processor time; a garbage marker never removes anything.
+    #[test]
+    fn test_issue_84_reconstruct_marker_rules() {
+        let dir = unique_dir("issue-84-marker");
+        std::fs::create_dir_all(dir.join("processor0/0.5")).unwrap();
+        std::fs::create_dir_all(dir.join("0.5")).unwrap();
+        begin_reconstruct_marker(&dir).unwrap();
+        assert!(
+            !dir.join(RECONSTRUCT_MARKER).exists(),
+            "already at the root"
+        );
+        std::fs::create_dir_all(dir.join("processor0/0.75")).unwrap();
+        begin_reconstruct_marker(&dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECONSTRUCT_MARKER)).unwrap(),
+            "0.75"
+        );
+        std::fs::write(dir.join(RECONSTRUCT_MARKER), "../system").unwrap();
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        assert_eq!(discard_incomplete_reconstruct(&dir).unwrap(), None);
+        assert!(
+            dir.join("system").is_dir(),
+            "only a time name is ever removed"
+        );
+        assert!(dir.join("0.5").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -427,6 +427,30 @@ impl Wsl2Bridge {
     }
 }
 
+impl Drop for Wsl2Bridge {
+    /// Issue #101: a `cancel` that arrived before the wrapper reported the Linux id could not
+    /// signal the program yet. If the bridge is dropped in that state (a caller that cancels
+    /// and returns, like the meshing runner), the program must not be left running unsignalled:
+    /// signal it if its id has arrived since, else end `wsl.exe` (the wrapper has not yet
+    /// started the program, so nothing else is running).
+    fn drop(&mut self) {
+        if !self.term_pending {
+            return;
+        }
+        let pid = *self.linux_pid.lock().unwrap();
+        match pid {
+            Some(pid) => {
+                let _ = spawn_detached_wsl(kill_process_argv(&self.distribution, pid));
+            }
+            None => {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
+    }
+}
+
 impl Backend for Wsl2Bridge {
     fn start(
         &mut self,
