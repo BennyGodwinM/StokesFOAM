@@ -1274,7 +1274,8 @@ impl StokesFoamApp {
                 if report {
                     self.project_banner = Some(ErrorBanner::new(
                         format!("The change history could not be saved ({e})."),
-                        "Check the project folder is writable and the disk is not full; the edits \n                         will be saved with your next change.",
+                        "Check the project folder is writable and the disk is not full; the edits \
+                         will be saved with your next change.",
                         "Dismiss",
                     ));
                 } else {
