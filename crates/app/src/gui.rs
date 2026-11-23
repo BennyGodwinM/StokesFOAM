@@ -506,6 +506,8 @@ struct StokesFoamApp {
     last_snapshot: ProjectState,
     last_fingerprint: u64,
     reduced_motion: bool,
+    /// Issue #146: whether the "first frame drawn" log line has been written.
+    first_frame_logged: bool,
     /// TOR-08-EV9wIAO / TOR-08-9pSr1Ek: the open project's directory/name (the dir doubles as
     /// where the lock file, recovery segments, and `<name>.stokesfoam.json` all live), and when
     /// autosave last ran.
@@ -707,13 +709,14 @@ impl StokesFoamApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         instance_guard: single_instance::InstanceGuard,
+        state_file: Option<StateFile>,
     ) -> Self {
         let mode = Mode::follow_system();
         cc.egui_ctx
             .set_visuals(theme::egui_visuals(mode.tokens(), mode));
 
         Self::from_state_file(
-            StateFile::in_app_data(),
+            state_file,
             mode,
             detect_reduced_motion(),
             Some(instance_guard),
@@ -814,6 +817,7 @@ impl StokesFoamApp {
             last_snapshot,
             last_fingerprint: 0,
             reduced_motion,
+            first_frame_logged: false,
             open_project_dir: None,
             open_project_name: None,
             pending_recovery: None,
@@ -2359,6 +2363,12 @@ impl eframe::App for StokesFoamApp {
         self.note_system_theme(frame.info().system_theme);
         let wgpu_render_state = frame.wgpu_render_state().cloned();
         self.ui_frame(ctx, wgpu_render_state.as_ref());
+        // Issue #146: the first completed frame says so, with the window's state, so a system
+        // check can tell a process that is drawing from one that is not.
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            tracing::info!("{FIRST_FRAME_DRAWN} ({})", window_note(ctx));
+        }
     }
 }
 
@@ -3139,28 +3149,58 @@ const UNRESPONSIVE_INSTANCE_MESSAGE: (&str, &str) = (
     "Close StokesFOAM (end it in Task Manager if no window is open), then start it again.",
 );
 
-pub fn run() {
+/// Issue #146: the log line written after the first frame the window draws; the system check
+/// requires it, so a process that is up but not drawing cannot pass for one that is.
+pub const FIRST_FRAME_DRAWN: &str = "first frame drawn";
+
+/// Issue #146: what the window looks like to the system as a frame is drawn: whether it is
+/// minimized and how big it is. A prompt "painted" into a minimized or zero-size window is not
+/// visible, so the system check reads this off the log line too.
+pub fn window_note(ctx: &egui::Context) -> String {
+    ctx.input(|i| {
+        let viewport = i.viewport();
+        let size = viewport.inner_rect.map_or_else(
+            || "unknown size".to_string(),
+            |r| format!("{}x{}", r.width(), r.height()),
+        );
+        format!("window minimized: {:?}, {size}", viewport.minimized)
+    })
+}
+
+/// Launches the GUI. Issue #146: `app_data` (the `--app-data` flag, listed in `--help` under
+/// "Advanced/testing") puts the saved state in that folder and the single-instance lock under a
+/// name of its own (one per folder, however the folder is spelled); `None` is a normal launch.
+pub fn run(app_data: Option<std::path::PathBuf>) {
+    let lock_name = match &app_data {
+        Some(dir) => single_instance::lock_name_for(dir).unwrap_or_else(|message| {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }),
+        None => single_instance::DEFAULT_LOCK_NAME.to_string(),
+    };
+    let state_file = match &app_data {
+        Some(dir) => Some(StateFile::at(dir.join(crate::state_file::STATE_FILE_NAME))),
+        None => StateFile::in_app_data(),
+    };
     // TOR-01-mT5p854: acquire the single-instance lock before anything else. A second launch
     // signals the first instance and exits here — it never creates a window. Issue #53: a lock
     // still held by an instance that was just killed is waited out, not taken as a running one.
-    let mut instance_guard = match single_instance::acquire_or_focus(
-        single_instance::DEFAULT_LOCK_NAME,
-        single_instance::FOCUS_WAIT,
-    ) {
-        single_instance::Launch::First(guard) => guard,
-        single_instance::Launch::Focused => return,
-        single_instance::Launch::Unresponsive => {
-            let (problem, next) = UNRESPONSIVE_INSTANCE_MESSAGE;
-            tracing::error!("{problem} {next}");
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("StokesFOAM")
-                .set_description(format!("{problem}\n\n{next}"))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
-            std::process::exit(1);
-        }
-    };
+    let mut instance_guard =
+        match single_instance::acquire_or_focus(&lock_name, single_instance::FOCUS_WAIT) {
+            single_instance::Launch::First(guard) => guard,
+            single_instance::Launch::Focused => return,
+            single_instance::Launch::Unresponsive => {
+                let (problem, next) = UNRESPONSIVE_INSTANCE_MESSAGE;
+                tracing::error!("{problem} {next}");
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("StokesFOAM")
+                    .set_description(format!("{problem}\n\n{next}"))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                std::process::exit(1);
+            }
+        };
 
     let _ = eframe::run_native(
         APP_ID,
@@ -3172,7 +3212,7 @@ pub fn run() {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 egui_ctx.request_repaint();
             });
-            Ok(Box::new(StokesFoamApp::new(cc, instance_guard)))
+            Ok(Box::new(StokesFoamApp::new(cc, instance_guard, state_file)))
         }),
     );
 }
