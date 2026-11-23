@@ -57,6 +57,11 @@ pub fn count_of(n: usize, singular: &str, plural: &str) -> String {
     )
 }
 
+/// TOR-01-puC1MPt: the hint on the original-to-wrapped report line, so 2.86 mm against a 2 mm
+/// wrap resolution is explained on screen, not left for the user to guess.
+pub const WRAP_ORIGINAL_HINT: &str =
+    " (not bounded by the wrap resolution; includes walls buried inside the wrapped solid)";
+
 /// Issue #83 review: `v` to `figures` significant figures, with no trailing zeros
 /// ("2500", "-0.5", "0.01234"), so a small body in metres never reads as 0.00. Non-finite
 /// values read as checked by the field validation ("inf", "NaN").
@@ -784,7 +789,7 @@ impl GeometryWorkspace {
     pub fn wrap_report_original_text(&self) -> Option<String> {
         let (report, units) = self.wrap_report.as_ref()?;
         Some(format!(
-            "Largest deviation of the original surface from the wrapped surface: {:.4} mm",
+            "Largest deviation of the original surface from the wrapped surface: {:.4} mm{WRAP_ORIGINAL_HINT}",
             mesh_length_in_mm(report.original_to_wrapped, *units)
         ))
     }
@@ -1944,6 +1949,10 @@ endsolid cube
             .wrap_report_original_text()
             .unwrap()
             .starts_with("Largest deviation of the original surface from the wrapped surface: "));
+        assert!(screen
+            .wrap_report_original_text()
+            .unwrap()
+            .ends_with(WRAP_ORIGINAL_HINT));
 
         let _ = std::fs::remove_file(&path);
     }

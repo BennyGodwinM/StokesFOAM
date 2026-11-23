@@ -499,7 +499,6 @@ pub fn measure_deviation(
     Ok((wrapped_to_original, original_to_wrapped))
 }
 
-/// Floor division for possibly-negative grid indices.
 /// Issue #44: the empty voxels the occupied band encloses, found without visiting the band's
 /// whole bounding volume (the cost scales with the band, like the rest of the wrap).
 ///
@@ -597,6 +596,7 @@ impl InteriorGaps {
     }
 }
 
+/// Floor division for possibly-negative grid indices.
 fn div_floor(a: i64, b: i64) -> i64 {
     let q = a / b;
     if (a % b != 0) && ((a < 0) != (b < 0)) {
@@ -1218,9 +1218,18 @@ mod tests {
         for t in &mut ring_x.triangles {
             t.swap(1, 2);
         }
+        // And with the hole along Y: (x, y, z) -> (x, z, y).
+        let mut ring_y = ring_z.clone();
+        for v in &mut ring_y.vertices {
+            *v = [v[0], v[2], v[1]];
+        }
+        for t in &mut ring_y.triangles {
+            t.swap(1, 2);
+        }
         for (label, ring, hole, material) in [
             ("hole along Z", &ring_z, [15.0, 15.0, 3.0], [5.0, 15.0, 3.0]),
             ("hole along X", &ring_x, [3.0, 15.0, 15.0], [3.0, 15.0, 5.0]),
+            ("hole along Y", &ring_y, [15.0, 3.0, 15.0], [5.0, 3.0, 15.0]),
         ] {
             let (wrapped, report) = wrap_surface(ring, 2.0).unwrap();
             assert_eq!(report.remaining_open_loops, 0, "{label}");
@@ -1234,5 +1243,117 @@ mod tests {
             );
             assert!(enclosed_volume(&wrapped) > 0.0, "{label}");
         }
+    }
+
+    /// A square plate (30 x 30 mm, 6 mm thick) with a centred through-hole `width` wide along Z.
+    fn plate_with_hole(width: f32) -> TriangleMesh {
+        let (lo, hi) = (15.0 - width / 2.0, 15.0 + width / 2.0);
+        union_of(&[
+            ([0.0, 0.0, 0.0], [30.0, lo, 6.0]),
+            ([0.0, hi, 0.0], [30.0, 30.0, 6.0]),
+            ([0.0, 0.0, 0.0], [lo, 30.0, 6.0]),
+            ([hi, 0.0, 0.0], [30.0, 30.0, 6.0]),
+        ])
+    }
+
+    /// Issue #44: a bent channel stays open. A 30 x 30 x 10 mm block holds an L-shaped tunnel,
+    /// 10 mm wide and 6 mm high, entering from the -X face and leaving by the +Y face; it has
+    /// lids above and below, so the tunnel is reached only from those two faces. The wrap fills
+    /// the block's core but not the tunnel: points in both arms and the bend stay outside, the
+    /// block's walls and lids are inside.
+    #[test]
+    fn test_issue_44_wrap_keeps_a_bent_channel_open() {
+        let block = union_of(&[
+            // Lids.
+            ([0.0, 0.0, 0.0], [30.0, 30.0, 2.0]),
+            ([0.0, 0.0, 8.0], [30.0, 30.0, 10.0]),
+            // Walls around the tunnel (x 0..20 along y 10..20, then y 10..30 along x 10..20).
+            ([0.0, 0.0, 2.0], [30.0, 10.0, 8.0]),
+            ([20.0, 10.0, 2.0], [30.0, 30.0, 8.0]),
+            ([0.0, 20.0, 2.0], [10.0, 30.0, 8.0]),
+        ]);
+        let (wrapped, report) = wrap_surface(&block, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&wrapped), 1);
+        for (what, point) in [
+            ("the entry arm", [4.3, 15.1, 5.2]),
+            ("the bend", [15.1, 15.2, 5.1]),
+            ("the exit arm", [15.2, 26.3, 4.9]),
+        ] {
+            assert!(
+                !crate::domain::point_in_mesh(point, &wrapped),
+                "{what}: the tunnel stays open"
+            );
+        }
+        for (what, point) in [
+            ("the wall beside the exit arm", [25.1, 25.2, 5.1]),
+            ("the wall between the arms", [4.2, 25.3, 5.2]),
+            ("the bottom wall", [15.1, 4.3, 5.2]),
+            ("the lid", [15.1, 15.2, 9.0]),
+        ] {
+            assert!(
+                crate::domain::point_in_mesh(point, &wrapped),
+                "{what}: solid is inside"
+            );
+        }
+    }
+
+    /// Issue #44: a diagonal through-hole stays open. A 30 x 30 x 6 mm plate is built from four
+    /// stacked 1.5 mm layers, each with an 8 x 8 mm hole whose centre moves 2 mm in X per layer,
+    /// so the hole runs diagonally through the plate (each layer's hole overlaps the next).
+    /// The hole's centre line stays outside the wrap in every layer; the plate stays inside.
+    #[test]
+    fn test_issue_44_wrap_keeps_a_diagonal_hole_open() {
+        // Each layer is the 30 x 30 plate minus its hole, as four bars.
+        let mut parts: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        for layer in 0..4 {
+            let (z0, z1) = (layer as f32 * 1.5, (layer + 1) as f32 * 1.5);
+            let cx = 11.0 + layer as f32 * 2.0;
+            let (lo, hi) = (cx - 4.0, cx + 4.0);
+            parts.push(([0.0, 0.0, z0], [30.0, 11.0, z1]));
+            parts.push(([0.0, 19.0, z0], [30.0, 30.0, z1]));
+            parts.push(([0.0, 11.0, z0], [lo, 19.0, z1]));
+            parts.push(([hi, 11.0, z0], [30.0, 19.0, z1]));
+        }
+        let plate = union_of(&parts);
+        let (wrapped, report) = wrap_surface(&plate, 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        // The hole's centre line (15, 15) at each layer's mid height, x = 11 + 2 * layer + 0.1.
+        for layer in 0..4 {
+            let point = [11.1 + layer as f32 * 2.0, 15.1, (layer as f32 + 0.5) * 1.5];
+            assert!(
+                !crate::domain::point_in_mesh(point, &wrapped),
+                "layer {layer}: the diagonal hole stays open at {point:?}"
+            );
+        }
+        for (what, point) in [
+            ("the plate's corner", [3.1, 3.2, 3.0]),
+            ("beside the hole", [26.1, 15.2, 3.1]),
+        ] {
+            assert!(crate::domain::point_in_mesh(point, &wrapped), "{what}");
+        }
+    }
+
+    /// Issue #44: a hole about one band width wide is bridged by design. The band reaches
+    /// `t = h - s/sqrt(2)` (1.43 mm at 2 mm) from the surface, so a gap narrower than `2t`
+    /// (2.86 mm) is closed: a 1.5 mm hole fills in (its centre reads inside the wrap), and a
+    /// 4 mm hole, wider than `2t`, stays open. Neither leaves a cavity or a second shell.
+    #[test]
+    fn test_issue_44_hole_of_one_band_width_is_bridged_and_a_wider_one_stays_open() {
+        let centre = [15.1, 15.2, 3.1];
+        let (bridged, report) = wrap_surface(&plate_with_hole(1.5), 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&bridged), 1);
+        assert!(
+            crate::domain::point_in_mesh(centre, &bridged),
+            "a 1.5 mm hole is bridged (documented: gaps under 2t close)"
+        );
+        let (open, report) = wrap_surface(&plate_with_hole(4.0), 2.0).unwrap();
+        assert_eq!(report.remaining_open_loops, 0);
+        assert_eq!(connected_pieces(&open), 1);
+        assert!(
+            !crate::domain::point_in_mesh(centre, &open),
+            "a 4 mm hole stays open"
+        );
     }
 }

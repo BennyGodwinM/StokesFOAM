@@ -3877,7 +3877,9 @@ fn test_tor_01_puc1mpt_wrap_surface_2mm_watertight_and_both_deviations_match_ind
             .find(|t| t.starts_with(prefix))
             .unwrap_or_else(|| panic!("the report line {prefix:?}"))
             .trim_start_matches(prefix)
-            .trim_end_matches(" mm")
+            .split(" mm")
+            .next()
+            .unwrap()
             .parse()
             .expect("a number of mm")
     };
@@ -3892,6 +3894,13 @@ fn test_tor_01_puc1mpt_wrap_surface_2mm_watertight_and_both_deviations_match_ind
     );
     // The wrapped surface's deviation is at most 2 mm; the original's is reported, not bounded
     // (the overlapping parts' buried walls are farther from the one remaining surface).
+    // The original's line explains itself on screen (2.86 mm against a 2 mm resolution).
+    assert!(
+        text_list(&output)
+            .into_iter()
+            .any(|t| t.ends_with(crate::screens::geometry_workspace::WRAP_ORIGINAL_HINT)),
+        "the hint on the original-to-wrapped line"
+    );
     assert!(wrapped_to_original_mm <= 2.0, "{wrapped_to_original_mm} mm");
     assert!(original_to_wrapped_mm > 2.0, "{original_to_wrapped_mm} mm");
     // And each equals an independent measurement within 1 percent.
