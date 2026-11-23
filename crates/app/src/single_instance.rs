@@ -19,11 +19,39 @@ pub struct InstanceGuard {
 /// tests pass an explicit name so they don't collide with a developer's own running instance.
 pub const DEFAULT_LOCK_NAME: &str = "stokesfoam-single-instance";
 
+/// Issue #146: the lock name for a launch with its own app-data folder (`--app-data`): one per
+/// folder, so a system check's launches never collide with the user's copy or with each other.
+pub fn lock_name_for(app_data: &std::path::Path) -> Result<String, String> {
+    // However the folder is spelled (relative, `.\x`, other letter case, a link), it is the same
+    // folder and so the same lock: two live copies must never share one `app-state.json`. The
+    // folder was made before this is called, so failing to resolve it is a real problem and is
+    // reported, never hashed as given (a second spelling would then get a second lock).
+    let resolved = std::fs::canonicalize(app_data).map_err(|e| {
+        let name = app_data.file_name().map_or_else(
+            || "the folder".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        format!(
+            "Error: the --app-data folder '{name}' could not be resolved ({e}). Check that it \
+             still exists and that you can read it, then run again."
+        )
+    })?;
+    let app_data = resolved.as_path();
+    // FNV-1a over the folder's text: stable, and the name only has to differ between folders.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    // path-ok: hashed to a lock name, never shown
+    for byte in app_data.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Ok(format!("{DEFAULT_LOCK_NAME}-{hash:016x}"))
+}
+
 /// Where the first instance records the loopback port its listener got. The port is assigned by
 /// the OS (any fixed or hashed port can already be taken — e.g. by another program's ephemeral
 /// connection — and then the second launch's signal would never arrive), so a second launch
 /// reads it from here. One file per lock name, so tests and the real app never collide.
-fn port_file(lock_name: &str) -> std::path::PathBuf {
+pub fn port_file(lock_name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("{lock_name}.port"))
 }
 
@@ -402,6 +430,60 @@ pub fn should_show_window(is_first: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #146 review: a folder that cannot be resolved is reported (its name and the cause),
+    /// never hashed as given. Here the folder does not exist; the real launch makes it first, so
+    /// this is what a folder removed in between would give.
+    #[test]
+    fn test_issue_146_an_unresolvable_folder_is_an_error_naming_it() {
+        let missing = std::env::temp_dir()
+            .join(format!("stokesfoam-no-such-folder-{}", std::process::id()))
+            .join("missing-data");
+        let message = lock_name_for(&missing).unwrap_err();
+        assert!(
+            message
+                .starts_with("Error: the --app-data folder 'missing-data' could not be resolved ("),
+            "{message}"
+        );
+        assert!(message.contains("then run again."), "{message}");
+        assert!(
+            !message.contains("stokesfoam-no-such-folder"),
+            "the folder's name only, never its path: {message}"
+        );
+    }
+
+    /// Issue #146 review: two spellings of one folder (a `..` detour, another letter case, a
+    /// trailing separator) are one lock, so two live copies never share an `app-state.json`; a
+    /// different folder is a different lock.
+    #[test]
+    fn test_issue_146_lock_name_is_the_same_for_every_spelling_of_a_folder() {
+        let root =
+            std::env::temp_dir().join(format!("stokesfoam-lock-name-{}", std::process::id()));
+        let folder = root.join("Data");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(root.join("detour")).unwrap();
+        let plain = lock_name_for(&folder).unwrap();
+        let detour = lock_name_for(&root.join("detour").join("..").join("Data")).unwrap();
+        assert_eq!(plain, detour, "a `..` detour is the same folder");
+        let trailing = lock_name_for(&folder.join("")).unwrap();
+        assert_eq!(plain, trailing, "a trailing separator is the same folder");
+        if cfg!(windows) {
+            let upper = std::path::PathBuf::from(folder.to_string_lossy().to_uppercase());
+            assert_eq!(
+                plain,
+                lock_name_for(&upper).unwrap(),
+                "letter case is the same folder"
+            );
+        }
+        let other = root.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_ne!(
+            plain,
+            lock_name_for(&other).unwrap(),
+            "another folder is another lock"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     /// TOR-01-mT5p854 (mechanism half): a second attempt to acquire the same named lock while
     /// the first guard is still alive observes that it is not the first instance.

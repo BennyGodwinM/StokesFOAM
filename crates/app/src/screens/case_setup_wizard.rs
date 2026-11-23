@@ -401,6 +401,15 @@ impl CaseSetupWizard {
         entries
     }
 
+    /// Issue #149: every edit still waiting to be written — the committed ones and those whose
+    /// earlier write failed — for a project switch, which must write them to the project they
+    /// belong to or refuse (`take_pending_history` leaves failed ones for the next commit).
+    pub fn take_all_history(&mut self) -> Vec<ChangeEntry> {
+        let mut entries = std::mem::take(&mut self.unsaved_history);
+        entries.append(&mut self.pending_history);
+        entries
+    }
+
     /// Puts edits whose write failed back, ahead of whatever is committed next.
     pub fn requeue_pending_history(&mut self, entries: Vec<ChangeEntry>) {
         self.unsaved_history = entries;
