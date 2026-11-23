@@ -12575,6 +12575,79 @@ fn test_issue_151_mesh_log_message_names_the_file_that_was_written() {
     );
 }
 
+/// Issue #118: the app state file saved before the dock layout (#124, e80eb5f) and the General
+/// settings (#73) existed — written by the app's own serializer at e80eb5f's parent (see
+/// `tests/golden/README.md`) — still loads: the window, tab and last project come back, and the
+/// later `layout` and `general` fields default.
+#[test]
+fn test_issue_118_state_file_from_before_the_dock_layout_still_loads() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/e80eb5f-parent/app-state.json");
+    let bytes = std::fs::read(path).unwrap();
+    let state: PersistedState = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("the old app state file no longer loads: {e}"));
+    let window = state.window.expect("the window placement");
+    assert_eq!(window.normal, [100, 80, 1380, 860]);
+    assert!(!window.maximized);
+    assert_eq!(window.dpi, 96);
+    assert_eq!(state.active_tab, 2);
+    assert_eq!(
+        state.last_project_dir,
+        Some(std::path::PathBuf::from("C:/projects/wing"))
+    );
+    assert_eq!(state.last_project_name.as_deref(), Some("Wing Study"));
+    assert_eq!(state.openfoam, OpenFoamChoice::default());
+    assert_eq!(state.layout, None, "defaulted: no saved dock layout");
+    assert_eq!(state.general, GeneralSettings::default(), "defaulted");
+    // With no saved layout the dock opens in its default arrangement.
+    assert_eq!(
+        layout_to_json(&restored_layout(state.layout.as_ref())),
+        None
+    );
+}
+
+/// Issue #118: the oldest app state file that can be built from history — 89ca4b3 (2026-11-22),
+/// when the crash-safe `app-state.json` replaced eframe's storage — holds only the window, the
+/// active tab and the last project. Every field added since (`openfoam`, `layout`, `general`,
+/// and any later one such as the unrecorded-history marker) must default when it is missing, so a
+/// state file written by any earlier version still opens.
+#[test]
+fn test_issue_118_oldest_app_state_file_still_loads_and_later_fields_default() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/89ca4b3/app-state.json");
+    let bytes = std::fs::read(path).unwrap();
+    let state: PersistedState = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("the oldest app state file no longer loads: {e}"));
+    let window = state.window.expect("the window placement");
+    assert_eq!(window.normal, [100, 80, 1380, 860]);
+    assert!(window.maximized);
+    assert_eq!(
+        window.dpi, 0,
+        "defaulted: saved before the DPI was recorded"
+    );
+    assert_eq!(state.active_tab, 1);
+    assert_eq!(
+        state.last_project_dir,
+        Some(std::path::PathBuf::from("C:/projects/wing"))
+    );
+    assert_eq!(state.last_project_name.as_deref(), Some("Wing Study"));
+    // The unrecorded-history record (#149) is later still: absent means none.
+    assert!(state.unrecorded_history.is_empty());
+    // Everything added after 89ca4b3 is at its default.
+    let expected = PersistedState {
+        window: state.window,
+        active_tab: 1,
+        last_project_dir: state.last_project_dir.clone(),
+        last_project_name: state.last_project_name.clone(),
+        ..PersistedState::default()
+    };
+    assert_eq!(state, expected);
+    // And it round-trips through today's writer and reader.
+    let rewritten = serde_json::to_vec_pretty(&state).unwrap();
+    let reread: PersistedState = serde_json::from_slice(&rewritten).unwrap();
+    assert_eq!(reread, state);
+}
+
 // ---- Issue #149 (round-3 review of PR #172) ----------------------------------------------------
 
 /// Issue #149 round 3 — Edits that no history and no marker records survive launches and
@@ -12760,6 +12833,41 @@ fn test_issue_123_controls_away_from_a_gutter_keep_their_snap() {
         "a press 3 pt above the checkbox toggled it"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #118: the key tree of a fully populated current `PersistedState` (the app state file)
+/// matches the recorded snapshot; a field added, removed or renamed fails with its path.
+#[test]
+fn test_issue_118_app_state_keys_match_the_recorded_snapshot() {
+    use wsl2_bridge::installation::{OpenFoamInstallation, OpenFoamVersion};
+    let installation = OpenFoamInstallation::new("Ubuntu", "/opt/openfoam", OpenFoamVersion::V2406);
+    let state = PersistedState {
+        window: Some(window_placement::Placement {
+            normal: [100, 80, 1380, 860],
+            maximized: true,
+            dpi: 144,
+        }),
+        active_tab: 1,
+        last_project_dir: Some(std::path::PathBuf::from("C:/projects/wing")),
+        last_project_name: Some("Wing Study".to_string()),
+        openfoam: OpenFoamChoice {
+            chosen: Some(installation.clone()),
+            added: vec![installation],
+        },
+        layout: Some(serde_json::json!("an opaque egui_dock value")),
+        general: GeneralSettings::default(),
+        unrecorded_history: vec![UnrecordedHistory {
+            project_dir: std::path::PathBuf::from("C:/projects/wing"),
+            project_name: "Wing Study".to_string(),
+            edits: vec!["Inlet velocity 25".to_string()],
+            total_edits: 7,
+            earlier_session: true,
+        }],
+    };
+    crate::project_state::schema_guard_tests::assert_key_tree(
+        "PersistedState",
+        &serde_json::to_value(&state).unwrap(),
+    );
 }
 
 /// One frame with `modifiers` held, as a person holds Shift or Ctrl while pressing a key.
