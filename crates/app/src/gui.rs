@@ -557,6 +557,11 @@ struct StokesFoamApp {
     marker_from_earlier_session: bool,
     /// Issue #149 review: see `UnrecordedHistory`.
     unrecorded_history: Vec<UnrecordedHistory>,
+    /// Issue #149 round 4: the strip is folded to its title (this run only; nothing is cleared),
+    /// and the "Discard this record?" confirmation is open, still to take focus.
+    unrecorded_collapsed: bool,
+    unrecorded_confirm_open: bool,
+    unrecorded_confirm_needs_focus: bool,
     /// Issue #149: set while the user-confirmed "save anyway and switch" runs.
     force_switch: bool,
     /// Issue #149: what the project banner's action does, kept with the banner it belongs to —
@@ -868,6 +873,9 @@ impl StokesFoamApp {
             history_hold_reason: String::new(),
             marker_from_earlier_session: false,
             unrecorded_history: Vec::new(),
+            unrecorded_collapsed: false,
+            unrecorded_confirm_open: false,
+            unrecorded_confirm_needs_focus: false,
             force_switch: false,
             banner_action: None,
             switch_confirm: None,
@@ -1674,6 +1682,7 @@ impl StokesFoamApp {
                         .take(10)
                         .map(|e| e.description.clone())
                         .collect(),
+                    total_edits: entries.len(),
                 });
                 self.project_banner = Some(ErrorBanner::new(
                     format!(
@@ -2195,6 +2204,7 @@ impl StokesFoamApp {
             || self.mesh.modal_open()
             || self.geometry.recover_dialog_open
             || self.switch_confirm.is_some()
+            || self.unrecorded_confirm_open
             || self.run_monitoring.modal_open()
             || self.history_trust.modal_open()
             || self.history_trust.convergence.modal_open()
@@ -2380,11 +2390,23 @@ impl StokesFoamApp {
             egui::TopBottomPanel::top("unrecorded_history_strip").show(ctx, |ui| {
                 ui.add_enabled_ui(!modal_open, |ui| {
                     ui.colored_label(ui.visuals().error_fg_color, UNRECORDED_TITLE);
+                    if self.unrecorded_collapsed {
+                        // Out of the way, but kept: the record is not cleared by hiding it.
+                        if ui.button(UNRECORDED_SHOW_LABEL).clicked() {
+                            self.unrecorded_collapsed = false;
+                        }
+                        return;
+                    }
                     for u in &self.unrecorded_history {
                         ui.label(format!(
-                            "'{}' was saved with edits its change history does not have: {}.",
+                            "'{}' was saved with {} its change history does not have: {}.",
                             u.project_name,
-                            u.edits.join("; ")
+                            if u.edit_count() == 1 {
+                                "1 edit".to_string()
+                            } else {
+                                format!("{} edits", u.edit_count())
+                            },
+                            u.described()
                         ));
                     }
                     ui.label(
@@ -2392,12 +2414,19 @@ impl StokesFoamApp {
                          it is missing. Check the History & Trust screen and add what you need \
                          by hand.",
                     );
-                    if ui.button(UNRECORDED_ACK_LABEL).clicked() {
-                        self.unrecorded_history.clear();
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(UNRECORDED_HIDE_LABEL).clicked() {
+                            self.unrecorded_collapsed = true;
+                        }
+                        if ui.button(UNRECORDED_DISCARD_LABEL).clicked() {
+                            self.unrecorded_confirm_open = true;
+                            self.unrecorded_confirm_needs_focus = true;
+                        }
+                    });
                 });
             });
         }
+        self.render_unrecorded_confirm(ctx);
 
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
         if self.recovery_banner.is_some() || self.project_banner.is_some() {
@@ -2918,10 +2947,31 @@ struct UnrecordedHistory {
     project_dir: PathBuf,
     project_name: String,
     edits: Vec<String>,
+    /// How many edits there were in all: `edits` holds only the first few descriptions. 0 in a
+    /// state file written before this was kept, meaning `edits.len()`.
+    #[serde(default)]
+    total_edits: usize,
     /// Read from the state file at launch, not made by this run: such an entry stays until the
     /// user has seen it (the strip's button), however the project is opened or recovered.
     #[serde(default)]
     earlier_session: bool,
+}
+
+impl UnrecordedHistory {
+    /// How many edits are missing from the project's history, whatever was listed.
+    fn edit_count(&self) -> usize {
+        self.total_edits.max(self.edits.len())
+    }
+
+    /// The edits named, with "and N more" when there were more than were kept.
+    fn described(&self) -> String {
+        let more = self.edit_count() - self.edits.len();
+        if more == 0 {
+            self.edits.join("; ")
+        } else {
+            format!("{}; and {more} more", self.edits.join("; "))
+        }
+    }
 }
 
 /// Issue #149 review: the strip shown while the project save is held.
@@ -2929,7 +2979,11 @@ const HISTORY_HOLD_TITLE: &str = "Project saves are held (change history unwrita
 const SAVE_ANYWAY_LABEL: &str = "Save project anyway";
 /// Issue #149 review: the strip for edits no history and no marker records.
 const UNRECORDED_TITLE: &str = "Change history is behind the saved project";
-const UNRECORDED_ACK_LABEL: &str = "I have checked the history";
+const UNRECORDED_HIDE_LABEL: &str = "Hide for now";
+const UNRECORDED_SHOW_LABEL: &str = "Show details";
+const UNRECORDED_DISCARD_LABEL: &str = "Discard the record…";
+const UNRECORDED_CONFIRM_TITLE: &str = "Discard this record?";
+const UNRECORDED_CONFIRM_LABEL: &str = "Discard the record";
 
 /// What a project banner's one action does, when it is more than "Dismiss" (issue #149).
 #[derive(Clone, Debug)]
@@ -3667,6 +3721,63 @@ impl StokesFoamApp {
                 self.switch_confirm = Some(target);
                 self.switch_confirm_needs_focus = true;
             }
+        }
+    }
+
+    /// Issue #149 round 4: discarding the unrecorded-edits record is destructive — it is the only
+    /// record there is — so it asks first: the dialog names each project and how many edits,
+    /// Cancel is the default (it takes focus), Escape cancels, and only "Discard the record"
+    /// clears the list.
+    fn render_unrecorded_confirm(&mut self, ctx: &egui::Context) {
+        if !self.unrecorded_confirm_open {
+            return;
+        }
+        if self.unrecorded_history.is_empty() {
+            self.unrecorded_confirm_open = false;
+            return;
+        }
+        let mut confirmed = false;
+        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new(UNRECORDED_CONFIRM_TITLE)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    "This is the only record of edits that were saved in these projects but are \
+                     missing from their change history. Discarding it cannot be undone:",
+                );
+                for u in &self.unrecorded_history {
+                    ui.label(format!(
+                        "  '{}': {}",
+                        u.project_name,
+                        if u.edit_count() == 1 {
+                            "1 edit".to_string()
+                        } else {
+                            format!("{} edits", u.edit_count())
+                        }
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel");
+                    if self.unrecorded_confirm_needs_focus {
+                        cancel.request_focus();
+                        self.unrecorded_confirm_needs_focus = false;
+                    }
+                    if cancel.clicked() {
+                        cancelled = true;
+                    }
+                    if ui.button(UNRECORDED_CONFIRM_LABEL).clicked() {
+                        confirmed = true;
+                    }
+                });
+            });
+        if confirmed {
+            tracing::warn!("the unrecorded-edits record was discarded by the user");
+            self.unrecorded_history.clear();
+            self.unrecorded_confirm_open = false;
+        } else if cancelled {
+            self.unrecorded_confirm_open = false;
         }
     }
 

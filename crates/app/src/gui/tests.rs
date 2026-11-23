@@ -12657,6 +12657,7 @@ fn test_issue_149_unrecorded_edits_survive_launches_and_a_recovery_until_acknowl
         project_dir: dir.clone(),
         project_name: "Other Study".to_string(),
         edits: vec!["Domain downstream (chords): 20 → 41".to_string()],
+        total_edits: 1,
         earlier_session: false,
     }];
 
@@ -12670,7 +12671,7 @@ fn test_issue_149_unrecorded_edits_survive_launches_and_a_recovery_until_acknowl
         painted.iter().any(|t| t == UNRECORDED_TITLE)
             && painted
                 .iter()
-                .any(|t| t.contains("'Other Study' was saved with edits"))
+                .any(|t| t.contains("'Other Study' was saved with 1 edit"))
             && painted
                 .iter()
                 .any(|t| t.contains("Domain downstream (chords)")),
@@ -12686,14 +12687,15 @@ fn test_issue_149_unrecorded_edits_survive_launches_and_a_recovery_until_acknowl
     eframe::App::on_exit(&mut app, None);
     drop(app);
 
-    // Launch 2 (no project to recover this time): still there, until acknowledged.
+    // Launch 2 (no project to recover this time): still there, and on screen.
     let mut again = relaunch(carried);
     assert_eq!(again.unrecorded_history.len(), 1);
     let ctx = egui::Context::default();
-    let output = frames_until_visible(&ctx, &mut again, &[UNRECORDED_TITLE, UNRECORDED_ACK_LABEL]);
-    click(&ctx, &mut again, &output, UNRECORDED_ACK_LABEL);
-    assert!(again.unrecorded_history.is_empty());
-    assert!(again.persisted_state().unrecorded_history.is_empty());
+    frames_until_visible(
+        &ctx,
+        &mut again,
+        &[UNRECORDED_TITLE, UNRECORDED_DISCARD_LABEL],
+    );
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -12825,4 +12827,160 @@ fn test_issue_123_controls_away_from_a_gutter_keep_their_snap() {
         "a press 3 pt above the checkbox toggled it"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- Issue #149 (round-4 review of PR #172) ----------------------------------------------------
+
+fn unrecorded(project: &str, listed: usize, total: usize) -> UnrecordedHistory {
+    UnrecordedHistory {
+        project_dir: PathBuf::from("."),
+        project_name: project.to_string(),
+        edits: (0..listed).map(|n| format!("Core count: → {n}")).collect(),
+        total_edits: total,
+        earlier_session: true,
+    }
+}
+
+/// Issue #149 round 4 (MEDIUM) — Discarding the unrecorded-edits record is destructive, so it asks:
+/// the dialog names the project and the number of edits, Cancel is the default (Enter keeps the
+/// list), Escape keeps it, hiding the strip keeps it, and only "Discard the record" clears it.
+#[test]
+fn test_issue_149_discarding_the_unrecorded_record_asks_first() {
+    let mut app = test_app();
+    app.unrecorded_history = vec![
+        unrecorded("Alpha Study", 3, 3),
+        unrecorded("Beta Study", 1, 1),
+    ];
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[UNRECORDED_TITLE, UNRECORDED_DISCARD_LABEL],
+    );
+
+    // A click on the button only opens the question.
+    click(&ctx, &mut app, &output, UNRECORDED_DISCARD_LABEL);
+    let dialog = frames_until_visible(&ctx, &mut app, &[UNRECORDED_CONFIRM_TITLE, "Cancel"]);
+    let painted = text_list(&dialog);
+    assert!(
+        painted.iter().any(|t| t.contains("'Alpha Study': 3 edits"))
+            && painted.iter().any(|t| t.contains("'Beta Study': 1 edit")),
+        "names the projects and the counts: {painted:?}"
+    );
+    assert!(app.any_modal_open());
+    assert_eq!(
+        app.unrecorded_history.len(),
+        2,
+        "nothing cleared by the click"
+    );
+
+    // Enter acts on the default, Cancel: the list is kept.
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.unrecorded_confirm_open, "the dialog closed");
+    assert_eq!(
+        app.unrecorded_history.len(),
+        2,
+        "Enter on the default kept the list"
+    );
+
+    // Escape keeps it too.
+    let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_DISCARD_LABEL]);
+    click(&ctx, &mut app, &output, UNRECORDED_DISCARD_LABEL);
+    frames_until_visible(&ctx, &mut app, &[UNRECORDED_CONFIRM_TITLE]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.unrecorded_confirm_open);
+    assert_eq!(app.unrecorded_history.len(), 2, "Escape kept the list");
+
+    // The strip can be hidden without clearing anything, and shown again.
+    let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_HIDE_LABEL]);
+    click(&ctx, &mut app, &output, UNRECORDED_HIDE_LABEL);
+    let hidden = frames_until_visible(&ctx, &mut app, &[UNRECORDED_TITLE, UNRECORDED_SHOW_LABEL]);
+    assert!(!text_list(&hidden)
+        .iter()
+        .any(|t| t == UNRECORDED_DISCARD_LABEL));
+    assert_eq!(app.unrecorded_history.len(), 2, "hiding keeps the record");
+    assert_eq!(app.persisted_state().unrecorded_history.len(), 2);
+    click(&ctx, &mut app, &hidden, UNRECORDED_SHOW_LABEL);
+
+    // Only the explicit button clears it.
+    let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_DISCARD_LABEL]);
+    click(&ctx, &mut app, &output, UNRECORDED_DISCARD_LABEL);
+    let dialog = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[UNRECORDED_CONFIRM_TITLE, UNRECORDED_CONFIRM_LABEL],
+    );
+    click(&ctx, &mut app, &dialog, UNRECORDED_CONFIRM_LABEL);
+    assert!(app.unrecorded_history.is_empty());
+    assert!(app.persisted_state().unrecorded_history.is_empty());
+    assert!(!app.unrecorded_confirm_open);
+}
+
+/// Issue #149 round 4 (LOW) — The record keeps the true number of missing edits, not just the
+/// first ten described: the strip says "and N more".
+#[test]
+fn test_issue_149_the_unrecorded_record_keeps_the_true_count() {
+    let dir = unique_dir("unrecorded-count");
+    let name = "Many Edits";
+    let (mut app, _ctx, _file, _log) = project_with_unwritable_history(&dir, name);
+    // Twelve more edits of different fields, none of which can be logged.
+    app.with_undo_snapshot(|app| {
+        app.geometry.domain.upstream_chords = 7.0;
+        app.geometry.domain.downstream_chords = 43.0;
+    });
+    for n in 0..12 {
+        app.pending_state_edits
+            .push(vec![change_history::ChangeEntry {
+                timestamp: format!("2026-11-23T10:00:{n:02}Z"),
+                kind: crate::state_history::PROJECT_EDIT_KIND.to_string(),
+                description: format!("Field {n}: 0 → 1"),
+                field: Some(format!("Field {n}")),
+                old_value: Some("0".to_string()),
+                new_value: Some("1".to_string()),
+                ..change_history::ChangeEntry::default()
+            }]);
+    }
+    let total = app.unwritten_history().len();
+    assert!(total > 10, "{total}");
+    // The marker cannot be written either.
+    std::fs::create_dir_all(change_history::behind_marker_path(&dir, name)).unwrap();
+    app.save_project_anyway().unwrap_err();
+    let record = &app.unrecorded_history[0];
+    assert_eq!(record.edits.len(), 10, "ten are described");
+    assert_eq!(record.edit_count(), total, "all are counted");
+    assert!(
+        record
+            .described()
+            .ends_with(&format!("and {} more", total - 10)),
+        "{}",
+        record.described()
+    );
+    // The strip says so.
+    let ctx = egui::Context::default();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.contains(&format!("{total} edits")) && t.contains(" more")),
+        "{:?}",
+        text_list(&output)
+    );
+    // An older state file without the count falls back to what it lists.
+    let old: UnrecordedHistory =
+        serde_json::from_str(r#"{"project_dir":".","project_name":"Old","edits":["a","b"]}"#)
+            .unwrap();
+    assert_eq!(old.edit_count(), 2);
+    assert_eq!(old.described(), "a; b");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
 }
