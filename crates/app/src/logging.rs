@@ -21,7 +21,7 @@ pub fn init() {
 }
 
 /// The subscriber `init` installs: every line goes to stderr and (issue #53) into the recent
-/// .map(|recent| recent.lines.iter().cloned().collect()) the GUI's Log panel shows. Tests install it for one thread with
+/// lines buffer the GUI's Log panel shows. Tests install it for one thread with
 /// `tracing::subscriber::with_default`.
 pub fn subscriber(filter: EnvFilter) -> impl tracing::Subscriber + Send + Sync {
     tracing_subscriber::fmt()
