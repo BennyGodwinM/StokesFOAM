@@ -2,10 +2,13 @@
 //! earlier versions still open; this guard makes the next change that would break them fail
 //! *here*, naming what changed:
 //!
-//! * **Fields.** A fully populated current `ProjectState`, run history, change-history entry (and,
-//!   in `gui/tests.rs`, `PersistedState`) is serialized and its recursive key tree compared with a
-//!   recorded snapshot (`tests/golden/schema/*.keys.txt`). A key added, removed or renamed fails
-//!   the test with the key's path.
+//! * **Fields.** Fully populated current `ProjectState` (one fixture per enum data variant),
+//!   run history, change-history entry and `PersistedState` values are serialized and their
+//!   recursive key tree, with the kind of each value, compared with a recorded snapshot
+//!   (`tests/golden/schema/*.keys.txt`). A key added, removed, renamed or changed in kind
+//!   (number, string, bool, array, object) fails the test with the key's path.
+//! * **Variants (#187).** Every enum variant that carries a payload must be set in a fixture, so
+//!   its payload fields and their kinds are in the snapshot.
 //! * **Enums.** Every `Serialize` enum reachable from those persisted types is found by scanning
 //!   the workspace sources, and must be in the variant manifests; every recorded variant must still
 //!   exist (or be kept as a serde alias).
@@ -35,10 +38,31 @@ the snapshot with STOKESFOAM_BLESS_SCHEMA=1 cargo test.";
 
 // ---- field guard ------------------------------------------------------------------------------
 
-/// Every key path in `value`: `a.b` for object keys, `a[]` for array elements (so `a[].b` is a key
-/// of the elements of `a`).
-fn key_paths(value: &Value) -> BTreeSet<String> {
-    fn walk(prefix: &str, value: &Value, out: &mut BTreeSet<String>) {
+/// The kind of a serialized value. Integers and floats are told apart: `f64` -> `u32` (or the
+/// reverse) breaks old files even though both are "a number". `null` is only used for a leaf that
+/// is `null` everywhere (see `key_tree`).
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// path -> the kinds seen there.
+type KeyTree = BTreeMap<String, BTreeSet<&'static str>>;
+
+/// Every key path in `values` with the kind of the value there: `a.b` for object keys, `a[]` for
+/// the elements of the array `a` (so `a[].b` is a key of those elements). Several values (the
+/// fixtures of one root) are merged. A `null` is dropped where any value has a real kind (an
+/// `Option` that is `None` in one fixture and `Some` in another), so a leaf recorded as `null` was
+/// never populated.
+fn key_tree(values: &[Value]) -> KeyTree {
+    fn walk(prefix: &str, value: &Value, out: &mut KeyTree) {
         match value {
             Value::Object(map) => {
                 for (key, child) in map {
@@ -47,56 +71,104 @@ fn key_paths(value: &Value) -> BTreeSet<String> {
                     } else {
                         format!("{prefix}.{key}")
                     };
-                    out.insert(path.clone());
+                    out.entry(path.clone()).or_default().insert(kind(child));
                     walk(&path, child, out);
                 }
             }
             Value::Array(items) => {
                 let path = format!("{prefix}[]");
-                if !items.is_empty() {
-                    out.insert(path.clone());
-                }
                 for item in items {
+                    out.entry(path.clone()).or_default().insert(kind(item));
                     walk(&path, item, out);
                 }
             }
             _ => {}
         }
     }
-    let mut out = BTreeSet::new();
-    walk("", value, &mut out);
+    let mut out = KeyTree::new();
+    for value in values {
+        walk("", value, &mut out);
+    }
+    for kinds in out.values_mut() {
+        if kinds.len() > 1 {
+            kinds.remove("null");
+        }
+    }
     out
 }
 
-/// Compares the key tree of `value` with `tests/golden/schema/<name>.keys.txt`.
-pub(crate) fn assert_key_tree(name: &str, value: &Value) {
+fn render_key_tree(tree: &KeyTree) -> String {
+    tree.iter()
+        .map(|(path, kinds)| {
+            format!(
+                "{path}: {}\n",
+                kinds.iter().copied().collect::<Vec<_>>().join("|")
+            )
+        })
+        .collect()
+}
+
+const WHAT_TO_DO_TYPE: &str = "A field whose type changed no longer reads old files that hold \
+the old type. Accept both (a custom `deserialize_with`, or an untagged helper enum) or migrate \
+the value, add a golden file from the old format under crates/app/tests/golden/ that proves it, \
+then update the snapshot with STOKESFOAM_BLESS_SCHEMA=1 cargo test.";
+
+/// Compares `current` with the recorded snapshot text; the error names every key added, removed or
+/// changed in kind.
+fn compare_key_tree(name: &str, recorded: &str, current: &KeyTree) -> Result<(), String> {
+    let recorded: BTreeMap<&str, &str> = recorded
+        .lines()
+        .map(|l| l.rsplit_once(": ").unwrap_or((l, "")))
+        .collect();
+    let current: BTreeMap<&str, String> = current
+        .iter()
+        .map(|(p, k)| (p.as_str(), k.iter().copied().collect::<Vec<_>>().join("|")))
+        .collect();
+    let mut message = String::new();
+    let mut type_changed = false;
+    for (path, kinds) in &current {
+        match recorded.get(path) {
+            None => message += &format!("  ADDED   `{path}` ({kinds})\n"),
+            Some(old) if old != kinds => {
+                type_changed = true;
+                message += &format!("  CHANGED `{path}`: was {old}, now {kinds}\n");
+            }
+            Some(_) => {}
+        }
+    }
+    for (path, old) in &recorded {
+        if !current.contains_key(path) {
+            message += &format!("  REMOVED `{path}` ({old}; removed or renamed)\n");
+        }
+    }
+    if message.is_empty() {
+        return Ok(());
+    }
+    let advice = if type_changed {
+        format!("{WHAT_TO_DO} {WHAT_TO_DO_TYPE}")
+    } else {
+        WHAT_TO_DO.to_string()
+    };
+    Err(format!(
+        "the persisted {name} changed shape.\n{message}{advice}"
+    ))
+}
+
+/// Compares the key tree of the populated `values` of one root with
+/// `tests/golden/schema/<name>.keys.txt`.
+pub(crate) fn assert_key_tree(name: &str, values: &[Value]) {
     let path = golden_dir().join("schema").join(format!("{name}.keys.txt"));
-    let current = key_paths(value);
+    let current = key_tree(values);
     if blessing() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let text: String = current.iter().map(|k| format!("{k}\n")).collect();
-        std::fs::write(&path, text).unwrap();
+        std::fs::write(&path, render_key_tree(&current)).unwrap();
         return;
     }
-    let recorded: BTreeSet<String> = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("the {name} key snapshot is missing ({e})"))
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let added: Vec<_> = current.difference(&recorded).collect();
-    let removed: Vec<_> = recorded.difference(&current).collect();
-    if added.is_empty() && removed.is_empty() {
-        return;
+    let recorded = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the {name} key snapshot is missing ({e})"));
+    if let Err(message) = compare_key_tree(name, &recorded, &current) {
+        panic!("{message}");
     }
-    let mut message = format!("the persisted {name} changed shape.\n");
-    for key in &added {
-        message += &format!("  ADDED   `{key}`\n");
-    }
-    for key in &removed {
-        message += &format!("  REMOVED `{key}` (removed or renamed)\n");
-    }
-    message += WHAT_TO_DO;
-    panic!("{message}");
 }
 
 /// A current `ProjectState` with every `Option` set and every `Vec` filled, so each nested
@@ -198,19 +270,66 @@ fn populated_change_entry() -> change_history::ChangeEntry {
     }
 }
 
+/// Fixtures of `ProjectState` that set the data variants `populated_project_state` leaves out,
+/// each a copy of the base with one more enum value. Every data variant of a persisted enum must
+/// be set in one of them (`test_issue_187_every_data_variant_of_every_persisted_enum_is_populated`).
+fn variant_states() -> Vec<ProjectState> {
+    use meshing::runner::FailureCause;
+    [
+        FailureCause::CouldNotStart("the backend could not start the program".to_string()),
+        FailureCause::Setup("the case path is not reachable from WSL2".to_string()),
+        FailureCause::QualityReportUnreadable("no mesh quality section".to_string()),
+    ]
+    .into_iter()
+    .map(|cause| {
+        let mut state = populated_project_state();
+        state.mesh.last_outcome.as_mut().unwrap().failure_cause = Some(cause);
+        state
+    })
+    .collect()
+}
+
+/// Every persisted root and the populated values that make up its key tree.
+fn fixtures() -> Vec<(&'static str, Vec<Value>)> {
+    let mut states = vec![populated_project_state()];
+    states.extend(variant_states());
+    vec![
+        (
+            "ProjectState",
+            states
+                .iter()
+                .map(|s| serde_json::to_value(s).unwrap())
+                .collect(),
+        ),
+        (
+            "PersistedState",
+            vec![crate::gui::populated_persisted_state_json()],
+        ),
+        (
+            "RunHistory",
+            vec![serde_json::to_value(populated_run_history()).unwrap()],
+        ),
+        (
+            "ChangeEntry",
+            vec![serde_json::to_value(populated_change_entry()).unwrap()],
+        ),
+    ]
+}
+
+fn all_fixture_values() -> Vec<Value> {
+    fixtures().into_iter().flat_map(|(_, v)| v).collect()
+}
+
 #[test]
 fn test_issue_118_project_state_keys_match_the_recorded_snapshot() {
-    assert_key_tree(
-        "ProjectState",
-        &serde_json::to_value(populated_project_state()).unwrap(),
-    );
+    assert_key_tree("ProjectState", &project_state_values());
 }
 
 #[test]
 fn test_issue_118_run_history_keys_match_the_recorded_snapshot() {
     assert_key_tree(
         "RunHistory",
-        &serde_json::to_value(populated_run_history()).unwrap(),
+        &[serde_json::to_value(populated_run_history()).unwrap()],
     );
 }
 
@@ -218,7 +337,7 @@ fn test_issue_118_run_history_keys_match_the_recorded_snapshot() {
 fn test_issue_118_change_entry_keys_match_the_recorded_snapshot() {
     assert_key_tree(
         "ChangeEntry",
-        &serde_json::to_value(populated_change_entry()).unwrap(),
+        &[serde_json::to_value(populated_change_entry()).unwrap()],
     );
 }
 
@@ -226,7 +345,7 @@ fn test_issue_118_change_entry_keys_match_the_recorded_snapshot() {
 /// to cover (a populated field going back to `None` would silently shrink the guard).
 #[test]
 fn test_issue_118_the_populated_fixture_reaches_the_nested_structs() {
-    let keys = key_paths(&serde_json::to_value(populated_project_state()).unwrap());
+    let tree = key_tree(&project_state_values());
     for must in [
         "geometry.wrap_report",
         "geometry.repair_report.loops_fixed",
@@ -245,19 +364,43 @@ fn test_issue_118_the_populated_fixture_reaches_the_nested_structs() {
         "case_setup.wizard.schemes.div_scheme",
         "case_setup.wizard.patch_roles[].role",
     ] {
-        assert!(keys.contains(must), "the populated fixture lost `{must}`");
+        assert!(
+            tree.contains_key(must),
+            "the populated fixture lost `{must}`"
+        );
     }
 }
 
 // ---- enum guard -------------------------------------------------------------------------------
 
-struct TypeDef {
-    is_enum: bool,
-    /// The text between the outer braces/parens, comments removed.
-    body: String,
-    /// `rename_all` on the container renames every variant — not handled here.
-    renames_all: bool,
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Enum,
+    Struct,
+    /// `type A = B;` or `use path::B as A;` — a second name for another type.
+    Alias,
 }
+
+struct TypeDef {
+    kind: Kind,
+    /// The text between the outer braces/parens (an alias: the aliased type), comments removed.
+    body: String,
+    /// The `#[...]` attributes between the derive and the declaration.
+    attributes: String,
+}
+
+/// What the scan of the sources found.
+#[derive(Default)]
+struct Scan {
+    /// Every `struct`/`enum` that derives `Serialize`, and every alias, by name.
+    types: BTreeMap<String, Vec<TypeDef>>,
+    /// Types with a hand-written `impl Serialize`.
+    hand_written: BTreeSet<String>,
+}
+
+/// Types with a hand-written `impl Serialize` that are known to be fine: each needs a reason that
+/// says how its serialized shape is guarded. Empty today: every persisted type derives.
+const HAND_WRITTEN_SERIALIZE: &[&str] = &[];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -275,6 +418,23 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn is_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn leading_ident(text: &str) -> String {
+    text.trim_start()
+        .chars()
+        .take_while(|c| is_ident(*c))
+        .collect()
+}
+
+fn trailing_ident(text: &str) -> String {
+    let rev: String = text
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|c| is_ident(*c))
+        .collect();
+    rev.chars().rev().collect()
 }
 
 /// The text from `text`'s first opening bracket to its match (exclusive of the brackets), and what
@@ -297,132 +457,235 @@ fn bracketed(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Every `struct`/`enum` that derives `Serialize` in the workspace's crate sources, by name.
-fn serialize_types() -> BTreeMap<String, Vec<TypeDef>> {
+fn strip_visibility(decl: &str) -> &str {
+    decl.strip_prefix("pub(crate) ")
+        .or_else(|| decl.strip_prefix("pub(super) "))
+        .or_else(|| decl.strip_prefix("pub "))
+        .unwrap_or(decl)
+}
+
+/// Reads one source file's text into `scan`.
+fn scan_text(text: &str, scan: &mut Scan) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+
+        // `impl Serialize for X`, `impl<T> serde::Serialize for X<T>`.
+        if line.starts_with("impl") {
+            if let Some(at) = line.find("Serialize for ") {
+                let name =
+                    leading_ident(line[at + "Serialize for ".len()..].trim_start_matches('&'));
+                if !name.is_empty() {
+                    scan.hand_written.insert(name);
+                }
+            }
+        }
+
+        // `type A = B;` (the right-hand side may continue over several lines).
+        let decl = strip_visibility(line);
+        if let Some(rest) = decl.strip_prefix("type ") {
+            if let Some((name, rhs)) = rest.split_once('=') {
+                let mut rhs = rhs.to_string();
+                let mut j = i;
+                while !rhs.contains(';') && j + 1 < lines.len() {
+                    j += 1;
+                    rhs += lines[j];
+                }
+                scan.types
+                    .entry(leading_ident(name))
+                    .or_default()
+                    .push(TypeDef {
+                        kind: Kind::Alias,
+                        body: rhs,
+                        attributes: String::new(),
+                    });
+            }
+        }
+
+        // `use path::B as A;` or an `B as A,` line of a grouped use.
+        let is_use = decl.starts_with("use ");
+        let is_group_item =
+            line.ends_with(',') && line.split_whitespace().count() == 3 && line.contains(" as ");
+        if (is_use || is_group_item) && line.contains(" as ") {
+            let trimmed = line.trim_end_matches([';', ',']);
+            if let Some((left, right)) = trimmed.split_once(" as ") {
+                let (original, alias) = (trailing_ident(left), leading_ident(right));
+                if !original.is_empty() && !alias.is_empty() && alias != "_" {
+                    scan.types.entry(alias).or_default().push(TypeDef {
+                        kind: Kind::Alias,
+                        body: original,
+                        attributes: String::new(),
+                    });
+                }
+            }
+        }
+
+        if !line.starts_with("#[derive(") {
+            i += 1;
+            continue;
+        }
+        // The derive (possibly over several lines), then other attributes and docs.
+        let mut derive = String::new();
+        while i < lines.len() {
+            derive += lines[i];
+            i += 1;
+            if derive.contains(")]") {
+                break;
+            }
+        }
+        let mut attributes = String::new();
+        while i < lines.len() {
+            let l = lines[i].trim();
+            if l.starts_with("#[") {
+                attributes += l;
+            } else if !(l.starts_with("//") || l.is_empty()) {
+                break;
+            }
+            i += 1;
+        }
+        let Some(&declaration) = lines.get(i) else {
+            break;
+        };
+        let decl = strip_visibility(declaration.trim());
+        let (kind, rest) = if let Some(r) = decl.strip_prefix("enum ") {
+            (Kind::Enum, r)
+        } else if let Some(r) = decl.strip_prefix("struct ") {
+            (Kind::Struct, r)
+        } else {
+            continue;
+        };
+        if !derive.contains("Serialize") {
+            continue;
+        }
+        let name: String = rest.chars().take_while(|c| is_ident(*c)).collect();
+        let from_here = lines[i..].join("\n");
+        let after_name = &from_here[from_here.find(&name).unwrap() + name.len()..];
+        // A unit struct ends at `;` before any bracket.
+        let body = match (after_name.find(';'), after_name.find(['{', '('])) {
+            (Some(semi), Some(open)) if semi < open => String::new(),
+            (Some(_), None) => String::new(),
+            _ => bracketed(after_name)
+                .map(|(body, _)| body.to_string())
+                .unwrap_or_default(),
+        };
+        let body: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        scan.types.entry(name).or_default().push(TypeDef {
+            kind,
+            body,
+            attributes,
+        });
+    }
+}
+
+/// The scan of every crate's `src/` in the workspace.
+fn scan_workspace() -> Scan {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&crates).unwrap().flatten() {
         rust_files(&entry.path().join("src"), &mut files);
     }
-    let mut types: BTreeMap<String, Vec<TypeDef>> = BTreeMap::new();
+    let mut scan = Scan::default();
     for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        let mut i = 0;
-        while i < lines.len() {
-            let line = lines[i].trim();
-            if !line.starts_with("#[derive(") {
-                i += 1;
-                continue;
-            }
-            // The derive (possibly over several lines), then other attributes and docs.
-            let mut derive = String::new();
-            while i < lines.len() {
-                derive += lines[i];
-                i += 1;
-                if derive.contains(")]") {
-                    break;
-                }
-            }
-            let mut attributes = String::new();
-            while i < lines.len() {
-                let l = lines[i].trim();
-                if l.starts_with("#[") {
-                    attributes += l;
-                } else if !(l.starts_with("//") || l.is_empty()) {
-                    break;
-                }
-                i += 1;
-            }
-            let Some(&declaration) = lines.get(i) else {
-                break;
-            };
-            let decl = declaration.trim();
-            let decl = decl
-                .strip_prefix("pub(crate) ")
-                .or_else(|| decl.strip_prefix("pub(super) "))
-                .or_else(|| decl.strip_prefix("pub "))
-                .unwrap_or(decl);
-            let (is_enum, rest) = if let Some(r) = decl.strip_prefix("enum ") {
-                (true, r)
-            } else if let Some(r) = decl.strip_prefix("struct ") {
-                (false, r)
-            } else {
-                continue;
-            };
-            if !derive.contains("Serialize") {
-                continue;
-            }
-            let name: String = rest.chars().take_while(|c| is_ident(*c)).collect();
-            let from_here = lines[i..].join("\n");
-            let after_name = &from_here[from_here.find(&name).unwrap() + name.len()..];
-            // A unit struct ends at `;` before any bracket.
-            let body = match (after_name.find(';'), after_name.find(['{', '('])) {
-                (Some(semi), Some(open)) if semi < open => String::new(),
-                (Some(_), None) => String::new(),
-                _ => bracketed(after_name)
-                    .map(|(body, _)| body.to_string())
-                    .unwrap_or_default(),
-            };
-            let body: String = body
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            types.entry(name).or_default().push(TypeDef {
-                is_enum,
-                body,
-                renames_all: attributes.contains("rename_all"),
-            });
-        }
+        scan_text(&std::fs::read_to_string(&file).unwrap(), &mut scan);
     }
-    types
+    scan
 }
 
-/// The names of the persisted types, found from the roots by following every type name that
-/// appears in a field or variant.
-fn reachable_types() -> BTreeSet<String> {
-    let types = serialize_types();
+/// The names of the persisted types (aliases included), found from `roots` by following every
+/// type name that appears in a field or variant. Refuses what the scan cannot see through: a
+/// hand-written `impl Serialize` on a reached type, an enum with a non-default tagging, a type
+/// serialized through another (`into`, `remote`) or by a custom function (`with`,
+/// `serialize_with`).
+fn reachable_types(scan: &Scan, roots: &[&str]) -> Result<BTreeSet<String>, String> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<String> = [
-        "ProjectState",
-        "PersistedState",
-        "RunHistory",
-        "ChangeEntry",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    let mut queue: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
     for root in &queue {
-        assert!(
-            types.contains_key(root),
-            "persisted root `{root}` not found"
-        );
+        if !scan.types.contains_key(root) {
+            return Err(format!("persisted root `{root}` not found"));
+        }
     }
     while let Some(name) = queue.pop() {
         if !seen.insert(name.clone()) {
             continue;
         }
-        for def in &types[&name] {
+        if scan.hand_written.contains(&name) && !HAND_WRITTEN_SERIALIZE.contains(&name.as_str()) {
+            return Err(format!(
+                "`{name}` is reachable from the persisted types and has a hand-written \
+                 `impl Serialize`, so the guard cannot read its shape from a derive. Derive it, \
+                 or add it to HAND_WRITTEN_SERIALIZE with a populated fixture and a note on how \
+                 its shape is guarded."
+            ));
+        }
+        for def in scan.types.get(&name).into_iter().flatten() {
+            let hidden = [
+                ("into =", "is serialized as another type (`into`)"),
+                ("remote =", "is a `remote` derive"),
+                ("serialize_with", "uses `serialize_with`"),
+                ("with =", "uses `with`"),
+            ];
+            let tagging = [
+                ("untagged", "is `untagged`"),
+                ("tag =", "uses an internal or adjacent `tag`"),
+                ("content =", "uses an adjacent `content`"),
+            ];
+            let refuse = |what: &str| {
+                Err(format!(
+                    "`{name}` is reachable from the persisted types and {what}, which the \
+                     guard does not model. Keep the persisted shape plain (derived, externally \
+                     tagged), or extend the guard for it."
+                ))
+            };
+            for (needle, what) in hidden {
+                let body = def.body.replace("deserialize_with", "");
+                if def.attributes.contains(needle) || body.contains(needle) {
+                    return refuse(what);
+                }
+            }
+            if def.kind == Kind::Enum {
+                for (needle, what) in tagging {
+                    if def.attributes.contains(needle) {
+                        return refuse(what);
+                    }
+                }
+                if def.attributes.contains("rename_all") {
+                    return refuse("uses `rename_all`");
+                }
+            }
             for token in def.body.split(|c: char| !is_ident(c)) {
-                if types.contains_key(token) && !seen.contains(token) {
+                if (scan.types.contains_key(token) || scan.hand_written.contains(token))
+                    && !seen.contains(token)
+                {
                     queue.push(token.to_string());
                 }
             }
         }
     }
-    seen
+    Ok(seen)
 }
 
-/// The variant names of an enum body (serde `rename` honoured) and its aliases.
-fn variant_names(body: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+/// The variants of an enum body.
+#[derive(Default, Debug)]
+struct Variants {
+    /// Serialized names (serde `rename` honoured).
+    names: BTreeSet<String>,
+    /// Names old files may still hold (`#[serde(alias)]`).
+    aliases: BTreeSet<String>,
+    /// The names of the variants that carry a payload and are serialized.
+    data: BTreeSet<String>,
+}
+
+fn parse_variants(body: &str) -> Variants {
     let body: String = body
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut names = BTreeSet::new();
-    let mut aliases = BTreeSet::new();
+    let mut out = Variants::default();
     let chars: Vec<char> = body.chars().collect();
     let (mut i, mut depth, mut expect) = (0, 0i32, true);
     let mut attribute = String::new();
@@ -459,19 +722,23 @@ fn variant_names(body: &str) -> (BTreeSet<String>, BTreeSet<String>) {
                     j += 1;
                 }
                 let mut name: String = chars[i..j].iter().collect();
-                for (key, set) in [("rename", None), ("alias", Some(&mut aliases))] {
-                    if let Some(at) = attribute.find(&format!("{key} = \"")) {
-                        let rest = &attribute[at + key.len() + 4..];
-                        let value: String = rest.chars().take_while(|c| *c != '"').collect();
-                        match set {
-                            None => name = value,
-                            Some(set) => {
-                                set.insert(value);
-                            }
-                        }
-                    }
+                if let Some(at) = attribute.find("alias = \"") {
+                    let rest = &attribute[at + "alias = \"".len()..];
+                    out.aliases
+                        .insert(rest.chars().take_while(|c| *c != '"').collect());
                 }
-                names.insert(name);
+                if let Some(at) = attribute.find("rename = \"") {
+                    let rest = &attribute[at + "rename = \"".len()..];
+                    name = rest.chars().take_while(|c| *c != '"').collect();
+                }
+                let has_payload = chars[j..]
+                    .iter()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| matches!(c, '(' | '{'));
+                if has_payload && !attribute.contains("skip") {
+                    out.data.insert(name.clone());
+                }
+                out.names.insert(name);
                 attribute.clear();
                 expect = false;
                 i = j;
@@ -481,7 +748,55 @@ fn variant_names(body: &str) -> (BTreeSet<String>, BTreeSet<String>) {
         }
         i += 1;
     }
-    (names, aliases)
+    out
+}
+
+/// The enums among `reachable`, with their variants (every definition of a name is merged).
+fn enums_of(scan: &Scan, reachable: &BTreeSet<String>) -> BTreeMap<String, Variants> {
+    let mut out: BTreeMap<String, Variants> = BTreeMap::new();
+    for name in reachable {
+        for def in scan.types[name].iter().filter(|d| d.kind == Kind::Enum) {
+            let parsed = parse_variants(&def.body);
+            let entry = out.entry(name.clone()).or_default();
+            entry.names.extend(parsed.names);
+            entry.aliases.extend(parsed.aliases);
+            entry.data.extend(parsed.data);
+        }
+    }
+    out
+}
+
+/// Every key (at any depth) that appears in `values` — an externally tagged data variant shows up
+/// as a key named after the variant.
+fn all_keys(values: &[Value]) -> BTreeSet<String> {
+    fn walk(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    out.insert(key.clone());
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    values.iter().for_each(|v| walk(v, &mut out));
+    out
+}
+
+/// `Enum::Variant` for each data variant of `enums` that no populated fixture holds.
+fn data_variants_not_populated(
+    enums: &BTreeMap<String, Variants>,
+    populated: &BTreeSet<String>,
+) -> Vec<String> {
+    enums
+        .iter()
+        .flat_map(|(name, variants)| variants.data.iter().map(move |v| (name, v)))
+        .filter(|(_, variant)| !populated.contains(*variant))
+        .map(|(name, variant)| format!("{name}::{variant}"))
+        .collect()
 }
 
 fn read_map(file: &str) -> serde_json::Map<String, Value> {
@@ -524,29 +839,24 @@ fn current_manifest() -> BTreeMap<String, BTreeSet<String>> {
         .collect()
 }
 
+const ROOTS: [&str; 4] = [
+    "ProjectState",
+    "PersistedState",
+    "RunHistory",
+    "ChangeEntry",
+];
+
 /// Every enum reachable from the persisted types is in the variant manifests, and every recorded
 /// variant still exists (a rename or removal needs a migration: keep the old name as a serde
 /// alias, then bless).
 #[test]
 fn test_issue_118_every_persisted_enum_is_recorded_and_keeps_its_variants() {
-    let types = serialize_types();
-    let reachable = reachable_types();
-    let enums: BTreeMap<&String, BTreeSet<String>> = reachable
+    let scan = scan_workspace();
+    let reachable = reachable_types(&scan, &ROOTS).unwrap_or_else(|e| panic!("{e}"));
+    let enums = enums_of(&scan, &reachable);
+    let enums: BTreeMap<&String, BTreeSet<String>> = enums
         .iter()
-        .filter(|name| types[*name].iter().any(|d| d.is_enum))
-        .map(|name| {
-            let mut all = BTreeSet::new();
-            for def in types[name].iter().filter(|d| d.is_enum) {
-                assert!(
-                    !def.renames_all,
-                    "enum `{name}` uses rename_all, which this guard does not model"
-                );
-                let (names, aliases) = variant_names(&def.body);
-                all.extend(names);
-                all.extend(aliases);
-            }
-            (name, all)
-        })
+        .map(|(name, v)| (name, v.names.union(&v.aliases).cloned().collect()))
         .collect();
     for known in ["MeshStage", "FailureCause", "ThemeChoice", "ZoneShape"] {
         assert!(
@@ -617,6 +927,188 @@ fn test_issue_118_every_persisted_enum_is_recorded_and_keeps_its_variants() {
     }
 }
 
+/// #187: every variant that carries a payload, of every enum reachable from the persisted types,
+/// is in a populated fixture — so its payload fields are in the key tree, with their kinds.
+#[test]
+fn test_issue_187_every_data_variant_of_every_persisted_enum_is_populated() {
+    let scan = scan_workspace();
+    let reachable = reachable_types(&scan, &ROOTS).unwrap_or_else(|e| panic!("{e}"));
+    let enums = enums_of(&scan, &reachable);
+    assert!(
+        enums.values().any(|v| !v.data.is_empty()),
+        "the scan found no data variants at all"
+    );
+    let populated = all_keys(&all_fixture_values());
+    let missing = data_variants_not_populated(&enums, &populated);
+    assert!(
+        missing.is_empty(),
+        "these persisted enum variants carry a payload but no populated fixture holds them, so \
+         their fields are not in the key snapshot: {missing:?}. Add a fixture that sets each \
+         (see `variant_states` in crates/app/src/schema_guard_tests.rs)."
+    );
+}
+
+/// #187: the fixtures are fully populated — no leaf is `null` everywhere and no array is empty
+/// everywhere — so every field the snapshot lists has a recorded kind.
+#[test]
+fn test_issue_187_no_persisted_leaf_is_left_unpopulated() {
+    for (name, values) in fixtures() {
+        let tree = key_tree(&values);
+        let unset: Vec<_> = tree
+            .iter()
+            .filter(|(_, kinds)| kinds.len() == 1 && kinds.contains("null"))
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert!(
+            unset.is_empty(),
+            "the {name} fixture leaves these `Option`s as None, so their type is not in the \
+             snapshot: {unset:?}"
+        );
+        let empty: Vec<_> = tree
+            .iter()
+            .filter(|(path, kinds)| {
+                kinds.contains("array") && !tree.contains_key(&format!("{path}[]"))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert!(
+            empty.is_empty(),
+            "the {name} fixture leaves these arrays empty, so their element type is not in the \
+             snapshot: {empty:?}"
+        );
+    }
+}
+
+// ---- mutation proofs: the guard bites ------------------------------------------------------------
+
+/// Applies `change` to every value in the tree for which it returns true (a key rename, a leaf
+/// replaced), returning how many it touched.
+fn mutate(value: &mut Value, change: &mut dyn FnMut(&mut Value) -> bool) -> usize {
+    let mut touched = usize::from(change(value));
+    match value {
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                touched += mutate(child, change);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                touched += mutate(child, change);
+            }
+        }
+        _ => {}
+    }
+    touched
+}
+
+fn recorded(name: &str) -> String {
+    std::fs::read_to_string(golden_dir().join("schema").join(format!("{name}.keys.txt"))).unwrap()
+}
+
+fn project_state_values() -> Vec<Value> {
+    fixtures()
+        .into_iter()
+        .find(|(name, _)| *name == "ProjectState")
+        .unwrap()
+        .1
+}
+
+/// The unmutated fixtures pass — so the failures below are the mutation's doing.
+#[test]
+fn test_issue_187_mutation_baseline_passes() {
+    compare_key_tree(
+        "ProjectState",
+        &recorded("ProjectState"),
+        &key_tree(&project_state_values()),
+    )
+    .unwrap();
+}
+
+/// Renaming a field inside an enum's data variant (here `FailureCause::DistributionUnreachable`'s
+/// `distribution`) fails the guard, naming the path.
+#[test]
+fn test_issue_187_a_renamed_payload_field_in_an_enum_variant_fails() {
+    let mut values = project_state_values();
+    let mut touched = 0;
+    for value in &mut values {
+        touched += mutate(value, &mut |v| {
+            let Value::Object(map) = v else { return false };
+            let Some(inner) = map.remove("distribution") else {
+                return false;
+            };
+            map.insert("distro".to_string(), inner);
+            true
+        });
+    }
+    assert!(touched > 0, "no `distribution` field to mutate");
+    let message = compare_key_tree(
+        "ProjectState",
+        &recorded("ProjectState"),
+        &key_tree(&values),
+    )
+    .unwrap_err();
+    assert!(
+        message.contains(
+            "REMOVED `mesh.last_outcome.failure_cause.DistributionUnreachable.distribution`"
+        ) && message
+            .contains("ADDED   `mesh.last_outcome.failure_cause.DistributionUnreachable.distro`"),
+        "{message}"
+    );
+}
+
+/// A field whose type changes (here a float becoming a string, and an integer becoming a float)
+/// fails the guard with the kinds before and after.
+#[test]
+fn test_issue_187_a_changed_field_type_fails() {
+    let mut values = project_state_values();
+    let mut touched = 0;
+    for value in &mut values {
+        touched += mutate(value, &mut |v| {
+            let Value::Object(map) = v else { return false };
+            let mut hit = false;
+            if let Some(field) = map.get_mut("percent") {
+                *field = Value::String("91.5".to_string());
+                hit = true;
+            }
+            if let Some(field) = map.get_mut("faces") {
+                *field = serde_json::json!(120.5);
+                hit = true;
+            }
+            hit
+        });
+    }
+    assert!(touched > 0, "no `percent`/`faces` field to mutate");
+    let message = compare_key_tree(
+        "ProjectState",
+        &recorded("ProjectState"),
+        &key_tree(&values),
+    )
+    .unwrap_err();
+    assert!(
+        message.contains(
+            "CHANGED `mesh.last_outcome.layer_coverage[].percent`: was float, now string"
+        ) && message
+            .contains("CHANGED `mesh.last_outcome.layer_coverage[].faces`: was integer, now float"),
+        "{message}"
+    );
+    assert!(message.contains("type changed"), "{message}");
+}
+
+/// Dropping a data variant from the fixtures is caught by the coverage check.
+#[test]
+fn test_issue_187_an_unpopulated_data_variant_is_named() {
+    let scan = scan_workspace();
+    let reachable = reachable_types(&scan, &ROOTS).unwrap();
+    let enums = enums_of(&scan, &reachable);
+    let mut populated = all_keys(&all_fixture_values());
+    assert!(data_variants_not_populated(&enums, &populated).is_empty());
+    populated.remove("CouldNotStart");
+    assert_eq!(
+        data_variants_not_populated(&enums, &populated),
+        vec!["FailureCause::CouldNotStart".to_string()]
+    );
+}
+
 #[test]
 fn test_issue_118_variant_parser_reads_renames_aliases_and_data_variants() {
     let body = r#"
@@ -627,14 +1119,120 @@ fn test_issue_118_variant_parser_reads_renames_aliases_and_data_variants() {
         #[serde(alias = "olde")]
         C { x: Vec<(u8, u8)>, y: u8 },
         D = 4,
+        #[serde(skip)]
+        E(u8),
     "#;
-    let (names, aliases) = variant_names(body);
+    let variants = parse_variants(body);
     assert_eq!(
-        names.into_iter().collect::<Vec<_>>(),
-        ["A", "C", "D", "b2"].map(str::to_string)
+        variants.names.into_iter().collect::<Vec<_>>(),
+        ["A", "C", "D", "E", "b2"].map(str::to_string)
     );
     assert_eq!(
-        aliases.into_iter().collect::<Vec<_>>(),
+        variants.aliases.into_iter().collect::<Vec<_>>(),
         ["olde".to_string()]
     );
+    assert_eq!(
+        variants.data.into_iter().collect::<Vec<_>>(),
+        ["C", "b2"].map(str::to_string)
+    );
+}
+
+// ---- the scanner on sources it cannot read, on synthetic text ------------------------------------
+
+fn scan_of(text: &str) -> Scan {
+    let mut scan = Scan::default();
+    scan_text(text, &mut scan);
+    scan
+}
+
+#[test]
+fn test_issue_187_a_hand_written_serialize_on_a_reached_type_is_refused() {
+    let scan = scan_of(
+        r#"
+#[derive(Serialize)]
+pub struct Root {
+    pub inner: Hand,
+}
+pub struct Hand(u8);
+impl serde::Serialize for Hand {
+    fn serialize<S>(&self, s: S) -> Result<S::Ok, S::Error> { todo!() }
+}
+"#,
+    );
+    let err = reachable_types(&scan, &["Root"]).unwrap_err();
+    assert!(
+        err.contains("`Hand`") && err.contains("hand-written"),
+        "{err}"
+    );
+    // The same type unreferenced from the roots is not a problem.
+    let unreached = scan_of(
+        "#[derive(Serialize)]\npub struct Root { pub n: u8 }\nimpl Serialize for Hand {}\n",
+    );
+    assert!(reachable_types(&unreached, &["Root"]).is_ok());
+}
+
+#[test]
+fn test_issue_187_enums_reached_through_a_type_alias_or_a_use_rename_are_found() {
+    let scan = scan_of(
+        r#"
+use other::Mode as RenamedMode;
+
+type Shape = Inner;
+
+#[derive(Serialize)]
+pub struct Root {
+    pub a: Shape,
+    pub b: Vec<RenamedMode>,
+}
+
+#[derive(Serialize)]
+pub enum Inner {
+    Unit,
+    Data { size: f64 },
+}
+
+#[derive(Serialize)]
+pub enum Mode {
+    Fast(u8),
+}
+"#,
+    );
+    let reachable = reachable_types(&scan, &["Root"]).unwrap();
+    for name in ["Shape", "Inner", "RenamedMode", "Mode"] {
+        assert!(
+            reachable.contains(name),
+            "{name} not reached: {reachable:?}"
+        );
+    }
+    let enums = enums_of(&scan, &reachable);
+    assert_eq!(
+        enums["Inner"].data.iter().collect::<Vec<_>>(),
+        ["Data"],
+        "{enums:?}"
+    );
+    assert_eq!(enums["Mode"].data.iter().collect::<Vec<_>>(), ["Fast"]);
+}
+
+#[test]
+fn test_issue_187_tagging_and_custom_serialization_are_refused() {
+    for (attribute, field, needle) in [
+        ("#[serde(tag = \"type\")]", "", "internal or adjacent"),
+        ("#[serde(untagged)]", "", "untagged"),
+        ("#[serde(rename_all = \"snake_case\")]", "", "rename_all"),
+        ("", "#[serde(with = \"mine\")] pub x: u8,", "uses `with`"),
+        (
+            "",
+            "#[serde(serialize_with = \"mine\")] pub x: u8,",
+            "serialize_with",
+        ),
+        ("#[serde(into = \"Other\")]", "", "another type"),
+    ] {
+        let text = format!(
+            "#[derive(Serialize)]\npub struct Root {{ pub e: E }}\n#[derive(Serialize)]\n{attribute}\npub enum E {{ A {{ {field} }} }}\n"
+        );
+        let scan = scan_of(&text);
+        let err = reachable_types(&scan, &["Root"])
+            .expect_err(&format!("{attribute}{field} should be refused"));
+        assert!(err.contains(needle), "{attribute}{field}: {err}");
+    }
 }
