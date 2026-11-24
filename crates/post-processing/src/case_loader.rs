@@ -28,6 +28,9 @@ pub struct LoadedCase {
     /// TOR-05-vVxfHwY: the Force Breakdown, read here once per load (and again on Retry /
     /// Reload Results), never per frame.
     pub forces: crate::forces_reader::ForceBreakdownState,
+    /// Issue #134 review: the reconstruct marker names this time but there is no processor copy
+    /// to check it against, so it may be incomplete — shown as a warning on S-05.
+    pub unchecked_time: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +52,9 @@ pub enum CaseLoadError {
     DecomposedOnly,
     /// `constant/polyMesh` is absent.
     MeshMissing,
+    /// Issue #134: the final time at the case root is named by `.stokesfoam-reconstructing` and
+    /// is not a whole reconstruction — a reconstruct is still writing it, or was stopped.
+    Reconstructing,
     /// TOR-05-NdYX1ws, issue #151: a mesh or result file that is still being written, ends
     /// early, or is missing from the final time directory (the typed `Incomplete` kind): the
     /// file relative to the case, and why. Waiting for the run to finish fixes it.
@@ -157,6 +163,9 @@ fn check(cancel: &AtomicBool) -> Result<(), CaseLoadError> {
 /// Loads `case_dir` for Post-Processing. Returns `Cancelled` as soon as `cancel` is seen set.
 pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, CaseLoadError> {
     check(cancel)?;
+    if crate::reconstruct_marker::incomplete_marked_time(case_dir).is_some() {
+        return Err(CaseLoadError::Reconstructing);
+    }
     let Some((time_dir, time_name)) = final_result_time_dir(case_dir) else {
         return Err(if has_processor_dirs(case_dir) {
             CaseLoadError::DecomposedOnly
@@ -202,6 +211,7 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
         nu,
         derived,
         forces,
+        unchecked_time: crate::reconstruct_marker::unchecked_marked_time(case_dir),
         solver: read_solver_application(case_dir),
         poly_mesh,
         fields,

@@ -212,6 +212,8 @@ pub struct PostProcessing {
     pub time_name: String,
     /// The `application` entry of `system/controlDict`, or the problem reading it.
     pub solver: Result<String, String>,
+    /// Issue #134 review: a time the reconstruct marker names that could not be checked.
+    pub unchecked_time: Option<String>,
     /// The run this screen was opened for.
     pub run: RunSignal,
     /// The (case, run signal) the Empty/open decision was last made for — re-decided only
@@ -271,6 +273,7 @@ impl Default for PostProcessing {
             poly_mesh: None,
             fields: None,
             time_name: String::new(),
+            unchecked_time: None,
             solver: Err("no case is open".to_string()),
             run: RunSignal::NoRecord,
             decided_for: None,
@@ -332,6 +335,13 @@ pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
             format!("Could not read the case: {file} could not be opened ({detail})."),
             "Check that the file exists and that you can read the case folder (no other program \
              has it locked), then retry.",
+        ),
+        CaseLoadError::Reconstructing => (
+            "Could not read the result fields: the final time is still being reconstructed, or a \
+             reconstruct was stopped before it finished."
+                .into(),
+            "Wait for the run to finish, or click Resume on Run & Monitor to reconstruct it \
+             again, then retry.",
         ),
         CaseLoadError::Compressed(file) => (
             format!(
@@ -441,6 +451,7 @@ impl PostProcessing {
         self.fields = None;
         self.time_name.clear();
         self.solver = Err("no case is open".to_string());
+        self.unchecked_time = None;
         self.nu = None;
         self.derived = None;
         self.forces = None;
@@ -602,6 +613,7 @@ impl PostProcessing {
                 self.time_name = loaded.time_name;
                 self.nu = loaded.nu;
                 self.solver = loaded.solver;
+                self.unchecked_time = loaded.unchecked_time;
                 self.derived = Some(loaded.derived);
                 self.forces = Some(loaded.forces);
                 if !self.field_names().contains(&self.color_field) {
@@ -1277,6 +1289,14 @@ impl PostProcessing {
             }
         });
         ui.label(self.run_line());
+        if let Some(time) = &self.unchecked_time {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Time {time} may be incomplete: a stopped reconstruct was writing it and its \n                     processor folders are gone, so it could not be checked. Re-run, or \n                     reconstruct it by hand, before trusting these results."
+                ),
+            );
+        }
         if let Some(status) = &self.report_status {
             ui.label(status);
         }
@@ -2271,6 +2291,53 @@ mod tests {
         screen.wait_for_load();
         assert_eq!(screen.state, ScreenState::Populated);
 
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Issue #134: a final time named by `.stokesfoam-reconstructing` that is not a whole copy of
+    /// the processor results is refused with its own message (not shown as the result) — even
+    /// though its `U` and `p` are complete — and once the time is whole (the marker is stale
+    /// after a crash and a by-hand reconstruct), it loads.
+    #[test]
+    fn test_issue_134_a_marked_partial_final_time_is_not_shown_as_the_result() {
+        let case_dir = unique_dir("marked-partial");
+        write_poly_mesh(&case_dir);
+        write_fields(&case_dir.join("500"));
+        write_fields(&case_dir.join("processor0").join("500"));
+        std::fs::write(
+            case_dir.join("processor0/500/phi"),
+            "x
+// ****
+",
+        )
+        .unwrap();
+        std::fs::write(
+            case_dir.join(post_processing::reconstruct_marker::MARKER),
+            "500",
+        )
+        .unwrap();
+
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "plane.stl");
+        assert_eq!(screen.state, ScreenState::Error);
+        assert_eq!(
+            screen.error.clone().unwrap().display_text(),
+            "Could not read the result fields: the final time is still being reconstructed, or a \
+             reconstruct was stopped before it finished. Wait for the run to finish, or click \
+             Resume on Run & Monitor to reconstruct it again, then retry."
+        );
+
+        // The same time, whole (reconstructed by hand): the stale marker no longer blocks it.
+        std::fs::write(
+            case_dir.join("500/phi"),
+            "x
+// ****
+",
+        )
+        .unwrap();
+        screen.retry(Instant::now());
+        screen.wait_for_load();
+        assert_eq!(screen.state, ScreenState::Populated);
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 

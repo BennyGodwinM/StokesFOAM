@@ -7,6 +7,7 @@
 
 use crate::widgets::core_count::CoreCountField;
 use crate::widgets::error_banner::ErrorBanner;
+use crate::widgets::skippable::add_enabled_skippable;
 use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
@@ -32,6 +33,10 @@ pub const FORCE_COEFFS_EMPTY_TEXT: &str =
     "No force-coefficient data yet — Cl, Cd and Cm are plotted as the solver writes them.";
 /// TOR-04-J9U9MFT: the button that stops a running solver.
 pub const STOP_BUTTON: &str = "Stop";
+/// Issue #101 review (UX Baseline "Progress feedback": over 10 s can be cancelled): offered
+/// while the run is stopping and the solver has not been killed yet — ends it at once instead of
+/// waiting out the stop timeout.
+pub const KILL_NOW_BUTTON: &str = "Kill now";
 /// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
 pub const RESUME_BUTTON: &str = "Resume";
 
@@ -56,6 +61,8 @@ pub enum RunMonitoringEvent {
 #[derive(Clone, Debug, Default)]
 pub struct PopulatedAction {
     pub stop_clicked: bool,
+    /// Issue #101 review: "Kill now" while the run is stopping.
+    pub kill_now_clicked: bool,
     /// TOR-04-J9U9MFT: Resume (after Stop) or Run (after a finished run) — start the solver
     /// again from the case's latest time directory.
     pub run_clicked: bool,
@@ -412,6 +419,20 @@ impl RunMonitoring {
                 self.finish_run(RunStatusRecord::Failed);
                 RunMonitoringEvent::None
             }
+            // Issue #101: the stopped solver has really ended — only now is the run Stopped
+            // (and Resume offered).
+            RunEvent::Stopped => {
+                if let Some(note) = session.stop_note.clone() {
+                    self.run_message = Some(ErrorBanner::new(
+                        format!("The run was stopped, but not cleanly: {note}"),
+                        "Click Resume to continue from the last written time.",
+                        "Dismiss",
+                    ));
+                }
+                self.state = ScreenState::Populated;
+                self.finish_run(RunStatusRecord::Stopped);
+                RunMonitoringEvent::None
+            }
             RunEvent::NoChange => RunMonitoringEvent::None,
         }
     }
@@ -447,27 +468,65 @@ impl RunMonitoring {
         self.save_history();
     }
 
-    /// TOR-04-J9U9MFT: stops the in-flight run — the solver process ends, the time directories
-    /// it wrote stay, and the case is left to resume from the latest one (`startFrom
-    /// latestTime;`). The screen shows the stopped run with Resume. Anything that kept the
-    /// stop from being clean is shown with its next action.
+    /// TOR-04-J9U9MFT / issue #101: stops the in-flight run — the solver is asked to stop, and
+    /// the screen shows "Stopping the solver…" with a spinner (Stop disabled, Run and Re-run
+    /// refused, since the run is still in flight) until the process has really ended. `poll`
+    /// then records it Stopped: the time directories it wrote stay, the case resumes from the
+    /// latest one (`startFrom latestTime;`), and Resume appears. Anything that kept the stop
+    /// from being clean is shown with its next action.
     pub fn stop(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };
-        if session.status != RunStatus::Running {
+        if session.status != RunStatus::Running || session.is_stopping() {
             return;
         }
         if let Err(problem) = session.cancel() {
             tracing::error!("run could not be stopped cleanly");
             self.run_message = Some(ErrorBanner::new(
-                format!("The run was stopped, but {problem}"),
+                format!("The run is stopping, but {problem}"),
                 "Fix that, then click Resume.",
                 "Dismiss",
             ));
         }
         self.state = ScreenState::Populated;
-        self.finish_run(RunStatusRecord::Stopped);
+    }
+
+    /// Issue #101 review: the stopped solver could not be confirmed ended — Resume stays off.
+    pub fn process_unconfirmed(&self) -> bool {
+        wsl2_bridge::unconfirmed_refusal(&self.case_dir).is_some() || self.mark_failed()
+    }
+
+    /// Issue #101 review: the stopped process could not be confirmed ended AND the case folder
+    /// could not be marked (the one case the marker file cannot cover): held in memory, with its
+    /// own banner and acknowledgement. The session flag `process_unconfirmed` alone gates nothing.
+    pub fn mark_failed(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.mark_failed)
+    }
+
+    /// Issue #101 review: the user says the unconfirmed solver is gone; Resume is allowed again.
+    pub fn acknowledge_process_gone(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.acknowledge_process_gone();
+        }
+    }
+
+    /// Issue #101 review: whether "Kill now" is on offer (the run is stopping, not yet killed).
+    pub fn can_kill_now(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.can_kill_now())
+    }
+
+    /// Issue #101 review: "Kill now" — ends the stopping solver and everything it started at
+    /// once; the screen keeps showing "Stopping the solver…" until the process is really gone.
+    pub fn kill_now(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.kill_now();
+        }
+    }
+
+    /// Issue #101: whether a stopped run is still waiting for its solver to end.
+    pub fn is_stopping(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.is_stopping())
     }
 
     /// Whether a solver run is in flight.
@@ -536,9 +595,9 @@ impl RunMonitoring {
 
 impl RunMonitoring {
     /// TOR-04-62vW5Nx: the Empty state's text and its one action.
-    pub fn render_empty_state(ui: &mut egui::Ui) -> egui::Response {
+    pub fn render_empty_state(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         ui.label(EMPTY_STATE_TEXT);
-        ui.button(RUN_BUTTON)
+        add_enabled_skippable(ui, enabled, egui::Button::new(RUN_BUTTON))
     }
 
     /// UX Baseline "Progress feedback": the progress indicator is shown at once; Cancel (which
@@ -656,19 +715,38 @@ impl RunMonitoring {
         {
             ui.colored_label(ui.visuals().warn_fg_color, note);
         }
+        // Issue #101 review: a stopped process that could not be confirmed ended keeps Run and
+        // Resume off in every state, with the reason; the way back is explicit.
+        let unconfirmed = self.process_unconfirmed() && !self.is_running();
         match self.run_status() {
             Some(RunStatus::Running) => {
-                if ui.button(STOP_BUTTON).clicked() {
+                // Issue #101: Stop is not offered again while the solver is already stopping.
+                let stop =
+                    add_enabled_skippable(ui, !self.is_stopping(), egui::Button::new(STOP_BUTTON));
+                if stop.clicked() {
                     action.stop_clicked = true;
+                }
+                // Issue #101 review: a stop can take up to 40 s; it can be cut short.
+                if self.can_kill_now() {
+                    let kill_now = ui.button(KILL_NOW_BUTTON);
+                    // #169 review (#177 rule): Stop disables itself once pressed; a keyboard
+                    // user's focus moves on to Kill now instead of being lost.
+                    crate::widgets::skippable::hand_focus_to(&stop, &kill_now);
+                    if kill_now.clicked() {
+                        action.kill_now_clicked = true;
+                    }
                 }
             }
             Some(RunStatus::Stopped) => {
-                if ui.button(RESUME_BUTTON).clicked() {
+                if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RESUME_BUTTON))
+                    .clicked()
+                {
                     action.run_clicked = true;
                 }
             }
             _ => {
-                if ui.button(RUN_BUTTON).clicked() {
+                if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RUN_BUTTON)).clicked()
+                {
                     action.run_clicked = true;
                 }
             }
@@ -1161,6 +1239,292 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #169 review (WCAG 2.4.3, the #177 rule): Stop pressed from the keyboard disables itself;
+    /// focus moves on to "Kill now" instead of being dropped (which would send the next Tab back
+    /// to the menu bar).
+    #[test]
+    fn test_issue_101_stop_pressed_by_keyboard_hands_focus_to_kill_now() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("stop-focus");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        let ctx = egui::Context::default();
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |screen: &mut RunMonitoring, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = Some(screen.render_populated_state(ui));
+                });
+            });
+            (output, action.unwrap())
+        };
+        let gained = |output: &egui::FullOutput, label: &str| {
+            output.platform_output.events.iter().any(|e| {
+                matches!(e, egui::output::OutputEvent::FocusGained(info)
+                    if info.label.as_deref() == Some(label))
+            })
+        };
+        frame(&mut screen, vec![]);
+        // Tab until Stop has focus.
+        let mut stop_id = None;
+        let mut on_stop = false;
+        for _ in 0..40 {
+            let (output, _) = frame(&mut screen, vec![key(egui::Key::Tab)]);
+            if gained(&output, STOP_BUTTON) {
+                stop_id = ctx.memory(|m| m.focused());
+                on_stop = true;
+                break;
+            }
+        }
+        assert!(on_stop, "Stop is reachable by Tab");
+        let (_, action) = frame(&mut screen, vec![key(egui::Key::Enter)]);
+        assert!(action.stop_clicked, "Enter pressed Stop");
+        screen.stop();
+        for _ in 0..3 {
+            frame(&mut screen, vec![]);
+        }
+        let now = ctx.memory(|m| m.focused());
+        assert!(
+            now.is_some(),
+            "focus is not dropped when Stop disables itself"
+        );
+        assert_ne!(now, stop_id, "focus moved off the disabled Stop");
+        // The focused control is Kill now: Enter on it asks to kill.
+        let (_, action) = frame(&mut screen, vec![key(egui::Key::Enter)]);
+        assert!(action.kill_now_clicked, "focus landed on Kill now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review (BAS-08): while the solver is stopping, "Kill now" is on offer; using
+    /// it ends the solver at once (without waiting for the stop timeout) and the screen goes
+    /// Stopped. It is not on offer before Stop, or after it has been used.
+    #[test]
+    fn test_issue_101_kill_now_is_offered_while_stopping_and_ends_the_solver() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("kill-now");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert!(!screen.can_kill_now(), "not before Stop");
+        screen.stop();
+        assert!(screen.can_kill_now());
+        // The control is drawn while it is on offer.
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    screen.render_populated_state(ui);
+                });
+            });
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(
+            texts.iter().any(|t| t == KILL_NOW_BUTTON),
+            "drawn while stopping"
+        );
+        screen.poll();
+        assert!(
+            screen.is_stopping(),
+            "a solver that ignores Stop is still running"
+        );
+        screen.kill_now();
+        assert!(!screen.can_kill_now(), "offered once");
+        let mut polls = 0;
+        while screen.run_status() == Some(RunStatus::Running) {
+            screen.poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            polls += 1;
+            assert!(polls < 2000, "Kill now did not end the run");
+        }
+        assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: a stopped solver that could not be confirmed ended keeps Resume off and
+    /// says why; "Solver is gone" is the way back.
+    #[test]
+    fn test_issue_101_an_unconfirmed_solver_keeps_resume_off_until_acknowledged() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("unconfirmed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_force_stop_error();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        if let Some(s) = screen.session.as_mut() {
+            s.force_stop_grace = std::time::Duration::from_millis(20);
+        }
+        screen.stop();
+        screen.kill_now();
+        let mut polls = 0;
+        while screen.is_running() {
+            screen.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            polls += 1;
+            assert!(polls < 2000);
+        }
+        assert!(screen.process_unconfirmed());
+        assert!(
+            wsl2_bridge::unconfirmed_refusal(&dir).is_some(),
+            "marked on disk"
+        );
+        wsl2_bridge::clear_unconfirmed(&dir).unwrap();
+        screen.acknowledge_process_gone();
+        assert!(!screen.process_unconfirmed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: the reason and the way back are shown in every state that offers Run —
+    /// here a finished run (the `Run` arm), not only a stopped one (`Resume`).
+    #[test]
+    fn test_issue_101_the_unconfirmed_reason_is_shown_for_a_finished_run_too() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("unconfirmed-finished");
+        std::fs::create_dir_all(&dir).unwrap();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(StubBackend::new().with_exit_code(0)),
+        );
+        let mut polls = 0;
+        while screen.is_running() {
+            screen.poll();
+            polls += 1;
+            assert!(polls < 200);
+        }
+        assert_ne!(screen.run_status(), Some(RunStatus::Stopped));
+        // The in-memory flag alone gates nothing; the marker on disk does.
+        screen.session.as_mut().unwrap().process_unconfirmed = true;
+        assert!(!screen.process_unconfirmed());
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
+        assert!(screen.process_unconfirmed());
+        // A finished run is the `Run` arm: Run is disabled there too, with no way to click it.
+        let ctx = egui::Context::default();
+        let mut run_clicked = false;
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    run_clicked |= screen.render_populated_state(ui).run_clicked;
+                });
+            });
+        }
+        assert!(!run_clicked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: the unconfirmed state comes from the marker on disk — a fresh screen
+    /// with no session (a restart, a reopened project, a mark the mesher set) still has Run off,
+    /// and clearing the marker is what turns it back on.
+    /// Issue #101 review: a marker deleted by hand (the command-line way back) turns Run back on
+    /// even though the session still remembers the stop, and a mark that could not be written
+    /// is gated in memory with its own acknowledgement.
+    #[test]
+    fn test_issue_101_the_marker_is_the_only_gate_and_a_failed_mark_is_held_in_memory() {
+        let dir = unique_dir("marker-gate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(StubBackend::new().with_exit_code(0)),
+        );
+        let session = screen.session.as_mut().unwrap();
+        session.process_unconfirmed = true;
+        assert!(!screen.process_unconfirmed(), "flag only: Run stays on");
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
+        assert!(screen.process_unconfirmed());
+        std::fs::remove_file(dir.join(wsl2_bridge::UNCONFIRMED_MARKER)).unwrap();
+        assert!(
+            !screen.process_unconfirmed(),
+            "deleted by hand: Run is back"
+        );
+        screen.session.as_mut().unwrap().mark_failed = true;
+        assert!(
+            screen.process_unconfirmed(),
+            "could not be marked: held in memory"
+        );
+        screen.acknowledge_process_gone();
+        assert!(!screen.process_unconfirmed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_101_a_marker_on_disk_keeps_run_off_for_a_fresh_screen() {
+        let dir = unique_dir("marker-fresh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let screen = RunMonitoring {
+            case_dir: dir.clone(),
+            ..RunMonitoring::default()
+        };
+        assert!(!screen.process_unconfirmed());
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
+        assert!(screen.process_unconfirmed(), "no session needed");
+        wsl2_bridge::clear_unconfirmed(&dir).unwrap();
+        assert!(!screen.process_unconfirmed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TOR-04-J9U9MFT: stopping marks the run Stopped and never deletes the case directory's
     /// contents.
     #[test]
@@ -1187,6 +1551,10 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert_eq!(screen.state, ScreenState::Loading);
 
         screen.stop();
+        // Issue #101: Stopping until the solver has ended, then Stopped.
+        assert_eq!(screen.status_text(), "Status: Stopping the solver…");
+        assert!(screen.is_running() && screen.is_stopping());
+        screen.poll();
         assert_eq!(screen.history.records[0].status, RunStatusRecord::Stopped);
         assert_eq!(screen.state, ScreenState::Populated);
         assert!(screen.run_message.is_none());
@@ -1365,6 +1733,8 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         );
         assert!(screen.is_running());
         screen.stop();
+        assert_eq!(screen.status_text(), "Status: Stopping the solver…");
+        screen.poll();
         assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
         assert_eq!(screen.stage_text(), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1404,7 +1774,15 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             || Box::new(backend),
         );
 
-        let event = screen.poll();
+        // No controlDict, so no final write can be requested: the solver is stopped instead
+        // (issue #101: Converged once it has ended).
+        let mut event = screen.poll();
+        for _ in 0..3 {
+            if event == RunMonitoringEvent::Converged {
+                break;
+            }
+            event = screen.poll();
+        }
         assert_eq!(event, RunMonitoringEvent::Converged);
         assert_eq!(screen.converged_criterion_name(), Some("Cd".to_string()));
 

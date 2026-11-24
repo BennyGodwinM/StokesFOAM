@@ -335,6 +335,11 @@ pub fn generate_case_variants(
     sweep: &SweepFile,
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>, SweepError> {
+    // Issue #101 review: a stopped process of the base case that could not be confirmed ended
+    // may still be writing to it, so it is not copied.
+    if let Some(reason) = wsl2_bridge::unconfirmed_refusal(&sweep.base_case) {
+        return Err(SweepError(reason));
+    }
     if !sweep.base_case.is_dir() {
         return Err(SweepError(format!(
             "the base case folder '{}' does not exist. Check the base case path and try again.",
@@ -639,6 +644,18 @@ fn run_one_case(
         if stop.load(Ordering::SeqCst) {
             // Issue #92: stop the solver process; its time directories stay on disk.
             stop_problem = session.cancel().err();
+            // Issue #101: the case is not over until the solver has really ended (bounded by
+            // the session's own stop timeout), so the next case never starts on top of it.
+            while session.status == RunStatus::Running {
+                session.poll();
+                std::thread::sleep(SWEEP_POLL_INTERVAL);
+            }
+            if let Some(note) = &session.stop_note {
+                stop_problem = Some(match stop_problem {
+                    Some(problem) => format!("{problem}; {note}"),
+                    None => note.clone(),
+                });
+            }
             break;
         }
         // Item 9: block between polls instead of spinning a core at 100%.
@@ -889,6 +906,24 @@ mod tests {
         assert!(err.0.contains("already exists"), "{err}");
         assert!(err.0.contains("Move or delete it"), "{err}");
 
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&output_dir);
+        let _ = std::fs::remove_dir_all(sweep_toml.parent().unwrap());
+    }
+
+    /// Issue #101 review: a sweep does not copy a base case that has an unconfirmed process.
+    #[test]
+    fn test_issue_101_a_base_case_with_an_unconfirmed_process_is_not_swept() {
+        let base = base_case("base-unconfirmed");
+        let sweep_toml = write_sweep_file(&base, 1, &["end_time = 10".to_string()]);
+        let sweep = parse_sweep_file(&sweep_toml).unwrap();
+        wsl2_bridge::mark_unconfirmed(&base).unwrap();
+        let output_dir = unique_dir("variants-unconfirmed");
+        let err = generate_case_variants(&sweep, &output_dir).unwrap_err();
+        assert!(err.0.contains("wsl --shutdown"), "{err}");
+        assert!(!output_dir.exists(), "nothing was copied");
+        wsl2_bridge::clear_unconfirmed(&base).unwrap();
+        assert!(generate_case_variants(&sweep, &output_dir).is_ok());
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&output_dir);
         let _ = std::fs::remove_dir_all(sweep_toml.parent().unwrap());
@@ -1201,6 +1236,10 @@ mod tests {
 
         fn cancel(&mut self) -> Result<(), wsl2_bridge::BackendError> {
             self.inner.cancel()
+        }
+
+        fn force_stop(&mut self) -> Result<(), wsl2_bridge::BackendError> {
+            self.inner.force_stop()
         }
     }
 }

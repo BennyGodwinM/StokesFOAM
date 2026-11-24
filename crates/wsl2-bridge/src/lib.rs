@@ -14,6 +14,18 @@ pub enum BackendError {
     ProcessError(String),
 }
 
+impl BackendError {
+    /// Issue #101 review: the error as one sentence for a log or a banner.
+    pub fn describe(&self) -> String {
+        match self {
+            BackendError::Unreachable { distribution } => {
+                format!("the WSL2 distribution '{distribution}' could not be reached")
+            }
+            BackendError::ProcessError(message) => message.clone(),
+        }
+    }
+}
+
 /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: a backend that only started a process gave Mesh Generation
 /// no way to show progress, detect completion, or cancel. `poll_output`/`try_wait`/`cancel` are
 /// this epic's addition — `docs/architecture.md`'s own Backend-trait section names Mesh
@@ -37,9 +49,18 @@ pub trait Backend {
     /// code. `Some(Err(_))` if waiting on the process itself failed.
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>>;
 
-    /// Kills the running process. A later `try_wait` reports it as exited (not necessarily with
-    /// a meaningful code) once the OS has reaped it.
+    /// Asks the running process to stop and returns at once. Issue #101: the process may still
+    /// be finishing (writing a time step, `mpirun` ending its ranks) when this returns. A later
+    /// `try_wait` reports it as exited (not necessarily with a meaningful code) only once it has
+    /// really ended, so a caller that must not touch the case before then polls `try_wait`.
     fn cancel(&mut self) -> Result<(), BackendError>;
+
+    /// Issue #101: ends the process and everything it started without letting it finish, for a
+    /// process that did not stop after `cancel`. A later `try_wait` reports it as exited.
+    /// Backends whose `cancel` already ends the process at once need not override this.
+    fn force_stop(&mut self) -> Result<(), BackendError> {
+        self.cancel()
+    }
 }
 
 /// TOR-02-beIdTso / TOR-04-RGQuJRC: the default parallel core count for both parallel meshing
@@ -315,6 +336,130 @@ pub fn kill_process_argv(distribution: &str, pid: u32) -> Vec<String> {
     ]
 }
 
+/// Issue #101: the exact argv (after `wsl.exe`) that sends SIGKILL to every process in the
+/// session of Linux process `pid`: `-d <distribution> --exec pkill -KILL -s <pid>`. The wrapper
+/// runs as `wsl.exe --exec bash`, so its process (and the program it `exec`s) leads its own
+/// session, and an `mpirun`'s ranks belong to that session too (each in its own process group,
+/// so a process-group kill would miss them). As with `kill_process_argv`, the id is a number
+/// and `--exec` runs `pkill` directly with no shell.
+pub fn kill_session_argv(distribution: &str, pid: u32) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "pkill".to_string(),
+        "-KILL".to_string(),
+        "-s".to_string(),
+        pid.to_string(),
+    ]
+}
+
+/// Issue #101 review: the argv (after `wsl.exe`) that lists the processes of the Linux session
+/// of `pid`: `-d <distribution> --exec pgrep -s <pid>` — exit 1 when there are none.
+pub fn session_alive_argv(distribution: &str, pid: u32) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "pgrep".to_string(),
+        "-s".to_string(),
+        pid.to_string(),
+    ]
+}
+
+const KILL_PENDING: u8 = 0;
+const KILL_CONFIRMED: u8 = 1;
+const KILL_UNCONFIRMED: u8 = 2;
+/// Issue #101 review: how long `force_stop`'s checker looks for the killed session to be empty.
+/// The callers' grace periods (`FORCE_STOP_GRACE` in `run-control` and `meshing`) are this plus
+/// a margin, so a confirmation the checker reaches in time is always seen before they give up.
+pub const KILL_CONFIRM_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Issue #101 review: one `pgrep` call may take at most this long (a wedged WSL must not leak
+/// a thread and a `wsl.exe` for ever); it is killed and tried again until `KILL_CONFIRM_LIMIT`.
+const PGREP_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// What `try_wait` reports for a process that was ended by `force_stop` and then confirmed gone:
+/// the conventional "killed by SIGKILL" code, never the meaningless code of the `wsl.exe` that
+/// was killed with it. No caller reads the code of a force-stopped process (they only ask
+/// whether it has ended), but it is now explicit.
+pub const FORCE_STOPPED_EXIT_CODE: i32 = -9;
+
+/// Runs `command` for at most `limit`: `Some(status)` when it ended in time, `None` (after
+/// killing it) when it did not — so a command that never exits cannot leak.
+pub fn status_within(
+    mut command: Command,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let mut child = command.spawn().ok()?;
+    let began = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if began.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Issue #101 review: the file in a case folder that says a stopped solver or mesher could not
+/// be confirmed ended. While it exists nothing may start in, copy, or mesh the case (a still
+/// running process may be writing to it); it is removed when the user confirms the process is
+/// gone. It outlives the app, so a restart does not forget.
+pub const UNCONFIRMED_MARKER: &str = ".stokesfoam-unconfirmed-process";
+
+/// Why a start must be refused: the case has an unconfirmed process. `None` when it has none.
+pub fn unconfirmed_refusal(case_dir: &std::path::Path) -> Option<String> {
+    case_dir.join(UNCONFIRMED_MARKER).is_file().then(|| {
+        "A solver or mesher stopped in this case could not be confirmed ended and may still be \
+         writing to it. Run 'wsl --shutdown' in a terminal, then click 'Solver is gone' on Run \
+         & Monitor or the Mesh Workspace (from a command line: delete the file \
+         .stokesfoam-unconfirmed-process in the case folder), and try again."
+            .to_string()
+    })
+}
+
+/// Records that a stopped process in `case_dir` could not be confirmed ended. An error means the
+/// case could not be protected — the caller must say so.
+pub fn mark_unconfirmed(case_dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(
+        case_dir.join(UNCONFIRMED_MARKER),
+        "a stopped process could not be confirmed ended\n",
+    )
+}
+
+/// The user's confirmation that the process is gone: the case may be used again.
+pub fn clear_unconfirmed(case_dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(case_dir.join(UNCONFIRMED_MARKER)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Runs `wsl.exe argv` without waiting: the child is reaped on a background thread, so the
+/// caller (the UI thread) never blocks on it. Returns the error text if it could not start.
+fn spawn_detached_wsl(argv: Vec<String>) -> Result<(), String> {
+    let mut command = Command::new("wsl.exe");
+    for a in argv {
+        command.arg(a);
+    }
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// `$0` for the wrapper script (bash uses it in its own error messages).
 pub const OPENFOAM_ENV_SCRIPT_NAME: &str = "stokesfoam-openfoam";
 
@@ -355,6 +500,13 @@ pub struct Wsl2Bridge {
     distribution: String,
     /// The Linux id of the current program, once the wrapper script has reported it.
     linux_pid: Arc<Mutex<Option<u32>>>,
+    /// Issue #101: `cancel` was called before the wrapper reported the Linux id; the SIGTERM is
+    /// sent as soon as the id arrives (checked on every `poll_output`/`try_wait`).
+    term_pending: bool,
+    /// Issue #101 review: set by `force_stop` — the Linux session was sent SIGKILL and a checker
+    /// thread is confirming (with `pgrep -s`) that nothing of it is left. `try_wait` reports the
+    /// process as ended only once it says so.
+    kill_check: Option<Arc<std::sync::atomic::AtomicU8>>,
 }
 
 impl Wsl2Bridge {
@@ -368,12 +520,49 @@ impl Wsl2Bridge {
             openfoam_bashrc: installation.bashrc(),
             distribution: installation.distribution.clone(),
             linux_pid: Arc::new(Mutex::new(None)),
+            term_pending: false,
+            kill_check: None,
+        }
+    }
+
+    /// Issue #101: sends the SIGTERM a `cancel` deferred, once the Linux id is known.
+    fn send_pending_term(&mut self) {
+        if !self.term_pending {
+            return;
+        }
+        if let Some(pid) = *self.linux_pid.lock().unwrap() {
+            self.term_pending = false;
+            let _ = spawn_detached_wsl(kill_process_argv(&self.distribution, pid));
         }
     }
 
     /// The environment file this bridge sources.
     pub fn openfoam_bashrc(&self) -> &str {
         &self.openfoam_bashrc
+    }
+}
+
+impl Drop for Wsl2Bridge {
+    /// Issue #101: a `cancel` that arrived before the wrapper reported the Linux id could not
+    /// signal the program yet. If the bridge is dropped in that state (a caller that cancels
+    /// and returns, like the meshing runner), the program must not be left running unsignalled:
+    /// signal it if its id has arrived since, else end `wsl.exe` (the wrapper has not yet
+    /// started the program, so nothing else is running).
+    fn drop(&mut self) {
+        if !self.term_pending {
+            return;
+        }
+        let pid = *self.linux_pid.lock().unwrap();
+        match pid {
+            Some(pid) => {
+                let _ = spawn_detached_wsl(kill_process_argv(&self.distribution, pid));
+            }
+            None => {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
     }
 }
 
@@ -405,6 +594,8 @@ impl Backend for Wsl2Bridge {
         // A fresh cell per process: a late reader thread of the previous program can never
         // report its id as this one's.
         self.linux_pid = Arc::new(Mutex::new(None));
+        self.term_pending = false;
+        self.kill_check = None;
 
         // Reading stdout/stderr on their own threads into a shared buffer is what lets
         // `poll_output` be non-blocking — without it, the UI thread would stall waiting on the
@@ -442,11 +633,25 @@ impl Backend for Wsl2Bridge {
     }
 
     fn poll_output(&mut self) -> Vec<String> {
+        self.send_pending_term();
         let mut guard = self.output.lock().unwrap();
         guard.drain(..).collect()
     }
 
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
+        self.send_pending_term();
+        if let Some(check) = &self.kill_check {
+            if check.load(std::sync::atomic::Ordering::SeqCst) != KILL_CONFIRMED {
+                // Not yet known to be gone (or could not be confirmed): `wsl.exe` ending is
+                // not proof — an `mpirun` rank may outlive it.
+                return None;
+            }
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Some(Ok(FORCE_STOPPED_EXIT_CODE));
+        }
         let child = self.child.as_mut()?;
         match child.try_wait() {
             // TOR-04-g5MAzhl: `wsl.exe` itself failing (not the program it ran) means the
@@ -462,40 +667,85 @@ impl Backend for Wsl2Bridge {
         }
     }
 
-    /// TOR-04-J9U9MFT: killing `wsl.exe` alone leaves the Linux program running inside the
-    /// distribution, so the program itself is sent SIGTERM first (by the id the wrapper script
-    /// reported — see `OPENFOAM_ENV_SCRIPT`), through its own `wsl.exe --exec kill` argument
-    /// list. That kill is reaped on a background thread so the UI thread never waits on it.
+    /// TOR-04-J9U9MFT / issue #101: sends the Linux program itself SIGTERM (by the id the
+    /// wrapper script reported — see `OPENFOAM_ENV_SCRIPT`) through its own `wsl.exe --exec
+    /// kill` argument list, reaped on a background thread so the UI thread never waits on it.
+    /// `wsl.exe` is left running: because the wrapper `exec`s the program, `wsl.exe` exits when
+    /// the program does, so `try_wait` reports the real end of the solver (for `mpirun`, after
+    /// its ranks have ended — measured on real v2406, about 1 s). Killing `wsl.exe` here, as
+    /// before, made `try_wait` report "exited" while the solver was still writing time
+    /// directories. If the id has not arrived yet, the SIGTERM goes out as soon as it does.
     fn cancel(&mut self) -> Result<(), BackendError> {
+        if self.child.is_none() {
+            return Ok(());
+        }
+        let pid = *self.linux_pid.lock().unwrap();
+        match pid {
+            Some(pid) => {
+                spawn_detached_wsl(kill_process_argv(&self.distribution, pid)).map_err(|e| {
+                    BackendError::ProcessError(format!(
+                        "could not signal the solver inside the WSL2 distribution: {e}"
+                    ))
+                })
+            }
+            None => {
+                self.term_pending = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Issue #101: SIGKILL to the program's whole Linux session (`kill_session_argv`, which
+    /// reaches every `mpirun` rank). `wsl.exe` is NOT killed here: a checker thread polls
+    /// `pgrep -s` until the session is empty, and only then does `try_wait` report the process
+    /// as ended (review of PR #169: reporting an exit before the kill had run let the caller
+    /// delete and resume while ranks still wrote). If that cannot be confirmed within
+    /// `KILL_CONFIRM_LIMIT`, `try_wait` keeps answering "still running" and the caller takes
+    /// its own unconfirmed path. `Err` when the kill could not be sent at all.
+    fn force_stop(&mut self) -> Result<(), BackendError> {
+        use std::sync::atomic::{AtomicU8, Ordering};
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
+        self.term_pending = false;
         let pid = *self.linux_pid.lock().unwrap();
-        let mut kill_error = None;
-        if let Some(pid) = pid {
-            let mut kill = Command::new("wsl.exe");
-            for a in kill_process_argv(&self.distribution, pid) {
-                kill.arg(a);
-            }
-            kill.stdout(Stdio::null()).stderr(Stdio::null());
-            match kill.spawn() {
-                Ok(mut kill_child) => {
-                    std::thread::spawn(move || {
-                        let _ = kill_child.wait();
-                    });
+        let Some(pid) = pid else {
+            // The wrapper never reported a program: nothing but `wsl.exe` itself is running.
+            child
+                .kill()
+                .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+            self.kill_check = Some(Arc::new(AtomicU8::new(KILL_CONFIRMED)));
+            return Ok(());
+        };
+        spawn_detached_wsl(kill_session_argv(&self.distribution, pid)).map_err(|e| {
+            BackendError::ProcessError(format!(
+                "could not end the solver inside the WSL2 distribution: {e}"
+            ))
+        })?;
+        let state = Arc::new(AtomicU8::new(KILL_PENDING));
+        self.kill_check = Some(Arc::clone(&state));
+        let argv = session_alive_argv(&self.distribution, pid);
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            while began.elapsed() < KILL_CONFIRM_LIMIT {
+                let mut command = Command::new("wsl.exe");
+                for a in &argv {
+                    command.arg(a);
                 }
-                Err(e) => kill_error = Some(e.to_string()),
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+                // pgrep exits 1 when nothing matches and 0 while something does; anything else
+                // (a failure, or no answer within the call limit) proves nothing.
+                if let Some(status) = status_within(command, PGREP_CALL_LIMIT) {
+                    if status.code() == Some(1) {
+                        state.store(KILL_CONFIRMED, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
             }
-        }
-        let wsl_result = child
-            .kill()
-            .map_err(|e| BackendError::ProcessError(e.to_string()));
-        match kill_error {
-            Some(e) => Err(BackendError::ProcessError(format!(
-                "could not signal the solver inside the WSL2 distribution: {e}"
-            ))),
-            None => wsl_result,
-        }
+            state.store(KILL_UNCONFIRMED, Ordering::SeqCst);
+        });
+        Ok(())
     }
 }
 
@@ -512,6 +762,67 @@ mod tests {
             BackendError::Unreachable { distribution } => assert_eq!(distribution, "Ubuntu"),
             _ => panic!("expected Unreachable"),
         }
+    }
+
+    /// Issue #101 review: a force-stopped process is reported ended only once the kill is
+    /// confirmed — pending and unconfirmed both read as still running — and then with the
+    /// explicit force-stopped code, not the exit code of the killed `wsl.exe`.
+    #[test]
+    fn test_a_force_stopped_process_is_reported_ended_only_when_confirmed() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let mut bridge = Wsl2Bridge::for_installation(&OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            OpenFoamVersion::V11,
+        ));
+        let state = Arc::new(AtomicU8::new(KILL_PENDING));
+        bridge.kill_check = Some(Arc::clone(&state));
+        assert_eq!(bridge.try_wait(), None, "pending");
+        state.store(KILL_UNCONFIRMED, Ordering::SeqCst);
+        assert_eq!(bridge.try_wait(), None, "could not be confirmed");
+        state.store(KILL_CONFIRMED, Ordering::SeqCst);
+        assert_eq!(bridge.try_wait(), Some(Ok(FORCE_STOPPED_EXIT_CODE)));
+        assert_eq!(
+            bridge.try_wait(),
+            Some(Ok(FORCE_STOPPED_EXIT_CODE)),
+            "stays ended"
+        );
+    }
+
+    /// Issue #101 review: a check that never exits is killed at its limit (no leaked process),
+    /// while a quick one reports its status.
+    #[cfg(windows)]
+    #[test]
+    fn test_status_within_kills_a_command_that_never_exits() {
+        let mut slow = Command::new("powershell.exe");
+        slow.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+        let began = std::time::Instant::now();
+        assert_eq!(
+            status_within(slow, std::time::Duration::from_millis(500)),
+            None
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        let mut quick = Command::new("cmd.exe");
+        quick.args(["/C", "exit 3"]);
+        let status = status_within(quick, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(status.code(), Some(3));
+    }
+
+    /// Issue #101 review: the unconfirmed-process marker refuses starts in its case folder only,
+    /// and clearing it allows them again.
+    #[test]
+    fn test_the_unconfirmed_marker_refuses_starts_until_cleared() {
+        let dir =
+            std::env::temp_dir().join(format!("stokesfoam-unconfirmed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unconfirmed_refusal(&dir), None);
+        mark_unconfirmed(&dir).unwrap();
+        let reason = unconfirmed_refusal(&dir).unwrap();
+        assert!(reason.contains("wsl --shutdown"), "{reason}");
+        clear_unconfirmed(&dir).unwrap();
+        assert_eq!(unconfirmed_refusal(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: a fresh bridge has nothing running — `try_wait` reports
@@ -698,6 +1009,16 @@ mod tests {
         assert_eq!(
             kill_process_argv("Ubuntu", 4242),
             vec!["-d", "Ubuntu", "--exec", "kill", "-TERM", "--", "4242"]
+        );
+    }
+
+    /// Issue #101: the escalation kills the program's whole Linux session (every `mpirun`
+    /// rank), as an argument list with no shell.
+    #[test]
+    fn test_kill_session_argv_kills_the_whole_session_without_a_shell() {
+        assert_eq!(
+            kill_session_argv("Ubuntu", 4242),
+            vec!["-d", "Ubuntu", "--exec", "pkill", "-KILL", "-s", "4242"]
         );
     }
 

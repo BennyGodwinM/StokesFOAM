@@ -438,7 +438,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
 ///   reconstructs no time;
 /// - the reconstructed `60` folder (`uniform/` included) is byte-identical to the one a plain
 ///   `reconstructPar -time 60` writes for a copy of the case;
-/// - stopped while reconstructPar is writing `60`, the incomplete root `60` is removed at once,
+/// - stopped while reconstructPar is writing `60`, the run is Stopped only once reconstructPar has ended (issue #101); the incomplete root `60` is then removed,
 ///   and reconstructing again as the next reconstruct stage does rebuilds it whole (byte-identical
 ///   to `reconstructPar -time 60`).
 #[test]
@@ -540,6 +540,33 @@ fn test_issue_84_real_reconstruct_rebuilds_only_the_new_final_time_on_both_versi
         for field in ["U", "p", "k", "nut", "uniform/time"] {
             assert!(fields.iter().any(|f| f == field), "{label}: {fields:?}");
         }
+        // Issue #134, on real output: the whole reconstructed time passes the completeness check, so
+        // a stale marker (a crash, then a by-hand reconstructPar) neither blocks Post-Processing
+        // nor makes the next run discard it.
+        assert!(
+            post_processing::reconstruct_marker::time_folder_is_complete(&case, "60"),
+            "{label}: a whole real reconstruction passes the completeness check"
+        );
+        std::fs::write(case.join(run_control::session::RECONSTRUCT_MARKER), "60").unwrap();
+        assert_eq!(
+            post_processing::reconstruct_marker::incomplete_marked_time(&case),
+            None,
+            "{label}: stale marker on a whole time"
+        );
+        let kept = RunSession::start(
+            &installation,
+            &case,
+            Box::new(stub_backend::StubBackend::new()),
+            1,
+        )
+        .expect("starts");
+        assert!(
+            kept.log_text().contains("kept the reconstructed time 60"),
+            "{label}: {}",
+            kept.log_text()
+        );
+        assert!(case.join("60/U").is_file(), "{label}: whole time kept");
+        assert!(!case.join(run_control::session::RECONSTRUCT_MARKER).exists());
 
         // Stop during the reconstruct, then reconstruct again: the time comes out whole.
         let (dir2, case2) = prepared_60_case(&installation, tutorial, &format!("stop-{label}"));
@@ -568,22 +595,39 @@ fn test_issue_84_real_reconstruct_rebuilds_only_the_new_final_time_on_both_versi
             std::thread::sleep(Duration::from_millis(5));
         }
         let partial = list_tree(&case2.join("60"));
-        session.cancel().expect("stopped");
-        assert!(!case2.join("60").exists(), "{label}: incomplete 60 removed");
-        assert!(case2
-            .join(run_control::session::RECONSTRUCT_MARKER)
-            .is_file());
-        // Until issue #101 lands, Stop returns before the stopped reconstructPar has ended; wait
-        // for it (no process of this case left) before reconstructing again.
-        let settle = Instant::now() + Duration::from_secs(120);
-        while !solver_processes_left(&installation, &case2_arg).is_empty() {
+        // Issue #134: while the root time is only partly written, the marker names it, and the
+        // check (made on real solver output) says it is not a whole reconstruction.
+        let marked = post_processing::reconstruct_marker::incomplete_marked_time(&case2);
+        session.cancel().expect("stopping");
+        // Issue #101: Stop only asks; the run is Stopping until the reconstructPar has ended.
+        assert!(session.is_stopping(), "{label}");
+        let asked = Instant::now();
+        poll_until_done(&mut session, label, Duration::from_secs(120));
+        assert_eq!(session.status, RunStatus::Stopped, "{label}");
+        let stop_secs = asked.elapsed().as_secs_f64();
+        let left = solver_processes_left(&installation, &case2_arg);
+        assert!(
+            left.is_empty(),
+            "{label}: still running after Stopped: {left}"
+        );
+        assert!(
+            !case2
+                .join(run_control::session::RECONSTRUCT_MARKER)
+                .exists(),
+            "{label}: marker cleared"
+        );
+        // Either the half-written time was removed, or reconstructPar finished it before it
+        // ended and it is a whole copy (kept, then `-newTimes` rightly has nothing to do).
+        let removed = !case2.join("60").exists();
+        if removed {
+            assert_eq!(marked.as_deref(), Some("60"), "{label}: partial was marked");
+        } else {
             assert!(
-                Instant::now() < settle,
-                "{label}: reconstructPar did not end"
+                post_processing::reconstruct_marker::time_folder_is_complete(&case2, "60"),
+                "{label}: a kept time must be whole"
             );
-            std::thread::sleep(Duration::from_millis(500));
         }
-        // Reconstruct again as the next run's reconstruct stage does: the incomplete time is
+        // Reconstruct again as the next run's reconstruct stage does: any incomplete time is
         // discarded and marked, then `reconstruct_args` rebuilds it.
         run_control::session::begin_reconstruct_marker(&case2).unwrap();
         let (code, again2) = run_program(
@@ -593,10 +637,16 @@ fn test_issue_84_real_reconstruct_rebuilds_only_the_new_final_time_on_both_versi
         );
         assert_eq!(code, 0, "{label}: reconstruct after the stop\n{again2}");
         // As the reconstruct stage does once reconstructPar has ended cleanly.
-        std::fs::remove_file(case2.join(run_control::session::RECONSTRUCT_MARKER)).unwrap();
-        assert!(again2
-            .lines()
-            .any(|l| l.trim() == "Time = 60" || l.trim() == "Time = 60s"));
+        let _ = std::fs::remove_file(case2.join(run_control::session::RECONSTRUCT_MARKER));
+        if removed {
+            assert!(again2
+                .lines()
+                .any(|l| l.trim() == "Time = 60" || l.trim() == "Time = 60s"));
+        }
+        assert!(
+            post_processing::reconstruct_marker::time_folder_is_complete(&case2, "60"),
+            "{label}: the rebuilt time is whole"
+        );
         let fields2 = assert_same_tree(
             &case2.join("60"),
             &reference_time_60(&installation, &case2, &dir2.join("reference"), label),
@@ -607,15 +657,283 @@ fn test_issue_84_real_reconstruct_rebuilds_only_the_new_final_time_on_both_versi
             "{label}: 61 written times; reconstruct stage {reconstruct_secs:.1} s for time 60 \
              only; second reconstruct {again_secs:.1} s, no time; 60/ tree {fields:?} \
              byte-identical to reconstructPar -time 60. Stopped mid-reconstruct with {} of its \
-             files written: removed at once, then reconstructed whole ({} files byte-identical \
-             to reconstructPar -time 60)\n",
+             files written: Stopped {stop_secs:.1} s after Stop with no process left, the \
+             incomplete time was {}, then reconstructed whole ({} files byte-identical to \
+             reconstructPar -time 60); a stale marker on the whole real time is kept and does \
+             not block\n",
             partial.len(),
+            if removed {
+                "removed"
+            } else {
+                "finished before it ended, so kept"
+            },
             fields2.len()
         );
         eprint!("{line}");
         report.push_str(&line);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+    eprintln!("{report}");
+}
+
+/// Polls `session` until it is no longer Running (bounded); fails on a run failure.
+fn poll_until_done(session: &mut RunSession, label: &str, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while session.status == RunStatus::Running {
+        if let RunEvent::Failed(f) = session.poll() {
+            panic!("{label}: {f}\n{}", session.log_text());
+        }
+        assert!(Instant::now() < deadline, "{label}: timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Polls `session` until `n` residual samples have arrived.
+fn poll_until_samples(session: &mut RunSession, label: &str, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while session.samples().len() < n {
+        if let RunEvent::Failed(f) = session.poll() {
+            panic!("{label}: {f}\n{}", session.log_text());
+        }
+        assert_eq!(session.status, RunStatus::Running, "{label}");
+        assert!(Instant::now() < deadline, "{label}: no samples");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Every time directory in the case's processor folders and at its root.
+fn all_times(case: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let mut out = vec![("root".to_string(), time_dirs(case))];
+    for p in ["processor0", "processor1"] {
+        if case.join(p).is_dir() {
+            out.push((p.to_string(), time_dirs(&case.join(p))));
+        }
+    }
+    out
+}
+
+/// Issue #101 on OpenFOAM v2406 and OpenFOAM 11 — each version's steady pitzDaily on 2 cores
+/// (`mpirun`), writing every iteration, stopped mid-run with the app's own Stop
+/// (`RunSession::cancel`):
+/// - the run shows the Stopping stage and becomes Stopped only once the solver has ended: at
+///   that moment no process of the case is left (`pgrep`), and no time directory appears in the
+///   case or its processor folders afterwards;
+/// - a solver that has not ended within `stop_timeout` (here zero) is killed with all its
+///   `mpirun` ranks (`pkill -KILL -s`), and the run says so.
+#[test]
+#[ignore = "needs WSL2 'Ubuntu' with OpenFOAM v2406 and OpenFOAM 11 (nightly validation)"]
+fn test_issue_101_real_stop_waits_for_the_solver_to_end_on_both_versions() {
+    let mut report = String::new();
+    for (installation, tutorial) in [
+        (
+            OpenFoamInstallation::new(
+                "Ubuntu",
+                "/usr/lib/openfoam/openfoam2406",
+                OpenFoamVersion::V2406,
+            ),
+            "/usr/lib/openfoam/openfoam2406/tutorials/incompressible/simpleFoam/pitzDaily",
+        ),
+        (
+            OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11),
+            "/opt/openfoam11/tutorials/incompressibleFluid/pitzDailySteady",
+        ),
+    ] {
+        let label = installation.version.label();
+        let dir = case_dir(&format!("stop-wait-{label}"));
+        prepare(&installation, tutorial, &dir);
+        let case = dir.join("case");
+        let case_arg = wsl2_bridge::windows_to_wsl_path(&case).unwrap();
+        remove_residual_control(&case);
+        let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+        let control = run_control::sweep::set_top_level_entry(&control, "endTime", "100000")
+            .and_then(|c| run_control::sweep::set_top_level_entry(&c, "writeInterval", "1"))
+            .expect("endTime and writeInterval set");
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+        let start = || {
+            RunSession::start(
+                &installation,
+                &case,
+                Box::new(Wsl2Bridge::for_installation(&installation)),
+                2,
+            )
+            .expect("the parallel run starts")
+        };
+
+        // Stop, and wait for the run itself to say Stopped.
+        let mut session = start();
+        poll_until_samples(&mut session, label, 20);
+        let asked = Instant::now();
+        assert_eq!(session.cancel(), Ok(()), "{label}");
+        assert!(session.is_stopping(), "{label}");
+        assert_eq!(session.stage_text(), Some("Stopping the solver"), "{label}");
+        poll_until_done(&mut session, label, Duration::from_secs(120));
+        let stop_secs = asked.elapsed().as_secs_f64();
+        assert_eq!(session.status, RunStatus::Stopped, "{label}");
+        assert_eq!(session.stop_note, None, "{label}: a clean stop");
+        let left = solver_processes_left(&installation, &case_arg);
+        assert!(
+            left.is_empty(),
+            "{label}: still running after Stopped: {left}"
+        );
+        let at_stop = all_times(&case);
+        std::thread::sleep(Duration::from_secs(15));
+        assert_eq!(all_times(&case), at_stop, "{label}: written after Stopped");
+        let stopped_at: u32 = at_stop
+            .iter()
+            .flat_map(|(_, t)| t.iter())
+            .filter_map(|t| t.parse().ok())
+            .max()
+            .expect("times written");
+
+        // Resume at once: the old processor folders are archived (#79), the stopped run's last
+        // time is rebuilt at the root, and the run continues from it.
+        let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+        assert!(control.contains("latestTime"), "{label}: resumable");
+        let control = run_control::sweep::set_top_level_entry(
+            &control,
+            "endTime",
+            &(stopped_at + 5).to_string(),
+        )
+        .unwrap();
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+
+        // Stop during that resume reconstruct (stage RecoveringResults): it ends only once
+        // reconstructPar has, the half-written root time goes, nothing is archived, and the
+        // processor folders still hold the stopped run's last time.
+        let mut recovering = start();
+        assert_eq!(
+            recovering.stage_text(),
+            Some("Reconstructing the stopped run's last time"),
+            "{label}"
+        );
+        recovering.cancel().expect("stopping the recovery");
+        assert!(recovering.is_stopping(), "{label}");
+        poll_until_done(&mut recovering, label, Duration::from_secs(300));
+        assert_eq!(recovering.status, RunStatus::Stopped, "{label}");
+        let left = solver_processes_left(&installation, &case_arg);
+        assert!(left.is_empty(), "{label}: reconstructPar left: {left}");
+        let stopped_name = stopped_at.to_string();
+        assert!(
+            !case.join(run_control::session::RECONSTRUCT_MARKER).exists(),
+            "{label}: marker cleared"
+        );
+        assert!(
+            !case.join(&stopped_name).exists()
+                || post_processing::reconstruct_marker::time_folder_is_complete(
+                    &case,
+                    &stopped_name
+                ),
+            "{label}: a half-written root time {stopped_name} was left"
+        );
+        assert!(
+            case.join("processor0").join(&stopped_name).is_dir(),
+            "{label}: the processor copy is kept"
+        );
+        assert!(
+            !case.join(run_control::session::ARCHIVE_DIR).exists(),
+            "{label}"
+        );
+        let mut resumed = start();
+        poll_until_done(&mut resumed, label, Duration::from_secs(900));
+        assert_eq!(resumed.status, RunStatus::Finished, "{label}");
+        assert_eq!(
+            resumed.samples().first().map(|s| s.iteration),
+            Some(stopped_at + 1),
+            "{label}: resumed from {stopped_at}"
+        );
+
+        // A solver that does not end within the stop timeout is killed with its ranks.
+        let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+        let control =
+            run_control::sweep::set_top_level_entry(&control, "endTime", "100000").unwrap();
+        std::fs::write(case.join("system/controlDict"), control).unwrap();
+        let mut killed = start();
+        poll_until_samples(&mut killed, label, 5);
+        killed.stop_timeout = Duration::ZERO;
+        let asked = Instant::now();
+        assert_eq!(killed.cancel(), Ok(()), "{label}");
+        poll_until_done(&mut killed, label, Duration::from_secs(120));
+        let kill_secs = asked.elapsed().as_secs_f64();
+        assert_eq!(killed.status, RunStatus::Stopped, "{label}");
+        let note = killed.stop_note.clone().unwrap_or_default();
+        assert!(note.contains("did not stop within 0 s"), "{label}: {note}");
+        let left = solver_processes_left(&installation, &case_arg);
+        assert!(
+            left.is_empty(),
+            "{label}: still running after the kill: {left}"
+        );
+
+        // Issue #101 review (BAS-08): "Kill now" during a parallel run. The run reports Stopped
+        // only once the whole Linux session is confirmed gone — no process left, and nothing in
+        // the case (time directories of every processor folder, the root) written or removed
+        // after that. A SIGTERM that ends the run before Kill now lands is retried (up to 3 runs).
+        let mut note_seen = false;
+        for attempt in 1..=3 {
+            // A SIGKILL can cut a time directory off mid-write, so every attempt gets its own
+            // freshly prepared case (the one above was already killed).
+            let kdir = case_dir(&format!("kill-now-{label}-{attempt}"));
+            prepare(&installation, tutorial, &kdir);
+            let case = kdir.join("case");
+            let case_arg = wsl2_bridge::windows_to_wsl_path(&case).unwrap();
+            remove_residual_control(&case);
+            let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+            let control = run_control::sweep::set_top_level_entry(&control, "endTime", "100000")
+                .and_then(|c| run_control::sweep::set_top_level_entry(&c, "writeInterval", "1"))
+                .expect("endTime and writeInterval set");
+            std::fs::write(case.join("system/controlDict"), control).unwrap();
+            let mut hard = RunSession::start(
+                &installation,
+                &case,
+                Box::new(Wsl2Bridge::for_installation(&installation)),
+                2,
+            )
+            .expect("the parallel run starts");
+            poll_until_samples(&mut hard, label, 5);
+            assert_eq!(hard.cancel(), Ok(()), "{label}");
+            hard.kill_now();
+            let asked = Instant::now();
+            poll_until_done(&mut hard, label, Duration::from_secs(120));
+            let kill_now_secs = asked.elapsed().as_secs_f64();
+            assert_eq!(hard.status, RunStatus::Stopped, "{label}");
+            assert!(!hard.process_unconfirmed, "{label}: kill not confirmed");
+            let left = solver_processes_left(&installation, &case_arg);
+            assert!(
+                left.is_empty(),
+                "{label}: still running after Kill now: {left}"
+            );
+            let at_report = list_tree(&case);
+            std::thread::sleep(Duration::from_secs(15));
+            assert_eq!(
+                list_tree(&case),
+                at_report,
+                "{label}: the case changed after Kill now was reported (attempt {attempt})"
+            );
+            let note = hard.stop_note.clone().unwrap_or_default();
+            if note.contains("Kill now") {
+                note_seen = true;
+                report.push_str(&format!(
+                    "{label}: Kill now during a parallel run -> Stopped in {kill_now_secs:.1} s, \
+                     no process left, the case unchanged in the 15 s after ({} files)\n",
+                    at_report.len()
+                ));
+                break;
+            }
+        }
+        assert!(
+            note_seen,
+            "{label}: Kill now never landed before the SIGTERM stop"
+        );
+
+        let line = format!(
+            "{label}: Stop -> Stopped in {stop_secs:.1} s, no process left, nothing written in \
+             the 15 s after; a Stop during the resume reconstruct left no half-written time; an \
+             immediate Resume continued from {stopped_at} + 1; killed run \
+             Stopped in {kill_secs:.1} s with no process left\n"
+        );
+        eprint!("{line}");
+        report.push_str(&line);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     eprintln!("{report}");
 }

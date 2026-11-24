@@ -506,6 +506,11 @@ pub fn prepare_study_cancellable(
     ratio: RefinementRatio,
     cancelled: &AtomicBool,
 ) -> io::Result<[PathBuf; 3]> {
+    // Issue #101 review: a stopped process of the original case that could not be confirmed
+    // ended may still be writing to it, so it is not copied.
+    if let Some(reason) = wsl2_bridge::unconfirmed_refusal(original_case) {
+        return Err(io::Error::other(reason));
+    }
     // Issue #42: logged by the study's id — the `N` of its `convergence-study-N` folder, the
     // same identifier `run_study` logs — never by its path (another folder name as it is).
     let folder = study_dir
@@ -830,7 +835,7 @@ pub fn run_study(
                 // A solver that could not be stopped cleanly is still named in the failure, so
                 // the user knows to end it by hand before running anything else on the case —
                 // and it is an ERROR in the log: a solver may still be running.
-                let (why, log) = match session.cancel() {
+                let (mut why, mut log) = match session.cancel() {
                     Ok(()) => ("the study was cancelled".to_string(), StopLog::Cancelled),
                     Err(e) => (
                         format!("the study was cancelled, but {e}"),
@@ -840,6 +845,16 @@ pub fn run_study(
                         )),
                     ),
                 };
+                // Issue #101: the study ends only once the stopped solver has really ended (bounded by
+                // the session's own stop timeout), so nothing runs on top of it.
+                while session.status == RunStatus::Running {
+                    session.poll();
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                if let Some(note) = &session.stop_note {
+                    why = format!("{why}; {note}");
+                    log = StopLog::Failed(format!("{name}: the study was cancelled, but {note}"));
+                }
                 return fail(study, i, why, log, on_update);
             }
             session.poll();
@@ -1294,6 +1309,9 @@ pub(crate) mod tests {
                 "the process did not exit".to_string(),
             ))
         }
+        fn force_stop(&mut self) -> Result<(), BackendError> {
+            self.0.force_stop()
+        }
     }
 
     /// Cancelling a study mid-solve stops the run; when the solver cannot be stopped cleanly,
@@ -1736,6 +1754,23 @@ pub(crate) mod tests {
 
         let dirs = prepare_study(&base, &study_dir, RefinementRatio::Two).unwrap();
         assert_eq!(dirs, planned_case_dirs(&study_dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #101 review: a study does not copy an original case that has an unconfirmed
+    /// process.
+    #[test]
+    fn test_issue_101_an_original_case_with_an_unconfirmed_process_is_not_copied() {
+        let root = unique_dir("prep-unconfirmed");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        wsl2_bridge::mark_unconfirmed(&base).unwrap();
+        let study_dir = root.join("convergence-study-1");
+        let err = prepare_study(&base, &study_dir, RefinementRatio::Two).unwrap_err();
+        assert!(err.to_string().contains("wsl --shutdown"), "{err}");
+        assert!(!study_dir.exists(), "nothing was copied");
+        wsl2_bridge::clear_unconfirmed(&base).unwrap();
+        assert!(prepare_study(&base, &study_dir, RefinementRatio::Two).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -851,6 +851,186 @@ fn real_issue_83_added_refinement_box_refines_fluid_cells_on_both_versions() {
     }
 }
 
+/// Whether any Linux process still has `case_arg` on its command line (`pgrep -f`; the `pgrep`
+/// itself is never listed). Empty when none is left.
+fn processes_left(bridge: &mut Wsl2Bridge, case_arg: &str) -> String {
+    let (code, out) = run(bridge, "pgrep", &["-a", "-f", case_arg]);
+    if code == 1 {
+        String::new()
+    } else {
+        format!("pgrep exit {code}: {out}")
+    }
+}
+
+/// Every file under `dir` with its size, sorted — to see whether anything is written later.
+fn tree_listing(dir: &Path) -> Vec<(String, u64)> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, base, out);
+            } else {
+                let rel = path.strip_prefix(base).unwrap().display().to_string();
+                out.push((rel, entry.metadata().unwrap().len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Issue #101 on OpenFOAM v2406 and OpenFOAM 11: Stop during `snappyHexMesh -parallel` (2 cores,
+/// `mpirun`) makes `run_mesh_sequence` return as cancelled only once the mesher and its ranks
+/// have ended — no process of the case is left — and nothing is written to the case in the
+/// 15 s after.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_issue_101_stop_mid_snappy_hex_mesh_waits_for_the_mesher_to_end() {
+    for (version, installation) in installations() {
+        let dir = scratch(version, "stop-mid-snappy");
+        write(&dir, &wing_settings(250.0, 2, 3), &[]);
+        let case_arg = wsl_path(&dir);
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let run_flag = std::sync::Arc::clone(&cancelled);
+        let run_dir = dir.clone();
+        let run_installation = installation.clone();
+        let handle = std::thread::spawn(move || {
+            let mut bridge = Wsl2Bridge::for_installation(&run_installation);
+            run_mesh_sequence(&mut bridge, &run_installation, &run_dir, 2, &run_flag)
+        });
+        // Wait until snappyHexMesh itself is running (an `mpirun … snappyHexMesh` line).
+        let mut probe = Wsl2Bridge::for_installation(&installation);
+        let started = std::time::Instant::now();
+        let mut last_probe: String;
+        loop {
+            let (code, out) = run(&mut probe, "pgrep", &["-a", "-f", &case_arg]);
+            last_probe = format!("exit {code}: {out}");
+            if code == 0 && out.contains("snappyHexMesh") && out.contains("-parallel") {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(300) && !handle.is_finished(),
+                "{version}: snappyHexMesh never seen running; last probe: {last_probe}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let asked = std::time::Instant::now();
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let outcome = handle.join().expect("mesh thread");
+        let waited = asked.elapsed().as_secs_f64();
+        assert!(outcome.cancelled, "{version}: finished before the stop");
+        let left = processes_left(&mut probe, &case_arg);
+        assert!(
+            left.is_empty(),
+            "{version}: still running after the run returned: {left}"
+        );
+        let at_stop = tree_listing(&dir);
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        assert_eq!(
+            tree_listing(&dir),
+            at_stop,
+            "{version}: written after the run returned"
+        );
+        println!(
+            "{version}: Stop mid-snappyHexMesh returned after {waited:.1} s with no process \
+             left; nothing written in the 15 s after ({} files)",
+            at_stop.len()
+        );
+    }
+}
+
+/// Issue #101 review (BAS-08) on OpenFOAM v2406 and OpenFOAM 11: "Kill now" during
+/// `snappyHexMesh -parallel` (2 cores, `mpirun`) right after Cancel. `run_mesh_sequence_with_kill`
+/// returns only once the whole Linux session is confirmed gone — no process of the case is left —
+/// and nothing is written to the case in the 15 s after. A SIGTERM that wins the race is retried
+/// (up to 3 runs per version) until the log says Kill now took effect.
+#[test]
+#[ignore = "needs WSL2 with OpenFOAM v2406 and OpenFOAM 11"]
+fn real_issue_101_kill_now_mid_snappy_hex_mesh_waits_for_the_process_tree_to_be_gone() {
+    for (version, installation) in installations() {
+        let mut landed = false;
+        for attempt in 1..=3 {
+            let dir = scratch(version, &format!("kill-now-snappy-{attempt}"));
+            write(&dir, &wing_settings(250.0, 2, 3), &[]);
+            let case_arg = wsl_path(&dir);
+            let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+            let kill_now = std::sync::Arc::new(AtomicBool::new(false));
+            let (run_flag, run_kill) = (
+                std::sync::Arc::clone(&cancelled),
+                std::sync::Arc::clone(&kill_now),
+            );
+            let run_dir = dir.clone();
+            let run_installation = installation.clone();
+            let handle = std::thread::spawn(move || {
+                let mut bridge = Wsl2Bridge::for_installation(&run_installation);
+                meshing::runner::run_mesh_sequence_with_kill(
+                    &mut bridge,
+                    &run_installation,
+                    &run_dir,
+                    2,
+                    &run_flag,
+                    &run_kill,
+                    &|_| {},
+                )
+            });
+            let mut probe = Wsl2Bridge::for_installation(&installation);
+            let started = std::time::Instant::now();
+            let mut last_probe: String;
+            loop {
+                let (code, out) = run(&mut probe, "pgrep", &["-a", "-f", &case_arg]);
+                last_probe = format!("exit {code}: {out}");
+                if code == 0 && out.contains("snappyHexMesh") && out.contains("-parallel") {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(300)
+                        && !handle.is_finished(),
+                    "{version}: snappyHexMesh never seen running; last probe: {last_probe}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let asked = std::time::Instant::now();
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            kill_now.store(true, std::sync::atomic::Ordering::Relaxed);
+            let outcome = handle.join().expect("mesh thread");
+            let waited = asked.elapsed().as_secs_f64();
+            assert!(outcome.cancelled, "{version}: finished before the stop");
+            let left = processes_left(&mut probe, &case_arg);
+            assert!(
+                left.is_empty(),
+                "{version}: still running after the run returned: {left}"
+            );
+            let at_stop = tree_listing(&dir);
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            assert_eq!(
+                tree_listing(&dir),
+                at_stop,
+                "{version}: written after the run returned"
+            );
+            if outcome
+                .log_text
+                .contains("Kill now; the mesher was ended at once")
+            {
+                landed = true;
+                println!(
+                    "{version}: Kill now mid-snappyHexMesh returned after {waited:.1} s with no \
+                     process left; nothing written in the 15 s after ({} files)",
+                    at_stop.len()
+                );
+                break;
+            }
+        }
+        assert!(
+            landed,
+            "{version}: Kill now never took effect before the SIGTERM stop"
+        );
+    }
+}
+
 /// Distance from `p` (mm) to the wing box (0,0,0)-(1000,100,200) mm.
 fn distance_to_wing_box(p: [f64; 3]) -> f64 {
     let hi = [1000.0, 100.0, 200.0];

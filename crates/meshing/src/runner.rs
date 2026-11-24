@@ -15,6 +15,85 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation, OpenFoamVersion};
 
+/// Issue #101: how long a cancelled mesher gets to end after SIGTERM before it is killed with
+/// everything it started (`Backend::force_stop`), and how long that kill is awaited.
+pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const FORCE_STOP_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(wsl2_bridge::KILL_CONFIRM_LIMIT.as_secs() + 2);
+
+/// Issue #101 review: SIGKILLs the mesher's process tree; an error is reported with its next
+/// action (never "ended"), and the caller's grace period then takes the unconfirmed path.
+fn force_stop_logged(backend: &mut (impl Backend + ?Sized), log_text: &mut String) -> bool {
+    match backend.force_stop() {
+        Ok(()) => true,
+        Err(e) => {
+            log_text.push_str(&format!(
+                "StokesFOAM: the mesher could not be ended: {}. Run 'wsl --shutdown' in a \
+                 terminal to end it before meshing again\n",
+                e.describe()
+            ));
+            false
+        }
+    }
+}
+
+/// Issue #101: asks the running program to stop and waits until it has really ended (the
+/// bridge's wrapper `exec`s it, so `try_wait` reports the program, `mpirun` ranks included), so
+/// the caller never returns — and the next run never starts — while the mesher is still
+/// writing the case. One that has not ended within `timeout` is killed; a note in `log_text`
+/// says so, and if even that is not confirmed within `grace` the note says it may still run.
+fn stop_and_wait(
+    backend: &mut (impl Backend + ?Sized),
+    log_text: &mut String,
+    timeout: std::time::Duration,
+    grace: std::time::Duration,
+    kill_now: &AtomicBool,
+) -> bool {
+    let began = std::time::Instant::now();
+    let mut killed_at = None;
+    if backend.cancel().is_err() {
+        force_stop_logged(backend, log_text);
+        killed_at = Some(std::time::Instant::now());
+    }
+    loop {
+        for line in backend.poll_output() {
+            log_text.push_str(&line);
+            log_text.push('\n');
+        }
+        if backend.try_wait().is_some() {
+            return true;
+        }
+        match killed_at {
+            // UX Baseline (anything over 10 s can be cancelled): "Kill now" on S-02.
+            None if kill_now.load(Ordering::Relaxed) => {
+                let sent = force_stop_logged(backend, log_text);
+                killed_at = Some(std::time::Instant::now());
+                if sent {
+                    log_text.push_str("StokesFOAM: Kill now; the mesher was ended at once\n");
+                }
+            }
+            None if began.elapsed() >= timeout => {
+                let sent = force_stop_logged(backend, log_text);
+                killed_at = Some(std::time::Instant::now());
+                if sent {
+                    log_text.push_str(&format!(
+                        "StokesFOAM: the mesher did not stop within {} s, so it was ended\n",
+                        timeout.as_secs()
+                    ));
+                }
+            }
+            Some(at) if at.elapsed() >= grace => {
+                log_text.push_str(
+                    "StokesFOAM: the mesher could not be confirmed stopped and may still be \
+                     running. Run 'wsl --shutdown' in a terminal to end it before meshing again\n",
+                );
+                return false;
+            }
+            _ => std::thread::sleep(POLL_INTERVAL),
+        }
+    }
+}
+
 /// How often a running stage is polled for output, exit, and cancellation. Cancel is honored
 /// within one interval of the flag being set (TOR-02-eWkXWt8 allows 3 seconds).
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -281,6 +360,30 @@ pub fn run_mesh_sequence_with_progress(
     cancelled: &AtomicBool,
     on_stage: &dyn Fn(MeshStage),
 ) -> MeshRunOutcome {
+    run_mesh_sequence_with_kill(
+        backend,
+        installation,
+        case_dir,
+        num_cores,
+        cancelled,
+        &AtomicBool::new(false),
+        on_stage,
+    )
+}
+
+/// `run_mesh_sequence_with_progress` plus a `kill_now` flag (issue #101 review, UX Baseline: an
+/// operation over 10 s can be cancelled): once `cancelled` is set the mesher is asked to stop and
+/// waited for, which can take up to `STOP_TIMEOUT`; setting `kill_now` meanwhile ends it and
+/// everything it started at once (`Backend::force_stop`).
+pub fn run_mesh_sequence_with_kill(
+    backend: &mut (impl Backend + ?Sized),
+    installation: &OpenFoamInstallation,
+    case_dir: &Path,
+    num_cores: u32,
+    cancelled: &AtomicBool,
+    kill_now: &AtomicBool,
+    on_stage: &dyn Fn(MeshStage),
+) -> MeshRunOutcome {
     run_sequence(
         backend,
         installation,
@@ -288,6 +391,7 @@ pub fn run_mesh_sequence_with_progress(
         num_cores,
         false,
         cancelled,
+        kill_now,
         on_stage,
     )
 }
@@ -302,9 +406,19 @@ pub fn run_block_mesh_sequence(
     case_dir: &Path,
     cancelled: &AtomicBool,
 ) -> MeshRunOutcome {
-    run_sequence(backend, installation, case_dir, 1, true, cancelled, &|_| {})
+    run_sequence(
+        backend,
+        installation,
+        case_dir,
+        1,
+        true,
+        cancelled,
+        &AtomicBool::new(false),
+        &|_| {},
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sequence(
     backend: &mut (impl Backend + ?Sized),
     installation: &OpenFoamInstallation,
@@ -312,8 +426,19 @@ fn run_sequence(
     num_cores: u32,
     block_mesh_only: bool,
     cancelled: &AtomicBool,
+    kill_now: &AtomicBool,
     on_stage: &dyn Fn(MeshStage),
 ) -> MeshRunOutcome {
+    // Issue #101 review: a stopped process of this case that could not be confirmed ended may
+    // still be writing to it.
+    if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
+        return MeshRunOutcome::failed(
+            MeshStage::BlockMesh,
+            FailureCause::Setup(format!("Mesh generation could not start: {reason}")),
+            String::new(),
+            Vec::new(),
+        );
+    }
     let distribution = installation.distribution.as_str();
     let num_cores = num_cores.max(1);
     // Issue #80: one core meshes serially. Real v2406 aborts `mpirun -np 1 snappyHexMesh
@@ -469,7 +594,22 @@ fn run_sequence(
 
         let exit_code = loop {
             if cancelled.load(Ordering::Relaxed) {
-                let _ = backend.cancel();
+                if !stop_and_wait(
+                    backend,
+                    &mut log_text,
+                    STOP_TIMEOUT,
+                    FORCE_STOP_GRACE,
+                    kill_now,
+                ) {
+                    // Issue #101 review: nothing may start in or copy this case until the user
+                    // confirms the mesher is gone.
+                    if let Err(e) = wsl2_bridge::mark_unconfirmed(case_dir) {
+                        log_text.push_str(&format!(
+                            "StokesFOAM: the case folder could not be marked ({e}), so nothing \n                             stops a new run in it: do not start anything in this case until the \n                             mesher is gone
+"
+                        ));
+                    }
+                }
                 let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
                     &log_text,
                     MeshStage::SnappyHexMesh,
@@ -813,6 +953,97 @@ mod tests {
         let outcome = run_mesh_sequence(&mut backend, &v2406(), &dir, 1, &cancelled);
         assert!(outcome.cancelled);
         assert_eq!(outcome.stage_failed, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: a cancelled run returns only once the mesher has ended — a mesher that takes
+    /// several polls to end after SIGTERM is waited for.
+    #[test]
+    fn test_issue_101_cancel_waits_for_the_mesher_to_end() {
+        let dir = unique_case_dir("cancel-waits");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_exit_after_cancel_polls(5);
+        let cancelled = AtomicBool::new(true);
+        let outcome = run_mesh_sequence(&mut backend, &v2406(), &dir, 1, &cancelled);
+        assert!(outcome.cancelled);
+        assert!(
+            backend.try_wait().is_some(),
+            "the process had ended when the run returned"
+        );
+        assert!(!outcome.log_text.contains("did not stop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: a mesher that ignores SIGTERM is killed after the timeout, the log says so,
+    /// and the run still returns only once it has ended.
+    #[test]
+    fn test_issue_101_a_mesher_that_ignores_the_stop_is_killed_and_the_log_says_so() {
+        let mut backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        backend
+            .start("Ubuntu", "snappyHexMesh", &[])
+            .expect("starts");
+        let mut log = String::new();
+        stop_and_wait(
+            &mut backend,
+            &mut log,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        assert!(log.contains("did not stop within 0 s"), "{log}");
+        assert!(backend.try_wait().is_some());
+    }
+
+    /// UX Baseline: "Kill now" cuts a stop short — a mesher that ignores SIGTERM is ended at once
+    /// (here the 30 s timeout would still be far off), the log says so, and the call returns only
+    /// once it has ended.
+    #[test]
+    fn test_kill_now_ends_a_stopping_mesher_before_the_timeout() {
+        let mut backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        backend
+            .start("Ubuntu", "snappyHexMesh", &[])
+            .expect("starts");
+        let mut log = String::new();
+        let kill_now = AtomicBool::new(true);
+        stop_and_wait(
+            &mut backend,
+            &mut log,
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(5),
+            &kill_now,
+        );
+        assert!(log.contains("Kill now"), "{log}");
+        assert!(!log.contains("did not stop within"), "{log}");
+        assert!(backend.try_wait().is_some());
+    }
+
+    /// Issue #101 review: a mesh run in a case with an unconfirmed process is refused with the
+    /// reason, and a mesher that could not be confirmed stopped marks its case.
+    #[test]
+    fn test_issue_101_an_unconfirmed_process_blocks_meshing_the_case() {
+        let dir = unique_case_dir("unconfirmed-mesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
+        let mut backend = StubBackend::new();
+        let outcome = run_mesh_sequence(
+            &mut backend,
+            &OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11),
+            &dir,
+            1,
+            &AtomicBool::new(false),
+        );
+        let Some(FailureCause::Setup(reason)) = outcome.failure_cause else {
+            panic!("not refused: {:?}", outcome.failure_cause);
+        };
+        assert!(reason.contains("wsl --shutdown"), "{reason}");
+        assert!(backend.programs_started.is_empty(), "nothing was started");
+        wsl2_bridge::clear_unconfirmed(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
