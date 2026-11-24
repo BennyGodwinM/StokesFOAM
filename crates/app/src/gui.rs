@@ -2435,6 +2435,11 @@ impl StokesFoamApp {
     ) {
         // Issue #55: the resolution fields show lengths in the project's unit (seen on screen:
         // before this, the unit reached the Mesh Workspace only when a run started).
+        // Issue #101 review: a mesher that could not be confirmed stopped marks the case; the
+        // way back is offered here too (the Run & Monitor tab may not be reachable).
+        if crate::widgets::unconfirmed_banner::show(ui, &self.mesh.case_dir) {
+            self.run_monitoring.acknowledge_process_gone();
+        }
         self.mesh.length_unit = self.geometry.length_units().map(Into::into);
         if let Some(mesh) = &self.geometry.imported_mesh {
             self.mesh.resolution.sync_cached(
@@ -2496,6 +2501,11 @@ impl StokesFoamApp {
     /// Empty and Populated states. The tab itself is gated behind `self.case_setup.solved`.
     fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
         let mut history_action = None;
+        // Issue #101 review: the way back from an unconfirmed process comes from the marker on
+        // disk, so it is offered in every state and after a restart.
+        if crate::widgets::unconfirmed_banner::show(ui, &self.mesh.case_dir) {
+            self.run_monitoring.acknowledge_process_gone();
+        }
         if let Some(notice) = self.run_monitoring.residual_notice() {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
         }
@@ -2504,7 +2514,10 @@ impl StokesFoamApp {
         }
         match self.run_monitoring.state {
             RunScreenState::Empty => {
-                let run_button = RunMonitoring::render_empty_state(ui);
+                let run_button = RunMonitoring::render_empty_state(
+                    ui,
+                    !self.run_monitoring.process_unconfirmed(),
+                );
                 self.run_monitoring.take_restored_focus(ui, &run_button);
                 if run_button.clicked() {
                     self.start_solver_run();
@@ -2548,9 +2561,6 @@ impl StokesFoamApp {
                 }
                 if action.kill_now_clicked {
                     self.run_monitoring.kill_now();
-                }
-                if action.process_gone_clicked {
-                    self.run_monitoring.acknowledge_process_gone();
                 }
                 if action.run_clicked && !self.run_monitoring.process_unconfirmed() {
                     self.start_solver_run();
@@ -2772,6 +2782,16 @@ impl StokesFoamApp {
     /// own Run History file. Also how Retry and Resume run the case again: a stopped case's
     /// `controlDict` already says `startFrom latestTime;`.
     fn start_solver_run(&mut self) {
+        // Issue #101 review: every entry (Run, Resume, Re-run, F5) refuses while the case has an
+        // unconfirmed process — the banner above the buttons has the way back.
+        if let Some(reason) = wsl2_bridge::unconfirmed_refusal(&self.mesh.case_dir) {
+            self.run_monitoring.show_refusal(ErrorBanner::new(
+                reason,
+                "Click \"Solver is gone\" once it has been ended.",
+                "Dismiss",
+            ));
+            return;
+        }
         // TOR-04-Dlcn7iN / TOR-04-RwbAli4 / TOR-04-GAvLFt0: no solver starts without a usable
         // installation; the screen says why and offers "Open Settings".
         let installation = match self.openfoam.usable() {

@@ -1764,12 +1764,12 @@ pub(crate) mod tests {
         let root = unique_dir("prep-unconfirmed");
         let base = root.join("case");
         write_base_case(&base, 1_000);
-        wsl2_bridge::mark_unconfirmed(&base);
+        wsl2_bridge::mark_unconfirmed(&base).unwrap();
         let study_dir = root.join("convergence-study-1");
         let err = prepare_study(&base, &study_dir, RefinementRatio::Two).unwrap_err();
         assert!(err.to_string().contains("wsl --shutdown"), "{err}");
         assert!(!study_dir.exists(), "nothing was copied");
-        wsl2_bridge::clear_unconfirmed(&base);
+        wsl2_bridge::clear_unconfirmed(&base).unwrap();
         assert!(prepare_study(&base, &study_dir, RefinementRatio::Two).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }

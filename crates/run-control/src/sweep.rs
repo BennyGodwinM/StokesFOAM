@@ -917,12 +917,12 @@ mod tests {
         let base = base_case("base-unconfirmed");
         let sweep_toml = write_sweep_file(&base, 1, &["end_time = 10".to_string()]);
         let sweep = parse_sweep_file(&sweep_toml).unwrap();
-        wsl2_bridge::mark_unconfirmed(&base);
+        wsl2_bridge::mark_unconfirmed(&base).unwrap();
         let output_dir = unique_dir("variants-unconfirmed");
         let err = generate_case_variants(&sweep, &output_dir).unwrap_err();
         assert!(err.0.contains("wsl --shutdown"), "{err}");
         assert!(!output_dir.exists(), "nothing was copied");
-        wsl2_bridge::clear_unconfirmed(&base);
+        wsl2_bridge::clear_unconfirmed(&base).unwrap();
         assert!(generate_case_variants(&sweep, &output_dir).is_ok());
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&output_dir);

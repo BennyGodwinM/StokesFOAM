@@ -418,22 +418,27 @@ pub fn unconfirmed_refusal(case_dir: &std::path::Path) -> Option<String> {
     case_dir.join(UNCONFIRMED_MARKER).is_file().then(|| {
         "A solver or mesher stopped in this case could not be confirmed ended and may still be \
          writing to it. Run 'wsl --shutdown' in a terminal, then click 'Solver is gone' on Run \
-         & Monitor, and try again."
+         & Monitor or the Mesh Workspace (from a command line: delete the file \
+         .stokesfoam-unconfirmed-process in the case folder), and try again."
             .to_string()
     })
 }
 
-/// Records that a stopped process in `case_dir` could not be confirmed ended.
-pub fn mark_unconfirmed(case_dir: &std::path::Path) {
-    let _ = std::fs::write(
+/// Records that a stopped process in `case_dir` could not be confirmed ended. An error means the
+/// case could not be protected — the caller must say so.
+pub fn mark_unconfirmed(case_dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(
         case_dir.join(UNCONFIRMED_MARKER),
         "a stopped process could not be confirmed ended\n",
-    );
+    )
 }
 
 /// The user's confirmation that the process is gone: the case may be used again.
-pub fn clear_unconfirmed(case_dir: &std::path::Path) {
-    let _ = std::fs::remove_file(case_dir.join(UNCONFIRMED_MARKER));
+pub fn clear_unconfirmed(case_dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(case_dir.join(UNCONFIRMED_MARKER)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Runs `wsl.exe argv` without waiting: the child is reaped on a background thread, so the
@@ -812,10 +817,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(unconfirmed_refusal(&dir), None);
-        mark_unconfirmed(&dir);
+        mark_unconfirmed(&dir).unwrap();
         let reason = unconfirmed_refusal(&dir).unwrap();
         assert!(reason.contains("wsl --shutdown"), "{reason}");
-        clear_unconfirmed(&dir);
+        clear_unconfirmed(&dir).unwrap();
         assert_eq!(unconfirmed_refusal(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

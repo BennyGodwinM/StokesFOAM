@@ -603,7 +603,12 @@ fn run_sequence(
                 ) {
                     // Issue #101 review: nothing may start in or copy this case until the user
                     // confirms the mesher is gone.
-                    wsl2_bridge::mark_unconfirmed(case_dir);
+                    if let Err(e) = wsl2_bridge::mark_unconfirmed(case_dir) {
+                        log_text.push_str(&format!(
+                            "StokesFOAM: the case folder could not be marked ({e}), so nothing \n                             stops a new run in it: do not start anything in this case until the \n                             mesher is gone
+"
+                        ));
+                    }
                 }
                 let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
                     &log_text,
@@ -1024,7 +1029,7 @@ mod tests {
     fn test_issue_101_an_unconfirmed_process_blocks_meshing_the_case() {
         let dir = unique_case_dir("unconfirmed-mesh");
         std::fs::create_dir_all(&dir).unwrap();
-        wsl2_bridge::mark_unconfirmed(&dir);
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
         let mut backend = StubBackend::new();
         let outcome = run_mesh_sequence(
             &mut backend,
@@ -1038,7 +1043,7 @@ mod tests {
         };
         assert!(reason.contains("wsl --shutdown"), "{reason}");
         assert!(backend.programs_started.is_empty(), "nothing was started");
-        wsl2_bridge::clear_unconfirmed(&dir);
+        wsl2_bridge::clear_unconfirmed(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

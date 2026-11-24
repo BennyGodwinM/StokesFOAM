@@ -1407,7 +1407,12 @@ impl RunSession {
     /// --shutdown`): Resume and Run are allowed again.
     pub fn acknowledge_process_gone(&mut self) {
         self.process_unconfirmed = false;
-        wsl2_bridge::clear_unconfirmed(&self.case_dir);
+        if let Err(e) = wsl2_bridge::clear_unconfirmed(&self.case_dir) {
+            self.log_text.push_str(&format!(
+                "StokesFOAM: the unconfirmed-process mark could not be removed ({e}); delete \n                 the file .stokesfoam-unconfirmed-process in the case folder
+"
+            ));
+        }
     }
 
     /// Issue #101 review: SIGKILLs the process tree. `false` (and a log line naming the next
@@ -1528,7 +1533,7 @@ impl RunSession {
                 Some(at) if at.elapsed() >= self.force_stop_grace => {
                     confirmed = false;
                     self.process_unconfirmed = true;
-                    wsl2_bridge::mark_unconfirmed(&self.case_dir);
+                    let marked = wsl2_bridge::mark_unconfirmed(&self.case_dir);
                     self.stop_note = Some(
                         "The solver could not be confirmed stopped and may still be running, so \
                          Resume is off: starting again now could overwrite what it is still \
@@ -1537,6 +1542,13 @@ impl RunSession {
                          alive can corrupt the case."
                             .to_string(),
                     );
+                    if let Err(e) = marked {
+                        // The case could not be protected: say so, never pretend it is.
+                        let note = self.stop_note.get_or_insert_with(String::new);
+                        note.push_str(&format!(
+                            " The case folder could not be marked ({e}), so nothing stops a new \n                             run in it: do not start anything in this case until the solver is \n                             gone."
+                        ));
+                    }
                 }
                 _ => return RunEvent::NoChange,
             }
@@ -2055,14 +2067,14 @@ mod tests {
         let dir = unique_dir("unconfirmed-start");
         std::fs::create_dir_all(dir.join("system")).unwrap();
         std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
-        wsl2_bridge::mark_unconfirmed(&dir);
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
         let Err(BackendError::ProcessError(reason)) =
             RunSession::start(&v2406(), &dir, Box::new(StubBackend::new()), 1)
         else {
             panic!("a start was allowed");
         };
         assert!(reason.contains("wsl --shutdown"), "{reason}");
-        wsl2_bridge::clear_unconfirmed(&dir);
+        wsl2_bridge::clear_unconfirmed(&dir).unwrap();
         assert!(RunSession::start(&v2406(), &dir, Box::new(StubBackend::new()), 1).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }

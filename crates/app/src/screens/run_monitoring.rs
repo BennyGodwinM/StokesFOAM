@@ -36,8 +36,6 @@ pub const STOP_BUTTON: &str = "Stop";
 /// while the run is stopping and the solver has not been killed yet — ends it at once instead of
 /// waiting out the stop timeout.
 pub const KILL_NOW_BUTTON: &str = "Kill now";
-/// Issue #101 review: the user confirms they ended an unconfirmed solver (`wsl --shutdown`).
-pub const PROCESS_GONE_BUTTON: &str = "Solver is gone";
 /// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
 pub const RESUME_BUTTON: &str = "Resume";
 
@@ -64,8 +62,6 @@ pub struct PopulatedAction {
     pub stop_clicked: bool,
     /// Issue #101 review: "Kill now" while the run is stopping.
     pub kill_now_clicked: bool,
-    /// Issue #101 review: "Solver is gone" — the user ended an unconfirmed process.
-    pub process_gone_clicked: bool,
     /// TOR-04-J9U9MFT: Resume (after Stop) or Run (after a finished run) — start the solver
     /// again from the case's latest time directory.
     pub run_clicked: bool,
@@ -498,6 +494,7 @@ impl RunMonitoring {
     /// Issue #101 review: the stopped solver could not be confirmed ended — Resume stays off.
     pub fn process_unconfirmed(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.process_unconfirmed)
+            || wsl2_bridge::unconfirmed_refusal(&self.case_dir).is_some()
     }
 
     /// Issue #101 review: the user says the unconfirmed solver is gone; Resume is allowed again.
@@ -591,9 +588,9 @@ impl RunMonitoring {
 
 impl RunMonitoring {
     /// TOR-04-62vW5Nx: the Empty state's text and its one action.
-    pub fn render_empty_state(ui: &mut egui::Ui) -> egui::Response {
+    pub fn render_empty_state(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         ui.label(EMPTY_STATE_TEXT);
-        ui.button(RUN_BUTTON)
+        ui.add_enabled(enabled, egui::Button::new(RUN_BUTTON))
     }
 
     /// UX Baseline "Progress feedback": the progress indicator is shown at once; Cancel (which
@@ -714,15 +711,6 @@ impl RunMonitoring {
         // Issue #101 review: a stopped process that could not be confirmed ended keeps Run and
         // Resume off in every state, with the reason; the way back is explicit.
         let unconfirmed = self.process_unconfirmed() && !self.is_running();
-        if unconfirmed {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                "The solver could not be confirmed ended, so Run and Resume are off until it is. \n                 End it with 'wsl --shutdown' in a terminal first: clicking 'Solver is gone' \n                 while it is still alive can corrupt the case.",
-            );
-            if ui.button(PROCESS_GONE_BUTTON).clicked() {
-                action.process_gone_clicked = true;
-            }
-        }
         match self.run_status() {
             Some(RunStatus::Running) => {
                 // Issue #101: Stop is not offered again while the solver is already stopping.
@@ -1339,28 +1327,11 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             assert!(polls < 2000);
         }
         assert!(screen.process_unconfirmed());
-        let ctx = egui::Context::default();
-        let mut texts = Vec::new();
-        for _ in 0..2 {
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    screen.render_populated_state(ui);
-                });
-            });
-            texts = output
-                .shapes
-                .iter()
-                .filter_map(|c| match &c.shape {
-                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect();
-        }
-        assert!(texts.iter().any(|t| t == PROCESS_GONE_BUTTON), "{texts:?}");
         assert!(
-            texts.iter().any(|t| t.contains("Run and Resume are off")),
-            "{texts:?}"
+            wsl2_bridge::unconfirmed_refusal(&dir).is_some(),
+            "marked on disk"
         );
+        wsl2_bridge::clear_unconfirmed(&dir).unwrap();
         screen.acknowledge_process_gone();
         assert!(!screen.process_unconfirmed());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1391,30 +1362,37 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         }
         assert_ne!(screen.run_status(), Some(RunStatus::Stopped));
         screen.session.as_mut().unwrap().process_unconfirmed = true;
+        assert!(screen.process_unconfirmed());
+        // A finished run is the `Run` arm: Run is disabled there too, with no way to click it.
         let ctx = egui::Context::default();
-        let mut texts = Vec::new();
-        for _ in 0..2 {
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
+        let mut run_clicked = false;
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    screen.render_populated_state(ui);
+                    run_clicked |= screen.render_populated_state(ui).run_clicked;
                 });
             });
-            texts = output
-                .shapes
-                .iter()
-                .filter_map(|c| match &c.shape {
-                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect();
         }
-        assert!(texts.iter().any(|t| t == PROCESS_GONE_BUTTON), "{texts:?}");
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("Run and Resume are off") && t.contains("can corrupt the case")),
-            "{texts:?}"
-        );
+        assert!(!run_clicked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: the unconfirmed state comes from the marker on disk — a fresh screen
+    /// with no session (a restart, a reopened project, a mark the mesher set) still has Run off,
+    /// and clearing the marker is what turns it back on.
+    #[test]
+    fn test_issue_101_a_marker_on_disk_keeps_run_off_for_a_fresh_screen() {
+        let dir = unique_dir("marker-fresh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let screen = RunMonitoring {
+            case_dir: dir.clone(),
+            ..RunMonitoring::default()
+        };
+        assert!(!screen.process_unconfirmed());
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
+        assert!(screen.process_unconfirmed(), "no session needed");
+        wsl2_bridge::clear_unconfirmed(&dir).unwrap();
+        assert!(!screen.process_unconfirmed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
