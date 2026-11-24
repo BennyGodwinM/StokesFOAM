@@ -1,151 +1,154 @@
-case_setup
-case_setup.chord_m
-case_setup.solved
-case_setup.step_index
-case_setup.wizard
-case_setup.wizard.drag_direction_text
-case_setup.wizard.force_monitoring
-case_setup.wizard.freestream_density_text
-case_setup.wizard.inlet_velocity_text
-case_setup.wizard.kinematic_viscosity_text
-case_setup.wizard.lift_direction_text
-case_setup.wizard.moment_centre_text
-case_setup.wizard.moment_centre_text[]
-case_setup.wizard.patch_roles
-case_setup.wizard.patch_roles[]
-case_setup.wizard.patch_roles[].mesh_patch_type
-case_setup.wizard.patch_roles[].patch_name
-case_setup.wizard.patch_roles[].role
-case_setup.wizard.reference_area_text
-case_setup.wizard.reference_length_text
-case_setup.wizard.reference_lengths_in_project_unit
-case_setup.wizard.schemes
-case_setup.wizard.schemes.div_scheme
-case_setup.wizard.schemes.grad_scheme
-case_setup.wizard.schemes.laplacian_scheme
-case_setup.wizard.schemes.turbulence_model
-case_setup.wizard.solver_family
-case_setup.wizard.turbulence_intensity_text
-case_setup.wizard.turbulence_length_scale_text
-case_setup.written_stamp
-geometry
-geometry.domain
-geometry.domain.downstream_chords
-geometry.domain.upstream_chords
-geometry.imported_file_name
-geometry.imported_mesh
-geometry.imported_mesh.triangles
-geometry.imported_mesh.triangles[]
-geometry.imported_mesh.triangles[][]
-geometry.imported_mesh.vertices
-geometry.imported_mesh.vertices[]
-geometry.imported_mesh.vertices[][]
-geometry.material_point
-geometry.material_point[]
-geometry.patches
-geometry.patches.patches
-geometry.patches.patches[]
-geometry.patches.patches[].face_indices
-geometry.patches.patches[].face_indices[]
-geometry.patches.patches[].name
-geometry.refinement_boxes
-geometry.refinement_boxes[]
-geometry.refinement_boxes[].center
-geometry.refinement_boxes[].center[]
-geometry.refinement_boxes[].half_extents
-geometry.refinement_boxes[].half_extents[]
-geometry.repair_report
-geometry.repair_report.loops_fixed
-geometry.repair_report.remaining_open_loops
-geometry.repair_report.volume_after
-geometry.repair_report.volume_before
-geometry.watertight_loop_count
-geometry.wrap_report
-geometry.wrap_report[]
-geometry.wrap_report[].largest_deviation
-geometry.wrap_report[].original_to_wrapped
-geometry.wrap_report[].remaining_open_loops
-geometry.wrap_report[].wrapped_to_original
-history_files
-history_files.change_history
-history_files.run_history
-mesh
-mesh.disk_stamp
-mesh.last_outcome
-mesh.last_outcome.cancelled
-mesh.last_outcome.checks
-mesh.last_outcome.checks[]
-mesh.last_outcome.checks[].advisory
-mesh.last_outcome.checks[].failed_cells
-mesh.last_outcome.checks[].failed_cells[]
-mesh.last_outcome.checks[].failed_cells_problem
-mesh.last_outcome.checks[].limit
-mesh.last_outcome.checks[].name
-mesh.last_outcome.checks[].overridable_blocked
-mesh.last_outcome.checks[].passed
-mesh.last_outcome.checks[].problem
-mesh.last_outcome.checks[].value
-mesh.last_outcome.checks[].value_text
-mesh.last_outcome.failure_cause
-mesh.last_outcome.failure_cause.DistributionUnreachable
-mesh.last_outcome.failure_cause.DistributionUnreachable.distribution
-mesh.last_outcome.layer_coverage
-mesh.last_outcome.layer_coverage[]
-mesh.last_outcome.layer_coverage[].average_layers
-mesh.last_outcome.layer_coverage[].faces
-mesh.last_outcome.layer_coverage[].patch
-mesh.last_outcome.layer_coverage[].percent
-mesh.last_outcome.layer_coverage[].thickness_m
-mesh.last_outcome.log_text
-mesh.last_outcome.snappy_processes
-mesh.last_outcome.stage_failed
-mesh.material_point
-mesh.material_point[]
-mesh.mesh_settings
-mesh.mesh_settings.base_cell_size
-mesh.mesh_settings.base_cell_size_derived
-mesh.mesh_settings.geometry_box_levels
-mesh.mesh_settings.geometry_box_levels[]
-mesh.mesh_settings.layers
-mesh.mesh_settings.layers.expansion_ratio
-mesh.mesh_settings.layers.final_layer_thickness
-mesh.mesh_settings.layers.min_thickness
-mesh.mesh_settings.layers.n_surface_layers
-mesh.mesh_settings.shells
-mesh.mesh_settings.shells.count
-mesh.mesh_settings.shells.growth_ratio
-mesh.mesh_settings.shells.inner_distance
-mesh.mesh_settings.surface_levels
-mesh.mesh_settings.surface_levels[]
-mesh.mesh_settings.surface_levels[].derived
-mesh.mesh_settings.surface_levels[].max
-mesh.mesh_settings.surface_levels[].min
-mesh.mesh_settings.surface_levels[].patch
-mesh.mesh_settings.zones
-mesh.mesh_settings.zones[]
-mesh.mesh_settings.zones[].level
-mesh.mesh_settings.zones[].shape
-mesh.mesh_settings.zones[].shape.Box
-mesh.mesh_settings.zones[].shape.Box.max
-mesh.mesh_settings.zones[].shape.Box.max[]
-mesh.mesh_settings.zones[].shape.Box.min
-mesh.mesh_settings.zones[].shape.Box.min[]
-mesh.mesh_settings.zones[].shape.ClosedSurface
-mesh.mesh_settings.zones[].shape.ClosedSurface.source
-mesh.mesh_settings.zones[].shape.Cylinder
-mesh.mesh_settings.zones[].shape.Cylinder.point1
-mesh.mesh_settings.zones[].shape.Cylinder.point1[]
-mesh.mesh_settings.zones[].shape.Cylinder.point2
-mesh.mesh_settings.zones[].shape.Cylinder.point2[]
-mesh.mesh_settings.zones[].shape.Cylinder.radius
-mesh.mesh_settings.zones[].shape.Sphere
-mesh.mesh_settings.zones[].shape.Sphere.centre
-mesh.mesh_settings.zones[].shape.Sphere.centre[]
-mesh.mesh_settings.zones[].shape.Sphere.radius
-mesh.num_cores
-mesh.override_recorded
-project
-project.name
-project.units
-run
-run.num_cores
+case_setup: object
+case_setup.chord_m: float
+case_setup.solved: bool
+case_setup.step_index: integer
+case_setup.wizard: object
+case_setup.wizard.drag_direction_text: string
+case_setup.wizard.force_monitoring: bool
+case_setup.wizard.freestream_density_text: string
+case_setup.wizard.inlet_velocity_text: string
+case_setup.wizard.kinematic_viscosity_text: string
+case_setup.wizard.lift_direction_text: string
+case_setup.wizard.moment_centre_text: array
+case_setup.wizard.moment_centre_text[]: string
+case_setup.wizard.patch_roles: array
+case_setup.wizard.patch_roles[]: object
+case_setup.wizard.patch_roles[].mesh_patch_type: string
+case_setup.wizard.patch_roles[].patch_name: string
+case_setup.wizard.patch_roles[].role: string
+case_setup.wizard.reference_area_text: string
+case_setup.wizard.reference_length_text: string
+case_setup.wizard.reference_lengths_in_project_unit: bool
+case_setup.wizard.schemes: object
+case_setup.wizard.schemes.div_scheme: string
+case_setup.wizard.schemes.grad_scheme: string
+case_setup.wizard.schemes.laplacian_scheme: string
+case_setup.wizard.schemes.turbulence_model: string
+case_setup.wizard.solver_family: string
+case_setup.wizard.turbulence_intensity_text: string
+case_setup.wizard.turbulence_length_scale_text: string
+case_setup.written_stamp: integer
+geometry: object
+geometry.domain: object
+geometry.domain.downstream_chords: float
+geometry.domain.upstream_chords: float
+geometry.imported_file_name: string
+geometry.imported_mesh: object
+geometry.imported_mesh.triangles: array
+geometry.imported_mesh.triangles[]: array
+geometry.imported_mesh.triangles[][]: integer
+geometry.imported_mesh.vertices: array
+geometry.imported_mesh.vertices[]: array
+geometry.imported_mesh.vertices[][]: float
+geometry.material_point: array
+geometry.material_point[]: float
+geometry.patches: object
+geometry.patches.patches: array
+geometry.patches.patches[]: object
+geometry.patches.patches[].face_indices: array
+geometry.patches.patches[].face_indices[]: integer
+geometry.patches.patches[].name: string
+geometry.refinement_boxes: array
+geometry.refinement_boxes[]: object
+geometry.refinement_boxes[].center: array
+geometry.refinement_boxes[].center[]: float
+geometry.refinement_boxes[].half_extents: array
+geometry.refinement_boxes[].half_extents[]: float
+geometry.repair_report: object
+geometry.repair_report.loops_fixed: integer
+geometry.repair_report.remaining_open_loops: integer
+geometry.repair_report.volume_after: float
+geometry.repair_report.volume_before: float
+geometry.watertight_loop_count: integer
+geometry.wrap_report: array
+geometry.wrap_report[]: object|string
+geometry.wrap_report[].largest_deviation: float
+geometry.wrap_report[].original_to_wrapped: float
+geometry.wrap_report[].remaining_open_loops: integer
+geometry.wrap_report[].wrapped_to_original: float
+history_files: object
+history_files.change_history: string
+history_files.run_history: string
+mesh: object
+mesh.disk_stamp: integer
+mesh.last_outcome: object
+mesh.last_outcome.cancelled: bool
+mesh.last_outcome.checks: array
+mesh.last_outcome.checks[]: object
+mesh.last_outcome.checks[].advisory: bool
+mesh.last_outcome.checks[].failed_cells: array
+mesh.last_outcome.checks[].failed_cells[]: integer
+mesh.last_outcome.checks[].failed_cells_problem: string
+mesh.last_outcome.checks[].limit: string
+mesh.last_outcome.checks[].name: string
+mesh.last_outcome.checks[].overridable_blocked: bool
+mesh.last_outcome.checks[].passed: bool
+mesh.last_outcome.checks[].problem: string
+mesh.last_outcome.checks[].value: float
+mesh.last_outcome.checks[].value_text: string
+mesh.last_outcome.failure_cause: object
+mesh.last_outcome.failure_cause.CouldNotStart: string
+mesh.last_outcome.failure_cause.DistributionUnreachable: object
+mesh.last_outcome.failure_cause.DistributionUnreachable.distribution: string
+mesh.last_outcome.failure_cause.QualityReportUnreadable: string
+mesh.last_outcome.failure_cause.Setup: string
+mesh.last_outcome.layer_coverage: array
+mesh.last_outcome.layer_coverage[]: object
+mesh.last_outcome.layer_coverage[].average_layers: float
+mesh.last_outcome.layer_coverage[].faces: integer
+mesh.last_outcome.layer_coverage[].patch: string
+mesh.last_outcome.layer_coverage[].percent: float
+mesh.last_outcome.layer_coverage[].thickness_m: float
+mesh.last_outcome.log_text: string
+mesh.last_outcome.snappy_processes: integer
+mesh.last_outcome.stage_failed: string
+mesh.material_point: array
+mesh.material_point[]: float
+mesh.mesh_settings: object
+mesh.mesh_settings.base_cell_size: float
+mesh.mesh_settings.base_cell_size_derived: bool
+mesh.mesh_settings.geometry_box_levels: array
+mesh.mesh_settings.geometry_box_levels[]: integer
+mesh.mesh_settings.layers: object
+mesh.mesh_settings.layers.expansion_ratio: float
+mesh.mesh_settings.layers.final_layer_thickness: float
+mesh.mesh_settings.layers.min_thickness: float
+mesh.mesh_settings.layers.n_surface_layers: integer
+mesh.mesh_settings.shells: object
+mesh.mesh_settings.shells.count: integer
+mesh.mesh_settings.shells.growth_ratio: float
+mesh.mesh_settings.shells.inner_distance: float
+mesh.mesh_settings.surface_levels: array
+mesh.mesh_settings.surface_levels[]: object
+mesh.mesh_settings.surface_levels[].derived: bool
+mesh.mesh_settings.surface_levels[].max: integer
+mesh.mesh_settings.surface_levels[].min: integer
+mesh.mesh_settings.surface_levels[].patch: string
+mesh.mesh_settings.zones: array
+mesh.mesh_settings.zones[]: object
+mesh.mesh_settings.zones[].level: integer
+mesh.mesh_settings.zones[].shape: object
+mesh.mesh_settings.zones[].shape.Box: object
+mesh.mesh_settings.zones[].shape.Box.max: array
+mesh.mesh_settings.zones[].shape.Box.max[]: float
+mesh.mesh_settings.zones[].shape.Box.min: array
+mesh.mesh_settings.zones[].shape.Box.min[]: float
+mesh.mesh_settings.zones[].shape.ClosedSurface: object
+mesh.mesh_settings.zones[].shape.ClosedSurface.source: string
+mesh.mesh_settings.zones[].shape.Cylinder: object
+mesh.mesh_settings.zones[].shape.Cylinder.point1: array
+mesh.mesh_settings.zones[].shape.Cylinder.point1[]: float
+mesh.mesh_settings.zones[].shape.Cylinder.point2: array
+mesh.mesh_settings.zones[].shape.Cylinder.point2[]: float
+mesh.mesh_settings.zones[].shape.Cylinder.radius: float
+mesh.mesh_settings.zones[].shape.Sphere: object
+mesh.mesh_settings.zones[].shape.Sphere.centre: array
+mesh.mesh_settings.zones[].shape.Sphere.centre[]: float
+mesh.mesh_settings.zones[].shape.Sphere.radius: float
+mesh.num_cores: integer
+mesh.override_recorded: bool
+project: object
+project.name: string
+project.units: string
+run: object
+run.num_cores: integer

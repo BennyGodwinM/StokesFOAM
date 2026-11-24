@@ -18,14 +18,17 @@ These files are *not* historical, they record the current format at the time of 
 | File | What it is |
 | --- | --- |
 | `enum-variants-current.json` | Variant names of persisted enums newer than e6505f1 (`ThemeChoice`, `ZoneShape`, `OpenFoamVersion`), read from the sources when first recorded. Never shrinks. |
-| `schema/*.keys.txt` | The key tree of a fully populated current `ProjectState`, `PersistedState`, `RunHistory` and `ChangeEntry`. |
+| `schema/*.keys.txt` | The key tree of fully populated current `ProjectState`, `PersistedState`, `RunHistory` and `ChangeEntry` values: one `path: kind` line per key (`kind` is `integer`, `float`, `string`, `bool`, `array` or `object`). |
 
 ## The guards
 
 * `tests/golden_old_projects.rs` and `gui::tests::test_issue_118_*` open each golden file with
   today's code and assert every field.
-* `project_state::schema_guard_tests` compares the key trees with `schema/` (a field added, removed
-  or renamed fails, naming its path), finds every `Serialize` enum reachable from the persisted
+* `project_state::schema_guard_tests` compares the key trees with `schema/` (a field added, removed,
+  renamed or changed in kind fails, naming its path and the kinds), requires every data variant of
+  every persisted enum to be set in a populated fixture, refuses types it cannot read (a
+  hand-written `impl Serialize`, `untagged`/`tag`, `with`/`serialize_with`, `into`; type aliases
+  and `use .. as` renames are followed), finds every `Serialize` enum reachable from the persisted
   types by scanning the sources, and requires each to be in a manifest with all its recorded
   variants still present.
 

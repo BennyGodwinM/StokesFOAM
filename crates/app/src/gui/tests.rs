@@ -12937,6 +12937,14 @@ fn test_issue_123_controls_away_from_a_gutter_keep_their_snap() {
 /// matches the recorded snapshot; a field added, removed or renamed fails with its path.
 #[test]
 fn test_issue_118_app_state_keys_match_the_recorded_snapshot() {
+    crate::project_state::schema_guard_tests::assert_key_tree(
+        "PersistedState",
+        &[populated_persisted_state_json()],
+    );
+}
+
+/// A fully populated current `PersistedState` (the app state file) as JSON, for the schema guard.
+pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
     use wsl2_bridge::installation::{OpenFoamInstallation, OpenFoamVersion};
     let installation = OpenFoamInstallation::new("Ubuntu", "/opt/openfoam", OpenFoamVersion::V2406);
     let state = PersistedState {
@@ -12962,10 +12970,7 @@ fn test_issue_118_app_state_keys_match_the_recorded_snapshot() {
             earlier_session: true,
         }],
     };
-    crate::project_state::schema_guard_tests::assert_key_tree(
-        "PersistedState",
-        &serde_json::to_value(&state).unwrap(),
-    );
+    serde_json::to_value(&state).unwrap()
 }
 
 /// One frame with `modifiers` held, as a person holds Shift or Ctrl while pressing a key.
