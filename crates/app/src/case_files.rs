@@ -85,7 +85,40 @@ fn read_range(path: &Path, offset: u64, len: u64) -> Vec<u8> {
 
 /// The stamp of the mesh at the case root (the module documentation says what it reads).
 pub fn mesh_stamp(case_dir: &Path) -> u64 {
+    mesh_stamp_counting(case_dir).0
+}
+
+/// The file reads of the mesh stamp, all of them counted (issue #175). `mesh_stamp_counting` reads
+/// file content only through this, so what it reports is every byte it read — and a read of any
+/// file, however it is added, is bounded by the same test (there is also a test that the function
+/// holds no read of its own).
+#[derive(Default)]
+struct MeteredReads {
+    bytes: u64,
+}
+
+impl MeteredReads {
+    /// All of `path` (only for a file known to be small: the boundary text).
+    fn whole(&mut self, path: &Path) -> Vec<u8> {
+        let content = std::fs::read(path).unwrap_or_default();
+        self.bytes += content.len() as u64;
+        content
+    }
+
+    /// Up to `len` bytes of `path` from `offset`.
+    fn range(&mut self, path: &Path, offset: u64, len: u64) -> Vec<u8> {
+        let content = read_range(path, offset, len);
+        self.bytes += content.len() as u64;
+        content
+    }
+}
+
+/// `mesh_stamp`, and how many bytes of file content it read (sizes come from metadata and are
+/// not counted). Issue #144: a test bounds the work done, which does not depend on how busy the
+/// machine is, where a time bound does.
+fn mesh_stamp_counting(case_dir: &Path) -> (u64, u64) {
     let mut h = Fnv::new();
+    let mut reads = MeteredReads::default();
     let dir = case_dir.join("constant").join("polyMesh");
     for name in MESH_FILES {
         let path = dir.join(name);
@@ -95,18 +128,24 @@ pub fn mesh_stamp(case_dir: &Path) -> u64 {
                 h.field(name, &size.to_le_bytes());
                 match name {
                     "boundary" => {
-                        h.field("boundary-text", &std::fs::read(&path).unwrap_or_default())
+                        let text = reads.whole(&path);
+                        h.field("boundary-text", &text);
                     }
-                    "owner" => h.field("owner-header", &read_range(&path, 0, HEADER_BYTES)),
+                    "owner" => {
+                        let header = reads.range(&path, 0, HEADER_BYTES);
+                        h.field("owner-header", &header);
+                    }
                     "points" => {
                         let middle = (size / 2).saturating_sub(POINTS_SAMPLE_BYTES / 2);
                         let end = size.saturating_sub(POINTS_SAMPLE_BYTES);
-                        h.field("points-start", &read_range(&path, 0, POINTS_SAMPLE_BYTES));
-                        h.field(
-                            "points-middle",
-                            &read_range(&path, middle, POINTS_SAMPLE_BYTES),
-                        );
-                        h.field("points-end", &read_range(&path, end, POINTS_SAMPLE_BYTES));
+                        for (label, from) in [
+                            ("points-start", 0),
+                            ("points-middle", middle),
+                            ("points-end", end),
+                        ] {
+                            let sample = reads.range(&path, from, POINTS_SAMPLE_BYTES);
+                            h.field(label, &sample);
+                        }
                     }
                     _ => {}
                 }
@@ -114,7 +153,7 @@ pub fn mesh_stamp(case_dir: &Path) -> u64 {
             _ => h.field(name, b"absent"),
         }
     }
-    h.0
+    (h.0, reads.bytes)
 }
 
 /// A Case Setup file's content as the stamps compare it. The `startFrom` entry of
@@ -316,15 +355,45 @@ mod tests {
             file.set_len(75 * 1024 * 1024).unwrap();
         }
         std::fs::write(dir.join("constant/polyMesh/boundary"), "2\n(wing\ndomain)").unwrap();
-        let _ = mesh_stamp(&dir); // file metadata cached, as after a mesh run
-        let started = std::time::Instant::now();
-        let _ = mesh_stamp(&dir);
-        let took = started.elapsed();
+        // Issue #144: bound the work done (bytes read), not the time taken, which failed whenever
+        // the machine was busy. A full read of this mesh would be 300 MB; the stamp reads a few
+        // samples, so this fails if a full read comes back and holds under any load.
+        let (_stamp, bytes_read) = mesh_stamp_counting(&dir);
+        let allowed = 3 * POINTS_SAMPLE_BYTES + HEADER_BYTES + 1024;
         assert!(
-            took < std::time::Duration::from_millis(50),
-            "{took:?} for a 300 MB mesh"
+            bytes_read > 0 && bytes_read <= allowed,
+            "{bytes_read} bytes read for a 300 MB mesh (1 to {allowed} expected)"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Issue #175: the byte count means something only if `mesh_stamp_counting` reads file content
+    /// nowhere but through `MeteredReads`. This fails if a read of its own (`std::fs::read`,
+    /// `File::open`, `read_range`, `read_to_string`) is added to it.
+    #[test]
+    fn test_mesh_stamp_counting_reads_only_through_the_meter() {
+        // A Windows checkout (core.autocrlf) has CRLF line ends: normalise them first.
+        let source = include_str!("case_files.rs").replace("\r\n", "\n");
+        let start = source
+            .find("fn mesh_stamp_counting(")
+            .expect("the function is in this file");
+        let body = &source[start..];
+        let end = body.find("\n}\n").expect("the function ends");
+        let body = &body[..end];
+        for forbidden in [
+            "std::fs::read",
+            "File::open",
+            "read_range",
+            "read_to_string",
+            "fs::File",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "mesh_stamp_counting holds a read of its own ({forbidden}); route it through \
+                 MeteredReads so the byte bound sees it"
+            );
+        }
+        assert!(body.contains("reads.range(") && body.contains("reads.whole("));
     }
 
     /// Issue #57 review: a backup puts back changed files and removes ones that were absent.

@@ -95,6 +95,11 @@ pub fn acquire(lock_name: &str) -> InstanceGuard {
 /// running instance is listening (it is still starting, or it was killed and its lock has not
 /// been released yet).
 pub fn signal_focus(lock_name: &str) -> bool {
+    signal_focus_with(lock_name, Timings::PRODUCT)
+}
+
+/// `signal_focus` with the exchange's waits given (the product's own are `Timings::PRODUCT`).
+fn signal_focus_with(lock_name: &str, timings: Timings) -> bool {
     let port = std::fs::read_to_string(port_file(lock_name))
         .ok()
         .and_then(|text| text.trim().parse::<u16>().ok());
@@ -105,9 +110,7 @@ pub fn signal_focus(lock_name: &str) -> bool {
     // would use up the whole wait of `acquire_or_focus` in one try: a running instance answers
     // well within this.
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) =
-        TcpStream::connect_timeout(&address, std::time::Duration::from_millis(250))
-    else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timings.connect) else {
         return false;
     };
     // Issue #155: the recorded port may by now belong to someone else (a killed instance's port
@@ -115,11 +118,43 @@ pub fn signal_focus(lock_name: &str) -> bool {
     // listener sends this lock's acknowledgement; anything else — silence, another answer,
     // another StokesFOAM instance's — is "no running instance", and the launch carries on with
     // the stale-lock path of issue #53.
-    let _ = stream.set_write_timeout(Some(ACK_WAIT));
+    let _ = stream.set_write_timeout(Some(timings.ack));
     if stream.write_all(&focus_request(lock_name)).is_err() {
         return false;
     }
-    matches!(read_line_limited(&stream, None), Ok(line) if line == focus_ack(lock_name))
+    matches!(read_line_limited(&stream, None, timings.ack), Ok(line) if line == focus_ack(lock_name))
+}
+
+/// The waits of the focus exchange. The product's are short (`PRODUCT`); a test that is about
+/// how those waits relate — a silent client is dropped at the first-byte wait, a slow one at the
+/// total line wait, a genuine launch is not held up by either — scales them all up
+/// (`Timings::scaled`), so a loaded machine's delays are small against them and the test asserts
+/// the relation, not a raw number of milliseconds (issue #175).
+#[derive(Clone, Copy, Debug)]
+struct Timings {
+    /// How long a launch waits to connect.
+    connect: std::time::Duration,
+    /// How long either side waits, in total, for the other's line.
+    ack: std::time::Duration,
+    /// How long the listener waits for a connection's first byte.
+    first_byte: std::time::Duration,
+}
+
+impl Timings {
+    const PRODUCT: Timings = Timings {
+        connect: std::time::Duration::from_millis(250),
+        ack: ACK_WAIT,
+        first_byte: FIRST_BYTE_WAIT,
+    };
+
+    #[cfg(test)]
+    fn scaled(self, by: u32) -> Timings {
+        Timings {
+            connect: self.connect * by,
+            ack: self.ack * by,
+            first_byte: self.first_byte * by,
+        }
+    }
 }
 
 /// How many connections the listener reads at once (a genuine launch needs one).
@@ -166,8 +201,9 @@ enum LineProblem {
 fn read_line_limited(
     stream: &TcpStream,
     first_byte_wait: Option<std::time::Duration>,
+    total_wait: std::time::Duration,
 ) -> Result<Vec<u8>, LineProblem> {
-    let deadline = std::time::Instant::now() + ACK_WAIT;
+    let deadline = std::time::Instant::now() + total_wait;
     let mut line = Vec::new();
     let mut reader = stream;
     let mut byte = [0u8; 1];
@@ -313,6 +349,15 @@ pub fn acquire_or_focus(lock_name: &str, wait: std::time::Duration) -> Launch {
 /// calls `on_signal` for every connection a second launch makes. A no-op if this instance is
 /// not the first (no listener was bound).
 pub fn spawn_focus_listener(guard: &mut InstanceGuard, on_signal: impl Fn() + Send + 'static) {
+    spawn_focus_listener_with(guard, Timings::PRODUCT, on_signal);
+}
+
+/// `spawn_focus_listener` with the exchange's waits given.
+fn spawn_focus_listener_with(
+    guard: &mut InstanceGuard,
+    timings: Timings,
+    on_signal: impl Fn() + Send + 'static,
+) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     let Some(listener) = guard.listener.take() else {
@@ -361,8 +406,8 @@ pub fn spawn_focus_listener(guard: &mut InstanceGuard, on_signal: impl Fn() + Se
                 // Issue #155: only a request for this lock is answered and acted on — another
                 // program that connects to the port gets neither an acknowledgement nor a
                 // focused window. Every wait has a deadline.
-                let _ = stream.set_write_timeout(Some(ACK_WAIT));
-                match read_line_limited(&stream, Some(FIRST_BYTE_WAIT)) {
+                let _ = stream.set_write_timeout(Some(timings.ack));
+                match read_line_limited(&stream, Some(timings.first_byte), timings.ack) {
                     Ok(line) if line == focus_request(&lock_name) => {
                         if stream.write_all(&focus_ack(&lock_name)).is_ok() {
                             let on_signal = on_signal.lock().unwrap_or_else(|poisoned| {
@@ -430,6 +475,21 @@ pub fn should_show_window(is_first: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #192 review: the tests run on `Timings::PRODUCT` scaled, so the shipped values themselves
+    /// are pinned here — a change to any of them (or to their order) must be deliberate.
+    #[test]
+    fn test_issue_163_the_shipped_listener_timings_are_pinned() {
+        let p = Timings::PRODUCT;
+        assert_eq!(p.connect, std::time::Duration::from_millis(250));
+        assert_eq!(p.ack, std::time::Duration::from_millis(500));
+        assert_eq!(p.first_byte, std::time::Duration::from_millis(150));
+        assert!(
+            p.first_byte < p.ack,
+            "a silent client is dropped before the line wait ends"
+        );
+        assert_eq!(MAX_CONNECTIONS, 8);
+    }
 
     /// Issue #146 review: a folder that cannot be resolved is reported (its name and the cause),
     /// never hashed as given. Here the folder does not exist; the real launch makes it first, so
@@ -587,6 +647,22 @@ mod tests {
             .expect("the running instance got the focus signal");
     }
 
+    /// Issue #175: how long a test waits for something that must happen. Far above any loaded
+    /// machine's delay, and never what the test measures.
+    const GENEROUS: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Polls `condition` until it holds or `GENEROUS` has passed.
+    fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < GENEROUS {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
     /// A listener that is not this app's: it accepts every connection and reads what it is
     /// sent, but never sends the acknowledgement. Returns its port and a flag set once anything
     /// has connected.
@@ -621,7 +697,12 @@ mod tests {
             !signal_focus(&lock_name),
             "silence is not an acknowledgement"
         );
-        assert!(connected.load(std::sync::atomic::Ordering::SeqCst));
+        // The decoy thread notes the connection when it gets to it: wait for that, not for a
+        // fixed moment (issue #175).
+        assert!(
+            wait_until(|| connected.load(std::sync::atomic::Ordering::SeqCst)),
+            "the stranger was connected to"
+        );
 
         // 2. A listener that answers with the wrong acknowledgement.
         let wrong = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -648,14 +729,36 @@ mod tests {
         });
         std::fs::copy(port_file(&other_name), port_file(&lock_name)).unwrap();
         assert!(!signal_focus(&lock_name), "not this lock's instance");
+        // Issue #175: "it was not asked to focus" says something only once the other instance has
+        // demonstrably handled the stranger's request. Send it by hand and read until the
+        // instance closes the connection: it does that when it is done with it, after the point
+        // where it would have asked the window to focus, and without an acknowledgement.
+        let other_port: u16 = std::fs::read_to_string(port_file(&other_name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut stranger = TcpStream::connect(("127.0.0.1", other_port)).unwrap();
+        stranger.write_all(&focus_request(&lock_name)).unwrap();
+        stranger.set_read_timeout(Some(GENEROUS)).unwrap();
+        let mut reply = [0u8; 16];
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
+            matches!(stranger.read(&mut reply), Ok(0)),
+            "the other instance finished with the request without answering it"
+        );
+        assert!(
+            rx.try_recv().is_err(),
             "the other instance's window was not asked to focus"
         );
-        // Its own launch still focuses it.
-        assert!(signal_focus(&other_name));
-        rx.recv_timeout(std::time::Duration::from_secs(2))
+        // Its own launch still focuses it. Issue #175: `signal_focus` itself answers within
+        // fixed waits (a quarter second to connect, half a second for the acknowledgement), so
+        // on a loaded machine one try can lose to a delayed listener thread. What this asserts
+        // is that the right instance acknowledges and is focused, so it tries until it does.
+        assert!(
+            wait_until(|| signal_focus(&other_name)),
+            "the right instance acknowledges"
+        );
+        rx.recv_timeout(GENEROUS)
             .expect("the right instance is focused");
     }
 
@@ -690,6 +793,14 @@ mod tests {
     fn running_instance(
         label: &str,
     ) -> (String, InstanceGuard, std::sync::mpsc::Receiver<()>, u16) {
+        running_instance_with(label, Timings::PRODUCT)
+    }
+
+    /// `running_instance`, its listener using `timings`.
+    fn running_instance_with(
+        label: &str,
+        timings: Timings,
+    ) -> (String, InstanceGuard, std::sync::mpsc::Receiver<()>, u16) {
         let lock_name = format!("stokesfoam-test-{label}-{}", std::process::id());
         let mut first = acquire(&lock_name);
         assert!(first.is_first);
@@ -701,100 +812,120 @@ mod tests {
             .unwrap()
             .port();
         let (tx, rx) = std::sync::mpsc::channel();
-        spawn_focus_listener(&mut first, move || {
+        spawn_focus_listener_with(&mut first, timings, move || {
             let _ = tx.send(());
         });
         (lock_name, first, rx, port)
     }
 
+    /// Issue #175: the waits the #163 tests use, the product's scaled up so that a loaded
+    /// machine's delay is small against every one of them: first byte 3 s, a whole line 10 s,
+    /// connect 5 s. The tests assert how these relate, not how many milliseconds anything took.
+    fn scaled_timings() -> Timings {
+        Timings::PRODUCT.scaled(20)
+    }
+
     /// Issue #163 — Given a local client that connected and then went silent, When a genuine
-    /// second launch asks for focus, Then it is acknowledged within 1000 ms (the silent client
-    /// does not hold the listener), and the silent client is dropped at the line deadline.
+    /// second launch asks for focus, Then it is acknowledged within the first-byte wait (the
+    /// silent clients do not hold the listener: served one after another, four of them would hold
+    /// it for four whole line waits), and each silent client is dropped at the first-byte wait,
+    /// not the whole line wait. The waits are the product's, scaled (issue #175).
     #[test]
     fn test_issue_163_a_silent_client_does_not_delay_a_focus_request() {
-        let (lock_name, _first, rx, port) = running_instance("silent");
-        // Four silent clients: served one after another, as the old listener did, they stall a
-        // genuine launch for ~2 s.
+        let timings = scaled_timings();
+        let (lock_name, _first, rx, port) = running_instance_with("silent", timings);
         let mut silents: Vec<TcpStream> = (0..4)
             .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
             .collect();
         let mut silent = silents.pop().unwrap();
         let started = std::time::Instant::now();
-        assert!(signal_focus(&lock_name), "the genuine launch is focused");
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(1000),
-            "focus took {:?} behind a silent client",
-            started.elapsed()
+            signal_focus_with(&lock_name, timings),
+            "the genuine launch is focused"
         );
-        rx.recv_timeout(std::time::Duration::from_secs(1))
+        assert!(
+            started.elapsed() < timings.first_byte,
+            "focus took {:?} behind a silent client (first-byte wait {:?})",
+            started.elapsed(),
+            timings.first_byte
+        );
+        rx.recv_timeout(timings.ack)
             .expect("the window was asked to focus");
-        // The silent connection is closed once the line deadline passes.
-        silent
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
+        // The silent connection is closed by the listener, at the first-byte wait.
+        silent.set_read_timeout(Some(timings.ack * 3)).unwrap();
         let mut buf = [0u8; 8];
         assert!(
             matches!(silent.read(&mut buf), Ok(0) | Err(_)),
             "closed without an acknowledgement"
         );
-        // Closed at the 150 ms first-byte deadline, not the 500 ms line deadline.
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(700),
-            "the silent connection was held for {:?}",
-            started.elapsed()
+            started.elapsed() < timings.ack,
+            "the silent connection was held for {:?}: until the line wait ({:?}), not the \
+             first-byte wait ({:?})",
+            started.elapsed(),
+            timings.ack,
+            timings.first_byte
         );
     }
 
-    /// Issue #163 — Given a client that sends one byte every 100 ms (each read arrives in time,
-    /// the line never ends), Then the listener gives up at one total deadline (not per read:
-    /// that was ~25 s), and a genuine launch meanwhile is focused within 1000 ms.
+    /// Issue #163 — Given a client that sends a byte at a steady pace (each read arrives in
+    /// time, the line never ends), Then the listener gives up at one total line wait (not one per
+    /// read: that held it as long as the client kept going), and a genuine launch meanwhile is
+    /// focused within the first-byte wait. The waits are the product's, scaled (issue #175).
     #[test]
     fn test_issue_163_a_dripping_client_is_cut_off_at_one_total_deadline() {
-        let (lock_name, _first, rx, port) = running_instance("drip");
+        let timings = scaled_timings();
+        let (lock_name, _first, rx, port) = running_instance_with("drip", timings);
         let mut drip = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let started = std::time::Instant::now();
+        // A byte every sixth of the first-byte wait (each read is in time), for three line waits.
+        let pace = timings.first_byte / 6;
+        let plan = timings.ack * 3;
         let dripper = std::thread::spawn(move || {
-            for _ in 0..40 {
+            while started.elapsed() < plan {
                 if drip.write_all(b"s").is_err() {
                     return started.elapsed();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(pace);
             }
             started.elapsed()
         });
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::thread::sleep(pace);
         let before = std::time::Instant::now();
-        assert!(signal_focus(&lock_name));
+        assert!(signal_focus_with(&lock_name, timings));
         assert!(
-            before.elapsed() < std::time::Duration::from_millis(1000),
+            before.elapsed() < timings.first_byte,
             "focus took {:?} behind a dripping client",
             before.elapsed()
         );
-        rx.recv_timeout(std::time::Duration::from_secs(1))
+        rx.recv_timeout(timings.ack)
             .expect("the window was asked to focus");
-        // The dripper's writes start failing soon after the deadline (the listener closed it),
-        // far before its 4 s plan finishes.
+        // The dripper's writes start failing soon after the line wait (the listener closed it),
+        // long before its plan of three line waits ends.
         let ended = dripper.join().unwrap();
         assert!(
-            ended < std::time::Duration::from_millis(2500),
-            "the dripping client was held for {ended:?}"
+            ended < timings.ack * 2,
+            "the dripping client was held for {ended:?} (line wait {:?})",
+            timings.ack
         );
     }
 
     /// Issue #163 review — more connections than the cap (8), all silent: the cap holds (the
-    /// extras are closed unanswered), the silent ones are dropped at the short first-byte
-    /// deadline rather than holding their slots for the whole line wait, and a genuine launch —
-    /// which retries as `acquire_or_focus` does — is focused within 1000 ms.
+    /// extras are closed unanswered), the silent ones are dropped at the first-byte wait rather
+    /// than holding their slots for the whole line wait, and a genuine launch — which retries as
+    /// `acquire_or_focus` does — is focused before a line wait has passed. The waits are the
+    /// product's, scaled (issue #175).
     #[test]
     fn test_issue_163_more_silent_connections_than_the_cap_do_not_starve_a_launch() {
-        let (lock_name, _first, rx, port) = running_instance("cap");
+        let timings = scaled_timings();
+        let (lock_name, _first, rx, port) = running_instance_with("cap", timings);
         let started = std::time::Instant::now();
         let mut silents: Vec<TcpStream> = (0..12)
             .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
             .collect();
         let mut focused = false;
-        while started.elapsed() < std::time::Duration::from_millis(1000) {
-            if signal_focus(&lock_name) {
+        while started.elapsed() < timings.ack {
+            if signal_focus_with(&lock_name, timings) {
                 focused = true;
                 break;
             }
@@ -802,24 +933,24 @@ mod tests {
         }
         assert!(
             focused,
-            "no focus within {:?} with 12 silent connections open",
-            started.elapsed()
+            "no focus within a line wait ({:?}) with 12 silent connections open",
+            timings.ack
         );
-        rx.recv_timeout(std::time::Duration::from_secs(1))
+        rx.recv_timeout(timings.ack)
             .expect("the window was asked to focus");
-        // Every silent connection is closed without an acknowledgement, and it happened at the
-        // first-byte deadline (150 ms), not the 500 ms line deadline.
+        // Every silent connection is closed without an acknowledgement, at the first-byte wait,
+        // not the line wait.
         for silent in &mut silents {
-            silent
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
+            silent.set_read_timeout(Some(timings.ack * 3)).unwrap();
             let mut buf = [0u8; 8];
             assert!(matches!(silent.read(&mut buf), Ok(0) | Err(_)));
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(1000),
-            "the silent connections were held for {:?}",
-            started.elapsed()
+            started.elapsed() < timings.ack,
+            "the silent connections were held for {:?} (line wait {:?}, first-byte wait {:?})",
+            started.elapsed(),
+            timings.ack,
+            timings.first_byte
         );
     }
 
@@ -871,21 +1002,33 @@ mod tests {
     fn test_issue_163_an_overlong_line_is_refused_and_the_listener_carries_on() {
         let (lock_name, _first, rx, port) = running_instance("long");
         let mut long = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        long.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
+        // #192 review: no wall-clock guesses. Read until the listener closes the connection —
+        // that is the moment it has handled the line — then check nothing was focused.
+        long.set_read_timeout(Some(GENEROUS)).unwrap();
         let mut line = vec![b'a'; 300];
         line.push(b'\n');
         long.write_all(&line).unwrap();
         let mut answer = Vec::new();
-        let _ = long.read_to_end(&mut answer);
+        // Closing with unread bytes is a reset on Windows: either way the listener is done.
+        match long.read_to_end(&mut answer) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(e) => panic!("the listener did not close the connection after the line: {e}"),
+        }
         assert!(answer.is_empty(), "no acknowledgement for a long line");
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
-                .is_err(),
+            rx.try_recv().is_err(),
             "a long line does not focus the window"
         );
-        assert!(signal_focus(&lock_name));
-        rx.recv_timeout(std::time::Duration::from_secs(1))
+        assert!(
+            wait_until(|| signal_focus(&lock_name)),
+            "a genuine launch is still acknowledged"
+        );
+        rx.recv_timeout(GENEROUS)
             .expect("a genuine launch still focuses");
     }
 
