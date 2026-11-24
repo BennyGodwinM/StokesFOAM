@@ -1,31 +1,31 @@
-active_tab
-general
-general.autosave_seconds
-general.default_unit
-general.theme
-last_project_dir
-last_project_name
-layout
-openfoam
-openfoam.added
-openfoam.added[]
-openfoam.added[].distribution
-openfoam.added[].path
-openfoam.added[].version
-openfoam.chosen
-openfoam.chosen.distribution
-openfoam.chosen.path
-openfoam.chosen.version
-unrecorded_history
-unrecorded_history[]
-unrecorded_history[].earlier_session
-unrecorded_history[].edits
-unrecorded_history[].edits[]
-unrecorded_history[].project_dir
-unrecorded_history[].project_name
-unrecorded_history[].total_edits
-window
-window.dpi
-window.maximized
-window.normal
-window.normal[]
+active_tab: integer
+general: object
+general.autosave_seconds: integer
+general.default_unit: string
+general.theme: string
+last_project_dir: string
+last_project_name: string
+layout: string
+openfoam: object
+openfoam.added: array
+openfoam.added[]: object
+openfoam.added[].distribution: string
+openfoam.added[].path: string
+openfoam.added[].version: string
+openfoam.chosen: object
+openfoam.chosen.distribution: string
+openfoam.chosen.path: string
+openfoam.chosen.version: string
+unrecorded_history: array
+unrecorded_history[]: object
+unrecorded_history[].earlier_session: bool
+unrecorded_history[].edits: array
+unrecorded_history[].edits[]: string
+unrecorded_history[].project_dir: string
+unrecorded_history[].project_name: string
+unrecorded_history[].total_edits: integer
+window: object
+window.dpi: integer
+window.maximized: bool
+window.normal: array
+window.normal[]: integer

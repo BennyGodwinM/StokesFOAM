@@ -4138,3 +4138,9 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
 
 #[cfg(test)]
 mod tests;
+
+/// The schema guard (`project_state::schema_guard_tests`) reads the populated app state from here.
+#[cfg(test)]
+pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
+    tests::populated_persisted_state_json()
+}
