@@ -7063,7 +7063,7 @@ fn real_parallel_run(
     let mut watch = SolveWatch::new();
     while app.run_monitoring.is_running() {
         app.run_monitoring.poll();
-        watch.check(&app, label);
+        watch.check(app, label);
         let stage = app.run_monitoring.stage_text();
         if stage != last_stage {
             eprintln!(
