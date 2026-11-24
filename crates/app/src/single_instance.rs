@@ -632,9 +632,6 @@ mod tests {
             .expect("the running instance got the focus signal");
     }
 
-    /// A listener that is not this app's: it accepts every connection and reads what it is
-    /// sent, but never sends the acknowledgement. Returns its port and a flag set once anything
-    /// has connected.
     /// Issue #175: how long a test waits for something that must happen. Far above any loaded
     /// machine's delay, and never what the test measures.
     const GENEROUS: std::time::Duration = std::time::Duration::from_secs(60);
@@ -651,6 +648,9 @@ mod tests {
         false
     }
 
+    /// A listener that is not this app's: it accepts every connection and reads what it is
+    /// sent, but never sends the acknowledgement. Returns its port and a flag set once anything
+    /// has connected.
     fn decoy_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -714,9 +714,25 @@ mod tests {
         });
         std::fs::copy(port_file(&other_name), port_file(&lock_name)).unwrap();
         assert!(!signal_focus(&lock_name), "not this lock's instance");
+        // Issue #175: "it was not asked to focus" says something only once the other instance has
+        // demonstrably handled the stranger's request. Send it by hand and read until the
+        // instance closes the connection: it does that when it is done with it, after the point
+        // where it would have asked the window to focus, and without an acknowledgement.
+        let other_port: u16 = std::fs::read_to_string(port_file(&other_name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut stranger = TcpStream::connect(("127.0.0.1", other_port)).unwrap();
+        stranger.write_all(&focus_request(&lock_name)).unwrap();
+        stranger.set_read_timeout(Some(GENEROUS)).unwrap();
+        let mut reply = [0u8; 16];
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
+            matches!(stranger.read(&mut reply), Ok(0)),
+            "the other instance finished with the request without answering it"
+        );
+        assert!(
+            rx.try_recv().is_err(),
             "the other instance's window was not asked to focus"
         );
         // Its own launch still focuses it. Issue #175: `signal_focus` itself answers within

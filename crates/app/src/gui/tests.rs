@@ -5169,6 +5169,12 @@ impl SolveWatch {
     fn check(&mut self, app: &StokesFoamApp, label: &str) {
         let samples = app.run_monitoring.samples().len();
         let stage = app.run_monitoring.stage_text();
+        self.check_state(samples, stage, label);
+    }
+
+    /// `check`, given what the run shows now: any change (a new iteration, a new stage) is a
+    /// sign of life and restarts the stall window.
+    fn check_state(&mut self, samples: usize, stage: Option<&'static str>, label: &str) {
         if samples != self.samples || stage != self.stage {
             self.samples = samples;
             self.stage = stage;
@@ -5195,6 +5201,20 @@ fn test_issue_175_the_solve_watch_fails_only_a_run_that_stands_still() {
     for _ in 0..3 {
         watch.check(&app, "quiet");
     }
+    // Steady progress past the stall window never trips it: each sign of life restarts the
+    // window, however long the run goes on in all (here several windows' worth).
+    let mut moving = SolveWatch::with_stall(Duration::from_millis(80));
+    let started = std::time::Instant::now();
+    let mut ticks = 0;
+    while started.elapsed() < Duration::from_millis(400) {
+        std::thread::sleep(Duration::from_millis(20));
+        ticks += 1;
+        // The run shows life: a new iteration appears (as `check` would read from a longer
+        // residual list).
+        moving.check_state(ticks, None, "moving run");
+    }
+    assert!(started.elapsed() >= Duration::from_millis(400));
+
     // Standing still past the limit fails, naming the run and the stall.
     let mut stuck = SolveWatch::with_stall(Duration::from_millis(20));
     std::thread::sleep(Duration::from_millis(60));
@@ -7161,16 +7181,24 @@ fn test_issue_79_real_parallel_solve_after_parallel_mesh_on_both_versions() {
         // yet wait for that exit either (issue #101). Until #101 is fixed, this test waits until
         // the processor folders stop changing before reading what the stopped run left.
         let mut stopped = processor_latest_times(&case_dir);
+        // Issue #175: counted in what the solver wrote, not in seconds (a loaded machine is slow,
+        // not wrong): a solver that was told to stop writes at most a few more times; one that
+        // is still writing after that many changes was never stopped.
         let mut unchanged = 0;
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let mut writes_after_stop = 0;
         while unchanged < 3 {
             assert!(
-                std::time::Instant::now() < deadline,
-                "{label}: the stopped solver kept writing"
+                writes_after_stop <= 20,
+                "{label}: the stopped solver kept writing ({writes_after_stop} more times)"
             );
             std::thread::sleep(Duration::from_secs(2));
             let now = processor_latest_times(&case_dir);
-            unchanged = if now == stopped { unchanged + 1 } else { 0 };
+            if now == stopped {
+                unchanged += 1;
+            } else {
+                unchanged = 0;
+                writes_after_stop += 1;
+            }
             stopped = now;
         }
         let stopped_at: u32 = stopped

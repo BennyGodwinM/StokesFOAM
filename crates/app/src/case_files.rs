@@ -88,12 +88,37 @@ pub fn mesh_stamp(case_dir: &Path) -> u64 {
     mesh_stamp_counting(case_dir).0
 }
 
+/// The file reads of the mesh stamp, all of them counted (issue #175). `mesh_stamp_counting` reads
+/// file content only through this, so what it reports is every byte it read — and a read of any
+/// file, however it is added, is bounded by the same test (there is also a test that the function
+/// holds no read of its own).
+#[derive(Default)]
+struct MeteredReads {
+    bytes: u64,
+}
+
+impl MeteredReads {
+    /// All of `path` (only for a file known to be small: the boundary text).
+    fn whole(&mut self, path: &Path) -> Vec<u8> {
+        let content = std::fs::read(path).unwrap_or_default();
+        self.bytes += content.len() as u64;
+        content
+    }
+
+    /// Up to `len` bytes of `path` from `offset`.
+    fn range(&mut self, path: &Path, offset: u64, len: u64) -> Vec<u8> {
+        let content = read_range(path, offset, len);
+        self.bytes += content.len() as u64;
+        content
+    }
+}
+
 /// `mesh_stamp`, and how many bytes of file content it read (sizes come from metadata and are
 /// not counted). Issue #144: a test bounds the work done, which does not depend on how busy the
 /// machine is, where a time bound does.
 fn mesh_stamp_counting(case_dir: &Path) -> (u64, u64) {
     let mut h = Fnv::new();
-    let mut bytes_read = 0u64;
+    let mut reads = MeteredReads::default();
     let dir = case_dir.join("constant").join("polyMesh");
     for name in MESH_FILES {
         let path = dir.join(name);
@@ -103,13 +128,11 @@ fn mesh_stamp_counting(case_dir: &Path) -> (u64, u64) {
                 h.field(name, &size.to_le_bytes());
                 match name {
                     "boundary" => {
-                        let text = std::fs::read(&path).unwrap_or_default();
-                        bytes_read += text.len() as u64;
+                        let text = reads.whole(&path);
                         h.field("boundary-text", &text);
                     }
                     "owner" => {
-                        let header = read_range(&path, 0, HEADER_BYTES);
-                        bytes_read += header.len() as u64;
+                        let header = reads.range(&path, 0, HEADER_BYTES);
                         h.field("owner-header", &header);
                     }
                     "points" => {
@@ -120,8 +143,7 @@ fn mesh_stamp_counting(case_dir: &Path) -> (u64, u64) {
                             ("points-middle", middle),
                             ("points-end", end),
                         ] {
-                            let sample = read_range(&path, from, POINTS_SAMPLE_BYTES);
-                            bytes_read += sample.len() as u64;
+                            let sample = reads.range(&path, from, POINTS_SAMPLE_BYTES);
                             h.field(label, &sample);
                         }
                     }
@@ -131,7 +153,7 @@ fn mesh_stamp_counting(case_dir: &Path) -> (u64, u64) {
             _ => h.field(name, b"absent"),
         }
     }
-    (h.0, bytes_read)
+    (h.0, reads.bytes)
 }
 
 /// A Case Setup file's content as the stamps compare it. The `startFrom` entry of
@@ -336,14 +358,41 @@ mod tests {
         // Issue #144: bound the work done (bytes read), not the time taken, which failed whenever
         // the machine was busy. A full read of this mesh would be 300 MB; the stamp reads a few
         // samples, so this fails if a full read comes back and holds under any load.
-        let (stamp, bytes_read) = mesh_stamp_counting(&dir);
-        assert_eq!(stamp, mesh_stamp(&dir), "the counted stamp is the stamp");
+        let (_stamp, bytes_read) = mesh_stamp_counting(&dir);
         let allowed = 3 * POINTS_SAMPLE_BYTES + HEADER_BYTES + 1024;
         assert!(
             bytes_read > 0 && bytes_read <= allowed,
             "{bytes_read} bytes read for a 300 MB mesh (1 to {allowed} expected)"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Issue #175: the byte count means something only if `mesh_stamp_counting` reads file content
+    /// nowhere but through `MeteredReads`. This fails if a read of its own (`std::fs::read`,
+    /// `File::open`, `read_range`, `read_to_string`) is added to it.
+    #[test]
+    fn test_mesh_stamp_counting_reads_only_through_the_meter() {
+        let source = include_str!("case_files.rs");
+        let start = source
+            .find("fn mesh_stamp_counting(")
+            .expect("the function is in this file");
+        let body = &source[start..];
+        let end = body.find("\n}\n").expect("the function ends");
+        let body = &body[..end];
+        for forbidden in [
+            "std::fs::read",
+            "File::open",
+            "read_range",
+            "read_to_string",
+            "fs::File",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "mesh_stamp_counting holds a read of its own ({forbidden}); route it through \
+                 MeteredReads so the byte bound sees it"
+            );
+        }
+        assert!(body.contains("reads.range(") && body.contains("reads.whole("));
     }
 
     /// Issue #57 review: a backup puts back changed files and removes ones that were absent.
