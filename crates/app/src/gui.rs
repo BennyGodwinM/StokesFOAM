@@ -2549,7 +2549,10 @@ impl StokesFoamApp {
                 if action.kill_now_clicked {
                     self.run_monitoring.kill_now();
                 }
-                if action.run_clicked {
+                if action.process_gone_clicked {
+                    self.run_monitoring.acknowledge_process_gone();
+                }
+                if action.run_clicked && !self.run_monitoring.process_unconfirmed() {
                     self.start_solver_run();
                 }
                 history_action = Some(self.run_monitoring.render_run_history(ui));

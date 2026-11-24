@@ -20,6 +20,22 @@ use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation, OpenFoamVersion};
 pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const FORCE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Issue #101 review: SIGKILLs the mesher's process tree; an error is reported with its next
+/// action (never "ended"), and the caller's grace period then takes the unconfirmed path.
+fn force_stop_logged(backend: &mut (impl Backend + ?Sized), log_text: &mut String) -> bool {
+    match backend.force_stop() {
+        Ok(()) => true,
+        Err(e) => {
+            log_text.push_str(&format!(
+                "StokesFOAM: the mesher could not be ended: {}. Run 'wsl --shutdown' in a \
+                 terminal to end it before meshing again\n",
+                e.describe()
+            ));
+            false
+        }
+    }
+}
+
 /// Issue #101: asks the running program to stop and waits until it has really ended (the
 /// bridge's wrapper `exec`s it, so `try_wait` reports the program, `mpirun` ranks included), so
 /// the caller never returns — and the next run never starts — while the mesher is still
@@ -35,7 +51,7 @@ fn stop_and_wait(
     let began = std::time::Instant::now();
     let mut killed_at = None;
     if backend.cancel().is_err() {
-        let _ = backend.force_stop();
+        force_stop_logged(backend, log_text);
         killed_at = Some(std::time::Instant::now());
     }
     loop {
@@ -49,17 +65,21 @@ fn stop_and_wait(
         match killed_at {
             // UX Baseline (anything over 10 s can be cancelled): "Kill now" on S-02.
             None if kill_now.load(Ordering::Relaxed) => {
-                let _ = backend.force_stop();
+                let sent = force_stop_logged(backend, log_text);
                 killed_at = Some(std::time::Instant::now());
-                log_text.push_str("StokesFOAM: Kill now; the mesher was ended at once\n");
+                if sent {
+                    log_text.push_str("StokesFOAM: Kill now; the mesher was ended at once\n");
+                }
             }
             None if began.elapsed() >= timeout => {
-                let _ = backend.force_stop();
+                let sent = force_stop_logged(backend, log_text);
                 killed_at = Some(std::time::Instant::now());
-                log_text.push_str(&format!(
-                    "StokesFOAM: the mesher did not stop within {} s, so it was ended\n",
-                    timeout.as_secs()
-                ));
+                if sent {
+                    log_text.push_str(&format!(
+                        "StokesFOAM: the mesher did not stop within {} s, so it was ended\n",
+                        timeout.as_secs()
+                    ));
+                }
             }
             Some(at) if at.elapsed() >= grace => {
                 log_text.push_str(

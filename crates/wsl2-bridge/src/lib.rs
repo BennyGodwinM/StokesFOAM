@@ -14,6 +14,18 @@ pub enum BackendError {
     ProcessError(String),
 }
 
+impl BackendError {
+    /// Issue #101 review: the error as one sentence for a log or a banner.
+    pub fn describe(&self) -> String {
+        match self {
+            BackendError::Unreachable { distribution } => {
+                format!("the WSL2 distribution '{distribution}' could not be reached")
+            }
+            BackendError::ProcessError(message) => message.clone(),
+        }
+    }
+}
+
 /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: a backend that only started a process gave Mesh Generation
 /// no way to show progress, detect completion, or cancel. `poll_output`/`try_wait`/`cancel` are
 /// this epic's addition — `docs/architecture.md`'s own Backend-trait section names Mesh
@@ -342,6 +354,25 @@ pub fn kill_session_argv(distribution: &str, pid: u32) -> Vec<String> {
     ]
 }
 
+/// Issue #101 review: the argv (after `wsl.exe`) that lists the processes of the Linux session
+/// of `pid`: `-d <distribution> --exec pgrep -s <pid>` — exit 1 when there are none.
+pub fn session_alive_argv(distribution: &str, pid: u32) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "pgrep".to_string(),
+        "-s".to_string(),
+        pid.to_string(),
+    ]
+}
+
+const KILL_PENDING: u8 = 0;
+const KILL_CONFIRMED: u8 = 1;
+const KILL_UNCONFIRMED: u8 = 2;
+/// How long `force_stop`'s checker looks for the killed session to be empty.
+const KILL_CONFIRM_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Runs `wsl.exe argv` without waiting: the child is reaped on a background thread, so the
 /// caller (the UI thread) never blocks on it. Returns the error text if it could not start.
 fn spawn_detached_wsl(argv: Vec<String>) -> Result<(), String> {
@@ -404,6 +435,10 @@ pub struct Wsl2Bridge {
     /// Issue #101: `cancel` was called before the wrapper reported the Linux id; the SIGTERM is
     /// sent as soon as the id arrives (checked on every `poll_output`/`try_wait`).
     term_pending: bool,
+    /// Issue #101 review: set by `force_stop` — the Linux session was sent SIGKILL and a checker
+    /// thread is confirming (with `pgrep -s`) that nothing of it is left. `try_wait` reports the
+    /// process as ended only once it says so.
+    kill_check: Option<Arc<std::sync::atomic::AtomicU8>>,
 }
 
 impl Wsl2Bridge {
@@ -418,6 +453,7 @@ impl Wsl2Bridge {
             distribution: installation.distribution.clone(),
             linux_pid: Arc::new(Mutex::new(None)),
             term_pending: false,
+            kill_check: None,
         }
     }
 
@@ -491,6 +527,7 @@ impl Backend for Wsl2Bridge {
         // report its id as this one's.
         self.linux_pid = Arc::new(Mutex::new(None));
         self.term_pending = false;
+        self.kill_check = None;
 
         // Reading stdout/stderr on their own threads into a shared buffer is what lets
         // `poll_output` be non-blocking — without it, the UI thread would stall waiting on the
@@ -535,6 +572,17 @@ impl Backend for Wsl2Bridge {
 
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {
         self.send_pending_term();
+        if let Some(check) = &self.kill_check {
+            if check.load(std::sync::atomic::Ordering::SeqCst) != KILL_CONFIRMED {
+                // Not yet known to be gone (or could not be confirmed): `wsl.exe` ending is
+                // not proof — an `mpirun` rank may outlive it.
+                return None;
+            }
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         let child = self.child.as_mut()?;
         match child.try_wait() {
             // TOR-04-g5MAzhl: `wsl.exe` itself failing (not the program it ran) means the
@@ -579,27 +627,56 @@ impl Backend for Wsl2Bridge {
     }
 
     /// Issue #101: SIGKILL to the program's whole Linux session (`kill_session_argv`, which
-    /// reaches every `mpirun` rank), then `wsl.exe` itself is killed, so `try_wait` reports the
-    /// run as ended.
+    /// reaches every `mpirun` rank). `wsl.exe` is NOT killed here: a checker thread polls
+    /// `pgrep -s` until the session is empty, and only then does `try_wait` report the process
+    /// as ended (review of PR #169: reporting an exit before the kill had run let the caller
+    /// delete and resume while ranks still wrote). If that cannot be confirmed within
+    /// `KILL_CONFIRM_LIMIT`, `try_wait` keeps answering "still running" and the caller takes
+    /// its own unconfirmed path. `Err` when the kill could not be sent at all.
     fn force_stop(&mut self) -> Result<(), BackendError> {
+        use std::sync::atomic::{AtomicU8, Ordering};
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
         self.term_pending = false;
         let pid = *self.linux_pid.lock().unwrap();
-        let signal_result = match pid {
-            Some(pid) => spawn_detached_wsl(kill_session_argv(&self.distribution, pid)),
-            None => Ok(()),
+        let Some(pid) = pid else {
+            // The wrapper never reported a program: nothing but `wsl.exe` itself is running.
+            child
+                .kill()
+                .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+            self.kill_check = Some(Arc::new(AtomicU8::new(KILL_CONFIRMED)));
+            return Ok(());
         };
-        let wsl_result = child
-            .kill()
-            .map_err(|e| BackendError::ProcessError(e.to_string()));
-        match signal_result {
-            Err(e) => Err(BackendError::ProcessError(format!(
+        spawn_detached_wsl(kill_session_argv(&self.distribution, pid)).map_err(|e| {
+            BackendError::ProcessError(format!(
                 "could not end the solver inside the WSL2 distribution: {e}"
-            ))),
-            Ok(()) => wsl_result,
-        }
+            ))
+        })?;
+        let state = Arc::new(AtomicU8::new(KILL_PENDING));
+        self.kill_check = Some(Arc::clone(&state));
+        let argv = session_alive_argv(&self.distribution, pid);
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            while began.elapsed() < KILL_CONFIRM_LIMIT {
+                let mut command = Command::new("wsl.exe");
+                for a in &argv {
+                    command.arg(a);
+                }
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+                // pgrep exits 1 when nothing matches and 0 while something does; anything else
+                // (or a failure to run it) proves nothing.
+                if let Ok(status) = command.status() {
+                    if status.code() == Some(1) {
+                        state.store(KILL_CONFIRMED, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            state.store(KILL_UNCONFIRMED, Ordering::SeqCst);
+        });
+        Ok(())
     }
 }
 

@@ -28,6 +28,9 @@ pub struct LoadedCase {
     /// TOR-05-vVxfHwY: the Force Breakdown, read here once per load (and again on Retry /
     /// Reload Results), never per frame.
     pub forces: crate::forces_reader::ForceBreakdownState,
+    /// Issue #134 review: the reconstruct marker names this time but there is no processor copy
+    /// to check it against, so it may be incomplete — shown as a warning on S-05.
+    pub unchecked_time: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +211,7 @@ pub fn load_case(case_dir: &Path, cancel: &AtomicBool) -> Result<LoadedCase, Cas
         nu,
         derived,
         forces,
+        unchecked_time: crate::reconstruct_marker::unchecked_marked_time(case_dir),
         solver: read_solver_application(case_dir),
         poly_mesh,
         fields,

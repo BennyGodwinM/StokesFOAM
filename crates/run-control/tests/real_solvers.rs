@@ -864,6 +864,53 @@ fn test_issue_101_real_stop_waits_for_the_solver_to_end_on_both_versions() {
             "{label}: still running after the kill: {left}"
         );
 
+        // Issue #101 review (BAS-08): "Kill now" during a parallel run. The run reports Stopped
+        // only once the whole Linux session is confirmed gone — no process left, and nothing in
+        // the case (time directories of every processor folder, the root) written or removed
+        // after that. A SIGTERM that ends the run before Kill now lands is retried (up to 3 runs).
+        let mut note_seen = false;
+        for attempt in 1..=3 {
+            let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
+            let control =
+                run_control::sweep::set_top_level_entry(&control, "endTime", "100000").unwrap();
+            std::fs::write(case.join("system/controlDict"), control).unwrap();
+            let mut hard = start();
+            poll_until_samples(&mut hard, label, 5);
+            assert_eq!(hard.cancel(), Ok(()), "{label}");
+            hard.kill_now();
+            let asked = Instant::now();
+            poll_until_done(&mut hard, label, Duration::from_secs(120));
+            let kill_now_secs = asked.elapsed().as_secs_f64();
+            assert_eq!(hard.status, RunStatus::Stopped, "{label}");
+            assert!(!hard.process_unconfirmed, "{label}: kill not confirmed");
+            let left = solver_processes_left(&installation, &case_arg);
+            assert!(
+                left.is_empty(),
+                "{label}: still running after Kill now: {left}"
+            );
+            let at_report = list_tree(&case);
+            std::thread::sleep(Duration::from_secs(15));
+            assert_eq!(
+                list_tree(&case),
+                at_report,
+                "{label}: the case changed after Kill now was reported (attempt {attempt})"
+            );
+            let note = hard.stop_note.clone().unwrap_or_default();
+            if note.contains("Kill now") {
+                note_seen = true;
+                report.push_str(&format!(
+                    "{label}: Kill now during a parallel run -> Stopped in {kill_now_secs:.1} s, \
+                     no process left, the case unchanged in the 15 s after ({} files)\n",
+                    at_report.len()
+                ));
+                break;
+            }
+        }
+        assert!(
+            note_seen,
+            "{label}: Kill now never landed before the SIGTERM stop"
+        );
+
         let line = format!(
             "{label}: Stop -> Stopped in {stop_secs:.1} s, no process left, nothing written in \
              the 15 s after; a Stop during the resume reconstruct left no half-written time; an \

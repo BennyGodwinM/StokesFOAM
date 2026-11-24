@@ -48,6 +48,8 @@ pub struct StubBackend {
     /// Issue #101 review: even `force_stop` does not end it (a process that cannot be confirmed
     /// gone); implies `ignores_cancel`.
     survives_force_stop: bool,
+    /// Issue #101 review: `force_stop` fails (the kill could not be sent) and does nothing.
+    force_stop_fails: bool,
     polls_since_cancel: usize,
     force_stopped: bool,
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: every `(program, args)` this backend has been started
@@ -132,6 +134,7 @@ impl StubBackend {
             keep_running_programs: Vec::new(),
             ignores_cancel: false,
             survives_force_stop: false,
+            force_stop_fails: false,
             polls_since_cancel: 0,
             force_stopped: false,
             programs_started: Vec::new(),
@@ -167,6 +170,14 @@ impl StubBackend {
     pub fn with_survives_force_stop(mut self) -> Self {
         self.ignores_cancel = true;
         self.survives_force_stop = true;
+        self
+    }
+
+    /// Issue #101 review: the process ignores `cancel` and `force_stop` fails with an error (the
+    /// kill could not be sent), so it is never confirmed gone.
+    pub fn with_force_stop_error(mut self) -> Self {
+        self.ignores_cancel = true;
+        self.force_stop_fails = true;
         self
     }
 
@@ -561,6 +572,11 @@ impl Backend for StubBackend {
     }
 
     fn force_stop(&mut self) -> Result<(), BackendError> {
+        if self.force_stop_fails {
+            return Err(BackendError::ProcessError(
+                "the kill could not be sent".to_string(),
+            ));
+        }
         if self.survives_force_stop {
             return Ok(());
         }

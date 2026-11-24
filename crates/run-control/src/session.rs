@@ -226,6 +226,12 @@ pub struct RunSession {
     pub stop_note: Option<String>,
     /// Issue #101 review: the worker thread removing a stopped reconstruct's half-written time.
     cleanup: Option<std::sync::mpsc::Receiver<std::io::Result<Option<ReconstructCleanup>>>>,
+    /// The worker thread behind `cleanup`; joined when the session is dropped so a half-finished
+    /// deletion can never race a new session on the same case.
+    cleanup_thread: Option<std::thread::JoinHandle<()>>,
+    /// Issue #101 review: the stopped process could not be confirmed gone — Resume and Run stay
+    /// off until the user has ended it (`wsl --shutdown`) and says so.
+    pub process_unconfirmed: bool,
     /// Epic 5VCJdAl review (no silent fallback): set once the solver's `Time = …` lines turn
     /// out unreadable — no residual samples can be recorded and convergence cannot be detected.
     pub residual_notice: Option<String>,
@@ -757,6 +763,17 @@ pub fn recovery_reconstruct_args(case_dir_arg: String, time: &str) -> Vec<String
     ]
 }
 
+impl Drop for RunSession {
+    /// Issue #101 review: a half-finished deletion of a stopped reconstruct's time must never
+    /// outlive the session and race a new session on the same case, so the worker is joined
+    /// (it only walks and removes one time folder).
+    fn drop(&mut self) {
+        if let Some(handle) = self.cleanup_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl RunSession {
     /// TOR-04-g5MAzhl: a backend whose `start` fails (e.g. `BackendError::Unreachable`) never
     /// produces a `RunSession` — the caller surfaces the error directly, the same shape REIorbV
@@ -895,6 +912,8 @@ impl RunSession {
             force_stop_grace: FORCE_STOP_GRACE,
             stop_note: None,
             cleanup: None,
+            cleanup_thread: None,
+            process_unconfirmed: false,
             final_write_note: None,
             residual_notice: None,
             original_stop_at: None,
@@ -1387,10 +1406,48 @@ impl RunSession {
             )
     }
 
-    /// Issue #101 review: "Kill now" — ends the stopping process and everything it started at
-    /// once (`Backend::force_stop`) instead of waiting out `stop_timeout`; the run then goes
-    /// through the normal wait for the process to be gone. `stop_note` says so. Does nothing
-    /// unless `can_kill_now`.
+    /// Issue #101 review: the user has ended the unconfirmed process themselves (`wsl
+    /// --shutdown`): Resume and Run are allowed again.
+    pub fn acknowledge_process_gone(&mut self) {
+        self.process_unconfirmed = false;
+    }
+
+    /// Issue #101 review: SIGKILLs the process tree. `false` (and a log line naming the next
+    /// action) when the kill could not even be sent — the caller must then not claim it ended;
+    /// the run waits out the grace period and takes the unconfirmed path.
+    fn force_stop_logged(&mut self) -> bool {
+        match self.backend.force_stop() {
+            Ok(()) => true,
+            Err(e) => {
+                self.log_text.push_str(&format!(
+                    "StokesFOAM: the solver could not be ended: {}. Run 'wsl --shutdown' in a \
+                     terminal to end it, then run the case again\n",
+                    e.describe()
+                ));
+                false
+            }
+        }
+    }
+
+    /// Issue #101 review: what a kill means for the case, by what was running.
+    fn kill_note(&self, lead: &str) -> String {
+        if self.case_dir.join(RECONSTRUCT_MARKER).exists() {
+            format!(
+                "{lead} while it was reconstructing the final time; the half-written time is \
+                 removed and rebuilt from the processor folders. Click Resume to continue."
+            )
+        } else {
+            format!(
+                "{lead} before it finished its time step; the last complete time directory is \
+                 intact. Click Resume to continue from it."
+            )
+        }
+    }
+
+    /// Issue #101 review (BAS-08): "Kill now" — ends the stopping process and everything it
+    /// started at once (`Backend::force_stop`) instead of waiting out `stop_timeout`; the run
+    /// then waits until the process tree is confirmed gone. Does nothing unless `can_kill_now`,
+    /// or when the process has already ended.
     pub fn kill_now(&mut self) {
         let Stage::Stopping {
             since,
@@ -1403,14 +1460,15 @@ impl RunSession {
         if self.status != RunStatus::Running {
             return;
         }
-        let _ = self.backend.force_stop();
-        self.stop_note = Some(
-            "The solver was ended with Kill now before it finished its time step; it resumes \
-             from its last complete time directory."
-                .to_string(),
-        );
-        self.log_text
-            .push_str("StokesFOAM: Kill now; ending the solver and everything it started\n");
+        if self.backend.try_wait().is_some() {
+            // Already ended: no signal to a possibly reused id, no false "killed" note.
+            return;
+        }
+        if self.force_stop_logged() {
+            self.stop_note = Some(self.kill_note("The solver was ended with Kill now"));
+            self.log_text
+                .push_str("StokesFOAM: Kill now; ending the solver and everything it started\n");
+        }
         self.stage = Stage::Stopping {
             since,
             forced_at: Some(std::time::Instant::now()),
@@ -1424,7 +1482,7 @@ impl RunSession {
         let now = std::time::Instant::now();
         let result = self.backend.cancel();
         let forced_at = if result.is_err() {
-            let _ = self.backend.force_stop();
+            self.force_stop_logged();
             Some(now)
         } else {
             None
@@ -1453,12 +1511,13 @@ impl RunSession {
         if self.backend.try_wait().is_none() {
             match forced_at {
                 None if since.elapsed() >= self.stop_timeout => {
-                    let _ = self.backend.force_stop();
-                    self.stop_note = Some(format!(
-                        "The solver did not stop within {} s, so it was ended without finishing \
-                         its time step; it resumes from its last complete time directory.",
-                        self.stop_timeout.as_secs()
-                    ));
+                    if self.force_stop_logged() {
+                        let lead = format!(
+                            "The solver did not stop within {} s, so it was ended",
+                            self.stop_timeout.as_secs()
+                        );
+                        self.stop_note = Some(self.kill_note(&lead));
+                    }
                     self.stage = Stage::Stopping {
                         since,
                         forced_at: Some(std::time::Instant::now()),
@@ -1468,10 +1527,12 @@ impl RunSession {
                 }
                 Some(at) if at.elapsed() >= self.force_stop_grace => {
                     confirmed = false;
+                    self.process_unconfirmed = true;
                     self.stop_note = Some(
-                        "The solver could not be confirmed stopped and may still be running. \
-                         Run 'wsl --shutdown' in a terminal to end it before running this case \
-                         again."
+                        "The solver could not be confirmed stopped and may still be running, so \
+                         Resume is off: starting again now could overwrite what it is still \
+                         writing. Run 'wsl --shutdown' in a terminal to end it, then click \
+                         'Solver is gone' to allow Resume."
                             .to_string(),
                     );
                 }
@@ -1496,9 +1557,10 @@ impl RunSession {
         // case never stalls the UI.
         let (tx, rx) = std::sync::mpsc::channel();
         let case_dir = self.case_dir.clone();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let _ = tx.send(discard_incomplete_reconstruct(&case_dir));
         });
+        self.cleanup_thread = Some(handle);
         self.cleanup = Some(rx);
         self.stage = Stage::Cleaning { then };
         RunEvent::Progress
@@ -1514,6 +1576,9 @@ impl RunSession {
         match rx.try_recv() {
             Ok(result) => {
                 self.cleanup = None;
+                if let Some(h) = self.cleanup_thread.take() {
+                    let _ = h.join();
+                }
                 let line = cleanup_log_line(result, "");
                 self.log_text.push_str(&line);
                 self.finish_stop(then)
@@ -1521,6 +1586,9 @@ impl RunSession {
             Err(TryRecvError::Empty) => RunEvent::NoChange,
             Err(TryRecvError::Disconnected) => {
                 self.cleanup = None;
+                if let Some(h) = self.cleanup_thread.take() {
+                    let _ = h.join();
+                }
                 self.log_text.push_str(
                     "StokesFOAM: the half-written reconstructed time could not be checked; the \
                      next run removes it\n",
@@ -1561,7 +1629,8 @@ impl RunSession {
             Stage::RecoveringResults => Some("Reconstructing the stopped run's last time"),
             Stage::Decomposing => Some("Decomposing the case"),
             Stage::Reconstructing => Some("Reconstructing the final time"),
-            Stage::Stopping { .. } | Stage::Cleaning { .. } => Some("Stopping the solver"),
+            Stage::Stopping { .. } => Some("Stopping the solver"),
+            Stage::Cleaning { .. } => Some("Removing the stopped reconstruct's incomplete time"),
             Stage::Solving | Stage::FinalWrite { .. } => None,
         }
     }
@@ -1871,6 +1940,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #101 review: Kill now does nothing once the process has already ended (no signal to
+    /// a possibly reused id, no false "ended with Kill now" note).
+    #[test]
+    fn test_issue_101_kill_now_after_the_process_ended_does_nothing() {
+        let dir = unique_dir("kill-now-ended");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let backend = StubBackend::new().with_keeps_running();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 1).unwrap();
+        assert_eq!(session.cancel(), Ok(()));
+        assert!(session.can_kill_now());
+        session.kill_now();
+        assert!(session.can_kill_now(), "nothing was killed");
+        assert!(session.stop_note.is_none());
+        assert!(!session.log_text().contains("Kill now"));
+        assert_eq!(session.poll(), RunEvent::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: a kill that could not be sent is reported with its next action and is
+    /// never claimed as "ended": after the grace period the run is Stopped with
+    /// `process_unconfirmed`, which keeps Resume off until the user says the solver is gone.
+    #[test]
+    fn test_issue_101_a_failed_kill_is_reported_and_leaves_the_process_unconfirmed() {
+        let dir = unique_dir("kill-fails");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_force_stop_error();
+        let mut session = RunSession::start(&v11(), &dir, Box::new(backend), 1).unwrap();
+        session.force_stop_grace = std::time::Duration::from_millis(30);
+        assert_eq!(session.cancel(), Ok(()));
+        session.kill_now();
+        assert!(session.log_text().contains("could not be ended"));
+        assert!(session.log_text().contains("wsl --shutdown"));
+        assert!(!session.log_text().contains("Kill now; ending"));
+        assert!(session.stop_note.is_none(), "never claimed as ended");
+        let mut polls = 0;
+        while session.status == RunStatus::Running {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            polls += 1;
+            assert!(polls < 2000);
+        }
+        assert!(session.process_unconfirmed);
+        assert!(session.stop_note.clone().unwrap().contains("Resume is off"));
+        session.acknowledge_process_gone();
+        assert!(!session.process_unconfirmed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: what a kill means is said per stage — during the reconstruct it is the
+    /// half-written time that is rebuilt, not "the last complete time directory".
+    #[test]
+    fn test_issue_101_the_kill_note_names_the_stage() {
+        let (dir, backend) = reconstruct_case("issue-101-kill-note");
+        let backend = backend.with_delay_polls(3).with_ignores_cancel();
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        poll_to_reconstruct(&mut session);
+        session.cancel().unwrap();
+        session.kill_now();
+        let note = session.stop_note.clone().unwrap();
+        assert!(note.contains("reconstructing the final time"), "{note}");
+        assert!(note.contains("Resume"), "{note}");
+        assert!(!note.contains("before it finished its time step"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: dropping the session while the cleanup is still running waits for it,
+    /// so no detached deleter can race a new session on the same case.
+    #[test]
+    fn test_issue_101_dropping_a_cleaning_session_finishes_the_cleanup_first() {
+        let (dir, backend) = reconstruct_case("issue-101-drop-cleaning");
+        let backend = backend.with_delay_polls(3).with_exit_after_cancel_polls(1);
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
+        poll_to_reconstruct(&mut session);
+        session.cancel().unwrap();
+        let mut polls = 0;
+        while !matches!(session.stage, Stage::Cleaning { .. }) {
+            session.poll();
+            polls += 1;
+            assert!(polls < 2000, "never cleaning");
+        }
+        drop(session);
+        assert!(
+            !dir.join("1000").exists(),
+            "the cleanup finished before the drop returned"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Issue #101 review: a stopped reconstruct's half-written time is removed on a worker
     /// thread — the run stays stopping (nothing else may run) until it reports, and the case is
     /// not touched on the polling thread.
@@ -1890,7 +2051,10 @@ mod tests {
             {
                 saw_cleaning = true;
                 assert!(session.is_stopping(), "still stopping while cleaning");
-                assert_eq!(session.stage_text(), Some("Stopping the solver"));
+                assert_eq!(
+                    session.stage_text(),
+                    Some("Removing the stopped reconstruct's incomplete time")
+                );
             }
             polls += 1;
             assert!(polls < 2000);

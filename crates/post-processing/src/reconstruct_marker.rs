@@ -116,6 +116,15 @@ pub fn time_folder_is_complete(case_dir: &Path, time: &str) -> bool {
     check_time_folder(case_dir, time) == TimeCheck::Complete
 }
 
+/// Issue #134 review: the first time the marker names that has a root copy but no
+/// `processor0/<time>` to check it against — Post-Processing shows it, with a warning that it may
+/// be incomplete.
+pub fn unchecked_marked_time(case_dir: &Path) -> Option<String> {
+    marked_times(case_dir)
+        .into_iter()
+        .find(|time| check_time_folder(case_dir, time) == TimeCheck::NoProcessorCopy)
+}
+
 /// The first time the marker names whose root copy is incomplete — what Post-Processing must
 /// not show as a result. `None` when there is no marker, or every marked time is whole (a stale
 /// marker, e.g. after a crash and a by-hand `reconstructPar`) or has no processor copy to judge
@@ -173,6 +182,11 @@ mod tests {
         write(&d.join("60/U"), WHOLE);
         assert_eq!(check_time_folder(&d, "60"), TimeCheck::NoProcessorCopy);
         assert!(!time_folder_is_complete(&d, "60"));
+        assert_eq!(
+            unchecked_marked_time(&d).as_deref(),
+            Some("60"),
+            "S-05 warns"
+        );
         assert_eq!(incomplete_marked_time(&d).as_deref(), Some("70"));
         write(&d.join("70/U"), WHOLE);
         assert_eq!(incomplete_marked_time(&d), None);

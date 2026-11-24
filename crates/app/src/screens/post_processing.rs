@@ -212,6 +212,8 @@ pub struct PostProcessing {
     pub time_name: String,
     /// The `application` entry of `system/controlDict`, or the problem reading it.
     pub solver: Result<String, String>,
+    /// Issue #134 review: a time the reconstruct marker names that could not be checked.
+    pub unchecked_time: Option<String>,
     /// The run this screen was opened for.
     pub run: RunSignal,
     /// The (case, run signal) the Empty/open decision was last made for — re-decided only
@@ -271,6 +273,7 @@ impl Default for PostProcessing {
             poly_mesh: None,
             fields: None,
             time_name: String::new(),
+            unchecked_time: None,
             solver: Err("no case is open".to_string()),
             run: RunSignal::NoRecord,
             decided_for: None,
@@ -448,6 +451,7 @@ impl PostProcessing {
         self.fields = None;
         self.time_name.clear();
         self.solver = Err("no case is open".to_string());
+        self.unchecked_time = None;
         self.nu = None;
         self.derived = None;
         self.forces = None;
@@ -609,6 +613,7 @@ impl PostProcessing {
                 self.time_name = loaded.time_name;
                 self.nu = loaded.nu;
                 self.solver = loaded.solver;
+                self.unchecked_time = loaded.unchecked_time;
                 self.derived = Some(loaded.derived);
                 self.forces = Some(loaded.forces);
                 if !self.field_names().contains(&self.color_field) {
@@ -1284,6 +1289,14 @@ impl PostProcessing {
             }
         });
         ui.label(self.run_line());
+        if let Some(time) = &self.unchecked_time {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Time {time} may be incomplete: a stopped reconstruct was writing it and its \n                     processor folders are gone, so it could not be checked. Re-run, or \n                     reconstruct it by hand, before trusting these results."
+                ),
+            );
+        }
         if let Some(status) = &self.report_status {
             ui.label(status);
         }
