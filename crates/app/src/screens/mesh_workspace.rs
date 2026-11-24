@@ -1695,14 +1695,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// Waits for the stub run to finish. Issue #144: a fixed 5 s wait failed when many suites ran
+    /// at once, though the run was only slow. The run signals completion through `poll_mesh`, so
+    /// this waits for that and gives up only after a bound no loaded machine reaches; a run that
+    /// never ends still fails, naming how long it waited.
     fn wait_for_run(workspace: &mut MeshWorkspace) {
-        for _ in 0..1000 {
-            if workspace.poll_mesh() {
-                return;
-            }
+        let started = std::time::Instant::now();
+        while !workspace.poll_mesh() {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "mesh run did not finish within {:?}",
+                started.elapsed()
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("mesh run did not finish");
     }
 
     /// The checkMesh files a run of the 6-cell fixture mesh writes when it fails exactly the
