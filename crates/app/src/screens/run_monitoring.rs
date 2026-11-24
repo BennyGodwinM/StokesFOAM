@@ -721,14 +721,20 @@ impl RunMonitoring {
         match self.run_status() {
             Some(RunStatus::Running) => {
                 // Issue #101: Stop is not offered again while the solver is already stopping.
-                if add_enabled_skippable(ui, !self.is_stopping(), egui::Button::new(STOP_BUTTON))
-                    .clicked()
-                {
+                let stop =
+                    add_enabled_skippable(ui, !self.is_stopping(), egui::Button::new(STOP_BUTTON));
+                if stop.clicked() {
                     action.stop_clicked = true;
                 }
                 // Issue #101 review: a stop can take up to 40 s; it can be cut short.
-                if self.can_kill_now() && ui.button(KILL_NOW_BUTTON).clicked() {
-                    action.kill_now_clicked = true;
+                if self.can_kill_now() {
+                    let kill_now = ui.button(KILL_NOW_BUTTON);
+                    // #169 review (#177 rule): Stop disables itself once pressed; a keyboard
+                    // user's focus moves on to Kill now instead of being lost.
+                    crate::widgets::skippable::hand_focus_to(&stop, &kill_now);
+                    if kill_now.clicked() {
+                        action.kill_now_clicked = true;
+                    }
                 }
             }
             Some(RunStatus::Stopped) => {
@@ -1230,6 +1236,85 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let reloaded = RunHistory::load(&history_path).unwrap();
         assert_eq!(reloaded.records.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #169 review (WCAG 2.4.3, the #177 rule): Stop pressed from the keyboard disables itself;
+    /// focus moves on to "Kill now" instead of being dropped (which would send the next Tab back
+    /// to the menu bar).
+    #[test]
+    fn test_issue_101_stop_pressed_by_keyboard_hands_focus_to_kill_now() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("stop-focus");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_delay_polls(1_000_000)
+            .with_ignores_cancel();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        let ctx = egui::Context::default();
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |screen: &mut RunMonitoring, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = Some(screen.render_populated_state(ui));
+                });
+            });
+            (output, action.unwrap())
+        };
+        let gained = |output: &egui::FullOutput, label: &str| {
+            output.platform_output.events.iter().any(|e| {
+                matches!(e, egui::output::OutputEvent::FocusGained(info)
+                    if info.label.as_deref() == Some(label))
+            })
+        };
+        frame(&mut screen, vec![]);
+        // Tab until Stop has focus.
+        let mut stop_id = None;
+        let mut on_stop = false;
+        for _ in 0..40 {
+            let (output, _) = frame(&mut screen, vec![key(egui::Key::Tab)]);
+            if gained(&output, STOP_BUTTON) {
+                stop_id = ctx.memory(|m| m.focused());
+                on_stop = true;
+                break;
+            }
+        }
+        assert!(on_stop, "Stop is reachable by Tab");
+        let (_, action) = frame(&mut screen, vec![key(egui::Key::Enter)]);
+        assert!(action.stop_clicked, "Enter pressed Stop");
+        screen.stop();
+        for _ in 0..3 {
+            frame(&mut screen, vec![]);
+        }
+        let now = ctx.memory(|m| m.focused());
+        assert!(
+            now.is_some(),
+            "focus is not dropped when Stop disables itself"
+        );
+        assert_ne!(now, stop_id, "focus moved off the disabled Stop");
+        // The focused control is Kill now: Enter on it asks to kill.
+        let (_, action) = frame(&mut screen, vec![key(egui::Key::Enter)]);
+        assert!(action.kill_now_clicked, "focus landed on Kill now");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
