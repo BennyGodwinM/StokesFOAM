@@ -123,6 +123,191 @@ impl ChangeEntry {
     }
 }
 
+/// The kind of the entry `note_unsaved_edits` appends (issue #149). Like the meta kinds it
+/// records something about the log itself: never replayed, never suppressible.
+pub const RECOVERY_NOTE_KIND: &str = "recovery_note";
+
+/// Issue #149 (#128 review): a history entry is written *before* the project file that holds its
+/// edit is saved, so a crash between the two leaves the log one edit ahead of the project it
+/// belongs to. When a project is opened or recovered, `saved_at_unix_ns` is when the project it
+/// got was saved: every entry of `kind` recorded in a later second than that — and after the last
+/// recovery note, so one crash is noted once — was never saved, and one `RECOVERY_NOTE_KIND`
+/// entry saying so, with what each edit was, is appended. Earlier entries are left as they are
+/// (suppressions refer to entries by their position, so none is ever removed). Entries made in
+/// the very second of the save are taken as saved. Returns how many unsaved entries were noted.
+pub fn note_unsaved_edits(
+    project_dir: &Path,
+    project_name: &str,
+    saved_at_unix_ns: u64,
+    kind: &str,
+) -> io::Result<usize> {
+    let log = ChangeLog::load(project_dir, project_name)?;
+    let saved_second = rfc3339_from_system_time(
+        std::time::UNIX_EPOCH + std::time::Duration::from_nanos(saved_at_unix_ns),
+    );
+    let since_last_note = log
+        .entries()
+        .iter()
+        .rposition(|e| e.kind == RECOVERY_NOTE_KIND)
+        .map_or(0, |at| at + 1);
+    let unsaved: Vec<&ChangeEntry> = log.entries()[since_last_note..]
+        .iter()
+        .filter(|e| e.kind == kind && e.timestamp.as_str() > saved_second.as_str())
+        .collect();
+    if unsaved.is_empty() {
+        return Ok(0);
+    }
+    const LISTED: usize = 5;
+    let mut listed: Vec<String> = unsaved
+        .iter()
+        .take(LISTED)
+        .map(|e| e.description.clone())
+        .collect();
+    if unsaved.len() > LISTED {
+        listed.push(format!("and {} more", unsaved.len() - LISTED));
+    }
+    let note = ChangeEntry {
+        timestamp: now_rfc3339(),
+        kind: RECOVERY_NOTE_KIND.to_string(),
+        description: format!(
+            "{} recorded after the project was last saved ({saved_second}) {} not in the project \
+             as it was opened, because it stopped before saving {}: {}",
+            count_text(unsaved.len(), "edit", "edits"),
+            if unsaved.len() == 1 { "is" } else { "are" },
+            if unsaved.len() == 1 { "it" } else { "them" },
+            listed.join("; ")
+        ),
+        ..ChangeEntry::default()
+    };
+    append_entries(project_dir, project_name, &[note])?;
+    Ok(unsaved.len())
+}
+
+/// Issue #149 (review): the file that says a project was saved *ahead of* its change history —
+/// the history could not be written (a read-only or full folder), and the edits were saved in the
+/// project anyway rather than lost. It holds the entries the history is missing, so the next open
+/// writes them and says so. Named by the project, in its folder.
+pub fn behind_marker_path(project_dir: &Path, project_name: &str) -> std::path::PathBuf {
+    project_dir.join(format!("{project_name}.history-behind.json"))
+}
+
+/// Adds `entries` to the marker naming what the history is missing, without dropping what an
+/// earlier marker already named (a session that could not apply it, then ended with the history
+/// still unwritable, must not lose its edits): the marker written holds the earlier entries and
+/// then the new ones, each once. A marker that cannot be read is kept aside under the same name
+/// with `.unreadable` added (`.unreadable.2`, `.unreadable.3`, … when one is already there: an
+/// earlier aside is never replaced), never overwritten; the path it was set aside under is
+/// returned so the user can be told. Written through a temporary file and renamed, so a crash
+/// leaves the old marker or the new one.
+pub fn write_behind_marker(
+    project_dir: &Path,
+    project_name: &str,
+    entries: &[ChangeEntry],
+) -> io::Result<Option<std::path::PathBuf>> {
+    let mut set_aside = None;
+    let path = behind_marker_path(project_dir, project_name);
+    let mut all = match read_behind_marker(project_dir, project_name) {
+        Ok(earlier) => earlier.unwrap_or_default(),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            let named = |n: u32| {
+                let mut aside = path.clone().into_os_string();
+                aside.push(if n == 1 {
+                    ".unreadable".to_string()
+                } else {
+                    format!(".unreadable.{n}")
+                });
+                std::path::PathBuf::from(aside)
+            };
+            let aside = (1..)
+                .map(named)
+                .find(|candidate| !candidate.exists())
+                .expect("an unused name");
+            std::fs::rename(&path, &aside)?;
+            set_aside = Some(aside);
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        if !all.contains(entry) {
+            all.push(entry.clone());
+        }
+    }
+    let json = serde_json::to_vec_pretty(&all)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut temp = path.clone().into_os_string();
+    temp.push(".tmp");
+    let temp = std::path::PathBuf::from(temp);
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(&json)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, &path)?;
+    Ok(set_aside)
+}
+
+/// The entries the marker says the history is missing; `None` when there is no marker.
+pub fn read_behind_marker(
+    project_dir: &Path,
+    project_name: &str,
+) -> io::Result<Option<Vec<ChangeEntry>>> {
+    match std::fs::read(behind_marker_path(project_dir, project_name)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes the marker (the history has caught up). Not an error when there is none.
+pub fn clear_behind_marker(project_dir: &Path, project_name: &str) -> io::Result<()> {
+    match std::fs::remove_file(behind_marker_path(project_dir, project_name)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Issue #149 (review): catches the history up with what a marker names. Appends the marker's
+/// entries to the log, then one recovery note saying they were saved in the project while the
+/// history could not be written, and removes the marker. Returns the descriptions of the entries
+/// written (empty when there was no marker). On any failure the marker stays, so the next open
+/// tries again; entries already in the log (a previous try that failed after appending) are not
+/// written twice.
+pub fn reconcile_behind_marker(project_dir: &Path, project_name: &str) -> io::Result<Vec<String>> {
+    let Some(missing) = read_behind_marker(project_dir, project_name)? else {
+        return Ok(Vec::new());
+    };
+    let log = ChangeLog::load(project_dir, project_name)?;
+    let already: Vec<&ChangeEntry> = log.entries().iter().collect();
+    let to_write: Vec<ChangeEntry> = missing
+        .iter()
+        .filter(|entry| !already.contains(entry))
+        .cloned()
+        .collect();
+    let mut with_note = to_write.clone();
+    if !to_write.is_empty() {
+        with_note.push(ChangeEntry {
+            timestamp: now_rfc3339(),
+            kind: RECOVERY_NOTE_KIND.to_string(),
+            description: format!(
+                "{} above {} saved in the project while the change history could not be \
+                 written; they are added here when the project was opened again",
+                count_text(to_write.len(), "edit", "edits"),
+                if to_write.len() == 1 { "was" } else { "were" },
+            ),
+            ..ChangeEntry::default()
+        });
+        append_entries(project_dir, project_name, &with_note)?;
+    }
+    clear_behind_marker(project_dir, project_name)?;
+    Ok(missing.iter().map(|e| e.description.clone()).collect())
+}
+
+fn count_text(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// An RFC 3339 (UTC) timestamp. Hand-rolled (no new dependency for one timestamp): converts
 /// seconds since the Unix epoch to a proleptic-Gregorian year/month/day via the standard
 /// civil-from-days algorithm (Howard Hinnant's `chrono`-style `civil_from_days`), which is
@@ -527,6 +712,189 @@ mod tests {
         assert!(ts.ends_with('Z'));
     }
 
+    fn timed(kind: &str, field: &str, new: &str, timestamp: &str) -> ChangeEntry {
+        ChangeEntry {
+            timestamp: timestamp.to_string(),
+            kind: kind.to_string(),
+            description: format!("{field}: → {new}"),
+            field: Some(field.to_string()),
+            new_value: Some(new.to_string()),
+            ..ChangeEntry::default()
+        }
+    }
+
+    /// The project's save stamp, as nanoseconds since the epoch, for `2026-11-23T10:00:30Z`.
+    fn stamp_10_00_30() -> u64 {
+        1_795_428_030_000_000_000
+    }
+
+    /// Issue #149 (#128 review): a crash between the history append and the project save leaves
+    /// the log ahead of the project. Opening it notes exactly the entries of the project-edit
+    /// kind recorded after the save — one recovery note, listing them — and leaves every other
+    /// entry alone (suppressions refer to entries by position, so none is removed). A repeat open
+    /// of the same state notes nothing again; a later crash is noted again.
+    #[test]
+    fn test_issue_149_note_unsaved_edits_marks_what_the_project_never_got() {
+        assert_eq!(
+            rfc3339_from_system_time(
+                std::time::UNIX_EPOCH + std::time::Duration::from_nanos(stamp_10_00_30())
+            ),
+            "2026-11-23T10:00:30Z"
+        );
+        let dir = unique_dir("note-unsaved");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Crash Study";
+        append_entries(
+            &dir,
+            name,
+            &[
+                timed(
+                    "project_edit",
+                    "Domain upstream (chords)",
+                    "5",
+                    "2026-11-23T10:00:10Z",
+                ),
+                // Same second as the save: taken as saved.
+                timed("project_edit", "Core count", "4", "2026-11-23T10:00:30Z"),
+                // After the save, but a Case Setup edit: its history is written after its save.
+                timed(
+                    FIELD_EDIT_KIND,
+                    "Inlet velocity (m/s)",
+                    "9",
+                    "2026-11-23T10:00:41Z",
+                ),
+                // The crash: written to the log, never saved.
+                timed(
+                    "project_edit",
+                    "Domain downstream (chords)",
+                    "30",
+                    "2026-11-23T10:00:40Z",
+                ),
+                timed(
+                    "project_edit",
+                    "Material point",
+                    "(1, 0, 0)",
+                    "2026-11-23T10:00:44Z",
+                ),
+            ],
+        )
+        .unwrap();
+        let before = ChangeLog::load(&dir, name).unwrap();
+
+        assert_eq!(
+            note_unsaved_edits(&dir, name, stamp_10_00_30(), "project_edit").unwrap(),
+            2
+        );
+        let log = ChangeLog::load(&dir, name).unwrap();
+        assert_eq!(log.entries().len(), before.entries().len() + 1);
+        assert_eq!(&log.entries()[..before.entries().len()], before.entries());
+        let note = log.entries().last().unwrap();
+        assert_eq!(note.kind, RECOVERY_NOTE_KIND);
+        assert!(!note.is_suppressible());
+        assert!(
+            note.description.starts_with("2 edits recorded after the project was last saved (2026-11-23T10:00:30Z) are not in the project"),
+            "{}",
+            note.description
+        );
+        assert!(note.description.contains("Domain downstream (chords)"));
+        assert!(note.description.contains("Material point"));
+        assert!(
+            !note.description.contains("Core count"),
+            "saved in its own second"
+        );
+
+        // The same state opened again: nothing new to note.
+        assert_eq!(
+            note_unsaved_edits(&dir, name, stamp_10_00_30(), "project_edit").unwrap(),
+            0
+        );
+        assert_eq!(
+            ChangeLog::load(&dir, name).unwrap().entries().len(),
+            log.entries().len()
+        );
+
+        // Another crash, later: noted once more, and only its own entry.
+        append_entries(
+            &dir,
+            name,
+            &[timed(
+                "project_edit",
+                "Core count",
+                "8",
+                "2026-11-23T10:05:00Z",
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            note_unsaved_edits(
+                &dir,
+                name,
+                stamp_10_00_30() + 60_000_000_000,
+                "project_edit"
+            )
+            .unwrap(),
+            1
+        );
+        let last = ChangeLog::load(&dir, name).unwrap();
+        assert!(last
+            .entries()
+            .last()
+            .unwrap()
+            .description
+            .starts_with("1 edit recorded"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149: nothing to note for a project with no history, an all-saved one, or more than
+    /// the list shows (the note names five and counts the rest).
+    #[test]
+    fn test_issue_149_note_unsaved_edits_edge_cases() {
+        let dir = unique_dir("note-edges");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            note_unsaved_edits(&dir, "None", 1, "project_edit").unwrap(),
+            0
+        );
+        assert!(
+            !history_path(&dir, "None").exists(),
+            "no log is made for nothing"
+        );
+        append_entries(
+            &dir,
+            "Saved",
+            &[timed(
+                "project_edit",
+                "Core count",
+                "4",
+                "2026-11-23T09:00:00Z",
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            note_unsaved_edits(&dir, "Saved", stamp_10_00_30(), "project_edit").unwrap(),
+            0
+        );
+        let many: Vec<ChangeEntry> = (0..8)
+            .map(|i| {
+                timed(
+                    "project_edit",
+                    &format!("Field {i}"),
+                    "1",
+                    "2026-11-23T11:00:00Z",
+                )
+            })
+            .collect();
+        append_entries(&dir, "Many", &many).unwrap();
+        assert_eq!(
+            note_unsaved_edits(&dir, "Many", stamp_10_00_30(), "project_edit").unwrap(),
+            8
+        );
+        let note = ChangeLog::load(&dir, "Many").unwrap();
+        let note = note.entries().last().unwrap();
+        assert!(note.description.contains("8 edits") && note.description.ends_with("and 3 more"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn unique_dir(label: &str) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -851,6 +1219,118 @@ mod tests {
         assert_eq!(reloaded.len(), 51);
         assert!(reloaded.is_suppressed(37));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149 review: a project saved ahead of its history leaves a marker naming the entries
+    /// the history is missing; the next open writes them, adds a recovery note, and removes the
+    /// marker. A marker that could not be applied (an unwritable log) stays for the next try, and
+    /// entries a failed earlier try already wrote are not written twice.
+    #[test]
+    fn test_issue_149_a_behind_marker_catches_the_history_up_once() {
+        let dir = unique_dir("behind-marker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Behind Study";
+        assert!(read_behind_marker(&dir, name).unwrap().is_none());
+        assert!(reconcile_behind_marker(&dir, name).unwrap().is_empty());
+        clear_behind_marker(&dir, name).unwrap();
+
+        let missing = [
+            timed("project_edit", "Core count", "4", "2026-11-23T10:00:10Z"),
+            timed(
+                "field_edit",
+                "Inlet velocity (m/s)",
+                "30",
+                "2026-11-23T10:00:20Z",
+            ),
+        ];
+        write_behind_marker(&dir, name, &missing).unwrap();
+        assert_eq!(read_behind_marker(&dir, name).unwrap().unwrap(), missing);
+
+        // The log cannot be written: the marker stays and the error is reported.
+        std::fs::create_dir(history_path(&dir, name)).unwrap();
+        assert!(reconcile_behind_marker(&dir, name).is_err());
+        assert!(behind_marker_path(&dir, name).exists());
+        std::fs::remove_dir(history_path(&dir, name)).unwrap();
+
+        // One of the two got in before an earlier try failed: it is not written again.
+        append_entries(&dir, name, &missing[..1]).unwrap();
+        let named = reconcile_behind_marker(&dir, name).unwrap();
+        assert_eq!(named.len(), 2, "both are named to the user");
+        assert!(!behind_marker_path(&dir, name).exists());
+        let log = ChangeLog::load(&dir, name).unwrap();
+        let kinds: Vec<&str> = log.entries().iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["project_edit", "field_edit", RECOVERY_NOTE_KIND]);
+        assert!(log.entries()[2]
+            .description
+            .contains("1 edit above was saved"));
+
+        // Nothing is left to do the next time.
+        assert!(reconcile_behind_marker(&dir, name).unwrap().is_empty());
+        assert_eq!(ChangeLog::load(&dir, name).unwrap().len(), 3);
+
+        // A marker that cannot be read is an error, never "nothing missing".
+        std::fs::write(behind_marker_path(&dir, name), "not json").unwrap();
+        assert!(read_behind_marker(&dir, name).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #149 round 2: writing a marker adds to the one already there (each entry once, the
+    /// earlier ones first); a marker that cannot be read is kept aside, never overwritten.
+    #[test]
+    fn test_issue_149_a_new_behind_marker_keeps_the_earlier_ones_entries() {
+        let dir = unique_dir("marker-merge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Merge Study";
+        let e = |n: &str, at: &str| timed("project_edit", "Core count", n, at);
+        let first = [
+            e("1", "2026-11-23T10:00:01Z"),
+            e("2", "2026-11-23T10:00:02Z"),
+        ];
+        write_behind_marker(&dir, name, &first).unwrap();
+        let second = [
+            e("2", "2026-11-23T10:00:02Z"),
+            e("3", "2026-11-23T10:00:03Z"),
+        ];
+        write_behind_marker(&dir, name, &second).unwrap();
+        let all = read_behind_marker(&dir, name).unwrap().unwrap();
+        let news: Vec<_> = all.iter().filter_map(|x| x.new_value.as_deref()).collect();
+        assert_eq!(news, ["1", "2", "3"], "earlier first, each once");
+
+        assert_eq!(
+            write_behind_marker(&dir, name, &second).unwrap(),
+            None,
+            "nothing was set aside"
+        );
+
+        // An unreadable marker is kept aside and named — and a second one, later, does not
+        // replace the first: it takes the next free name.
+        let marker = behind_marker_path(&dir, name);
+        let aside_of = |suffix: &str| {
+            let mut aside = marker.clone().into_os_string();
+            aside.push(suffix);
+            std::path::PathBuf::from(aside)
+        };
+        std::fs::write(&marker, "garbage one").unwrap();
+        let first_aside = write_behind_marker(&dir, name, &second).unwrap();
+        assert_eq!(first_aside, Some(aside_of(".unreadable")));
+        assert_eq!(read_behind_marker(&dir, name).unwrap().unwrap().len(), 2);
+        std::fs::write(&marker, "garbage two").unwrap();
+        let second_aside = write_behind_marker(&dir, name, &second).unwrap();
+        assert_eq!(second_aside, Some(aside_of(".unreadable.2")));
+        std::fs::write(&marker, "garbage three").unwrap();
+        assert_eq!(
+            write_behind_marker(&dir, name, &second).unwrap(),
+            Some(aside_of(".unreadable.3"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(aside_of(".unreadable")).unwrap(),
+            "garbage one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(aside_of(".unreadable.2")).unwrap(),
+            "garbage two"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

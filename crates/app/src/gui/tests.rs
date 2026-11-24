@@ -107,6 +107,7 @@ fn test_restores_size_position_clamped() {
         openfoam: OpenFoamChoice::default(),
         layout: None,
         general: GeneralSettings::default(),
+        unrecorded_history: Vec::new(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -931,7 +932,7 @@ fn test_tor_08_jxirl4l_recover_after_100_edits_loses_at_most_60s() {
     assert!(app.recovery_banner.is_none());
     assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
     assert!(
-        project_store::lock::was_unclean_shutdown(&project_path(&dir, name)),
+        project_store::lock::is_held(&project_path(&dir, name)).unwrap(),
         "the recovered project's lock is re-taken"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1118,7 +1119,7 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     let persisted = app.persisted_state();
     drop(app);
     let path = project_path(&dir, name);
-    assert!(!project_store::lock::was_unclean_shutdown(&path));
+    assert!(!project_store::lock::was_unclean_shutdown(&path).unwrap());
 
     // ...and reopens the project (a relaunch reopens the last project).
     let mut app = relaunch(persisted);
@@ -1130,7 +1131,7 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     // Then zero differences.
     assert_eq!(app.full_project_state(), before);
     assert!(
-        project_store::lock::was_unclean_shutdown(&path),
+        project_store::lock::is_held(&path).unwrap(),
         "the reopened project's lock is re-taken"
     );
 
@@ -1394,7 +1395,7 @@ fn test_file_quit_closes_through_the_clean_exit_path() {
     open_test_project(&mut app, &dir, name);
     let path = project_path(&dir, name);
     assert!(
-        project_store::lock::was_unclean_shutdown(&path),
+        project_store::lock::is_held(&path).unwrap(),
         "lock held while open"
     );
 
@@ -1423,7 +1424,7 @@ fn test_file_quit_closes_through_the_clean_exit_path() {
     let state: PersistedState = file.load().expect("state saved on disk");
     assert_eq!(state.last_project_name.as_deref(), Some(name));
     assert!(
-        !project_store::lock::was_unclean_shutdown(&path),
+        !project_store::lock::was_unclean_shutdown(&path).unwrap(),
         "a clean exit releases the project lock"
     );
     drop(app);
@@ -1559,13 +1560,13 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
         });
     }
 
-    // The project folder disappears (drive unplugged, folder deleted); the next edit's save fails.
-    // First let the writer finish what opening the project queued (its first project-file
-    // save): under load it can still be writing — a temp file renamed into `dir` — while the
-    // folder is being deleted, and `remove_dir_all` then fails with "directory not empty".
-    // The app itself always flushes before it lets go of a project (`open_project`, `on_exit`).
+    // The project file can no longer be replaced (a folder stands in its place); the change
+    // history is fine, so the edit's save reaches the writer thread and fails there. First let
+    // the writer finish what opening the project queued (its first project-file save).
     app.writer.flush();
-    std::fs::remove_dir_all(&dir).unwrap();
+    let file = project_file_path(&dir, "Failing Study");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
     app.writer.flush();
     assert!(
@@ -1573,7 +1574,6 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
         "the failure woke the UI from the writer thread"
     );
     assert!(app.project_banner.is_none(), "not shown until a frame runs");
-
     frame(&ctx, &mut app, vec![]);
     assert!(
         app.project_banner.is_some(),
@@ -9129,7 +9129,7 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     app.case_setup.commit_edits();
     app.writer.flush();
     let alpha_bytes = std::fs::read(&alpha_file).unwrap();
-    assert!(project_store::lock::was_unclean_shutdown(&alpha_file));
+    assert!(project_store::lock::is_held(&alpha_file).unwrap());
     assert!(app.undo.can_undo(), "Alpha has undoable edits");
 
     // The user creates Beta from the New Project dialog.
@@ -9144,9 +9144,9 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     // The app switched: Beta is the open project, locked; Alpha's lock is released.
     assert_eq!(app.open_project_name.as_deref(), Some(beta));
     assert_eq!(app.open_project_dir.as_deref(), Some(dir.as_path()));
-    assert!(project_store::lock::was_unclean_shutdown(&beta_file));
+    assert!(project_store::lock::is_held(&beta_file).unwrap());
     assert!(
-        !project_store::lock::was_unclean_shutdown(&alpha_file),
+        !project_store::lock::was_unclean_shutdown(&alpha_file).unwrap(),
         "Alpha's lock is released"
     );
     assert_eq!(app.geometry.project.as_ref().unwrap().name, beta);
@@ -9271,10 +9271,7 @@ fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
         crate::project::Units::Meters,
         "still the open project, not the refused one"
     );
-    assert!(
-        project_store::lock::was_unclean_shutdown(&file),
-        "still locked"
-    );
+    assert!(project_store::lock::is_held(&file).unwrap(), "still locked");
     // Its saves still go to its own file.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
     // The dialog's name field still has focus, so the save waits for that edit's history entry
@@ -10106,6 +10103,551 @@ fn test_issue_52_escape_in_about_leaves_settings_open() {
     assert!(!app.openfoam.open, "the next Escape closes Settings");
 }
 
+/// Issue #149 — Given project "Alpha" has change-history edits queued that cannot be written (its
+/// history file is unwritable), When the user creates a new project, or opens another one, Then
+/// the switch is refused with a named error and nothing changes: Alpha stays the open project,
+/// its edits stay queued, and the other project's file and change history are untouched. Once the
+/// problem is fixed the same actions work, Alpha's edits land in Alpha's log, and none in the new
+/// project's.
+#[test]
+fn test_issue_149_a_failed_history_flush_refuses_the_switch_and_never_leaks() {
+    let dir = unique_dir("switch-history-leak");
+    let (alpha, beta, gamma) = ("Alpha Study", "Beta Study", "Gamma Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let beta_file = project_file_path(&dir, beta);
+    let gamma_file = project_file_path(&dir, gamma);
+
+    // Gamma exists already, to be opened.
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, gamma);
+    other.writer.flush();
+    drop(other);
+    assert!(gamma_file.is_file());
+
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    open_test_project(&mut app, &dir, alpha);
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+    });
+    app.writer.flush();
+    // Alpha's history can no longer be written: a folder stands where its file would be.
+    let alpha_log = change_history::history_path(&dir, alpha);
+    let _ = std::fs::remove_file(&alpha_log);
+    std::fs::create_dir_all(&alpha_log).unwrap();
+    // Two edits are now queued for it: a Case Setup field and a domain value.
+    app.with_undo_snapshot(|app| {
+        assert_eq!(
+            app.case_setup
+                .wizard
+                .apply_history_field("Inlet velocity (m/s)", "7.5"),
+            Ok(true)
+        );
+        app.geometry.domain.downstream_chords = 41.0;
+    });
+    app.case_setup.commit_edits();
+    app.writer.flush();
+    let alpha_bytes = std::fs::read(&alpha_file).unwrap();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+
+    // 1. New Project "Beta" is refused.
+    app.geometry.new_project_name = beta.to_string();
+    // The failed write puts a banner on screen, which moves the buttons: let it settle.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, alpha);
+    assert!(
+        !beta_file.exists(),
+        "the refused project's file was removed"
+    );
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner
+            .problem
+            .contains("Could not create project 'Beta Study'")
+            && banner.problem.contains("change history of 'Alpha Study'"),
+        "{}",
+        banner.problem
+    );
+    assert!(banner.next_action.contains("Nothing was changed"));
+    assert!(!app.pending_state_edits.is_empty(), "the edits stay queued");
+
+    // 2. Open "Gamma" is refused.
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner
+            .problem
+            .contains("Could not open project 'Gamma Study'")
+            && banner.problem.contains("change history of 'Alpha Study'"),
+        "{}",
+        banner.problem
+    );
+    assert!(
+        !change_history::history_path(&dir, gamma).exists(),
+        "Gamma's log was not touched"
+    );
+    assert_eq!(std::fs::read(&alpha_file).unwrap(), alpha_bytes);
+
+    // 3. The problem is fixed: Open now works — Alpha's edits go to Alpha's log, none to
+    // Gamma's.
+    std::fs::remove_dir_all(&alpha_log).unwrap();
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    app.writer.flush();
+    let alpha_entries = change_history::ChangeLog::load(&dir, alpha).unwrap();
+    let fields: Vec<_> = alpha_entries
+        .entries()
+        .iter()
+        .filter_map(|e| e.field.clone())
+        .collect();
+    assert!(
+        fields.iter().any(|f| f == "Inlet velocity (m/s)")
+            && fields.iter().any(|f| f == "Domain downstream (chords)"),
+        "Alpha's own log holds Alpha's edits: {fields:?}"
+    );
+    let gamma_fields: Vec<_> = change_history::ChangeLog::load(&dir, gamma)
+        .map(|log| {
+            log.entries()
+                .iter()
+                .filter_map(|e| e.field.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !gamma_fields
+            .iter()
+            .any(|f| f == "Inlet velocity (m/s)" || f == "Domain downstream (chords)"),
+        "nothing of Alpha's in Gamma's log: {gamma_fields:?}"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 — Given a folder still holding files an earlier project named "Zed Study" left
+/// behind (here its change history), When the user creates a project with that name in the New
+/// Project dialog, Then the dialog stays open with a message at the name field naming the
+/// problem (not a path), and no project file is made.
+#[test]
+fn test_issue_149_new_project_dialog_refuses_a_name_with_leftover_files() {
+    let dir = unique_dir("new-project-leftovers");
+    let name = "Zed Study";
+    std::fs::write(change_history::history_path(&dir, name), "{}\n").unwrap();
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    app.geometry.new_project_name = name.to_string();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    let output = frame(&ctx, &mut app, vec![]);
+    let painted_error = text_list(&output)
+        .into_iter()
+        .find(|t| t.contains("files left by an earlier project named 'Zed Study'"))
+        .unwrap_or_else(|| panic!("{:?}", text_list(&output)));
+    let history_file = change_history::history_path(&dir, name);
+    let file_name = history_file
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        painted_error.contains(&file_name),
+        "the file is named: {painted_error}"
+    );
+    assert!(
+        !painted_error.contains(&*dir.to_string_lossy()),
+        "{painted_error}"
+    );
+    assert!(app.geometry.new_project_dialog_open);
+    assert!(app.geometry.project.is_none());
+    assert!(!project_file_path(&dir, name).exists());
+
+    // "Clear leftovers…" asks first, listing the file; Cancel is the default and Escape cancels
+    // the confirmation only, not the dialog behind it.
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    let confirm = frames_until_visible(&ctx, &mut app, &["Clear leftover files?", "Cancel"]);
+    assert!(
+        text_list(&confirm).iter().any(|t| t.trim() == file_name),
+        "the dialog lists the file: {:?}",
+        text_list(&confirm)
+    );
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        !app.geometry.clear_leftovers_confirm_open,
+        "Enter chose Cancel"
+    );
+    assert!(history_file.exists(), "nothing was deleted");
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    frames_until_visible(&ctx, &mut app, &["Clear leftover files?"]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.geometry.clear_leftovers_confirm_open);
+    assert!(
+        app.geometry.new_project_dialog_open,
+        "Escape closed the confirmation, not the dialog"
+    );
+    assert!(history_file.exists());
+
+    // Confirming deletes it; the same name then creates the project.
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    let confirm = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Clear leftover files?", "Clear leftovers"],
+    );
+    click(&ctx, &mut app, &confirm, "Clear leftovers");
+    assert!(!history_file.exists(), "the leftover was cleared");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.contains("Cleared 1 leftover file")),
+        "{:?}",
+        text_list(&output)
+    );
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        project_file_path(&dir, name).is_file(),
+        "the project was created"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 — Given project "Gamma" is open in another StokesFOAM window (its lock is held),
+/// When this window opens it — File > Open, or a relaunch that reopens its last project — Then it
+/// is refused with a named error and nothing changes: the window's own project stays open and
+/// locked, no recovery is offered for a project that is not stale, and Gamma's file is not
+/// read into this window. Once the other window lets go it opens, and its lock is this window's:
+/// a third window is refused in turn. A project whose holder was killed is stale: recovery.
+#[test]
+fn test_issue_149_a_project_open_in_another_window_is_not_opened() {
+    let dir = unique_dir("lock-elsewhere");
+    let (alpha, gamma) = ("Alpha Study", "Gamma Study");
+    let (alpha_file, gamma_file) = (
+        project_file_path(&dir, alpha),
+        project_file_path(&dir, gamma),
+    );
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, gamma);
+    other.writer.flush();
+    eframe::App::on_exit(&mut other, None);
+    drop(other);
+    assert!(gamma_file.is_file() && !project_store::lock::lock_path(&gamma_file).exists());
+
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, alpha);
+    app.writer.flush();
+    assert!(project_store::lock::is_held(&alpha_file).unwrap());
+
+    // "Another window" holds Gamma.
+    let elsewhere = project_store::lock::acquire_lock(&gamma_file).unwrap();
+    app.open_project_file(&gamma_file);
+    assert_eq!(
+        app.open_project_name.as_deref(),
+        Some(alpha),
+        "nothing changed"
+    );
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, alpha);
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner
+            .problem
+            .contains("Could not open project 'Gamma Study'")
+            && banner.problem.contains("open in another StokesFOAM window"),
+        "{}",
+        banner.problem
+    );
+    assert!(banner.next_action.contains("Nothing was changed"));
+    assert!(
+        project_store::lock::is_held(&alpha_file).unwrap(),
+        "Alpha's lock is still ours"
+    );
+
+    // A relaunch that reopens Gamma is refused the same way, with no recovery offered.
+    let persisted = PersistedState {
+        last_project_dir: Some(dir.clone()),
+        last_project_name: Some(gamma.to_string()),
+        ..PersistedState::default()
+    };
+    let relaunched = relaunch(persisted.clone());
+    assert!(relaunched.open_project_name.is_none());
+    assert!(
+        !relaunched.geometry.recover_dialog_open,
+        "a held project is not stale"
+    );
+    assert!(relaunched
+        .project_banner
+        .as_ref()
+        .is_some_and(|b| b.problem.contains("open in another StokesFOAM window")));
+    drop(relaunched);
+
+    // The other window lets go: it opens, and the lock is now this window's.
+    elsewhere.release();
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert!(project_store::lock::is_held(&gamma_file).unwrap());
+    assert!(matches!(
+        project_store::lock::acquire_lock(&gamma_file),
+        Err(project_store::lock::LockError::HeldElsewhere { .. })
+    ));
+    assert!(
+        !project_store::lock::lock_path(&alpha_file).exists(),
+        "Alpha's lock was released"
+    );
+
+    // This window is killed: its lock is stale, and a relaunch offers recovery.
+    app.writer.flush();
+    drop(app);
+    assert!(project_store::lock::was_unclean_shutdown(&gamma_file).unwrap());
+    let relaunched = relaunch(persisted);
+    assert!(
+        relaunched.geometry.recover_dialog_open,
+        "a stale lock offers recovery"
+    );
+    drop(relaunched);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 (#128 review) — Given an edit whose change-history entry cannot be written, Then the
+/// project file is not saved ahead of it: history first, and the save waits. The edit stays in
+/// memory (and queued), a banner says why, and as soon as the history can be written — on the
+/// next frame's retry, on the next edit, or at exit — the entry goes to the log and then the
+/// project is saved with the edit.
+#[test]
+fn test_issue_149_a_failed_history_write_holds_the_project_save() {
+    let dir = unique_dir("history-first");
+    let name = "History First";
+    let file = project_file_path(&dir, name);
+    let log = change_history::history_path(&dir, name);
+    let saved_chords = || -> f64 {
+        let (state, _) = project_store::autosave::load_stamped::<ProjectState>(&file).unwrap();
+        state.geometry.domain.downstream_chords
+    };
+    let logged_chords = || -> Vec<String> {
+        change_history::ChangeLog::load(&dir, name)
+            .map(|l| {
+                l.entries()
+                    .iter()
+                    .filter(|e| e.field.as_deref() == Some("Domain downstream (chords)"))
+                    .filter_map(|e| e.new_value.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.writer.flush();
+    assert_eq!(saved_chords(), 20.0);
+    let ctx = egui::Context::default();
+
+    // 1. The history file is unwritable (a folder stands where it would be): the edit is made.
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 41.0);
+    app.writer.flush();
+    assert_eq!(
+        saved_chords(),
+        20.0,
+        "the project is not saved ahead of its history"
+    );
+    assert!(app.deferred_save.is_some(), "the save waits");
+    assert!(
+        !app.pending_state_edits.is_empty(),
+        "the entry stays queued"
+    );
+    assert_eq!(
+        app.geometry.domain.downstream_chords, 41.0,
+        "the edit is kept in memory"
+    );
+    // The next frame's retry fails too, and says so.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    app.writer.flush();
+    assert_eq!(saved_chords(), 20.0);
+    // The hold is shown on its own strip (not the banner slot), with the reason and the action.
+    assert!(app.history_hold);
+    let strip = frame(&ctx, &mut app, vec![]);
+    let painted = text_list(&strip);
+    assert!(
+        painted.iter().any(|t| t == HISTORY_HOLD_TITLE)
+            && painted.iter().any(|t| t == SAVE_ANYWAY_LABEL)
+            && painted
+                .iter()
+                .any(|t| t.contains("The change history cannot be written")),
+        "{painted:?}"
+    );
+
+    // 2. The problem goes away and the user edits again: history first, then the project.
+    std::fs::remove_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 42.0);
+    app.writer.flush();
+    assert_eq!(
+        logged_chords(),
+        vec!["42".to_string()],
+        "one merged entry, 20 → 42"
+    );
+    assert_eq!(
+        saved_chords(),
+        42.0,
+        "then the project, with the latest edit"
+    );
+    assert!(app.deferred_save.is_none() && app.pending_state_edits.is_empty());
+
+    // 3. A failure that is fixed before the retry frame: the retry writes both.
+    let _ = std::fs::remove_file(&log);
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 43.0);
+    app.writer.flush();
+    assert_eq!(saved_chords(), 42.0);
+    std::fs::remove_dir_all(&log).unwrap();
+    // The failed write set the retry for the next frame.
+    frame(&ctx, &mut app, vec![]);
+    app.writer.flush();
+    assert_eq!(
+        saved_chords(),
+        43.0,
+        "the retry saved the project after its history"
+    );
+    assert!(
+        std::fs::read_to_string(&log).unwrap().contains("\"43\""),
+        "and its entry is in the log"
+    );
+
+    // 4. At exit, a held save is tried once more.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 44.0);
+    std::fs::remove_dir_all(&log).unwrap();
+    eframe::App::on_exit(&mut app, None);
+    assert_eq!(
+        saved_chords(),
+        44.0,
+        "the exit wrote the history, then the project"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 (#128 review) — Given the app stopped between writing an edit's change-history
+/// entry and saving the project (the log is one edit ahead of the project), When the project is
+/// opened — or recovered after the crash — Then one recovery note in the log says that edit is not
+/// in the project, naming it; the entries before it are untouched; opening the same project
+/// again does not note it twice.
+#[test]
+fn test_issue_149_a_history_entry_the_project_never_got_is_noted() {
+    let ahead = |dir: &std::path::Path, name: &str, new: &str| {
+        // An entry stamped a minute after the project's save: the history append that a crash
+        // then kept the project save from following.
+        let later = change_history::rfc3339_from_system_time(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+        );
+        let entry = change_history::ChangeEntry {
+            timestamp: later,
+            kind: crate::state_history::PROJECT_EDIT_KIND.to_string(),
+            description: format!("Domain downstream (chords): 20 → {new}"),
+            field: Some("Domain downstream (chords)".to_string()),
+            old_value: Some("20".to_string()),
+            new_value: Some(new.to_string()),
+            ..change_history::ChangeEntry::default()
+        };
+        change_history::append_entries(dir, name, &[entry]).unwrap();
+    };
+    let notes = |dir: &std::path::Path, name: &str| -> Vec<String> {
+        change_history::ChangeLog::load(dir, name)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|e| e.kind == change_history::RECOVERY_NOTE_KIND)
+            .map(|e| e.description.clone())
+            .collect()
+    };
+
+    // 1. Open: a clean copy of the project, and a log that is one edit ahead.
+    let dir = unique_dir("history-ahead-open");
+    let name = "Ahead Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 25.0);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let entries_before = change_history::ChangeLog::load(&dir, name)
+        .unwrap()
+        .entries()
+        .len();
+    ahead(&dir, name, "99");
+    assert!(notes(&dir, name).is_empty());
+    let mut app = test_app();
+    app.open_project_file(&project_file_path(&dir, name));
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    let found = notes(&dir, name);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("1 edit recorded after the project was last saved")
+            && found[0].contains("Domain downstream (chords)"),
+        "{}",
+        found[0]
+    );
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(
+        log.entries().len(),
+        entries_before + 2,
+        "the entry and the note, nothing else"
+    );
+    // Opened again: the same state, noted once.
+    app.open_project_file(&project_file_path(&dir, name));
+    assert_eq!(notes(&dir, name).len(), 1);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    // 2. Recover: the crash, then "Recover".
+    let dir = unique_dir("history-ahead-recover");
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    ahead(&dir, name, "77");
+    let (app, _ctx, _) = relaunch_and_click_recover(persisted);
+    assert!(app.recovery_banner.is_none(), "{:?}", app.recovery_banner);
+    let found = notes(&dir, name);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("Domain downstream (chords)"),
+        "{}",
+        found[0]
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- Issue #73: Settings > General (S-08) — theme, default unit, autosave interval -------------
 
 use crate::screens::general_settings::{
@@ -10580,6 +11122,813 @@ fn test_issue_73_general_settings_is_a_modal_dialog_that_pairs_with_settings_ope
     );
     assert!(!app.general.open);
     assert_eq!(app.general.saved, GeneralSettings::default());
+}
+
+// ---- Issue #149 (review of the first PR): consistency never costs data -------------------------
+
+/// A project whose change history cannot be written (a folder stands where its file would be) and
+/// that has had one edit (downstream chords 41), so its save is held. Returns the app, its
+/// context, the project's file and the history path.
+fn project_with_unwritable_history(
+    dir: &Path,
+    name: &str,
+) -> (StokesFoamApp, egui::Context, PathBuf, PathBuf) {
+    let file = project_file_path(dir, name);
+    let log = change_history::history_path(dir, name);
+    let mut app = test_app();
+    app.geometry.project_dir = dir.to_path_buf();
+    open_test_project(&mut app, dir, name);
+    app.writer.flush();
+    let _ = std::fs::remove_file(&log);
+    std::fs::create_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 41.0);
+    app.writer.flush();
+    (app, egui::Context::default(), file, log)
+}
+
+fn saved_chords_of(file: &Path) -> f64 {
+    let (state, _) = project_store::autosave::load_stamped::<ProjectState>(file).unwrap();
+    state.geometry.domain.downstream_chords
+}
+
+/// Issue #149 review (HIGH) — Given the change history cannot be written and the project save is
+/// held, Then recovery copies keep being written (a crash during the hold loses nothing); the
+/// banner stays and offers "Save project anyway"; clicking it saves the project at once, writes a
+/// marker naming what the history is missing, and once the history can be written again it catches
+/// up and the marker goes.
+#[test]
+fn test_issue_149_save_project_anyway_during_a_history_hold() {
+    let dir = unique_dir("hold-save-anyway");
+    let name = "Hold Study";
+    let (mut app, ctx, file, log) = project_with_unwritable_history(&dir, name);
+    assert_eq!(saved_chords_of(&file), 20.0, "the project save is held");
+    assert!(app.history_hold);
+
+    // Recovery copies keep being written during the hold.
+    app.maybe_autosave_at(Instant::now() + Duration::from_secs(120));
+    app.writer.flush();
+    let segment =
+        project_store::autosave::segment_path(&dir, name, project_store::autosave::Generation::A);
+    assert!(segment.is_file(), "an autosave segment was written");
+    let (recovered, _) = project_store::autosave::load_stamped::<ProjectState>(&segment).unwrap();
+    assert_eq!(recovered.geometry.domain.downstream_chords, 41.0);
+
+    // The banner stays across frames and offers the action; click it.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let shown = frames_until_visible(&ctx, &mut app, &["Save project anyway"]);
+    click(&ctx, &mut app, &shown, "Save project anyway");
+    app.writer.flush();
+    assert_eq!(saved_chords_of(&file), 41.0, "the project was saved");
+    let marker = change_history::read_behind_marker(&dir, name)
+        .unwrap()
+        .expect("a marker names the missing history");
+    assert_eq!(marker.len(), 1);
+    assert_eq!(
+        marker[0].field.as_deref(),
+        Some("Domain downstream (chords)")
+    );
+    assert!(!app.history_hold && app.history_behind);
+    let banner = app.project_banner.clone().expect("the saved-ahead notice");
+    assert!(
+        banner
+            .problem
+            .contains("The project was saved, but 1 edit is not in its change history"),
+        "{}",
+        banner.problem
+    );
+
+    // The history can be written again: the next edit catches it up, and the marker goes.
+    std::fs::remove_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 42.0);
+    app.writer.flush();
+    assert!(
+        !change_history::behind_marker_path(&dir, name).exists(),
+        "the marker is removed once the history has caught up"
+    );
+    assert!(!app.history_behind);
+    assert_eq!(saved_chords_of(&file), 42.0);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("\"42\""), "one merged entry, 20 → 42: {text}");
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review (HIGH) — Given the change history still cannot be written when the app
+/// exits, Then the project is saved anyway (nothing is lost), a marker names the missing edits,
+/// and the next open adds them to the history and says so — or, if the history still cannot be
+/// written then, keeps the marker and says that.
+#[test]
+fn test_issue_149_exit_with_a_failing_history_saves_the_project_and_marks_it() {
+    let dir = unique_dir("hold-exit");
+    let name = "Exit Study";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    assert_eq!(saved_chords_of(&file), 20.0);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    assert_eq!(saved_chords_of(&file), 41.0, "the exit saved the project");
+    let marker = change_history::read_behind_marker(&dir, name)
+        .unwrap()
+        .expect("a marker");
+    assert_eq!(marker.len(), 1);
+
+    // 1. Reopened with the history still unwritable: reported, and the marker stays.
+    let mut again = test_app();
+    again.open_project_file(&file);
+    let banner = again.recovery_banner.clone().expect("reported");
+    assert!(
+        banner.problem.contains("could not be added to it now"),
+        "{}",
+        banner.problem
+    );
+    assert!(change_history::behind_marker_path(&dir, name).exists());
+    eframe::App::on_exit(&mut again, None);
+    drop(again);
+
+    // 2. Reopened once it can be written: the missing edit is added, named, and the marker goes.
+    std::fs::remove_dir_all(&log).unwrap();
+    let mut again = test_app();
+    again.open_project_file(&file);
+    let banner = again.recovery_banner.clone().expect("named");
+    assert!(
+        banner
+            .problem
+            .contains("1 edit was saved in the project but not in its history")
+            && banner.problem.contains("Domain downstream (chords)"),
+        "{}",
+        banner.problem
+    );
+    assert!(!change_history::behind_marker_path(&dir, name).exists());
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log_text.contains("\"41\"") && log_text.contains("recovery_note"),
+        "{log_text}"
+    );
+    // Opened a third time: nothing more to say.
+    eframe::App::on_exit(&mut again, None);
+    drop(again);
+    let mut third = test_app();
+    third.open_project_file(&file);
+    assert!(third.recovery_banner.is_none());
+    drop(third);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review (HIGH) — Given the change history cannot be written and the app is killed
+/// (no clean exit), Then "Recover" restores the held edit from the autosave segments.
+#[test]
+fn test_issue_149_a_crash_during_a_history_hold_is_recoverable_from_the_segments() {
+    let dir = unique_dir("hold-crash");
+    let name = "Crash Hold Study";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    app.maybe_autosave_at(Instant::now() + Duration::from_secs(120));
+    app.writer.flush();
+    let persisted = app.persisted_state();
+    drop(app); // killed: no clean exit
+    assert_eq!(
+        saved_chords_of(&file),
+        20.0,
+        "the project file never got the edit"
+    );
+    std::fs::remove_dir_all(&log).unwrap();
+    let (recovered, _ctx, _) = relaunch_and_click_recover(persisted);
+    assert_eq!(
+        recovered.geometry.domain.downstream_chords, 41.0,
+        "the held edit came back from the recovery segment"
+    );
+    drop(recovered);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opens "Alpha Study" with its change history unwritable and two edits queued (a Case Setup
+/// field and a domain value), ready for a switch to be refused.
+fn alpha_with_edits_that_cannot_be_logged(dir: &Path) -> (StokesFoamApp, egui::Context, PathBuf) {
+    let alpha = "Alpha Study";
+    let mut app = test_app();
+    app.geometry.project_dir = dir.to_path_buf();
+    open_test_project(&mut app, dir, alpha);
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+    });
+    app.writer.flush();
+    let alpha_log = change_history::history_path(dir, alpha);
+    let _ = std::fs::remove_file(&alpha_log);
+    std::fs::create_dir_all(&alpha_log).unwrap();
+    app.with_undo_snapshot(|app| {
+        assert_eq!(
+            app.case_setup
+                .wizard
+                .apply_history_field("Inlet velocity (m/s)", "7.5"),
+            Ok(true)
+        );
+        app.geometry.domain.downstream_chords = 41.0;
+    });
+    app.case_setup.commit_edits();
+    app.writer.flush();
+    app.active_tab = 0;
+    (app, egui::Context::default(), alpha_log)
+}
+
+/// Issue #149 review (HIGH) — Given a switch was refused because the open project's history
+/// cannot be written, Then the banner offers "Save anyway and switch…", which asks first: Cancel
+/// is the default and Escape cancels; confirming saves the open project as it is, keeps what its
+/// history is missing in a marker beside it, and opens the other project with none of it.
+#[test]
+fn test_issue_149_save_anyway_and_switch_asks_first_and_never_leaks() {
+    let dir = unique_dir("switch-anyway");
+    let (alpha, gamma) = ("Alpha Study", "Gamma Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let gamma_file = project_file_path(&dir, gamma);
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, gamma);
+    other.writer.flush();
+    drop(other);
+
+    let (mut app, ctx, alpha_log) = alpha_with_edits_that_cannot_be_logged(&dir);
+    // The failed Case Setup write puts its own banner up first: let it settle.
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    app.open_project_file(&gamma_file);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha), "refused");
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert_eq!(banner.action_label, "Save anyway and switch…");
+
+    // Enter on the default button cancels: the dialog's focus starts on Cancel.
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    frames_until_visible(&ctx, &mut app, &["Save anyway and switch?", "Cancel"]);
+    assert!(app.switch_confirm.is_some() && app.any_modal_open());
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.switch_confirm.is_none(), "the default choice is Cancel");
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert!(!change_history::behind_marker_path(&dir, alpha).exists());
+    // Cancel changes nothing: the refusal and its action come back, and its action has focus.
+    assert_eq!(
+        app.project_banner.as_ref(),
+        Some(&banner),
+        "the refusal is back"
+    );
+    assert!(app.banner_action.is_some(), "with its action");
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        ctx.memory(|m| m.focused()).is_some(),
+        "focus returned to the banner's action, not lost"
+    );
+
+    // Again, and Escape cancels too.
+    app.open_project_file(&gamma_file);
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    frames_until_visible(&ctx, &mut app, &["Save anyway and switch?"]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.switch_confirm.is_none());
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert!(!change_history::behind_marker_path(&dir, alpha).exists());
+    assert!(!app.pending_state_edits.is_empty(), "nothing was dropped");
+
+    // A marker that cannot be written refuses the switch: nothing may be lost.
+    let marker_path = change_history::behind_marker_path(&dir, alpha);
+    let temp_marker = marker_path.with_extension("json.tmp");
+    std::fs::create_dir_all(&temp_marker).unwrap();
+    app.switch_anyway(SwitchTarget::Open {
+        dir: dir.clone(),
+        name: gamma.to_string(),
+    });
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert!(!app.pending_state_edits.is_empty(), "the edits stay queued");
+    std::fs::remove_dir_all(&temp_marker).unwrap();
+
+    // Confirmed: Alpha is saved as it is, its marker names both missing edits, Gamma opens clean.
+    app.open_project_file(&gamma_file);
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    let dialog = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Save anyway and switch?", "Save anyway and switch"],
+    );
+    click(&ctx, &mut app, &dialog, "Save anyway and switch");
+    assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    // The switch's own notice survives the switch (round 2).
+    let notice = app
+        .project_banner
+        .clone()
+        .expect("the saved-ahead notice stays");
+    assert!(
+        notice.problem.contains("not in its change history yet"),
+        "{}",
+        notice.problem
+    );
+    app.writer.flush();
+    assert_eq!(
+        saved_chords_of(&alpha_file),
+        41.0,
+        "Alpha was saved as it is"
+    );
+    let marker = change_history::read_behind_marker(&dir, alpha)
+        .unwrap()
+        .unwrap();
+    let fields: Vec<_> = marker.iter().filter_map(|e| e.field.as_deref()).collect();
+    assert!(
+        fields.contains(&"Inlet velocity (m/s)") && fields.contains(&"Domain downstream (chords)"),
+        "{fields:?}"
+    );
+    assert!(app.pending_state_edits.is_empty());
+    let gamma_log = change_history::history_path(&dir, gamma);
+    assert!(
+        !gamma_log.exists()
+            || !std::fs::read_to_string(&gamma_log)
+                .unwrap()
+                .contains("Inlet"),
+        "nothing of Alpha's reached Gamma's log"
+    );
+    assert!(alpha_log.is_dir(), "Alpha's own log was not touched");
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    // Alpha reopened once its history can be written: its edits are added and named.
+    std::fs::remove_dir_all(&alpha_log).unwrap();
+    let mut again = test_app();
+    again.open_project_file(&alpha_file);
+    assert!(again.recovery_banner.is_some());
+    let text = std::fs::read_to_string(&alpha_log).unwrap();
+    assert!(
+        text.contains("Inlet velocity") && text.contains("recovery_note"),
+        "{text}"
+    );
+    assert!(!change_history::behind_marker_path(&dir, alpha).exists());
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review (HIGH) — The same "Save anyway and switch" for New Project: the refused new
+/// project is created when the user confirms, and the open project is saved as it is.
+#[test]
+fn test_issue_149_save_anyway_and_switch_to_a_new_project() {
+    let dir = unique_dir("switch-anyway-new");
+    let (alpha, beta) = ("Alpha Study", "Beta Study");
+    let alpha_file = project_file_path(&dir, alpha);
+    let beta_file = project_file_path(&dir, beta);
+    let (mut app, ctx, _alpha_log) = alpha_with_edits_that_cannot_be_logged(&dir);
+    app.geometry.new_project_name = beta.to_string();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha), "refused");
+    assert!(!beta_file.exists());
+
+    let shown = frames_until_visible(&ctx, &mut app, &["Save anyway and switch…"]);
+    click(&ctx, &mut app, &shown, "Save anyway and switch…");
+    let dialog = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Save anyway and switch?", "Save anyway and switch"],
+    );
+    click(&ctx, &mut app, &dialog, "Save anyway and switch");
+    assert_eq!(app.open_project_name.as_deref(), Some(beta));
+    app.writer.flush();
+    assert!(beta_file.is_file(), "the new project was created");
+    assert_eq!(saved_chords_of(&alpha_file), 41.0);
+    assert_eq!(
+        change_history::read_behind_marker(&dir, alpha)
+            .unwrap()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(app.pending_state_edits.is_empty());
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review — Given the new project's file cannot be taken back after a refused switch
+/// (another program has it open), Then the banner names the file and the log says so, instead of
+/// claiming nothing changed.
+#[cfg(windows)]
+#[test]
+fn test_issue_149_a_refused_new_project_names_a_file_it_could_not_remove() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = unique_dir("switch-remove-fails");
+    let (alpha, beta) = ("Alpha Study", "Beta Study");
+    let beta_file = project_file_path(&dir, beta);
+    let (mut app, ctx, _alpha_log) = alpha_with_edits_that_cannot_be_logged(&dir);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    // The dialog made the new project's file; another program holds it open without allowing
+    // it to be deleted, so taking it back fails.
+    crate::project::create(&dir, beta, crate::project::Units::Meters).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE: no delete
+        .open(&beta_file)
+        .unwrap();
+    let project = crate::project::Project {
+        name: beta.to_string(),
+        units: crate::project::Units::Meters,
+    };
+    let previous = app.geometry.project.clone();
+    app.geometry.project = Some(project.clone());
+    app.switch_to_new_project(project, previous);
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha), "refused");
+    let banner = app.project_banner.clone().expect("a named refusal");
+    assert!(
+        banner.next_action.contains("Beta Study.stokesfoam.json")
+            && banner.next_action.contains("could not be removed")
+            && !banner.next_action.contains("Nothing was changed"),
+        "{}",
+        banner.next_action
+    );
+    drop(held);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 review — Given a legacy project file (a bare state with no stamp inside it), When it
+/// is opened, Then the file's modification time stands for its save time: a history entry made
+/// after it is noted as not in the project, and one made before it is not.
+#[test]
+fn test_issue_149_a_legacy_bare_project_file_is_stamped_by_its_modification_time() {
+    let entry = |at: std::time::SystemTime| change_history::ChangeEntry {
+        timestamp: change_history::rfc3339_from_system_time(at),
+        kind: crate::state_history::PROJECT_EDIT_KIND.to_string(),
+        description: "Domain downstream (chords): 20 → 99".to_string(),
+        field: Some("Domain downstream (chords)".to_string()),
+        old_value: Some("20".to_string()),
+        new_value: Some("99".to_string()),
+        ..change_history::ChangeEntry::default()
+    };
+    let notes = |dir: &Path, name: &str| -> usize {
+        change_history::ChangeLog::load(dir, name)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|e| e.kind == change_history::RECOVERY_NOTE_KIND)
+            .count()
+    };
+    let make_legacy = |dir: &Path, name: &str, modified: std::time::SystemTime| {
+        let mut app = test_app();
+        open_test_project(&mut app, dir, name);
+        let state = app.current_project_state();
+        app.writer.flush();
+        eframe::App::on_exit(&mut app, None);
+        drop(app);
+        let file = project_file_path(dir, name);
+        // The pre-stamp format: the state itself, with nothing around it.
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        file
+    };
+    let now = std::time::SystemTime::now();
+    let minute = std::time::Duration::from_secs(60);
+
+    // An edit recorded after the file's modification time is noted.
+    let dir = unique_dir("legacy-stamp");
+    let after = make_legacy(&dir, "Legacy After", now - minute);
+    change_history::append_entries(&dir, "Legacy After", &[entry(now)]).unwrap();
+    let mut app = test_app();
+    app.open_project_file(&after);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert_eq!(notes(&dir, "Legacy After"), 1);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    // One recorded before it is part of the project: no note.
+    let before = make_legacy(&dir, "Legacy Before", now);
+    change_history::append_entries(&dir, "Legacy Before", &[entry(now - minute)]).unwrap();
+    let mut app = test_app();
+    app.open_project_file(&before);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert_eq!(notes(&dir, "Legacy Before"), 0);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Issue #149 (round-2 review of PR #172) ----------------------------------------------------
+
+/// Issue #149 round 2 (HIGH) — "Clear leftovers…" acts only on the name its files were found for.
+/// "Aaa Study" is refused for its leftovers; the user then retypes "Wing Study", a live project.
+/// Retyping forgets the leftovers and closes the confirmation, so nothing of Wing Study's — or
+/// of Aaa Study's — is deleted by a later click.
+#[test]
+fn test_issue_149_clear_leftovers_never_acts_on_a_retyped_name() {
+    let dir = unique_dir("clear-retyped");
+    let (stale, live) = ("Aaa Study", "Wing Study");
+    // A live project with its own history, runs-side files and recovery data.
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, live);
+    other.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    other.writer.flush();
+    eframe::App::on_exit(&mut other, None);
+    drop(other);
+    let live_log = change_history::history_path(&dir, live);
+    assert!(live_log.exists() && project_file_path(&dir, live).exists());
+    let stale_log = change_history::history_path(&dir, stale);
+    std::fs::write(&stale_log, "{}\n").unwrap();
+
+    let mut app = test_app();
+    app.geometry.project_dir = dir.clone();
+    app.geometry.new_project_name = stale.to_string();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
+    click(&ctx, &mut app, &output, "New Project");
+    let output = frames_until_visible(&ctx, &mut app, &["Create"]);
+    click(&ctx, &mut app, &output, "Create");
+    let output = frames_until_visible(&ctx, &mut app, &["Clear leftovers…"]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    frames_until_visible(&ctx, &mut app, &["Clear leftover files?"]);
+    assert!(app.geometry.clear_leftovers_confirm_open);
+    assert_eq!(app.geometry.new_project_leftovers_for, stale);
+
+    // The name is retyped while the confirmation is up.
+    app.geometry.new_project_name = live.to_string();
+    frame(&ctx, &mut app, vec![]);
+    assert!(
+        !app.geometry.clear_leftovers_confirm_open && app.geometry.new_project_leftovers.is_empty(),
+        "any edit of the name forgets the leftovers"
+    );
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        !text_list(&output).iter().any(|t| t == "Clear leftovers…"),
+        "no action is offered for the new name"
+    );
+    assert!(live_log.exists() && project_file_path(&dir, live).exists());
+    assert!(stale_log.exists(), "and nothing was deleted at all");
+
+    // Even a confirmation that somehow stays open acts on the name the files were found for.
+    app.geometry.new_project_name = stale.to_string();
+    app.geometry.new_project_leftovers = vec!["x".to_string()];
+    app.geometry.new_project_leftovers_for = stale.to_string();
+    app.geometry.new_project_dialog_open = true;
+    let output = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &output, "Clear leftovers…");
+    let confirm = frames_until_visible(
+        &ctx,
+        &mut app,
+        &["Clear leftover files?", "Clear leftovers"],
+    );
+    click(&ctx, &mut app, &confirm, "Clear leftovers");
+    assert!(!stale_log.exists(), "the named leftover was cleared");
+    assert!(live_log.exists(), "the live project's history was not");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (HIGH) — `clear_leftovers` itself refuses a name that is not a plain
+/// project name (a path that reaches out of the folder) and a project that exists.
+#[test]
+fn test_issue_149_clear_leftovers_refuses_traversal_and_a_live_project() {
+    let outer = unique_dir("clear-traversal");
+    let dir = outer.join("projects");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A file the traversal would reach: `<dir>\..\x.history.jsonl`.
+    let reachable = outer.join("x.history.jsonl");
+    std::fs::write(&reachable, "{}\n").unwrap();
+    for bad in ["..\\x", "../x", "", "  ", "a/b", "C:\\x"] {
+        let problem = crate::project::clear_leftovers(&dir, bad).unwrap_err();
+        assert!(
+            problem.contains("not a usable project name"),
+            "{bad}: {problem}"
+        );
+        assert!(
+            crate::project::leftover_files(&dir, bad).is_empty(),
+            "{bad}"
+        );
+    }
+    assert!(reachable.exists(), "nothing outside the folder was touched");
+
+    // A project that exists: its files are its own.
+    crate::project::create(&dir, "Live Study", crate::project::Units::Meters).unwrap();
+    let log = change_history::history_path(&dir, "Live Study");
+    std::fs::write(&log, "{}\n").unwrap();
+    let problem = crate::project::clear_leftovers(&dir, "Live Study").unwrap_err();
+    assert!(problem.contains("exists in this folder"), "{problem}");
+    assert!(log.exists());
+    assert!(crate::project::leftover_files(&dir, "Live Study").is_empty());
+    let _ = std::fs::remove_dir_all(&outer);
+}
+
+/// Issue #149 round 2 (HIGH) — A second session that cannot apply the first one's marker and
+/// ends with the history still unwritable adds its edits to the marker; it does not replace it.
+/// Once the history works, every edit of both sessions reaches it.
+#[test]
+fn test_issue_149_a_second_session_adds_to_the_marker_instead_of_replacing_it() {
+    let dir = unique_dir("marker-two-sessions");
+    let name = "Two Sessions";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    eframe::App::on_exit(&mut app, None); // session 1: edit 20 → 41 is in the marker
+    drop(app);
+    assert_eq!(
+        change_history::read_behind_marker(&dir, name)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Session 2: the history still fails, so the marker is not applied; one more edit, then exit.
+    let mut app = test_app();
+    app.open_project_file(&file);
+    assert!(app.marker_from_earlier_session && app.history_behind);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 50.0);
+    app.writer.flush();
+    assert!(app.history_hold);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let marker = change_history::read_behind_marker(&dir, name)
+        .unwrap()
+        .unwrap();
+    let news: Vec<_> = marker
+        .iter()
+        .filter_map(|e| e.new_value.as_deref())
+        .collect();
+    assert_eq!(news, ["41", "50"], "both sessions' edits, in order");
+    assert_eq!(saved_chords_of(&file), 50.0);
+
+    // Session 3: the history works; both edits are added and named.
+    std::fs::remove_dir_all(&log).unwrap();
+    let mut app = test_app();
+    app.open_project_file(&file);
+    let banner = app.recovery_banner.clone().expect("named");
+    assert!(
+        banner.problem.contains("2 edits were saved"),
+        "{}",
+        banner.problem
+    );
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("\"41\"") && text.contains("\"50\""), "{text}");
+    assert!(!change_history::behind_marker_path(&dir, name).exists());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (HIGH) — Given the earlier session's marker could not be applied at open,
+/// When this session's history works again, Then the marker is applied (the earlier session's
+/// edits reach the history, with a note) rather than deleted.
+#[test]
+fn test_issue_149_an_unapplied_marker_is_applied_when_the_history_catches_up() {
+    let dir = unique_dir("marker-catch-up");
+    let name = "Catch Up";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let mut app = test_app();
+    app.open_project_file(&file);
+    assert!(app.marker_from_earlier_session);
+    std::fs::remove_dir_all(&log).unwrap(); // the history can be written now
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 60.0);
+    app.writer.flush();
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("\"41\"") && text.contains("\"60\""),
+        "the earlier session's edit was applied, not dropped: {text}"
+    );
+    assert!(!change_history::behind_marker_path(&dir, name).exists());
+    assert!(!app.history_behind && !app.marker_from_earlier_session);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (MEDIUM) — The marker is written only after the writer has put the project
+/// on disk. If the project could not be saved, nothing is written that says its edits are in it:
+/// "save anyway" fails, the save stays held, and no marker exists.
+#[test]
+fn test_issue_149_no_marker_is_written_when_the_project_could_not_be_saved() {
+    let dir = unique_dir("marker-after-save");
+    let name = "Marker After Save";
+    let (mut app, _ctx, file, _log) = project_with_unwritable_history(&dir, name);
+    // The project file can no longer be replaced: a folder stands in its place.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
+    assert!(app.save_project_anyway().is_err());
+    assert!(
+        !change_history::behind_marker_path(&dir, name).exists(),
+        "a marker would say the edit is in a project that does not have it"
+    );
+    assert!(app.history_hold, "the hold stays");
+    assert!(app.deferred_save.is_some(), "the save is still wanted");
+    assert!(!app.pending_state_edits.is_empty());
+    let banner = app
+        .project_banner
+        .clone()
+        .expect("the failed save is named");
+    assert!(
+        banner.problem.contains("The project could not be saved"),
+        "{}",
+        banner.problem
+    );
+    // The folder is fixed: it works, and then the marker is written.
+    std::fs::remove_dir_all(&file).unwrap();
+    app.save_project_anyway().unwrap();
+    assert!(change_history::behind_marker_path(&dir, name).exists());
+    assert_eq!(saved_chords_of(&file), 41.0);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (LOW) — When the marker cannot be written at exit either, the next launch
+/// still says that the project is newer than its history, and by which edits (the app's own state
+/// file, in another folder, carries it).
+#[test]
+fn test_issue_149_a_marker_that_could_not_be_written_is_raised_at_the_next_launch() {
+    let dir = unique_dir("marker-unwritable");
+    let name = "No Marker";
+    let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    std::fs::create_dir_all(change_history::behind_marker_path(&dir, name)).unwrap();
+    eframe::App::on_exit(&mut app, None);
+    let persisted = app.persisted_state();
+    drop(app);
+    assert_eq!(saved_chords_of(&file), 41.0, "the project was saved");
+    assert_eq!(persisted.unrecorded_history.len(), 1);
+    assert_eq!(persisted.unrecorded_history[0].project_name, name);
+
+    std::fs::remove_dir_all(change_history::behind_marker_path(&dir, name)).unwrap();
+    std::fs::remove_dir_all(&log).unwrap();
+    let mut app = relaunch(persisted);
+    assert_eq!(app.unrecorded_history.len(), 1, "raised at the launch");
+    assert!(app.unrecorded_history[0]
+        .edits
+        .iter()
+        .any(|e| e.contains("Domain downstream (chords)")));
+    let ctx = egui::Context::default();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(text_list(&output).iter().any(|t| t == UNRECORDED_TITLE));
+    // Kept until the user has seen it: the state it will persist still carries it.
+    assert_eq!(app.persisted_state().unrecorded_history.len(), 1);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 2 (HIGH) — The hold's strip is drawn from the hold itself, so no other
+/// message can hide it: here a write failure puts its own banner in the banner slot, and the
+/// strip is still painted, with its action, until the hold clears.
+#[test]
+fn test_issue_149_another_banner_cannot_hide_the_hold_strip() {
+    let dir = unique_dir("hold-strip");
+    let name = "Strip Study";
+    let (mut app, ctx, _file, log) = project_with_unwritable_history(&dir, name);
+    app.project_banner = Some(ErrorBanner::new(
+        "The autosave could not be written: disk full.",
+        "Free some space.",
+        "Dismiss",
+    ));
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frame(&ctx, &mut app, vec![]);
+    let painted = text_list(&output);
+    assert!(
+        painted.iter().any(|t| t == HISTORY_HOLD_TITLE)
+            && painted.iter().any(|t| t == SAVE_ANYWAY_LABEL)
+            && painted
+                .iter()
+                .any(|t| t.contains("The autosave could not be written")),
+        "{painted:?}"
+    );
+    // Dismissing the other banner does not touch the strip either.
+    app.project_banner = None;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(text_list(&output).iter().any(|t| t == HISTORY_HOLD_TITLE));
+    // It goes when the hold clears.
+    std::fs::remove_dir_all(&log).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 42.0);
+    app.writer.flush();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(!app.history_hold);
+    assert!(!text_list(&output).iter().any(|t| t == HISTORY_HOLD_TITLE));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- Issue #124: the docking layout is saved and restored (TOR-01-2br2JLj) --------------------
@@ -11164,85 +12513,6 @@ fn test_issue_123_every_gutter_still_resizes_the_panels() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Issue #123: a gutter still resizes from the keyboard. With the gutter focused, Shift or Ctrl
-/// with the arrow keys moves it (UX Baseline: operable by keyboard alone). The gutter's widget is
-/// found by pressing on it (`Context::dragged_id`) and focused through `Memory::request_focus`;
-/// egui_dock 0.13's separators are not in the Tab order (checked: 24 stops, none a gutter), which
-/// this change does not touch.
-#[test]
-fn test_issue_123_a_focused_gutter_resizes_with_ctrl_or_shift_and_the_arrow_keys() {
-    let (dir, mut app, ctx) = dock_app("issue123-keys");
-    let step = |app: &mut StokesFoamApp,
-                ctx: &egui::Context,
-                modifiers: egui::Modifiers,
-                events: Vec<egui::Event>| {
-        let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
-            events,
-            modifiers,
-            ..Default::default()
-        };
-        eframe::App::raw_input_hook(app, ctx, &mut input);
-        let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
-    };
-    // Find the Model Tree | Viewport gutter widget by dragging it a few points.
-    let (_, centre, _) = dock_gutters(&app)[0];
-    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(centre)]);
-    frame(&ctx, &mut app, vec![pointer(centre, true)]);
-    frame(
-        &ctx,
-        &mut app,
-        vec![egui::Event::PointerMoved(centre + egui::vec2(12.0, 0.0))],
-    );
-    let gutter = ctx.dragged_id().expect("the gutter is being dragged");
-    frame(
-        &ctx,
-        &mut app,
-        vec![pointer(centre + egui::vec2(12.0, 0.0), false)],
-    );
-    // On Windows egui-winit reports Ctrl as both `ctrl` and `command`.
-    let ctrl = egui::Modifiers {
-        ctrl: true,
-        command: true,
-        ..egui::Modifiers::NONE
-    };
-    for modifiers in [egui::Modifiers::SHIFT, ctrl] {
-        ctx.memory_mut(|m| m.request_focus(gutter));
-        // The modifier is held for a frame before the key, as a person's hand does.
-        step(&mut app, &ctx, modifiers, vec![]);
-        step(&mut app, &ctx, modifiers, vec![]);
-        let before = dock_panel(&app, "Model Tree").width();
-        step(
-            &mut app,
-            &ctx,
-            modifiers,
-            vec![key(egui::Key::ArrowRight, modifiers)],
-        );
-        step(&mut app, &ctx, modifiers, vec![]);
-        step(&mut app, &ctx, modifiers, vec![]);
-        let after_right = dock_panel(&app, "Model Tree").width();
-        assert!(
-            after_right - before > 10.0,
-            "{modifiers:?}+ArrowRight on the focused gutter grew the Model Tree by {}",
-            after_right - before
-        );
-        step(
-            &mut app,
-            &ctx,
-            modifiers,
-            vec![key(egui::Key::ArrowLeft, modifiers)],
-        );
-        step(&mut app, &ctx, modifiers, vec![]);
-        step(&mut app, &ctx, modifiers, vec![]);
-        let back = dock_panel(&app, "Model Tree").width();
-        assert!(
-            (back - before).abs() < 1.5,
-            "{modifiers:?}+ArrowLeft undid the move ({before} -> {back})"
-        );
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// Issue #123 / UX Baseline "Layout floor": with the wider gutters, the Geometry dock at the
 /// 1024 x 768 minimum window still holds its four panels inside the window, apart by their
 /// gutters, with no text cut at a side or shortened.
@@ -11324,6 +12594,229 @@ fn test_issue_151_mesh_log_message_names_the_file_that_was_written() {
     );
 }
 
+/// Issue #118: the app state file saved before the dock layout (#124, e80eb5f) and the General
+/// settings (#73) existed — written by the app's own serializer at e80eb5f's parent (see
+/// `tests/golden/README.md`) — still loads: the window, tab and last project come back, and the
+/// later `layout` and `general` fields default.
+#[test]
+fn test_issue_118_state_file_from_before_the_dock_layout_still_loads() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/e80eb5f-parent/app-state.json");
+    let bytes = std::fs::read(path).unwrap();
+    let state: PersistedState = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("the old app state file no longer loads: {e}"));
+    let window = state.window.expect("the window placement");
+    assert_eq!(window.normal, [100, 80, 1380, 860]);
+    assert!(!window.maximized);
+    assert_eq!(window.dpi, 96);
+    assert_eq!(state.active_tab, 2);
+    assert_eq!(
+        state.last_project_dir,
+        Some(std::path::PathBuf::from("C:/projects/wing"))
+    );
+    assert_eq!(state.last_project_name.as_deref(), Some("Wing Study"));
+    assert_eq!(state.openfoam, OpenFoamChoice::default());
+    assert_eq!(state.layout, None, "defaulted: no saved dock layout");
+    assert_eq!(state.general, GeneralSettings::default(), "defaulted");
+    // With no saved layout the dock opens in its default arrangement.
+    assert_eq!(
+        layout_to_json(&restored_layout(state.layout.as_ref())),
+        None
+    );
+}
+
+/// Issue #118: the oldest app state file that can be built from history — 89ca4b3 (2026-11-22),
+/// when the crash-safe `app-state.json` replaced eframe's storage — holds only the window, the
+/// active tab and the last project. Every field added since (`openfoam`, `layout`, `general`,
+/// and any later one such as the unrecorded-history marker) must default when it is missing, so a
+/// state file written by any earlier version still opens.
+#[test]
+fn test_issue_118_oldest_app_state_file_still_loads_and_later_fields_default() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/89ca4b3/app-state.json");
+    let bytes = std::fs::read(path).unwrap();
+    let state: PersistedState = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("the oldest app state file no longer loads: {e}"));
+    let window = state.window.expect("the window placement");
+    assert_eq!(window.normal, [100, 80, 1380, 860]);
+    assert!(window.maximized);
+    assert_eq!(
+        window.dpi, 0,
+        "defaulted: saved before the DPI was recorded"
+    );
+    assert_eq!(state.active_tab, 1);
+    assert_eq!(
+        state.last_project_dir,
+        Some(std::path::PathBuf::from("C:/projects/wing"))
+    );
+    assert_eq!(state.last_project_name.as_deref(), Some("Wing Study"));
+    // The unrecorded-history record (#149) is later still: absent means none.
+    assert!(state.unrecorded_history.is_empty());
+    // Everything added after 89ca4b3 is at its default.
+    let expected = PersistedState {
+        window: state.window,
+        active_tab: 1,
+        last_project_dir: state.last_project_dir.clone(),
+        last_project_name: state.last_project_name.clone(),
+        ..PersistedState::default()
+    };
+    assert_eq!(state, expected);
+    // And it round-trips through today's writer and reader.
+    let rewritten = serde_json::to_vec_pretty(&state).unwrap();
+    let reread: PersistedState = serde_json::from_slice(&rewritten).unwrap();
+    assert_eq!(reread, state);
+}
+
+// ---- Issue #149 (round-3 review of PR #172) ----------------------------------------------------
+
+/// Issue #149 round 3 — Edits that no history and no marker records survive launches and
+/// recoveries: seeded from the state file, shown on a strip of their own (which a recovery's
+/// banner cannot overwrite), written back with the rest of the state, and gone only when the
+/// user has seen them.
+#[test]
+fn test_issue_149_unrecorded_edits_survive_launches_and_a_recovery_until_acknowledged() {
+    let dir = unique_dir("unrecorded-durable");
+    let name = "Durable Study";
+    let mut persisted = force_stopped_mid_edit(&dir, name, 0);
+    persisted.unrecorded_history = vec![UnrecordedHistory {
+        project_dir: dir.clone(),
+        project_name: "Other Study".to_string(),
+        edits: vec!["Domain downstream (chords): 20 → 41".to_string()],
+        total_edits: 1,
+        earlier_session: false,
+    }];
+
+    // Launch 1, with a recovery in between: the entry is still there, and on screen.
+    let (mut app, ctx, _) = relaunch_and_click_recover(persisted);
+    assert_eq!(app.unrecorded_history.len(), 1);
+    assert!(app.unrecorded_history[0].earlier_session);
+    let output = frame(&ctx, &mut app, vec![]);
+    let painted = text_list(&output);
+    assert!(
+        painted.iter().any(|t| t == UNRECORDED_TITLE)
+            && painted
+                .iter()
+                .any(|t| t.contains("'Other Study' was saved with 1 edit"))
+            && painted
+                .iter()
+                .any(|t| t.contains("Domain downstream (chords)")),
+        "{painted:?}"
+    );
+    // Written back with the rest of the state, so the next launch has it too.
+    let carried = app.persisted_state();
+    assert_eq!(carried.unrecorded_history.len(), 1);
+    // A later catch-up of this run's own history does not touch an earlier session's list.
+    app.history_behind = true;
+    app.history_caught_up();
+    assert_eq!(app.unrecorded_history.len(), 1);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    // Launch 2 (no project to recover this time): still there, and on screen.
+    let mut again = relaunch(carried);
+    assert_eq!(again.unrecorded_history.len(), 1);
+    let ctx = egui::Context::default();
+    frames_until_visible(
+        &ctx,
+        &mut again,
+        &[UNRECORDED_TITLE, UNRECORDED_DISCARD_LABEL],
+    );
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 3 — A failure the writer reported before this save must not read as this save
+/// failing: "save anyway" counts only its own result.
+#[test]
+fn test_issue_149_a_stale_write_failure_is_not_this_saves_failure() {
+    let dir = unique_dir("stale-failure");
+    let name = "Stale Failure";
+    let (mut app, _ctx, file, _log) = project_with_unwritable_history(&dir, name);
+    // An earlier project save failed on the writer thread (a folder stood in the file's place)
+    // and its report is still waiting to be read.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
+    app.save_project_file(app.current_project_state());
+    app.writer.flush();
+    // The problem is gone; this save can succeed.
+    std::fs::remove_dir_all(&file).unwrap();
+    app.save_project_anyway()
+        .expect("this save succeeded: the old failure is not its failure");
+    assert_eq!(saved_chords_of(&file), 41.0);
+    assert!(change_history::behind_marker_path(&dir, name).exists());
+    // The old failure was still shown for what it was.
+    assert!(app.project_banner.is_some());
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 3 — "Clear leftovers" refuses a project that is open in a window, even when
+/// its project file has been deleted under it: its history and recovery data are in use.
+#[test]
+fn test_issue_149_clear_leftovers_refuses_a_project_open_in_a_window() {
+    let dir = unique_dir("clear-open");
+    let name = "Open Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 30.0);
+    app.writer.flush();
+    std::fs::remove_file(project_file_path(&dir, name)).unwrap();
+    let log = change_history::history_path(&dir, name);
+    assert!(log.exists());
+    let problem = crate::project::clear_leftovers(&dir, name).unwrap_err();
+    assert!(
+        problem.contains("is open in a StokesFOAM window"),
+        "{problem}"
+    );
+    assert!(log.exists(), "the open project's history was not deleted");
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    // Closed (its lock released): now they are leftovers and can be cleared.
+    assert!(crate::project::clear_leftovers(&dir, name).unwrap() > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #149 round 3 — An unreadable marker set aside by "save anyway" is told to the user, by
+/// the file name it was set aside under, and a second one does not replace the first.
+#[test]
+fn test_issue_149_an_unreadable_marker_is_set_aside_and_named() {
+    let dir = unique_dir("marker-aside");
+    let name = "Aside Study";
+    let (mut app, _ctx, _file, _log) = project_with_unwritable_history(&dir, name);
+    let marker = change_history::behind_marker_path(&dir, name);
+    std::fs::write(&marker, "garbage one").unwrap();
+    app.save_project_anyway().unwrap();
+    let banner = app.project_banner.clone().expect("saved-ahead notice");
+    assert!(
+        banner
+            .next_action
+            .contains("Aside Study.history-behind.json.unreadable'"),
+        "{}",
+        banner.next_action
+    );
+    // Again: another unreadable marker takes the next free name.
+    std::fs::write(&marker, "garbage two").unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 43.0);
+    app.save_project_anyway().unwrap();
+    let banner = app.project_banner.clone().expect("saved-ahead notice");
+    assert!(
+        banner.next_action.contains(".unreadable.2'"),
+        "{}",
+        banner.next_action
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            marker.with_file_name("Aside Study.history-behind.json.unreadable")
+        )
+        .unwrap(),
+        "garbage one"
+    );
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #123 (review): the snap radius is scoped, not global. A control that is not beside a
 /// dock gutter keeps egui's 5 pt snap: a press 3 pt below a dock tab's close button (in the panel
 /// body, far from any gutter) still closes the tab, and a press 3 pt above a checkbox still
@@ -11357,6 +12850,783 @@ fn test_issue_123_controls_away_from_a_gutter_keep_their_snap() {
     assert_ne!(
         app.run_monitoring.convergence_enabled, before,
         "a press 3 pt above the checkbox toggled it"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #118: the key tree of a fully populated current `PersistedState` (the app state file)
+/// matches the recorded snapshot; a field added, removed or renamed fails with its path.
+#[test]
+fn test_issue_118_app_state_keys_match_the_recorded_snapshot() {
+    crate::project_state::schema_guard_tests::assert_key_tree(
+        "PersistedState",
+        &[populated_persisted_state_json()],
+    );
+}
+
+/// A fully populated current `PersistedState` (the app state file) as JSON, for the schema guard.
+pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
+    use wsl2_bridge::installation::{OpenFoamInstallation, OpenFoamVersion};
+    let installation = OpenFoamInstallation::new("Ubuntu", "/opt/openfoam", OpenFoamVersion::V2406);
+    let state = PersistedState {
+        window: Some(window_placement::Placement {
+            normal: [100, 80, 1380, 860],
+            maximized: true,
+            dpi: 144,
+        }),
+        active_tab: 1,
+        last_project_dir: Some(std::path::PathBuf::from("C:/projects/wing")),
+        last_project_name: Some("Wing Study".to_string()),
+        openfoam: OpenFoamChoice {
+            chosen: Some(installation.clone()),
+            added: vec![installation],
+        },
+        layout: Some(serde_json::json!("an opaque egui_dock value")),
+        general: GeneralSettings::default(),
+        unrecorded_history: vec![UnrecordedHistory {
+            project_dir: std::path::PathBuf::from("C:/projects/wing"),
+            project_name: "Wing Study".to_string(),
+            edits: vec!["Inlet velocity 25".to_string()],
+            total_edits: 7,
+            earlier_session: true,
+        }],
+    };
+    serde_json::to_value(&state).unwrap()
+}
+
+/// One frame with `modifiers` held, as a person holds Shift or Ctrl while pressing a key.
+fn step_with(
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    modifiers: egui::Modifiers,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+        events,
+        modifiers,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    ctx.run(input, |ctx| app.ui_frame(ctx, None))
+}
+
+/// Which of the dock's three gutters (`dock_gutters` order) the focus is on, if any.
+fn focused_gutter(app: &StokesFoamApp, ctx: &egui::Context) -> Option<usize> {
+    let rect = focused_rect(ctx)?;
+    dock_gutters(app)
+        .iter()
+        .position(|(_, centre, _)| rect.contains(*centre) && rect.width().min(rect.height()) <= 6.0)
+}
+
+/// Presses Tab (or Shift+Tab) until the focus is on a gutter; the gutters visited on the way, and
+/// whether every gutter was reached before the walk ended (focus gone) or `limit` presses.
+fn tab_walk_gutters(
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    backwards: bool,
+    limit: usize,
+) -> (Vec<usize>, usize) {
+    let modifiers = if backwards {
+        egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::NONE
+    };
+    let mut visited = Vec::new();
+    let mut presses = 0;
+    for _ in 0..limit {
+        step_with(app, ctx, modifiers, vec![key(egui::Key::Tab, modifiers)]);
+        step_with(app, ctx, modifiers, vec![]);
+        presses += 1;
+        if ctx.memory(|m| m.focused()).is_none() {
+            break;
+        }
+        if let Some(gutter) = focused_gutter(app, ctx) {
+            if !visited.contains(&gutter) {
+                visited.push(gutter);
+            }
+        }
+    }
+    (visited, presses)
+}
+
+/// Issue #177: the dock gutters are in the Tab order and Tab reaches all three, going forward and
+/// back, in each state of the Geometry Workspace: nothing imported, a mesh imported, and a mesh
+/// with a face selected. A disabled control on the way (the "Name selection as patch…" button
+/// with nothing selected) used to end the forward walk before the Log panel and the gutters.
+#[test]
+fn test_issue_177_tab_and_shift_tab_reach_every_gutter() {
+    for (state, import, select) in [
+        ("empty", false, false),
+        ("mesh", true, false),
+        ("mesh with a selection", true, true),
+    ] {
+        let (dir, mut app, ctx) = if import {
+            dock_app("issue177-reach")
+        } else {
+            let dir = unique_dir("issue177-reach-empty");
+            let mut app = test_app();
+            app.active_tab = 0;
+            let ctx = egui::Context::default();
+            for _ in 0..4 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            (dir, app, ctx)
+        };
+        if select {
+            app.geometry.selected_faces = vec![0];
+            frame(&ctx, &mut app, vec![]);
+        }
+        for backwards in [false, true] {
+            let (mut visited, presses) = tab_walk_gutters(&mut app, &ctx, backwards, 80);
+            visited.sort_unstable();
+            assert_eq!(
+                visited,
+                vec![0, 1, 2],
+                "{state}, {}: Tab visited gutters {visited:?} in {presses} presses",
+                if backwards { "Shift+Tab" } else { "Tab" }
+            );
+            // Leave the walk with nothing focused for the next direction.
+            ctx.memory_mut(|m| m.stop_text_input());
+            frame(&ctx, &mut app, vec![]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #177: a gutter reached by Tab resizes with keys alone: Shift or Ctrl with the arrow keys
+/// moves it, and the opposite arrow moves it back.
+#[test]
+fn test_issue_177_a_gutter_reached_by_tab_resizes_with_the_arrow_keys() {
+    let (dir, mut app, ctx) = dock_app("issue177-keys");
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+    for modifiers in [egui::Modifiers::SHIFT, ctrl] {
+        // Tab to the Model Tree | Viewport gutter, holding the modifier from the first Tab so the
+        // arrow keys are reserved for the gutter the moment it has focus.
+        let mut reached = false;
+        for _ in 0..80 {
+            step_with(
+                &mut app,
+                &ctx,
+                modifiers,
+                vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+            );
+            step_with(&mut app, &ctx, modifiers, vec![]);
+            if focused_gutter(&app, &ctx) == Some(0) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "{modifiers:?}: Tab reached the first gutter");
+        let before = dock_panel(&app, "Model Tree").width();
+        step_with(
+            &mut app,
+            &ctx,
+            modifiers,
+            vec![key(egui::Key::ArrowRight, modifiers)],
+        );
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        let grown = dock_panel(&app, "Model Tree").width() - before;
+        assert!(
+            grown > 10.0,
+            "{modifiers:?}+ArrowRight grew the Model Tree by {grown}"
+        );
+        step_with(
+            &mut app,
+            &ctx,
+            modifiers,
+            vec![key(egui::Key::ArrowLeft, modifiers)],
+        );
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        step_with(&mut app, &ctx, modifiers, vec![]);
+        let back = dock_panel(&app, "Model Tree").width();
+        assert!(
+            (back - before).abs() < 1.5,
+            "{modifiers:?}+ArrowLeft undid it ({before} -> {back})"
+        );
+        // Leave the focus before the next modifier.
+        ctx.memory_mut(|m| m.stop_text_input());
+        frame(&ctx, &mut app, vec![]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The fill painted for the gutter whose centre is `centre`: the narrow rectangle there.
+fn painted_gutter_fill(output: &egui::FullOutput, centre: egui::Pos2) -> Option<egui::Color32> {
+    fn walk(shape: &egui::Shape, centre: egui::Pos2, out: &mut Option<egui::Color32>) {
+        match shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains(centre)
+                    && r.rect.width().min(r.rect.height()) <= 6.0
+                    && r.rect.width().max(r.rect.height()) > 100.0 =>
+            {
+                *out = Some(r.fill);
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, centre, out)),
+            _ => {}
+        }
+    }
+    let mut out = None;
+    for clipped in &output.shapes {
+        walk(&clipped.shape, centre, &mut out);
+    }
+    out
+}
+
+/// Issue #177 / UX Baseline "Contrast" and "Keyboard & focus": the focused gutter is painted in
+/// the theme's focus colour, at least 3:1 against the panels beside it, and differently from an
+/// idle gutter.
+#[test]
+fn test_issue_177_the_focused_gutter_is_visibly_marked() {
+    let (dir, mut app, ctx) = dock_app("issue177-ring");
+    let centre = dock_gutters(&app)[0].1;
+    let idle = painted_gutter_fill(&frame(&ctx, &mut app, vec![]), centre).expect("idle gutter");
+    let mut focused_fill = None;
+    for _ in 0..80 {
+        step_with(
+            &mut app,
+            &ctx,
+            egui::Modifiers::NONE,
+            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        let output = step_with(&mut app, &ctx, egui::Modifiers::NONE, vec![]);
+        if focused_gutter(&app, &ctx) == Some(0) {
+            focused_fill = painted_gutter_fill(&output, centre);
+            break;
+        }
+    }
+    let focused = focused_fill.expect("the first gutter was focused and painted");
+    assert_ne!(
+        focused, idle,
+        "a focused gutter looks different from an idle one"
+    );
+    let panel = ctx.style().visuals.panel_fill;
+    let rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
+    let ratio = theme::contrast_ratio(rgb(focused), rgb(panel));
+    assert!(
+        ratio >= 3.0,
+        "the focused gutter {focused:?} against the panel {panel:?}: {ratio:.2}:1, under 3:1"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The widgets Tab (or Shift+Tab) visits on the current screen, in order, starting from nothing
+/// focused and ending where focus leaves the screen (nothing focused again): their rectangles.
+/// `limit` stops a walk that never ends.
+fn walk_the_tab_order(
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    backwards: bool,
+    limit: usize,
+) -> Vec<(egui::Rect, bool)> {
+    let modifiers = if backwards {
+        egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::NONE
+    };
+    // Start from nothing focused.
+    ctx.memory_mut(|m| m.stop_text_input());
+    frame(ctx, app, vec![]);
+    let mut stops = Vec::new();
+    for _ in 0..limit {
+        step_with(app, ctx, modifiers, vec![key(egui::Key::Tab, modifiers)]);
+        step_with(app, ctx, modifiers, vec![]);
+        let stop = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .map(|r| (r.rect, r.enabled()));
+        match stop {
+            // Focus came back to the first stop: the walk went all the way round.
+            Some(stop) if stops.first() == Some(&stop) => break,
+            Some(stop) => stops.push(stop),
+            // Focus left the screen (or was dropped).
+            None => break,
+        }
+    }
+    stops
+}
+
+/// Issue #177: Tab and Shift+Tab walk the whole screen: the stops going forward are exactly the
+/// stops going backward, so no control is cut off from either direction. A disabled control that
+/// takes the focus and drops it (egui 0.28) ends the forward walk early and leaves the controls
+/// after it to the backward walk only.
+fn assert_the_tab_order_is_whole(
+    label: &str,
+    app: &mut StokesFoamApp,
+    ctx: &egui::Context,
+    min_stops: usize,
+) {
+    // A control is named by its top-left corner: its width can differ between the two walks (a
+    // field is wider while it is being edited).
+    let key_of = |r: &egui::Rect| format!("{:.0},{:.0}", r.min.x, r.min.y);
+    let forward_stops = walk_the_tab_order(app, ctx, false, 200);
+    let backward_stops = walk_the_tab_order(app, ctx, true, 200);
+    // A disabled control is drawn and announced but is never a stop.
+    for (rect, enabled) in forward_stops.iter().chain(&backward_stops) {
+        assert!(
+            *enabled,
+            "{label}: a disabled control at {rect:?} is a Tab stop"
+        );
+    }
+    let mut forward: Vec<String> = forward_stops.iter().map(|(r, _)| key_of(r)).collect();
+    let mut backward: Vec<String> = backward_stops.iter().map(|(r, _)| key_of(r)).collect();
+    eprintln!(
+        "TABSTOPS {label}: {} forward, {} backward",
+        forward.len(),
+        backward.len()
+    );
+    assert!(
+        forward.len() < 200 && backward.len() < 200,
+        "{label}: a Tab walk that never ends"
+    );
+    // A known minimum, so a trap that cuts both walks short the same way still fails.
+    assert!(
+        forward.len() >= min_stops,
+        "{label}: Tab reached {} controls, fewer than the {min_stops} this screen has",
+        forward.len()
+    );
+    forward.sort();
+    backward.sort();
+    let only_backward: Vec<&String> = backward.iter().filter(|k| !forward.contains(k)).collect();
+    let only_forward: Vec<&String> = forward.iter().filter(|k| !backward.contains(k)).collect();
+    assert!(
+        only_backward.is_empty() && only_forward.is_empty(),
+        "{label}: Tab and Shift+Tab visit different controls. Only going backward: \
+         {only_backward:?}. Only going forward: {only_forward:?}. (A disabled control ended a \
+         walk early.)"
+    );
+}
+
+/// Issue #177 (UX Baseline "Keyboard & focus", WCAG 2.1.1, 2.1.2, 2.4.3): on every screen, empty
+/// and with data, with controls disabled and enabled, the Tab order is whole going either way,
+/// and on the Geometry Workspace the Tab order includes all three dock gutters.
+#[test]
+fn test_issue_177_tab_and_shift_tab_walk_every_screen_whole() {
+    use case_writer::wizard_state::PatchRole;
+    WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
+
+    // Empty: nothing imported, meshed or run.
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    for tab in 0..WORKFLOW_TABS.len() {
+        app.active_tab = tab;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        // The stop counts the screens have today, less a margin of about a fifth.
+        let min_stops = [18, 18, 5, 7, 5, 6][tab];
+        assert_the_tab_order_is_whole(&format!("empty, tab {tab}"), &mut app, &ctx, min_stops);
+    }
+
+    // Populated: a meshed case, with Case Setup started (Solve disabled until every step is
+    // valid), a geometry with nothing selected (its "Name selection as patch…" disabled) and then
+    // with a face selected (enabled).
+    let (dir, _case_dir, mut app, ctx, _) = s02_app("issue177-walk", 1);
+    mesh_through_s02(&ctx, &mut app);
+    app.mesh.override_recorded = true;
+    app.case_setup.start(
+        SolverFamily::SteadyIncompressibleRans,
+        &[
+            MeshPatch {
+                name: "wing".to_string(),
+                patch_type: Some("wall".to_string()),
+            },
+            MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            },
+        ],
+    );
+    app.case_setup.wizard.patch_roles[0].role = Some(PatchRole::Wall);
+    app.case_setup.wizard.patch_roles[1].role = Some(PatchRole::Freestream);
+    WINDOW_SIZE.with(|s| s.set(MIN_CLIENT));
+    for tab in [0, 1, 3, 4, 5] {
+        app.active_tab = tab;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let min_stops = match tab {
+            0 => 36,
+            1 => 34,
+            3 => 7,
+            4 => 5,
+            _ => 6,
+        };
+        assert_the_tab_order_is_whole(&format!("populated, tab {tab}"), &mut app, &ctx, min_stops);
+    }
+    app.active_tab = 2;
+    for step in 0..4 {
+        app.case_setup.step_index = step;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert_the_tab_order_is_whole(
+            &format!("populated, Case Setup step {step}"),
+            &mut app,
+            &ctx,
+            [7, 12, 10, 5][step],
+        );
+    }
+    app.active_tab = 0;
+    app.geometry.selected_faces = vec![0];
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_the_tab_order_is_whole("populated, Geometry with a selection", &mut app, &ctx, 37);
+    WINDOW_SIZE.with(|s| s.set(SCREEN));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #177 (review): with a modal dialog open (the Recover Project? prompt), Tab and Shift+Tab
+/// stay inside it and focus is never lost; when it closes the dock's Tab order is whole again and
+/// reaches every gutter.
+#[test]
+fn test_issue_177_a_modal_keeps_tab_inside_it_and_gives_the_screen_back_on_close() {
+    let (dir, mut app, ctx) = dock_app("issue177-modal");
+    app.geometry.recover_dialog_open = true;
+    app.geometry.recover_needs_initial_focus = true;
+    for _ in 0..4 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let (discard, recover) = app
+        .geometry
+        .recover_button_ids
+        .expect("the prompt was drawn");
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+        for press in 0..8 {
+            step_with(
+                &mut app,
+                &ctx,
+                modifiers,
+                vec![key(egui::Key::Tab, modifiers)],
+            );
+            step_with(&mut app, &ctx, modifiers, vec![]);
+            let focused = ctx.memory(|m| m.focused());
+            assert!(
+                focused == Some(discard) || focused == Some(recover),
+                "{modifiers:?} press {press}: focus left the prompt ({focused:?})"
+            );
+        }
+    }
+    // Closed: the screen behind it is whole again, gutters included.
+    app.geometry.recover_dialog_open = false;
+    ctx.memory_mut(|m| m.stop_text_input());
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let (mut visited, presses) = tab_walk_gutters(&mut app, &ctx, false, 80);
+    visited.sort_unstable();
+    assert_eq!(
+        visited,
+        vec![0, 1, 2],
+        "after the prompt closed, Tab visited gutters {visited:?} in {presses} presses"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- Issue #149 (round-4 review of PR #172) ----------------------------------------------------
+
+fn unrecorded(project: &str, listed: usize, total: usize) -> UnrecordedHistory {
+    UnrecordedHistory {
+        project_dir: PathBuf::from("."),
+        project_name: project.to_string(),
+        edits: (0..listed).map(|n| format!("Core count: → {n}")).collect(),
+        total_edits: total,
+        earlier_session: true,
+    }
+}
+
+/// Issue #149 round 4 (MEDIUM) — Discarding the unrecorded-edits record is destructive, so it asks:
+/// the dialog names the project and the number of edits, Cancel is the default (Enter keeps the
+/// list), Escape keeps it, hiding the strip keeps it, and only "Discard the record" clears it.
+#[test]
+fn test_issue_149_discarding_the_unrecorded_record_asks_first() {
+    let mut app = test_app();
+    app.unrecorded_history = vec![
+        unrecorded("Alpha Study", 3, 3),
+        unrecorded("Beta Study", 1, 1),
+    ];
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[UNRECORDED_TITLE, UNRECORDED_DISCARD_LABEL],
+    );
+
+    // A click on the button only opens the question.
+    click(&ctx, &mut app, &output, UNRECORDED_DISCARD_LABEL);
+    let dialog = frames_until_visible(&ctx, &mut app, &[UNRECORDED_CONFIRM_TITLE, "Cancel"]);
+    let painted = text_list(&dialog);
+    assert!(
+        painted.iter().any(|t| t.contains("'Alpha Study': 3 edits"))
+            && painted.iter().any(|t| t.contains("'Beta Study': 1 edit")),
+        "names the projects and the counts: {painted:?}"
+    );
+    assert!(app.any_modal_open());
+    assert_eq!(
+        app.unrecorded_history.len(),
+        2,
+        "nothing cleared by the click"
+    );
+
+    // Enter acts on the default, Cancel: the list is kept.
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.unrecorded_confirm_open, "the dialog closed");
+    assert_eq!(
+        app.unrecorded_history.len(),
+        2,
+        "Enter on the default kept the list"
+    );
+
+    // Escape keeps it too, and focus goes back to the button that opened the dialog.
+    let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_DISCARD_LABEL]);
+    click(&ctx, &mut app, &output, UNRECORDED_DISCARD_LABEL);
+    frames_until_visible(&ctx, &mut app, &[UNRECORDED_CONFIRM_TITLE]);
+    let invoker = app
+        .unrecorded_confirm_return
+        .expect("the dialog remembers its invoker");
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.unrecorded_confirm_open);
+    assert_eq!(app.unrecorded_history.len(), 2, "Escape kept the list");
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(invoker),
+        "Cancel returns focus to \"{UNRECORDED_DISCARD_LABEL}\""
+    );
+
+    // The strip can be hidden without clearing anything, and shown again.
+    let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_HIDE_LABEL]);
+    click(&ctx, &mut app, &output, UNRECORDED_HIDE_LABEL);
+    let hidden = frames_until_visible(&ctx, &mut app, &[UNRECORDED_TITLE, UNRECORDED_SHOW_LABEL]);
+    assert!(!text_list(&hidden)
+        .iter()
+        .any(|t| t == UNRECORDED_DISCARD_LABEL));
+    assert_eq!(app.unrecorded_history.len(), 2, "hiding keeps the record");
+    assert_eq!(app.persisted_state().unrecorded_history.len(), 2);
+    click(&ctx, &mut app, &hidden, UNRECORDED_SHOW_LABEL);
+
+    // Only the explicit button clears it.
+    let output = frames_until_visible(&ctx, &mut app, &[UNRECORDED_DISCARD_LABEL]);
+    click(&ctx, &mut app, &output, UNRECORDED_DISCARD_LABEL);
+    let dialog = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[UNRECORDED_CONFIRM_TITLE, UNRECORDED_CONFIRM_LABEL],
+    );
+    click(&ctx, &mut app, &dialog, UNRECORDED_CONFIRM_LABEL);
+    assert!(app.unrecorded_history.is_empty());
+    assert!(app.persisted_state().unrecorded_history.is_empty());
+    assert!(!app.unrecorded_confirm_open);
+}
+
+/// Issue #149 round 4 (LOW) — The record keeps the true number of missing edits, not just the
+/// first ten described: the strip says "and N more".
+#[test]
+fn test_issue_149_the_unrecorded_record_keeps_the_true_count() {
+    let dir = unique_dir("unrecorded-count");
+    let name = "Many Edits";
+    let (mut app, _ctx, _file, _log) = project_with_unwritable_history(&dir, name);
+    // Twelve more edits of different fields, none of which can be logged.
+    app.with_undo_snapshot(|app| {
+        app.geometry.domain.upstream_chords = 7.0;
+        app.geometry.domain.downstream_chords = 43.0;
+    });
+    for n in 0..12 {
+        app.pending_state_edits
+            .push(vec![change_history::ChangeEntry {
+                timestamp: format!("2026-11-23T10:00:{n:02}Z"),
+                kind: crate::state_history::PROJECT_EDIT_KIND.to_string(),
+                description: format!("Field {n}: 0 → 1"),
+                field: Some(format!("Field {n}")),
+                old_value: Some("0".to_string()),
+                new_value: Some("1".to_string()),
+                ..change_history::ChangeEntry::default()
+            }]);
+    }
+    let total = app.unwritten_history().len();
+    assert!(total > 10, "{total}");
+    // The marker cannot be written either.
+    std::fs::create_dir_all(change_history::behind_marker_path(&dir, name)).unwrap();
+    app.save_project_anyway().unwrap_err();
+    let record = &app.unrecorded_history[0];
+    assert_eq!(record.edits.len(), 10, "ten are described");
+    assert_eq!(record.edit_count(), total, "all are counted");
+    assert!(
+        record
+            .described()
+            .ends_with(&format!("and {} more", total - 10)),
+        "{}",
+        record.described()
+    );
+    // The strip says so.
+    let ctx = egui::Context::default();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.contains(&format!("{total} edits")) && t.contains(" more")),
+        "{:?}",
+        text_list(&output)
+    );
+    // An older state file without the count falls back to what it lists.
+    let old: UnrecordedHistory =
+        serde_json::from_str(r#"{"project_dir":".","project_name":"Old","edits":["a","b"]}"#)
+            .unwrap();
+    assert_eq!(old.edit_count(), 2);
+    assert_eq!(old.described(), "a; b");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #177 (review) with #149: the two confirmations ("Discard this record?" and "Save anyway
+/// and switch?") are modal states of the Tab walk. With one open, Tab and Shift+Tab stay on its
+/// own two buttons and focus is never lost; Cancel closes it; and the screen behind has a whole
+/// Tab order again (every gutter reached).
+#[test]
+fn test_issue_177_the_149_confirmations_keep_tab_inside_and_cancel_gives_the_screen_back() {
+    for which in ["Discard this record?", "Save anyway and switch?"] {
+        let (dir, mut app, ctx) = dock_app("issue177-confirm");
+        match which {
+            "Discard this record?" => {
+                app.unrecorded_history = vec![UnrecordedHistory {
+                    project_dir: dir.clone(),
+                    project_name: "Edge Study".to_string(),
+                    edits: vec!["Domain downstream (chords)".to_string()],
+                    total_edits: 1,
+                    earlier_session: false,
+                }];
+                app.unrecorded_confirm_open = true;
+                app.unrecorded_confirm_needs_focus = true;
+            }
+            _ => {
+                app.switch_confirm = Some(SwitchTarget::Open {
+                    dir: dir.clone(),
+                    name: "Other".to_string(),
+                });
+                app.switch_confirm_needs_focus = true;
+            }
+        }
+        for _ in 0..4 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let window = ctx
+            .memory(|m| m.area_rect(egui::Id::new(which)))
+            .unwrap_or_else(|| panic!("{which}: the dialog is open"));
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            let mut stops = Vec::new();
+            for press in 0..8 {
+                step_with(
+                    &mut app,
+                    &ctx,
+                    modifiers,
+                    vec![key(egui::Key::Tab, modifiers)],
+                );
+                step_with(&mut app, &ctx, modifiers, vec![]);
+                let rect = focused_rect(&ctx).unwrap_or_else(|| {
+                    panic!("{which}, {modifiers:?} press {press}: focus was lost")
+                });
+                assert!(
+                    window.expand(2.0).contains_rect(rect),
+                    "{which}, {modifiers:?} press {press}: focus left the dialog ({rect:?} vs {window:?})"
+                );
+                stops.push(rect.min);
+            }
+            stops.sort_by(|a, b| a.x.total_cmp(&b.x));
+            stops.dedup();
+            assert!(
+                stops.len() >= 2,
+                "{which}, {modifiers:?}: Tab reaches both of the dialog's buttons ({stops:?})"
+            );
+        }
+        // Escape cancels (the safe choice), and the screen behind is whole again.
+        step_with(
+            &mut app,
+            &ctx,
+            egui::Modifiers::NONE,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert!(
+            !app.unrecorded_confirm_open && app.switch_confirm.is_none(),
+            "{which}: Escape cancelled it"
+        );
+        ctx.memory_mut(|m| m.stop_text_input());
+        frame(&ctx, &mut app, vec![]);
+        let (mut visited, presses) = tab_walk_gutters(&mut app, &ctx, false, 120);
+        visited.sort_unstable();
+        assert_eq!(
+            visited,
+            vec![0, 1, 2],
+            "{which}: after Cancel, Tab visited gutters {visited:?} in {presses} presses"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #183: after "Discard the record" is confirmed from the keyboard, the button that opened
+/// the dialog is gone with the record, and focus lands on the open screen's workflow tab (the
+/// nearest control that remains), so the next Tab moves on instead of restarting at the menu bar.
+#[test]
+fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
+    let (dir, mut app, ctx) = dock_app("issue183");
+    // The Mesh tab is open (not the first tab), so landing on it differs from restarting at the
+    // first control of the window.
+    app.active_tab = 1;
+    app.unrecorded_history = vec![UnrecordedHistory {
+        project_dir: dir.clone(),
+        project_name: "Edge Study".to_string(),
+        edits: vec!["Domain downstream (chords)".to_string()],
+        total_edits: 1,
+        earlier_session: false,
+    }];
+    app.unrecorded_confirm_open = true;
+    app.unrecorded_confirm_needs_focus = true;
+    for _ in 0..4 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let none = egui::Modifiers::NONE;
+    // Cancel has focus (the safe default); Tab moves to "Discard the record"; Enter confirms.
+    step_with(&mut app, &ctx, none, vec![key(egui::Key::Tab, none)]);
+    step_with(&mut app, &ctx, none, vec![]);
+    step_with(&mut app, &ctx, none, vec![key(egui::Key::Enter, none)]);
+    for _ in 0..3 {
+        step_with(&mut app, &ctx, none, vec![]);
+    }
+    assert!(
+        app.unrecorded_history.is_empty(),
+        "the record was discarded"
+    );
+    assert!(!app.unrecorded_confirm_open, "the dialog closed");
+    let landed = focused_rect(&ctx).expect("focus did not go nowhere");
+    // The workflow bar is the top row (y 2 to 20); its first tab is the window's first control.
+    assert!(
+        landed.max.y < 30.0 && landed.min.x > 150.0,
+        "focus is on the open (second) workflow tab, not the first control: {landed:?}"
+    );
+    // The next Tab goes on from there rather than restarting at the first control.
+    step_with(&mut app, &ctx, none, vec![key(egui::Key::Tab, none)]);
+    step_with(&mut app, &ctx, none, vec![]);
+    let next = focused_rect(&ctx).expect("the next Tab still has somewhere to go");
+    assert!(
+        next.min.x > landed.min.x || next.min.y > landed.min.y,
+        "Tab moved on from {landed:?} to {next:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

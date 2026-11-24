@@ -526,6 +526,7 @@ impl ConvergenceStudyPanel {
     /// and the form while it is open.
     pub fn render(&mut self, ui: &mut egui::Ui) {
         self.poll();
+        let mut start_button = None;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mesh Convergence / GCI Study").strong());
             // Keyboard & focus baseline (TOR-01-21o2j3S pattern): the button carries a stable
@@ -533,10 +534,15 @@ impl ConvergenceStudyPanel {
             let running = self.is_running();
             let start = ui
                 .push_id(open_button_id(), |ui| {
-                    ui.add_enabled(!running, egui::Button::new("New Convergence Study…"))
+                    crate::widgets::skippable::add_enabled_skippable(
+                        ui,
+                        !running,
+                        egui::Button::new("New Convergence Study…"),
+                    )
                 })
                 .inner;
             self.open_button = Some(start.id);
+            start_button = Some(start.clone());
             if start.clicked() {
                 self.open_form();
             }
@@ -561,7 +567,13 @@ impl ConvergenceStudyPanel {
                 if let Some(study) = &self.current {
                     Self::render_case_table(ui, study);
                 }
-                if ui.button("Cancel study").clicked() {
+                let cancel = ui.button("Cancel study");
+                // The study button disabled itself when it was pressed: focus goes to Cancel, the
+                // nearest control still enabled, not back to the menu bar.
+                if let Some(start) = &start_button {
+                    crate::widgets::skippable::hand_focus_to(start, &cancel);
+                }
+                if cancel.clicked() {
                     self.cancel();
                 }
                 ui.ctx()

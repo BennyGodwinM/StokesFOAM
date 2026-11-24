@@ -1,0 +1,11 @@
+records: array
+records[]: object
+records[].case_dir: string
+records[].final_iteration: integer
+records[].id: string
+records[].locked: bool
+records[].log_path: string
+records[].source: object
+records[].source.Headless: string
+records[].started_at: string
+records[].status: string
