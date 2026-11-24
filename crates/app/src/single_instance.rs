@@ -476,6 +476,21 @@ pub fn should_show_window(is_first: bool) -> bool {
 mod tests {
     use super::*;
 
+    /// #192 review: the tests run on `Timings::PRODUCT` scaled, so the shipped values themselves
+    /// are pinned here — a change to any of them (or to their order) must be deliberate.
+    #[test]
+    fn test_issue_163_the_shipped_listener_timings_are_pinned() {
+        let p = Timings::PRODUCT;
+        assert_eq!(p.connect, std::time::Duration::from_millis(250));
+        assert_eq!(p.ack, std::time::Duration::from_millis(500));
+        assert_eq!(p.first_byte, std::time::Duration::from_millis(150));
+        assert!(
+            p.first_byte < p.ack,
+            "a silent client is dropped before the line wait ends"
+        );
+        assert_eq!(MAX_CONNECTIONS, 8);
+    }
+
     /// Issue #146 review: a folder that cannot be resolved is reported (its name and the cause),
     /// never hashed as given. Here the folder does not exist; the real launch makes it first, so
     /// this is what a folder removed in between would give.
@@ -987,21 +1002,33 @@ mod tests {
     fn test_issue_163_an_overlong_line_is_refused_and_the_listener_carries_on() {
         let (lock_name, _first, rx, port) = running_instance("long");
         let mut long = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        long.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
+        // #192 review: no wall-clock guesses. Read until the listener closes the connection —
+        // that is the moment it has handled the line — then check nothing was focused.
+        long.set_read_timeout(Some(GENEROUS)).unwrap();
         let mut line = vec![b'a'; 300];
         line.push(b'\n');
         long.write_all(&line).unwrap();
         let mut answer = Vec::new();
-        let _ = long.read_to_end(&mut answer);
+        // Closing with unread bytes is a reset on Windows: either way the listener is done.
+        match long.read_to_end(&mut answer) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(e) => panic!("the listener did not close the connection after the line: {e}"),
+        }
         assert!(answer.is_empty(), "no acknowledgement for a long line");
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
-                .is_err(),
+            rx.try_recv().is_err(),
             "a long line does not focus the window"
         );
-        assert!(signal_focus(&lock_name));
-        rx.recv_timeout(std::time::Duration::from_secs(1))
+        assert!(
+            wait_until(|| signal_focus(&lock_name)),
+            "a genuine launch is still acknowledged"
+        );
+        rx.recv_timeout(GENEROUS)
             .expect("a genuine launch still focuses");
     }
 

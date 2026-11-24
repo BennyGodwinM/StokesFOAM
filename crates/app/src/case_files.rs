@@ -372,7 +372,8 @@ mod tests {
     /// `File::open`, `read_range`, `read_to_string`) is added to it.
     #[test]
     fn test_mesh_stamp_counting_reads_only_through_the_meter() {
-        let source = include_str!("case_files.rs");
+        // A Windows checkout (core.autocrlf) has CRLF line ends: normalise them first.
+        let source = include_str!("case_files.rs").replace("\r\n", "\n");
         let start = source
             .find("fn mesh_stamp_counting(")
             .expect("the function is in this file");
