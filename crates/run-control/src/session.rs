@@ -234,6 +234,9 @@ pub struct RunSession {
     /// Issue #101 review: the stopped process could not be confirmed gone — Resume and Run stay
     /// off until the user has ended it (`wsl --shutdown`) and says so.
     pub process_unconfirmed: bool,
+    /// Issue #101 review: the case folder could not be marked (`mark_unconfirmed` failed), so
+    /// the marker file cannot refuse a new run; S-04 then gates Run in memory until acknowledged.
+    pub mark_failed: bool,
     /// Epic 5VCJdAl review (no silent fallback): set once the solver's `Time = …` lines turn
     /// out unreadable — no residual samples can be recorded and convergence cannot be detected.
     pub residual_notice: Option<String>,
@@ -911,6 +914,7 @@ impl RunSession {
             cleanup: None,
             cleanup_thread: None,
             process_unconfirmed: false,
+            mark_failed: false,
             final_write_note: None,
             residual_notice: None,
             original_stop_at: None,
@@ -1407,6 +1411,7 @@ impl RunSession {
     /// --shutdown`): Resume and Run are allowed again.
     pub fn acknowledge_process_gone(&mut self) {
         self.process_unconfirmed = false;
+        self.mark_failed = false;
         if let Err(e) = wsl2_bridge::clear_unconfirmed(&self.case_dir) {
             self.log_text.push_str(&format!(
                 "StokesFOAM: the unconfirmed-process mark could not be removed ({e}); delete \n                 the file .stokesfoam-unconfirmed-process in the case folder
@@ -1543,6 +1548,7 @@ impl RunSession {
                             .to_string(),
                     );
                     if let Err(e) = marked {
+                        self.mark_failed = true;
                         // The case could not be protected: say so, never pretend it is.
                         let note = self.stop_note.get_or_insert_with(String::new);
                         note.push_str(&format!(

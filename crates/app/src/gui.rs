@@ -3205,6 +3205,11 @@ impl StokesFoamApp {
         if crate::widgets::unconfirmed_banner::show(ui, &self.mesh.case_dir) {
             self.run_monitoring.acknowledge_process_gone();
         }
+        if self.run_monitoring.mark_failed()
+            && crate::widgets::unconfirmed_banner::show_unmarked(ui)
+        {
+            self.run_monitoring.acknowledge_process_gone();
+        }
         if let Some(notice) = self.run_monitoring.residual_notice() {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
         }

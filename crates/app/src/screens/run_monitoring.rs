@@ -7,6 +7,7 @@
 
 use crate::widgets::core_count::CoreCountField;
 use crate::widgets::error_banner::ErrorBanner;
+use crate::widgets::skippable::add_enabled_skippable;
 use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
@@ -493,8 +494,14 @@ impl RunMonitoring {
 
     /// Issue #101 review: the stopped solver could not be confirmed ended — Resume stays off.
     pub fn process_unconfirmed(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.process_unconfirmed)
-            || wsl2_bridge::unconfirmed_refusal(&self.case_dir).is_some()
+        wsl2_bridge::unconfirmed_refusal(&self.case_dir).is_some() || self.mark_failed()
+    }
+
+    /// Issue #101 review: the stopped process could not be confirmed ended AND the case folder
+    /// could not be marked (the one case the marker file cannot cover): held in memory, with its
+    /// own banner and acknowledgement. The session flag `process_unconfirmed` alone gates nothing.
+    pub fn mark_failed(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.mark_failed)
     }
 
     /// Issue #101 review: the user says the unconfirmed solver is gone; Resume is allowed again.
@@ -590,7 +597,7 @@ impl RunMonitoring {
     /// TOR-04-62vW5Nx: the Empty state's text and its one action.
     pub fn render_empty_state(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         ui.label(EMPTY_STATE_TEXT);
-        ui.add_enabled(enabled, egui::Button::new(RUN_BUTTON))
+        add_enabled_skippable(ui, enabled, egui::Button::new(RUN_BUTTON))
     }
 
     /// UX Baseline "Progress feedback": the progress indicator is shown at once; Cancel (which
@@ -714,8 +721,7 @@ impl RunMonitoring {
         match self.run_status() {
             Some(RunStatus::Running) => {
                 // Issue #101: Stop is not offered again while the solver is already stopping.
-                if ui
-                    .add_enabled(!self.is_stopping(), egui::Button::new(STOP_BUTTON))
+                if add_enabled_skippable(ui, !self.is_stopping(), egui::Button::new(STOP_BUTTON))
                     .clicked()
                 {
                     action.stop_clicked = true;
@@ -726,17 +732,14 @@ impl RunMonitoring {
                 }
             }
             Some(RunStatus::Stopped) => {
-                if ui
-                    .add_enabled(!unconfirmed, egui::Button::new(RESUME_BUTTON))
+                if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RESUME_BUTTON))
                     .clicked()
                 {
                     action.run_clicked = true;
                 }
             }
             _ => {
-                if ui
-                    .add_enabled(!unconfirmed, egui::Button::new(RUN_BUTTON))
-                    .clicked()
+                if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RUN_BUTTON)).clicked()
                 {
                     action.run_clicked = true;
                 }
@@ -1361,7 +1364,10 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             assert!(polls < 200);
         }
         assert_ne!(screen.run_status(), Some(RunStatus::Stopped));
+        // The in-memory flag alone gates nothing; the marker on disk does.
         screen.session.as_mut().unwrap().process_unconfirmed = true;
+        assert!(!screen.process_unconfirmed());
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
         assert!(screen.process_unconfirmed());
         // A finished run is the `Run` arm: Run is disabled there too, with no way to click it.
         let ctx = egui::Context::default();
@@ -1380,6 +1386,44 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     /// Issue #101 review: the unconfirmed state comes from the marker on disk — a fresh screen
     /// with no session (a restart, a reopened project, a mark the mesher set) still has Run off,
     /// and clearing the marker is what turns it back on.
+    /// Issue #101 review: a marker deleted by hand (the command-line way back) turns Run back on
+    /// even though the session still remembers the stop, and a mark that could not be written
+    /// is gated in memory with its own acknowledgement.
+    #[test]
+    fn test_issue_101_the_marker_is_the_only_gate_and_a_failed_mark_is_held_in_memory() {
+        let dir = unique_dir("marker-gate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(StubBackend::new().with_exit_code(0)),
+        );
+        let session = screen.session.as_mut().unwrap();
+        session.process_unconfirmed = true;
+        assert!(!screen.process_unconfirmed(), "flag only: Run stays on");
+        wsl2_bridge::mark_unconfirmed(&dir).unwrap();
+        assert!(screen.process_unconfirmed());
+        std::fs::remove_file(dir.join(wsl2_bridge::UNCONFIRMED_MARKER)).unwrap();
+        assert!(
+            !screen.process_unconfirmed(),
+            "deleted by hand: Run is back"
+        );
+        screen.session.as_mut().unwrap().mark_failed = true;
+        assert!(
+            screen.process_unconfirmed(),
+            "could not be marked: held in memory"
+        );
+        screen.acknowledge_process_gone();
+        assert!(!screen.process_unconfirmed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_issue_101_a_marker_on_disk_keeps_run_off_for_a_fresh_screen() {
         let dir = unique_dir("marker-fresh");

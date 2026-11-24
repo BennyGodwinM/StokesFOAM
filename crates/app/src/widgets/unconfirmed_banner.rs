@@ -11,8 +11,18 @@ pub const PROCESS_GONE_BUTTON: &str = "Solver is gone";
 
 /// The warning shown with the button.
 pub const UNCONFIRMED_WARNING: &str = "A solver or mesher that was stopped in this case could not \
-     be confirmed ended, so Run, Resume and Mesh are off. End it with 'wsl --shutdown' in a \
+     be confirmed ended, so running, resuming and meshing are off. End it with 'wsl --shutdown' in a \
      terminal first: clicking 'Solver is gone' while it is still alive can corrupt the case.";
+
+/// Issue #101 review: the warning when the case folder could not be marked, so nothing on disk
+/// refuses a new run; held in memory with the same acknowledgement.
+pub const UNMARKED_WARNING: &str = "A solver that was stopped in this case could not be confirmed \n     ended, and the case folder could not be marked, so nothing stops a new run in it. End the \n     solver with 'wsl --shutdown' in a terminal first: clicking 'Solver is gone' while it is \n     still alive can corrupt the case.";
+
+/// The in-memory variant of `show` for a failed mark; `true` on the frame it was acknowledged.
+pub fn show_unmarked(ui: &mut egui::Ui) -> bool {
+    ui.colored_label(ui.visuals().error_fg_color, UNMARKED_WARNING);
+    ui.button(PROCESS_GONE_BUTTON).clicked()
+}
 
 /// Draws the banner when `case_dir` has an unconfirmed process. Returns `true` on the frame the
 /// user cleared it (the caller then also clears any in-memory flag).
