@@ -5137,11 +5137,84 @@ fn test_tor_05_icihwpf_axis_columns_rendered_from_case_axes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #175: waits on a real solve by its progress, not by the clock. A loaded machine solves
+/// slowly, never wrongly, so no total time is bounded: the watch fails only when the run has shown
+/// no sign of life — no new solver iteration (residual sample) and no change of stage — for
+/// `SolveWatch::STALL`. That still catches a hung solver, within ten minutes, wherever the load.
+struct SolveWatch {
+    last_change: std::time::Instant,
+    samples: usize,
+    stage: Option<&'static str>,
+    stall: Duration,
+}
+
+impl SolveWatch {
+    const STALL: Duration = Duration::from_secs(600);
+
+    fn new() -> Self {
+        Self::with_stall(Self::STALL)
+    }
+
+    fn with_stall(stall: Duration) -> Self {
+        Self {
+            last_change: std::time::Instant::now(),
+            samples: 0,
+            stage: None,
+            stall,
+        }
+    }
+
+    /// Notes the run's progress; panics, naming how long it has stood still, when it has not
+    /// moved for the stall limit.
+    fn check(&mut self, app: &StokesFoamApp, label: &str) {
+        let samples = app.run_monitoring.samples().len();
+        let stage = app.run_monitoring.stage_text();
+        if samples != self.samples || stage != self.stage {
+            self.samples = samples;
+            self.stage = stage;
+            self.last_change = std::time::Instant::now();
+        }
+        assert!(
+            self.last_change.elapsed() < self.stall,
+            "{label}: the solver made no progress for {:?} (stuck at {} iterations, stage {:?})",
+            self.last_change.elapsed(),
+            self.samples,
+            self.stage
+        );
+    }
+}
+
+/// Issue #175 — the solve watch fails a run that has stood still for its stall limit (so a hung
+/// solver is still caught), and says how long and where; a run that moves is never failed by the
+/// total time it takes.
+#[test]
+fn test_issue_175_the_solve_watch_fails_only_a_run_that_stands_still() {
+    let app = test_app();
+    // Nothing moves, but not for long enough yet: no failure, however many checks.
+    let mut watch = SolveWatch::with_stall(Duration::from_secs(30));
+    for _ in 0..3 {
+        watch.check(&app, "quiet");
+    }
+    // Standing still past the limit fails, naming the run and the stall.
+    let mut stuck = SolveWatch::with_stall(Duration::from_millis(20));
+    std::thread::sleep(Duration::from_millis(60));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stuck.check(&app, "hung run");
+    }))
+    .expect_err("a run that stood still is failed");
+    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(
+        message.contains("hung run: the solver made no progress for"),
+        "{message}"
+    );
+}
+
 /// TOR-05-OmeMQqU — Given two converged incompressible runs identical except that the Case
 /// Setup freestream density is 1.225 kg/m^3 and exactly 1 kg/m^3, When the user opens each
 /// Force Breakdown table, Then both label forces in N and moments in N·m with no "per unit
 /// density" label. (The 1.225 scaling of the forces themselves needs a real solver run — the
-/// real-solver test `test_tor_05_omemqqu_real_density_scaling_and_units`.)
+/// real-solver test
+/// `test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_versions`.)
 #[test]
 fn test_tor_05_omemqqu_labels_n_and_nm_for_density_one() {
     for (n, density) in ["1.225", "1"].into_iter().enumerate() {
@@ -6484,10 +6557,10 @@ fn test_tor_05_v23a6l9_tor_03_pgmejav_tor_05_omemqqu_real_forces_on_both_version
             app.mesh.case_dir = run_dir.clone();
             app.active_tab = 3;
             app.start_solver_run();
-            let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+            let mut watch = SolveWatch::new();
             while app.run_monitoring.is_running() {
                 app.run_monitoring.poll();
-                assert!(std::time::Instant::now() < deadline, "solve timed out");
+                watch.check(&app, "solve");
                 std::thread::sleep(Duration::from_millis(100));
             }
             let record = app.run_monitoring.history.records.last().unwrap().clone();
@@ -6780,10 +6853,10 @@ fn test_tor_04_fyjfdy2_real_one_case_definition_runs_on_both_versions() {
         app.mesh.cores.set(1);
         app.active_tab = 3;
         app.start_solver_run();
-        let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+        let mut watch = SolveWatch::new();
         while app.run_monitoring.is_running() {
             app.run_monitoring.poll();
-            assert!(std::time::Instant::now() < deadline, "solve timed out");
+            watch.check(&app, "solve");
             std::thread::sleep(Duration::from_millis(100));
         }
         let record = app.run_monitoring.history.records.last().unwrap().clone();
@@ -6987,9 +7060,10 @@ fn real_parallel_run(
     app.start_solver_run();
     let mut solving_after = None;
     let mut last_stage = Some("(start)");
-    let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+    let mut watch = SolveWatch::new();
     while app.run_monitoring.is_running() {
         app.run_monitoring.poll();
+        watch.check(&app, label);
         let stage = app.run_monitoring.stage_text();
         if stage != last_stage {
             eprintln!(
@@ -7009,10 +7083,6 @@ fn real_parallel_run(
             app.run_monitoring.stop();
             break;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{label}: solve timed out"
-        );
         std::thread::sleep(Duration::from_millis(100));
     }
     let record = app.run_monitoring.history.records.last().unwrap().clone();
@@ -7923,10 +7993,10 @@ fn test_issue_57_real_undo_past_a_remesh_on_both_versions() {
             app.run_monitoring.is_running(),
             "{label}: F5 started the solver"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+        let mut watch = SolveWatch::new();
         while app.run_monitoring.is_running() {
             app.run_monitoring.poll();
-            assert!(std::time::Instant::now() < deadline, "solve timed out");
+            watch.check(&app, "solve");
             std::thread::sleep(Duration::from_millis(100));
         }
         let record = app.run_monitoring.history.records.last().unwrap().clone();

@@ -590,6 +590,22 @@ mod tests {
     /// A listener that is not this app's: it accepts every connection and reads what it is
     /// sent, but never sends the acknowledgement. Returns its port and a flag set once anything
     /// has connected.
+    /// Issue #175: how long a test waits for something that must happen. Far above any loaded
+    /// machine's delay, and never what the test measures.
+    const GENEROUS: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Polls `condition` until it holds or `GENEROUS` has passed.
+    fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < GENEROUS {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
     fn decoy_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -621,7 +637,12 @@ mod tests {
             !signal_focus(&lock_name),
             "silence is not an acknowledgement"
         );
-        assert!(connected.load(std::sync::atomic::Ordering::SeqCst));
+        // The decoy thread notes the connection when it gets to it: wait for that, not for a
+        // fixed moment (issue #175).
+        assert!(
+            wait_until(|| connected.load(std::sync::atomic::Ordering::SeqCst)),
+            "the stranger was connected to"
+        );
 
         // 2. A listener that answers with the wrong acknowledgement.
         let wrong = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -653,9 +674,15 @@ mod tests {
                 .is_err(),
             "the other instance's window was not asked to focus"
         );
-        // Its own launch still focuses it.
-        assert!(signal_focus(&other_name));
-        rx.recv_timeout(std::time::Duration::from_secs(2))
+        // Its own launch still focuses it. Issue #175: `signal_focus` itself answers within
+        // fixed waits (a quarter second to connect, half a second for the acknowledgement), so
+        // on a loaded machine one try can lose to a delayed listener thread. What this asserts
+        // is that the right instance acknowledges and is focused, so it tries until it does.
+        assert!(
+            wait_until(|| signal_focus(&other_name)),
+            "the right instance acknowledges"
+        );
+        rx.recv_timeout(GENEROUS)
             .expect("the right instance is focused");
     }
 
