@@ -842,3 +842,7 @@ pub(crate) mod tests {
         assert!(state.validate().is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "schema_guard_tests.rs"]
+pub(crate) mod schema_guard_tests;

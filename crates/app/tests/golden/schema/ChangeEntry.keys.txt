@@ -1,0 +1,12 @@
+description
+field
+justification
+kind
+new_value
+old_value
+patch_created
+patch_referenced
+resolves
+restores
+suppresses
+timestamp

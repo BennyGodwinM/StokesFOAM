@@ -21,6 +21,16 @@ pub struct Cli {
     /// (e.g. `Ubuntu:v2406`, `Ubuntu:11`) — instead of the one chosen in Settings > OpenFOAM.
     #[arg(long, value_name = "DISTRIBUTION:VERSION", requires = "headless")]
     pub openfoam: Option<String>,
+    /// Run the GUI with its saved state (`app-state.json`) in `DIR` instead of the per-user
+    /// app-data folder, under a single-instance lock of its own: a second copy for a system
+    /// check or an on-screen check while another is open. Not for normal use.
+    #[arg(
+        long,
+        value_name = "DIR",
+        conflicts_with = "headless",
+        help_heading = "Advanced/testing"
+    )]
+    pub app_data: Option<std::path::PathBuf>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -345,7 +355,7 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
         };
     eprintln!(
         "Using {} in WSL2 distribution '{}'.",
-        installation.display(),
+        installation.display(), // path-ok: the OpenFOAM folder inside WSL2, not a Windows path
         installation.distribution
     );
 
@@ -687,8 +697,7 @@ pub fn headless_mesh(
     let log_path = case_dir.join("mesh.log");
     std::fs::write(&log_path, &outcome.log_text).map_err(|e| {
         format!(
-            "could not write {} ({e}); check the case folder is writable",
-            log_path.display()
+            "could not write mesh.log in the case folder ({e}); check the case folder is writable",
         )
     })?;
     if outcome.cancelled {
@@ -821,7 +830,7 @@ pub fn variants_dir_for(
 fn script_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
+        .unwrap_or_else(|| "the sweep file".to_string())
 }
 
 /// An RFC 3339 (UTC) timestamp for a `SystemTime`, in the same format the GUI records.
@@ -877,6 +886,28 @@ pub fn record_headless_history(
         });
     }
     history.save(&history_path)
+}
+
+/// The `--app-data` folder made ready (created if it does not exist). A folder that cannot be
+/// created, or a path that is a file, is an invalid invocation (exit 2): the message names the
+/// folder (its name, never the whole path) and the fix.
+pub fn prepare_app_data(dir: &std::path::Path) -> Result<(), String> {
+    let name = dir.file_name().map_or_else(
+        || "the folder".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if dir.exists() && !dir.is_dir() {
+        return Err(format!(
+            "Error: --app-data '{name}' is a file, not a folder. Give --app-data a folder, for \
+             example a new empty one."
+        ));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "Error: --app-data folder '{name}' could not be created ({e}). Give --app-data a \
+             folder you can write to."
+        )
+    })
 }
 
 /// Parses argv, handling `--version`/`--help` via clap's own exit (stdout, code 0), and

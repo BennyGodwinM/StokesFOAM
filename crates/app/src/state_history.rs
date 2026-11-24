@@ -152,6 +152,16 @@ fn sections(state: &ProjectState) -> Vec<(String, Section)> {
             format!("{}–{}{derived}", levels.min, levels.max),
         ));
     }
+    out.push(scalar(
+        "Refinement shells",
+        match s.shells {
+            Some(sh) => format!(
+                "{} shells from {} (ratio {})",
+                sh.count, sh.inner_distance, sh.growth_ratio
+            ),
+            None => "off".to_string(),
+        },
+    ));
     out.push((
         "Refinement zone".to_string(),
         Section::List(s.zones.iter().map(zone_label).collect()),
@@ -337,6 +347,10 @@ pub fn changes(before: &ProjectState, after: &ProjectState, timestamp: &str) -> 
 /// Entries waiting to be written, with edits of one field made in one interaction (a drag, a
 /// value typed key by key) merged into one entry per field: its first old value and its latest
 /// new value and time. An edit that ends where it started is dropped.
+///
+/// Issue #149: the entries are always in time order — a field edited again moves to the end with
+/// its new time — so the log never lists a later time before an earlier one when one
+/// interaction edits two fields in turn.
 #[derive(Default)]
 pub struct PendingEdits {
     entries: Vec<ChangeEntry>,
@@ -347,7 +361,7 @@ impl PendingEdits {
         for entry in entries {
             match self.entries.iter().rposition(|e| e.field == entry.field) {
                 Some(at) => {
-                    let existing = &mut self.entries[at];
+                    let mut existing = self.entries.remove(at);
                     existing.new_value = entry.new_value;
                     existing.timestamp = entry.timestamp;
                     existing.description = format!(
@@ -356,8 +370,8 @@ impl PendingEdits {
                         existing.old_value.as_deref().unwrap_or(NONE),
                         existing.new_value.as_deref().unwrap_or(NONE)
                     );
-                    if existing.old_value == existing.new_value {
-                        self.entries.remove(at);
+                    if existing.old_value != existing.new_value {
+                        self.entries.push(existing);
                     }
                 }
                 None => self.entries.push(entry),
@@ -522,21 +536,22 @@ mod tests {
                 )
             })
             .collect();
-        // One entry per field, in the order each field was first changed.
+        // One entry per field, in time order (issue #149): the material point (t3) was last
+        // edited before the domain value (t4), so it is listed first.
         assert_eq!(
             rows,
             vec![
-                (
-                    "Domain upstream (chords)".into(),
-                    "2".into(),
-                    "4".into(),
-                    "t4".into()
-                ),
                 (
                     "Material point".into(),
                     "(0, 0, 0)".into(),
                     "(1, 0, 0)".into(),
                     "t3".into()
+                ),
+                (
+                    "Domain upstream (chords)".into(),
+                    "2".into(),
+                    "4".into(),
+                    "t4".into()
                 ),
             ]
         );
@@ -565,6 +580,114 @@ mod tests {
             new_value: Some(new.into()),
             ..ChangeEntry::default()
         }
+    }
+
+    /// Issue #149 (#128 review): one interaction edits field A, then B, then A again. The written
+    /// order follows time — never a later time before an earlier one — and an edit that ends
+    /// where it started leaves no entry behind, whatever else was edited in between.
+    #[test]
+    fn test_issue_149_pending_edits_stay_in_time_order() {
+        let at = |field: &str, old: &str, new: &str, t: &str| ChangeEntry {
+            timestamp: t.into(),
+            ..pending_entry(field, old, new)
+        };
+        let mut pending = PendingEdits::default();
+        pending.push(vec![at(
+            "Domain upstream (chords)",
+            "1",
+            "2",
+            "2026-11-23T10:00:01Z",
+        )]);
+        pending.push(vec![at(
+            "Domain downstream (chords)",
+            "5",
+            "6",
+            "2026-11-23T10:00:02Z",
+        )]);
+        pending.push(vec![at(
+            "Domain upstream (chords)",
+            "2",
+            "3",
+            "2026-11-23T10:00:03Z",
+        )]);
+        pending.push(vec![at(
+            "Material point",
+            "(0, 0, 0)",
+            "(1, 0, 0)",
+            "2026-11-23T10:00:04Z",
+        )]);
+        pending.push(vec![at(
+            "Domain downstream (chords)",
+            "6",
+            "7",
+            "2026-11-23T10:00:05Z",
+        )]);
+        // A field that returns to where it began disappears, between the others.
+        pending.push(vec![at("Core count", "2", "3", "2026-11-23T10:00:06Z")]);
+        pending.push(vec![at(
+            "Material point",
+            "(1, 0, 0)",
+            "(0, 0, 0)",
+            "2026-11-23T10:00:07Z",
+        )]);
+        pending.push(vec![at("Core count", "3", "2", "2026-11-23T10:00:08Z")]);
+        let taken = pending.take();
+        let listed: Vec<(&str, &str, &str, &str)> = taken
+            .iter()
+            .map(|e| {
+                (
+                    e.field.as_deref().unwrap(),
+                    e.old_value.as_deref().unwrap(),
+                    e.new_value.as_deref().unwrap(),
+                    e.timestamp.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("Domain upstream (chords)", "1", "3", "2026-11-23T10:00:03Z"),
+                (
+                    "Domain downstream (chords)",
+                    "5",
+                    "7",
+                    "2026-11-23T10:00:05Z"
+                ),
+            ]
+        );
+        let times: Vec<&str> = taken.iter().map(|e| e.timestamp.as_str()).collect();
+        assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
+        // The description follows the merged values.
+        assert_eq!(taken[0].description, "Domain upstream (chords): 1 → 3");
+
+        // The smallest case: A, then B, then A again, and the interaction ends. Merged in place,
+        // A (now at 03) would be listed before B (02).
+        let mut short = PendingEdits::default();
+        short.push(vec![at(
+            "Domain upstream (chords)",
+            "1",
+            "2",
+            "2026-11-23T10:00:01Z",
+        )]);
+        short.push(vec![at("Core count", "2", "3", "2026-11-23T10:00:02Z")]);
+        short.push(vec![at(
+            "Domain upstream (chords)",
+            "2",
+            "5",
+            "2026-11-23T10:00:03Z",
+        )]);
+        let taken = short.take();
+        let order: Vec<(&str, &str)> = taken
+            .iter()
+            .map(|e| (e.field.as_deref().unwrap(), e.timestamp.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("Core count", "2026-11-23T10:00:02Z"),
+                ("Domain upstream (chords)", "2026-11-23T10:00:03Z"),
+            ]
+        );
     }
 
     /// Review: two fields changed together (a drag that moves both) merge per field, not only

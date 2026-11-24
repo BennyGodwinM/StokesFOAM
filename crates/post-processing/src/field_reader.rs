@@ -149,23 +149,44 @@ impl ResultFields {
     }
 
     /// TOR-05-NdYX1ws: a non-uniform field whose list length differs from the mesh's cell
-    /// count, `U` that is not a vector field, or `p` that is not a scalar field, is
-    /// `Incomplete` — never padded, truncated, or zero-filled downstream.
+    /// count, `U` that is not a vector field, or `p` that is not a scalar field, is `Incomplete`
+    /// — never padded, truncated, or zero-filled downstream. Issue #151: the error names the
+    /// field file in `time_dir` (`1000/p`) and says how many entries it holds.
     pub fn validate_against_cell_count(
         &self,
         cell_count: usize,
+        time_dir: &Path,
     ) -> Result<(), PostProcessingError> {
-        for data in self.fields.values() {
+        let mismatch = |name: &str, detail: String| {
+            PostProcessingError::from(
+                foam_files::FileProblem::new(foam_files::FileErrorKind::Mismatched, detail)
+                    .for_file(&time_dir.join(name)),
+            )
+        };
+        for (name, data) in &self.fields {
             if let FieldData::NonUniform(values) = data {
                 if values.len() != cell_count {
-                    return Err(PostProcessingError::Incomplete);
+                    return Err(mismatch(
+                        name,
+                        format!(
+                            "it holds {} values but the mesh has {cell_count} cells",
+                            values.len()
+                        ),
+                    ));
                 }
             }
         }
-        if self.vector_values("U", cell_count).is_none()
-            || self.scalar_values("p", cell_count).is_none()
-        {
-            return Err(PostProcessingError::Incomplete);
+        if self.vector_values("U", cell_count).is_none() {
+            return Err(mismatch(
+                "U",
+                "it is not a vector field of the mesh's cells".into(),
+            ));
+        }
+        if self.scalar_values("p", cell_count).is_none() {
+            return Err(mismatch(
+                "p",
+                "it is not a scalar field of the mesh's cells".into(),
+            ));
         }
         Ok(())
     }
@@ -233,6 +254,18 @@ pub fn unit_label(dims: [f64; 7]) -> String {
 /// count, `(`, raw scalars in the header's `arch` size, `)`. Whatever follows `internalField` (the
 /// `boundaryField`) is not read.
 pub fn read_field_file(path: &Path) -> Result<(FieldData, Option<[f64; 7]>), PostProcessingError> {
+    read_field_file_inner(path).map_err(|e| {
+        foam_files::name_incomplete(
+            e,
+            path,
+            "its internalField ends early or holds a value that cannot be read",
+        )
+    })
+}
+
+fn read_field_file_inner(
+    path: &Path,
+) -> Result<(FieldData, Option<[f64; 7]>), PostProcessingError> {
     let bytes = foam_files::read_bytes(path)?;
     let header = foam_files::parse_header(&bytes).map_err(|p| p.for_file(path))?;
     match header.format {
@@ -328,7 +361,12 @@ pub fn read_result_fields(time_dir: &Path) -> Result<ResultFields, PostProcessin
                 return Err(error.into());
             }
             if REQUIRED_FIELDS.contains(name) {
-                return Err(PostProcessingError::Incomplete);
+                return Err(foam_files::FileProblem::new(
+                    foam_files::FileErrorKind::Incomplete,
+                    "the file is not in the time directory (OpenFOAM may not have written it yet)",
+                )
+                .for_file(&path)
+                .into());
             }
             continue;
         }
@@ -447,6 +485,16 @@ internalField   nonuniform List<vector>
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
+    fn assert_missing_field(result: Result<ResultFields, PostProcessingError>, file: &str) {
+        match result {
+            Err(PostProcessingError::File(e)) => {
+                assert_eq!(e.kind, foam_files::FileErrorKind::Incomplete);
+                assert_eq!(e.file, file);
+            }
+            other => panic!("a named incomplete error, got {other:?}"),
+        }
+    }
+
     /// TOR-05-NdYX1ws: a time directory with a truncated field file is Incomplete, not a crash.
     #[test]
     fn test_incomplete_time_directory_is_reported_not_crashed() {
@@ -461,7 +509,7 @@ internalField   nonuniform List<vector>
         .unwrap();
 
         let result = read_result_fields(&time_dir);
-        assert_eq!(result, Err(PostProcessingError::Incomplete));
+        assert_missing_field(result, "500/U");
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }
@@ -475,10 +523,7 @@ internalField   nonuniform List<vector>
         std::fs::create_dir_all(&time_dir).unwrap();
         std::fs::write(time_dir.join("p"), P_NONUNIFORM).unwrap();
 
-        assert_eq!(
-            read_result_fields(&time_dir),
-            Err(PostProcessingError::Incomplete)
-        );
+        assert_missing_field(read_result_fields(&time_dir), "1000/U");
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }
@@ -496,18 +541,27 @@ internalField   nonuniform List<vector>
             "U".to_string(),
             FieldData::Uniform(FieldValue::Vector([1.0, 0.0, 0.0])),
         );
-        assert_eq!(fields.validate_against_cell_count(3), Ok(()));
-        assert_eq!(
-            fields.validate_against_cell_count(4),
-            Err(PostProcessingError::Incomplete)
+        let time = Path::new(r"C:\Users\someone\case\1000");
+        assert_eq!(fields.validate_against_cell_count(3, time), Ok(()));
+        let named = |result: Result<(), PostProcessingError>| match result {
+            Err(PostProcessingError::File(e)) => {
+                assert_eq!(e.kind, foam_files::FileErrorKind::Mismatched);
+                e
+            }
+            other => panic!("a named file error, got {other:?}"),
+        };
+        let error = named(fields.validate_against_cell_count(4, time));
+        assert_eq!(error.file, "1000/p");
+        assert!(
+            error.detail.contains("3 values but the mesh has 4 cells"),
+            "{error}"
         );
         fields
             .fields
             .insert("U".to_string(), FieldData::Uniform(FieldValue::Scalar(1.0)));
-        assert_eq!(
-            fields.validate_against_cell_count(3),
-            Err(PostProcessingError::Incomplete)
-        );
+        let error = named(fields.validate_against_cell_count(3, time));
+        assert_eq!(error.file, "1000/U");
+        assert!(!error.to_string().contains("someone"), "{error}");
     }
 
     #[test]

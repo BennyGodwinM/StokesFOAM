@@ -73,6 +73,9 @@ pub enum ScreenState {
     Populated,
 }
 
+/// The file "View log" writes in the case folder (issue #151: banners name it from here).
+pub const MESH_RUN_LOG_FILE: &str = "mesh-run.log";
+
 pub struct MeshWorkspace {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -340,6 +343,21 @@ impl MeshWorkspace {
             self.state = ScreenState::Error;
             return false;
         };
+
+        // Epic hjPfSiw (TOR-02-EOJS2ka): shells whose estimated cell count is above the case's
+        // limit are refused here, before any file is written or process started.
+        // `write_case` repeats this check for every other route; here it shows the banner.
+        if let Err(message) = meshing::case_writer::check_shell_cell_limit(mesh, domain, &settings)
+        {
+            let (problem, fix) = message
+                .split_once(" Use fewer")
+                .map_or((message.clone(), String::new()), |(p, rest)| {
+                    (p.to_string(), format!("Use fewer{rest}"))
+                });
+            self.error = Some(ErrorBanner::new(problem, fix, "OK"));
+            self.state = ScreenState::Error;
+            return false;
+        }
 
         self.mesh_settings = settings;
         if let Err(e) = meshing::case_writer::write_case(
@@ -701,7 +719,7 @@ impl MeshWorkspace {
             Some(stage) => meshing::runner::log_from_stage(&outcome.log_text, stage),
             None => &outcome.log_text,
         };
-        let path = self.case_dir.join("mesh-run.log");
+        let path = self.case_dir.join(MESH_RUN_LOG_FILE);
         std::fs::create_dir_all(&self.case_dir)
             .and_then(|()| std::fs::write(&path, text))
             .map_err(|e| format!("the mesh log could not be written ({e})"))?;
@@ -1231,7 +1249,9 @@ impl MeshWorkspace {
     pub fn render_populated_state(&mut self, ui: &mut egui::Ui) -> PopulatedAction {
         let mut action = PopulatedAction::default();
         let enabled = !self.modal_open();
-        ui.add_enabled_ui(enabled, |ui| self.render_populated_body(ui, &mut action));
+        crate::widgets::skippable::add_enabled_ui_behind_modal(ui, !enabled, |ui| {
+            self.render_populated_body(ui, &mut action)
+        });
         action
     }
 
@@ -1543,18 +1563,22 @@ impl MeshWorkspace {
                 if self.render_populated_state(ui).apply_fix {
                     action.start_mesh = true;
                 }
-                ui.add_enabled_ui(!self.modal_open(), |ui| {
-                    // Issue #55: the resolution is editable here, so a new run with it must be
-                    // one click away (seen on screen: no way to mesh again otherwise).
-                    let remesh = ui.button(REMESH_LABEL);
-                    self.take_restored_focus(ui, &remesh);
-                    if remesh.clicked() {
-                        action.start_mesh = true;
-                    }
-                    self.render_core_count_field(ui);
-                    action.browse_zone = self.render_resolution(ui).browse_zone;
-                    self.render_layer_settings(ui);
-                });
+                crate::widgets::skippable::add_enabled_ui_behind_modal(
+                    ui,
+                    self.modal_open(),
+                    |ui| {
+                        // Issue #55: the resolution is editable here, so a new run with it must be
+                        // one click away (seen on screen: no way to mesh again otherwise).
+                        let remesh = ui.button(REMESH_LABEL);
+                        self.take_restored_focus(ui, &remesh);
+                        if remesh.clicked() {
+                            action.start_mesh = true;
+                        }
+                        self.render_core_count_field(ui);
+                        action.browse_zone = self.render_resolution(ui).browse_zone;
+                        self.render_layer_settings(ui);
+                    },
+                );
             }
         }
         action
@@ -1735,7 +1759,7 @@ pub(crate) mod tests {
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let modal = workspace.modal_open();
-                ui.add_enabled_ui(!modal, |ui| {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         action = workspace.render_screen(ui, now);
                         workspace.render_yplus_calculator(ui);
@@ -3325,3 +3349,8 @@ mod refusal_tests {
         assert_eq!(ws.error, Some(failure));
     }
 }
+
+/// Epic hjPfSiw (issue #76): the distance refinement shells requirements.
+#[cfg(test)]
+#[path = "mesh_workspace_shells_tests.rs"]
+mod shells_tests;

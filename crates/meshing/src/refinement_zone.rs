@@ -120,9 +120,7 @@ pub fn load_closed_surface(source: &Path) -> Result<TriangleMesh, ZoneProblem> {
     let mesh = geometry::stl::parse(source).map_err(|e| {
         ZoneProblem::new(
             ZoneField::Zone,
-            format!(
-                "Could not read the refinement zone surface: {e:?}. Choose a readable STL file."
-            ),
+            format!("Could not read the refinement zone surface: {e}. Choose a readable STL file."),
         )
     })?;
     if mesh.triangles.is_empty() || !geometry::watertight::open_edge_loops(&mesh).is_empty() {
