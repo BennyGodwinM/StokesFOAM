@@ -370,8 +370,71 @@ pub fn session_alive_argv(distribution: &str, pid: u32) -> Vec<String> {
 const KILL_PENDING: u8 = 0;
 const KILL_CONFIRMED: u8 = 1;
 const KILL_UNCONFIRMED: u8 = 2;
-/// How long `force_stop`'s checker looks for the killed session to be empty.
-const KILL_CONFIRM_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Issue #101 review: how long `force_stop`'s checker looks for the killed session to be empty.
+/// The callers' grace periods (`FORCE_STOP_GRACE` in `run-control` and `meshing`) are this plus
+/// a margin, so a confirmation the checker reaches in time is always seen before they give up.
+pub const KILL_CONFIRM_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Issue #101 review: one `pgrep` call may take at most this long (a wedged WSL must not leak
+/// a thread and a `wsl.exe` for ever); it is killed and tried again until `KILL_CONFIRM_LIMIT`.
+const PGREP_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// What `try_wait` reports for a process that was ended by `force_stop` and then confirmed gone:
+/// the conventional "killed by SIGKILL" code, never the meaningless code of the `wsl.exe` that
+/// was killed with it. No caller reads the code of a force-stopped process (they only ask
+/// whether it has ended), but it is now explicit.
+pub const FORCE_STOPPED_EXIT_CODE: i32 = -9;
+
+/// Runs `command` for at most `limit`: `Some(status)` when it ended in time, `None` (after
+/// killing it) when it did not — so a command that never exits cannot leak.
+pub fn status_within(
+    mut command: Command,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let mut child = command.spawn().ok()?;
+    let began = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if began.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Issue #101 review: the file in a case folder that says a stopped solver or mesher could not
+/// be confirmed ended. While it exists nothing may start in, copy, or mesh the case (a still
+/// running process may be writing to it); it is removed when the user confirms the process is
+/// gone. It outlives the app, so a restart does not forget.
+pub const UNCONFIRMED_MARKER: &str = ".stokesfoam-unconfirmed-process";
+
+/// Why a start must be refused: the case has an unconfirmed process. `None` when it has none.
+pub fn unconfirmed_refusal(case_dir: &std::path::Path) -> Option<String> {
+    case_dir.join(UNCONFIRMED_MARKER).is_file().then(|| {
+        "A solver or mesher stopped in this case could not be confirmed ended and may still be \
+         writing to it. Run 'wsl --shutdown' in a terminal, then click 'Solver is gone' on Run \
+         & Monitor, and try again."
+            .to_string()
+    })
+}
+
+/// Records that a stopped process in `case_dir` could not be confirmed ended.
+pub fn mark_unconfirmed(case_dir: &std::path::Path) {
+    let _ = std::fs::write(
+        case_dir.join(UNCONFIRMED_MARKER),
+        "a stopped process could not be confirmed ended\n",
+    );
+}
+
+/// The user's confirmation that the process is gone: the case may be used again.
+pub fn clear_unconfirmed(case_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(case_dir.join(UNCONFIRMED_MARKER));
+}
 
 /// Runs `wsl.exe argv` without waiting: the child is reaped on a background thread, so the
 /// caller (the UI thread) never blocks on it. Returns the error text if it could not start.
@@ -578,10 +641,11 @@ impl Backend for Wsl2Bridge {
                 // not proof — an `mpirun` rank may outlive it.
                 return None;
             }
-            if let Some(child) = self.child.as_mut() {
+            if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            return Some(Ok(FORCE_STOPPED_EXIT_CODE));
         }
         let child = self.child.as_mut()?;
         match child.try_wait() {
@@ -665,8 +729,8 @@ impl Backend for Wsl2Bridge {
                 }
                 command.stdout(Stdio::null()).stderr(Stdio::null());
                 // pgrep exits 1 when nothing matches and 0 while something does; anything else
-                // (or a failure to run it) proves nothing.
-                if let Ok(status) = command.status() {
+                // (a failure, or no answer within the call limit) proves nothing.
+                if let Some(status) = status_within(command, PGREP_CALL_LIMIT) {
                     if status.code() == Some(1) {
                         state.store(KILL_CONFIRMED, Ordering::SeqCst);
                         return;
@@ -693,6 +757,67 @@ mod tests {
             BackendError::Unreachable { distribution } => assert_eq!(distribution, "Ubuntu"),
             _ => panic!("expected Unreachable"),
         }
+    }
+
+    /// Issue #101 review: a force-stopped process is reported ended only once the kill is
+    /// confirmed — pending and unconfirmed both read as still running — and then with the
+    /// explicit force-stopped code, not the exit code of the killed `wsl.exe`.
+    #[test]
+    fn test_a_force_stopped_process_is_reported_ended_only_when_confirmed() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let mut bridge = Wsl2Bridge::for_installation(&OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            OpenFoamVersion::V11,
+        ));
+        let state = Arc::new(AtomicU8::new(KILL_PENDING));
+        bridge.kill_check = Some(Arc::clone(&state));
+        assert_eq!(bridge.try_wait(), None, "pending");
+        state.store(KILL_UNCONFIRMED, Ordering::SeqCst);
+        assert_eq!(bridge.try_wait(), None, "could not be confirmed");
+        state.store(KILL_CONFIRMED, Ordering::SeqCst);
+        assert_eq!(bridge.try_wait(), Some(Ok(FORCE_STOPPED_EXIT_CODE)));
+        assert_eq!(
+            bridge.try_wait(),
+            Some(Ok(FORCE_STOPPED_EXIT_CODE)),
+            "stays ended"
+        );
+    }
+
+    /// Issue #101 review: a check that never exits is killed at its limit (no leaked process),
+    /// while a quick one reports its status.
+    #[cfg(windows)]
+    #[test]
+    fn test_status_within_kills_a_command_that_never_exits() {
+        let mut slow = Command::new("powershell.exe");
+        slow.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+        let began = std::time::Instant::now();
+        assert_eq!(
+            status_within(slow, std::time::Duration::from_millis(500)),
+            None
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        let mut quick = Command::new("cmd.exe");
+        quick.args(["/C", "exit 3"]);
+        let status = status_within(quick, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(status.code(), Some(3));
+    }
+
+    /// Issue #101 review: the unconfirmed-process marker refuses starts in its case folder only,
+    /// and clearing it allows them again.
+    #[test]
+    fn test_the_unconfirmed_marker_refuses_starts_until_cleared() {
+        let dir =
+            std::env::temp_dir().join(format!("stokesfoam-unconfirmed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unconfirmed_refusal(&dir), None);
+        mark_unconfirmed(&dir);
+        let reason = unconfirmed_refusal(&dir).unwrap();
+        assert!(reason.contains("wsl --shutdown"), "{reason}");
+        clear_unconfirmed(&dir);
+        assert_eq!(unconfirmed_refusal(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: a fresh bridge has nothing running — `try_wait` reports

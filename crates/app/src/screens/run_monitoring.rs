@@ -711,6 +711,18 @@ impl RunMonitoring {
         {
             ui.colored_label(ui.visuals().warn_fg_color, note);
         }
+        // Issue #101 review: a stopped process that could not be confirmed ended keeps Run and
+        // Resume off in every state, with the reason; the way back is explicit.
+        let unconfirmed = self.process_unconfirmed() && !self.is_running();
+        if unconfirmed {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "The solver could not be confirmed ended, so Run and Resume are off until it is. \n                 End it with 'wsl --shutdown' in a terminal first: clicking 'Solver is gone' \n                 while it is still alive can corrupt the case.",
+            );
+            if ui.button(PROCESS_GONE_BUTTON).clicked() {
+                action.process_gone_clicked = true;
+            }
+        }
         match self.run_status() {
             Some(RunStatus::Running) => {
                 // Issue #101: Stop is not offered again while the solver is already stopping.
@@ -726,16 +738,6 @@ impl RunMonitoring {
                 }
             }
             Some(RunStatus::Stopped) => {
-                let unconfirmed = self.process_unconfirmed();
-                if unconfirmed {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        "The solver could not be confirmed ended, so Resume is off until it is.",
-                    );
-                    if ui.button(PROCESS_GONE_BUTTON).clicked() {
-                        action.process_gone_clicked = true;
-                    }
-                }
                 if ui
                     .add_enabled(!unconfirmed, egui::Button::new(RESUME_BUTTON))
                     .clicked()
@@ -744,7 +746,10 @@ impl RunMonitoring {
                 }
             }
             _ => {
-                if ui.button(RUN_BUTTON).clicked() {
+                if ui
+                    .add_enabled(!unconfirmed, egui::Button::new(RUN_BUTTON))
+                    .clicked()
+                {
                     action.run_clicked = true;
                 }
             }
@@ -1353,11 +1358,63 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         }
         assert!(texts.iter().any(|t| t == PROCESS_GONE_BUTTON), "{texts:?}");
         assert!(
-            texts.iter().any(|t| t.contains("Resume is off")),
+            texts.iter().any(|t| t.contains("Run and Resume are off")),
             "{texts:?}"
         );
         screen.acknowledge_process_gone();
         assert!(!screen.process_unconfirmed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: the reason and the way back are shown in every state that offers Run —
+    /// here a finished run (the `Run` arm), not only a stopped one (`Resume`).
+    #[test]
+    fn test_issue_101_the_unconfirmed_reason_is_shown_for_a_finished_run_too() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("unconfirmed-finished");
+        std::fs::create_dir_all(&dir).unwrap();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-23T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(StubBackend::new().with_exit_code(0)),
+        );
+        let mut polls = 0;
+        while screen.is_running() {
+            screen.poll();
+            polls += 1;
+            assert!(polls < 200);
+        }
+        assert_ne!(screen.run_status(), Some(RunStatus::Stopped));
+        screen.session.as_mut().unwrap().process_unconfirmed = true;
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    screen.render_populated_state(ui);
+                });
+            });
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(texts.iter().any(|t| t == PROCESS_GONE_BUTTON), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Run and Resume are off") && t.contains("can corrupt the case")),
+            "{texts:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

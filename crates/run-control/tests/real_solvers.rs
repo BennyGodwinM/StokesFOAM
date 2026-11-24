@@ -870,11 +870,25 @@ fn test_issue_101_real_stop_waits_for_the_solver_to_end_on_both_versions() {
         // after that. A SIGTERM that ends the run before Kill now lands is retried (up to 3 runs).
         let mut note_seen = false;
         for attempt in 1..=3 {
+            // A SIGKILL can cut a time directory off mid-write, so every attempt gets its own
+            // freshly prepared case (the one above was already killed).
+            let kdir = case_dir(&format!("kill-now-{label}-{attempt}"));
+            prepare(&installation, tutorial, &kdir);
+            let case = kdir.join("case");
+            let case_arg = wsl2_bridge::windows_to_wsl_path(&case).unwrap();
+            remove_residual_control(&case);
             let control = std::fs::read_to_string(case.join("system/controlDict")).unwrap();
-            let control =
-                run_control::sweep::set_top_level_entry(&control, "endTime", "100000").unwrap();
+            let control = run_control::sweep::set_top_level_entry(&control, "endTime", "100000")
+                .and_then(|c| run_control::sweep::set_top_level_entry(&c, "writeInterval", "1"))
+                .expect("endTime and writeInterval set");
             std::fs::write(case.join("system/controlDict"), control).unwrap();
-            let mut hard = start();
+            let mut hard = RunSession::start(
+                &installation,
+                &case,
+                Box::new(Wsl2Bridge::for_installation(&installation)),
+                2,
+            )
+            .expect("the parallel run starts");
             poll_until_samples(&mut hard, label, 5);
             assert_eq!(hard.cancel(), Ok(()), "{label}");
             hard.kill_now();

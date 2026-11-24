@@ -335,6 +335,11 @@ pub fn generate_case_variants(
     sweep: &SweepFile,
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>, SweepError> {
+    // Issue #101 review: a stopped process of the base case that could not be confirmed ended
+    // may still be writing to it, so it is not copied.
+    if let Some(reason) = wsl2_bridge::unconfirmed_refusal(&sweep.base_case) {
+        return Err(SweepError(reason));
+    }
     if !sweep.base_case.is_dir() {
         return Err(SweepError(format!(
             "the base case folder '{}' does not exist. Check the base case path and try again.",
@@ -901,6 +906,24 @@ mod tests {
         assert!(err.0.contains("already exists"), "{err}");
         assert!(err.0.contains("Move or delete it"), "{err}");
 
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&output_dir);
+        let _ = std::fs::remove_dir_all(sweep_toml.parent().unwrap());
+    }
+
+    /// Issue #101 review: a sweep does not copy a base case that has an unconfirmed process.
+    #[test]
+    fn test_issue_101_a_base_case_with_an_unconfirmed_process_is_not_swept() {
+        let base = base_case("base-unconfirmed");
+        let sweep_toml = write_sweep_file(&base, 1, &["end_time = 10".to_string()]);
+        let sweep = parse_sweep_file(&sweep_toml).unwrap();
+        wsl2_bridge::mark_unconfirmed(&base);
+        let output_dir = unique_dir("variants-unconfirmed");
+        let err = generate_case_variants(&sweep, &output_dir).unwrap_err();
+        assert!(err.0.contains("wsl --shutdown"), "{err}");
+        assert!(!output_dir.exists(), "nothing was copied");
+        wsl2_bridge::clear_unconfirmed(&base);
+        assert!(generate_case_variants(&sweep, &output_dir).is_ok());
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&output_dir);
         let _ = std::fs::remove_dir_all(sweep_toml.parent().unwrap());

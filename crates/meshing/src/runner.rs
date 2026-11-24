@@ -18,7 +18,8 @@ use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation, OpenFoamVersion};
 /// Issue #101: how long a cancelled mesher gets to end after SIGTERM before it is killed with
 /// everything it started (`Backend::force_stop`), and how long that kill is awaited.
 pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-pub const FORCE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const FORCE_STOP_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(wsl2_bridge::KILL_CONFIRM_LIMIT.as_secs() + 2);
 
 /// Issue #101 review: SIGKILLs the mesher's process tree; an error is reported with its next
 /// action (never "ended"), and the caller's grace period then takes the unconfirmed path.
@@ -47,7 +48,7 @@ fn stop_and_wait(
     timeout: std::time::Duration,
     grace: std::time::Duration,
     kill_now: &AtomicBool,
-) {
+) -> bool {
     let began = std::time::Instant::now();
     let mut killed_at = None;
     if backend.cancel().is_err() {
@@ -60,7 +61,7 @@ fn stop_and_wait(
             log_text.push('\n');
         }
         if backend.try_wait().is_some() {
-            break;
+            return true;
         }
         match killed_at {
             // UX Baseline (anything over 10 s can be cancelled): "Kill now" on S-02.
@@ -86,7 +87,7 @@ fn stop_and_wait(
                     "StokesFOAM: the mesher could not be confirmed stopped and may still be \
                      running. Run 'wsl --shutdown' in a terminal to end it before meshing again\n",
                 );
-                break;
+                return false;
             }
             _ => std::thread::sleep(POLL_INTERVAL),
         }
@@ -428,6 +429,16 @@ fn run_sequence(
     kill_now: &AtomicBool,
     on_stage: &dyn Fn(MeshStage),
 ) -> MeshRunOutcome {
+    // Issue #101 review: a stopped process of this case that could not be confirmed ended may
+    // still be writing to it.
+    if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
+        return MeshRunOutcome::failed(
+            MeshStage::BlockMesh,
+            FailureCause::Setup(format!("Mesh generation could not start: {reason}")),
+            String::new(),
+            Vec::new(),
+        );
+    }
     let distribution = installation.distribution.as_str();
     let num_cores = num_cores.max(1);
     // Issue #80: one core meshes serially. Real v2406 aborts `mpirun -np 1 snappyHexMesh
@@ -583,13 +594,17 @@ fn run_sequence(
 
         let exit_code = loop {
             if cancelled.load(Ordering::Relaxed) {
-                stop_and_wait(
+                if !stop_and_wait(
                     backend,
                     &mut log_text,
                     STOP_TIMEOUT,
                     FORCE_STOP_GRACE,
                     kill_now,
-                );
+                ) {
+                    // Issue #101 review: nothing may start in or copy this case until the user
+                    // confirms the mesher is gone.
+                    wsl2_bridge::mark_unconfirmed(case_dir);
+                }
                 let layer_coverage = layer_coverage::parse_layer_addition_log(stage_log(
                     &log_text,
                     MeshStage::SnappyHexMesh,
@@ -1001,6 +1016,30 @@ mod tests {
         assert!(log.contains("Kill now"), "{log}");
         assert!(!log.contains("did not stop within"), "{log}");
         assert!(backend.try_wait().is_some());
+    }
+
+    /// Issue #101 review: a mesh run in a case with an unconfirmed process is refused with the
+    /// reason, and a mesher that could not be confirmed stopped marks its case.
+    #[test]
+    fn test_issue_101_an_unconfirmed_process_blocks_meshing_the_case() {
+        let dir = unique_case_dir("unconfirmed-mesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        wsl2_bridge::mark_unconfirmed(&dir);
+        let mut backend = StubBackend::new();
+        let outcome = run_mesh_sequence(
+            &mut backend,
+            &OpenFoamInstallation::new("Ubuntu", "/opt/openfoam11", OpenFoamVersion::V11),
+            &dir,
+            1,
+            &AtomicBool::new(false),
+        );
+        let Some(FailureCause::Setup(reason)) = outcome.failure_cause else {
+            panic!("not refused: {:?}", outcome.failure_cause);
+        };
+        assert!(reason.contains("wsl --shutdown"), "{reason}");
+        assert!(backend.programs_started.is_empty(), "nothing was started");
+        wsl2_bridge::clear_unconfirmed(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TOR-02-eWkXWt8: with a run in progress (a stage that would otherwise never finish),

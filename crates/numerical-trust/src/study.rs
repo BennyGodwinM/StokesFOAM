@@ -506,6 +506,11 @@ pub fn prepare_study_cancellable(
     ratio: RefinementRatio,
     cancelled: &AtomicBool,
 ) -> io::Result<[PathBuf; 3]> {
+    // Issue #101 review: a stopped process of the original case that could not be confirmed
+    // ended may still be writing to it, so it is not copied.
+    if let Some(reason) = wsl2_bridge::unconfirmed_refusal(original_case) {
+        return Err(io::Error::other(reason));
+    }
     // Issue #42: logged by the study's id — the `N` of its `convergence-study-N` folder, the
     // same identifier `run_study` logs — never by its path (another folder name as it is).
     let folder = study_dir
@@ -1749,6 +1754,23 @@ pub(crate) mod tests {
 
         let dirs = prepare_study(&base, &study_dir, RefinementRatio::Two).unwrap();
         assert_eq!(dirs, planned_case_dirs(&study_dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #101 review: a study does not copy an original case that has an unconfirmed
+    /// process.
+    #[test]
+    fn test_issue_101_an_original_case_with_an_unconfirmed_process_is_not_copied() {
+        let root = unique_dir("prep-unconfirmed");
+        let base = root.join("case");
+        write_base_case(&base, 1_000);
+        wsl2_bridge::mark_unconfirmed(&base);
+        let study_dir = root.join("convergence-study-1");
+        let err = prepare_study(&base, &study_dir, RefinementRatio::Two).unwrap_err();
+        assert!(err.to_string().contains("wsl --shutdown"), "{err}");
+        assert!(!study_dir.exists(), "nothing was copied");
+        wsl2_bridge::clear_unconfirmed(&base);
+        assert!(prepare_study(&base, &study_dir, RefinementRatio::Two).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 

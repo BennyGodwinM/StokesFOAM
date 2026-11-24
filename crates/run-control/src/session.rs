@@ -226,8 +226,10 @@ pub struct RunSession {
     pub stop_note: Option<String>,
     /// Issue #101 review: the worker thread removing a stopped reconstruct's half-written time.
     cleanup: Option<std::sync::mpsc::Receiver<std::io::Result<Option<ReconstructCleanup>>>>,
-    /// The worker thread behind `cleanup`; joined when the session is dropped so a half-finished
-    /// deletion can never race a new session on the same case.
+    /// The worker thread behind `cleanup`. Never joined on drop (that would block the UI): while it
+    /// runs the session stays Running, so a new run, a project switch and closing the project are
+    /// refused with "Removing the stopped run's incomplete time…" on screen; if the app is closed
+    /// regardless, the marker stays and the next start finishes the job.
     cleanup_thread: Option<std::thread::JoinHandle<()>>,
     /// Issue #101 review: the stopped process could not be confirmed gone — Resume and Run stay
     /// off until the user has ended it (`wsl --shutdown`) and says so.
@@ -292,7 +294,8 @@ pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 /// Issue #101: how long after the kill the run waits for the process to be reported ended,
 /// before it stops waiting and says the process may still be running.
-pub const FORCE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const FORCE_STOP_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(wsl2_bridge::KILL_CONFIRM_LIMIT.as_secs() + 2);
 
 fn is_stop_at_line(line: &str) -> bool {
     line.strip_prefix("stopAt")
@@ -763,17 +766,6 @@ pub fn recovery_reconstruct_args(case_dir_arg: String, time: &str) -> Vec<String
     ]
 }
 
-impl Drop for RunSession {
-    /// Issue #101 review: a half-finished deletion of a stopped reconstruct's time must never
-    /// outlive the session and race a new session on the same case, so the worker is joined
-    /// (it only walks and removes one time folder).
-    fn drop(&mut self) {
-        if let Some(handle) = self.cleanup_thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 impl RunSession {
     /// TOR-04-g5MAzhl: a backend whose `start` fails (e.g. `BackendError::Unreachable`) never
     /// produces a `RunSession` — the caller surfaces the error directly, the same shape REIorbV
@@ -788,6 +780,11 @@ impl RunSession {
         mut backend: Box<dyn Backend + Send>,
         num_cores: u32,
     ) -> Result<Self, BackendError> {
+        // Issue #101 review: a stopped process of this case that could not be confirmed ended
+        // may still be writing to it.
+        if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
+            return Err(BackendError::ProcessError(reason));
+        }
         let num_cores = num_cores.max(1);
         let distribution = installation.distribution.as_str();
         let solver = installation.version.solver_command();
@@ -1410,6 +1407,7 @@ impl RunSession {
     /// --shutdown`): Resume and Run are allowed again.
     pub fn acknowledge_process_gone(&mut self) {
         self.process_unconfirmed = false;
+        wsl2_bridge::clear_unconfirmed(&self.case_dir);
     }
 
     /// Issue #101 review: SIGKILLs the process tree. `false` (and a log line naming the next
@@ -1438,8 +1436,10 @@ impl RunSession {
             )
         } else {
             format!(
-                "{lead} before it finished its time step; the last complete time directory is \
-                 intact. Click Resume to continue from it."
+                "{lead} before it finished its time step; every earlier time directory is \
+                 intact, but the newest one may have been cut off mid-write: if Resume says it \
+                 cannot read it, delete that time folder (in each processor folder of a \
+                 parallel run) and click Resume again."
             )
         }
     }
@@ -1528,11 +1528,13 @@ impl RunSession {
                 Some(at) if at.elapsed() >= self.force_stop_grace => {
                     confirmed = false;
                     self.process_unconfirmed = true;
+                    wsl2_bridge::mark_unconfirmed(&self.case_dir);
                     self.stop_note = Some(
                         "The solver could not be confirmed stopped and may still be running, so \
                          Resume is off: starting again now could overwrite what it is still \
                          writing. Run 'wsl --shutdown' in a terminal to end it, then click \
-                         'Solver is gone' to allow Resume."
+                         'Solver is gone' to allow Resume. Clicking it while the solver is still 
+                         alive can corrupt the case."
                             .to_string(),
                     );
                 }
@@ -1630,7 +1632,7 @@ impl RunSession {
             Stage::Decomposing => Some("Decomposing the case"),
             Stage::Reconstructing => Some("Reconstructing the final time"),
             Stage::Stopping { .. } => Some("Stopping the solver"),
-            Stage::Cleaning { .. } => Some("Removing the stopped reconstruct's incomplete time"),
+            Stage::Cleaning { .. } => Some("Removing the stopped run's incomplete time"),
             Stage::Solving | Stage::FinalWrite { .. } => None,
         }
     }
@@ -1986,9 +1988,18 @@ mod tests {
             assert!(polls < 2000);
         }
         assert!(session.process_unconfirmed);
+        assert!(
+            wsl2_bridge::unconfirmed_refusal(&dir).is_some(),
+            "the case is marked"
+        );
         assert!(session.stop_note.clone().unwrap().contains("Resume is off"));
         session.acknowledge_process_gone();
         assert!(!session.process_unconfirmed);
+        assert_eq!(
+            wsl2_bridge::unconfirmed_refusal(&dir),
+            None,
+            "the mark is cleared"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2009,10 +2020,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #101 review: dropping the session while the cleanup is still running waits for it,
-    /// so no detached deleter can race a new session on the same case.
+    /// Issue #101 review: while the cleanup runs the session is still Running and stopping (so a
+    /// new run, a project switch and closing the project are refused on screen), and dropping it
+    /// never blocks on the cleanup thread.
     #[test]
-    fn test_issue_101_dropping_a_cleaning_session_finishes_the_cleanup_first() {
+    fn test_issue_101_a_cleaning_session_stays_running_and_dropping_it_does_not_wait() {
         let (dir, backend) = reconstruct_case("issue-101-drop-cleaning");
         let backend = backend.with_delay_polls(3).with_exit_after_cancel_polls(1);
         let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 2).unwrap();
@@ -2024,11 +2036,34 @@ mod tests {
             polls += 1;
             assert!(polls < 2000, "never cleaning");
         }
-        drop(session);
-        assert!(
-            !dir.join("1000").exists(),
-            "the cleanup finished before the drop returned"
+        assert_eq!(session.status, RunStatus::Running);
+        assert!(session.is_stopping());
+        assert_eq!(
+            session.stage_text(),
+            Some("Removing the stopped run's incomplete time")
         );
+        let began = std::time::Instant::now();
+        drop(session);
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101 review: a case with an unconfirmed process refuses every start in it, with the
+    /// reason and the next action, until the user confirms the process is gone.
+    #[test]
+    fn test_issue_101_a_case_with_an_unconfirmed_process_refuses_to_start() {
+        let dir = unique_dir("unconfirmed-start");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        wsl2_bridge::mark_unconfirmed(&dir);
+        let Err(BackendError::ProcessError(reason)) =
+            RunSession::start(&v2406(), &dir, Box::new(StubBackend::new()), 1)
+        else {
+            panic!("a start was allowed");
+        };
+        assert!(reason.contains("wsl --shutdown"), "{reason}");
+        wsl2_bridge::clear_unconfirmed(&dir);
+        assert!(RunSession::start(&v2406(), &dir, Box::new(StubBackend::new()), 1).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2053,7 +2088,7 @@ mod tests {
                 assert!(session.is_stopping(), "still stopping while cleaning");
                 assert_eq!(
                     session.stage_text(),
-                    Some("Removing the stopped reconstruct's incomplete time")
+                    Some("Removing the stopped run's incomplete time")
                 );
             }
             polls += 1;
