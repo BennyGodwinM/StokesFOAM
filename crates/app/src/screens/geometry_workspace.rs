@@ -54,6 +54,9 @@ pub struct ImportOutcome {
     pub defects: Option<GeometryDefects>,
 }
 
+/// BAS-07: the Cancel button shown while a repair runs past 1 s.
+pub const REPAIR_CANCEL_LABEL: &str = "Cancel repair";
+
 /// GEO-06: what the watertight check finds besides open-edge loops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeometryDefects {
@@ -318,6 +321,8 @@ pub struct GeometryWorkspace {
     /// background thread like import does, so a large mesh doesn't freeze the UI.
     pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, RepairReport, GeometryDefects)>>,
     pub repair_started_at: Option<std::time::Instant>,
+    /// BAS-07: shown after the user cancelled a repair.
+    pub repair_note: Option<String>,
 
     /// TOR-01-38BVSPM / TOR-01-HVR247g: the current face selection (click = one face,
     /// ctrl-click = add a face, drag a rectangle on the preview = box-select) and the patches
@@ -416,6 +421,7 @@ impl Default for GeometryWorkspace {
             repair_confirm_needs_initial_focus: true,
             pending_repair: None,
             repair_started_at: None,
+            repair_note: None,
             selected_faces: Vec::new(),
             preview_transform: None,
             preview_rect: None,
@@ -777,6 +783,7 @@ impl GeometryWorkspace {
         let Some(mesh) = self.imported_mesh.clone() else {
             return;
         };
+        self.repair_note = None;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut mesh = mesh;
@@ -787,6 +794,21 @@ impl GeometryWorkspace {
         self.pending_repair = Some(rx);
         self.repair_started_at = Some(std::time::Instant::now());
     }
+
+    /// BAS-07: cancels the in-flight repair. The mesh on screen was never touched (the thread
+    /// repairs its own copy), so it stays exactly as it was; the thread's result, when it
+    /// arrives, is discarded.
+    pub fn cancel_repair(&mut self) {
+        if self.pending_repair.take().is_some() {
+            self.repair_started_at = None;
+            self.repair_note = Some(Self::REPAIR_CANCELLED.to_string());
+            tracing::info!("geometry: repair cancelled");
+        }
+    }
+
+    /// Shown after a cancelled repair.
+    pub const REPAIR_CANCELLED: &'static str =
+        "Repair cancelled — the geometry is unchanged. Click Repair to try again.";
 
     /// Applies the background repair's result once it has arrived. Returns `true` once done
     /// (including when there is nothing pending), `false` while still waiting.
@@ -1718,21 +1740,30 @@ impl GeometryWorkspace {
             ui.label(geometry_defects_text(defects));
         }
 
-        if self.pending_repair.is_some() {
-            if !self.poll_repair() {
-                let elapsed = self
-                    .repair_started_at
-                    .map(|t| t.elapsed())
-                    .unwrap_or_default();
-                let (show_indicator, _) = Self::progress_visibility(elapsed);
-                ui.label("Repairing geometry…");
-                if show_indicator {
-                    ui.spinner();
-                }
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
+        if self.pending_repair.is_some() && !self.poll_repair() {
+            let elapsed = self
+                .repair_started_at
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            let (show_indicator, show_cancel) = Self::progress_visibility(elapsed);
+            ui.label("Repairing geometry…");
+            if show_indicator {
+                ui.spinner();
             }
-        } else if self.watertight_loop_count > 0 && ui.button("Repair").clicked() {
+            // BAS-07: Cancel comes with the progress indicator.
+            if show_cancel && ui.button(REPAIR_CANCEL_LABEL).clicked() {
+                self.cancel_repair();
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(note) = &self.repair_note {
+            ui.label(note.as_str());
+        }
+        if self.pending_repair.is_none()
+            && self.watertight_loop_count > 0
+            && ui.button("Repair").clicked()
+        {
             self.repair_confirm_open = true;
             self.repair_confirm_needs_initial_focus = true;
         }
@@ -2674,6 +2705,41 @@ endsolid cube
             Some(1),
             "the repair report should reflect the background thread's result"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// BAS-07: a repair can be cancelled; the geometry stays exactly as it was, the screen says
+    /// so, and the background result, when it arrives, is discarded.
+    #[test]
+    fn test_bas_07_cancel_repair_leaves_the_geometry_unchanged() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let before = screen.imported_mesh.clone();
+        let revision = screen.mesh_revision;
+
+        screen.begin_repair();
+        screen.cancel_repair();
+        assert!(screen.pending_repair.is_none());
+        assert_eq!(
+            screen.repair_note.as_deref(),
+            Some(GeometryWorkspace::REPAIR_CANCELLED)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(screen.poll_repair(), "nothing is pending any more");
+        assert_eq!(screen.imported_mesh, before);
+        assert_eq!(screen.mesh_revision, revision);
+        assert_eq!(screen.watertight_loop_count, 1);
+        assert!(screen.repair_report.is_none());
+
+        // Cancel comes with the progress indicator (1 s), as for every long operation.
+        let (indicator, cancel) =
+            GeometryWorkspace::progress_visibility(std::time::Duration::from_millis(1100));
+        assert!(indicator && cancel);
+
+        // Repairing again clears the note.
+        screen.begin_repair();
+        assert!(screen.repair_note.is_none());
         let _ = std::fs::remove_file(&path);
     }
 
