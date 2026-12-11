@@ -76,21 +76,42 @@ fn dominant_axis(d: [f64; 3]) -> Option<usize> {
 /// Which axes the mesh resolves: `true` when at least one neighbour link anywhere in the mesh
 /// is dominant along that axis. An unresolved axis is a one-cell-thick (2D/1D) direction.
 pub fn resolved_axes(poly_mesh: &PolyMesh) -> [bool; 3] {
-    let mut resolved = [false; 3];
-    for (cell, neighbours) in poly_mesh.cell_neighbours.iter().enumerate() {
-        let Some(c) = poly_mesh.cell_centers.get(cell) else {
-            continue;
-        };
-        for &n in neighbours {
-            let Some(nc) = poly_mesh.cell_centers.get(n) else {
+    use parallel::prelude::*;
+    let rows = &poly_mesh.cell_neighbours;
+    let scan = |cells: std::ops::Range<usize>| -> [bool; 3] {
+        let mut resolved = [false; 3];
+        for cell in cells {
+            let Some(c) = poly_mesh.cell_centers.get(cell) else {
                 continue;
             };
-            if let Some(axis) = dominant_axis([nc[0] - c[0], nc[1] - c[1], nc[2] - c[2]]) {
-                resolved[axis] = true;
+            for &n in rows.row(cell) {
+                let Some(nc) = poly_mesh.cell_centers.get(n as usize) else {
+                    continue;
+                };
+                if let Some(axis) = dominant_axis([nc[0] - c[0], nc[1] - c[1], nc[2] - c[2]]) {
+                    resolved[axis] = true;
+                }
             }
         }
+        resolved
+    };
+    // An OR over cells is the same in any grouping.
+    let cells = rows.len();
+    if parallel::worth_parallel(cells) {
+        let chunk = parallel::balanced_chunk_len(cells, 4096);
+        parallel::install(|| {
+            (0..cells)
+                .into_par_iter()
+                .step_by(chunk)
+                .map(|first| scan(first..(first + chunk).min(cells)))
+                .reduce(
+                    || [false; 3],
+                    |a, b| [a[0] || b[0], a[1] || b[1], a[2] || b[2]],
+                )
+        })
+    } else {
+        scan(0..cells)
     }
-    resolved
 }
 
 /// The divided-difference gradient at `cell` of the field `value_of` (cell index → value),
@@ -108,12 +129,12 @@ fn gradient_with(
         .ok_or(GradientError::CellOutOfRange { cell })?;
     let value = value_of(cell).ok_or(GradientError::CellOutOfRange { cell })?;
     let neighbours = poly_mesh
-        .cell_neighbours
-        .get(cell)
+        .neighbours_of(cell)
         .ok_or(GradientError::CellOutOfRange { cell })?;
     let mut pos: [Option<(f64, f64)>; 3] = [None; 3];
     let mut neg: [Option<(f64, f64)>; 3] = [None; 3];
     for &n in neighbours {
+        let n = n as usize;
         let (Some(&neighbour_center), Some(neighbour_value)) =
             (poly_mesh.cell_centers.get(n), value_of(n))
         else {
@@ -228,7 +249,9 @@ pub fn velocity_jacobian(
 /// name the wall face nearest a picked point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallFaceSample {
-    pub patch: String,
+    /// The patch name, shared by every sample of the patch (one allocation per patch, not per
+    /// face).
+    pub patch: std::sync::Arc<str>,
     /// The face's 0-based position within its patch.
     pub index_in_patch: usize,
     pub centre: [f64; 3],
@@ -266,13 +289,14 @@ pub fn compute_derived_fields(
     fields: &ResultFields,
     nu: Option<f64>,
 ) -> DerivedFields {
+    use parallel::prelude::*;
     let n = poly_mesh.cell_centers.len();
     let u = fields.vector_values("U", n).ok_or_else(|| {
         "unavailable: the final time directory has no per-cell vector field U. Re-run the \
          solver to completion, then click Reload Results."
             .to_string()
     });
-    let total_pressure = u.clone().and_then(|u| {
+    let total_pressure = u.as_ref().map_err(Clone::clone).and_then(|u| {
         let unit = fields.unit("p");
         if unit != KINEMATIC_PRESSURE_UNIT {
             return Err(format!(
@@ -287,31 +311,73 @@ pub fn compute_derived_fields(
              solver to completion, then click Reload Results."
                 .to_string()
         })?;
-        Ok(p.iter()
-            .zip(&u)
-            .map(|(p, u)| total_pressure(*p, *u))
-            .collect())
+        let pressure = |(p, u): (&f64, &[f64; 3])| total_pressure(*p, *u);
+        Ok(if parallel::worth_parallel(p.len()) {
+            parallel::install(|| p.par_iter().zip(u.par_iter()).map(pressure).collect())
+        } else {
+            p.iter().zip(u.iter()).map(pressure).collect()
+        })
     });
     let resolved = resolved_axes(poly_mesh);
-    let jacobians: Result<Vec<[[f64; 3]; 3]>, String> = u.clone().and_then(|u| {
-        (0..n)
-            .map(|cell| velocity_jacobian(cell, poly_mesh, resolved, &u))
-            .collect::<Result<_, _>>()
-            .map_err(|e| {
+    // Vorticity and Q-criterion, one pass over the cells (the Jacobian of each cell is formed
+    // once and both are read off it, not stored for a second pass). The cells are split into
+    // runs on the worker threads; a failure is the one of the lowest-numbered failing cell,
+    // exactly as the serial pass stopped at.
+    let vorticity_and_q: Result<(Vec<f64>, Vec<f64>), String> =
+        u.as_ref().map_err(Clone::clone).and_then(|u| {
+            let run = |first: usize, count: usize| -> Result<Vec<(f64, f64)>, GradientError> {
+                (first..first + count)
+                    .map(|cell| {
+                        velocity_jacobian(cell, poly_mesh, resolved, u)
+                            .map(|j| (vorticity_magnitude(j), q_criterion(j)))
+                    })
+                    .collect()
+            };
+            let pairs: Result<Vec<(f64, f64)>, GradientError> =
+                if parallel::worth_parallel_over(n, 4096) {
+                    let chunk = parallel::balanced_chunk_len(n, 1024);
+                    let runs: Vec<(usize, usize)> = (0..n)
+                        .step_by(chunk)
+                        .map(|first| (first, chunk.min(n - first)))
+                        .collect();
+                    let parts: Vec<Result<Vec<(f64, f64)>, GradientError>> =
+                        parallel::install(|| {
+                            runs.par_iter()
+                                .map(|&(first, count)| run(first, count))
+                                .collect()
+                        });
+                    let mut all = Vec::with_capacity(n);
+                    let mut failure = None;
+                    for part in parts {
+                        match part {
+                            Ok(pairs) => all.extend(pairs),
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    failure.map_or(Ok(all), Err)
+                } else {
+                    run(0, n)
+                };
+            pairs.map(|pairs| pairs.into_iter().unzip()).map_err(|e| {
                 format!(
                     "unavailable: the velocity gradient could not be formed ({e}). Re-mesh the \
-                     case on the Mesh tab, re-run it, then click Reload Results."
+                         case on the Mesh tab, re-run it, then click Reload Results."
                 )
             })
-    });
-    let vorticity = jacobians
-        .clone()
-        .map(|js| js.into_iter().map(vorticity_magnitude).collect());
-    let q_criterion = jacobians.map(|js| js.into_iter().map(q_criterion).collect());
+        });
+    let (vorticity, q_criterion) = match vorticity_and_q {
+        Ok((vorticity, q)) => (Ok(vorticity), Ok(q)),
+        Err(message) => (Err(message.clone()), Err(message)),
+    };
     let wall = u.and_then(|u| {
         let nu = nu.ok_or_else(|| NU_UNAVAILABLE.to_string())?;
         let mut samples = Vec::new();
         for (patch, faces) in &poly_mesh.wall_faces {
+            let shared: std::sync::Arc<str> = std::sync::Arc::from(patch.as_str());
+            samples.reserve(faces.len());
             for (index_in_patch, wf) in faces.iter().enumerate() {
                 let u_cell = *u.get(wf.owner_cell).ok_or_else(|| {
                     format!(
@@ -328,7 +394,7 @@ pub fn compute_derived_fields(
                     )
                 })?;
                 samples.push(WallFaceSample {
-                    patch: patch.clone(),
+                    patch: std::sync::Arc::clone(&shared),
                     index_in_patch,
                     centre: wf.centre,
                     tau_w: sample.tau_w,
@@ -505,7 +571,7 @@ mod tests {
         }
         let poly_mesh = PolyMesh {
             cell_centers: cell_centers.clone(),
-            cell_neighbours,
+            cell_neighbours: crate::poly_mesh::IndexRows::from_rows(cell_neighbours),
             wall_faces: Default::default(),
             ..Default::default()
         };
@@ -562,10 +628,12 @@ mod tests {
     fn test_gradient_is_an_error_not_zero_when_a_resolved_axis_has_no_neighbour() {
         let (mut poly_mesh, velocities) = rotation_grid_fixture(1.0);
         // Cell 0 loses both its neighbours: x and y are still resolved elsewhere in the mesh.
-        for list in poly_mesh.cell_neighbours.iter_mut() {
+        let mut rows = poly_mesh.cell_neighbours.to_nested();
+        for list in rows.iter_mut() {
             list.retain(|&n| n != 0);
         }
-        poly_mesh.cell_neighbours[0].clear();
+        rows[0].clear();
+        poly_mesh.cell_neighbours = crate::poly_mesh::IndexRows::from_rows(rows);
         let resolved = resolved_axes(&poly_mesh);
         assert_eq!(
             velocity_jacobian(0, &poly_mesh, resolved, &velocities),
@@ -573,7 +641,9 @@ mod tests {
         );
 
         let (mut poly_mesh, velocities) = rotation_grid_fixture(1.0);
-        poly_mesh.cell_neighbours[0].push(99);
+        let mut rows = poly_mesh.cell_neighbours.to_nested();
+        rows[0].push(99);
+        poly_mesh.cell_neighbours = crate::poly_mesh::IndexRows::from_rows(rows);
         assert_eq!(
             velocity_jacobian(0, &poly_mesh, [true, true, false], &velocities),
             Err(GradientError::NeighbourOutOfRange {

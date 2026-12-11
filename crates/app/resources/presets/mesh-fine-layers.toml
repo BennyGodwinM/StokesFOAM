@@ -1,0 +1,12 @@
+name = "Fine + layers"
+kind = "mesh"
+description = "Fine, with 8 layers growing at 1.15 for a better-resolved near-wall region."
+
+[mesh]
+base_cell_size_factor = 0.75
+level_offset_min = 1
+level_offset_max = 1
+layers = 8
+expansion_ratio = 1.15
+final_layer_thickness = 0.3
+min_thickness = 0.1

@@ -1,0 +1,8 @@
+name = "Robust start"
+kind = "numerics"
+description = "First-order upwind convection with limited gradients: converges on poor meshes, smears gradients. Switch to Standard once it runs."
+
+[numerics]
+div_scheme = "Gauss upwind"
+grad_scheme = "cellLimited Gauss linear 1"
+laplacian_scheme = "Gauss linear limited corrected 0.33"

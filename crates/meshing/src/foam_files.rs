@@ -13,7 +13,7 @@ use crate::quality_parser;
 use std::path::Path;
 
 pub use post_processing::foam_files::{
-    case_relative, read_faces, read_labels, read_points, FileError,
+    case_relative, read_face_list, read_faces, read_labels, read_points, FileError,
 };
 
 /// Issue #151: reads a case text file, and on failure names it relative to the case (never an

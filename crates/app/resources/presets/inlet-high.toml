@@ -1,0 +1,6 @@
+name = "High (10%)"
+kind = "inlet"
+description = "Turbulent internal flow or a wake."
+
+[inlet]
+turbulence_intensity_percent = 10.0

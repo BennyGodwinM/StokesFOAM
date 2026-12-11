@@ -1,0 +1,153 @@
+name: User guide
+
+# Builds the user guide (docs/user-guide): HTML site, PDF and LaTeX bundle.
+# - Pull requests that touch the guide only build it and upload the result as artifacts.
+# - A push to develop builds it and deploys the site to GitHub Pages
+#   (https://bennygodwinm.github.io/StokesFOAM/). The PDF and the LaTeX zip are served from
+#   /downloads/ on the site. Set the repository variable DISABLE_PAGES to 'true' to skip the deploy.
+# - A pushed v* tag builds it and attaches the PDF, LaTeX zip and site zip to the GitHub release.
+# - Run manually from the Actions tab (workflow_dispatch) at any time.
+# Linux runners are used on purpose: the guide needs no Windows, and they bill at 1x.
+on:
+  push:
+    branches: [develop]
+    tags: ["v*"]
+    paths:
+      - "docs/user-guide/**"
+      - "docs/design/brand.md"
+      - "LICENSE"
+      - "Cargo.toml"
+      - ".github/workflows/user-guide.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "docs/user-guide/**"
+      - "docs/design/brand.md"
+      - "LICENSE"
+      - "Cargo.toml"
+      - ".github/workflows/user-guide.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: user-guide-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PANDOC_VERSION: "3.1.13"
+
+jobs:
+  build:
+    name: Build HTML, PDF and LaTeX
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the build stamps the commit and date into the footer and PDF
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: docs/user-guide/requirements.txt
+
+      - name: Install pandoc, XeLaTeX, biber, fonts and SVG tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-xetex texlive-latex-extra texlive-fonts-recommended texlive-fonts-extra \
+            texlive-science texlive-bibtex-extra texlive-plain-generic biber latexmk \
+            librsvg2-bin fonts-ibm-plex zip
+          curl -fsSL -o "$RUNNER_TEMP/pandoc.deb" \
+            "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-1-amd64.deb"
+          sudo dpkg -i "$RUNNER_TEMP/pandoc.deb"
+          pandoc --version | head -1
+
+      - name: Install Python requirements
+        run: pip install -r docs/user-guide/requirements.txt
+
+      - name: Build the guide (HTML + LaTeX + PDF)
+        # Screenshots not captured yet get a labelled placeholder (a warning); a release tag
+        # requires the real ones.
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then STRICT=--strict-images; fi
+          python3 docs/user-guide/build.py --all ${STRICT}
+
+      - name: Upload the HTML site
+        uses: actions/upload-artifact@v4
+        with:
+          name: user-guide-html
+          path: docs/user-guide/_build/html
+          if-no-files-found: error
+
+      - name: Upload the PDF, the LaTeX bundle and the site zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: user-guide-downloads
+          path: |
+            docs/user-guide/_build/dist/StokesFOAM-User-Guide.pdf
+            docs/user-guide/_build/dist/StokesFOAM-User-Guide-latex.zip
+            docs/user-guide/_build/dist/StokesFOAM-User-Guide-site.zip
+          if-no-files-found: error
+
+      - name: Upload the build logs (for diagnosing a failed PDF)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: user-guide-logs
+          path: |
+            docs/user-guide/_build/pdf/work/*.log
+            docs/user-guide/_build/pdf/work/*.blg
+          if-no-files-found: ignore
+
+      - name: Upload the site as the GitHub Pages artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop' && vars.DISABLE_PAGES != 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/user-guide/_build/html
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop' && vars.DISABLE_PAGES != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write      # publish the site
+      id-token: write   # prove to Pages that the deploy comes from this workflow
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: "Turn Pages on (build type GitHub Actions) if it is not already"
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  release:
+    name: Attach to the GitHub release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create or update the release and upload its assets
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: user-guide-downloads
+          path: downloads
+      - name: Create the release if needed and upload the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "User guide build for $TAG."
+          gh release upload "$TAG" --repo "$REPO" --clobber downloads/*

@@ -1,0 +1,121 @@
+# Post-Processing (S-05) quantities. Formulas are crates/post-processing's (derived_fields.rs,
+# forces_reader.rs) and OpenFOAM's forceCoeffs. Schema: crates/app/src/help/catalog.rs.
+
+[[topic]]
+id = "post.cd"
+title = "Drag coefficient (Cd)"
+summary = "The force along the drag direction, divided by the dynamic pressure and the reference area."
+unit = "dimensionless"
+typical = "Streamlined wing 0.006–0.02; car 0.25–0.4; sphere about 0.47 (subcritical); flat plate normal to flow about 1.2."
+effect = "The headline result for most external cases; its convergence over iterations and meshes decides whether it can be reported."
+risk = "Depends on Aref's convention; biased by first-order schemes, a coarse wake and a y+ outside the wall treatment's range."
+theory = '''
+C_D = F · d̂ / (½ ρ_∞ U_∞² A_ref)
+F = pressure force + viscous force, integrated over the wall patches
+'''
+dictionary = "postProcessing/forceCoeffs1/<time>/coefficient.dat › Cd"
+guide = "24-s05-post-processing#s05-post-processing-force-breakdown"
+
+[[topic]]
+id = "post.cl"
+title = "Lift coefficient (Cl)"
+summary = "The force along the lift direction, divided by the dynamic pressure and the reference area."
+unit = "dimensionless"
+typical = "Symmetric airfoil at small α: about 2π α (α in radians, thin-airfoil theory); 0 at α = 0."
+effect = "With Cd, the lift-to-drag ratio L/D = Cl / Cd."
+risk = "Sensitive to the domain size (blockage) and to separation prediction near stall."
+theory = '''
+C_L = F · l̂ / (½ ρ_∞ U_∞² A_ref)
+thin airfoil: C_L ≈ 2π α
+'''
+dictionary = "postProcessing/forceCoeffs1/<time>/coefficient.dat › Cl"
+guide = "24-s05-post-processing#s05-post-processing-force-breakdown"
+
+[[topic]]
+id = "post.cm"
+title = "Pitching moment coefficient (Cm)"
+summary = "The moment about the pitch axis through the moment centre, divided by dynamic pressure, reference area and reference length."
+unit = "dimensionless"
+typical = "Symmetric airfoil about the quarter chord: about 0. Often oscillates around a small value."
+effect = "Shows stability: a negative slope dCm/dα is statically stable."
+risk = "Depends on the moment centre and lRef; a mean near zero makes relative convergence tests unreliable (an absolute floor is used)."
+theory = '''
+C_M = M · p̂ / (½ ρ_∞ U_∞² A_ref l_ref)       p̂ = l̂ × d̂ (pitch axis)
+'''
+dictionary = "postProcessing/forceCoeffs1/<time>/coefficient.dat › CmPitch"
+guide = "24-s05-post-processing#s05-post-processing-force-breakdown"
+
+[[topic]]
+id = "post.yplus"
+title = "y+ (wall)"
+summary = "The first-cell distance from the wall in viscous units. Computed per wall face from the owner cell's tangential velocity with a linear near-wall profile."
+unit = "dimensionless"
+typical = "30–300 for the wall functions written (nutkWallFunction); about 1 to resolve the sublayer with kOmegaSST."
+effect = "Tells whether the mesh's first cell matches the wall treatment."
+risk = "The linear-profile estimate is exact in the viscous sublayer and reads lower than the solver's wall-function value above y+ ≈ 11. Values in 5–30 (buffer layer) bias wall shear."
+theory = '''
+τ_w = ν |U_t| / d       (linear profile, owner cell)
+u_τ = sqrt(τ_w)         (kinematic)
+y+ = d u_τ / ν
+'''
+guide = "11-turbulence-and-rans#turbulence-and-rans-near-wall-turbulence-and-y"
+
+[[topic]]
+id = "post.wall_shear"
+title = "Wall shear stress"
+summary = "The kinematic tangential stress on each wall face, ν |U_t| / d, from the owner cell's velocity."
+unit = "m²/s² (multiply by ρ for Pa)"
+typical = "Highest near leading edges and stagnation regions; near zero at separation."
+effect = "Its sign change along a surface marks separation and reattachment."
+risk = "First-order estimate from one cell: coarse near-wall meshes under-resolve it."
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
+
+[[topic]]
+id = "post.total_pressure"
+title = "Total pressure (kinematic)"
+summary = "Static kinematic pressure plus dynamic head: p + ½|U|²."
+unit = "m²/s² (multiply by ρ for Pa)"
+typical = "Equal to its freestream value outside the boundary layer and wake; lower inside them."
+effect = "Shows where energy is lost: wakes, separated regions, boundary layers."
+risk = "Solver p is kinematic (p/ρ), not pascals."
+theory = '''
+p_0 = p + ½ |U|²
+'''
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
+
+[[topic]]
+id = "post.vorticity"
+title = "Vorticity magnitude"
+summary = "The magnitude of the curl of the velocity, |∇ × U|: local rotation of the flow."
+unit = "1/s"
+typical = "High in boundary layers, shear layers and tip vortices."
+effect = "Locates shear layers and vortices."
+risk = "Boundary layers dominate it; use the Q-criterion to separate vortices from shear."
+theory = '''
+ω = ∇ × U = (∂w/∂y − ∂v/∂z, ∂u/∂z − ∂w/∂x, ∂v/∂x − ∂u/∂y)
+'''
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
+
+[[topic]]
+id = "post.q_criterion"
+title = "Q-criterion"
+summary = "Where rotation outweighs strain (Q > 0), the flow forms a vortex core."
+unit = "1/s²"
+typical = "Plot an iso-surface at a positive Q to show vortices."
+effect = "Separates vortex cores from plain shear."
+risk = "The iso-value is a choice: too low shows noise, too high hides weak vortices."
+theory = '''
+Q = ½ (|Ω|² − |S|²)
+Ω = ½ (∇U − ∇Uᵀ),  S = ½ (∇U + ∇Uᵀ)
+'''
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
+
+[[topic]]
+id = "post.residuals"
+title = "Residual plot"
+summary = "Each equation's normalised residual per iteration, on a log scale."
+unit = "dimensionless"
+typical = "Drops 3–5 orders and levels off for a converged steady run."
+effect = "Shows whether the run has settled; spikes mark a disturbance (a mesh problem, a scheme change)."
+risk = "Flat-lining residuals at a high level mean the steady solution does not exist (unsteady flow) or the mesh is poor."
+guide = "23-s04-run-monitoring#s04-run-monitoring-the-plots"

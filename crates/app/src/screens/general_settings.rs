@@ -8,7 +8,8 @@
 //! focus moves into it, Tab stays inside it, Escape closes it.
 
 use crate::project::Units;
-use crate::theme::Mode;
+use crate::theme::{font, space, Mode};
+use crate::widgets::kit;
 use crate::widgets::modal::{self, ModalFocus};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -18,6 +19,7 @@ pub const GENERAL_TITLE: &str = "Settings > General";
 pub const THEME_LABEL: &str = "Theme";
 pub const DEFAULT_UNIT_LABEL: &str = "Default unit for new projects";
 pub const AUTOSAVE_LABEL: &str = "Autosave interval (seconds)";
+pub const REDUCE_MOTION_LABEL: &str = "Reduce motion";
 pub const SAVE_LABEL: &str = "Save";
 pub const CLOSE_LABEL: &str = "Close";
 /// Switches to Settings > OpenFOAM (S-07).
@@ -80,6 +82,9 @@ pub struct GeneralSettings {
     pub theme: ThemeChoice,
     pub default_unit: Units,
     pub autosave_seconds: u32,
+    /// Reduce motion: every animation becomes an instant change (the app-level switch beside
+    /// the OS setting and `STOKESFOAM_REDUCE_MOTION`, `crate::motion`).
+    pub reduce_motion: bool,
 }
 
 impl Default for GeneralSettings {
@@ -88,6 +93,7 @@ impl Default for GeneralSettings {
             theme: ThemeChoice::default(),
             default_unit: Units::Millimeters,
             autosave_seconds: AUTOSAVE_DEFAULT_SECONDS,
+            reduce_motion: false,
         }
     }
 }
@@ -139,6 +145,7 @@ pub struct GeneralSettingsScreen {
     pub saved: GeneralSettings,
     pending_theme: ThemeChoice,
     pending_unit: Units,
+    pending_reduce_motion: bool,
     interval_text: String,
     pub interval_error: Option<String>,
     focus_interval: bool,
@@ -156,6 +163,7 @@ impl GeneralSettingsScreen {
             saved,
             pending_theme: saved.theme,
             pending_unit: saved.default_unit,
+            pending_reduce_motion: saved.reduce_motion,
             interval_text: saved.autosave_seconds.to_string(),
             interval_error: None,
             focus_interval: false,
@@ -177,6 +185,7 @@ impl GeneralSettingsScreen {
         self.return_focus = invoker;
         self.pending_theme = self.saved.theme;
         self.pending_unit = self.saved.default_unit;
+        self.pending_reduce_motion = self.saved.reduce_motion;
         self.interval_text = self.saved.autosave_seconds.to_string();
         self.interval_error = None;
         self.focus_interval = false;
@@ -200,6 +209,7 @@ impl GeneralSettingsScreen {
             theme: self.pending_theme,
             default_unit: self.pending_unit,
             autosave_seconds: seconds,
+            reduce_motion: self.pending_reduce_motion,
         };
         let changed = new != self.saved;
         self.saved = new;
@@ -226,87 +236,96 @@ impl GeneralSettingsScreen {
             false,
         );
         modal::backdrop(ctx, "general_settings_backdrop");
-        modal::dialog_window(GENERAL_TITLE).show(ctx, |ui| {
-            ui.set_max_width(520.0);
-            ui.heading(GENERAL_TITLE);
-            ui.add_space(6.0);
+        modal::dialog_window(GENERAL_TITLE)
+            .title_bar(false)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                // The title shows once: in the dialog's own header, not a window bar as well.
+                kit::dialog_header(ui, "Preferences", GENERAL_TITLE);
 
-            ui.label(egui::RichText::new(THEME_LABEL).strong());
-            ui.horizontal(|ui| {
-                for choice in ThemeChoice::ALL {
-                    let row = crate::widgets::selectable::selectable_label(
-                        ui,
-                        self.pending_theme == choice,
-                        choice.label(),
-                    );
-                    order.push(row.id);
-                    if row.clicked() {
-                        self.pending_theme = choice;
-                    }
+                kit::field_tag(ui, "Appearance");
+                ui.label(font::semibold(ui.ctx(), THEME_LABEL));
+                let mut theme_index = ThemeChoice::ALL
+                    .iter()
+                    .position(|c| *c == self.pending_theme)
+                    .unwrap_or(0);
+                let labels: Vec<&str> = ThemeChoice::ALL.iter().map(|c| c.label()).collect();
+                let base = ui.make_persistent_id("general_theme_segments");
+                if kit::segmented(ui, "general_theme_segments", &mut theme_index, &labels) {
+                    self.pending_theme = ThemeChoice::ALL[theme_index];
                 }
-            });
-            ui.add_space(6.0);
+                order.extend((0..labels.len()).map(|i| base.with(i)));
+                ui.add_space(space::S);
+                let reduce = kit::switch(ui, &mut self.pending_reduce_motion, REDUCE_MOTION_LABEL);
+                order.push(reduce.id);
+                ui.add_space(space::M);
 
-            ui.label(egui::RichText::new(DEFAULT_UNIT_LABEL).strong());
-            ui.horizontal(|ui| {
-                for unit in Units::ALL {
-                    let row = crate::widgets::selectable::selectable_label(
-                        ui,
-                        self.pending_unit == unit,
-                        unit.to_string(),
-                    );
-                    order.push(row.id);
-                    if row.clicked() {
-                        self.pending_unit = unit;
-                    }
+                kit::field_tag(ui, "New projects");
+                ui.label(font::semibold(ui.ctx(), DEFAULT_UNIT_LABEL));
+                let mut unit_index = Units::ALL
+                    .iter()
+                    .position(|u| *u == self.pending_unit)
+                    .unwrap_or(0);
+                let unit_names: Vec<String> = Units::ALL.iter().map(|u| u.to_string()).collect();
+                let unit_labels: Vec<&str> = unit_names.iter().map(String::as_str).collect();
+                let base = ui.make_persistent_id("general_unit_segments");
+                if kit::segmented(ui, "general_unit_segments", &mut unit_index, &unit_labels) {
+                    self.pending_unit = Units::ALL[unit_index];
                 }
-            });
-            ui.add_space(6.0);
+                order.extend((0..unit_labels.len()).map(|i| base.with(i)));
+                ui.add_space(space::M);
 
-            ui.horizontal(|ui| {
-                let label = ui.label(AUTOSAVE_LABEL);
-                let field = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.interval_text)
-                            .id(Self::interval_field_id())
-                            .desired_width(56.0),
-                    )
-                    .labelled_by(label.id);
-                order.push(field.id);
-                if self.focus_interval {
-                    field.request_focus();
-                    self.focus_interval = false;
-                    self.needs_initial_focus = false;
-                }
-            });
-            if let Some(problem) = &self.interval_error {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(problem).color(ui.visuals().error_fg_color),
-                    )
-                    .wrap(),
-                );
-            }
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                let s = ui.button(SAVE_LABEL);
-                let c = ui.button(CLOSE_LABEL);
-                let o = ui.button(OPENFOAM_PAGE_LABEL);
-                order.extend([s.id, c.id, o.id]);
-                if self.needs_initial_focus {
-                    // The safe control first: closing changes nothing.
-                    if c.has_focus() {
+                kit::field_tag(ui, "Recovery");
+                ui.horizontal(|ui| {
+                    let label = ui.label(font::semibold(ui.ctx(), AUTOSAVE_LABEL));
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.interval_text)
+                                .id(Self::interval_field_id())
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(56.0),
+                        )
+                        .labelled_by(label.id);
+                    order.push(field.id);
+                    if self.focus_interval {
+                        field.request_focus();
+                        self.focus_interval = false;
                         self.needs_initial_focus = false;
-                    } else {
-                        c.request_focus();
                     }
+                });
+                if let Some(problem) = &self.interval_error {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(problem).color(ui.visuals().error_fg_color),
+                        )
+                        .wrap(),
+                    );
                 }
-                save |= s.clicked();
-                close |= c.clicked();
-                openfoam |= o.clicked();
+                ui.add_space(space::M);
+                kit::hairline(ui);
+                ui.add_space(space::S);
+
+                ui.horizontal(|ui| {
+                    let o = kit::tertiary_button(ui, OPENFOAM_PAGE_LABEL);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let s = kit::primary_button(ui, SAVE_LABEL);
+                        let c = kit::secondary_button(ui, CLOSE_LABEL);
+                        // Tab order follows reading order: the page link, Close, Save.
+                        order.extend([o.id, c.id, s.id]);
+                        if self.needs_initial_focus {
+                            // The safe control first: closing changes nothing.
+                            if c.has_focus() {
+                                self.needs_initial_focus = false;
+                            } else {
+                                c.request_focus();
+                            }
+                        }
+                        save |= s.clicked();
+                        close |= c.clicked();
+                    });
+                    openfoam |= o.clicked();
+                });
             });
-        });
         self.modal_focus.cycle(ctx, &order);
         if save && self.save() {
             action.saved = true;
@@ -362,7 +381,8 @@ mod tests {
             GeneralSettings {
                 theme: ThemeChoice::Light,
                 default_unit: Units::Inches,
-                autosave_seconds: 20
+                autosave_seconds: 20,
+                reduce_motion: false,
             }
         );
         assert!(screen.interval_error.is_none());

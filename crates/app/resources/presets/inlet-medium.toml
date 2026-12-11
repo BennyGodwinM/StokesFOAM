@@ -1,0 +1,6 @@
+name = "Medium (5%)"
+kind = "inlet"
+description = "Typical external flow; the default."
+
+[inlet]
+turbulence_intensity_percent = 5.0

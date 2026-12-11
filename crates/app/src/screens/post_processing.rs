@@ -10,10 +10,11 @@
 //! shows a real Loading state with a spinner from its first frame and offers Cancel once the
 //! load has taken 10 seconds (UX Baseline "Screen states" / "Progress feedback").
 
+use super::post_scene::{self, PostScene};
 use crate::theme;
+use crate::viewer::VolumeMesh;
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::ErrorBanner;
-use geometry::mesh::TriangleMesh;
 use post_processing::case_loader::{self, CaseLoadError, LoadedCase};
 use post_processing::cut_plane::{self, CutPlane};
 use post_processing::derived_fields::{self, DerivedFields, WallFaceSample};
@@ -88,6 +89,17 @@ impl DerivedField {
         DerivedField::WallShearStress,
         DerivedField::YPlus,
     ];
+
+    /// The help topic that explains this field.
+    pub fn help_topic(&self) -> &'static str {
+        match self {
+            DerivedField::TotalPressure => crate::hid!("post.total_pressure"),
+            DerivedField::Vorticity => crate::hid!("post.vorticity"),
+            DerivedField::QCriterion => crate::hid!("post.q_criterion"),
+            DerivedField::WallShearStress => crate::hid!("post.wall_shear"),
+            DerivedField::YPlus => crate::hid!("post.yplus"),
+        }
+    }
 
     pub fn label(&self) -> &'static str {
         match self {
@@ -174,8 +186,15 @@ impl RunSignal {
 pub type CaseLoader =
     Arc<dyn Fn(&Path, &AtomicBool) -> Result<LoadedCase, CaseLoadError> + Send + Sync>;
 
+/// What the loader thread sends: the case (with the viewer scene built from it on the same
+/// thread), then, once the screen is already Populated, the volume mesh for the viewer's slice.
+enum LoadMessage {
+    Case(Box<(Result<LoadedCase, CaseLoadError>, Option<PostScene>)>),
+    Volume(Option<VolumeMesh>),
+}
+
 struct LoadJob {
-    rx: mpsc::Receiver<Result<LoadedCase, CaseLoadError>>,
+    rx: mpsc::Receiver<LoadMessage>,
     cancel: Arc<AtomicBool>,
     started_at: Instant,
 }
@@ -197,6 +216,9 @@ struct ViewCache {
     field_choices: Vec<(String, String)>,
     summary_lines: Vec<String>,
     legend: Option<String>,
+    /// The colouring field's display name and unit, for the legend when the viewer's range
+    /// is set by hand.
+    legend_name_unit: (String, String),
     point_readout: Option<String>,
     selected_value_text: Option<String>,
 }
@@ -247,8 +269,14 @@ pub struct PostProcessing {
     /// How many times `view` has been rebuilt — a frame with no input change must not rebuild
     /// it (tests assert this; no timing involved).
     pub view_refreshes: usize,
-    /// The viewport needs the (re)coloured mesh surface (`take_mesh_update`).
-    mesh_dirty: bool,
+    /// The viewer scene of the loaded case, waiting to be handed to the viewport.
+    scene_update: Option<PostScene>,
+    /// The raw field name of each viewer field, in the viewer's order.
+    scene_fields: Vec<String>,
+    /// The volume mesh, waiting to be handed to the viewport (`Some(None)` clears it).
+    volume_update: Option<Option<VolumeMesh>>,
+    /// The loader thread, still reading the volume mesh after the case was shown.
+    volume_job: Option<mpsc::Receiver<LoadMessage>>,
     /// Where the viewport was drawn on the last frame.
     pub viewport_rect: Option<egui::Rect>,
     /// TOR-05-7Bqk6Wh: the last export's outcome — a success line, or a failure banner.
@@ -261,6 +289,9 @@ pub struct PostProcessing {
     /// "Attach to Report", as report lines. Shown in the Report Preview and written into the
     /// exported report.
     pub attached_credibility: Option<Vec<String>>,
+    /// Images "Render images" wrote with ParaView's pvbatch (file names, in the case's
+    /// `stokesfoam-paraview/images` folder), listed in the report.
+    pub attached_paraview_images: Vec<String>,
 }
 
 impl Default for PostProcessing {
@@ -289,7 +320,10 @@ impl Default for PostProcessing {
             bounds: None,
             view: ViewCache::default(),
             view_refreshes: 0,
-            mesh_dirty: false,
+            scene_update: None,
+            scene_fields: Vec::new(),
+            volume_update: None,
+            volume_job: None,
             viewport_rect: None,
             report_status: None,
             report_banner: None,
@@ -297,6 +331,7 @@ impl Default for PostProcessing {
             loader: Arc::new(case_loader::load_case),
 
             attached_credibility: None,
+            attached_paraview_images: Vec::new(),
         }
     }
 }
@@ -449,6 +484,10 @@ impl PostProcessing {
         self.run = signal;
         self.poly_mesh = None;
         self.fields = None;
+        self.scene_update = None;
+        self.scene_fields.clear();
+        self.volume_update = Some(None);
+        self.volume_job = None;
         self.time_name.clear();
         self.solver = Err("no case is open".to_string());
         self.unchecked_time = None;
@@ -481,6 +520,10 @@ impl PostProcessing {
                 .collect(),
             summary_lines: self.field_summary_lines(),
             legend: self.color_legend(),
+            legend_name_unit: (
+                self.display_name(&self.color_field),
+                self.unit_of(&self.color_field),
+            ),
             point_readout: self.point_readout(),
             selected_value_text: self.selected_field_value_text(),
         };
@@ -509,7 +552,40 @@ impl PostProcessing {
         let spawned = std::thread::Builder::new()
             .name("post-processing-load".to_string())
             .spawn(move || {
-                let _ = tx.send(loader(&dir, &thread_cancel));
+                let result = loader(&dir, &thread_cancel);
+                // The viewer's data is built here, off the UI thread, from what was loaded.
+                let (scene, size) = match &result {
+                    Ok(loaded) => (
+                        post_scene::viewer_scene(&loaded.poly_mesh, &loaded.fields, &DISPLAY_ORDER),
+                        Some((
+                            loaded.poly_mesh.cell_centers.len(),
+                            loaded.poly_mesh.points.len(),
+                        )),
+                    ),
+                    Err(_) => (None, None),
+                };
+                if tx
+                    .send(LoadMessage::Case(Box::new((result, scene))))
+                    .is_err()
+                {
+                    return;
+                }
+                // The slice's volume mesh comes after the screen is already Populated.
+                let Some((cells, points)) = size else { return };
+                if thread_cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                let volume = match post_scene::read_volume_mesh(&dir, cells, points) {
+                    Ok(volume) => Some(volume),
+                    Err(problem) => {
+                        tracing::warn!(
+                            "post-processing: no volume mesh for slices ({problem}); the \
+                             surface is shown without them"
+                        );
+                        None
+                    }
+                };
+                let _ = tx.send(LoadMessage::Volume(volume));
             });
         match spawned {
             Ok(_) => {
@@ -545,14 +621,29 @@ impl PostProcessing {
 
     /// Called every frame: applies the background load's result once it arrives.
     pub fn poll(&mut self) {
+        if let Some(rx) = &self.volume_job {
+            match rx.try_recv() {
+                Ok(LoadMessage::Volume(volume)) => {
+                    self.volume_update = Some(volume);
+                    self.volume_job = None;
+                }
+                Ok(LoadMessage::Case(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.volume_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(job) = &self.job else {
             return;
         };
         match job.rx.try_recv() {
-            Ok(result) => {
-                self.job = None;
-                self.apply(result);
+            Ok(LoadMessage::Case(message)) => {
+                let job = self.job.take().expect("checked above");
+                self.volume_job = Some(job.rx);
+                let (result, scene) = *message;
+                self.apply(result, scene);
             }
+            Ok(LoadMessage::Volume(_)) => {}
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.job = None;
@@ -572,11 +663,15 @@ impl PostProcessing {
     #[cfg(test)]
     pub(crate) fn wait_for_load(&mut self) {
         if let Some(job) = self.job.take() {
-            let result = job
+            let message = job
                 .rx
                 .recv_timeout(Duration::from_secs(30))
                 .expect("the case loader never delivered");
-            self.apply(result);
+            if let LoadMessage::Case(message) = message {
+                self.volume_job = Some(job.rx);
+                let (result, scene) = *message;
+                self.apply(result, scene);
+            }
         }
     }
 
@@ -598,7 +693,7 @@ impl PostProcessing {
             .map(|j| now.saturating_duration_since(j.started_at))
     }
 
-    fn apply(&mut self, result: Result<LoadedCase, CaseLoadError>) {
+    fn apply(&mut self, result: Result<LoadedCase, CaseLoadError>, scene: Option<PostScene>) {
         match result {
             Ok(loaded) => {
                 tracing::info!(
@@ -619,7 +714,11 @@ impl PostProcessing {
                 if !self.field_names().contains(&self.color_field) {
                     self.color_field = "p".to_string();
                 }
-                self.mesh_dirty = true;
+                self.scene_fields = scene
+                    .as_ref()
+                    .map(|s| s.field_names.clone())
+                    .unwrap_or_default();
+                self.scene_update = scene;
                 self.error = None;
                 self.state = ScreenState::Populated;
                 self.refresh_view();
@@ -665,11 +764,9 @@ impl PostProcessing {
         if let Some(values) = fields.scalar_values(name, n) {
             return Some(values);
         }
-        fields.vector_values(name, n).map(|vs| {
-            vs.iter()
-                .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
-                .collect()
-        })
+        fields
+            .vector_values(name, n)
+            .map(|vs| post_processing::field_stats::magnitudes(&vs))
     }
 
     fn display_name(&self, name: &str) -> String {
@@ -710,9 +807,10 @@ impl PostProcessing {
                 if values.is_empty() {
                     return None;
                 }
-                let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-                let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let mean = values.iter().sum::<f64>() / values.len() as f64;
+                // Computed on the worker threads: min and max are exact, the mean agrees with
+                // the plain sum to rounding (see `field_stats`).
+                let post_processing::field_stats::FieldStats { min, max, mean } =
+                    post_processing::field_stats::stats(&values)?;
                 Some(with_unit(
                     format!(
                         "{}: min {} · max {} · mean {}",
@@ -727,63 +825,30 @@ impl PostProcessing {
             .collect()
     }
 
-    /// TOR-05-jOrfkkV: the case's boundary surface (each polygonal boundary face fanned into
-    /// triangles) and one colour per triangle — its owner cell's `color_field` value on the
-    /// theme colour map, scaled between that field's minimum and maximum.
-    pub fn boundary_surface(&self) -> Option<(TriangleMesh, Vec<[f32; 3]>)> {
-        let mesh = self.poly_mesh.as_ref()?;
-        let values = self.cell_magnitudes(&self.color_field)?;
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let span = max - min;
-        let vertices = mesh
-            .points
-            .iter()
-            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-            .collect();
-        let mut triangles = Vec::new();
-        let mut colors = Vec::new();
-        for face in &mesh.boundary_faces {
-            let value = *values.get(face.owner_cell)?;
-            let t = if span > 0.0 {
-                ((value - min) / span) as f32
-            } else {
-                0.5
-            };
-            let color = theme::colormap(t);
-            for k in 1..face.vertices.len().saturating_sub(1) {
-                triangles.push([
-                    face.vertices[0] as u32,
-                    face.vertices[k] as u32,
-                    face.vertices[k + 1] as u32,
-                ]);
-                colors.push(color);
-            }
-        }
-        Some((
-            TriangleMesh {
-                vertices,
-                triangles,
-            },
-            colors,
-        ))
+    /// The viewer scene of the last load, once — the caller hands it to the viewport
+    /// (`MeshViewport::set_post_scene`) with the index of the colouring field.
+    pub fn take_scene_update(&mut self) -> Option<(PostScene, usize)> {
+        let scene = self.scene_update.take()?;
+        let index = self.color_field_index().unwrap_or(0);
+        Some((scene, index))
     }
 
-    /// The coloured surface, once after each load or colour-field change — the caller hands
-    /// it to the viewport (`MeshViewport::set_colored_mesh`).
-    pub fn take_mesh_update(&mut self) -> Option<(TriangleMesh, Vec<[f32; 3]>)> {
-        if !self.mesh_dirty {
-            return None;
-        }
-        self.mesh_dirty = false;
-        self.boundary_surface()
+    /// The colouring field's position among the viewer's fields.
+    fn color_field_index(&self) -> Option<usize> {
+        self.scene_fields
+            .iter()
+            .position(|n| *n == self.color_field)
+    }
+
+    /// The volume mesh of the last load (or `None` to clear the viewer's), once.
+    pub fn take_volume_update(&mut self) -> Option<Option<VolumeMesh>> {
+        self.volume_update.take()
     }
 
     /// The viewport legend: which field colours the surface, over which range.
     pub fn color_legend(&self) -> Option<String> {
         let values = self.cell_magnitudes(&self.color_field)?;
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (min, max) = post_processing::field_stats::min_max(&values);
         Some(with_unit(
             format!(
                 "Colour: {} from {} (low) to {} (high)",
@@ -793,6 +858,36 @@ impl PostProcessing {
             ),
             &self.unit_of(&self.color_field),
         ))
+    }
+
+    /// The legend line under the view: the field's own range while the viewer's range is
+    /// automatic, else the range the user set there (and its log scale or bands). O(1).
+    fn legend_text(&self, viewport: &MeshViewport) -> Option<String> {
+        let legend = self.view.legend.clone()?;
+        let settings = &viewport.viewer.settings;
+        let by_field = matches!(settings.color_by, crate::viewer::ColorBy::Field(_));
+        if !by_field || settings.auto_range {
+            return Some(legend);
+        }
+        let m = settings.mapping;
+        let (name, unit) = &self.view.legend_name_unit;
+        let mut text = with_unit(
+            format!(
+                "Colour: {name} from {} (low) to {} (high)",
+                format_number(f64::from(m.min)),
+                format_number(f64::from(m.max))
+            ),
+            unit,
+        );
+        text.push_str(" (range set in the view");
+        if m.log && m.log_valid() {
+            text.push_str(", log scale");
+        }
+        if m.bands > 0 {
+            text.push_str(&format!(", {} bands", m.bands));
+        }
+        text.push(')');
+        Some(text)
     }
 
     /// The bounding box of the mesh's points.
@@ -937,9 +1032,9 @@ impl PostProcessing {
         match &self.solver {
             Ok(solver) => report::case_line(&self.case_name, solver, self.cell_count()),
             Err(problem) => format!(
-                "Case: {}, solver unknown ({problem}), {} cells.",
+                "Case: {}, solver unknown ({problem}), {}.",
                 self.case_name,
-                report::format_thousands(self.cell_count())
+                report::cells_text(self.cell_count())
             ),
         }
     }
@@ -983,6 +1078,12 @@ impl PostProcessing {
         if let Some(credibility) = &self.attached_credibility {
             lines.extend(credibility.iter().cloned());
         }
+        if !self.attached_paraview_images.is_empty() {
+            lines.push(format!(
+                "ParaView images attached: {}",
+                self.attached_paraview_images.join(", ")
+            ));
+        }
         lines
     }
 
@@ -996,10 +1097,26 @@ impl PostProcessing {
             Err(problem) => format!("solver unknown ({problem})"),
         };
         let text = report::generate_report_text(&self.report_content_with_solver(solver));
-        match &self.attached_credibility {
+        let text = match &self.attached_credibility {
             Some(lines) => report::append_credibility_section(&text, lines),
             None => text,
+        };
+        self.with_paraview_images(text)
+    }
+
+    /// The ParaView images section (only when images were rendered).
+    fn with_paraview_images(&self, mut text: String) -> String {
+        if self.attached_paraview_images.is_empty() {
+            return text;
         }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\nParaView images (in the case's stokesfoam-paraview/images folder):\n");
+        for name in &self.attached_paraview_images {
+            text.push_str(&format!("  {name}\n"));
+        }
+        text
     }
 
     /// TOR-05-7Bqk6Wh: writes the report to `path`. The outcome is shown on screen (a success
@@ -1200,7 +1317,9 @@ impl PostProcessing {
     /// TOR-05-QgkX7gX: the Empty state's exact text and link. Returns whether the link was
     /// clicked (the caller switches to Run & Monitor).
     pub fn render_empty_state(ui: &mut egui::Ui) -> bool {
-        ui.label(EMPTY_TEXT);
+        crate::widgets::kit::field_tag(ui, "Results");
+        ui.label(theme::font::semibold(ui.ctx(), EMPTY_TEXT).size(theme::type_scale::SUBHEAD));
+        ui.add_space(theme::space::XS);
         ui.link(GO_TO_RUN_LINK).clicked()
     }
 
@@ -1210,11 +1329,16 @@ impl PostProcessing {
     pub fn render_loading_state(&self, ui: &mut egui::Ui, now: Instant) -> bool {
         let elapsed = self.loading_elapsed(now).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(LOADING_TEXT);
+            crate::widgets::kit::spinner(ui, 18.0);
+            ui.label(theme::font::semibold(ui.ctx(), LOADING_TEXT));
         });
-        ui.label(format!("Elapsed: {} s", elapsed.as_secs()));
-        elapsed >= CANCEL_AFTER && ui.button(CANCEL_LABEL).clicked()
+        ui.add_space(theme::space::XS);
+        crate::widgets::kit::progress_bar(ui, None, LOADING_TEXT);
+        ui.label(theme::font::mono(format!(
+            "Elapsed: {} s",
+            elapsed.as_secs()
+        )));
+        elapsed >= CANCEL_AFTER && crate::widgets::kit::secondary_button(ui, CANCEL_LABEL).clicked()
     }
 
     /// Returns whether the error banner's action ("Retry") was clicked.
@@ -1267,33 +1391,54 @@ impl PostProcessing {
         viewport: &mut MeshViewport,
         render_state: Option<&egui_wgpu::RenderState>,
     ) -> PopulatedAction {
+        use crate::widgets::kit::{self, ButtonKind};
         let mut action = PopulatedAction::default();
+        let tk = theme::tokens_for(ui.visuals());
+        // One primary action (the report); the view tools are tertiary.
         ui.horizontal(|ui| {
-            if ui.button(ADD_CUT_PLANE_LABEL).clicked() {
-                self.add_cut_plane();
-            }
-            if ui
-                .button(EXPORT_REPORT_LABEL)
-                .on_hover_text("Ctrl+E")
-                .clicked()
+            if kit::button(
+                ui,
+                ButtonKind::Tertiary,
+                Some(crate::icons::Icon::Plus),
+                ADD_CUT_PLANE_LABEL,
+                true,
+            )
+            .clicked()
             {
-                action.export_report = true;
+                self.add_cut_plane();
             }
             // Always enabled: a disabled button would break Tab traversal in egui 0.28
             // (see the workflow bar); without a cut plane it says what to do instead.
-            if ui.button(PICK_CENTRE_LABEL).clicked() {
+            if kit::tertiary_button(ui, PICK_CENTRE_LABEL).clicked() {
                 self.pick_plane_centre();
             }
-            if ui.button(RELOAD_LABEL).clicked() {
+            if kit::tertiary_button(ui, RELOAD_LABEL).clicked() {
                 action.reload = true;
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::button(
+                    ui,
+                    ButtonKind::Primary,
+                    Some(crate::icons::Icon::Export),
+                    EXPORT_REPORT_LABEL,
+                    true,
+                )
+                .on_hover_text("Ctrl+E")
+                .clicked()
+                {
+                    action.export_report = true;
+                }
+            });
         });
-        ui.label(self.run_line());
+        ui.add_space(theme::space::XS);
+        ui.label(egui::RichText::new(self.run_line()).color(theme::color32(tk.mid)));
         if let Some(time) = &self.unchecked_time {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "Time {time} may be incomplete: a stopped reconstruct was writing it and its \n                     processor folders are gone, so it could not be checked. Re-run, or \n                     reconstruct it by hand, before trusting these results."
+                    "Time {time} may be incomplete: a stopped reconstruct was writing it and its \
+                     processor folders are gone, so it could not be checked. Re-run, or \
+                     reconstruct it by hand, before trusting these results."
                 ),
             );
         }
@@ -1309,6 +1454,24 @@ impl PostProcessing {
                 self.report_banner = None;
             }
         }
+        ui.add_space(theme::space::S);
+
+        // The loaded case's surface, fields and volume mesh go to the viewer once, as they
+        // arrive; the viewer's own Colour menu and S-05's "Colour by" then stay in step.
+        if let Some((scene, index)) = self.take_scene_update() {
+            viewport.set_post_scene(scene, index);
+        }
+        if let Some(volume) = self.take_volume_update() {
+            viewport.viewer.set_volume_mesh(volume);
+        }
+        if let crate::viewer::ColorBy::Field(i) = viewport.viewer.settings.color_by {
+            if let Some(name) = self.scene_fields.get(i) {
+                if *name != self.color_field {
+                    self.color_field = name.clone();
+                    self.refresh_view();
+                }
+            }
+        }
 
         let mut color_field = self.color_field.clone();
         let selected_text = self
@@ -1318,25 +1481,42 @@ impl PostProcessing {
             .find(|(n, _)| *n == color_field)
             .map(|(_, shown)| shown.clone())
             .unwrap_or_else(|| color_field.clone());
-        egui::ComboBox::from_label("Colour by")
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                for (name, shown) in &self.view.field_choices {
-                    crate::widgets::selectable::selectable_value(
-                        ui,
-                        &mut color_field,
-                        name.clone(),
-                        shown,
-                    );
-                }
-            });
+        // The view's caption row: what it shows and the colouring field. The colour legend
+        // is the viewer's own, in the view, so it follows its map, range, log scale and bands.
+        ui.horizontal(|ui| {
+            kit::field_tag(ui, "3D view");
+            ui.add_space(theme::space::S);
+            egui::ComboBox::from_label("Colour by")
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    for (name, shown) in &self.view.field_choices {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut color_field,
+                            name.clone(),
+                            shown,
+                        );
+                    }
+                });
+        });
         if color_field != self.color_field {
             self.color_field = color_field;
-            self.mesh_dirty = true;
+            if let Some(i) = self.color_field_index() {
+                viewport.viewer.select_field(i);
+            }
             self.refresh_view();
         }
+        ui.add_space(theme::space::XS);
 
-        let response = viewport.ui_with_response(ui, render_state);
+        // The view is always dark (a render surface, like a monitor); on the light theme it
+        // sits in a framed well so it reads as a panel, not a hole in the page.
+        let framed = egui::Frame::none()
+            .fill(theme::color32(tk.fill))
+            .stroke(egui::Stroke::new(1.0_f32, theme::color32(tk.line)))
+            .rounding(egui::Rounding::same(theme::radius::LG))
+            .inner_margin(egui::Margin::same(theme::space::XS))
+            .show(ui, |ui| viewport.ui_with_response(ui, render_state));
+        let response = framed.inner;
         let rect = response.rect;
         self.viewport_rect = Some(rect);
         if response.clicked() && self.cut_plane.is_some() {
@@ -1350,8 +1530,8 @@ impl PostProcessing {
             }
         }
         self.draw_viewport_overlay(ui, viewport, rect);
-        if let Some(legend) = &self.view.legend {
-            ui.label(legend);
+        if let Some(legend) = self.legend_text(viewport) {
+            ui.label(egui::RichText::new(legend).color(theme::color32(tk.mid)));
         }
         if let Some(text) = self.cut_plane_text() {
             ui.label(format!("Cut plane: {text}"));
@@ -1366,27 +1546,35 @@ impl PostProcessing {
             ui.label(SAMPLING_NOTE);
         }
 
-        ui.separator();
-        ui.label(
-            egui::RichText::new(format!(
-                "Fields at time {} (final time directory)",
-                self.time_name
-            ))
-            .strong(),
-        );
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
+        kit::field_tag(ui, "Field summary");
+        ui.label(theme::font::semibold(
+            ui.ctx(),
+            format!("Fields at time {} (final time directory)", self.time_name),
+        ));
         for line in &self.view.summary_lines {
-            ui.label(line);
+            ui.label(theme::font::mono(line.as_str()));
         }
 
-        ui.separator();
-        ui.label(egui::RichText::new("Report Preview").strong());
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
+        kit::field_tag(ui, "Report");
+        ui.label(theme::font::semibold(ui.ctx(), "Report Preview"));
         for line in self.report_preview_lines() {
             ui.label(line);
         }
 
-        ui.separator();
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
+        kit::field_tag(ui, "Derived fields");
         self.render_field_selector(ui);
-        ui.separator();
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
         if self.render_force_breakdown(ui) {
             action.reload = true;
         }
@@ -1397,18 +1585,21 @@ impl PostProcessing {
     /// selected one at the picked point (its stored value; see `selected_field_value_text`).
     pub fn render_field_selector(&mut self, ui: &mut egui::Ui) {
         let before = self.selected_field;
-        egui::ComboBox::from_label(FIELD_SELECTOR_LABEL)
-            .selected_text(self.selected_field.label())
-            .show_ui(ui, |ui| {
-                for field in DerivedField::ALL {
-                    crate::widgets::selectable::selectable_value(
-                        ui,
-                        &mut self.selected_field,
-                        field,
-                        field.label(),
-                    );
-                }
-            });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label(FIELD_SELECTOR_LABEL)
+                .selected_text(self.selected_field.label())
+                .show_ui(ui, |ui| {
+                    for field in DerivedField::ALL {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut self.selected_field,
+                            field,
+                            field.label(),
+                        );
+                    }
+                });
+            crate::help::field_help(ui, self.selected_field.help_topic());
+        });
         if self.selected_field != before {
             self.refresh_view();
         }
@@ -1500,7 +1691,11 @@ impl PostProcessing {
             return;
         };
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(AXIS_TABLE_TITLE).strong());
+        crate::help::label_with_info(
+            ui,
+            egui::RichText::new(AXIS_TABLE_TITLE).strong(),
+            crate::hid!("post.cd"),
+        );
         ui.label(format!(
             "Drag direction {}, lift direction {}, pitch axis {} (lift x drag), from Case Setup.",
             crate::screens::case_setup_wizard::vector_display(axes.drag),
@@ -2149,10 +2344,12 @@ mod tests {
                 ),
             ]
         );
-        let (mesh, colors) = screen.take_mesh_update().expect("a surface to draw");
-        assert_eq!(mesh.triangles.len(), 2);
-        assert_eq!(colors.len(), 2);
-        assert!(screen.take_mesh_update().is_none(), "handed over once");
+        let (scene, index) = screen.take_scene_update().expect("a surface to draw");
+        assert_eq!(scene.surface.triangles.len(), 2);
+        assert_eq!(scene.field_names, ["p", "U"]);
+        assert_eq!(index, 0, "coloured by p");
+        assert_eq!(scene.fields[0].values, vec![-142.3; 2]);
+        assert!(screen.take_scene_update().is_none(), "handed over once");
 
         let _ = std::fs::remove_dir_all(&case_dir);
     }

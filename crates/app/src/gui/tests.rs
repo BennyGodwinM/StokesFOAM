@@ -108,6 +108,7 @@ fn test_restores_size_position_clamped() {
         layout: None,
         general: GeneralSettings::default(),
         unrecorded_history: Vec::new(),
+        workspace: Default::default(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -336,7 +337,8 @@ fn test_standard_menus_and_roles() {
         .into_iter()
         .filter_map(|(label, i)| i.as_predefined_menuitem().map(|_| label))
         .collect();
-    for role in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
+    // Undo and Redo are plain items the app routes to the change history (#199).
+    for role in ["Cut", "Copy", "Paste", "Select All"] {
         assert!(
             predefined_texts.iter().any(|t| t == role),
             "Edit menu's {role} must be a muda PredefinedMenuItem with its standard role, \
@@ -354,15 +356,22 @@ fn test_menu_items_display_accelerators() {
     let native = build_native_menu_unlocked();
     let menu = &native.menu;
     let edit = submenu_named(menu, "Edit").expect("Edit menu exists");
-    let has_undo_with_accelerator = submenu_entries(&edit).iter().any(|(label, item)| {
-        item.as_predefined_menuitem()
-            .map(|_| label.to_lowercase().contains("undo"))
-            .unwrap_or(false)
-    });
-    assert!(
-        has_undo_with_accelerator,
-        "Edit menu should carry an Undo role"
+    for (text, id) in [
+        (UNDO_MENU_TEXT, &native.undo_id),
+        (REDO_MENU_TEXT, &native.redo_id),
+    ] {
+        let present = submenu_entries(&edit).iter().any(|(label, item)| {
+            item.as_menuitem()
+                .is_some_and(|m| label.starts_with(text) && m.id() == id)
+        });
+        assert!(present, "Edit menu should carry a {text} item");
+    }
+    // Issue #199: Undo shows Ctrl+Z and Redo shows Ctrl+Y (Windows' standard).
+    assert_eq!(
+        UNDO_ACCELERATOR,
+        (muda::accelerator::CMD_OR_CTRL, Code::KeyZ)
     );
+    assert_eq!(REDO_ACCELERATOR, (Modifiers::CONTROL, Code::KeyY));
 }
 
 // ---- app-level egui harness ------------------------------------------------------------
@@ -456,6 +465,20 @@ fn frame(
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
     let size = WINDOW_SIZE.with(|s| s.get());
+    // What `update()` does before `ui_frame`: the bundled fonts and the type/spacing styles. A
+    // blank warm-up frame makes the fonts live (egui applies them one frame later) so the first
+    // real frame draws as the app does and, like a settled window, asks for no repaint.
+    if ctx.frame_nr() == 0 {
+        crate::theme::install_style(ctx);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        crate::theme::install_style(ctx);
+    }
     let mut input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         events,
@@ -486,6 +509,25 @@ fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
     let mut out = Vec::new();
     for clipped in &output.shapes {
         collect_texts(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn collect_hlines(shape: &egui::Shape, out: &mut Vec<f32>) {
+    match shape {
+        egui::Shape::LineSegment { points, .. } if points[0].y == points[1].y => {
+            out.push(points[0].y)
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_hlines(s, out)),
+        _ => {}
+    }
+}
+
+/// The y of every horizontal separator line painted.
+fn hlines(output: &egui::FullOutput) -> Vec<f32> {
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect_hlines(&clipped.shape, &mut out);
     }
     out
 }
@@ -542,14 +584,16 @@ fn frames_until_visible(
     app: &mut StokesFoamApp,
     wanted: &[&str],
 ) -> egui::FullOutput {
+    let mut last = Vec::new();
     for _ in 0..20 {
         let output = frame(ctx, app, vec![]);
         let painted = text_list(&output);
         if wanted.iter().all(|w| painted.iter().any(|p| p == w)) {
             return output;
         }
+        last = painted;
     }
-    panic!("{wanted:?} never became visible");
+    panic!("{wanted:?} never became visible; painted: {last:?}");
 }
 
 /// A deterministic PRNG (xorshift64*) for "random" edits that replay identically.
@@ -1608,6 +1652,73 @@ fn test_accelerator_performs_undo_and_redo() {
     );
 }
 
+/// Presses `key` with `modifiers` as one real keyboard frame.
+fn press_keys(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    key_pressed: egui::Key,
+    modifiers: egui::Modifiers,
+) {
+    let size = WINDOW_SIZE.with(|s| s.get());
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![key(key_pressed, modifiers)],
+        modifiers,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
+}
+
+/// Issue #199: Edit > Undo, Edit > Redo, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z each move the change
+/// history: the menu items act when clicked, and each shortcut acts as a key press.
+#[test]
+fn test_issue_199_undo_redo_menu_items_and_shortcuts_move_the_history() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let named = |app: &StokesFoamApp| app.geometry.patches.patches.len();
+    app.with_undo_snapshot(|app| {
+        app.geometry.patches.name_patch(&[0], "inlet");
+    });
+    assert_eq!(named(&app), 1);
+
+    // Menu items.
+    let undo_id = app.native_menu.undo_id.clone();
+    let redo_id = app.native_menu.redo_id.clone();
+    app.handle_menu_event(&undo_id, false);
+    assert_eq!(named(&app), 0, "Edit > Undo undoes");
+    app.handle_menu_event(&redo_id, false);
+    assert_eq!(named(&app), 1, "Edit > Redo redoes");
+    // A menu click while a modal is open does nothing.
+    app.handle_menu_event(&undo_id, true);
+    assert_eq!(named(&app), 1);
+
+    // Shortcuts.
+    let command = egui::Modifiers::COMMAND;
+    press_keys(&ctx, &mut app, egui::Key::Z, command);
+    assert_eq!(named(&app), 0, "Ctrl+Z undoes");
+    press_keys(&ctx, &mut app, egui::Key::Y, command);
+    assert_eq!(named(&app), 1, "Ctrl+Y redoes");
+    press_keys(&ctx, &mut app, egui::Key::Z, command);
+    assert_eq!(named(&app), 0);
+    press_keys(
+        &ctx,
+        &mut app,
+        egui::Key::Z,
+        command | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(named(&app), 1, "Ctrl+Shift+Z redoes");
+    // Ctrl+Shift+Y is not a shortcut.
+    press_keys(&ctx, &mut app, egui::Key::Z, command);
+    press_keys(
+        &ctx,
+        &mut app,
+        egui::Key::Y,
+        command | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(named(&app), 0, "Ctrl+Shift+Y does nothing");
+}
+
 /// TOR-08-DCa18VD (app level): 100 scripted edits through the app's own edit detection, then
 /// undo all 100 and redo all 100 — the state matches the recorded state at every step.
 #[test]
@@ -1672,7 +1783,8 @@ fn test_second_launch_focuses_first_invariant_documented() {
     assert!(!single_instance::should_show_window(false));
 }
 
-/// TOR-01-3pa5mhK: "Import Geometry…" opens the native file dialog filtered to STL/STEP.
+/// TOR-01-3pa5mhK: "Import Geometry…" opens the native file dialog filtered to the formats the
+/// importer reads (STL; #200: STEP comes back with STEP import).
 /// The dialog itself is native OS chrome (confirmed by manual/visual review per
 /// CLAUDE.md's Verification & Quality Gates); this checks the filter configuration feeding
 /// it.
@@ -1681,7 +1793,23 @@ fn test_import_opens_native_filtered_dialog() {
     let (name, extensions) = geometry_import_filter();
     assert_eq!(name, "Geometry");
     assert!(extensions.contains(&"stl"));
-    assert!(extensions.contains(&"step"));
+    assert!(!extensions.contains(&"step"));
+    assert!(!extensions.contains(&"stp"));
+}
+
+/// #200: every extension the dialog offers is one the importer accepts, and the refusal for
+/// anything else names the supported format.
+#[test]
+fn test_issue_200_import_dialog_offers_only_importable_formats() {
+    let (_, extensions) = geometry_import_filter();
+    for ext in extensions {
+        assert!(
+            geometry::stl::is_supported_extension(Path::new(&format!("model.{ext}"))),
+            "the dialog offers .{ext} but the importer refuses it"
+        );
+    }
+    let banner = crate::screens::geometry_workspace::GeometryWorkspace::unsupported_format_error();
+    assert!(banner.next_action.contains("STL"), "{banner:?}");
 }
 
 // ---- Epic notBBDU: History & Trust (S-06) Change History ------------------------------
@@ -1696,6 +1824,9 @@ use case_writer::wizard_state::{FieldId, MeshPatch, SolverFamily, WizardState};
 const MIN_WINDOW: egui::Vec2 = egui::vec2(1024.0, 768.0);
 /// Tall enough that all 50 rows of a 50-change table are painted in one frame.
 const TALL_WINDOW: egui::Vec2 = egui::vec2(1280.0, 2600.0);
+/// Tall enough that all 50 rows of the Change History table (several lines each: the change, what
+/// can be done with it, and the controls) are laid out in one frame.
+const HISTORY_TALL: egui::Vec2 = egui::vec2(1280.0, 7000.0);
 
 /// One frame of the whole window at `size`, exactly as `update()` runs it.
 fn frame_at(
@@ -1764,6 +1895,47 @@ fn row_texts(output: &egui::FullOutput, row: egui::Rect) -> Vec<String> {
         .collect();
     on_row.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
     on_row.into_iter().map(|(t, _)| t).collect()
+}
+
+/// What change `n`'s row shows, column by column (`#`, Field, Old → New, Time, Status,
+/// Actions), each column's texts top to bottom: everything painted from the row's top down to the
+/// next row's top, sorted into the columns by the header's x positions.
+fn row_cells(output: &egui::FullOutput, n: u64) -> Vec<Vec<String>> {
+    let row = row_rect(output, n).unwrap_or_else(|| panic!("row #{n} is not on screen"));
+    let all = texts(output);
+    let next = all
+        .iter()
+        .filter(|(t, r)| {
+            t.parse::<u64>().is_ok() && (r.min.x - row.min.x).abs() < 1.0 && r.min.y > row.max.y
+        })
+        .map(|(_, r)| r.min.y)
+        // … or the separator under the last row.
+        .chain(hlines(output).into_iter().filter(|y| *y > row.max.y))
+        .fold(row.min.y + 220.0, f32::min);
+    let header_x: Vec<f32> = ["#", "Field", "Old → New", "Time (UTC)", "Status", "Actions"]
+        .iter()
+        .map(|h| {
+            all.iter()
+                .filter(|(t, r)| t == h && r.max.y < row.min.y)
+                .map(|(_, r)| r)
+                .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+                .unwrap_or_else(|| panic!("no column header {h:?}"))
+                .min
+                .x
+        })
+        .collect();
+    let mut in_row: Vec<&(String, egui::Rect)> = all
+        .iter()
+        .filter(|(_, r)| r.min.y >= row.min.y - 6.0 && r.min.y < next - 6.0)
+        .collect();
+    in_row.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+    let mut columns = vec![Vec::new(); 6];
+    for (text, rect) in in_row {
+        if let Some(column) = header_x.iter().rposition(|x| *x <= rect.min.x + 0.5) {
+            columns[column].push(text.clone());
+        }
+    }
+    columns
 }
 
 /// The rect of the button text `label` on change `n`'s row.
@@ -1952,9 +2124,9 @@ fn test_tor_06_euxu5zg_fifty_wizard_edits_listed_in_order_with_field_old_new_tim
         expected.push((field, format!("{old} → {value}")));
     }
 
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    settled_with(&ctx, &mut app, TALL_WINDOW, &["50", "Time (UTC)"]);
-    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    settled_with(&ctx, &mut app, HISTORY_TALL, &["50", "Time (UTC)"]);
+    let output = frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
 
     let on_disk = change_history::ChangeLog::load(&dir, name).unwrap();
     assert_eq!(on_disk.len(), 50, "exactly one entry per committed edit");
@@ -1972,17 +2144,15 @@ fn test_tor_06_euxu5zg_fifty_wizard_edits_listed_in_order_with_field_old_new_tim
         last_y = row.center().y;
         let time = shown_time(&on_disk.entries()[index].timestamp);
         assert_eq!(time.len(), "2026-11-18 14:02:07".len(), "{time}");
-        assert_eq!(
-            row_texts(&output, row),
-            vec![
-                n.to_string(),
-                field.to_string(),
-                old_new.clone(),
-                time,
-                SUPPRESS_BUTTON.to_string()
-            ],
-            "row #{n}"
-        );
+        let cells = row_cells(&output, n);
+        assert_eq!(cells[0], vec![n.to_string()], "row #{n}");
+        assert_eq!(cells[1], vec![field.to_string()], "row #{n}");
+        assert_eq!(cells[2], vec![old_new.clone()], "row #{n}");
+        assert_eq!(cells[3], vec![time], "row #{n}");
+        // Epic czhzI0d: the row's own verdict, in text — and the actions it offers.
+        assert_eq!(cells[4], vec!["Can be suppressed".to_string()], "row #{n}");
+        assert!(cells[5].contains(&SUPPRESS_BUTTON.to_string()), "row #{n}");
+        let _ = row;
     }
     assert!(row_rect(&output, 51).is_none(), "no 51st row");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2108,43 +2278,44 @@ fn test_tor_06_itpxv3j_suppress_37_rebuilds_case_and_shows_exact_diff_at_min_win
 #[test]
 fn test_tor_06_girs165_reopened_table_shows_suppression_entry_and_restore_undoes_it() {
     let (dir, name, mut app, ctx, _) = fifty_changes_no_dependency_on_37("history-record");
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
-    let dialog = settled_with(&ctx, &mut app, TALL_WINDOW, &["Suppress change #37?"]);
+    let dialog = settled_with(&ctx, &mut app, HISTORY_TALL, &["Suppress change #37?"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         rect_of(&dialog, "Suppress").center(),
     );
 
     // Reopen: leave the tab and come back (the log is re-read from disk) …
-    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    let output = frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         rect_of(&output, "Geometry").center(),
     );
     assert_eq!(app.active_tab, 0);
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["51"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["51"]);
     assert!(text_list(&output).contains(&"51 changes recorded".to_string()));
-    let row = row_rect(&output, 51).unwrap();
-    let cells = row_texts(&output, row);
-    assert_eq!(cells[1], "Suppression of change #37");
-    assert_eq!(cells[2], "Gradient scheme → suppressed");
-    assert_eq!(cells[4], "—", "the record itself is not suppressible");
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4..],
-        ["Suppressed".to_string(), RESTORE_BUTTON.to_string()]
+    let cells = row_cells(&output, 51);
+    assert_eq!(cells[1][0], "Suppression of change #37");
+    assert_eq!(cells[2][0], "Gradient scheme → suppressed");
+    assert!(
+        cells[4][0].starts_with("Cannot be suppressed: "),
+        "the record itself is not suppressible: {cells:?}"
     );
+    let cells = row_cells(&output, 37);
+    assert_eq!(cells[4][0], "Suppressed");
+    assert!(cells[5].contains(&RESTORE_BUTTON.to_string()), "{cells:?}");
     // … and a fresh launch reads the same entry back from the project's history file.
     let mut reopened = crate::screens::history_trust::HistoryTrust::default();
     reopened.open(&dir, name);
@@ -2154,13 +2325,13 @@ fn test_tor_06_girs165_reopened_table_shows_suppression_entry_and_restore_undoes
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, RESTORE_BUTTON).center(),
     );
     let output = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &["Change #37 restored — case rebuilt"],
     );
     assert_eq!(
@@ -2168,11 +2339,11 @@ fn test_tor_06_girs165_reopened_table_shows_suppression_entry_and_restore_undoes
         "Gauss leastSquares"
     );
     assert!(text_list(&output).contains(&"Gauss linear → Gauss leastSquares".to_string()));
-    let cells = row_texts(&output, row_rect(&output, 52).unwrap());
-    assert_eq!(cells[1], "Restoration of change #37");
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4],
-        SUPPRESS_BUTTON
+    let cells = row_cells(&output, 52);
+    assert_eq!(cells[1][0], "Restoration of change #37");
+    assert!(
+        row_cells(&output, 37)[5].contains(&SUPPRESS_BUTTON.to_string()),
+        "restored: offers Suppress again"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2226,19 +2397,19 @@ const CONFLICT_BODY: &str = "Change #41 (Inlet velocity (m/s): (empty) → 20) a
 fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
     let (dir, name, mut app, ctx) = change_41_depends_on_37("history-conflict");
     let roles_before = app.case_setup.wizard.clone();
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
 
     let output = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &[CONFLICT_TITLE, CONFLICT_BODY, "Cancel", RESOLVE_BUTTON],
     );
     assert!(app.any_modal_open());
@@ -2247,9 +2418,11 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
         change_history::ChangeLog::load(&dir, name).unwrap().len(),
         50
     );
+    assert!(row_cells(&output, 37)[5].contains(&SUPPRESS_BUTTON.to_string()));
+    // Epic czhzI0d (TOR-06-cBTXGNl): the row itself names the change that depends on it.
     assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4],
-        SUPPRESS_BUTTON
+        row_cells(&output, 37)[4],
+        vec!["Cannot be suppressed: change #41 depends on it".to_string()]
     );
     assert_eq!(app.case_setup.wizard, roles_before);
 
@@ -2261,17 +2434,17 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
         frame_at(
             &ctx,
             &mut app,
-            TALL_WINDOW,
+            HISTORY_TALL,
             vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
         );
-        frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+        frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
         assert_eq!(focused(&ctx), Some(expected), "Tab stays inside the dialog");
     }
     // A click on the table behind the dialog does nothing (the backdrop absorbs it).
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 12, SUPPRESS_BUTTON).center(),
     );
     assert!(app.history_trust.conflict_dialog.is_some());
@@ -2281,11 +2454,11 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
     frame_at(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
     );
-    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    let output = frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     assert!(!app.any_modal_open());
     assert!(!text_list(&output).contains(&CONFLICT_TITLE.to_string()));
     assert_eq!(focused(&ctx), app.history_trust.row_action_id(37));
@@ -2304,32 +2477,32 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
 #[test]
 fn test_tor_06_yoalij_i_resolve_and_suppress_suppresses_37_and_updates_41() {
     let (dir, name, mut app, ctx) = change_41_depends_on_37("history-resolve");
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
     let dialog = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &[CONFLICT_TITLE, RESOLVE_BUTTON],
     );
 
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         rect_of(&dialog, RESOLVE_BUTTON).center(),
     );
 
     let output = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &[
             "Change #37 suppressed — case rebuilt",
             "Change #41 no longer depends on change #37.",
@@ -2343,18 +2516,14 @@ fn test_tor_06_yoalij_i_resolve_and_suppress_suppresses_37_and_updates_41() {
         "#37 undone"
     );
     assert_eq!(app.case_setup.wizard.inlet_velocity_text, "20", "#41 kept");
+    let cells = row_cells(&output, 37);
+    assert_eq!(cells[4][0], "Suppressed");
+    assert!(cells[5].contains(&RESTORE_BUTTON.to_string()), "{cells:?}");
     assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4..],
-        ["Suppressed".to_string(), RESTORE_BUTTON.to_string()]
-    );
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 51).unwrap())[1],
+        row_cells(&output, 51)[1][0],
         "Change #41 updated to resolve its dependency on change #37"
     );
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 52).unwrap())[1],
-        "Suppression of change #37"
-    );
+    assert_eq!(row_cells(&output, 52)[1][0], "Suppression of change #37");
     let reloaded = change_history::ChangeLog::load(&dir, name).unwrap();
     assert!(reloaded.is_suppressed(37));
     assert_eq!(reloaded.effective_patch_referenced(41), None);
@@ -2366,15 +2535,15 @@ fn test_tor_06_yoalij_i_resolve_and_suppress_suppresses_37_and_updates_41() {
 #[test]
 fn test_suppress_confirm_is_modal_cancel_default_escape_returns_focus() {
     let (dir, name, mut app, ctx, _) = fifty_changes_no_dependency_on_37("history-confirm");
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
-    let dialog = settled_with(&ctx, &mut app, TALL_WINDOW, &["Suppress change #37?"]);
+    let dialog = settled_with(&ctx, &mut app, HISTORY_TALL, &["Suppress change #37?"]);
     assert!(text_list(&dialog).contains(
         &"This rebuilds the case as if change #37 (Gradient scheme: Gauss linear → Gauss \
           leastSquares) had never been made. The suppression is recorded as a new \
@@ -2388,20 +2557,20 @@ fn test_suppress_confirm_is_modal_cancel_default_escape_returns_focus() {
     frame_at(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         vec![key(egui::Key::Tab, egui::Modifiers::SHIFT)],
     );
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     assert_eq!(focused(&ctx), Some(confirm));
 
     frame_at(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
     );
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     assert!(!app.any_modal_open());
     assert_eq!(focused(&ctx), app.history_trust.row_action_id(37));
     assert_eq!(
@@ -2438,14 +2607,17 @@ fn test_mesh_override_row_offers_no_suppress() {
     let ctx = egui::Context::default();
     open_history_tab(&ctx, &mut app, SCREEN);
     let output = frames_until_visible(&ctx, &mut app, &["1 changes recorded"]);
+    let cells = row_cells(&output, 1);
+    assert_eq!(cells[0], vec!["1".to_string()]);
+    assert_eq!(cells[1], vec!["Mesh quality gate overridden".to_string()]);
+    assert_eq!(cells[2], vec!["— → —".to_string()]);
+    assert_eq!(cells[3], vec!["2026-11-18 09:41:00".to_string()]);
+    // The row says in words why: a decision, not a value that can be rebuilt.
     assert_eq!(
-        row_texts(&output, row_rect(&output, 1).unwrap()),
+        cells[4],
         vec![
-            "1".to_string(),
-            "Mesh quality gate overridden".to_string(),
-            "— → —".to_string(),
-            "2026-11-18 09:41:00".to_string(),
-            "—".to_string(),
+            "Cannot be suppressed: it records a decision, not a value that can be rebuilt"
+                .to_string()
         ]
     );
     assert!(!text_list(&output).contains(&SUPPRESS_BUTTON.to_string()));
@@ -2646,6 +2818,89 @@ fn test_tor_04_alxx3vv_run_adds_one_residual_point_per_iteration() {
         assert!(
             repaint_delay(&output) <= Duration::from_millis(100),
             "the next poll is at most 100 ms away"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UI polish — once ParaView listens for the Catalyst stream ("Connect ParaView (Catalyst
+/// live)"), the line under the ParaView bar says what is true for the run as it is now, with the
+/// next action: no run yet (start it), a run going with Catalyst (it streams live; never "Start
+/// the run" while it runs), or a run going without Catalyst (stop it, turn Catalyst on, start
+/// again).
+#[test]
+fn test_the_catalyst_line_follows_the_run() {
+    use super::paraview::{catalyst_live_line, catalyst_live_text, CONNECT_LIVE_TITLE};
+    let (dir, _, _, mut app, ctx) = s04_app("s04-catalyst-line");
+    let port = paraview_bridge::catalyst::DEFAULT_PORT;
+    app.paraview.catalyst.enabled = true;
+    app.paraview.finished = Some((
+        CONNECT_LIVE_TITLE.to_string(),
+        paraview_bridge::job::JobOutcome::Succeeded {
+            summary: catalyst_live_text(port, false, true),
+        },
+        Vec::new(),
+    ));
+    let line = |running: bool, on: bool| catalyst_live_line(port, running, on);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    assert!(
+        painted(&output, &line(false, true)),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(line(false, true).contains("Start the run (F5)"));
+    assert!(line(true, true).starts_with("Catalyst live: "));
+
+    // The solver runs inside WSL2, which takes only `<drive>:\...` case folders, so the run is
+    // started on a Windows-form folder name (as the guide's screenshots do). With one core
+    // and the stub backend, starting it only reads that (absent) folder; nothing is written.
+    let backend = StubBackend::new()
+        .with_output_per_poll(vec![iteration_lines(1, 0.5, 0.6)])
+        .with_keeps_running();
+    app.run_monitoring.begin_run(
+        std::path::Path::new(r"C:\sf-test\catalyst-line\case"),
+        dir.join("catalyst-line-history.json"),
+        "2026-12-11T10:00:00Z".to_string(),
+        &v2406(),
+        || Box::new(backend),
+    );
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..20 {
+        if app.run_monitoring.is_running() {
+            break;
+        }
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    assert!(
+        app.run_monitoring.is_running(),
+        "{:?} {:?}",
+        app.run_monitoring.run_status(),
+        text_list(&output)
+    );
+    assert!(
+        painted(&output, &line(true, true)),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(
+        !text_list(&output)
+            .iter()
+            .any(|t| t.contains("Start the run")),
+        "no 'Start the run' while it runs"
+    );
+    // A run going without Catalyst (the toggle was off when it started).
+    app.paraview.catalyst.enabled = false;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, &line(true, false)),
+        "{:?}",
+        text_list(&output)
+    );
+    for text in [line(true, false), line(false, false)] {
+        assert!(
+            text.to_lowercase()
+                .contains("turn on \"stream to paraview while solving (catalyst)\""),
+            "{text}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -4264,6 +4519,8 @@ fn test_remesh_after_case_setup_relocks_run_until_solve_again() {
     // Blocked before writing anything (material point outside the domain): still solvable.
     app.geometry.material_point = [1.0e6, 0.5, 0.5];
     app.start_mesh_run();
+    app.mesh.wait_for_preparation();
+    app.apply_mesh_rewrites();
     assert_eq!(app.mesh.state, MeshState::Error);
     assert!(
         app.case_setup.solved,
@@ -4280,6 +4537,8 @@ fn test_remesh_after_case_setup_relocks_run_until_solve_again() {
     app.mesh_backend = Box::new(move |_| Box::new(backend.lock().unwrap().take().unwrap()));
     app.geometry.material_point = [-2.0, 0.5, 0.5];
     app.start_mesh_run();
+    app.mesh.wait_for_preparation();
+    app.apply_mesh_rewrites();
     assert!(
         !app.case_setup.solved,
         "re-meshing replaced the solver dicts, so Run & Monitor must lock"
@@ -4323,8 +4582,9 @@ fn test_tor_02_u3uohxx_layer_coverage_rows_equal_the_snappy_log() {
             .map(|t| t.iter().map(|s| s.to_string()).collect())
             .expect("the patch's summary row")
     };
-    assert!(painted(&output, "Average layers"));
-    assert!(painted(&output, "Layer thickness (% of requested)"));
+    // The table's header is set in uppercase mono.
+    assert!(painted(&output, "AVERAGE LAYERS"));
+    assert!(painted(&output, "LAYER THICKNESS (% OF REQUESTED)"));
     for patch in ["wing", "fuselage"] {
         let log = log_row(patch);
         let row = texts_right_of(&output, patch);
@@ -5413,7 +5673,11 @@ fn test_s05_force_breakdown_columns_reachable_at_minimum_window() {
         if !opened {
             if let Some((_, rect)) = all
                 .iter()
-                .find(|(t, r)| t == FORCE_BREAKDOWN_TITLE && on_screen(*r))
+                // Clicked only once clear of the status bar along the bottom edge, which
+                // would otherwise take the click.
+                .find(|(t, r)| {
+                    t == FORCE_BREAKDOWN_TITLE && on_screen(*r) && r.max.y < MIN_WINDOW.y - 48.0
+                })
             {
                 click_pos(&ctx, &mut app, MIN_WINDOW, rect.center());
                 opened = true;
@@ -8653,7 +8917,39 @@ fn test_issue_53_view_reset_layout_restores_the_panels() {
             .as_submenu()
             .cloned()
             .expect("the third menu is View");
-        assert_eq!(native_menu_strings(&view), vec![RESET_LAYOUT_MENU_TEXT]);
+        let labels = native_menu_strings(&view);
+        // BAS-15 / UIX-26: full screen, zoom, workspaces, layouts, tools, then Reset Layout.
+        let names: Vec<&str> = labels
+            .iter()
+            .map(|l| l.split('\t').next().unwrap_or(""))
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                FULL_SCREEN_MENU_TEXT,
+                ZOOM_IN_MENU_TEXT,
+                ZOOM_OUT_MENU_TEXT,
+                ZOOM_RESET_MENU_TEXT,
+                WORKSPACE_MENU_TEXT,
+                LAYOUTS_MENU_TEXT,
+                TOOLS_MENU_TEXT,
+                DOCK_ALL_MENU_TEXT,
+                RESET_LAYOUT_MENU_TEXT,
+            ]
+        );
+        for shown_with_accelerator in [
+            FULL_SCREEN_MENU_TEXT,
+            ZOOM_IN_MENU_TEXT,
+            ZOOM_RESET_MENU_TEXT,
+        ] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{shown_with_accelerator}\t"))),
+                "{shown_with_accelerator} shows its shortcut: {labels:?}"
+            );
+        }
     }
     drop(native);
     drop(menu_lock);
@@ -8791,21 +9087,28 @@ fn test_issue_49_geometry_mesh_and_core_count_edits_are_recorded_in_order() {
         .collect();
     assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
 
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["7 changes recorded"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["7 changes recorded"]);
     let mut last_y = f32::MIN;
     for (index, (field, old, new)) in expected.iter().enumerate() {
         let n = index as u64 + 1;
         let row = row_rect(&output, n).unwrap_or_else(|| panic!("row #{n} not painted"));
         assert!(row.center().y > last_y, "row #{n} is in order");
         last_y = row.center().y;
-        let cells = row_texts(&output, row);
-        assert_eq!(cells[1], *field, "row #{n}: {cells:?}");
-        assert_eq!(cells[2], format!("{old} → {new}"), "row #{n}: {cells:?}");
+        let cells = row_cells(&output, n);
+        assert_eq!(cells[1][0], *field, "row #{n}: {cells:?}");
+        assert_eq!(cells[2][0], format!("{old} → {new}"), "row #{n}: {cells:?}");
         assert_eq!(
-            cells[3],
+            cells[3][0],
             shown_time(&on_disk.entries()[index].timestamp),
             "row #{n}"
+        );
+        // Epic czhzI0d (TOR-06-cBTXGNl): every row says in text whether it can be suppressed.
+        assert!(
+            cells[4]
+                .iter()
+                .any(|t| t == "Can be suppressed" || t.starts_with("Cannot be suppressed: ")),
+            "row #{n}: {cells:?}"
         );
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -9650,32 +9953,21 @@ fn test_issue_49_the_dash_is_explained_on_screen() {
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords += 1.0);
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(
-        &ctx,
-        &mut app,
-        TALL_WINDOW,
-        &[
-            "1 changes recorded",
-            crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND,
-        ],
-    );
-    assert!(painted(
-        &output,
-        crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND
-    ));
-    // The row itself says so in words, and offers no Suppress action that would do nothing.
-    let row = row_rect(&output, 1).expect("row #1");
-    let cells = row_texts(&output, row);
-    assert_eq!(cells[1], "Domain upstream (chords)", "{cells:?}");
-    assert_eq!(
-        cells[4],
-        crate::screens::history_trust::NOT_SUPPRESSIBLE_YET,
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["1 changes recorded"]);
+    // The row itself says in words whether it can be suppressed and, if not, why — never a bare
+    // dash or a hover tip — and offers "Suppress this change" exactly when it can.
+    let cells = row_cells(&output, 1);
+    assert_eq!(cells[1][0], "Domain upstream (chords)", "{cells:?}");
+    let verdict = &cells[4][0];
+    assert!(
+        verdict == "Can be suppressed" || verdict.starts_with("Cannot be suppressed: "),
         "{cells:?}"
     );
-    assert!(
-        !painted(&output, SUPPRESS_BUTTON),
-        "no Suppress button for an entry that cannot be suppressed"
+    assert_eq!(
+        painted(&output, SUPPRESS_BUTTON),
+        verdict == "Can be suppressed",
+        "{cells:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -10084,6 +10376,9 @@ fn open_about(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullOutput 
     app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
     frame(ctx, app, vec![]);
     assert!(app.show_about, "Help > About opened the dialog");
+    // The dialog is centred: egui places it once its size is known, so the widget rects egui
+    // reports for it settle a frame after it first shows.
+    frame(ctx, app, vec![]);
     frame(ctx, app, vec![])
 }
 
@@ -10174,6 +10469,97 @@ fn test_issue_52_about_takes_focus_and_escape_closes_it() {
     let output = open_about(&ctx, &mut app);
     click(&ctx, &mut app, &output, "Close");
     assert!(!app.show_about, "Close closed it");
+}
+
+/// Screenshot review — Given the About dialog or View > Layouts… is opened, Then it opens in
+/// the middle of the window, like every other dialog, not at its top-left corner over the
+/// screen's heading.
+#[test]
+fn test_about_and_layouts_dialogs_open_centred() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let screen = ctx.screen_rect();
+    let centred = |title: &egui::Rect, name: &str| {
+        assert!(
+            (title.center().x - screen.center().x).abs() < 40.0,
+            "{name} title {title:?} is centred in {screen:?}"
+        );
+        assert!(
+            title.min.y > screen.height() * 0.15,
+            "{name} title {title:?} is clear of the screen heading"
+        );
+    };
+    open_about(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    centred(&rect_of(&output, "About StokesFOAM"), "About");
+    app.show_about = false;
+
+    app.workspace.dialog.open();
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..3 {
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    centred(&rect_of(&output, "Workspace Layouts"), "Workspace Layouts");
+}
+
+/// UI polish — Given New Project, "Repair this mesh?" or "Name as patch" is opened, Then the
+/// dialog opens in the middle of the window, like About and Workspace Layouts, not at its
+/// top-left corner over the screen's heading.
+#[test]
+fn test_new_project_repair_and_name_as_patch_dialogs_open_centred() {
+    let dir = unique_dir("dialogs-centred");
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let screen = ctx.screen_rect();
+    // The dialog's whole window (egui keys a window's area by its title).
+    let window_of = |ctx: &egui::Context, title: &str| {
+        ctx.memory(|m| m.area_rect(egui::Id::new(title)))
+            .unwrap_or_else(|| panic!("{title} is not open"))
+    };
+    let centred = |window: egui::Rect, name: &str| {
+        assert!(
+            (window.center().x - screen.center().x).abs() < 2.0
+                && (window.center().y - screen.center().y).abs() < 2.0,
+            "{name} {window:?} is centred in {screen:?}"
+        );
+        assert!(
+            window.min.y > screen.height() * 0.15,
+            "{name} {window:?} is clear of the screen heading"
+        );
+    };
+    let settle = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+        for _ in 0..4 {
+            frame(ctx, app, vec![]);
+        }
+    };
+
+    app.geometry.new_project_dialog_open = true;
+    settle(&ctx, &mut app);
+    centred(window_of(&ctx, "New Project"), "New Project");
+    app.geometry.new_project_dialog_open = false;
+
+    project_in(
+        &mut app,
+        &dir,
+        "Centred Dialogs",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.repair_confirm_open = true;
+    settle(&ctx, &mut app);
+    centred(window_of(&ctx, "Repair this mesh?"), "Repair this mesh?");
+    app.geometry.repair_confirm_open = false;
+
+    app.geometry.selected_faces = vec![0];
+    app.geometry.patch_naming_dialog_open = true;
+    settle(&ctx, &mut app);
+    centred(window_of(&ctx, "Name as patch"), "Name as patch");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Issue #52 — Escape in the About dialog closes only the About dialog, even over Settings >
@@ -11070,23 +11456,39 @@ fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_i
     assert_eq!(app.general.saved.autosave_seconds, 45);
     let project_dir = dir.join("project");
     std::fs::create_dir_all(&project_dir).unwrap();
+    // The app's clock is pinned (and advanced below by hand): what is checked is the interval,
+    // not how fast a loaded machine runs the frames in between.
+    let t0 = Instant::now();
+    app.clock_base = Some(t0);
     open_test_project(&mut app, &project_dir, "Auto Study");
     let ctx = egui::Context::default();
     let output = frame(&ctx, &mut app, vec![]);
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 12.5);
-    let t0 = Instant::now();
+    // The edit's history entry waits for the case snapshot stored on a background thread, and
+    // an autosave waits for the entry (TOR-08-YN7t1Kz): wait for that, however long it takes,
+    // before the interval is measured.
+    let waited = Instant::now();
+    while !(app.pending_state_edits.is_empty() && app.deferred_save.is_none()) {
+        assert!(
+            waited.elapsed() < Duration::from_secs(120),
+            "the edit's history entry was never written"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        frame(&ctx, &mut app, vec![]);
+    }
     app.last_autosave = t0;
     let segment = project_store::autosave::segment_path(
         &project_dir,
         "Auto Study",
         project_store::autosave::Generation::A,
     );
-    app.maybe_autosave_at(t0 + Duration::from_secs(20));
     app.writer.flush();
-    assert!(!segment.exists(), "not yet: the interval is 45 seconds");
-    // The window wakes for it at the set interval, not the 30 s default.
+    assert!(!segment.exists(), "nothing autosaved yet");
+    // The window wakes for it at the set interval, not the 30 s default. Frames advance egui's
+    // clock by 1/60 s each, so 30 of them let every UI transition (`motion::SLOW` = 260 ms)
+    // land before the idle repaint delay is read.
     let mut settled = frame(&ctx, &mut app, vec![]);
-    for _ in 0..4 {
+    for _ in 0..30 {
         settled = frame(&ctx, &mut app, vec![]);
     }
     let delay = repaint_delay(&settled);
@@ -11095,7 +11497,14 @@ fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_i
         "{delay:?} (first frame {:?})",
         repaint_delay(&output)
     );
-    app.maybe_autosave_at(t0 + Duration::from_secs(46));
+    // 20 seconds on, a frame (which autosaves when one is due) writes nothing.
+    app.clock_offset = Duration::from_secs(20);
+    frame(&ctx, &mut app, vec![]);
+    app.writer.flush();
+    assert!(!segment.exists(), "not yet: the interval is 45 seconds");
+    // 46 seconds on, it does.
+    app.clock_offset = Duration::from_secs(46);
+    frame(&ctx, &mut app, vec![]);
     app.writer.flush();
     assert!(segment.exists(), "written once 45 seconds have passed");
     force_stop_launch(app);
@@ -11789,6 +12198,8 @@ fn test_issue_149_clear_leftovers_never_acts_on_a_retyped_name() {
     app.geometry.new_project_leftovers = vec!["x".to_string()];
     app.geometry.new_project_leftovers_for = stale.to_string();
     app.geometry.new_project_dialog_open = true;
+    // The dialog is centred: it settles at its new height (one more line) on the next frame.
+    frame(&ctx, &mut app, vec![]);
     let output = frame(&ctx, &mut app, vec![]);
     click(&ctx, &mut app, &output, "Clear leftovers…");
     let confirm = frames_until_visible(
@@ -12988,8 +13399,43 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             total_edits: 7,
             earlier_session: true,
         }],
+        workspace: populated_workspace_state(),
     };
     serde_json::to_value(&state).unwrap()
+}
+
+/// A fully populated workspace (stage docks, a detached window with its placement, a hidden
+/// panel, zoom, full screen, a named layout) for the schema guard.
+fn populated_workspace_state() -> crate::workspace::WorkspaceState {
+    use crate::workspace::{DetachedWindow, LayoutSnapshot, NamedLayout, WindowPlacementPx};
+    let opaque = || Some(serde_json::json!("an opaque egui_dock value"));
+    let detached = DetachedWindow {
+        tool: "Residuals".to_string(),
+        placement: Some(WindowPlacementPx {
+            outer_pos: [2100, 140],
+            inner_size: [800, 600],
+            scale: 1.5,
+            maximized: true,
+        }),
+        always_on_top: true,
+        origin_stage: 3,
+    };
+    crate::workspace::WorkspaceState {
+        stages: vec![opaque(), None, opaque(), None, None],
+        detached: vec![detached.clone()],
+        hidden: vec!["Model Tree".to_string()],
+        ui_zoom: 1.25,
+        fullscreen: true,
+        named_layouts: vec![NamedLayout {
+            name: "Monitoring".to_string(),
+            layout: LayoutSnapshot {
+                geometry: opaque(),
+                stages: vec![opaque()],
+                detached: vec![detached],
+                hidden: vec!["Log".to_string()],
+            },
+        }],
+    }
 }
 
 /// One frame with `modifiers` held, as a person holds Shift or Ctrl while pressing a key.
@@ -13713,9 +14159,9 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
     );
     assert!(!app.unrecorded_confirm_open, "the dialog closed");
     let landed = focused_rect(&ctx).expect("focus did not go nowhere");
-    // The workflow bar is the top row (y 2 to 20); its first tab is the window's first control.
+    // The workflow bar is the top row (y 4 to 38 with the 34 px tabs); its first tab is the window's first control.
     assert!(
-        landed.max.y < 30.0 && landed.min.x > 150.0,
+        landed.max.y < 48.0 && landed.min.x > 150.0,
         "focus is on the open (second) workflow tab, not the first control: {landed:?}"
     );
     // The next Tab goes on from there rather than restarting at the first control.
@@ -13727,4 +14173,514 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
         "Tab moved on from {landed:?} to {next:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Epic czhzI0d — the whole path through the window. Every edit is recorded with the snapshot of
+/// the case after it (numbered like the entry); a roll-back the History & Trust screen asks for is
+/// carried out on its own thread, applied to every screen, saved, recorded as its own entry, and
+/// not counted as an edit; and a roll-back is refused while the mesher runs.
+#[test]
+fn test_tor_06_emazp5m_a_rollback_asked_for_on_the_screen_is_applied_saved_and_recorded() {
+    use crate::history_requests::HistoryRequest;
+    let dir = unique_dir("czhzI0d-rollback");
+    let name = "Rollback Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    app.resync_snapshot();
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    let ctx = egui::Context::default();
+    let settle = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+        app.clock_offset += Duration::from_secs(1);
+        frame(ctx, app, vec![]);
+    };
+    frame(&ctx, &mut app, vec![]);
+    app.with_undo_snapshot(|app| app.geometry.import_from_path(&stl));
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| {
+        app.geometry.patches.name_patch(&[0, 1], "wing");
+    });
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 4.0);
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| {
+        app.geometry
+            .refinement_boxes
+            .push(geometry::domain::RefinementBox {
+                center: [0.5, 0.5, 0.5],
+                half_extents: [1.0; 3],
+            })
+    });
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.geometry.material_point = [-2.0, 0.5, 0.5]);
+    settle(&ctx, &mut app);
+
+    // Every entry names the snapshot of the case after it: its own number.
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 5);
+    for (n, entry) in log.entries().iter().enumerate() {
+        assert_eq!(
+            entry.snapshot,
+            Some((n + 1).to_string()),
+            "change #{}",
+            n + 1
+        );
+    }
+    assert_eq!(
+        app.snapshotter
+            .as_ref()
+            .unwrap()
+            .store()
+            .entry_count()
+            .unwrap(),
+        5
+    );
+    let after_three = {
+        let mut state = app.current_project_state();
+        state.geometry.refinement_boxes.clear();
+        state.geometry.material_point = [0.0; 3];
+        state
+    };
+
+    // A solver run refuses it and changes nothing.
+    app.mesh.state = MeshScreenState::Loading;
+    app.history_trust.pending_request = Some(HistoryRequest::RollBack { id: 3 });
+    frame(&ctx, &mut app, vec![]);
+    let banner = app
+        .history_trust
+        .persist_error
+        .take()
+        .expect("refused at once");
+    assert!(
+        banner.problem.contains("The mesh run"),
+        "{}",
+        banner.problem
+    );
+    assert!(
+        banner.next_action.contains("Stop it"),
+        "{}",
+        banner.next_action
+    );
+    assert_eq!(
+        change_history::ChangeLog::load(&dir, name).unwrap().len(),
+        5
+    );
+    app.mesh.state = MeshScreenState::Empty;
+
+    // Roll back to change #3.
+    app.history_trust.pending_request = Some(HistoryRequest::RollBack { id: 3 });
+    for _ in 0..500 {
+        frame(&ctx, &mut app, vec![]);
+        if app.history_trust.last_outcome.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let outcome = app
+        .history_trust
+        .last_outcome
+        .take()
+        .expect("the roll-back finished and was carried out");
+    assert_eq!(outcome.summary, "Rolled back to change #3.");
+    assert_eq!(app.geometry.refinement_boxes.len(), 0);
+    assert_eq!(app.geometry.material_point, [0.0; 3]);
+    assert_eq!(app.geometry.domain.upstream_chords, 4.0);
+    assert!(app.history_job.is_none() && app.snapshotter.is_some());
+    // The saved project holds the rolled-back case.
+    app.writer.flush();
+    let (saved, _) =
+        project_store::autosave::load_stamped::<ProjectState>(&project_file_path(&dir, name))
+            .unwrap();
+    assert_eq!(saved.geometry.refinement_boxes.len(), 0);
+    // Zero differences from the state after change #3, by the state comparison.
+    let live = app.current_project_state();
+    assert!(app
+        .snapshotter
+        .as_mut()
+        .unwrap()
+        .differences(&live, &after_three)
+        .unwrap()
+        .is_empty());
+    // Recorded as its own entry; changes #4 and #5 are marked; nothing else was recorded for the
+    // change of the case (it was not taken for an edit).
+    for _ in 0..3 {
+        settle(&ctx, &mut app);
+    }
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 6);
+    assert_eq!(
+        log.entry(6).unwrap().description,
+        "Rolled back to change #3"
+    );
+    assert!(log.is_rolled_back(4) && log.is_rolled_back(5) && !log.is_rolled_back(3));
+    assert!(app.history_trust.context.snapshot_count.is_none() || app.active_tab == 5);
+
+    // Undo the roll-back: the case before it is back.
+    app.history_trust.pending_request = Some(HistoryRequest::UndoRollback { rollback_id: 6 });
+    for _ in 0..500 {
+        frame(&ctx, &mut app, vec![]);
+        if app.history_trust.last_outcome.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.history_trust
+        .last_outcome
+        .take()
+        .expect("the undo finished and was carried out");
+    assert_eq!(app.geometry.refinement_boxes.len(), 1);
+    assert_eq!(app.geometry.material_point, [-2.0, 0.5, 0.5]);
+    for _ in 0..3 {
+        settle(&ctx, &mut app);
+    }
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 7);
+    assert!((1..=5).all(|id| !log.is_rolled_back(id)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+// Epic czhzI0d: mesh currency (TOR-06-7j3FtMm / TOR-06-CGM1u0g / TOR-06-EA4pCRv).
+mod currency_tests;
+
+/// Epic czhzI0d: a Case Setup suppression made through the screen's own rebuild keeps a snapshot
+/// of the case after it, so a roll-back to an earlier change afterwards is not refused.
+#[test]
+fn test_tor_06_emazp5m_a_roll_back_works_after_a_legacy_case_setup_suppression() {
+    use crate::history_requests::HistoryRequest;
+    let (dir, name, mut app) = project_with_case_setup("history-legacy-snapshots");
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let viscosity_after_one = app.case_setup.wizard.kinematic_viscosity_text.clone();
+    committed_edit(&ctx, &mut app, "Inlet velocity (m/s)", "11.5");
+    committed_edit(&ctx, &mut app, "Gradient scheme", "Gauss leastSquares");
+    committed_edit(&ctx, &mut app, "Kinematic viscosity (m^2/s)", "3e-6");
+    committed_edit(&ctx, &mut app, "Inlet velocity (m/s)", "12.5");
+    // Suppress #2 (the gradient scheme) the screen's own way.
+    open_history_tab(&ctx, &mut app, MIN_WINDOW);
+    let output = scroll_to_row(&ctx, &mut app, MIN_WINDOW, 2);
+    let button = row_button(&output, 2, SUPPRESS_BUTTON);
+    click_pos(&ctx, &mut app, MIN_WINDOW, button.center());
+    let dialog = settled_with(
+        &ctx,
+        &mut app,
+        MIN_WINDOW,
+        &["Suppress change #2?", "Suppress"],
+    );
+    click_pos(
+        &ctx,
+        &mut app,
+        MIN_WINDOW,
+        rect_of(&dialog, "Suppress").center(),
+    );
+    assert_eq!(app.case_setup.wizard.schemes.grad_scheme, "Gauss linear");
+    assert!(app.snapshotter.is_some(), "the store is handed back");
+
+    // Every entry, the suppression's included, names a snapshot.
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 5);
+    for (n, entry) in log.entries().iter().enumerate() {
+        assert_eq!(entry.snapshot, Some((n + 1).to_string()), "entry {}", n + 1);
+    }
+
+    // Rolling back to change #1 is carried out, not refused.
+    app.history_trust.pending_request = Some(HistoryRequest::RollBack { id: 1 });
+    for _ in 0..500 {
+        frame(&ctx, &mut app, vec![]);
+        if app.history_trust.last_outcome.is_some() || app.history_trust.persist_error.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.history_trust.persist_error.is_none(),
+        "{:?}",
+        app.history_trust.persist_error
+    );
+    let outcome = app.history_trust.last_outcome.take().expect("rolled back");
+    assert_eq!(outcome.summary, "Rolled back to change #1.");
+    assert_eq!(app.case_setup.wizard.inlet_velocity_text, "11.5");
+    assert_eq!(
+        app.case_setup.wizard.kinematic_viscosity_text,
+        viscosity_after_one
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+mod workspace_tests;
+// Performance audit: per-frame UI-thread work on a large project.
+mod perf_tests;
+
+mod doc_pass_tests;
+
+/// A tapered, swept NACA 0012 wing (chord along X, thickness along Z, span along Y) as ASCII
+/// STL: `stations` spanwise sections of `2 * half` profile points, closed by fan caps. The
+/// triangles come out as the sides first, then the root cap, then the tip cap.
+fn naca_wing_stl(half: usize, stations: usize) -> String {
+    let thickness = |x: f32| {
+        0.6 * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x.powi(3)
+            - 0.1036 * x.powi(4))
+    };
+    // Closed profile loop: upper surface TE -> LE, then lower surface LE -> TE.
+    let mut profile = Vec::new();
+    for i in 0..half {
+        let x = 0.5 * (1.0 + (std::f32::consts::PI * i as f32 / half as f32).cos());
+        profile.push([x, thickness(x)]);
+    }
+    for i in 0..half {
+        let x = 0.5 * (1.0 - (std::f32::consts::PI * i as f32 / half as f32).cos());
+        profile.push([x, -thickness(x)]);
+    }
+    let n = profile.len();
+    let section = |j: usize| -> Vec<[f32; 3]> {
+        let s = j as f32 / (stations - 1) as f32;
+        let (chord, sweep) = (1.0 - 0.45 * s, 0.35 * s);
+        profile
+            .iter()
+            .map(|p| [sweep + chord * p[0], 2.4 * s, chord * p[1]])
+            .collect()
+    };
+    let sections: Vec<Vec<[f32; 3]>> = (0..stations).map(section).collect();
+    let mut tris: Vec<[[f32; 3]; 3]> = Vec::new();
+    for j in 0..stations - 1 {
+        for i in 0..n {
+            let k = (i + 1) % n;
+            let (a, b) = (sections[j][i], sections[j][k]);
+            let (c, d) = (sections[j + 1][i], sections[j + 1][k]);
+            tris.push([a, b, d]);
+            tris.push([a, d, c]);
+        }
+    }
+    for (j, flip) in [(0, true), (stations - 1, false)] {
+        let ring = &sections[j];
+        let mut c = [0.0f32; 3];
+        for p in ring {
+            for a in 0..3 {
+                c[a] += p[a] / n as f32;
+            }
+        }
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            tris.push(if flip { [c, b, a] } else { [c, a, b] });
+        }
+    }
+    let mut out = String::from("solid wing\n");
+    for t in tris {
+        out.push_str(" facet normal 0 0 0\n  outer loop\n");
+        for v in t {
+            out.push_str(&format!("   vertex {} {} {}\n", v[0], v[1], v[2]));
+        }
+        out.push_str("  endloop\n endfacet\n");
+    }
+    out.push_str("endsolid wing\n");
+    out
+}
+
+/// Viewer gallery (issue #121): the real app's Geometry workspace with an imported wing, captured
+/// off-screen through the same wgpu paint path as the window, in the dark and light themes at
+/// 1280x800 and 1920x1080 and at 2x scale. Writes PNGs to `STOKESFOAM_GALLERY` (default
+/// `docs/verification/viewer`). Run with
+/// `cargo test -p app --lib gui::tests::viewer_gallery -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes screenshots; run explicitly"]
+fn viewer_gallery() {
+    let Some(rs) = crate::viewer::tests::render_state() else {
+        return;
+    };
+    let out_dir = std::env::var("STOKESFOAM_GALLERY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/viewer")
+        });
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let shots = [
+        (
+            "geometry-dark-1920x1080",
+            Mode::Dark,
+            egui::vec2(1920.0, 1080.0),
+            1.0,
+        ),
+        (
+            "geometry-light-1920x1080",
+            Mode::Light,
+            egui::vec2(1920.0, 1080.0),
+            1.0,
+        ),
+        (
+            "geometry-dark-1280x800",
+            Mode::Dark,
+            egui::vec2(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "geometry-light-1280x800",
+            Mode::Light,
+            egui::vec2(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "geometry-dark-1280x800@2x",
+            Mode::Dark,
+            egui::vec2(1280.0, 800.0),
+            2.0,
+        ),
+    ];
+    for (name, mode, size, ppp) in shots {
+        let dir = unique_dir(&format!("gallery-{name}"));
+        let mut app = StokesFoamApp::from_persisted(PersistedState::default(), mode, false, None);
+        settle_detection(&mut app);
+        project_in(&mut app, &dir, "Wing Study", crate::project::Units::Meters);
+        let stl = dir.join("wing.stl");
+        std::fs::write(&stl, naca_wing_stl(64, 24)).unwrap();
+        app.geometry.import_from_path(&stl);
+        app.active_tab = 0;
+        let ctx = egui::Context::default();
+        let run = |app: &mut StokesFoamApp, ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(ppp),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            };
+            ctx.set_pixels_per_point(ppp);
+            ctx.run(input, |ctx| app.ui_frame(ctx, Some(&rs)))
+        };
+        // Every frame's texture changes are kept: the one capture at the end needs them all.
+        let mut textures = egui::TexturesDelta::default();
+        let mut output = run(&mut app, &ctx);
+        textures.append(std::mem::take(&mut output.textures_delta));
+        for _ in 0..40 {
+            if app.geometry.imported_mesh.is_some() && !app.geometry.viewer.is_preparing() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            output = run(&mut app, &ctx);
+            textures.append(std::mem::take(&mut output.textures_delta));
+        }
+        // Name the tip cap as its own patch and select a strip of the upper surface, so
+        // patch colours and the selection highlight both show.
+        let tris = app.geometry.imported_mesh.as_ref().unwrap().triangles.len() as u32;
+        app.geometry.selected_faces = (tris - 128..tris).collect();
+        app.geometry.name_selected_as_patch("tip");
+        app.geometry.selected_faces = (0..tris - 256).filter(|f| f % 256 < 24).collect();
+        // Let the textures settle (fonts, icons) and any camera transition finish.
+        for _ in 0..12 {
+            output = run(&mut app, &ctx);
+            textures.append(std::mem::take(&mut output.textures_delta));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        output.textures_delta = textures;
+        let (px, w, h) = crate::viewer::export::render_full_output(&ctx, &rs, output);
+        let path = out_dir.join(format!("{name}.png"));
+        crate::viewer::export::write_png(&path, &px, w, h).unwrap();
+        eprintln!("wrote {}", path.display());
+    }
+}
+
+/// The screenshot run found this: holding the pointer down on a workflow-bar tab until its
+/// hover and press washes were both full pushed a colour factor past 1, which panics in a debug
+/// build (`Color32::gamma_multiply` asserts 0..=1). Every tab is held down long enough for both
+/// transitions to finish.
+#[test]
+fn test_holding_a_workflow_tab_down_keeps_colour_factors_in_range() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let dir = unique_dir("held-tab");
+    open_test_project(&mut app, &dir, "held-tab");
+    let first = frame(&ctx, &mut app, vec![]);
+    let labels = ["Mesh", "Case Setup", "Run & Monitor", "Post-Processing"];
+    let mut held = 0;
+    for label in labels {
+        let Some((_, rect)) = texts(&first).into_iter().find(|(t, _)| t == label) else {
+            continue;
+        };
+        let pos = rect.center();
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+        frame(&ctx, &mut app, vec![pointer(pos, true)]);
+        for _ in 0..30 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        // Released off the tab, so nothing is activated.
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))],
+        );
+        frame(&ctx, &mut app, vec![pointer(egui::pos2(1.0, 1.0), false)]);
+        held += 1;
+    }
+    assert!(
+        held > 0,
+        "no workflow tab was on screen: {:?}",
+        text_list(&first)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Help > About also names ParaView's licence and that it is the user's own installation started
+/// as a separate program (View > Open in ParaView), without clipping at the minimum window.
+#[test]
+fn test_about_names_paraview_licence_and_no_endorsement() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let output = open_about(&ctx, &mut app);
+    for line in super::ABOUT_PARAVIEW_NOTICE {
+        assert!(
+            painted(&output, line),
+            "{line:?} in {:?}",
+            text_list(&output)
+        );
+    }
+    assert!(super::ABOUT_PARAVIEW_NOTICE[0].contains("BSD 3-Clause"));
+    assert!(super::ABOUT_PARAVIEW_NOTICE[1].contains("Kitware"));
+    let mut problems = Vec::new();
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "About",
+        super::ABOUT_PARAVIEW_NOTICE[1],
+        &mut problems,
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The palette's Reset Layout is View > Reset Layout: it asks the workspace for its full reset
+/// (every stage, hidden panels shown, detached windows docked), not only the Geometry dock.
+#[test]
+fn test_palette_reset_layout_is_the_workspace_reset() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    app.workspace.hidden.push("Log".to_string());
+    app.run_palette_command(chrome::Command::ResetLayout);
+    assert!(app.workspace.actions.contains(&workspace::Action::Reset));
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.workspace.hidden.is_empty(), "the hidden panel is back");
+}
+
+/// The palette offers Open in ParaView (with its shortcut) where there is something to open,
+/// and ParaView Settings everywhere.
+#[test]
+fn test_palette_offers_paraview_commands() {
+    let mut app = test_app();
+    let find = |app: &StokesFoamApp, label: &str| {
+        app.palette_entries()
+            .into_iter()
+            .find(|e| e.label == label)
+            .unwrap_or_else(|| panic!("{label:?} is not in the palette"))
+    };
+    app.active_tab = 0;
+    assert!(
+        !find(&app, "Open in ParaView").enabled,
+        "nothing to open on Geometry"
+    );
+    assert!(find(&app, "ParaView Settings…").enabled);
+    app.active_tab = 4;
+    let open = find(&app, "Open in ParaView");
+    assert!(open.enabled);
+    assert_eq!(open.shortcut, "Ctrl+Shift+O");
 }

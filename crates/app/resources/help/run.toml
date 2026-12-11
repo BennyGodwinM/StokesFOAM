@@ -1,0 +1,110 @@
+# Run & Monitor (S-04) settings. Values are crates/run-control's and the fvSolution/controlDict
+# text crates/case-writer and crates/meshing write. Schema: crates/app/src/help/catalog.rs.
+
+[[topic]]
+id = "run.cores"
+title = "Solver core count"
+summary = "How many processes simpleFoam runs on. Above 1 the case is decomposed (decomposePar), run with MPI, and reconstructed afterwards."
+unit = "cores (1–256)"
+typical = "Default: physical cores − 1. One project value shared with the Mesh Workspace."
+effect = "Roughly divides the run time while each process keeps more than about 20 000 cells."
+risk = "More processes than physical cores, or very few cells per process, makes the run slower, not faster."
+dictionary = "system/decomposeParDict › numberOfSubdomains"
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"
+
+[[topic]]
+id = "run.residual_control"
+title = "Residuals and residual convergence"
+summary = "The normalised imbalance of each equation per iteration. The run is Converged on residuals when Ux, Uy, Uz end below 1e-4 and p below 1e-3."
+unit = "dimensionless (normalised)"
+typical = "A well-converged steady RANS run drops 3–5 orders of magnitude and levels off."
+effect = "The written fvSolution also stops OpenFOAM by itself at p 1e-4 and U, k, ε/ω 1e-5 (residualControl), or at 1000 iterations."
+risk = "Residuals can level off while forces still drift (or the reverse): judge convergence on the quantity you report too."
+theory = '''
+r = Σ|b − A x| / normFactor     (OpenFOAM's scaled residual, first iteration of each solve)
+'''
+dictionary = "system/fvSolution › SIMPLE.residualControl { p 1e-4; U 1e-5; k 1e-5; … }"
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
+
+[[topic]]
+id = "run.convergence_monitor"
+title = "Stop on monitored quantity"
+summary = "Ends the run when a force coefficient (Cd, Cl or Cm) stops changing: its spread over the last Window iterations is below Tolerance % of its mean."
+unit = "—"
+typical = "Cd, 0.1 %, 100 iterations (default). Needs force monitoring on in Case Setup."
+effect = "When it fires, the solver writes once more and the run is marked Converged — <quantity>."
+risk = "A loose tolerance or short window stops on a plateau that is still drifting; a mean near zero (Cm) is judged on its absolute spread (floor 1e-6)."
+values = [["Quick look (preset)", "Cd, 1 %, 50 iterations"], ["Converged (preset)", "Cd, 0.1 %, 100 iterations"], ["Tight convergence (preset)", "Cd, 0.01 %, 200 iterations"]]
+theory = '''
+spread % = (max − min) / max(|mean|, 1e-6) × 100   over the last W samples
+converged when spread % < tolerance
+'''
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
+
+[[topic]]
+id = "run.convergence_tolerance"
+title = "Tolerance (%)"
+summary = "The largest spread of the monitored coefficient over the window, as a percentage of its mean, that still counts as converged."
+unit = "% (> 0)"
+typical = "0.1 % for reported numbers; 1 % for a quick look."
+effect = "Smaller tolerance: longer runs, steadier numbers."
+risk = "Tighter than the iteration noise of the case, the rule never fires and the run ends at 1000 iterations."
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
+
+[[topic]]
+id = "run.convergence_window"
+title = "Window (iterations)"
+summary = "How many of the latest iterations the spread is measured over."
+unit = "iterations (whole number > 0)"
+typical = "100; longer (200+) for slowly oscillating flows."
+effect = "A longer window catches slow drifts and oscillations."
+risk = "Shorter than one oscillation period, the spread looks small on a flow that has not settled."
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
+
+[[topic]]
+id = "run.end_time"
+title = "End time (iteration limit)"
+summary = "The last iteration the steady solver runs to if nothing stops it first. Steady runs count iterations as time steps (deltaT 1)."
+unit = "iterations"
+typical = "1000 (fixed)."
+effect = "Caps the run length; residualControl or the monitored-quantity rule usually stop it earlier."
+risk = "A run that reaches 1000 without converging ends as Finished (not converged)."
+dictionary = "system/controlDict › endTime 1000; deltaT 1;"
+advanced = true
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"
+
+[[topic]]
+id = "run.write_interval"
+title = "Write interval"
+summary = "How often the solver writes the fields to a time directory."
+unit = "iterations"
+typical = "Every iteration (writeControl timeStep; writeInterval 1), so a stopped run resumes from its last iteration."
+effect = "Resume and the final write after a convergence stop rely on it."
+risk = "Frequent writes cost disk space on large meshes."
+dictionary = "system/controlDict › writeControl timeStep; writeInterval 1;"
+advanced = true
+guide = "23-s04-run-monitoring#s04-run-monitoring-stopping-killing-and-resuming"
+
+[[topic]]
+id = "run.relaxation"
+title = "Under-relaxation factors"
+summary = "How much of each SIMPLE update is kept per iteration: pressure 0.3, U, k and ε/ω 0.7."
+unit = "dimensionless (0–1]"
+typical = "p 0.3, U 0.7 (fixed): the standard SIMPLE pair."
+effect = "Lower values are more stable and slower; the pair p + U ≈ 1 is the usual SIMPLE balance."
+risk = "Higher values can diverge on a poor mesh; much lower values stall convergence."
+dictionary = "system/fvSolution › relaxationFactors { fields { p 0.3; } equations { U 0.7; … } }"
+advanced = true
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"
+
+[[topic]]
+id = "run.linear_solvers"
+title = "Linear solvers"
+summary = "Pressure is solved with GAMG (Gauss-Seidel smoother, tolerance 1e-6, relTol 0.1); U, k and ε/ω with smoothSolver (symGaussSeidel, tolerance 1e-8, relTol 0.1)."
+unit = "—"
+typical = "Fixed: the standard steady incompressible setup."
+effect = "relTol 0.1 solves each equation only partly per iteration, which is enough for a steady SIMPLE loop."
+risk = "None to set here."
+dictionary = "system/fvSolution › solvers"
+advanced = true
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"

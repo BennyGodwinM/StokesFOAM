@@ -569,58 +569,70 @@ impl OpenFoamSettings {
         let mut close_id = None;
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         modal::backdrop(ctx, "openfoam_settings_backdrop");
-        modal::dialog_window(SETTINGS_TITLE).show(ctx, |ui| {
-            ui.set_max_width(720.0);
-            ui.heading(SETTINGS_TITLE);
-            ui.label(
-                "Choose the OpenFOAM installation that meshing, solver runs, convergence studies \
-                 and headless runs use.",
-            );
-            ui.add_space(6.0);
-            self.render_states(ui, &mut order);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let busy = self.is_busy();
-                let b = crate::widgets::skippable::add_enabled_skippable(
-                    ui,
-                    !busy,
-                    egui::Button::new(BROWSE_LABEL),
+        modal::dialog_window(SETTINGS_TITLE)
+            .title_bar(false)
+            .show(ctx, |ui| {
+                use crate::widgets::kit::{self, ButtonKind};
+                ui.set_max_width(720.0);
+                // The title shows once: in the dialog's own header, not a window bar as well.
+                kit::dialog_header(ui, "Solver backend", SETTINGS_TITLE);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Choose the OpenFOAM installation that meshing, solver runs, \
+                             convergence studies and headless runs use.",
+                        )
+                        .color(crate::theme::color32(
+                            crate::theme::tokens_for(ui.visuals()).mid,
+                        )),
+                    )
+                    .wrap(),
                 );
-                let r = crate::widgets::skippable::add_enabled_skippable(
-                    ui,
-                    !busy,
-                    egui::Button::new(REFRESH_LABEL),
-                );
-                let s = crate::widgets::skippable::add_enabled_skippable(
-                    ui,
-                    !busy,
-                    egui::Button::new(SAVE_LABEL),
-                );
-                let c = ui.button(CLOSE_LABEL);
-                // A button that went busy when pressed hands its focus to Close, the nearest
-                // control still enabled (and the safe one), not to nothing.
-                for busy_button in [&b, &r, &s] {
-                    crate::widgets::skippable::hand_focus_to(busy_button, &c);
-                }
-                let g = ui.button(crate::screens::general_settings::GENERAL_PAGE_LABEL);
-                order.extend([b.id, r.id, s.id, c.id, g.id]);
-                close_id = Some(c.id);
-                general |= g.clicked();
-                if self.needs_initial_focus {
-                    // The safe control first: closing changes nothing. Asked again until it
-                    // holds (a new window's first frame only sizes itself).
-                    if c.has_focus() {
-                        self.needs_initial_focus = false;
-                    } else {
-                        c.request_focus();
+                ui.add_space(crate::theme::space::S);
+                self.render_states(ui, &mut order);
+                ui.add_space(crate::theme::space::M);
+                kit::hairline(ui);
+                ui.add_space(crate::theme::space::S);
+                ui.horizontal(|ui| {
+                    let busy = self.is_busy();
+                    let b = kit::skippable_button(ui, ButtonKind::Secondary, BROWSE_LABEL, !busy);
+                    let r = kit::skippable_button(ui, ButtonKind::Tertiary, REFRESH_LABEL, !busy);
+                    let g = kit::tertiary_button(
+                        ui,
+                        crate::screens::general_settings::GENERAL_PAGE_LABEL,
+                    );
+                    let (c, s) = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let s =
+                                kit::skippable_button(ui, ButtonKind::Primary, SAVE_LABEL, !busy);
+                            let c = kit::secondary_button(ui, CLOSE_LABEL);
+                            (c, s)
+                        })
+                        .inner;
+                    // A button that went busy when pressed hands its focus to Close, the nearest
+                    // control still enabled (and the safe one), not to nothing.
+                    for busy_button in [&b, &r, &s] {
+                        crate::widgets::skippable::hand_focus_to(busy_button, &c);
                     }
-                }
-                browse |= b.clicked();
-                refresh |= r.clicked();
-                save |= s.clicked();
-                close |= c.clicked();
+                    // Tab order follows reading order.
+                    order.extend([b.id, r.id, g.id, c.id, s.id]);
+                    close_id = Some(c.id);
+                    general |= g.clicked();
+                    if self.needs_initial_focus {
+                        // The safe control first: closing changes nothing. Asked again until it
+                        // holds (a new window's first frame only sizes itself).
+                        if c.has_focus() {
+                            self.needs_initial_focus = false;
+                        } else {
+                            c.request_focus();
+                        }
+                    }
+                    browse |= b.clicked();
+                    refresh |= r.clicked();
+                    save |= s.clicked();
+                    close |= c.clicked();
+                });
             });
-        });
         self.modal_focus.cycle(ctx, &order);
         // Focus never leaves the dialog empty-handed: a re-layout (the list growing once
         // detection finishes) can drop it, so it goes back to the safe control.

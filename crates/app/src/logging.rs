@@ -93,6 +93,19 @@ pub fn recent_lines_in(rows: std::ops::Range<usize>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The screenshot mode (`gui/capture.rs`) starts each picture from a Log panel holding only the
+/// startup line, so what a picture shows is what that state's own steps logged.
+#[cfg(debug_assertions)]
+pub(crate) fn restart_recent_lines() {
+    if let Ok(mut recent) = RECENT_LINES.lock() {
+        recent.lines.clear();
+        recent.push(&format!(
+            "INFO StokesFOAM v{} starting",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+}
+
 pub(crate) fn remember(line: &str) {
     if let Ok(mut recent) = RECENT_LINES.lock() {
         recent.push(line);

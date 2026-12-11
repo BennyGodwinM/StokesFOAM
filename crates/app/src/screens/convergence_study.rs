@@ -546,6 +546,8 @@ impl ConvergenceStudyPanel {
             if start.clicked() {
                 self.open_form();
             }
+            // After the button, so the button stays the region's first Tab stop.
+            crate::help::field_help(ui, crate::hid!("trust.gci"));
         });
 
         if let Some(banner) = self.save_error.clone() {
@@ -1032,19 +1034,19 @@ pub(crate) mod tests {
                 "no-run",
                 &|root, _| std::fs::remove_file(root.join("proj.runs.json")).unwrap(),
                 "this case has not been run yet",
-                "Run the base case on Run & Monitoring (S-04) first",
+                "Run the base case on Run & Monitor (S-04) first",
             ),
             (
                 "failed",
                 &|_, base| record_run(base, "run-2", RunStatusRecord::Failed),
                 "the latest run of this case (run-2) did not finish successfully (Failed)",
-                "Run the base case again on Run & Monitoring (S-04)",
+                "Run the base case again on Run & Monitor (S-04)",
             ),
             (
                 "stopped",
                 &|_, base| record_run(base, "run-2", RunStatusRecord::Stopped),
                 "(run-2) did not finish successfully (Stopped)",
-                "Run the base case again on Run & Monitoring (S-04)",
+                "Run the base case again on Run & Monitor (S-04)",
             ),
             (
                 "re-meshed",
@@ -1056,7 +1058,7 @@ pub(crate) mod tests {
                     runs.save(&path).unwrap();
                 },
                 "this case was re-meshed after its latest run (run-1)",
-                "Run the base case again on Run & Monitoring (S-04)",
+                "Run the base case again on Run & Monitor (S-04)",
             ),
             (
                 "unreadable-history",

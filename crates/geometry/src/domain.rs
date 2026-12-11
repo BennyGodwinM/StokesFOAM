@@ -2,6 +2,7 @@
 //! TOR-01-Mni3Uff / TOR-01-uyJdbzz.
 
 use crate::mesh::{BoundingBox, TriangleMesh};
+use parallel::prelude::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DomainBox {
@@ -335,7 +336,8 @@ fn dot(u: [f64; 3], v: [f64; 3]) -> f64 {
 /// Möller–Trumbore ray-triangle intersection: `Some(t)` (`t > 0`, the ray parameter) when the
 /// ray `origin + t*dir` crosses the triangle, `None` otherwise (including the ray running
 /// parallel to the triangle's plane).
-fn ray_triangle_intersect(
+#[inline]
+pub(crate) fn ray_triangle_intersect(
     origin: [f64; 3],
     dir: [f64; 3],
     v0: [f64; 3],
@@ -375,14 +377,25 @@ fn ray_triangle_intersect(
 pub fn point_in_mesh(point: [f32; 3], mesh: &TriangleMesh) -> bool {
     let origin = [point[0] as f64, point[1] as f64, point[2] as f64];
     let dir = [1.0, 1e-3, 1e-4];
-    let mut crossings = 0u32;
-    for tri in &mesh.triangles {
+    let count_run = |run: &[[u32; 3]]| -> usize {
         let to64 = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
-        let [v0, v1, v2] = tri.map(|i| to64(mesh.vertices[i as usize]));
-        if ray_triangle_intersect(origin, dir, v0, v1, v2).is_some() {
-            crossings += 1;
+        let mut crossings = 0usize;
+        for tri in run {
+            let [v0, v1, v2] = tri.map(|i| to64(mesh.vertices[i as usize]));
+            if ray_triangle_intersect(origin, dir, v0, v1, v2).is_some() {
+                crossings += 1;
+            }
         }
-    }
+        crossings
+    };
+    // The crossings are counted, an exact integer in any grouping, so the parallel scan gives
+    // the serial answer. Each worker runs the plain loop over a run of triangles.
+    let crossings = if parallel::worth_parallel_over(mesh.triangles.len(), 8 * 1024) {
+        let run = parallel::balanced_chunk_len(mesh.triangles.len(), 4096);
+        parallel::install(|| mesh.triangles.par_chunks(run).map(count_run).sum::<usize>())
+    } else {
+        count_run(&mesh.triangles)
+    };
     crossings % 2 == 1
 }
 
@@ -556,5 +569,28 @@ mod tests {
         assert!((max[0] - 3.0).abs() < 1e-6);
         assert!((min[1] - (-1.0)).abs() < 1e-6);
         assert!((max[1] - 2.0).abs() < 1e-6);
+    }
+
+    /// The parallel crossing count gives the answer a serial count gives: inside a large closed
+    /// sphere, outside it, and off to the side.
+    #[test]
+    fn test_point_in_mesh_on_a_large_mesh_matches_the_bvh_crossing_parity() {
+        let sphere = crate::fixtures::uv_sphere(120, 240);
+        assert!(sphere.triangles.len() > 8 * 1024);
+        let bvh = crate::pick::TriangleBvh::build(&sphere).unwrap();
+        for p in [
+            [0.1, 0.2, 0.3],
+            [0.0, 0.0, 0.9],
+            [3.0, 0.2, 0.3],
+            [-2.0, 1.0, 1.0],
+            [0.7, 0.1, 0.1],
+        ] {
+            let by_bvh =
+                bvh.count_crossings([p[0] as f64, p[1] as f64, p[2] as f64], [1.0, 1e-3, 1e-4]) % 2
+                    == 1;
+            assert_eq!(point_in_mesh(p, &sphere), by_bvh, "{p:?}");
+        }
+        assert!(point_in_mesh([0.1, 0.2, 0.3], &sphere));
+        assert!(!point_in_mesh([3.0, 0.2, 0.3], &sphere));
     }
 }

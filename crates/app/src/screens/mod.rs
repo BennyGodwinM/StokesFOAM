@@ -7,5 +7,7 @@ pub mod history_trust;
 pub mod mesh_resolution;
 pub mod mesh_workspace;
 pub mod openfoam_settings;
+pub mod paraview_settings;
 pub mod post_processing;
+pub mod post_scene;
 pub mod run_monitoring;

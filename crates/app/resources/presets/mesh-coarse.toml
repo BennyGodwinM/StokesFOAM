@@ -1,0 +1,12 @@
+name = "Coarse"
+kind = "mesh"
+description = "A first look: base cells 1.5 x the derived size, surface levels one below, 2 layers."
+
+[mesh]
+base_cell_size_factor = 1.5
+level_offset_min = -1
+level_offset_max = -1
+layers = 2
+expansion_ratio = 1.2
+final_layer_thickness = 0.3
+min_thickness = 0.1

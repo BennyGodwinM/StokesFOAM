@@ -134,6 +134,12 @@ impl std::fmt::Display for FileError {
     }
 }
 
+/// A count with its noun in the right number: "1 entry", "2 entries" (#176). Message text
+/// built from a count goes through this so a single item never reads "1 entries".
+pub fn count_of(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 /// `path` relative to the case: `constant/polyMesh/sets/skewFaces`, `system/controlDict`,
 /// `<time>/<field>` for a result field, or just the file name. Never an absolute path, and never
 /// a folder above the case: a case that sits under a folder called `system` or `constant`
@@ -163,7 +169,26 @@ pub fn case_relative(path: &Path) -> String {
     }
     // The case is not on disk (or the file is outside it): read the layout from the names.
     let parts = parts_of(path);
-    let is_time = |s: &str| s.parse::<f64>().is_ok() || s == "0.orig";
+    // A time folder is a plain number (`0`, `0.5`, `1e-05`) or `0.orig`. `inf`, `NaN` and
+    // `+5` parse as numbers but are not time names.
+    let is_time_name = |s: &str| {
+        s == "0.orig"
+            || (s
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit() || b == b'.')
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'-' | b'+'))
+                && s.parse::<f64>().is_ok())
+    };
+    // Outside a case on disk nothing else says a numeric folder is a time directory, so also
+    // require the file to look like an OpenFOAM field: no extension (`p`, `U`, `phi`), or the
+    // `.orig` / `.gz` suffixes OpenFOAM itself uses. `C:\2024\notes.txt` is not `2024/notes.txt`
+    // (#176).
+    let is_field_file = |name: &str| match name.rsplit_once('.') {
+        None => true,
+        Some((stem, ext)) => !stem.is_empty() && matches!(ext, "orig" | "gz"),
+    };
     let is_processor = |s: &str| {
         s.strip_prefix("processor")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -176,7 +201,10 @@ pub fn case_relative(path: &Path) -> String {
             i
         }
     };
-    if parts.len() >= 2 && is_time(&parts[parts.len() - 2]) {
+    if parts.len() >= 2
+        && is_time_name(&parts[parts.len() - 2])
+        && is_field_file(&parts[parts.len() - 1])
+    {
         let i = with_processor(parts.len() - 2);
         return parts[i..].join("/");
     }
@@ -435,7 +463,10 @@ impl Cursor<'_> {
             .ok_or_else(|| {
                 FileProblem::new(
                     FileErrorKind::Incomplete,
-                    format!("the list declares {count} entries but the file ends sooner"),
+                    format!(
+                        "the list declares {} but the file ends sooner",
+                        count_of(count, "entry", "entries")
+                    ),
                 )
             })?;
         let data = &self.bytes[self.pos..self.pos + size];
@@ -461,17 +492,84 @@ pub(crate) fn compressed_sibling(path: &Path) -> Option<FileError> {
     })
 }
 
-/// The file's bytes. A read failure names the cause (the OS error text, which carries no path).
+/// The file's bytes. A read failure names the cause (the OS error text, which carries no path);
+/// a file that changes while it is read (OpenFOAM still writing it) is `Incomplete`.
 pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, FileError> {
-    std::fs::read(path).map_err(|e| {
-        compressed_sibling(path).unwrap_or_else(|| {
-            FileProblem::new(
-                FileErrorKind::Unreadable,
-                format!("it could not be read ({e})"),
-            )
-            .for_file(path)
-        })
+    let source = crate::foam_stream::FoamSource::open(path)?;
+    source.read_all().map_err(|p| p.for_file(path))
+}
+
+/// Decodes the binary entries of `data` (`entry` bytes each) into `out`, on the worker threads
+/// for a large block. The first bad entry in file order is the one reported.
+pub(crate) fn decode_into<T: Clone + Send>(
+    data: &[u8],
+    entry: usize,
+    fill: T,
+    out: &mut Vec<T>,
+    one: impl Fn(&[u8]) -> Result<T, FileProblem> + Sync,
+) -> Result<(), FileProblem> {
+    use parallel::prelude::*;
+    let n = data.len() / entry;
+    let start = out.len();
+    out.resize(start + n, fill);
+    let dest = &mut out[start..];
+    let run = |(src, dst): (&[u8], &mut [T])| -> Result<(), FileProblem> {
+        for (c, d) in src.chunks_exact(entry).zip(dst) {
+            *d = one(c)?;
+        }
+        Ok(())
+    };
+    if !parallel::worth_parallel(n) {
+        return run((data, dest));
+    }
+    let per = parallel::balanced_chunk_len(n, 8192);
+    let results: Vec<Result<(), FileProblem>> = parallel::install(|| {
+        data.par_chunks(per * entry)
+            .zip(dest.par_chunks_mut(per))
+            .map(run)
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
+/// A block of binary labels appended to `out` (a streamed read).
+pub(crate) fn decode_labels_into(
+    data: &[u8],
+    label_bytes: usize,
+    big_endian: bool,
+    out: &mut Vec<usize>,
+) -> Result<(), FileProblem> {
+    decode_into(data, label_bytes, 0, out, |c| decode_label(c, big_endian))
+}
+
+/// A block of binary point labels appended to `out` (a streamed read).
+pub(crate) fn decode_point_labels_into(
+    data: &[u8],
+    label_bytes: usize,
+    big_endian: bool,
+    out: &mut Vec<u32>,
+) -> Result<(), FileProblem> {
+    decode_into(data, label_bytes, 0, out, |c| {
+        decode_point_label(c, big_endian)
     })
+}
+
+/// One binary point (three scalars).
+fn decode_point(p: &[u8], scalar_bytes: usize, big_endian: bool) -> [f64; 3] {
+    let c = |i: usize| decode_scalar(&p[i * scalar_bytes..(i + 1) * scalar_bytes], big_endian);
+    [c(0), c(1), c(2)]
+}
+
+/// A block of binary points appended to `out` (a streamed read).
+pub(crate) fn decode_points_into(
+    data: &[u8],
+    scalar_bytes: usize,
+    big_endian: bool,
+    out: &mut Vec<[f64; 3]>,
+) {
+    let _ = decode_into(data, 3 * scalar_bytes, [0.0; 3], out, |p| {
+        Ok(decode_point(p, scalar_bytes, big_endian))
+    });
 }
 
 fn decode_label(bytes: &[u8], big_endian: bool) -> Result<usize, FileProblem> {
@@ -513,6 +611,68 @@ pub(crate) fn text_of(bytes: &[u8]) -> Result<&str, FileProblem> {
 /// read. Errors (rather than guessing) when the count does not match the entries; a list cut off
 /// before its `)` is `Incomplete` (still being written), anything else `Damaged`.
 pub fn parse_label_list(text: &str) -> Result<Vec<usize>, FileProblem> {
+    match parse_label_list_fast(text) {
+        Some(values) => Ok(values),
+        None => parse_label_list_reference(text),
+    }
+}
+
+/// `parse_label_list` for the layout OpenFOAM writes (header, banner comments, `N`, `(`, entries,
+/// `)`), without copying the text and with the entries parsed on the worker threads. Only the
+/// part before the `(` — header and banner, where the comments are — is comment-stripped. `None`
+/// whenever anything is unusual (no header, a comment or bad token inside the list, a count that
+/// does not match, an unclosed list), so every error message comes from the reference reader.
+fn parse_label_list_fast(text: &str) -> Option<Vec<usize>> {
+    let (count, open) = label_list_open(text)?;
+    let rest = &text[open + 1..];
+    let inner = &rest[..rest.find(')')?];
+    let values = crate::list_parse::par_map_tokens(inner, |token| token.parse::<usize>().ok())?;
+    (values.len() == count).then_some(values)
+}
+
+/// `text` without its `/* */` and `//` comments (a `/*` that never closes drops the rest).
+fn clean_comments(text: &str) -> String {
+    let mut without_block = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("/*") {
+        without_block.push_str(&rest[..i]);
+        match rest[i..].find("*/") {
+            Some(j) => rest = &rest[i + j + 2..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    without_block.push_str(rest);
+    without_block
+        .lines()
+        .map(|l| l.find("//").map(|i| &l[..i]).unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `(declared count, offset of the list's '(')` for `parse_label_list_fast`: the header, banner
+/// comments, count and `(` in the layout OpenFOAM writes. Needs only the text up to the `(`, so
+/// a streamed reader can call it on the head of the file.
+pub(crate) fn label_list_open(text: &str) -> Option<(usize, usize)> {
+    let header = text.find("FoamFile")?;
+    let close = header + text[header..].find('}')?;
+    let open = close + text[close..].find('(')?;
+    // The reference reader strips comments from the whole text first; here only the head.
+    let head = clean_comments(&text[..=open]);
+    let after_header = &head[head.find("FoamFile")?..];
+    let body = after_header[after_header.find('}')? + 1..].trim_start();
+    let count_end = body.find(|c: char| !c.is_ascii_digit())?;
+    let count: usize = body[..count_end].parse().ok()?;
+    if body[count_end..].trim_start() != "(" {
+        return None;
+    }
+    Some((count, open))
+}
+
+/// The reference reader for `parse_label_list`: the whole text is comment-stripped first.
+fn parse_label_list_reference(text: &str) -> Result<Vec<usize>, FileProblem> {
     let damaged = |detail: String| FileProblem::new(FileErrorKind::Damaged, detail);
     let without_block_comments = {
         let mut out = String::new();
@@ -569,7 +729,8 @@ pub fn parse_label_list(text: &str) -> Result<Vec<usize>, FileProblem> {
         .collect::<Result<_, _>>()?;
     if values.len() != count {
         return Err(damaged(format!(
-            "the list declares {count} entries but holds {}",
+            "the list declares {} but holds {}",
+            count_of(count, "entry", "entries"),
             values.len()
         )));
     }
@@ -598,20 +759,47 @@ pub fn read_points(path: &Path) -> Result<Vec<[f64; 3]>, FileError> {
     read_points_inner(path).map_err(|p| p.for_file(path))
 }
 
-/// `faces`: each face's point indices. Binary files hold a `faceCompactList`.
+/// `faces`: each face's point indices, one `Vec` per face. Binary files hold a
+/// `faceCompactList`. Prefer `read_face_list`, which stores the faces flat.
 pub fn read_faces(path: &Path) -> Result<Vec<Vec<usize>>, FileError> {
+    read_face_list(path).map(|faces| faces.to_nested())
+}
+
+/// `faces`: each face's point indices, stored flat (`poly_mesh::FaceList`). Binary files hold a
+/// `faceCompactList`. A point index above `u32::MAX` is refused (`Unsupported`).
+pub fn read_face_list(path: &Path) -> Result<crate::poly_mesh::FaceList, FileError> {
     read_faces_inner(path).map_err(|p| p.for_file(path))
 }
 
-/// A mesh file's bytes and header, with the file named in any error.
-fn open(path: &Path) -> Result<(Vec<u8>, Header), FileProblem> {
-    let bytes = read_bytes(path).map_err(|e| FileProblem::new(e.kind, e.detail))?;
+/// A mesh file read whole: its bytes and header.
+fn open_whole(source: &crate::foam_stream::FoamSource) -> Result<(Vec<u8>, Header), FileProblem> {
+    let bytes = source.read_all()?;
     let header = parse_header(&bytes)?;
     Ok((bytes, header))
 }
 
+/// Opens a mesh file, streaming it with `stream` when it is large; `Err(source)` when it is to
+/// be read whole (small, or a layout the streamed reader leaves to the whole-file reader).
+fn open_streamed<T>(
+    path: &Path,
+    stream: impl FnOnce(&crate::foam_stream::FoamSource) -> Result<Option<T>, FileProblem>,
+) -> Result<Result<T, crate::foam_stream::FoamSource>, FileProblem> {
+    let source = crate::foam_stream::FoamSource::open(path)
+        .map_err(|e| FileProblem::new(e.kind, e.detail))?;
+    if source.is_large() {
+        if let Some(value) = stream(&source)? {
+            return Ok(Ok(value));
+        }
+    }
+    Ok(Err(source))
+}
+
 fn read_labels_inner(path: &Path) -> Result<Vec<usize>, FileProblem> {
-    let (bytes, header) = open(path)?;
+    let source = match open_streamed(path, crate::foam_stream::labels)? {
+        Ok(labels) => return Ok(labels),
+        Err(source) => source,
+    };
+    let (bytes, header) = open_whole(&source)?;
     match header.format {
         Format::Ascii => parse_label_list(text_of(&bytes)?),
         Format::Binary {
@@ -623,17 +811,72 @@ fn read_labels_inner(path: &Path) -> Result<Vec<usize>, FileProblem> {
                 bytes: &bytes,
                 pos: header.end,
             };
-            cursor
-                .list(label_bytes)?
-                .chunks_exact(label_bytes)
-                .map(|c| decode_label(c, big_endian))
-                .collect()
+            decode_labels(cursor.list(label_bytes)?, label_bytes, big_endian)
         }
     }
 }
 
+/// A binary label list's entries, decoded on the worker threads for a large list. A bad entry
+/// is reported by file order (the first one), whichever worker finds it.
+fn decode_labels(
+    data: &[u8],
+    label_bytes: usize,
+    big_endian: bool,
+) -> Result<Vec<usize>, FileProblem> {
+    let mut out = Vec::new();
+    decode_labels_into(data, label_bytes, big_endian, &mut out)?;
+    Ok(out)
+}
+
+/// A `faceCompactList`'s two lists as a face list: the offsets must start at 0, end at the
+/// label count and never decrease.
+pub(crate) fn compact_faces(
+    offsets: Vec<usize>,
+    labels: Vec<u32>,
+) -> Result<crate::poly_mesh::FaceList, FileProblem> {
+    if offsets.first() != Some(&0) || offsets.last() != Some(&labels.len()) {
+        return Err(FileProblem::new(
+            FileErrorKind::Damaged,
+            "its face offsets do not match its point list",
+        ));
+    }
+    crate::poly_mesh::FaceList::from_parts(offsets, labels).ok_or_else(|| {
+        FileProblem::new(FileErrorKind::Damaged, "its face offsets are out of order")
+    })
+}
+
+/// One binary point label as a `u32`: negative is `Damaged`, as in `decode_label`; above
+/// `u32::MAX` (only possible with 64-bit labels) is a layout StokesFOAM does not read.
+fn decode_point_label(bytes: &[u8], big_endian: bool) -> Result<u32, FileProblem> {
+    let value = decode_label(bytes, big_endian)?;
+    u32::try_from(value).map_err(|_| {
+        FileProblem::new(
+            FileErrorKind::Unsupported,
+            format!(
+                "it holds the point index {value}, above the 4294967295 points StokesFOAM reads"
+            ),
+        )
+    })
+}
+
+/// A binary list of point labels, decoded on the worker threads for a large list; the first bad
+/// entry in file order is the one reported.
+fn decode_point_labels(
+    data: &[u8],
+    label_bytes: usize,
+    big_endian: bool,
+) -> Result<Vec<u32>, FileProblem> {
+    let mut out = Vec::new();
+    decode_point_labels_into(data, label_bytes, big_endian, &mut out)?;
+    Ok(out)
+}
+
 fn read_points_inner(path: &Path) -> Result<Vec<[f64; 3]>, FileProblem> {
-    let (bytes, header) = open(path)?;
+    let source = match open_streamed(path, crate::foam_stream::points)? {
+        Ok(points) => return Ok(points),
+        Err(source) => source,
+    };
+    let (bytes, header) = open_whole(&source)?;
     match header.format {
         Format::Ascii => crate::poly_mesh::parse_points(text_of(&bytes)?).map_err(|_| {
             FileProblem::new(
@@ -651,21 +894,19 @@ fn read_points_inner(path: &Path) -> Result<Vec<[f64; 3]>, FileProblem> {
                 pos: header.end,
             };
             let data = cursor.list(3 * scalar_bytes)?;
-            Ok(data
-                .chunks_exact(3 * scalar_bytes)
-                .map(|p| {
-                    let c = |i: usize| {
-                        decode_scalar(&p[i * scalar_bytes..(i + 1) * scalar_bytes], big_endian)
-                    };
-                    [c(0), c(1), c(2)]
-                })
-                .collect())
+            let mut points = Vec::new();
+            decode_points_into(data, scalar_bytes, big_endian, &mut points);
+            Ok(points)
         }
     }
 }
 
-fn read_faces_inner(path: &Path) -> Result<Vec<Vec<usize>>, FileProblem> {
-    let (bytes, header) = open(path)?;
+fn read_faces_inner(path: &Path) -> Result<crate::poly_mesh::FaceList, FileProblem> {
+    let source = match open_streamed(path, crate::foam_stream::faces)? {
+        Ok(faces) => return Ok(faces),
+        Err(source) => source,
+    };
+    let (bytes, header) = open_whole(&source)?;
     match header.format {
         Format::Ascii => crate::poly_mesh::parse_faces(text_of(&bytes)?).map_err(|_| {
             FileProblem::new(
@@ -692,33 +933,9 @@ fn read_faces_inner(path: &Path) -> Result<Vec<Vec<usize>>, FileProblem> {
                 bytes: &bytes,
                 pos: header.end,
             };
-            let to_labels = |data: &[u8]| -> Result<Vec<usize>, FileProblem> {
-                data.chunks_exact(label_bytes)
-                    .map(|c| decode_label(c, big_endian))
-                    .collect()
-            };
-            let offsets = to_labels(cursor.list(label_bytes)?)?;
-            let labels = to_labels(cursor.list(label_bytes)?)?;
-            if offsets.first() != Some(&0) || offsets.last() != Some(&labels.len()) {
-                return Err(FileProblem::new(
-                    FileErrorKind::Damaged,
-                    "its face offsets do not match its point list",
-                ));
-            }
-            offsets
-                .windows(2)
-                .map(|w| {
-                    labels
-                        .get(w[0]..w[1])
-                        .map(<[usize]>::to_vec)
-                        .ok_or_else(|| {
-                            FileProblem::new(
-                                FileErrorKind::Damaged,
-                                "its face offsets are out of order",
-                            )
-                        })
-                })
-                .collect()
+            let offsets = decode_labels(cursor.list(label_bytes)?, label_bytes, big_endian)?;
+            let labels = decode_point_labels(cursor.list(label_bytes)?, label_bytes, big_endian)?;
+            compact_faces(offsets, labels)
         }
     }
 }
@@ -836,6 +1053,9 @@ mod tests {
             read_faces(&file("faces", &bytes)).unwrap(),
             vec![vec![0, 1, 2], vec![3, 4, 5, 6]]
         );
+        let faces = read_face_list(&file("faces", &bytes)).unwrap();
+        assert_eq!(faces.offsets(), [0, 3, 7]);
+        assert_eq!(faces.row(1), [3, 4, 5, 6]);
     }
 
     /// Issue #112: a text file under a binary case (a set, as real v2406 and OpenFOAM 11 write it)
@@ -923,6 +1143,46 @@ mod tests {
             "constant/polyMesh/points"
         );
         assert_eq!(case_relative(Path::new(r"C:\system\wing\0.5\p")), "0.5/p");
+    }
+
+    /// #176: with no case on disk, a numeric parent folder is a time directory only when the
+    /// file looks like an OpenFOAM field. A year-named folder holding `notes.txt` is not.
+    #[test]
+    fn test_issue_176_numeric_folder_is_not_a_time_directory_for_ordinary_files() {
+        assert_eq!(
+            case_relative(Path::new("/nowhere/2024/notes.txt")),
+            "notes.txt"
+        );
+        assert_eq!(case_relative(Path::new("/nowhere/2024/run.log")), "run.log");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/2024/report.pdf")),
+            "report.pdf"
+        );
+        // Names that parse as numbers but are not time names.
+        assert_eq!(case_relative(Path::new("/nowhere/inf/p")), "p");
+        assert_eq!(case_relative(Path::new("/nowhere/NaN/p")), "p");
+        assert_eq!(case_relative(Path::new("/nowhere/+5/p")), "p");
+        // Real time directories still work.
+        assert_eq!(case_relative(Path::new("/nowhere/case/1000/p")), "1000/p");
+        assert_eq!(case_relative(Path::new("/nowhere/case/0.5/U")), "0.5/U");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/case/0.orig/p")),
+            "0.orig/p"
+        );
+        assert_eq!(case_relative(Path::new("/nowhere/case/1e-05/p")), "1e-05/p");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/case/processor1/100/phi.gz")),
+            "processor1/100/phi.gz"
+        );
+    }
+
+    /// #176: counts in messages use the singular for exactly one.
+    #[test]
+    fn test_issue_176_counts_use_singular_and_plural() {
+        assert_eq!(count_of(0, "cell", "cells"), "0 cells");
+        assert_eq!(count_of(1, "cell", "cells"), "1 cell");
+        assert_eq!(count_of(2, "entry", "entries"), "2 entries");
+        assert_eq!(count_of(1, "entry", "entries"), "1 entry");
     }
 
     /// Issue #151 review: every path inside the case keeps its case-relative path — multi-region
@@ -1105,5 +1365,33 @@ mod tests {
             err.detail.contains("faceCompactList") && err.to_string().contains("writeFormat ascii"),
             "{err}"
         );
+    }
+
+    /// The fast label-list reader and the reference reader agree, including on a list large
+    /// enough to be parsed in parallel, comments, bad tokens and miscounted lists.
+    #[test]
+    fn test_fast_label_list_reader_agrees_with_the_reference_reader() {
+        let header = "/*--- banner ---*/\nFoamFile\n{\n    version 2.0;\n    format ascii;\n    class labelList;\n    object owner;\n}\n// ***\n\n";
+        let big: String = (0..100_000)
+            .map(|i| format!("{}\n", i * 3 % 1000))
+            .collect();
+        let cases = [
+            format!("{header}100000\n(\n{big})\n"),
+            format!("{header}3(1 2 3)\n"),
+            format!("{header}3\n(\n1\n2 // two\n3\n)\n"),
+            format!("{header}3\n(\n1\n2\n)\n"),
+            format!("{header}3\n(\n1\nx\n3\n)\n"),
+            format!("{header}3\n(\n1\n2\n3\n"),
+            format!("{header}0\n(\n)\n"),
+            "3\n(\n1\n2\n3\n)\n".to_string(),
+        ];
+        for text in &cases {
+            assert_eq!(
+                parse_label_list(text),
+                parse_label_list_reference(text),
+                "first 60 chars: {:?}",
+                &text[..60.min(text.len())]
+            );
+        }
     }
 }

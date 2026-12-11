@@ -1,0 +1,97 @@
+# Numerical-trust terms (History & Trust, S-06). Formulas are crates/numerical-trust's (gci.rs,
+# verdict.rs, study.rs): Celik et al., J. Fluids Eng. 130(7) 078001 (2008).
+# Schema: crates/app/src/help/catalog.rs.
+
+[[topic]]
+id = "trust.gci"
+title = "Grid Convergence Index (GCI)"
+summary = "An error band on the fine-mesh result from three systematically refined meshes: the fine-mesh value is within ±GCI of the mesh-independent value, with about 95 % confidence."
+unit = "% of the fine-mesh value"
+typical = "Below 1–2 % for a design number; below 5 % for a comparison."
+effect = "Compared with the tolerance you state, it gives the study's Pass or Fail."
+risk = "Valid only in the asymptotic range; with oscillatory convergence or a converged-iteration error larger than the mesh error, it understates the uncertainty."
+theory = '''
+h_i = N_i^(−1/d)              r21 = h2/h1,  r32 = h3/h2
+ε21 = φ2 − φ1,  ε32 = φ3 − φ2
+e_a21 = |(φ1 − φ2) / φ1|
+GCI_fine21 = F_s e_a21 / (r21^p − 1),   F_s = 1.25 (three meshes)
+'''
+related = ["trust.refinement_ratio", "trust.observed_order", "trust.extrapolated_value", "trust.asymptotic_range", "trust.tolerance"]
+guide = "25-s06-history-trust#s06-history-trust-method"
+
+[[topic]]
+id = "trust.refinement_ratio"
+title = "Refinement ratio"
+summary = "The ratio of representative cell sizes between consecutive meshes of the study, applied to the background block's cell counts."
+unit = "dimensionless (> 1)"
+typical = "√2 (default; about 2.8× the cells per step in 3D) or 2 (8× the cells)."
+effect = "Larger ratios separate the three solutions more clearly but make the fine mesh expensive."
+risk = "Below about 1.3 the differences between meshes drown in iteration noise (Celik et al. recommend r > 1.3)."
+values = [["Default", "√2 = 1.41"], ["Cheap coarse meshes", "2"]]
+theory = '''
+r = h_coarse / h_fine,   h = N^(−1/d)
+cells per step: r^d   (d = 2 or 3)
+'''
+guide = "25-s06-history-trust#s06-history-trust-method"
+
+[[topic]]
+id = "trust.observed_order"
+title = "Observed (apparent) order p"
+summary = "The rate the result converges with mesh size, solved from the three solutions. A second-order scheme in the asymptotic range gives p near 2."
+unit = "dimensionless"
+typical = "1–2 for the schemes written here; first-order upwind tends to 1."
+effect = "Enters the GCI and the extrapolated value."
+risk = "p far above the scheme's order, or negative, means the meshes are not in the asymptotic range; the GCI is then unreliable."
+theory = '''
+p = | ln|ε32/ε21| + q(p) | / ln r21
+q(p) = ln( (r21^p − s) / (r32^p − s) ),   s = sign(ε32/ε21)
+(fixed-point iteration)
+'''
+guide = "25-s06-history-trust#s06-history-trust-method"
+
+[[topic]]
+id = "trust.extrapolated_value"
+title = "Extrapolated value (Richardson)"
+summary = "The estimate of the mesh-independent value from the two finest meshes and the observed order."
+unit = "the quantity's unit"
+typical = "Close to the fine-mesh value when the mesh error is small."
+effect = "The reference the extrapolated relative error e_ext21 is measured against."
+risk = "Meaningful only in the asymptotic range."
+theory = '''
+φ_ext21 = (r21^p φ1 − φ2) / (r21^p − 1)
+e_ext21 = |(φ_ext21 − φ1) / φ_ext21|
+'''
+guide = "25-s06-history-trust#s06-history-trust-method"
+
+[[topic]]
+id = "trust.asymptotic_range"
+title = "Asymptotic range check"
+summary = "Whether the three meshes are fine enough for the error to follow a single power law: GCI_32 / (r21^p · GCI_21) is within ±10 % of 1."
+unit = "dimensionless ratio"
+typical = "0.9–1.1 passes (band ±0.10)."
+effect = "A pass means the GCI can be trusted as an error estimate."
+risk = "A fail means refine further or treat the GCI as indicative only."
+theory = '''
+ratio = GCI_32 / (r21^p · GCI_21)  ≈ 1
+'''
+guide = "25-s06-history-trust#s06-history-trust-method"
+
+[[topic]]
+id = "trust.tolerance"
+title = "GCI tolerance"
+summary = "The largest GCI you accept for this quantity; the study passes when GCI is at or below it."
+unit = "% (greater than 0, at most 100)"
+typical = "1–2 % for numbers that go into a report; 5 % for trends."
+effect = "Sets the study's Pass/Fail verdict and what the credibility record states."
+risk = "A tolerance chosen after seeing the result is not a test."
+guide = "25-s06-history-trust#s06-history-trust-method"
+
+[[topic]]
+id = "trust.credibility_record"
+title = "Credibility record"
+summary = "A short record of what was verified for this case: the convergence study, its verdict, and what was not done."
+unit = "—"
+typical = "Exported with the result it supports."
+effect = "Lets a reader see the evidence behind a number."
+risk = "Items marked Not Done are not evidence."
+guide = "25-s06-history-trust#s06-history-trust-credibility-record"

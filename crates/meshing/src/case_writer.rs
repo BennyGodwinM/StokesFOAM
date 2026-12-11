@@ -488,25 +488,29 @@ pub fn patch_outside_domain(
 ) -> Option<String> {
     let (dmin, dmax) = domain_bounds(mesh, domain);
     let (owner, used) = face_owners(mesh, patches);
-    for name in used {
-        let mut inside = true;
-        for (face, o) in owner.iter().enumerate() {
-            let Some(pi) = o else { continue };
-            if patches.patches[*pi].name != name {
-                continue;
-            }
-            for &vi in &mesh.triangles[face] {
-                let v = mesh.vertices[vi as usize].map(f64::from);
-                if (0..3).any(|a| v[a] <= dmin[a] || v[a] >= dmax[a]) {
-                    inside = false;
-                }
-            }
+    // One pass over the faces (not one per patch name): a patch is outside when any vertex of
+    // any face it owns lies on or beyond the domain boundary.
+    let mut outside = vec![false; patches.patches.len()];
+    for (face, o) in owner.iter().enumerate() {
+        let Some(pi) = o else { continue };
+        if outside[*pi] {
+            continue;
         }
-        if !inside {
-            return Some(name.to_string());
-        }
+        outside[*pi] = mesh.triangles[face].iter().any(|&vi| {
+            let v = mesh.vertices[vi as usize].map(f64::from);
+            (0..3).any(|a| v[a] <= dmin[a] || v[a] >= dmax[a])
+        });
     }
-    None
+    // A name can belong to several patches; it is outside if any of them is.
+    used.into_iter()
+        .find(|name| {
+            patches
+                .patches
+                .iter()
+                .zip(&outside)
+                .any(|(patch, &out)| out && patch.name == *name)
+        })
+        .map(str::to_string)
 }
 
 /// TOR-02-nR3Jm1M: the message shown when the domain does not enclose `patch`.
@@ -535,9 +539,14 @@ pub(crate) fn face_owners<'a>(
             }
         }
     }
+    // One pass for "which patches still own a face" (not a scan of every face per patch).
+    let mut owns_a_face = vec![false; patches.patches.len()];
+    for pi in owner.iter().flatten() {
+        owns_a_face[*pi] = true;
+    }
     let mut used: Vec<&str> = Vec::new();
-    for (pi, patch) in patches.patches.iter().enumerate() {
-        if owner.contains(&Some(pi)) && !used.contains(&patch.name.as_str()) {
+    for (patch, &owns) in patches.patches.iter().zip(&owns_a_face) {
+        if owns && !used.contains(&patch.name.as_str()) {
             used.push(&patch.name);
         }
     }
@@ -553,29 +562,73 @@ fn write_patch_stl(
     unit: LengthUnit,
     path: &Path,
 ) -> std::io::Result<()> {
+    use parallel::prelude::*;
     use std::io::Write;
+    /// Faces formatted per worker task.
+    const CHUNK_FACES: usize = 4096;
+
     let (owner, _) = face_owners(mesh, patches);
+    // Group the faces into solids by name, in order of first appearance. Each distinct owning
+    // patch is matched to its solid once (several patches may share a name), not once per face.
     let mut solids: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut solid_of_patch: Vec<Option<usize>> = vec![None; patches.patches.len()];
+    let mut solid_of_unnamed: Option<usize> = None;
     for (face, owner) in owner.iter().enumerate() {
-        let name = match owner {
-            Some(pi) => patches.patches[*pi].name.clone(),
-            None => UNNAMED_REGION.to_string(),
+        let slot = match owner {
+            Some(pi) => &mut solid_of_patch[*pi],
+            None => &mut solid_of_unnamed,
         };
-        match solids.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, faces)) => faces.push(face),
-            None => solids.push((name, vec![face])),
-        }
+        let index = match *slot {
+            Some(index) => index,
+            None => {
+                let name = match owner {
+                    Some(pi) => patches.patches[*pi].name.as_str(),
+                    None => UNNAMED_REGION,
+                };
+                let index = solids
+                    .iter()
+                    .position(|(n, _)| n == name)
+                    .unwrap_or_else(|| {
+                        solids.push((name.to_string(), Vec::new()));
+                        solids.len() - 1
+                    });
+                *slot = Some(index);
+                index
+            }
+        };
+        solids[index].1.push(face);
     }
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+
+    let format_faces = |faces: &[usize]| -> Vec<u8> {
+        let mut text = Vec::with_capacity(faces.len() * 260);
+        for &face in faces {
+            let [a, b, c] = mesh.triangles[face]
+                .map(|i| mesh.vertices[i as usize].map(|c| unit.to_written_metres(c as f64)));
+            // Writing into a `Vec` cannot fail.
+            let _ = write!(
+                text,
+                "facet normal 0 0 0\n  outer loop\n    vertex {} {} {}\n    vertex {} {} {}\n    vertex {} {} {}\n  endloop\nendfacet\n",
+                a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+            );
+        }
+        text
+    };
+
+    // The text is formatted by the workers a wave of chunks at a time and written in order, so
+    // the file is byte for byte what a single-threaded write gives, and memory stays bounded.
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
     for (name, faces) in &solids {
         writeln!(out, "solid {name}")?;
-        for &face in faces {
-            writeln!(out, "facet normal 0 0 0\n  outer loop")?;
-            for i in mesh.triangles[face] {
-                let [x, y, z] = mesh.vertices[i as usize].map(|c| unit.to_written_metres(c as f64));
-                writeln!(out, "    vertex {x} {y} {z}")?;
+        if parallel::worth_parallel_over(faces.len(), 2 * CHUNK_FACES) {
+            for wave in faces.chunks(CHUNK_FACES * parallel::thread_count() * 2) {
+                let texts: Vec<Vec<u8>> =
+                    parallel::install(|| wave.par_chunks(CHUNK_FACES).map(&format_faces).collect());
+                for text in texts {
+                    out.write_all(&text)?;
+                }
             }
-            writeln!(out, "  endloop\nendfacet")?;
+        } else {
+            out.write_all(&format_faces(faces))?;
         }
         writeln!(out, "endsolid {name}")?;
     }
@@ -2200,6 +2253,102 @@ mod tests {
             "Cannot mesh: patch 'wing' lies on or outside the domain boundary, so the mesh would \
              not contain it. Set the upstream and downstream distances above 0 on the Geometry \
              Workspace (S-01) so the domain encloses 'wing'."
+        );
+    }
+
+    /// The straightforward writer the optimised one replaced: per-face lookup of the solid by
+    /// name, one `writeln!` per line.
+    fn reference_patch_stl(mesh: &TriangleMesh, patches: &PatchSet, unit: LengthUnit) -> String {
+        use std::fmt::Write;
+        let (owner, _) = face_owners(mesh, patches);
+        let mut solids: Vec<(String, Vec<usize>)> = Vec::new();
+        for (face, owner) in owner.iter().enumerate() {
+            let name = match owner {
+                Some(pi) => patches.patches[*pi].name.clone(),
+                None => UNNAMED_REGION.to_string(),
+            };
+            match solids.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, faces)) => faces.push(face),
+                None => solids.push((name, vec![face])),
+            }
+        }
+        let mut out = String::new();
+        for (name, faces) in &solids {
+            writeln!(out, "solid {name}").unwrap();
+            for &face in faces {
+                writeln!(out, "facet normal 0 0 0\n  outer loop").unwrap();
+                for i in mesh.triangles[face] {
+                    let [x, y, z] =
+                        mesh.vertices[i as usize].map(|c| unit.to_written_metres(c as f64));
+                    writeln!(out, "    vertex {x} {y} {z}").unwrap();
+                }
+                writeln!(out, "  endloop\nendfacet").unwrap();
+            }
+            writeln!(out, "endsolid {name}").unwrap();
+        }
+        out
+    }
+
+    /// The solid-per-patch STL is byte-identical to the reference text, with patches sharing a
+    /// name, an unnamed remainder, and enough faces to take the parallel path.
+    #[test]
+    fn test_patch_stl_text_is_identical_to_the_reference_writer() {
+        let mesh = geometry::fixtures::uv_sphere(110, 180);
+        let n = mesh.triangles.len() as u32;
+        assert!(n > 8192);
+        let patches = PatchSet {
+            patches: vec![
+                geometry::patch::Patch {
+                    name: "wing".into(),
+                    face_indices: (0..n / 3).collect(),
+                },
+                geometry::patch::Patch {
+                    name: "tail".into(),
+                    face_indices: (n / 3..n / 2).collect(),
+                },
+                geometry::patch::Patch {
+                    name: "wing".into(),
+                    face_indices: (n - 100..n).collect(),
+                },
+            ],
+        };
+        for unit in [LengthUnit::Metre, LengthUnit::Millimetre, LengthUnit::Inch] {
+            let path = std::env::temp_dir().join(format!(
+                "stokesfoam-patch-stl-{}-{unit:?}.stl",
+                std::process::id()
+            ));
+            write_patch_stl(&mesh, &patches, unit, &path).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                written == reference_patch_stl(&mesh, &patches, unit),
+                "{unit:?}: text differs"
+            );
+        }
+    }
+
+    /// `patch_outside_domain` names the first used patch (in patch order) with a vertex on or
+    /// beyond the domain boundary, exactly as the per-patch scan did.
+    #[test]
+    fn test_patch_outside_domain_names_the_first_offending_patch() {
+        let (mesh, patches, domain) = wing_box();
+        let flush = DomainBox {
+            upstream_chords: 0.0,
+            downstream_chords: 20.0,
+        };
+        let mut two = patches.clone();
+        let wing = two.patches[0].clone();
+        two.patches.insert(
+            0,
+            geometry::patch::Patch {
+                name: "other".into(),
+                face_indices: Vec::new(),
+            },
+        );
+        assert_eq!(patch_outside_domain(&mesh, &two, &domain), None);
+        assert_eq!(
+            patch_outside_domain(&mesh, &two, &flush).as_deref(),
+            Some(wing.name.as_str())
         );
     }
 }

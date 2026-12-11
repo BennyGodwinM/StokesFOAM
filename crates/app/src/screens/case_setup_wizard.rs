@@ -200,17 +200,86 @@ fn text_field(
     error: Option<&str>,
     focus: bool,
 ) -> bool {
-    let label = ui.label(label);
+    let label = match help_topic(id) {
+        Some(topic) => crate::help::label_with_info(ui, label, topic),
+        None => ui.label(label),
+    };
     let response = ui
-        .add(egui::TextEdit::singleline(text).id(id))
+        .add(
+            egui::TextEdit::singleline(text)
+                .id(id)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(FIELD_WIDTH),
+        )
         .labelled_by(label.id);
     if focus {
         response.request_focus();
     }
     if let Some(error) = error {
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        ui.add(
+            egui::Label::new(egui::RichText::new(error).color(ui.visuals().error_fg_color)).wrap(),
+        );
     }
     response.lost_focus()
+}
+
+/// The width of a wizard text field and of the wizard's selectors.
+const FIELD_WIDTH: f32 = 320.0;
+
+/// The widest the wizard's column grows: a form reads down one column, not across the window.
+const FORM_MAX_WIDTH: f32 = 760.0;
+
+/// A caption under a field (a declared default, a derived value): small, in the muted colour.
+fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
+    let mid = crate::theme::color32(crate::theme::tokens_for(ui.visuals()).mid);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .size(crate::theme::type_scale::CAPTION)
+                .color(mid),
+        )
+        .wrap(),
+    );
+}
+
+/// A group of the form: a small mono label tag, then its contents, with room after it.
+fn group<R>(ui: &mut egui::Ui, tag: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    crate::widgets::kit::field_tag(ui, tag);
+    ui.add_space(crate::theme::space::XXS);
+    let out = body(ui);
+    ui.add_space(crate::theme::space::L);
+    out
+}
+
+/// The help topic for a wizard field, by its egui id.
+fn help_topic(id: egui::Id) -> Option<&'static str> {
+    use crate::hid;
+    [
+        (FieldId::InletVelocity, hid!("case.inlet_velocity")),
+        (
+            FieldId::TurbulenceIntensity,
+            hid!("case.turbulence_intensity"),
+        ),
+        (FieldId::TurbulenceLengthScale, hid!("case.length_scale")),
+        (
+            FieldId::KinematicViscosity,
+            hid!("case.kinematic_viscosity"),
+        ),
+        (FieldId::ReferenceLength, hid!("case.reference_length")),
+        (FieldId::ReferenceArea, hid!("case.reference_area")),
+        (FieldId::MomentCentreX, hid!("case.moment_centre")),
+        (FieldId::MomentCentreY, hid!("case.moment_centre")),
+        (FieldId::MomentCentreZ, hid!("case.moment_centre")),
+        (FieldId::FreestreamDensity, hid!("case.freestream_density")),
+        (FieldId::DragDirection, hid!("case.drag_direction")),
+        (FieldId::LiftDirection, hid!("case.lift_direction")),
+        (FieldId::DivScheme, hid!("case.div_scheme")),
+        (FieldId::GradScheme, hid!("case.grad_scheme")),
+        (FieldId::LaplacianScheme, hid!("case.laplacian_scheme")),
+    ]
+    .into_iter()
+    .find(|(field, _)| field_id(*field) == id)
+    .map(|(_, topic)| topic)
 }
 
 impl CaseSetupWizard {
@@ -296,11 +365,22 @@ impl CaseSetupWizard {
 
     /// The Error state: what went wrong and what to do next, then Retry.
     fn render_error_state(&mut self, ui: &mut egui::Ui) {
-        ui.colored_label(ui.visuals().error_fg_color, "Could not set up the case.");
-        for message in &self.error_messages {
-            ui.colored_label(ui.visuals().error_fg_color, message);
-        }
-        if ui.button("Retry").clicked() {
+        ui.set_max_width(FORM_MAX_WIDTH);
+        let messages = &self.error_messages;
+        let retry = crate::widgets::kit::banner(
+            ui,
+            crate::theme::Status::Error,
+            "Could not set up the case.",
+            None,
+            |ui| {
+                for message in messages {
+                    ui.add(egui::Label::new(message.as_str()).wrap());
+                }
+                ui.add_space(crate::theme::space::XS);
+                crate::widgets::kit::secondary_button(ui, "Retry")
+            },
+        );
+        if retry.clicked() {
             self.error_messages.clear();
             self.state = if self.wizard.solver_family.is_some() {
                 ScreenState::Populated
@@ -313,10 +393,24 @@ impl CaseSetupWizard {
     /// TOR-03-gpGbgWg: the Empty state's text and family selector. Choosing a family in the
     /// selector is what starts the wizard — nothing is pre-chosen.
     pub fn render_empty_state(ui: &mut egui::Ui) -> Option<SolverFamily> {
-        ui.label("Choose a solver family to begin.");
+        ui.set_max_width(FORM_MAX_WIDTH);
+        ui.add_space(crate::theme::space::S);
+        crate::widgets::kit::field_tag(ui, "Start here");
+        ui.label(
+            crate::theme::font::semibold(ui.ctx(), "Choose a solver family to begin.")
+                .size(crate::theme::type_scale::SUBHEAD),
+        );
+        caption(
+            ui,
+            "The family decides which dictionaries Solve writes and which solver Run starts. \
+             Four steps follow: patch roles, boundary conditions, numerics and a review.",
+        );
+        ui.add_space(crate::theme::space::M);
         let mut chosen = None;
-        let label = ui.label("Solver family");
+        let label =
+            crate::help::label_with_info(ui, "Solver family", crate::hid!("case.solver_family"));
         egui::ComboBox::from_id_source("case_setup_solver_family")
+            .width(FIELD_WIDTH)
             .selected_text("Select a solver family")
             .show_ui(ui, |ui| {
                 let family = SolverFamily::SteadyIncompressibleRans;
@@ -482,16 +576,22 @@ impl CaseSetupWizard {
     }
 
     fn render_step_meta(&self, ui: &mut egui::Ui) {
-        ui.label(format!(
-            "Step {} of {} · {} · {}",
-            self.step_index + 1,
-            STEPS.len(),
-            self.current_step().label(),
-            self.wizard
-                .solver_family
-                .map(|f| f.label())
-                .unwrap_or_default()
-        ));
+        let names: Vec<&str> = STEPS.iter().map(|s| s.label()).collect();
+        crate::widgets::kit::stepper(ui, "case_setup_steps", &names, self.step_index);
+        ui.add_space(crate::theme::space::XS);
+        caption(
+            ui,
+            format!(
+                "Step {} of {} · {} · {}",
+                self.step_index + 1,
+                STEPS.len(),
+                self.current_step().label(),
+                self.wizard
+                    .solver_family
+                    .map(|f| f.label())
+                    .unwrap_or_default()
+            ),
+        );
     }
 
     /// The error to show next to `location`, if any: always for text the user typed, and for
@@ -536,107 +636,141 @@ impl CaseSetupWizard {
                 )
             })
             .collect();
-        egui::Grid::new("case_setup_patch_roles").show(ui, |ui| {
-            ui.label("Patch");
-            ui.label("Role");
-            ui.end_row();
-            for (index, (name, constraint)) in rows.iter().enumerate() {
-                let location = ErrorLocation::Patch(name.clone());
-                let name_label = ui.label(name);
-                if let Some(constraint) = constraint {
-                    ui.label(format!("{constraint} (set by the mesh)"));
-                } else {
-                    let assignment = &mut self.wizard.patch_roles[index];
-                    let mut selected = false;
-                    let response = egui::ComboBox::from_id_source(("patch_role", name))
-                        .selected_text(assignment.role.map(|r| r.label()).unwrap_or("—"))
-                        .show_ui(ui, |ui| {
-                            for role in PatchRole::ALL {
-                                selected |= crate::widgets::selectable::selectable_value(
-                                    ui,
-                                    &mut assignment.role,
-                                    Some(role),
-                                    role.label(),
-                                )
-                                .changed();
-                            }
-                        })
-                        .response
-                        .labelled_by(name_label.id);
-                    self.commit_requested |= selected;
-                    ids.push((name.clone(), response.id));
-                    if self.take_focus(&errors, &location) {
-                        response.request_focus();
-                    }
-                }
-                match self.visible_error(&errors, &location, false) {
-                    Some(message) => {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
-                    }
-                    None => {
-                        ui.label("");
-                    }
-                }
+        caption(
+            ui,
+            "Give every boundary patch of the mesh a role. Constraint patches take their type \
+             from the mesh.",
+        );
+        ui.add_space(crate::theme::space::S);
+        egui::Grid::new("case_setup_patch_roles")
+            .num_columns(3)
+            .spacing([crate::theme::space::L, crate::theme::space::S])
+            .min_col_width(160.0)
+            .show(ui, |ui| {
+                ui.label(crate::theme::font::semibold(ui.ctx(), "Patch"));
+                crate::help::label_with_info(ui, "Role", crate::hid!("case.patch_role"));
                 ui.end_row();
-            }
-        });
+                for (index, (name, constraint)) in rows.iter().enumerate() {
+                    let location = ErrorLocation::Patch(name.clone());
+                    let name_label = ui.label(crate::theme::font::mono(name.as_str()));
+                    if let Some(constraint) = constraint {
+                        ui.label(format!("{constraint} (set by the mesh)"));
+                    } else {
+                        let assignment = &mut self.wizard.patch_roles[index];
+                        let mut selected = false;
+                        let response = egui::ComboBox::from_id_source(("patch_role", name))
+                            .width(200.0)
+                            .selected_text(assignment.role.map(|r| r.label()).unwrap_or("—"))
+                            .show_ui(ui, |ui| {
+                                for role in PatchRole::ALL {
+                                    selected |= crate::widgets::selectable::selectable_value(
+                                        ui,
+                                        &mut assignment.role,
+                                        Some(role),
+                                        role.label(),
+                                    )
+                                    .changed();
+                                }
+                            })
+                            .response
+                            .labelled_by(name_label.id);
+                        self.commit_requested |= selected;
+                        ids.push((name.clone(), response.id));
+                        if self.take_focus(&errors, &location) {
+                            response.request_focus();
+                        }
+                    }
+                    match self.visible_error(&errors, &location, false) {
+                        Some(message) => {
+                            ui.colored_label(ui.visuals().error_fg_color, message);
+                        }
+                        None => {
+                            ui.label("");
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
         self.patch_role_ids = ids;
     }
 
     /// TOR-03-tJKl1WO: the inflow and fluid values, each required, with inline errors.
     fn render_boundary_conditions_step(&mut self, ui: &mut egui::Ui) {
         let errors = WizardStep::BoundaryConditions.errors(&self.wizard, self.length_unit);
-        let fields = [
-            (FieldId::InletVelocity, "Inlet velocity (m/s)"),
-            (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
-            (
-                FieldId::TurbulenceLengthScale,
-                "Turbulence length scale (m)",
-            ),
-            (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
-        ];
-        for (id, label) in fields {
-            let location = ErrorLocation::Field(id);
-            let focus = self.take_focus(&errors, &location);
-            let typed = !self.text_of(id).trim().is_empty();
-            let error = self
-                .visible_error(&errors, &location, typed)
-                .map(str::to_string);
-            self.commit_requested |= text_field(
+        group(ui, "Inflow", |ui| {
+            // Inflow-turbulence presets set the intensity field below; Undo reverts them.
+            let applied = crate::presets::picker(
                 ui,
-                label,
-                self.text_of_mut(id),
-                field_id(id),
-                error.as_deref(),
-                focus,
+                &mut crate::presets::apply::WizardTarget {
+                    wizard: &mut self.wizard,
+                    kind: crate::presets::PresetKind::Inlet,
+                },
+                crate::hid!("case.turbulence_intensity"),
             );
-            // TOR-03-IKDRVS2: a prefilled declared default says so while it is unchanged.
-            if let Some(hint) = self.default_hint(id) {
-                ui.weak(hint);
-            }
-        }
-
-        self.render_force_monitoring(ui, &errors);
-
-        let label = ui.label("Turbulence model");
-        let model = &mut self.wizard.schemes.turbulence_model;
-        let mut selected = false;
-        egui::ComboBox::from_id_source("case_setup_turbulence_model")
-            .selected_text(model.name())
-            .show_ui(ui, |ui| {
-                for candidate in TurbulenceModel::ALL {
-                    selected |= crate::widgets::selectable::selectable_value(
-                        ui,
-                        model,
-                        candidate,
-                        candidate.name(),
-                    )
-                    .changed();
+            self.commit_requested |= applied != crate::presets::PickerOutcome::None;
+            ui.add_space(crate::theme::space::S);
+            let fields = [
+                (FieldId::InletVelocity, "Inlet velocity (m/s)"),
+                (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
+                (
+                    FieldId::TurbulenceLengthScale,
+                    "Turbulence length scale (m)",
+                ),
+                (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
+            ];
+            for (id, label) in fields {
+                let location = ErrorLocation::Field(id);
+                let focus = self.take_focus(&errors, &location);
+                let typed = !self.text_of(id).trim().is_empty();
+                let error = self
+                    .visible_error(&errors, &location, typed)
+                    .map(str::to_string);
+                self.commit_requested |= text_field(
+                    ui,
+                    label,
+                    self.text_of_mut(id),
+                    field_id(id),
+                    error.as_deref(),
+                    focus,
+                );
+                // TOR-03-IKDRVS2: a prefilled declared default says so while it is unchanged.
+                if let Some(hint) = self.default_hint(id) {
+                    caption(ui, hint);
                 }
-            })
-            .response
-            .labelled_by(label.id);
-        self.commit_requested |= selected;
+                ui.add_space(crate::theme::space::XS);
+            }
+        });
+
+        group(ui, "Forces and moments", |ui| {
+            self.render_force_monitoring(ui, &errors);
+        });
+
+        group(ui, "Turbulence", |ui| {
+            let label = crate::help::label_with_info(
+                ui,
+                "Turbulence model",
+                crate::hid!("case.turbulence_model"),
+            );
+            let model = &mut self.wizard.schemes.turbulence_model;
+            let mut selected = false;
+            egui::ComboBox::from_id_source("case_setup_turbulence_model")
+                .width(FIELD_WIDTH)
+                .selected_text(model.name())
+                .show_ui(ui, |ui| {
+                    for candidate in TurbulenceModel::ALL {
+                        selected |= crate::widgets::selectable::selectable_value(
+                            ui,
+                            model,
+                            candidate,
+                            candidate.name(),
+                        )
+                        .changed();
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            self.commit_requested |= selected;
+        });
     }
 
     /// TOR-03-U7VCOFp / TOR-03-N4s1gMg / TOR-03-PgMEjaV: the "Monitor forces and moments"
@@ -645,10 +779,16 @@ impl CaseSetupWizard {
     /// lengths) and its error beneath it; then the pitch axis the drag and lift directions give
     /// (lift × drag), read-only.
     fn render_force_monitoring(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
-        if ui
-            .checkbox(&mut self.wizard.force_monitoring, FORCE_MONITORING_LABEL)
-            .changed()
-        {
+        let toggled = ui
+            .horizontal(|ui| {
+                let changed = ui
+                    .checkbox(&mut self.wizard.force_monitoring, FORCE_MONITORING_LABEL)
+                    .changed();
+                crate::help::field_help(ui, crate::hid!("case.force_monitoring"));
+                changed
+            })
+            .inner;
+        if toggled {
             self.commit_requested = true;
         }
         if let Some(error) = self
@@ -686,28 +826,40 @@ impl CaseSetupWizard {
                 "Lift direction (x, y, z)".to_string(),
             ),
         ];
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            for (id, label) in labels {
-                let location = ErrorLocation::Field(id);
-                let focus = self.take_focus(errors, &location);
-                let typed = !self.text_of(id).trim().is_empty();
-                let error = self
-                    .visible_error(errors, &location, typed)
-                    .map(str::to_string);
-                self.commit_requested |= text_field(
-                    ui,
-                    &label,
-                    self.text_of_mut(id),
-                    field_id(id),
-                    error.as_deref(),
-                    focus,
-                );
-            }
-            ui.weak(format!(
-                "Pitch axis (lift x drag): {}",
-                self.pitch_axis_text()
-            ));
-        });
+        let tk = crate::theme::tokens_for(ui.visuals());
+        egui::Frame::none()
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                crate::theme::color32(tk.hairline),
+            ))
+            .rounding(egui::Rounding::same(crate::theme::radius::LG))
+            .inner_margin(egui::Margin::same(crate::theme::space::M))
+            .show(ui, |ui| {
+                for (id, label) in labels {
+                    let location = ErrorLocation::Field(id);
+                    let focus = self.take_focus(errors, &location);
+                    let typed = !self.text_of(id).trim().is_empty();
+                    let error = self
+                        .visible_error(errors, &location, typed)
+                        .map(str::to_string);
+                    self.commit_requested |= text_field(
+                        ui,
+                        &label,
+                        self.text_of_mut(id),
+                        field_id(id),
+                        error.as_deref(),
+                        focus,
+                    );
+                    ui.add_space(crate::theme::space::XS);
+                }
+                ui.horizontal(|ui| {
+                    caption(
+                        ui,
+                        format!("Pitch axis (lift x drag): {}", self.pitch_axis_text()),
+                    );
+                    crate::help::field_help(ui, crate::hid!("case.pitch_axis"));
+                });
+            });
     }
 
     /// The pitch axis the current drag and lift directions give (lift × drag, unit length), or
@@ -739,6 +891,18 @@ impl CaseSetupWizard {
 
     fn render_numerics_step(&mut self, ui: &mut egui::Ui) {
         let errors = WizardStep::Numerics.errors(&self.wizard, self.length_unit);
+        crate::widgets::kit::field_tag(ui, "Discretisation schemes");
+        ui.add_space(crate::theme::space::XXS);
+        // Scheme presets fill the three fields below; Undo reverts them.
+        let applied = crate::presets::picker(
+            ui,
+            &mut crate::presets::apply::WizardTarget {
+                wizard: &mut self.wizard,
+                kind: crate::presets::PresetKind::Numerics,
+            },
+            crate::hid!("presets"),
+        );
+        self.commit_requested |= applied != crate::presets::PickerOutcome::None;
         for (id, label) in [
             (FieldId::DivScheme, "Divergence scheme"),
             (FieldId::GradScheme, "Gradient scheme"),
@@ -758,7 +922,21 @@ impl CaseSetupWizard {
                 focus,
             );
         }
-        if ui.button("Reset to defaults").clicked() {
+        ui.add_space(crate::theme::space::S);
+        let reset = ui
+            .horizontal(|ui| {
+                let reset = crate::widgets::kit::button(
+                    ui,
+                    crate::widgets::kit::ButtonKind::Tertiary,
+                    Some(crate::icons::Icon::Undo),
+                    "Reset to defaults",
+                    true,
+                );
+                crate::help::field_help(ui, crate::hid!("case.scheme_defaults"));
+                reset
+            })
+            .inner;
+        if reset.clicked() {
             self.wizard.schemes = SchemeDefaults::default();
             self.commit_requested = true;
         }
@@ -795,18 +973,44 @@ impl CaseSetupWizard {
         self.wizard.field_text_mut(id)
     }
 
-    /// TOR-03-sQ3UyPe: the review step's "Solve" button, disabled until every step's fields
-    /// validate — checked against all of them, not just the currently visible step.
+    /// TOR-03-sQ3UyPe: the review step's summary and, when a step is invalid, what to fix.
+    /// Returns whether every step's fields validate — checked against all of them, not just the
+    /// currently visible step — which is what enables "Solve".
     fn render_review_step(&mut self, ui: &mut egui::Ui) -> bool {
-        for assignment in &self.wizard.patch_roles {
-            let role = match (assignment.constraint_type(), assignment.role) {
-                (Some(constraint), _) => constraint.to_string(),
-                (None, Some(role)) => role.label().to_string(),
-                (None, None) => "not assigned".to_string(),
-            };
-            ui.label(format!("{} — {role}", assignment.patch_name));
-        }
-        for (id, label, unit) in [
+        let tk = crate::theme::tokens_for(ui.visuals());
+        let card = |ui: &mut egui::Ui, tag: &str, lines: Vec<String>| {
+            egui::Frame::none()
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    crate::theme::color32(tk.hairline),
+                ))
+                .rounding(egui::Rounding::same(crate::theme::radius::LG))
+                .inner_margin(egui::Margin::same(crate::theme::space::M))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    crate::widgets::kit::field_tag(ui, tag);
+                    ui.add_space(crate::theme::space::XXS);
+                    for line in lines {
+                        ui.label(line);
+                    }
+                });
+            ui.add_space(crate::theme::space::S);
+        };
+        let patches: Vec<String> = self
+            .wizard
+            .patch_roles
+            .iter()
+            .map(|assignment| {
+                let role = match (assignment.constraint_type(), assignment.role) {
+                    (Some(constraint), _) => constraint.to_string(),
+                    (None, Some(role)) => role.label().to_string(),
+                    (None, None) => "not assigned".to_string(),
+                };
+                format!("{} — {role}", assignment.patch_name)
+            })
+            .collect();
+        card(ui, "Patch roles", patches);
+        let mut flow: Vec<String> = [
             (FieldId::InletVelocity, "Inlet velocity", "m/s"),
             (FieldId::TurbulenceIntensity, "Turbulence intensity", "%"),
             (
@@ -815,18 +1019,24 @@ impl CaseSetupWizard {
                 "m",
             ),
             (FieldId::KinematicViscosity, "Kinematic viscosity", "m^2/s"),
-        ] {
+        ]
+        .into_iter()
+        .map(|(id, label, unit)| {
             let text = self.text_of(id).trim();
             let text = if text.is_empty() { "—" } else { text };
-            ui.label(format!("{label}: {text} {unit}"));
-        }
-        ui.label(format!(
+            format!("{label}: {text} {unit}")
+        })
+        .collect();
+        flow.push(format!(
             "Turbulence model: {}",
             self.wizard.schemes.turbulence_model.name()
         ));
-        for line in self.force_monitoring_review_lines() {
-            ui.label(line);
-        }
+        card(ui, "Boundary conditions", flow);
+        card(
+            ui,
+            "Forces and moments",
+            self.force_monitoring_review_lines(),
+        );
 
         let errors = self.wizard.all_errors(self.length_unit);
         let all_valid = errors.is_empty();
@@ -839,13 +1049,7 @@ impl CaseSetupWizard {
                 ui.colored_label(ui.visuals().error_fg_color, &error.message);
             }
         }
-        let solve = crate::widgets::skippable::add_enabled_skippable(
-            ui,
-            all_valid,
-            egui::Button::new("Solve"),
-        );
-        self.solve_button_id = Some(solve.id);
-        solve.clicked() && all_valid
+        all_valid
     }
 
     /// TOR-03-U7VCOFp / TOR-03-vR41Xtr / TOR-03-M4puXO2 / TOR-03-CalFuzr / TOR-03-PgMEjaV: the
@@ -895,36 +1099,61 @@ impl CaseSetupWizard {
         ]
     }
 
-    /// Renders the current step and the Back/Next navigation; returns `true` once "Solve" is
-    /// clicked on the Review step with everything valid.
+    /// Renders the step header, the current step and the Back/Next navigation (Back/Solve on
+    /// the Review step); returns `true` once "Solve" is clicked on the Review step with
+    /// everything valid.
     pub fn render_populated_state(&mut self, ui: &mut egui::Ui) -> bool {
+        use crate::widgets::kit::{self, ButtonKind};
+        ui.set_max_width(FORM_MAX_WIDTH);
         self.render_step_meta(ui);
-        ui.separator();
+        ui.add_space(crate::theme::space::S);
+        kit::hairline(ui);
+        ui.add_space(crate::theme::space::M);
 
-        match self.current_step() {
-            WizardStep::PatchRoles => self.render_patch_roles_step(ui),
-            WizardStep::BoundaryConditions => self.render_boundary_conditions_step(ui),
-            WizardStep::Numerics => self.render_numerics_step(ui),
-            WizardStep::Review => {
-                let solve_clicked = self.render_review_step(ui);
-                ui.separator();
-                if ui.button("Back").clicked() {
-                    self.go_back();
-                }
-                return solve_clicked;
+        let review_valid = match self.current_step() {
+            WizardStep::PatchRoles => {
+                self.render_patch_roles_step(ui);
+                None
             }
-        }
+            WizardStep::BoundaryConditions => {
+                self.render_boundary_conditions_step(ui);
+                None
+            }
+            WizardStep::Numerics => {
+                self.render_numerics_step(ui);
+                None
+            }
+            WizardStep::Review => Some(self.render_review_step(ui)),
+        };
 
-        ui.separator();
+        ui.add_space(crate::theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(crate::theme::space::S);
+        let mut solve_clicked = false;
         ui.horizontal(|ui| {
-            if self.step_index > 0 && ui.button("Back").clicked() {
+            if self.step_index > 0 && kit::secondary_button(ui, "Back").clicked() {
                 self.go_back();
+                return;
             }
-            if ui.button("Next").clicked() {
-                self.try_advance();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match review_valid {
+                    Some(all_valid) => {
+                        // TOR-03-sQ3UyPe: disabled (no focus, announced as disabled) until
+                        // every step validates.
+                        let solve =
+                            kit::skippable_button(ui, ButtonKind::Primary, "Solve", all_valid);
+                        self.solve_button_id = Some(solve.id);
+                        solve_clicked = solve.clicked() && all_valid;
+                    }
+                    None => {
+                        if kit::primary_button(ui, "Next").clicked() {
+                            self.try_advance();
+                        }
+                    }
+                }
+            });
         });
-        false
+        solve_clicked
     }
 
     fn go_back(&mut self) {
@@ -1495,10 +1724,10 @@ mod tests {
                 name: "wing".to_string(),
                 units: crate::project::Units::Millimeters,
             }),
-            imported_mesh: Some(geometry::mesh::TriangleMesh {
+            imported_mesh: Some(std::sync::Arc::new(geometry::mesh::TriangleMesh {
                 vertices: vec![[0.0, 0.0, 0.0], [200.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
                 triangles: vec![[0, 1, 2]],
-            }),
+            })),
             ..Default::default()
         };
         let chord_m = geometry.chord_meters().expect("chord known");

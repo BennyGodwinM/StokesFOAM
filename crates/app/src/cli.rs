@@ -31,6 +31,41 @@ pub struct Cli {
         help_heading = "Advanced/testing"
     )]
     pub app_data: Option<std::path::PathBuf>,
+    /// Developer tool for the User Guide screenshots: runs the real window at a fixed size,
+    /// drives it through every screen state with demo data (the stub backend and a generated
+    /// wing STL, in a scratch folder; no network, no saved state) and writes one PNG per state
+    /// into `DIR`. Debug builds only: a release build has no such flag. Run through
+    /// `scripts/capture-screens.sh`.
+    #[cfg(debug_assertions)]
+    #[arg(
+        long,
+        hide = true,
+        value_name = "DIR",
+        conflicts_with_all = ["headless", "app_data"]
+    )]
+    pub capture_screens: Option<std::path::PathBuf>,
+    /// With `--capture-screens`: the colour theme, `dark` (the default) or `light`.
+    #[cfg(debug_assertions)]
+    #[arg(
+        long,
+        hide = true,
+        requires = "capture_screens",
+        default_value = "dark"
+    )]
+    pub capture_theme: String,
+    /// With `--capture-screens`: the display scale, 1 (the default) or 2 (print).
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true, requires = "capture_screens", default_value_t = 1)]
+    pub capture_scale: u32,
+    /// With `--capture-screens`: only the named shots (comma-separated); `list` prints them.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true, requires = "capture_screens", value_delimiter = ',')]
+    pub capture_only: Vec<String>,
+    /// With `--capture-screens`: the window size in points, `<width>x<height>` (default
+    /// 1600x1000, the guide's); close-ups are cut only at the default. For the layout-floor check.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true, requires = "capture_screens", value_name = "WxH")]
+    pub capture_window: Option<String>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -318,6 +353,19 @@ pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
     }
 }
 
+/// TOR-06-CGM1u0g: the refusal text when the project file `<dir>/<name>.stokesfoam.json` marks
+/// its mesh out of date (it names the change and the next action, exactly as the GUI's refused
+/// Run does); `None` when the mesh is current, or the project has no readable project file.
+pub fn out_of_date_mesh_refusal(
+    project_dir: &std::path::Path,
+    project_name: &str,
+) -> Option<String> {
+    let path = project_dir.join(format!("{project_name}.stokesfoam.json"));
+    let (state, _) =
+        project_store::autosave::load_stamped::<crate::project_state::ProjectState>(&path).ok()?;
+    state.mesh.out_of_date.map(|mark| mark.refusal_text())
+}
+
 /// TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-dOtQK8Z / TOR-01-wCJb3Tc / TOR-01-3Vko3rn:
 /// validates the sweep script, generates one case variant per combination (each with its own
 /// parameter values written into its dictionaries), runs them respecting the configured
@@ -336,6 +384,13 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
             return EXIT_INVALID_INVOCATION;
         }
     };
+
+    // Epic czhzI0d (TOR-06-CGM1u0g): a project whose mesh a suppression or roll-back made out of
+    // date is not run — same refusal text as the GUI's Run, nothing written or started.
+    if let Some(refusal) = out_of_date_mesh_refusal(&sweep.project_dir, &sweep.project_name) {
+        eprintln!("Error: {refusal}");
+        return EXIT_OPERATIONAL_FAILURE;
+    }
 
     // Epic 5VCJdAl: the installation is settled before anything is written or started.
     let saved: SavedState = match &options.app_state {

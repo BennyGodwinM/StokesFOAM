@@ -2,6 +2,7 @@
 name = "app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 default-run = "stokesfoam"
 
 [lib]
@@ -16,6 +17,7 @@ path = "src/main.rs"
 wsl2-bridge = { path = "../wsl2-bridge" }
 stub-backend = { path = "../stub-backend" }
 geometry = { path = "../geometry" }
+parallel = { path = "../parallel" }
 meshing = { path = "../meshing" }
 project-store = { path = "../project-store" }
 case-writer = { path = "../case-writer" }
@@ -23,6 +25,9 @@ run-control = { path = "../run-control" }
 change-history = { path = "../change-history" }
 post-processing = { path = "../post-processing" }
 numerical-trust = { path = "../numerical-trust" }
+# ParaView (BSD-3-Clause) is the user's own install, started as a separate program; this crate
+# only writes its files and argument lists.
+paraview-bridge = { path = "../paraview-bridge" }
 clap = { version = "4", features = ["derive"] }
 # Issue #92: Ctrl+C stops a headless sweep cleanly (its running OpenFOAM processes too).
 ctrlc = "3"
@@ -38,6 +43,10 @@ wgpu = "0.20"
 glow = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
+# The viewer prepares meshes (BVH, normals, edges, LOD) and slices on the rayon pool.
+rayon = "1"
+# PNG export of the 3D view, and the debug-only screenshot mode (`gui/capture.rs`).
+png = "0.17"
 egui_dock = { version = "0.13", features = ["serde"] }
 muda = "0.13"
 rfd = "0.14"
@@ -45,6 +54,8 @@ single-instance = "0.3"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+# Help topics and presets are TOML resource files (crates/app/resources).
+toml = "0.8"
 dirs = "5"
 
 [target.'cfg(windows)'.dependencies]

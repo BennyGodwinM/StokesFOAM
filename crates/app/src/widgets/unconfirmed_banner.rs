@@ -20,8 +20,13 @@ pub const UNMARKED_WARNING: &str = "A solver that was stopped in this case could
 
 /// The in-memory variant of `show` for a failed mark; `true` on the frame it was acknowledged.
 pub fn show_unmarked(ui: &mut egui::Ui) -> bool {
-    ui.colored_label(ui.visuals().error_fg_color, UNMARKED_WARNING);
-    ui.button(PROCESS_GONE_BUTTON).clicked()
+    crate::widgets::kit::banner(
+        ui,
+        crate::theme::Status::Error,
+        UNMARKED_WARNING,
+        None,
+        |ui| crate::widgets::kit::secondary_button(ui, PROCESS_GONE_BUTTON).clicked(),
+    )
 }
 
 /// Draws the banner when `case_dir` has an unconfirmed process. Returns `true` on the frame the
@@ -30,8 +35,14 @@ pub fn show(ui: &mut egui::Ui, case_dir: &Path) -> bool {
     if wsl2_bridge::unconfirmed_refusal(case_dir).is_none() {
         return false;
     }
-    ui.colored_label(ui.visuals().error_fg_color, UNCONFIRMED_WARNING);
-    if !ui.button(PROCESS_GONE_BUTTON).clicked() {
+    let gone = crate::widgets::kit::banner(
+        ui,
+        crate::theme::Status::Error,
+        UNCONFIRMED_WARNING,
+        None,
+        |ui| crate::widgets::kit::secondary_button(ui, PROCESS_GONE_BUTTON).clicked(),
+    );
+    if !gone {
         return false;
     }
     match wsl2_bridge::clear_unconfirmed(case_dir) {
@@ -54,11 +65,16 @@ pub fn show(ui: &mut egui::Ui, case_dir: &Path) -> bool {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Where the button was painted on the last frame (the banner's layout may change).
+        static BUTTON_AT: std::cell::Cell<egui::Pos2> = const { std::cell::Cell::new(egui::pos2(20.0, 40.0)) };
+    }
+
     fn run_frame(ctx: &egui::Context, case_dir: &Path, clicks: bool) -> (Vec<String>, bool) {
         let mut cleared = false;
         let mut events = Vec::new();
         if clicks {
-            let pos = egui::pos2(20.0, 40.0);
+            let pos = BUTTON_AT.with(|b| b.get());
             events.push(egui::Event::PointerMoved(pos));
             events.push(egui::Event::PointerButton {
                 pos,
@@ -88,7 +104,14 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                egui::Shape::Text(t) => {
+                    if t.galley.text() == PROCESS_GONE_BUTTON {
+                        BUTTON_AT.with(|b| {
+                            b.set(t.pos + t.galley.size() / 2.0);
+                        });
+                    }
+                    Some(t.galley.text().to_string())
+                }
                 _ => None,
             })
             .collect();

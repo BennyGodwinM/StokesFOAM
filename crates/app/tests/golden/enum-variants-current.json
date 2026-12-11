@@ -1,4 +1,8 @@
 {
+  "HowChanged": [
+    "RolledBack",
+    "Suppressed"
+  ],
   "OpenFoamVersion": [
     "11",
     "v2406"

@@ -13,6 +13,7 @@ use meshing::case_writer::{LengthUnit, MeshSettings};
 use meshing::layer_coverage::LayerCoverage;
 use meshing::poly_topology::{CellHighlight, PolyTopology};
 use meshing::quality_parser::QualityCheck;
+use meshing::resolution_defaults::GeometryDefaults;
 use meshing::runner::{run_mesh_sequence_with_kill, FailureCause, MeshRunOutcome, MeshStage};
 use meshing::suggested_fix::SuggestedFix;
 use meshing::yplus::{self, YPlusInputs};
@@ -33,6 +34,10 @@ pub const ADVISORY_NOTE: &str = "Advisory rows (Face tets, Cell determinant, Con
      Interpolation weight) come from checkMesh -allGeometry checks that plain checkMesh does not \
      run. They never fail the mesh; snappyHexMesh's refinement transitions always show concave \
      cells. A low cell determinant or bad face tets can still slow or destabilise the solver.";
+/// Performance audit: shown while a clicked check waits for the mesh to be read.
+pub const HIGHLIGHT_LOADING_TEXT: &str = "Reading the mesh to highlight the failed cells…";
+/// Performance audit: shown while a run's case is checked and written, before the mesher starts.
+pub const PREPARING_TEXT: &str = "Checking the geometry and writing the case files…";
 /// TOR-02-eWkXWt8: Cancel is offered once a run has been going this long.
 pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
 
@@ -78,6 +83,167 @@ pub enum ScreenState {
 /// The file "View log" writes in the case folder (issue #151: banners name it from here).
 pub const MESH_RUN_LOG_FILE: &str = "mesh-run.log";
 
+/// What a mesh run's thread reports, in this order: `CaseWritten` (or `Refused`), then
+/// `Finished`.
+enum MeshMessage {
+    /// A check before the mesher starts refused the run (problem + next action).
+    /// `case_written`: some case files may already have been replaced.
+    Refused {
+        banner: ErrorBanner,
+        case_written: bool,
+    },
+    /// The case's files and the run's history entry are written; the mesher starts.
+    CaseWritten,
+    /// The run ended. `topology` is the mesh read back when a check failed.
+    Finished {
+        outcome: MeshRunOutcome,
+        topology: Option<Result<Arc<PolyTopology>, String>>,
+    },
+}
+
+/// What a started run hands the screen once its case is written.
+struct PendingPrep {
+    settings: MeshSettings,
+    mesh: Arc<TriangleMesh>,
+}
+
+/// Everything a run's thread needs to check and write the case before the mesher starts.
+struct Preparation {
+    mesh: Arc<TriangleMesh>,
+    domain: DomainBox,
+    refinement_boxes: Vec<RefinementBox>,
+    patches: PatchSet,
+    material_point: [f32; 3],
+    settings: MeshSettings,
+    unit: LengthUnit,
+    project: Option<(PathBuf, String)>,
+    case_dir: PathBuf,
+}
+
+impl Preparation {
+    /// The checks that read the whole surface, then the case's files and the run's change
+    /// history entry (TOR-02-uCWaKpo). Returns the names of the patches that have faces (for the
+    /// "Named patches" check), or the refusal and whether files were already replaced.
+    fn write(&self) -> Result<Vec<String>, (ErrorBanner, bool)> {
+        let mesh = &*self.mesh;
+        if let Some(banner) =
+            MeshWorkspace::check_material_point(mesh, &self.domain, self.material_point)
+        {
+            return Err((banner, false));
+        }
+        if let Some(patch) =
+            meshing::case_writer::patch_outside_domain(mesh, &self.patches, &self.domain)
+        {
+            return Err((
+                ErrorBanner::new(
+                    format!(
+                        "Cannot mesh: patch '{patch}' lies on or outside the domain boundary, so \
+                         the mesh would not contain it."
+                    ),
+                    format!(
+                        "Set the upstream and downstream distances above 0 on the Geometry \
+                         Workspace (S-01) so the domain encloses '{patch}'."
+                    ),
+                    "OK",
+                ),
+                false,
+            ));
+        }
+        if let Err(e) = meshing::case_writer::write_case(
+            &self.case_dir,
+            mesh,
+            self.unit,
+            &self.domain,
+            &self.refinement_boxes,
+            &self.patches,
+            self.material_point,
+            &self.settings,
+        ) {
+            return Err((
+                ErrorBanner::new(
+                    "Could not start meshing: the case files could not be written.",
+                    format!("{e} Check the project folder is writable and try again."),
+                    "Retry",
+                ),
+                true,
+            ));
+        }
+        if let Some((project_dir, project_name)) = &self.project {
+            if let Err(e) = change_history::append_entry(
+                project_dir,
+                project_name,
+                &change_history::ChangeEntry {
+                    timestamp: change_history::now_rfc3339(),
+                    kind: "mesh_resolution".to_string(),
+                    description: ResolutionPanel::history_description(
+                        &self.settings,
+                        self.unit.label(),
+                    ),
+                    ..Default::default()
+                },
+            ) {
+                return Err((
+                    ErrorBanner::new(
+                        format!("Could not start meshing: the run's resolution could not be recorded in the change history ({e})."),
+                        "Check the project folder is writable, then click Mesh again.",
+                        "OK",
+                    ),
+                    true,
+                ));
+            }
+        }
+        Ok(meshing::case_writer::named_patches_with_faces(
+            mesh,
+            &self.patches,
+        ))
+    }
+}
+
+/// Reads the case's `constant/polyMesh` back in the project's unit (issue #38: the mesh is in
+/// metres; the geometry it is drawn over and compared with is in the project's unit). Runs on a
+/// background thread.
+fn load_topology(
+    case_dir: &std::path::Path,
+    unit: Option<LengthUnit>,
+) -> Result<Arc<PolyTopology>, String> {
+    let unit = unit
+        .ok_or_else(|| "the project's length unit is not known (no project is open)".to_string())?;
+    // Issue #38 review: a mm/inch case meshed before the SI fix is in the geometry's unit;
+    // converting it again would put every cell 1000× (or 39.37×) off — refuse instead.
+    meshing::case_writer::check_case_lengths_are_si(case_dir, unit)?;
+    Ok(Arc::new(PolyTopology::load(case_dir)?.into_unit(unit)))
+}
+
+/// What the preset row's cached defaults were read from: the Geometry Workspace's
+/// `mesh_revision` and, per patch, its name and its face list's identity (address, length and a
+/// hash of up to 64 evenly spaced entries and the last). Patch face lists are replaced when a
+/// patch is named or changed, never edited in place, so a changed patch changes its key.
+type PresetDefaultsKey = (u64, Vec<(String, usize, usize, u64)>);
+
+fn preset_defaults_key(mesh_revision: u64, patches: &PatchSet) -> PresetDefaultsKey {
+    let faces = |f: &[u32]| {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let step = (f.len() / 64).max(1);
+        for &x in f.iter().step_by(step).chain(f.last()) {
+            h = (h ^ u64::from(x))
+                .wrapping_mul(0x0000_0100_0000_01B3)
+                .rotate_left(23);
+        }
+        (f.as_ptr() as usize, f.len(), h)
+    };
+    (
+        mesh_revision,
+        patches
+            .patches
+            .iter()
+            .map(|p| {
+                let (ptr, len, sample) = faces(&p.face_indices);
+                (p.name.clone(), ptr, len, sample)
+            })
+            .collect(),
+    )
+}
+
 pub struct MeshWorkspace {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -86,7 +252,16 @@ pub struct MeshWorkspace {
     /// in Settings > OpenFOAM.
     pub installation: Option<OpenFoamInstallation>,
 
-    pending_mesh: Option<mpsc::Receiver<MeshRunOutcome>>,
+    pending_mesh: Option<mpsc::Receiver<MeshMessage>>,
+    /// The run whose case is still being checked and written on its thread: what becomes the
+    /// screen's settings and meshed geometry once `MeshMessage::CaseWritten` arrives.
+    pending_prep: Option<PendingPrep>,
+    /// Set when a run (re)wrote the case's files; `gui.rs` takes it (`take_case_rewritten`).
+    case_rewritten: bool,
+    /// Bumped whenever a background result changes this screen's project state (a finished run,
+    /// a written case) — `gui.rs` checks for an edit on a frame with no input only when a
+    /// counter like this one moved (`project_state::revision_key`).
+    pub revision: u64,
     /// Checked by the background thread between polls, so Cancel stops the run promptly rather
     /// than just abandoning its channel (TOR-02-eWkXWt8). A fresh flag per run: a quick re-mesh
     /// after Cancel can never un-cancel the previous run's still-stopping thread.
@@ -120,8 +295,22 @@ pub struct MeshWorkspace {
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
     /// highlighting nothing).
     pub highlight_problem: Option<String>,
-    /// The last run's `constant/polyMesh` topology, read on first need.
+    /// The last run's `constant/polyMesh` topology: read on the run's thread when a check
+    /// failed, or by `topology_job` for a restored outcome — never on the UI thread.
     topology: Option<Arc<PolyTopology>>,
+    /// Why the run's thread could not read the topology (Suggested Fix reports it).
+    topology_error: Option<String>,
+    /// The topology being read on a background thread.
+    topology_job: Option<mpsc::Receiver<Result<Arc<PolyTopology>, String>>>,
+    /// The check row clicked while the topology was still being read: highlighted on arrival.
+    pending_highlight: Option<usize>,
+    /// The `revision` a restored outcome's topology was last read ahead for.
+    prefetched_for: Option<u64>,
+    /// The preset row's geometry-derived defaults, with the surface revision and patch set they
+    /// were read for (`geometry_defaults`).
+    preset_defaults: Option<(PresetDefaultsKey, Arc<GeometryDefaults>)>,
+    /// How many times `geometry_defaults` read the surface (tests count these).
+    pub preset_defaults_reads: u64,
 
     /// TOR-02-tJ0k0k0: the snappyHexMesh settings the last run wrote (resolution from
     /// `resolution`, layers edited here); a Suggested Fix changes these before re-meshing.
@@ -130,7 +319,7 @@ pub struct MeshWorkspace {
     /// editable fields with geometry-derived defaults.
     pub resolution: ResolutionPanel,
     /// The geometry the last run meshed (what the sharp-feature rule inspects).
-    meshed_geometry: Option<TriangleMesh>,
+    meshed_geometry: Option<Arc<TriangleMesh>>,
     /// TOR-02-tJ0k0k0: the documented remedy for the last run's failure pattern, if any.
     pub suggested_fix: Option<SuggestedFix>,
     /// Issue #62: why no Suggested Fix could be worked out for a failing mesh, when the mesh
@@ -165,6 +354,18 @@ pub struct MeshWorkspace {
     /// Issue #57: the stamp of the mesh files when `last_outcome` was made
     /// (`case_files::mesh_stamp`), saved with the project state.
     pub disk_stamp: Option<u64>,
+    /// Epic czhzI0d (TOR-06-7j3FtMm / TOR-06-EA4pCRv): what the current mesh was built from, and
+    /// the mark that a suppression or roll-back changed it (see `crate::mesh_currency`). Saved
+    /// with the project state.
+    pub built_from: Option<crate::mesh_currency::MeshBasis>,
+    pub out_of_date: Option<crate::mesh_currency::OutOfDate>,
+    /// The basis of the run in flight (`gui.rs` takes it when the run starts); it becomes
+    /// `built_from` only if that run succeeds, and then clears `out_of_date`.
+    pub pending_basis: Option<crate::mesh_currency::MeshBasis>,
+    /// Performance audit: `pending_basis` while it is still being worked out on a background
+    /// thread (it stores the surface in the snapshot store, too slow for the Mesh click's
+    /// frame on a large mesh). `resolve_pending_basis` takes its result.
+    pub pending_basis_job: Option<mpsc::Receiver<Option<crate::mesh_currency::MeshBasis>>>,
     /// Issue #98: the state an OpenFOAM-installation refusal replaced — restored as soon as a
     /// usable installation is chosen (`clear_refusal`), so Mesh/Re-mesh is offered again.
     refused_from: Option<ScreenState>,
@@ -210,6 +411,9 @@ impl Default for MeshWorkspace {
             mesh_started_at: None,
             installation: None,
             pending_mesh: None,
+            pending_prep: None,
+            case_rewritten: false,
+            revision: 0,
             mesh_cancelled: Arc::new(AtomicBool::new(false)),
             mesh_kill_now: Arc::new(AtomicBool::new(false)),
             mesh_stopping: false,
@@ -222,6 +426,12 @@ impl Default for MeshWorkspace {
             highlight: None,
             highlight_problem: None,
             topology: None,
+            topology_error: None,
+            topology_job: None,
+            pending_highlight: None,
+            prefetched_for: None,
+            preset_defaults: None,
+            preset_defaults_reads: 0,
             mesh_settings: MeshSettings::default(),
             resolution: ResolutionPanel::default(),
             meshed_geometry: None,
@@ -238,6 +448,10 @@ impl Default for MeshWorkspace {
             pending_modal_tabs: Vec::new(),
             log_problem: None,
             disk_stamp: None,
+            built_from: None,
+            out_of_date: None,
+            pending_basis: None,
+            pending_basis_job: None,
             refused_from: None,
             focus_after_refusal: false,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
@@ -262,7 +476,8 @@ impl MeshWorkspace {
     /// thread, entering the Loading state so the UI keeps drawing a progress indicator (and,
     /// after 10s, a Cancel control) while the run is in flight.
     ///
-    /// Returns `true` once it has (re)written the case's files, so the caller knows a case that
+    /// Returns `true` once the run has started: the case's files are then (re)written on the
+    /// run's thread, which reports it (`take_case_rewritten`), so the caller knows a case that
     /// Case Setup already wrote no longer holds the solver's dicts (PR #56 review: re-meshing
     /// replaces `controlDict`, `fvSchemes`, and `fvSolution` with their meshing versions).
     ///
@@ -275,10 +490,42 @@ impl MeshWorkspace {
     /// `project` (directory, name), each value marked as a geometry-derived default or a user
     /// value (TOR-02-uCWaKpo). After the run, the background thread adds the "Named patches"
     /// check (TOR-02-EioUsOx).
+    ///
+    /// Performance audit: the checks that read every triangle (material point, patches inside
+    /// the domain), writing the case and the history entry all run on the run's thread, so the
+    /// click is answered on the next frame with the Loading state; a refusal found there
+    /// reaches the Error state with the same problem and next action as before.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_mesh(
         &mut self,
         mesh: &TriangleMesh,
+        domain: &DomainBox,
+        refinement_boxes: &[RefinementBox],
+        patches: &PatchSet,
+        installation: &OpenFoamInstallation,
+        project: Option<(&std::path::Path, &str)>,
+        make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
+    ) -> bool {
+        self.begin_mesh_shared(
+            Arc::new(mesh.clone()),
+            None,
+            domain,
+            refinement_boxes,
+            patches,
+            installation,
+            project,
+            make_backend,
+        )
+    }
+
+    /// `begin_mesh` with the surface shared rather than copied (`GeometryWorkspace::shared_mesh`).
+    /// With the surface's `mesh_revision`, the resolution panel's per-revision geometry cache
+    /// (the one each frame uses) is reused instead of reading every triangle again on the click.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_mesh_shared(
+        &mut self,
+        mesh: Arc<TriangleMesh>,
+        mesh_revision: Option<u64>,
         domain: &DomainBox,
         refinement_boxes: &[RefinementBox],
         patches: &PatchSet,
@@ -312,32 +559,19 @@ impl MeshWorkspace {
             self.s01_focus = Some(field);
             return false;
         }
-        if let Some(banner) = Self::check_material_point(mesh, domain, self.material_point) {
-            self.error = Some(banner);
-            self.state = ScreenState::Error;
-            return false;
+        match mesh_revision {
+            Some(revision) => {
+                self.resolution
+                    .sync_cached(&mesh, revision, domain, patches, refinement_boxes)
+            }
+            None => self
+                .resolution
+                .sync(&mesh, domain, patches, refinement_boxes),
         }
-        self.resolution
-            .sync(mesh, domain, patches, refinement_boxes);
         let Some(settings) = self.resolution.parse_for_mesh(self.mesh_settings.layers) else {
             // TOR-02-YcWdTQp: the problem is shown next to its field; nothing starts.
             return false;
         };
-        if let Some(patch) = meshing::case_writer::patch_outside_domain(mesh, patches, domain) {
-            self.error = Some(ErrorBanner::new(
-                format!(
-                    "Cannot mesh: patch '{patch}' lies on or outside the domain boundary, so the \
-                     mesh would not contain it."
-                ),
-                format!(
-                    "Set the upstream and downstream distances above 0 on the Geometry \
-                     Workspace (S-01) so the domain encloses '{patch}'."
-                ),
-                "OK",
-            ));
-            self.state = ScreenState::Error;
-            return false;
-        }
         let Some(unit) = self.length_unit else {
             self.error = Some(ErrorBanner::new(
                 "Cannot mesh: the project has no length unit, so the case could not be written \
@@ -362,7 +596,7 @@ impl MeshWorkspace {
         // Epic hjPfSiw (TOR-02-EOJS2ka): shells whose estimated cell count is above the case's
         // limit are refused here, before any file is written or process started.
         // `write_case` repeats this check for every other route; here it shows the banner.
-        if let Err(message) = meshing::case_writer::check_shell_cell_limit(mesh, domain, &settings)
+        if let Err(message) = meshing::case_writer::check_shell_cell_limit(&mesh, domain, &settings)
         {
             let (problem, fix) = message
                 .split_once(" Use fewer")
@@ -374,62 +608,18 @@ impl MeshWorkspace {
             return false;
         }
 
-        self.mesh_settings = settings;
-        if let Err(e) = meshing::case_writer::write_case(
-            &self.case_dir,
-            mesh,
+        let prep = Preparation {
+            mesh: Arc::clone(&mesh),
+            domain: *domain,
+            refinement_boxes: refinement_boxes.to_vec(),
+            patches: patches.clone(),
+            material_point: self.material_point,
+            settings: settings.clone(),
             unit,
-            domain,
-            refinement_boxes,
-            patches,
-            self.material_point,
-            &self.mesh_settings,
-        ) {
-            self.error = Some(ErrorBanner::new(
-                "Could not start meshing: the case files could not be written.",
-                format!("{e} Check the project folder is writable and try again."),
-                "Retry",
-            ));
-            self.state = ScreenState::Error;
-            // Some files may already have been replaced before the failure.
-            return true;
-        }
-
-        // TOR-02-uCWaKpo: the run's resolution, each value tagged with where it came from.
-        if let Some((project_dir, project_name)) = project {
-            if let Err(e) = change_history::append_entry(
-                project_dir,
-                project_name,
-                &change_history::ChangeEntry {
-                    timestamp: change_history::now_rfc3339(),
-                    kind: "mesh_resolution".to_string(),
-                    description: ResolutionPanel::history_description(
-                        &self.mesh_settings,
-                        unit.label(),
-                    ),
-                    ..Default::default()
-                },
-            ) {
-                self.error = Some(ErrorBanner::new(
-                    format!("Could not start meshing: the run's resolution could not be recorded in the change history ({e})."),
-                    "Check the project folder is writable, then click Mesh again.",
-                    "OK",
-                ));
-                self.state = ScreenState::Error;
-                return true;
-            }
-        }
-        let named_patches = meshing::case_writer::named_patches_with_faces(mesh, patches);
-
-        self.override_recorded = false;
-        self.highlighted_check = None;
-        self.highlight = None;
-        self.highlight_problem = None;
-        self.topology = None;
-        self.suggested_fix = None;
-        self.suggested_fix_problem = None;
-        self.log_problem = None;
-        self.meshed_geometry = Some(mesh.clone());
+            project: project.map(|(dir, name)| (dir.to_path_buf(), name.to_string())),
+            case_dir: self.case_dir.clone(),
+        };
+        self.pending_prep = Some(PendingPrep { settings, mesh });
         // A fresh flag (and stage cell) per run — see `mesh_cancelled`.
         self.mesh_cancelled = Arc::new(AtomicBool::new(false));
         self.current_stage = Arc::new(Mutex::new(None));
@@ -443,6 +633,27 @@ impl MeshWorkspace {
 
         let (tx, rx) = mpsc::channel();
         self.mesh_thread = Some(std::thread::spawn(move || {
+            if cancelled.load(Ordering::Relaxed) {
+                let _ = tx.send(MeshMessage::Finished {
+                    outcome: MeshRunOutcome {
+                        cancelled: true,
+                        ..MeshRunOutcome::default()
+                    },
+                    topology: None,
+                });
+                return;
+            }
+            let named_patches = match prep.write() {
+                Ok(named) => named,
+                Err((banner, case_written)) => {
+                    let _ = tx.send(MeshMessage::Refused {
+                        banner,
+                        case_written,
+                    });
+                    return;
+                }
+            };
+            let _ = tx.send(MeshMessage::CaseWritten);
             let mut backend = make_backend();
             let mut outcome = run_mesh_sequence_with_kill(
                 &mut *backend,
@@ -465,7 +676,13 @@ impl MeshWorkspace {
                     outcome.checks.push(check);
                 }
             }
-            let _ = tx.send(outcome);
+            // A failed check's cells are highlighted, and the Suggested Fix worked out, from
+            // the mesh itself: it is read here, with the results, not on the UI thread.
+            let topology = (outcome.stage_failed.is_none()
+                && !outcome.cancelled
+                && outcome.checks.iter().any(|c| !c.passed))
+            .then(|| load_topology(&case_dir, Some(unit)));
+            let _ = tx.send(MeshMessage::Finished { outcome, topology });
         }));
 
         self.pending_mesh = Some(rx);
@@ -474,36 +691,134 @@ impl MeshWorkspace {
         true
     }
 
+    /// Whether the run's case is still being checked and written (before the mesher starts).
+    pub fn is_preparing(&self) -> bool {
+        self.pending_prep.is_some()
+    }
+
+    /// Tests: waits until the background preparation (checks and case writing) has either
+    /// refused the run or written the case, applying the result as a frame would.
+    #[cfg(test)]
+    pub(crate) fn wait_for_preparation(&mut self) {
+        let started = std::time::Instant::now();
+        while self.is_preparing() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "the mesh preparation did not finish"
+            );
+            if !self.poll_mesh() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// Tests: waits until the background mesh read (if any) has arrived and been applied.
+    #[cfg(test)]
+    pub(crate) fn wait_for_topology(&mut self) {
+        let started = std::time::Instant::now();
+        while !self.poll_topology() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "the mesh read did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// `true` once since a run (re)wrote the case's files (see `begin_mesh`).
+    pub fn take_case_rewritten(&mut self) -> bool {
+        std::mem::take(&mut self.case_rewritten)
+    }
+
+    /// Records a finished run's outcome (bumping `revision`, so the edit is detected on a frame
+    /// with no input).
+    pub fn set_last_outcome(&mut self, outcome: Option<MeshRunOutcome>) {
+        self.last_outcome = outcome;
+        self.revision += 1;
+    }
+
+    /// The run's case is written: the run's settings and geometry are this screen's now, and
+    /// the previous run's results are cleared.
+    fn case_written(&mut self) {
+        self.revision += 1;
+        self.case_rewritten = true;
+        if let Some(prep) = self.pending_prep.take() {
+            self.mesh_settings = prep.settings;
+            self.meshed_geometry = Some(prep.mesh);
+        }
+        self.override_recorded = false;
+        self.highlighted_check = None;
+        self.highlight = None;
+        self.highlight_problem = None;
+        self.topology = None;
+        self.topology_error = None;
+        self.topology_job = None;
+        self.pending_highlight = None;
+        self.suggested_fix = None;
+        self.suggested_fix_problem = None;
+        self.log_problem = None;
+    }
+
     /// Applies the background run's result if it has arrived. Returns `true` once done.
     pub fn poll_mesh(&mut self) -> bool {
-        let Some(rx) = &self.pending_mesh else {
-            return true;
-        };
-        match rx.try_recv() {
-            Ok(outcome) => {
-                if self.mesh_stopping {
-                    // Cancelled: the mesher has ended, whatever the outcome says.
-                    self.end_stopping();
+        loop {
+            let Some(rx) = &self.pending_mesh else {
+                return true;
+            };
+            match rx.try_recv() {
+                Ok(MeshMessage::CaseWritten) => self.case_written(),
+                Ok(MeshMessage::Refused {
+                    banner,
+                    case_written,
+                }) => {
+                    self.revision += 1;
+                    // A refused run builds no mesh, so it has no basis to record.
+                    self.pending_basis = None;
+                    self.pending_basis_job = None;
+                    let prep = self.pending_prep.take();
+                    if case_written {
+                        // Some files may already have been replaced before the failure.
+                        self.case_rewritten = true;
+                        if let Some(prep) = prep {
+                            self.mesh_settings = prep.settings;
+                        }
+                    }
+                    if self.mesh_stopping {
+                        self.end_stopping();
+                        return true;
+                    }
+                    self.pending_mesh = None;
+                    self.mesh_started_at = None;
+                    self.error = Some(banner);
+                    self.state = ScreenState::Error;
                     return true;
                 }
-                self.finish_mesh(outcome);
-                true
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                if self.mesh_stopping {
-                    self.end_stopping();
+                Ok(MeshMessage::Finished { outcome, topology }) => {
+                    if self.mesh_stopping {
+                        // Cancelled: the mesher has ended, whatever the outcome says.
+                        self.end_stopping();
+                        return true;
+                    }
+                    self.finish_mesh_with(outcome, topology);
                     return true;
                 }
-                self.pending_mesh = None;
-                self.mesh_started_at = None;
-                self.error = Some(ErrorBanner::new(
-                    "Mesh generation failed: the run stopped unexpectedly.",
-                    "Try meshing again.",
-                    "Retry",
-                ));
-                self.state = ScreenState::Error;
-                true
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.mesh_stopping {
+                        self.end_stopping();
+                        return true;
+                    }
+                    self.pending_mesh = None;
+                    self.pending_prep = None;
+                    self.mesh_started_at = None;
+                    self.error = Some(ErrorBanner::new(
+                        "Mesh generation failed: the run stopped unexpectedly.",
+                        "Try meshing again.",
+                        "Retry",
+                    ));
+                    self.state = ScreenState::Error;
+                    return true;
+                }
             }
         }
     }
@@ -543,12 +858,39 @@ impl MeshWorkspace {
     fn end_stopping(&mut self) {
         self.mesh_stopping = false;
         self.pending_mesh = None;
+        self.pending_prep = None;
         self.mesh_started_at = None;
         self.state = ScreenState::Empty;
     }
 
+    /// Takes the background basis computation's result into `pending_basis`, waiting for it
+    /// if it is still running (a mesh run takes far longer, so in practice it has arrived).
+    pub fn resolve_pending_basis(&mut self) {
+        if let Some(job) = self.pending_basis_job.take() {
+            self.pending_basis = job.recv().ok().flatten();
+        }
+    }
+
+    #[cfg(test)]
     fn finish_mesh(&mut self, outcome: MeshRunOutcome) {
+        self.finish_mesh_with(outcome, None);
+    }
+
+    /// `finish_mesh` with the mesh the run's thread read back (`None`: not read, e.g. every
+    /// check passed).
+    fn finish_mesh_with(
+        &mut self,
+        outcome: MeshRunOutcome,
+        topology: Option<Result<Arc<PolyTopology>, String>>,
+    ) {
+        self.revision += 1;
         self.pending_mesh = None;
+        self.pending_prep = None;
+        match topology {
+            Some(Ok(topology)) => self.topology = Some(topology),
+            Some(Err(e)) => self.topology_error = Some(e),
+            None => {}
+        }
         self.mesh_started_at = None;
         if outcome.cancelled {
             // cancel_mesh already moved the screen to Empty synchronously; a late outcome
@@ -566,7 +908,7 @@ impl MeshWorkspace {
                 "meshing: {}",
                 Self::failure_log_text(&outcome, self.installation.as_ref())
             );
-            self.last_outcome = Some(outcome);
+            self.set_last_outcome(Some(outcome));
             self.state = ScreenState::Error;
             return;
         }
@@ -578,7 +920,7 @@ impl MeshWorkspace {
                 "See the log for checkMesh's output, then click Re-mesh.",
                 VIEW_LOG_LABEL,
             ));
-            self.last_outcome = Some(outcome);
+            self.set_last_outcome(Some(outcome));
             self.state = ScreenState::Error;
             return;
         }
@@ -587,10 +929,17 @@ impl MeshWorkspace {
             outcome.checks.iter().filter(|c| c.passed).count(),
             outcome.checks.len()
         );
-        self.last_outcome = Some(outcome);
+        self.set_last_outcome(Some(outcome));
+        // Epic czhzI0d (TOR-06-7j3FtMm): a fresh mesh is the mesh of the case it was built from,
+        // so it takes that case as its basis and is no longer out of date.
+        self.resolve_pending_basis();
+        self.built_from = self.pending_basis.take();
+        self.out_of_date = None;
         self.error = None;
         self.state = ScreenState::Populated;
         self.suggested_fix = self.compute_suggested_fix();
+        // Only Suggested Fix uses the run thread's read error; a highlight click reads again.
+        self.topology_error = None;
     }
 
     /// TOR-02-tJ0k0k0: runs the documented rule table against the finished run.
@@ -615,21 +964,104 @@ impl MeshWorkspace {
         meshing::suggested_fix::suggest_fix(&checks, &geometry, &topology, &self.mesh_settings)
     }
 
+    /// The mesh as the run's thread (or `topology_job`) read it. Reading it here, on the
+    /// calling thread, is left only for an outcome nothing has read yet — a Suggested Fix
+    /// worked out for a restored outcome; a finished run always arrives with its mesh read.
     fn topology(&mut self) -> Result<Arc<PolyTopology>, String> {
         if let Some(t) = &self.topology {
             return Ok(Arc::clone(t));
         }
-        // Issue #38: the mesh is in metres; the geometry it is drawn over and compared with is
-        // in the project's unit.
-        let unit = self.length_unit.ok_or_else(|| {
-            "the project's length unit is not known (no project is open)".to_string()
-        })?;
-        // Issue #38 review: a mm/inch case meshed before the SI fix is in the geometry's unit;
-        // converting it again would put every cell 1000× (or 39.37×) off — refuse instead.
-        meshing::case_writer::check_case_lengths_are_si(&self.case_dir, unit)?;
-        let t = Arc::new(PolyTopology::load(&self.case_dir)?.into_unit(unit));
+        if let Some(e) = &self.topology_error {
+            return Err(e.clone());
+        }
+        let t = load_topology(&self.case_dir, self.length_unit)?;
         self.topology = Some(Arc::clone(&t));
         Ok(t)
+    }
+
+    /// Starts reading the mesh on a background thread, unless it is read or being read.
+    fn start_topology_job(&mut self) {
+        if self.topology.is_some() || self.topology_job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let case_dir = self.case_dir.clone();
+        let unit = self.length_unit;
+        std::thread::spawn(move || {
+            let _ = tx.send(load_topology(&case_dir, unit));
+        });
+        self.topology_job = Some(rx);
+    }
+
+    /// A restored outcome (project load, undo/redo) with failed cells: its mesh is read ahead on
+    /// a background thread, so the first highlight click does not wait for it.
+    fn prefetch_topology(&mut self) {
+        if self.prefetched_for == Some(self.revision) || self.length_unit.is_none() {
+            return;
+        }
+        self.prefetched_for = Some(self.revision);
+        if self
+            .checks()
+            .iter()
+            .any(|c| !c.passed && !c.failed_cells.is_empty())
+        {
+            self.start_topology_job();
+        }
+    }
+
+    /// Takes the background read's result if it has arrived, and highlights the row clicked
+    /// meanwhile. Returns `true` when no read is in flight.
+    pub fn poll_topology(&mut self) -> bool {
+        let Some(rx) = &self.topology_job else {
+            return true;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("the mesh reader stopped unexpectedly".to_string())
+            }
+        };
+        self.topology_job = None;
+        let error = match result {
+            Ok(topology) => {
+                self.topology = Some(topology);
+                None
+            }
+            Err(e) => Some(e),
+        };
+        if let Some(index) = self.pending_highlight.take() {
+            if self.highlighted_check == Some(index) {
+                match &error {
+                    Some(e) => self.highlight_problem = Some(Self::unreadable_mesh_problem(e)),
+                    None => {
+                        self.show_highlight(index);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether a clicked row waits for the mesh to be read before it can be highlighted.
+    pub fn highlight_loading(&self) -> bool {
+        self.pending_highlight.is_some()
+    }
+
+    fn unreadable_mesh_problem(e: &str) -> String {
+        format!("The mesh could not be read to highlight its cells: {e}. Re-mesh, then try again.")
+    }
+
+    /// Builds the highlight for check `index` from the mesh already read.
+    fn show_highlight(&mut self, index: usize) -> Vec<usize> {
+        let (Some(topology), Some(check)) = (self.topology.clone(), self.checks().get(index))
+        else {
+            return Vec::new();
+        };
+        let highlight = topology.highlight_cells(&check.failed_cells);
+        let cells = highlight.cells.clone();
+        self.highlight = Some(highlight);
+        cells
     }
 
     /// Issue #125: what a failed run writes to the log — `failure_banner`'s facts without any
@@ -871,10 +1303,11 @@ impl MeshWorkspace {
     /// TOR-02-Yo3vqyT: selects (or, on a repeat click, clears) the check whose row was clicked,
     /// and builds the viewport geometry for exactly that check's failed cells (`highlight`) —
     /// read from the mesh's own `constant/polyMesh`. Returns the highlighted cells (empty when
-    /// cleared, or when the check has no failed cells).
+    /// cleared, when the check has no failed cells, or while the mesh is still being read).
     pub fn toggle_highlighted_check(&mut self, index: usize) -> Vec<usize> {
         self.highlight = None;
         self.highlight_problem = None;
+        self.pending_highlight = None;
         if self.highlighted_check == Some(index) {
             self.highlighted_check = None;
             return Vec::new();
@@ -898,21 +1331,14 @@ impl MeshWorkspace {
             );
             return Vec::new();
         }
-        match self.topology() {
-            Ok(topology) => {
-                let highlight = topology.highlight_cells(&check.failed_cells);
-                let cells = highlight.cells.clone();
-                self.highlight = Some(highlight);
-                cells
-            }
-            Err(e) => {
-                self.highlight_problem = Some(format!(
-                    "The mesh could not be read to highlight its cells: {e}. Re-mesh, then try \
-                     again."
-                ));
-                Vec::new()
-            }
+        if self.topology.is_some() {
+            return self.show_highlight(index);
         }
+        // Performance audit: the mesh is read on a background thread; the row is highlighted
+        // when it arrives (`poll_topology`), with "Reading the mesh…" shown meanwhile.
+        self.pending_highlight = Some(index);
+        self.start_topology_job();
+        Vec::new()
     }
 
     /// TOR-02-tJ0k0k0: applies the suggested fix's settings change, so the next mesh run's
@@ -1035,32 +1461,222 @@ impl MeshWorkspace {
 }
 
 impl MeshWorkspace {
-    /// TOR-02-yyvFKQN: the Empty state's text and its one action.
-    pub fn render_empty_state(ui: &mut egui::Ui) -> egui::Response {
-        ui.label("No mesh generated yet.");
-        ui.button("Mesh")
+    /// TOR-02-yyvFKQN: the Empty state's text and its one action, in the summary strip at the
+    /// top of the screen with the settings the run will use (base cell size in amber).
+    pub fn render_empty_state(&self, ui: &mut egui::Ui) -> egui::Response {
+        use crate::widgets::kit;
+        let tk = crate::theme::tokens_for(ui.visuals());
+        let unit = self.unit_label();
+        let base = self.resolution.base.trim();
+        let base = if base.is_empty() {
+            "—".to_string()
+        } else {
+            format!("{base} {unit}")
+        };
+        let surfaces = self.resolution.rows.len();
+        let layers = self.mesh_settings.layers.n_surface_layers;
+        kit::summary_strip(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XXS;
+                ui.label(crate::theme::font::label_tag(
+                    "Step 2 · Mesh",
+                    crate::theme::color32(tk.accent),
+                ));
+                ui.label(crate::theme::font::semibold(
+                    ui.ctx(),
+                    "No mesh generated yet.",
+                ));
+                ui.label(
+                    egui::RichText::new("Check the settings below, then mesh.")
+                        .size(crate::theme::type_scale::CAPTION)
+                        .color(crate::theme::color32(tk.mid)),
+                );
+            });
+            kit::strip_rule(ui);
+            kit::metric(
+                ui,
+                "Base cell",
+                &base,
+                true,
+                "The background cell size blockMesh starts from (Mesh resolution below)",
+            );
+            kit::metric(
+                ui,
+                "Surfaces",
+                &surfaces.to_string(),
+                false,
+                "Surfaces refined by snappyHexMesh (one row each under Surface refinement)",
+            );
+            kit::metric(
+                ui,
+                "Layers",
+                &layers.to_string(),
+                false,
+                "Boundary layers added on every wall patch",
+            );
+            kit::strip_rule(ui);
+            Self::strip_action(ui, "Mesh")
+        })
+    }
+
+    /// The strip's primary action, centred on the figures beside it.
+    fn strip_action(ui: &mut egui::Ui, text: &str) -> egui::Response {
+        ui.vertical(|ui| {
+            ui.add_space(crate::theme::space::S);
+            crate::widgets::kit::button(
+                ui,
+                crate::widgets::kit::ButtonKind::Primary,
+                Some(crate::icons::Icon::Play),
+                text,
+                true,
+            )
+        })
+        .inner
+    }
+
+    /// The project's length unit symbol, or "project unit" before a project sets one.
+    fn unit_label(&self) -> &'static str {
+        self.length_unit
+            .map(|u| u.label())
+            .unwrap_or("project unit")
+    }
+
+    /// The cell count checkMesh reported for the last run (its last "cells:" line), if any.
+    pub fn cell_count(&self) -> Option<u64> {
+        self.last_outcome.as_ref().and_then(|o| {
+            o.log_text.lines().rev().find_map(|line| {
+                let rest = line.trim().strip_prefix("cells:")?;
+                rest.split_whitespace().next()?.parse().ok()
+            })
+        })
+    }
+
+    /// The Populated state's summary strip: the cell count (the screen's one amber number), the
+    /// check results as chips, the Case Setup gate, and "Re-mesh". Returns whether Re-mesh was
+    /// clicked.
+    fn render_populated_summary(&mut self, ui: &mut egui::Ui) -> bool {
+        use crate::theme::Status;
+        use crate::widgets::kit;
+        let checks = self.checks();
+        let total = checks.len();
+        let failed = checks
+            .iter()
+            .filter(|c| !c.passed && c.advisory.is_none())
+            .count();
+        let flagged = checks.iter().filter(|c| c.advisory == Some(true)).count();
+        let passed = total - failed - flagged;
+        let cells = self.cell_count();
+        let unlocked = self.case_setup_unlocked();
+        let tk = crate::theme::tokens_for(ui.visuals());
+        let remesh = kit::summary_strip(ui, |ui| {
+            match cells {
+                Some(n) => kit::metric(
+                    ui,
+                    "Cells",
+                    &group_thousands(n),
+                    true,
+                    "Cells in the mesh, as checkMesh counted them",
+                ),
+                None => kit::metric(
+                    ui,
+                    "Checks",
+                    &format!("{passed}/{total}"),
+                    true,
+                    "Mesh checks that passed",
+                ),
+            };
+            kit::strip_rule(ui);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XS;
+                ui.label(crate::theme::font::label_tag(
+                    "Quality",
+                    crate::theme::color32(tk.mid),
+                ));
+                ui.horizontal(|ui| {
+                    kit::status_chip(ui, Status::Ok, &format!("{passed} passed"));
+                    if failed > 0 {
+                        kit::status_chip(ui, Status::Error, &format!("{failed} failed"));
+                    }
+                    if flagged > 0 {
+                        kit::status_chip(ui, Status::Warn, &format!("{flagged} advisory"));
+                    }
+                });
+            });
+            kit::strip_rule(ui);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XS;
+                ui.label(crate::theme::font::label_tag(
+                    "Gate",
+                    crate::theme::color32(tk.mid),
+                ));
+                if unlocked {
+                    kit::status_chip(ui, Status::Ok, "Case Setup open");
+                } else {
+                    kit::status_chip(ui, Status::Warn, "Case Setup locked");
+                }
+            });
+            kit::strip_rule(ui);
+            Self::strip_action(ui, REMESH_LABEL)
+        });
+        self.take_restored_focus(ui, &remesh);
+        remesh.clicked()
+    }
+
+    /// The settings every state but Loading shows (a re-run uses them): the parallel run, the
+    /// mesh resolution and the boundary layers, each a collapsible section.
+    fn render_settings(&mut self, ui: &mut egui::Ui) -> ResolutionAction {
+        use crate::widgets::kit;
+        kit::tagged_section(
+            ui,
+            "mesh_run_section",
+            "Run",
+            "Parallel run",
+            true,
+            |_| {},
+            |ui| self.render_core_count_field(ui),
+        );
+        let action = kit::tagged_section(
+            ui,
+            "mesh_resolution_section",
+            "Resolution",
+            "Mesh resolution",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.base_cell_size"));
+            },
+            |ui| self.render_resolution(ui),
+        );
+        kit::tagged_section(
+            ui,
+            "mesh_layers_section",
+            "Layers",
+            "Boundary layers (every wall patch)",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.layers"));
+            },
+            |ui| self.render_layer_settings(ui),
+        );
+        action.unwrap_or_default()
     }
 
     /// TOR-02-beIdTso: the project's parallel core count, used by both meshing and solving.
     pub fn render_core_count_field(&mut self, ui: &mut egui::Ui) {
-        self.cores.ui(
-            ui,
-            "Parallel core count",
-            egui::Id::new("mesh_core_count_field"),
-        );
+        ui.horizontal(|ui| {
+            self.cores.ui(
+                ui,
+                "Parallel core count",
+                egui::Id::new("mesh_core_count_field"),
+            );
+            crate::help::field_help(ui, crate::hid!("mesh.core_count"));
+        });
     }
 
     /// Issue #55: the "Mesh resolution" panel (base cell size, surface levels, zones), in the
     /// project's length unit.
     pub fn render_resolution(&mut self, ui: &mut egui::Ui) -> ResolutionAction {
-        let unit = self
-            .length_unit
-            .map(|u| u.label())
-            .unwrap_or("project unit");
-        ui.separator();
-        let action = self.resolution.ui(ui, unit);
-        ui.separator();
-        action
+        let unit = self.unit_label();
+        self.resolution.ui(ui, unit)
     }
 
     /// The settings a project save records: the resolution fields as they stand (if they
@@ -1071,6 +1687,33 @@ impl MeshWorkspace {
             .unwrap_or_else(|_| self.mesh_settings.clone())
     }
 
+    /// The geometry-derived defaults (base cell size, per-region target cell size) the preset
+    /// row compares every chip against, every frame. Read from the surface once per
+    /// `mesh_revision` and patch set; an unchanged surface costs a key comparison (BAS-08: a
+    /// 1 M triangle read per chip per frame overran the 50 ms frame budget). `None` with no
+    /// surface.
+    pub fn geometry_defaults(
+        &mut self,
+        mesh: Option<&TriangleMesh>,
+        mesh_revision: u64,
+        patches: &PatchSet,
+    ) -> Option<Arc<GeometryDefaults>> {
+        let Some(mesh) = mesh else {
+            self.preset_defaults = None;
+            return None;
+        };
+        let key = preset_defaults_key(mesh_revision, patches);
+        if let Some((at, defaults)) = &self.preset_defaults {
+            if *at == key {
+                return Some(defaults.clone());
+            }
+        }
+        let defaults = Arc::new(GeometryDefaults::of(mesh, patches));
+        self.preset_defaults_reads += 1;
+        self.preset_defaults = Some((key, defaults.clone()));
+        Some(defaults)
+    }
+
     /// Restores saved settings into the screen (project load, recovery, undo/redo).
     pub fn restore_settings(&mut self, settings: &MeshSettings) {
         self.mesh_settings = settings.clone();
@@ -1079,114 +1722,191 @@ impl MeshWorkspace {
 
     /// TOR-02-u3UOhXx: the boundary-layer settings written for every wall patch — visible,
     /// labelled, range-limited fields (no hidden default), with the declared defaults noted.
+    /// Each row: the label with its help, the field, and what the value is relative to.
     pub fn render_layer_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
         let layers = &mut self.mesh_settings.layers;
         let defaults = meshing::case_writer::LayerSettings::default();
-        ui.label("Boundary layers (every wall patch)");
-        egui::Grid::new("layer_settings_grid").show(ui, |ui| {
-            let label = ui.label("Layers per wall patch");
-            ui.add(
-                egui::DragValue::new(&mut layers.n_surface_layers)
-                    .range(1..=meshing::case_writer::MAX_SURFACE_LAYERS),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-            let label = ui.label("Expansion ratio");
-            ui.add(
-                egui::DragValue::new(&mut layers.expansion_ratio)
-                    .range(1.0..=meshing::case_writer::MAX_EXPANSION_RATIO)
-                    .speed(0.01),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-            let label = ui.label("Final layer thickness (relative to cell)");
-            ui.add(
-                egui::DragValue::new(&mut layers.final_layer_thickness)
-                    .range(0.01..=1.0)
-                    .speed(0.01),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-            let label = ui.label("Minimum thickness (relative to cell)");
-            let max_min = layers.final_layer_thickness;
-            ui.add(
-                egui::DragValue::new(&mut layers.min_thickness)
-                    .range(0.001..=max_min)
-                    .speed(0.005),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-        });
-        ui.weak(format!(
-            "Default: {} layers, expansion {}, final layer {}, minimum {} (OpenFOAM motorBike \
-             tutorial values).",
-            defaults.n_surface_layers,
-            defaults.expansion_ratio,
-            defaults.final_layer_thickness,
-            defaults.min_thickness
-        ));
+        egui::Grid::new("layer_settings_grid")
+            .num_columns(3)
+            .spacing([crate::theme::space::M, crate::theme::space::XS])
+            .show(ui, |ui| {
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Layers per wall patch",
+                    crate::hid!("mesh.layers"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut layers.n_surface_layers)
+                        .range(1..=meshing::case_writer::MAX_SURFACE_LAYERS),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(
+                    ui,
+                    &format!("layers (1–{})", meshing::case_writer::MAX_SURFACE_LAYERS),
+                );
+                ui.end_row();
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Expansion ratio",
+                    crate::hid!("mesh.expansion_ratio"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut layers.expansion_ratio)
+                        .range(1.0..=meshing::case_writer::MAX_EXPANSION_RATIO)
+                        .speed(0.01),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(ui, "× per layer");
+                ui.end_row();
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Final layer thickness (relative to cell)",
+                    crate::hid!("mesh.final_layer_thickness"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut layers.final_layer_thickness)
+                        .range(0.01..=1.0)
+                        .speed(0.01),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(ui, "× local cell");
+                ui.end_row();
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Minimum thickness (relative to cell)",
+                    crate::hid!("mesh.min_thickness"),
+                );
+                let max_min = layers.final_layer_thickness;
+                ui.add(
+                    egui::DragValue::new(&mut layers.min_thickness)
+                        .range(0.001..=max_min)
+                        .speed(0.005),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(ui, "× local cell");
+                ui.end_row();
+            });
+        ui.add_space(crate::theme::space::XS);
+        kit::note(
+            ui,
+            &format!(
+                "Default: {} layers, expansion {}, final layer {}, minimum {} (OpenFOAM \
+                 motorBike tutorial values).",
+                defaults.n_surface_layers,
+                defaults.expansion_ratio,
+                defaults.final_layer_thickness,
+                defaults.min_thickness
+            ),
+        );
     }
 
     /// TOR-02-Ioz8qju: the y-plus first-layer-thickness calculator panel, with the Cf formula it
     /// uses stated alongside the result. UX Baseline "Forms": every field is labelled, and an
     /// invalid field's error is shown next to it and takes focus.
     pub fn render_yplus_calculator(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.label("y-plus calculator");
+        crate::widgets::kit::tagged_section(
+            ui,
+            "mesh_yplus_section",
+            "Tools",
+            "y-plus calculator",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.yplus_target"));
+            },
+            |ui| self.render_yplus_body(ui),
+        );
+    }
+
+    fn render_yplus_body(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
         let focus = self.yplus_focus.take();
         let error = self.yplus_error.clone();
-        egui::Grid::new("yplus_calculator_grid").show(ui, |ui| {
-            for (i, value) in [
-                &mut self.yplus_freestream_speed,
-                &mut self.yplus_reference_length,
-                &mut self.yplus_density,
-                &mut self.yplus_viscosity,
-                &mut self.yplus_target_y_plus,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let label = ui.label(YPLUS_FIELDS[i].0);
-                let response = ui
-                    .add(egui::TextEdit::singleline(value).id(yplus_field_id(i)))
-                    .labelled_by(label.id);
-                if focus == Some(i) {
-                    response.request_focus();
-                }
-                match &error {
-                    Some((field, message)) if *field == i => {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
+        let message_width = (ui.available_width() - 420.0).max(200.0);
+        egui::Grid::new("yplus_calculator_grid")
+            .num_columns(4)
+            .spacing([crate::theme::space::M, crate::theme::space::XS])
+            .show(ui, |ui| {
+                for (i, value) in [
+                    &mut self.yplus_freestream_speed,
+                    &mut self.yplus_reference_length,
+                    &mut self.yplus_density,
+                    &mut self.yplus_viscosity,
+                    &mut self.yplus_target_y_plus,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let label = ui.label(YPLUS_FIELDS[i].0);
+                    let response = ui
+                        .add_sized(
+                            [120.0, ui.spacing().interact_size.y],
+                            egui::TextEdit::singleline(value).id(yplus_field_id(i)),
+                        )
+                        .labelled_by(label.id);
+                    if focus == Some(i) {
+                        response.request_focus();
                     }
-                    _ => {
-                        ui.label("");
+                    kit::unit_label(ui, YPLUS_FIELDS[i].2);
+                    match &error {
+                        Some((field, message)) if *field == i => {
+                            kit::field_error(ui, message, message_width);
+                        }
+                        _ => {
+                            ui.label("");
+                        }
                     }
+                    ui.end_row();
                 }
-                ui.end_row();
-            }
-        });
-        if ui.button("Calculate").clicked() {
+            });
+        ui.add_space(crate::theme::space::XS);
+        if kit::secondary_button(ui, "Calculate").clicked() {
             self.calculate_yplus();
         }
-        ui.label(yplus::CF_FORMULA_STATEMENT);
         match &self.yplus_result {
             Some(Ok(value)) => {
-                ui.label(format!("First-layer thickness: {value:.3e} m"));
+                ui.horizontal(|ui| {
+                    ui.label(format!("First-layer thickness: {value:.3e} m"));
+                });
             }
             Some(Err(message)) if self.yplus_error.is_none() => {
-                ui.colored_label(ui.visuals().error_fg_color, message);
+                kit::field_error(ui, message, ui.available_width());
             }
             _ => {}
         }
+        kit::note(ui, yplus::CF_FORMULA_STATEMENT);
     }
 
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: progress indicator always visible; Cancel only once the
     /// run has been going for at least `CANCEL_AFTER`. Mirrors
     /// `GeometryWorkspace::render_loading_state`'s elapsed-time gate.
-    pub fn render_loading_state(ui: &mut egui::Ui, elapsed: Duration) -> bool {
-        ui.label("Generating mesh…");
-        ui.spinner();
+    /// `stage` ("Running snappyHexMesh") is shown under the title.
+    pub fn render_loading_state(ui: &mut egui::Ui, elapsed: Duration, stage: Option<&str>) -> bool {
+        use crate::widgets::kit;
+        ui.horizontal(|ui| {
+            kit::spinner(ui, crate::theme::icon_size::MD);
+            ui.label(crate::theme::font::semibold(ui.ctx(), "Generating mesh…"));
+            ui.label(
+                egui::RichText::new(format!("{} s", elapsed.as_secs()))
+                    .monospace()
+                    .color(crate::theme::color32(
+                        crate::theme::tokens_for(ui.visuals()).mid,
+                    )),
+            );
+        });
+        if let Some(stage) = stage {
+            ui.label(
+                egui::RichText::new(stage)
+                    .monospace()
+                    .color(crate::theme::color32(
+                        crate::theme::tokens_for(ui.visuals()).mid,
+                    )),
+            );
+        }
+        kit::progress_bar(ui, None, "Generating mesh");
         if elapsed >= CANCEL_AFTER {
-            ui.button("Cancel").clicked()
+            ui.add_space(crate::theme::space::XS);
+            kit::secondary_button(ui, "Cancel").clicked()
         } else {
             false
         }
@@ -1201,18 +1921,36 @@ impl MeshWorkspace {
             .map(|t| now.saturating_duration_since(t))
             .unwrap_or_default();
         let stage = self.current_stage.lock().ok().and_then(|s| *s);
-        if let Some(stage) = stage {
-            ui.label(format!("Running {}", stage.program()));
-        }
-        if self.mesh_stopping {
-            ui.label("Stopping the mesher…");
-            ui.spinner();
-            if ui.button(KILL_NOW_LABEL).clicked() {
-                self.kill_now();
-            }
-        } else if Self::render_loading_state(ui, elapsed) {
-            self.cancel_mesh();
-        }
+        let tk = crate::theme::tokens_for(ui.visuals());
+        crate::widgets::kit::summary_strip(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XS;
+                ui.label(crate::theme::font::label_tag(
+                    "Step 2 · Mesh",
+                    crate::theme::color32(tk.accent),
+                ));
+                let stage = stage
+                    .map(|s| format!("Running {}", s.program()))
+                    .or_else(|| self.is_preparing().then(|| PREPARING_TEXT.to_string()));
+                if self.mesh_stopping {
+                    ui.horizontal(|ui| {
+                        crate::widgets::kit::spinner(ui, crate::theme::icon_size::MD);
+                        ui.label(crate::theme::font::semibold(
+                            ui.ctx(),
+                            "Stopping the mesher…",
+                        ));
+                    });
+                    if let Some(stage) = &stage {
+                        ui.label(egui::RichText::new(stage).monospace());
+                    }
+                    if crate::widgets::kit::secondary_button(ui, KILL_NOW_LABEL).clicked() {
+                        self.kill_now();
+                    }
+                } else if Self::render_loading_state(ui, elapsed, stage.as_deref()) {
+                    self.cancel_mesh();
+                }
+            });
+        });
     }
 
     /// TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-GAvLFt0: Mesh was refused before any mesher
@@ -1295,11 +2033,22 @@ impl MeshWorkspace {
             banner_clicked: banner.ui(ui).clicked() && !banner.opens_settings(),
             ..ErrorAction::default()
         };
-        if banner.action_label == VIEW_LOG_LABEL && ui.button(REMESH_LABEL).clicked() {
-            action.remesh = true;
+        if banner.action_label == VIEW_LOG_LABEL {
+            ui.add_space(crate::theme::space::XS);
+            if crate::widgets::kit::button(
+                ui,
+                crate::widgets::kit::ButtonKind::Primary,
+                Some(crate::icons::Icon::Play),
+                REMESH_LABEL,
+                true,
+            )
+            .clicked()
+            {
+                action.remesh = true;
+            }
         }
         if let Some(problem) = &self.log_problem {
-            ui.colored_label(ui.visuals().error_fg_color, problem);
+            crate::widgets::kit::field_error(ui, problem, ui.available_width());
         }
         action
     }
@@ -1319,127 +2068,179 @@ impl MeshWorkspace {
     }
 
     fn render_populated_body(&mut self, ui: &mut egui::Ui, action: &mut PopulatedAction) {
+        use crate::theme::Status;
+        use crate::widgets::kit;
         let checks = self.checks().to_vec();
-        egui::Grid::new("mesh_check_table")
-            .striped(false)
-            .show(ui, |ui| {
-                ui.label("Check");
-                ui.label("Value");
-                ui.label("Limit");
-                ui.label("Status");
-                ui.end_row();
-                for (i, check) in checks.iter().enumerate() {
-                    let selected = self.highlighted_check == Some(i);
-                    if crate::widgets::selectable::selectable_label(ui, selected, &check.name)
-                        .clicked()
-                    {
-                        action.row_clicked = Some(i);
-                    }
-                    // TOR-02-O3QQncJ: the measured value exactly as checkMesh printed it.
-                    if check.value_text.is_empty() {
-                        ui.label(format!("{}", check.value));
-                    } else {
-                        ui.label(&check.value_text);
-                    }
-                    ui.label(&check.limit);
-                    // Issue #81: an advisory -allGeometry row never fails the mesh; past its
-                    // threshold it says so in text, in the warning colour.
-                    match check.advisory {
-                        Some(true) => {
-                            ui.colored_label(ui.visuals().warn_fg_color, check.status_text());
+        let highlighted = self.highlighted_check;
+        kit::tagged_section(
+            ui,
+            "mesh_checks_section",
+            "Quality",
+            "Mesh checks",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("quality.gate"));
+            },
+            |ui| {
+                let columns = [
+                    kit::Column {
+                        header: "Check",
+                        numeric: false,
+                        width: 0.0,
+                    },
+                    kit::Column {
+                        header: "Value",
+                        numeric: true,
+                        width: 120.0,
+                    },
+                    kit::Column {
+                        header: "Limit",
+                        numeric: true,
+                        width: 120.0,
+                    },
+                    kit::Column {
+                        header: "Status",
+                        numeric: false,
+                        width: 220.0,
+                    },
+                ];
+                let click = kit::data_table(
+                    ui,
+                    "mesh_check_table",
+                    &columns,
+                    checks.len(),
+                    28.0 * checks.len().max(1) as f32,
+                    |row| highlighted == Some(row),
+                    |ui, row, col| {
+                        let check = &checks[row];
+                        match col {
+                            0 => {
+                                ui.label(&check.name);
+                                crate::help::info(ui, crate::help::quality_topic(&check.name));
+                            }
+                            // TOR-02-O3QQncJ: the measured value exactly as checkMesh printed it.
+                            1 => {
+                                let value = if check.value_text.is_empty() {
+                                    format!("{}", check.value)
+                                } else {
+                                    check.value_text.clone()
+                                };
+                                ui.label(egui::RichText::new(value).monospace());
+                            }
+                            2 => {
+                                ui.label(egui::RichText::new(&check.limit).monospace());
+                            }
+                            // Issue #81: an advisory -allGeometry row never fails the mesh;
+                            // past its threshold it says so in text, in the warning colour.
+                            _ => {
+                                let status = match check.advisory {
+                                    Some(true) => Status::Warn,
+                                    Some(false) => Status::Ok,
+                                    None if check.passed => Status::Ok,
+                                    None => Status::Error,
+                                };
+                                kit::status_chip(ui, status, check.status_text());
+                            }
                         }
-                        Some(false) => {
-                            ui.label(check.status_text());
-                        }
-                        None if check.passed => {
-                            ui.label(check.status_text());
-                        }
-                        None => {
-                            ui.strong(check.status_text());
-                        }
-                    }
-                    ui.end_row();
+                    },
+                    |row, r| {
+                        r.clone().on_hover_text(if checks[row].passed {
+                            "Click to highlight this check's cells in the view"
+                        } else {
+                            "Click to highlight the failed cells in the view"
+                        });
+                    },
+                );
+                if click.row.is_some() {
+                    action.row_clicked = click.row;
                 }
-            });
-        if checks.iter().any(|c| c.advisory.is_some()) {
-            ui.label(ADVISORY_NOTE);
-        }
+                if checks.iter().any(|c| c.advisory.is_some()) {
+                    ui.add_space(crate::theme::space::XS);
+                    kit::note(ui, ADVISORY_NOTE);
+                }
+            },
+        );
         if let Some(index) = action.row_clicked {
             self.toggle_highlighted_check(index);
         }
+        if self.highlight_loading() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(HIGHLIGHT_LOADING_TEXT);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if let Some(highlight) = &self.highlight {
-            ui.label(format!(
-                "Highlighting {} failed cells in the viewport.",
-                highlight.cells.len()
-            ));
+            kit::field_message(
+                ui,
+                Status::Info,
+                &format!(
+                    "Highlighting {} failed cells in the viewport.",
+                    highlight.cells.len()
+                ),
+                ui.available_width(),
+            );
         }
         if let Some(problem) = &self.highlight_problem {
-            ui.colored_label(ui.visuals().error_fg_color, problem);
+            kit::field_error(ui, problem, ui.available_width());
         }
         // TOR-02-EioUsOx: a failed check StokesFOAM computes itself names its problem and fix.
         for check in checks.iter().filter(|c| !c.passed) {
             if let Some(problem) = &check.problem {
-                ui.colored_label(ui.visuals().error_fg_color, problem);
+                kit::field_error(ui, problem, ui.available_width());
             }
         }
 
-        // TOR-02-u3UOhXx: one row per wall patch from snappyHexMesh's layer-addition summary,
-        // the percentage exactly as the log printed it; an explicit empty state otherwise.
-        let layer_coverage = self.layer_coverage().to_vec();
-        ui.separator();
-        ui.label("Layer Coverage");
-        if layer_coverage.is_empty() {
-            ui.label(LAYER_COVERAGE_EMPTY_TEXT);
-        } else {
-            egui::Grid::new("layer_coverage_table")
-                .striped(false)
-                .show(ui, |ui| {
-                    ui.label("Patch");
-                    ui.label("Faces");
-                    ui.label("Average layers");
-                    ui.label("Layer thickness (% of requested)");
-                    ui.end_row();
-                    for row in &layer_coverage {
-                        ui.label(&row.patch);
-                        ui.label(row.faces.to_string());
-                        ui.label(row.average_layers.to_string());
-                        ui.label(format!("{}%", row.percent));
-                        ui.end_row();
-                    }
-                });
-        }
-        if let Some(n) = self.last_outcome.as_ref().and_then(|o| o.snappy_processes) {
-            ui.label(format!("snappyHexMesh log: nProcs {n}"));
-        }
-
         if let Some(problem) = &self.suggested_fix_problem {
-            ui.separator();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Suggested Fix").strong());
+            Self::suggested_fix_card(ui, |ui| {
                 ui.label(problem.as_str());
             });
         }
         if let Some(fix) = &self.suggested_fix {
             let remedy = fix.remedy.clone();
-            ui.separator();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Suggested Fix").strong());
-                ui.label(remedy);
-                if ui.button("Apply and Re-mesh").clicked() {
-                    action.apply_fix = self.apply_suggested_fix();
-                }
+            let mut apply = false;
+            Self::suggested_fix_card(ui, |ui| {
+                ui.add(egui::Label::new(remedy).wrap());
+                ui.add_space(crate::theme::space::XS);
+                apply = kit::primary_button(ui, "Apply and Re-mesh").clicked();
             });
+            if apply {
+                action.apply_fix = self.apply_suggested_fix();
+            }
         }
 
-        ui.separator();
+        // The quality gate: what Case Setup needs, and the override when one is allowed.
+        ui.add_space(crate::theme::space::S);
         if self.case_setup_unlocked() {
-            ui.label("Case Setup is unlocked.");
+            kit::field_message(
+                ui,
+                Status::Ok,
+                "Case Setup is unlocked.",
+                ui.available_width(),
+            );
         } else if self.non_overridable_failure() {
             // TOR-02-JUj2d4X: no override is offered for a named patch with 0 faces.
-            ui.label("Case Setup stays locked until every named patch has faces in the mesh.");
+            kit::field_message(
+                ui,
+                Status::Warn,
+                "Case Setup stays locked until every named patch has faces in the mesh.",
+                ui.available_width(),
+            );
         } else {
             let response = ui
-                .push_id("mesh_override_open_button", |ui| ui.button("Override…"))
+                .push_id("mesh_override_open_button", |ui| {
+                    ui.horizontal(|ui| {
+                        kit::field_message(
+                            ui,
+                            Status::Warn,
+                            "Case Setup is locked: a check failed.",
+                            320.0,
+                        );
+                        kit::secondary_button(ui, "Override…")
+                    })
+                    .inner
+                })
                 .inner;
             self.override_button_id = Some(response.id);
             if response.clicked() {
@@ -1449,6 +2250,111 @@ impl MeshWorkspace {
                 self.override_write_error = None;
             }
         }
+
+        // TOR-02-u3UOhXx: one row per wall patch from snappyHexMesh's layer-addition summary,
+        // the percentage exactly as the log printed it; an explicit empty state otherwise.
+        let layer_coverage = self.layer_coverage().to_vec();
+        let processes = self.last_outcome.as_ref().and_then(|o| o.snappy_processes);
+        kit::tagged_section(
+            ui,
+            "mesh_layer_coverage_section",
+            "Layers",
+            "Layer Coverage",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.layer_coverage"));
+            },
+            |ui| {
+                if layer_coverage.is_empty() {
+                    kit::note(ui, LAYER_COVERAGE_EMPTY_TEXT);
+                } else {
+                    let columns = [
+                        kit::Column {
+                            header: "Patch",
+                            numeric: false,
+                            width: 0.0,
+                        },
+                        kit::Column {
+                            header: "Faces",
+                            numeric: true,
+                            width: 96.0,
+                        },
+                        kit::Column {
+                            header: "Average layers",
+                            numeric: true,
+                            width: 150.0,
+                        },
+                        kit::Column {
+                            header: "Layer thickness (% of requested)",
+                            numeric: true,
+                            width: 280.0,
+                        },
+                    ];
+                    kit::data_table(
+                        ui,
+                        "layer_coverage_table",
+                        &columns,
+                        layer_coverage.len(),
+                        28.0 * 8.0,
+                        |_| false,
+                        |ui, row, col| {
+                            let r = &layer_coverage[row];
+                            match col {
+                                0 => {
+                                    ui.label(&r.patch);
+                                }
+                                1 => {
+                                    ui.label(egui::RichText::new(r.faces.to_string()).monospace());
+                                }
+                                2 => {
+                                    ui.label(
+                                        egui::RichText::new(r.average_layers.to_string())
+                                            .monospace(),
+                                    );
+                                }
+                                _ => {
+                                    ui.label(
+                                        egui::RichText::new(format!("{}%", r.percent)).monospace(),
+                                    );
+                                }
+                            }
+                        },
+                        |_, _| {},
+                    );
+                }
+                if let Some(n) = processes {
+                    ui.add_space(crate::theme::space::XS);
+                    kit::unit_label(ui, &format!("snappyHexMesh log: nProcs {n}"));
+                }
+            },
+        );
+    }
+
+    /// The Suggested Fix card: a hairline frame with its title, the text, and its action.
+    fn suggested_fix_card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+        let tk = crate::theme::tokens_for(ui.visuals());
+        ui.add_space(crate::theme::space::S);
+        egui::Frame::none()
+            .fill(crate::theme::color32(tk.fill))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                crate::theme::color32(tk.hairline),
+            ))
+            .rounding(egui::Rounding::same(crate::theme::radius::LG))
+            .inner_margin(egui::Margin::same(crate::theme::space::M))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    crate::icons::icon(
+                        ui,
+                        crate::icons::Icon::Info,
+                        crate::theme::icon_size::SM,
+                        crate::theme::color32(tk.accent),
+                    );
+                    ui.label(crate::theme::font::semibold(ui.ctx(), "Suggested Fix"));
+                });
+                body(ui);
+            });
     }
 
     fn close_override_dialog(&mut self, ctx: &egui::Context) {
@@ -1582,20 +2488,30 @@ pub struct ScreenAction {
 }
 
 impl MeshWorkspace {
-    /// The Mesh Workspace body for its current state (the 3D viewport, which `gui.rs` owns, is
-    /// drawn above this in the Populated state). `now` drives the Loading state's Cancel gate.
+    /// The Mesh Workspace for its current state: `render_header` then `render_body` (in the
+    /// Populated state `gui.rs` draws the 3D viewport, which it owns, between the two). `now`
+    /// drives the Loading state's Cancel gate.
     pub fn render_screen(&mut self, ui: &mut egui::Ui, now: Instant) -> ScreenAction {
+        let mut action = self.render_header(ui, now);
+        let body = self.render_body(ui);
+        action.start_mesh |= body.start_mesh;
+        action.view_log |= body.view_log;
+        action.browse_zone = action.browse_zone.or(body.browse_zone);
+        action
+    }
+
+    /// The top of the screen: the summary strip with the state's primary action (Empty: "Mesh";
+    /// Populated: the cell count, check chips, gate and "Re-mesh"), the Loading progress, or the
+    /// Error banner with "Re-mesh".
+    pub fn render_header(&mut self, ui: &mut egui::Ui, now: Instant) -> ScreenAction {
         let mut action = ScreenAction::default();
         match self.state {
             ScreenState::Empty => {
-                let mesh_button = Self::render_empty_state(ui);
+                let mesh_button = self.render_empty_state(ui);
                 self.take_restored_focus(ui, &mesh_button);
                 if mesh_button.clicked() {
                     action.start_mesh = true;
                 }
-                self.render_core_count_field(ui);
-                action.browse_zone = self.render_resolution(ui).browse_zone;
-                self.render_layer_settings(ui);
             }
             ScreenState::Loading => {
                 if !self.poll_mesh() {
@@ -1617,12 +2533,37 @@ impl MeshWorkspace {
                         self.state = ScreenState::Empty;
                     }
                 }
-                // Re-mesh uses these settings, so they stay editable here.
-                self.render_core_count_field(ui);
-                action.browse_zone = self.render_resolution(ui).browse_zone;
-                self.render_layer_settings(ui);
             }
             ScreenState::Populated => {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(
+                    ui,
+                    self.modal_open(),
+                    |ui| {
+                        // Issue #55: the resolution is editable here, so a new run with it must be
+                        // one click away (seen on screen: no way to mesh again otherwise).
+                        if self.render_populated_summary(ui) {
+                            action.start_mesh = true;
+                        }
+                    },
+                );
+            }
+        }
+        action
+    }
+
+    /// Below the header (and the viewport): the Populated state's checks, fix, gate and layer
+    /// coverage, then the settings a run uses (every state but Loading; Re-mesh uses them, so
+    /// they stay editable on the Error state too).
+    pub fn render_body(&mut self, ui: &mut egui::Ui) -> ScreenAction {
+        let mut action = ScreenAction::default();
+        match self.state {
+            ScreenState::Empty | ScreenState::Error => {
+                action.browse_zone = self.render_settings(ui).browse_zone;
+            }
+            ScreenState::Loading => {}
+            ScreenState::Populated => {
+                self.poll_topology();
+                self.prefetch_topology();
                 if self.render_populated_state(ui).apply_fix {
                     action.start_mesh = true;
                 }
@@ -1630,16 +2571,7 @@ impl MeshWorkspace {
                     ui,
                     self.modal_open(),
                     |ui| {
-                        // Issue #55: the resolution is editable here, so a new run with it must be
-                        // one click away (seen on screen: no way to mesh again otherwise).
-                        let remesh = ui.button(REMESH_LABEL);
-                        self.take_restored_focus(ui, &remesh);
-                        if remesh.clicked() {
-                            action.start_mesh = true;
-                        }
-                        self.render_core_count_field(ui);
-                        action.browse_zone = self.render_resolution(ui).browse_zone;
-                        self.render_layer_settings(ui);
+                        action.browse_zone = self.render_settings(ui).browse_zone;
                     },
                 );
             }
@@ -1664,6 +2596,19 @@ impl MeshWorkspace {
             }
         }
     }
+}
+
+/// "1234567" → "1,234,567": a count as the summary strip shows it.
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1907,6 +2852,64 @@ pub(crate) mod tests {
         screen_frame(ctx, workspace, vec![pointer(pos, false)], now, project_dir)
     }
 
+    // ---- Epic czhzI0d: the mesh's basis ---------------------------------------------------
+
+    /// TOR-06-7j3FtMm / TOR-06-EA4pCRv: a successful mesh run takes the basis recorded when it
+    /// started and clears the out-of-date mark; a failed run changes neither.
+    #[test]
+    fn test_tor_06_ea4pcrv_a_fresh_successful_mesh_takes_its_basis_and_clears_the_mark() {
+        use crate::mesh_currency::{MeshBasis, OutOfDate};
+        let basis = MeshBasis::from_case_inputs(&serde_json::json!({
+            "geometry": { "domain": { "upstream_chords": 1.0 } },
+            "mesh_settings": {},
+        }));
+        let mark = OutOfDate::new(4, "Domain upstream (chords)");
+        let mut ws = workspace();
+        ws.out_of_date = Some(mark.clone());
+        ws.pending_basis = Some(basis.clone());
+
+        // A run whose mesher failed leaves the mark and takes no basis.
+        ws.finish_mesh(MeshRunOutcome {
+            stage_failed: Some(MeshStage::SnappyHexMesh),
+            ..MeshRunOutcome::default()
+        });
+        assert_eq!(ws.state, ScreenState::Error);
+        assert_eq!(ws.out_of_date, Some(mark.clone()));
+        assert_eq!(ws.built_from, None);
+        // So does one whose checkMesh reported nothing.
+        ws.finish_mesh(MeshRunOutcome::default());
+        assert_eq!(ws.out_of_date, Some(mark));
+        assert_eq!(ws.built_from, None);
+
+        // A cancelled run neither.
+        ws.finish_mesh(MeshRunOutcome {
+            cancelled: true,
+            ..MeshRunOutcome::default()
+        });
+        assert_eq!(ws.built_from, None);
+
+        // A run that meshed and checked takes the basis it started with, and clears the mark.
+        ws.finish_mesh(MeshRunOutcome {
+            checks: vec![QualityCheck {
+                name: "Skewness".to_string(),
+                value: 2.0,
+                value_text: "2".to_string(),
+                limit: "max 4".to_string(),
+                passed: true,
+                failed_cells: vec![],
+                failed_cells_problem: None,
+                advisory: None,
+                overridable_blocked: false,
+                problem: None,
+            }],
+            ..MeshRunOutcome::default()
+        });
+        assert_eq!(ws.state, ScreenState::Populated, "{:?}", ws.error);
+        assert_eq!(ws.out_of_date, None);
+        assert_eq!(ws.built_from, Some(basis));
+        assert_eq!(ws.pending_basis, None);
+    }
+
     // ---- TOR-02-yyvFKQN -----------------------------------------------------------------
 
     /// TOR-02-yyvFKQN: Given a geometry with named patches and a defined domain, When the user
@@ -1977,7 +2980,7 @@ pub(crate) mod tests {
         let texts = text_list(&output);
         let header = texts
             .iter()
-            .position(|t| t == "Status")
+            .position(|t| t == "STATUS")
             .expect("table header");
         assert_eq!(
             texts[header + 1..header + 5],
@@ -2315,13 +3318,13 @@ pub(crate) mod tests {
         let texts = text_list(&output);
         let header = texts
             .iter()
-            .position(|t| t == "Check")
+            .position(|t| t == "CHECK")
             .expect("table header");
         let expected = [
-            "Check",
-            "Value",
-            "Limit",
-            "Status",
+            "CHECK",
+            "VALUE",
+            "LIMIT",
+            "STATUS",
             "Non-orthogonality",
             "82.4",
             "max 70",
@@ -2684,6 +3687,7 @@ pub(crate) mod tests {
         };
         let mut mm = reopened(LengthUnit::Millimetre);
         assert_eq!(mm.toggle_highlighted_check(skewness), Vec::<usize>::new());
+        mm.wait_for_topology();
         assert!(mm.highlight.is_none());
         assert_eq!(
             mm.highlight_problem.as_deref(),
@@ -2695,8 +3699,108 @@ pub(crate) mod tests {
         );
 
         let mut m = reopened(LengthUnit::Metre);
-        assert_eq!(m.toggle_highlighted_check(skewness), vec![3, 4]);
+        m.toggle_highlighted_check(skewness);
+        m.wait_for_topology();
+        assert_eq!(m.highlight.map(|h| h.cells), Some(vec![3, 4]));
         assert!(m.highlight_problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Performance audit: Mesh is acknowledged on the click's frame — while the run's thread
+    /// checks the geometry and writes the case, the screen says so with a progress state.
+    #[test]
+    fn test_mesh_click_shows_preparing_until_the_case_is_written() {
+        let ctx = egui::Context::default();
+        let mut ws = workspace();
+        let dir = ws.case_dir.clone();
+        assert!(ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(StubBackend::new()),
+        ));
+        assert_eq!(ws.state, ScreenState::Loading);
+        assert!(ws.is_preparing());
+        // Hold the thread's report back for this frame, as if it were still writing.
+        let (_idle_tx, idle_rx) = mpsc::channel();
+        let report = ws.pending_mesh.replace(idle_rx);
+        let (output, _) = screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        assert!(text_list(&output).contains(&PREPARING_TEXT.to_string()));
+        ws.pending_mesh = report;
+        ws.wait_for_preparation();
+        assert!(dir.join("system/snappyHexMeshDict").exists());
+        wait_for_run(&mut ws);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reopened project's failed-cell mesh, written straight to disk: the 6-cell fixture
+    /// mesh and an outcome whose skewness check failed cells 3 and 4.
+    fn reopened_failed_skewness() -> MeshWorkspace {
+        let ws = workspace();
+        for (path, text) in fixtures::block_row_polymesh_files(6) {
+            let path = ws.case_dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        MeshWorkspace {
+            state: ScreenState::Populated,
+            last_outcome: Some(MeshRunOutcome {
+                checks: vec![QualityCheck {
+                    name: "Max skewness".to_string(),
+                    value: 5.2,
+                    value_text: "5.2".to_string(),
+                    limit: "max 4".to_string(),
+                    passed: false,
+                    failed_cells: vec![3, 4],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..ws
+        }
+    }
+
+    /// Performance audit: clicking a failed check whose mesh is not read yet returns at once
+    /// with "Reading the mesh…" showing, and highlights the cells when the background read
+    /// arrives — the mesh is never read on the click's frame.
+    #[test]
+    fn test_highlight_reads_the_mesh_off_the_ui_thread() {
+        let ctx = egui::Context::default();
+        let mut ws = reopened_failed_skewness();
+        let dir = ws.case_dir.clone();
+        assert_eq!(ws.toggle_highlighted_check(0), Vec::<usize>::new());
+        assert!(ws.highlight_loading());
+        assert!(ws.topology.is_none(), "the click itself reads nothing");
+        let (output, _) = screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        if ws.highlight_loading() {
+            assert!(text_list(&output).contains(&HIGHLIGHT_LOADING_TEXT.to_string()));
+        }
+        ws.wait_for_topology();
+        assert!(!ws.highlight_loading());
+        assert_eq!(
+            ws.highlight.as_ref().map(|h| h.cells.clone()),
+            Some(vec![3, 4])
+        );
+        // Cleared and clicked again: the mesh read once is reused, synchronously.
+        ws.toggle_highlighted_check(0);
+        assert_eq!(ws.toggle_highlighted_check(0), vec![3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Performance audit: a restored outcome with failed cells has its mesh read ahead on the
+    /// first frame that shows it, so the first click finds it already read.
+    #[test]
+    fn test_restored_failed_outcome_reads_its_mesh_ahead() {
+        let ctx = egui::Context::default();
+        let mut ws = reopened_failed_skewness();
+        let dir = ws.case_dir.clone();
+        screen_frame(&ctx, &mut ws, vec![], Instant::now(), &dir);
+        assert!(ws.topology_job.is_some() || ws.topology.is_some());
+        ws.wait_for_topology();
+        assert_eq!(ws.toggle_highlighted_check(0), vec![3, 4]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3334,6 +4438,7 @@ pub(crate) mod tests {
                 Box::new(StubBackend::new())
             },
         );
+        workspace.wait_for_preparation();
 
         assert_eq!(workspace.state, ScreenState::Error);
         assert_eq!(
@@ -3371,6 +4476,7 @@ pub(crate) mod tests {
                 Box::new(StubBackend::new())
             },
         );
+        workspace.wait_for_preparation();
 
         assert_eq!(workspace.state, ScreenState::Error);
         assert_eq!(

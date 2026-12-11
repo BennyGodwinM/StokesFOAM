@@ -66,6 +66,16 @@ pub struct MeshState {
     /// in files saved before it was recorded.
     #[serde(default)]
     pub disk_stamp: Option<u64>,
+    /// Epic czhzI0d (TOR-06-7j3FtMm / TOR-06-EA4pCRv): the mesh-relevant case inputs the current
+    /// mesh was built from, recorded when a mesh run succeeds. `None` in files saved before it
+    /// was recorded.
+    #[serde(default)]
+    pub built_from: Option<crate::mesh_currency::MeshBasis>,
+    /// Epic czhzI0d (TOR-06-7j3FtMm): set when a suppression or roll-back changed what the mesh
+    /// was built from, naming the change; cleared only by a state comparison finding 0
+    /// differences from `built_from`, or by meshing again.
+    #[serde(default)]
+    pub out_of_date: Option<crate::mesh_currency::OutOfDate>,
 }
 
 /// The Case Setup Wizard's (S-03) state.
@@ -308,6 +318,8 @@ impl ProjectState {
                 material_point: mesh.material_point,
                 num_cores: mesh.cores.value,
                 disk_stamp: mesh.disk_stamp,
+                built_from: mesh.built_from.clone(),
+                out_of_date: mesh.out_of_date.clone(),
             },
             case_setup: CaseSetupState {
                 wizard: case_setup.wizard.clone(),
@@ -361,6 +373,8 @@ impl ProjectState {
         mesh.restore_settings(&self.mesh.mesh_settings);
         mesh.material_point = self.mesh.material_point;
         mesh.disk_stamp = self.mesh.disk_stamp;
+        mesh.built_from = self.mesh.built_from.clone();
+        mesh.out_of_date = self.mesh.out_of_date.clone();
         // Issue #38: a restored mesh is in metres; its highlight converts back to this unit.
         mesh.length_unit = self.project.as_ref().map(|p| p.units.into());
         if let Some(n) = self.mesh.num_cores {
@@ -398,12 +412,140 @@ impl ProjectState {
     }
 }
 
-/// A cheap fingerprint of every screen's project state, for per-frame edit detection: the
-/// imported mesh is represented by its revision counter and patch face lists by a fast word
-/// hash, so the cost does not grow with the mesh's triangle count the way cloning and
-/// comparing a whole `ProjectState` does.
+#[cfg(test)]
+thread_local! {
+    /// How many times `fingerprint` has run on this thread (tests: an idle frame must not
+    /// compute one). Per thread, so tests running in parallel do not count each other's.
+    static FINGERPRINTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of fingerprints computed so far on this thread (tests only).
+#[cfg(test)]
+pub fn fingerprints_computed() -> u64 {
+    FINGERPRINTS.with(|n| n.get())
+}
+
+/// The revision counters of everything that changes a screen's project state without user
+/// input on the frame it happens: a mesh import, repair or wrap (`mesh_revision`), a finished
+/// mesh run (`MeshWorkspace::revision`). `gui.rs` fingerprints the state on a frame only when
+/// it had input, when one of these (or the app's own counter) moved, or when its periodic
+/// check is due — an idle frame computes nothing.
+pub fn revision_key(screens: Screens<'_>) -> [u64; 2] {
+    [screens.geometry.mesh_revision, screens.mesh.revision]
+}
+
+/// A large buffer's identity for the fingerprint: where it lives, how long it is, and a hash of
+/// up to 64 evenly spaced elements and the last one. Large buffers in the project state (a
+/// patch's face list, a mesh run's log and failed-cell lists) are replaced, never edited in
+/// place, so a changed buffer changes at least one of these; hashing a few samples keeps the
+/// fingerprint's cost independent of the project's size.
+#[derive(Serialize)]
+struct BufferKey {
+    ptr: usize,
+    len: usize,
+    sample: u64,
+}
+
+fn buffer_key<T: Copy>(data: &[T], word: impl Fn(T) -> u64) -> BufferKey {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let step = (data.len() / 64).max(1);
+    for &x in data.iter().step_by(step).chain(data.last()) {
+        h = (h ^ word(x))
+            .wrapping_mul(0x0000_0100_0000_01B3)
+            .rotate_left(23);
+    }
+    BufferKey {
+        ptr: data.as_ptr() as usize,
+        len: data.len(),
+        sample: h,
+    }
+}
+
+/// `MeshRunOutcome` with its two large parts (the log, each check's failed cells) by identity.
+/// Destructured field by field, so a field added to either type must be added here too.
+#[derive(Serialize)]
+struct OutcomeView<'a> {
+    stage_failed: &'a Option<meshing::runner::MeshStage>,
+    failure_cause: &'a Option<meshing::runner::FailureCause>,
+    log_text: BufferKey,
+    checks: Vec<CheckView<'a>>,
+    layer_coverage: &'a [meshing::layer_coverage::LayerCoverage],
+    snappy_processes: Option<u32>,
+    cancelled: bool,
+}
+
+#[derive(Serialize)]
+struct CheckView<'a> {
+    name: &'a str,
+    value: f64,
+    value_text: &'a str,
+    limit: &'a str,
+    passed: bool,
+    failed_cells: BufferKey,
+    failed_cells_problem: &'a Option<String>,
+    overridable_blocked: bool,
+    problem: &'a Option<String>,
+    advisory: Option<bool>,
+}
+
+fn outcome_view(outcome: &MeshRunOutcome) -> OutcomeView<'_> {
+    let MeshRunOutcome {
+        stage_failed,
+        failure_cause,
+        log_text,
+        checks,
+        layer_coverage,
+        snappy_processes,
+        cancelled,
+    } = outcome;
+    OutcomeView {
+        stage_failed,
+        failure_cause,
+        log_text: buffer_key(log_text.as_bytes(), u64::from),
+        checks: checks
+            .iter()
+            .map(|check| {
+                let meshing::quality_parser::QualityCheck {
+                    name,
+                    value,
+                    value_text,
+                    limit,
+                    passed,
+                    failed_cells,
+                    failed_cells_problem,
+                    overridable_blocked,
+                    problem,
+                    advisory,
+                } = check;
+                CheckView {
+                    name,
+                    value: *value,
+                    value_text,
+                    limit,
+                    passed: *passed,
+                    failed_cells: buffer_key(failed_cells, |c| c as u64),
+                    failed_cells_problem,
+                    overridable_blocked: *overridable_blocked,
+                    problem,
+                    advisory: *advisory,
+                }
+            })
+            .collect(),
+        layer_coverage,
+        snappy_processes: *snappy_processes,
+        cancelled: *cancelled,
+    }
+}
+
+/// A cheap fingerprint of every screen's project state, for edit detection: the imported mesh
+/// is represented by its revision counter, and patch face lists, the mesh log and failed-cell
+/// lists by their identity (`BufferKey`), so the cost does not grow with the mesh's triangle
+/// count or the log's length the way cloning and comparing a whole `ProjectState` does. The
+/// small remaining fields are fed to the hasher through `serde`. `gui.rs` calls this only on
+/// frames where something may have changed (`revision_key`).
 pub fn fingerprint(screens: Screens<'_>) -> u64 {
-    use std::hash::Hasher;
+    #[cfg(test)]
+    FINGERPRINTS.with(|n| n.set(n.get() + 1));
 
     #[derive(Serialize)]
     struct View<'a> {
@@ -413,16 +555,18 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         watertight_loop_count: usize,
         repair_report: &'a Option<RepairReport>,
         wrap_report: &'a Option<(WrapReport, Units)>,
-        patch_names: Vec<&'a str>,
+        patches: Vec<(&'a str, BufferKey)>,
         domain: &'a DomainBox,
         refinement_boxes: &'a [RefinementBox],
         material_point: [f32; 3],
-        last_outcome: &'a Option<MeshRunOutcome>,
+        last_outcome: Option<OutcomeView<'a>>,
         override_recorded: bool,
         mesh_settings: MeshSettings,
         mesh_material_point: [f32; 3],
         mesh_num_cores: Option<u32>,
         mesh_disk_stamp: Option<u64>,
+        mesh_built_from: Option<&'a str>,
+        mesh_out_of_date: &'a Option<crate::mesh_currency::OutOfDate>,
         wizard: &'a WizardState,
         step_index: usize,
         solved: bool,
@@ -434,7 +578,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
     struct HashWriter(std::collections::hash_map::DefaultHasher);
     impl std::io::Write for HashWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.write(buf);
+            std::hash::Hasher::write(&mut self.0, buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -455,21 +599,23 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         watertight_loop_count: geometry.watertight_loop_count,
         repair_report: &geometry.repair_report,
         wrap_report: &geometry.wrap_report,
-        patch_names: geometry
+        patches: geometry
             .patches
             .patches
             .iter()
-            .map(|p| p.name.as_str())
+            .map(|p| (p.name.as_str(), buffer_key(&p.face_indices, u64::from)))
             .collect(),
         domain: &geometry.domain,
         refinement_boxes: &geometry.refinement_boxes,
         material_point: geometry.material_point,
-        last_outcome: &mesh.last_outcome,
+        last_outcome: mesh.last_outcome.as_ref().map(outcome_view),
         override_recorded: mesh.override_recorded,
         mesh_settings: mesh.settings_for_save(),
         mesh_material_point: mesh.material_point,
         mesh_num_cores: mesh.cores.value,
         mesh_disk_stamp: mesh.disk_stamp,
+        mesh_built_from: mesh.built_from.as_ref().map(|b| b.fingerprint.as_str()),
+        mesh_out_of_date: &mesh.out_of_date,
         wizard: &case_setup.wizard,
         step_index: case_setup.step_index,
         solved: case_setup.solved,
@@ -480,24 +626,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
     let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
     // Serializing plain data into a hasher cannot fail.
     let _ = serde_json::to_writer(&mut writer, &view);
-    let mut hasher = writer.0;
-    for patch in &geometry.patches.patches {
-        hasher.write_u64(fast_hash_u32s(&patch.face_indices));
-    }
-    hasher.finish()
-}
-
-/// FNV-style mixing over 64-bit words — several times faster than SipHash on large face
-/// lists, and collision resistance against an adversary is not needed here.
-fn fast_hash_u32s(data: &[u32]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ data.len() as u64;
-    for chunk in data.chunks(2) {
-        let word = chunk[0] as u64 | (chunk.get(1).copied().unwrap_or(0) as u64) << 32;
-        h = (h ^ word)
-            .wrapping_mul(0x0000_0100_0000_01B3)
-            .rotate_left(23);
-    }
-    h
+    std::hash::Hasher::finish(&writer.0)
 }
 
 #[cfg(test)]
@@ -600,6 +729,16 @@ pub(crate) mod tests {
                 material_point: [0.25, 0.5, 0.0],
                 num_cores: Some(3),
                 disk_stamp: Some(0x5eed_0001),
+                built_from: Some(crate::mesh_currency::MeshBasis::from_case_inputs(
+                    &serde_json::json!({
+                        "geometry": { "domain": { "upstream_chords": 5.0 } },
+                        "mesh_settings": { "base_cell_size": 0.5 },
+                    }),
+                )),
+                out_of_date: Some(
+                    crate::mesh_currency::OutOfDate::new(4, "Domain upstream (chords)")
+                        .with_how(crate::mesh_currency::HowChanged::Suppressed),
+                ),
             },
             case_setup: CaseSetupState {
                 wizard: WizardState {
