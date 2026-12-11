@@ -394,6 +394,7 @@ pub(super) enum Command {
     ResetLayout,
     OpenInParaView,
     ParaViewSettings,
+    HelpTopics,
     About,
 }
 

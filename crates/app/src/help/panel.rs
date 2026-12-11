@@ -44,6 +44,9 @@ pub struct HelpState {
     pub presets: crate::presets::SharedLibrary,
     /// Keyboard focus was inside the panel at the end of the last frame (Escape closes it).
     focus_was_inside: bool,
+    /// Help > Help Topics or the palette asked for the current screen's topic; acted on at the
+    /// next `begin_frame`, where the screen on show is known.
+    screen_help_requested: bool,
 }
 
 impl Default for HelpState {
@@ -87,7 +90,25 @@ impl HelpState {
                 .and_then(|p| p.parent().map(PathBuf::from)),
             presets: std::sync::Arc::new(std::sync::Mutex::new(presets)),
             focus_was_inside: false,
+            screen_help_requested: false,
         }
+    }
+
+    /// Help > Help Topics (F1) and the palette's "Help Topics": opens the panel at the topic of
+    /// the screen on show, at the start of the next frame. Unlike F1 it never closes the panel.
+    pub fn request_screen_help(&mut self) {
+        self.screen_help_requested = true;
+    }
+
+    /// Opens the panel at the topic of workflow tab `tab`, remembering the focused control.
+    fn open_screen_help(&mut self, ctx: &egui::Context, tab: usize) {
+        if !self.open {
+            self.return_focus = ctx.memory(|m| m.focused());
+        }
+        self.back.clear();
+        self.topic = super::screen_topic(tab).to_string();
+        self.open = true;
+        self.focus_search = true;
     }
 
     /// Opens the panel at `topic` (keeping the previous topic for Back).
@@ -119,18 +140,18 @@ impl HelpState {
             self.open_at(&topic);
         }
         if modal_open {
+            self.screen_help_requested = false;
             return;
+        }
+        if std::mem::take(&mut self.screen_help_requested) {
+            self.open_screen_help(ctx, tab);
         }
         let f1 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1));
         if f1 {
             if self.open {
                 self.close(ctx);
             } else {
-                self.return_focus = ctx.memory(|m| m.focused());
-                self.back.clear();
-                self.topic = super::screen_topic(tab).to_string();
-                self.open = true;
-                self.focus_search = true;
+                self.open_screen_help(ctx, tab);
             }
         }
     }

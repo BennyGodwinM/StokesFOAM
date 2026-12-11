@@ -76,6 +76,8 @@ struct NativeMenu {
     /// Destroyed only in `Drop`, under the test lock (see `lock_native_menus`).
     menu: std::mem::ManuallyDrop<Menu>,
     about_id: muda::MenuId,
+    /// Help > Help Topics (F1): the help panel at the current screen's topic.
+    help_topics_id: muda::MenuId,
     open_project_id: muda::MenuId,
     export_report_id: muda::MenuId,
     settings_id: muda::MenuId,
@@ -101,6 +103,9 @@ struct NativeMenu {
     paraview_open_id: muda::MenuId,
     paraview_settings_id: muda::MenuId,
 }
+
+/// Help > Help Topics (F1) and its palette entry: the help panel at the current screen's topic.
+const HELP_TOPICS_MENU_TEXT: &str = "Help Topics";
 
 /// Issue #53: View > Reset Layout — puts every dock panel back where it starts.
 const RESET_LAYOUT_MENU_TEXT: &str = "Reset Layout";
@@ -341,7 +346,13 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = window_menu.append(&PredefinedMenuItem::minimize(Some("Minimize")));
 
     let help_menu = Submenu::new("Help", true);
+    let help_topics_item = MenuItem::new(
+        HELP_TOPICS_MENU_TEXT,
+        true,
+        Some(Accelerator::new(None, Code::F1)),
+    );
     let about_item = MenuItem::new("About StokesFOAM", true, None::<Accelerator>);
+    let _ = help_menu.append(&help_topics_item);
     let _ = help_menu.append(&about_item);
 
     let _ = menu.append(&file_menu);
@@ -354,6 +365,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
     NativeMenu {
         menu: std::mem::ManuallyDrop::new(menu),
         about_id: about_item.id().clone(),
+        help_topics_id: help_topics_item.id().clone(),
         open_project_id: open_project_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
         settings_id: settings_item.id().clone(),
@@ -3974,6 +3986,13 @@ impl StokesFoamApp {
             Icon::Geometry,
             true,
         );
+        add(
+            Command::HelpTopics,
+            HELP_TOPICS_MENU_TEXT,
+            "F1",
+            Icon::Help,
+            true,
+        );
         add(Command::About, "About StokesFOAM", "", Icon::Info, true);
         entries
     }
@@ -3995,6 +4014,7 @@ impl StokesFoamApp {
             Command::ResetLayout => self.workspace.actions.push(workspace::Action::Reset),
             Command::OpenInParaView => self.paraview_open_command(),
             Command::ParaViewSettings => self.paraview.settings.open_screen(None),
+            Command::HelpTopics => self.help.request_screen_help(),
             Command::About => self.show_about = true,
         }
     }
@@ -5064,6 +5084,8 @@ impl StokesFoamApp {
     fn handle_menu_event(&mut self, id: &muda::MenuId, modal_open: bool) {
         if *id == self.native_menu.about_id {
             self.show_about = true;
+        } else if *id == self.native_menu.help_topics_id && !modal_open {
+            self.help.request_screen_help();
         } else if *id == self.native_menu.open_project_id && !modal_open {
             self.open_existing_project();
         } else if *id == self.native_menu.export_report_id && !modal_open {

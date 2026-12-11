@@ -17,6 +17,46 @@ fn test_palette_redo_shows_ctrl_y_like_the_edit_menu() {
     assert_eq!(redo.shortcut, "Ctrl+Y");
 }
 
+/// Help > Help Topics (F1) and the palette's "Help Topics" open the help panel at the topic of
+/// the screen on show; neither closes a panel already open.
+#[test]
+fn test_help_topics_menu_item_and_palette_open_the_screen_topic() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.active_tab = 1;
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.help.open);
+
+    let id = app.native_menu.help_topics_id.clone();
+    app.handle_menu_event(&id, false);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.help.open, "Help > Help Topics opens the panel");
+    assert_eq!(app.help.topic, crate::help::screen_topic(1));
+    app.handle_menu_event(&id, false);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.help.open, "a second Help Topics keeps it open");
+
+    app.help.close(&ctx);
+    app.active_tab = 0;
+    app.run_palette_command(chrome::Command::HelpTopics);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.help.open, "the palette's Help Topics opens the panel");
+    assert_eq!(app.help.topic, crate::help::screen_topic(0));
+
+    let entry = app
+        .palette_entries()
+        .into_iter()
+        .find(|e| e.label == "Help Topics")
+        .expect("Help Topics is in the palette");
+    assert_eq!(entry.shortcut, "F1");
+
+    // While a modal dialog is open the menu item does nothing.
+    app.help.close(&ctx);
+    app.handle_menu_event(&id, true);
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.help.open);
+}
+
 /// S-05 hands the case's fields and its volume mesh to the viewer: the viewer's field list,
 /// colour map and range are the ones the legend under the view reports; the image export
 /// popover offers 1x/2x/4x and a transparent background.
