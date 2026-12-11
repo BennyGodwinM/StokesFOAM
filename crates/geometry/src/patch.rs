@@ -7,6 +7,55 @@ use crate::mesh::TriangleMesh;
 pub struct Patch {
     pub name: String,
     pub face_indices: Vec<u32>,
+    /// GEO-08: what the patch is in the flow. A project saved before patch types existed reads
+    /// every patch as a wall, which is what the mesher made of them then.
+    #[serde(default)]
+    pub kind: PatchKind,
+}
+
+/// GEO-08: the type the user gives a named patch — written into `snappyHexMeshDict` as the
+/// region's `patchInfo` type, and the role the Case Setup wizard starts it with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PatchKind {
+    #[default]
+    Wall,
+    Inlet,
+    Outlet,
+    Symmetry,
+}
+
+impl PatchKind {
+    pub const ALL: [PatchKind; 4] = [
+        PatchKind::Wall,
+        PatchKind::Inlet,
+        PatchKind::Outlet,
+        PatchKind::Symmetry,
+    ];
+
+    /// The name shown on screen.
+    pub fn label(self) -> &'static str {
+        match self {
+            PatchKind::Wall => "Wall",
+            PatchKind::Inlet => "Inlet",
+            PatchKind::Outlet => "Outlet",
+            PatchKind::Symmetry => "Symmetry",
+        }
+    }
+
+    /// The OpenFOAM patch type the mesh gets: an inlet or outlet is a plain `patch` (its
+    /// boundary conditions make it one), a symmetry patch the `symmetry` constraint type.
+    pub fn openfoam_type(self) -> &'static str {
+        match self {
+            PatchKind::Wall => "wall",
+            PatchKind::Inlet | PatchKind::Outlet => "patch",
+            PatchKind::Symmetry => "symmetry",
+        }
+    }
+
+    /// Only walls get boundary layers.
+    pub fn has_layers(self) -> bool {
+        self == PatchKind::Wall
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -20,6 +69,7 @@ impl PatchSet {
         self.patches.push(Patch {
             name: name.to_string(),
             face_indices: selected.to_vec(),
+            kind: PatchKind::default(),
         });
         self.patches.last().unwrap()
     }
@@ -89,5 +139,16 @@ mod tests {
         patches.name_patch(&box_selected, "wing");
         assert_eq!(patches.patches.len(), 1);
         assert_eq!(patches.patches[0].face_indices.len(), 50);
+    }
+
+    /// GEO-08: a patch saved before patch types existed reads as a wall; each type maps to its
+    /// OpenFOAM patch type.
+    #[test]
+    fn patch_kinds_default_to_wall_and_map_to_openfoam_types() {
+        let old: Patch = serde_json::from_str(r#"{"name":"wing","face_indices":[1]}"#).unwrap();
+        assert_eq!(old.kind, PatchKind::Wall);
+        let types: Vec<_> = PatchKind::ALL.iter().map(|k| k.openfoam_type()).collect();
+        assert_eq!(types, ["wall", "patch", "patch", "symmetry"]);
+        assert!(PatchKind::Wall.has_layers() && !PatchKind::Inlet.has_layers());
     }
 }

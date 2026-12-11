@@ -174,15 +174,26 @@ pub fn leftover_files(dir: &Path, name: &str) -> Vec<PathBuf> {
         project_store::lock::lock_path(&project_file),
         segment_path(dir, name, Generation::A),
         segment_path(dir, name, Generation::B),
+    ]
+    .into_iter()
+    .chain(record_files(dir, name))
+    .filter(|path| path.exists())
+    .collect()
+}
+
+/// BAS-01 (Save As): the files beside a project file that hold its records — change history,
+/// the marker of edits its history is missing, run history, convergence studies, credibility
+/// record — whether or not they exist yet. Not the lock or the recovery copies, which belong to
+/// one open session of the project and are never carried to another.
+pub fn record_files(dir: &Path, name: &str) -> [PathBuf; 5] {
+    let name = name.trim();
+    [
         change_history::history_path(dir, name),
         change_history::behind_marker_path(dir, name),
         run_control::history::history_file_for_project(dir, name),
         numerical_trust::study::StudyStore::path(dir, name),
         numerical_trust::credibility::CredibilityStore::path(dir, name),
     ]
-    .into_iter()
-    .filter(|path| path.exists())
-    .collect()
 }
 
 /// `leftover_files`, by file name only — never the folder, which a message must not show.

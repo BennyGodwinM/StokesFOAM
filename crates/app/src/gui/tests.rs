@@ -447,6 +447,23 @@ fn open_test_project(app: &mut StokesFoamApp, dir: &Path, name: &str) {
         units: crate::project::Units::Meters,
     };
     app.with_undo_snapshot(|app| app.geometry.project = Some(project));
+    // BAS-01: creating a project writes its project file (New Project does this too).
+    assert!(app.save_project(), "the new project is saved");
+}
+
+/// Clicks New Project; when the open project has unsaved changes, answers the "Save changes?"
+/// prompt (BAS-02) with `answer`.
+fn click_new_project(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    output: &egui::FullOutput,
+    answer: &str,
+) {
+    click(ctx, app, output, "New Project");
+    if app.unsaved_confirm.is_some() {
+        let output = frames_until_visible(ctx, app, &[answer]);
+        press_and_release(ctx, app, &output, answer);
+    }
 }
 
 /// One frame of the whole window exactly as `update()` runs it, after `raw_input_hook`.
@@ -703,10 +720,19 @@ fn test_frames_without_edits_do_not_capture_or_save() {
 // ---- TOR-08-9pSr1Ek -----------------------------------------------------------------
 
 /// Leaves `dir`/`name` force-stopped mid-edit, persisted with `active_tab`.
+/// REL-01: runs the autosave as if its interval had just elapsed, and waits for the write.
+fn autosave_now(app: &mut StokesFoamApp) {
+    let now = Instant::now() + app.general.saved.autosave_interval();
+    app.maybe_autosave_at(now);
+    app.writer.flush();
+}
+
 fn force_stopped_mid_edit(dir: &Path, name: &str, active_tab: usize) -> PersistedState {
     let mut app = test_app();
     open_test_project(&mut app, dir, name);
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 25.0);
+    // REL-01: the unsaved edit reached a recovery copy (the autosave interval passed).
+    autosave_now(&mut app);
     let mut persisted = force_stop(app);
     persisted.active_tab = active_tab;
     persisted
@@ -1001,8 +1027,9 @@ fn test_tor_08_lkkhbww_damaged_final_autosave_banner_names_what_was_lost() {
     // Edit, autosave tick, edit, autosave tick — the final tick is newest of all.
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 11.0);
     app.maybe_autosave_at(start + Duration::from_secs(60));
+    // BAS-02 / REL-02: the edits are unsaved, so the older segment is the newest good copy.
+    let first_edit_state = app.current_project_state();
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 12.0);
-    let last_edit_state = app.current_project_state();
     app.maybe_autosave_at(start + Duration::from_secs(120));
     let persisted = force_stop(app);
 
@@ -1021,9 +1048,10 @@ fn test_tor_08_lkkhbww_damaged_final_autosave_banner_names_what_was_lost() {
         })
         .unwrap()
         .clone();
+    let older = segments.iter().find(|p| **p != newest).unwrap().clone();
     std::fs::write(&newest, b"{\"saved_at_unix_ns\": 1, \"state\": {trunc").unwrap();
     let (_, recovered_stamp) =
-        project_store::autosave::load_stamped::<ProjectState>(&project_path(&dir, name)).unwrap();
+        project_store::autosave::load_stamped::<ProjectState>(&older).unwrap();
 
     // When recovery completes.
     let (app, _ctx, after) = relaunch_and_click_recover(persisted);
@@ -1041,7 +1069,7 @@ fn test_tor_08_lkkhbww_damaged_final_autosave_banner_names_what_was_lost() {
     assert!(painted.contains(
         &"Review the recovered project and redo any changes made after that time.".to_string()
     ));
-    assert_eq!(app.current_project_state(), last_edit_state);
+    assert_eq!(app.current_project_state(), first_edit_state);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1114,7 +1142,13 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
         .any(|e| e.kind == crate::state_history::PROJECT_EDIT_KIND));
     assert_eq!(before.run_history.records.len(), 1);
 
-    // When the user saves it and closes the application.
+    // When the user saves it (File > Save, BAS-01) and closes the application.
+    assert!(
+        app.has_unsaved_changes(),
+        "the edits are unsaved until Save"
+    );
+    assert!(app.save_project());
+    assert!(!app.has_unsaved_changes());
     eframe::App::on_exit(&mut app, None);
     let persisted = app.persisted_state();
     drop(app);
@@ -1135,9 +1169,9 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
         "the reopened project's lock is re-taken"
     );
 
-    // The first edit after reopening saves the full project, never an empty one.
+    // The first save after reopening saves the full project, never an empty one.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 30.0);
-    app.writer.flush();
+    assert!(app.save_project());
     let (saved, _) = project_store::autosave::load_stamped::<ProjectState>(&path).unwrap();
     assert_eq!(saved, app.current_project_state());
     assert!(saved.geometry.imported_mesh.is_some());
@@ -1485,6 +1519,8 @@ fn test_menu_clicks_wake_an_idle_window_and_are_handled_next_frame() {
     let dir = unique_dir("autosave-wake");
     let mut app = test_app();
     open_test_project(&mut app, &dir, "Wake Study");
+    // REL-01: only unsaved changes are autosaved.
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
     let ctx = egui::Context::default();
     let mut output = frame(&ctx, &mut app, vec![]);
     for _ in 0..5 {
@@ -1508,6 +1544,8 @@ fn test_no_autosave_wakeups_while_the_recover_dialog_is_open() {
     let dir = unique_dir("autosave-guard");
     let mut app = test_app();
     open_test_project(&mut app, &dir, "Guard Study");
+    // REL-01: only unsaved changes are autosaved.
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
     app.geometry.recover_dialog_open = true;
     assert!(app.pending_recovery.is_none());
     assert!(!app.autosave_active());
@@ -1560,14 +1598,16 @@ fn test_failed_background_save_wakes_the_ui_and_shows_its_banner() {
         });
     }
 
-    // The project file can no longer be replaced (a folder stands in its place); the change
-    // history is fine, so the edit's save reaches the writer thread and fails there. First let
-    // the writer finish what opening the project queued (its first project-file save).
+    // The project file can no longer be replaced (a folder stands in its place), so a save
+    // queued on the writer thread (as New Project queues one) fails there. First let the writer
+    // finish what opening the project queued.
     app.writer.flush();
     let file = project_file_path(&dir, "Failing Study");
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir_all(&file).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
+    let state = app.current_project_state();
+    app.save_project_file(state);
     app.writer.flush();
     assert!(
         immediate.load(Ordering::SeqCst),
@@ -2094,8 +2134,9 @@ fn test_tor_06_itpxv3j_suppress_37_rebuilds_case_and_shows_exact_diff_at_min_win
         ],
         "exactly the one field that changed"
     );
-    // The rebuilt values are the project's: saved with the next project write.
-    app.writer.flush();
+    // The rebuilt values are the project's: an unsaved change, saved with File > Save.
+    assert!(app.has_unsaved_changes());
+    assert!(app.save_project());
     let (saved, _) =
         project_store::autosave::load_stamped::<ProjectState>(&project_path(&dir, name)).unwrap();
     assert_eq!(saved.case_setup.wizard, expected);
@@ -3816,6 +3857,8 @@ fn project_in(app: &mut StokesFoamApp, dir: &Path, name: &str, units: crate::pro
         units,
     };
     app.with_undo_snapshot(|app| app.geometry.project = Some(project));
+    // BAS-01: creating a project writes its project file (New Project does this too).
+    assert!(app.save_project(), "the new project is saved");
 }
 
 /// Independent (test-only) point-to-triangle distance: projection onto the plane when it falls
@@ -9237,7 +9280,7 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     // The user creates Beta from the New Project dialog.
     app.geometry.new_project_name = beta.to_string();
     let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
-    click(&ctx, &mut app, &output, "New Project");
+    click_new_project(&ctx, &mut app, &output, UNSAVED_DISCARD);
     let output = frames_until_visible(&ctx, &mut app, &["Create"]);
     click(&ctx, &mut app, &output, "Create");
     frame(&ctx, &mut app, vec![]);
@@ -9274,8 +9317,9 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
         .iter()
         .any(|e| e.field.as_deref() == Some("Domain downstream (chords)")));
 
-    // An edit made now lands in Beta's file.
+    // An edit made (and saved) now lands in Beta's file.
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 31.0);
+    assert!(app.save_project());
     app.writer.flush();
     let (beta_state, _) =
         project_store::autosave::load_stamped::<ProjectState>(&beta_file).unwrap();
@@ -9288,7 +9332,8 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
     );
     let (alpha_state, _) =
         project_store::autosave::load_stamped::<ProjectState>(&alpha_file).unwrap();
-    assert_eq!(alpha_state.geometry.domain.downstream_chords, 22.0);
+    // BAS-02: Alpha's unsaved edits were discarded when the switch asked: it is as last saved.
+    assert_eq!(alpha_state.geometry.domain.downstream_chords, 20.0);
 
     // Undo stops at Beta's own start: one undo returns Beta to its fresh state, not Alpha's.
     assert!(app.undo.can_undo());
@@ -9353,7 +9398,7 @@ fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
     app.geometry.new_project_name = name.to_string();
     app.geometry.new_project_units = crate::project::Units::Inches;
     let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
-    click(&ctx, &mut app, &output, "New Project");
+    click_new_project(&ctx, &mut app, &output, UNSAVED_DISCARD);
     let output = frames_until_visible(&ctx, &mut app, &["Create"]);
     click(&ctx, &mut app, &output, "Create");
     frames_until_visible(&ctx, &mut app, &[&message]);
@@ -9380,6 +9425,7 @@ fn test_issue_138_new_project_with_an_existing_name_never_overwrites_it() {
     // (written when focus ends, or after the 5 s fallback).
     app.clock_offset += Duration::from_secs(6);
     frame(&ctx, &mut app, vec![]);
+    assert!(app.save_project());
     app.writer.flush();
     let (state, _) = project_store::autosave::load_stamped::<ProjectState>(&file).unwrap();
     assert_eq!(state.geometry.domain.downstream_chords, 33.0);
@@ -9544,6 +9590,15 @@ fn test_issue_49_a_slow_drag_is_one_entry_written_on_release_and_agrees_with_the
         )],
         "one entry for the whole drag"
     );
+    // BAS-02: the project file only changes on Save.
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name)
+            .geometry
+            .domain
+            .upstream_chords,
+        before
+    );
+    assert!(app.save_project());
     assert_eq!(
         saved_project_state(&mut app, &dir, name)
             .geometry
@@ -9575,6 +9630,8 @@ fn test_issue_49_an_interaction_that_never_ends_is_written_after_the_fallback() 
     app.clock_offset += Duration::from_secs(2);
     frame(&ctx, &mut app, vec![]);
     assert_eq!(recorded_state_edits(&dir, name).len(), 1);
+    // BAS-02: the project file only changes on Save.
+    assert!(app.save_project());
     assert_eq!(
         saved_project_state(&mut app, &dir, name)
             .geometry
@@ -9634,6 +9691,12 @@ fn test_issue_49_a_slowly_typed_value_is_one_entry_written_on_focus_loss() {
         recorded_state_edits(&dir, name),
         vec![("Core count".to_string(), "1".to_string(), "30".to_string())]
     );
+    // BAS-02: the project file only changes on Save.
+    assert_eq!(
+        saved_project_state(&mut app, &dir, name).run.num_cores,
+        Some(1)
+    );
+    assert!(app.save_project());
     assert_eq!(
         saved_project_state(&mut app, &dir, name).run.num_cores,
         Some(30)
@@ -10255,18 +10318,18 @@ fn test_issue_149_a_failed_history_flush_refuses_the_switch_and_never_leaks() {
     });
     app.case_setup.commit_edits();
     app.writer.flush();
-    let alpha_bytes = std::fs::read(&alpha_file).unwrap();
     app.active_tab = 0;
     let ctx = egui::Context::default();
 
-    // 1. New Project "Beta" is refused.
+    // 1. New Project "Beta" is refused (after "Save changes?" → Save, which saves Alpha and
+    // keeps the history edits it could not write in a marker beside it).
     app.geometry.new_project_name = beta.to_string();
     // The failed write puts a banner on screen, which moves the buttons: let it settle.
     for _ in 0..3 {
         frame(&ctx, &mut app, vec![]);
     }
     let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
-    click(&ctx, &mut app, &output, "New Project");
+    click_new_project(&ctx, &mut app, &output, UNSAVED_SAVE);
     let output = frames_until_visible(&ctx, &mut app, &["Create"]);
     click(&ctx, &mut app, &output, "Create");
     frame(&ctx, &mut app, vec![]);
@@ -10287,6 +10350,7 @@ fn test_issue_149_a_failed_history_flush_refuses_the_switch_and_never_leaks() {
     );
     assert!(banner.next_action.contains("Nothing was changed"));
     assert!(!app.pending_state_edits.is_empty(), "the edits stay queued");
+    let alpha_bytes = std::fs::read(&alpha_file).unwrap();
 
     // 2. Open "Gamma" is refused.
     app.open_project_file(&gamma_file);
@@ -10542,11 +10606,11 @@ fn test_issue_149_a_project_open_in_another_window_is_not_opened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #149 (#128 review) — Given an edit whose change-history entry cannot be written, Then the
-/// project file is not saved ahead of it: history first, and the save waits. The edit stays in
-/// memory (and queued), a banner says why, and as soon as the history can be written — on the
-/// next frame's retry, on the next edit, or at exit — the entry goes to the log and then the
-/// project is saved with the edit.
+/// Issue #149 (#128 review) / BAS-02 — Given an edit whose change-history entry cannot be
+/// written, Then the edit stays in memory and its entry stays queued, a strip says why, and as
+/// soon as the history can be written — on the next frame's retry, on the next edit, or at
+/// exit — the entry goes to the log. The project file never changes for an edit, only on Save;
+/// a Save during the hold saves the project and keeps the missing entries in a marker file.
 #[test]
 fn test_issue_149_a_failed_history_write_holds_the_project_save() {
     let dir = unique_dir("history-first");
@@ -10578,12 +10642,7 @@ fn test_issue_149_a_failed_history_write_holds_the_project_save() {
     std::fs::create_dir_all(&log).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 41.0);
     app.writer.flush();
-    assert_eq!(
-        saved_chords(),
-        20.0,
-        "the project is not saved ahead of its history"
-    );
-    assert!(app.deferred_save.is_some(), "the save waits");
+    assert_eq!(saved_chords(), 20.0, "an edit is not saved until Save");
     assert!(
         !app.pending_state_edits.is_empty(),
         "the entry stays queued"
@@ -10596,9 +10655,6 @@ fn test_issue_149_a_failed_history_write_holds_the_project_save() {
     for _ in 0..3 {
         frame(&ctx, &mut app, vec![]);
     }
-    app.writer.flush();
-    assert_eq!(saved_chords(), 20.0);
-    // The hold is shown on its own strip (not the banner slot), with the reason and the action.
     assert!(app.history_hold);
     let strip = frame(&ctx, &mut app, vec![]);
     let painted = text_list(&strip);
@@ -10611,53 +10667,39 @@ fn test_issue_149_a_failed_history_write_holds_the_project_save() {
         "{painted:?}"
     );
 
-    // 2. The problem goes away and the user edits again: history first, then the project.
+    // 2. The problem goes away and the user edits again: one merged entry, 20 → 42.
     std::fs::remove_dir_all(&log).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 42.0);
-    app.writer.flush();
     assert_eq!(
         logged_chords(),
         vec!["42".to_string()],
         "one merged entry, 20 → 42"
     );
-    assert_eq!(
-        saved_chords(),
-        42.0,
-        "then the project, with the latest edit"
-    );
-    assert!(app.deferred_save.is_none() && app.pending_state_edits.is_empty());
+    assert!(app.pending_state_edits.is_empty() && !app.history_hold);
+    assert_eq!(saved_chords(), 20.0, "still unsaved");
+    assert!(app.save_project());
+    assert_eq!(saved_chords(), 42.0, "Save wrote the project");
 
-    // 3. A failure that is fixed before the retry frame: the retry writes both.
+    // 3. A failure that is fixed before the retry frame: the retry writes the entry.
     let _ = std::fs::remove_file(&log);
     std::fs::create_dir_all(&log).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 43.0);
-    app.writer.flush();
-    assert_eq!(saved_chords(), 42.0);
     std::fs::remove_dir_all(&log).unwrap();
-    // The failed write set the retry for the next frame.
     frame(&ctx, &mut app, vec![]);
-    app.writer.flush();
-    assert_eq!(
-        saved_chords(),
-        43.0,
-        "the retry saved the project after its history"
-    );
     assert!(
         std::fs::read_to_string(&log).unwrap().contains("\"43\""),
-        "and its entry is in the log"
+        "the retry wrote the entry"
     );
+    assert_eq!(saved_chords(), 42.0, "and did not save the project");
 
-    // 4. At exit, a held save is tried once more.
+    // 4. At exit, a queued entry is tried once more; the project file is left as saved.
     std::fs::remove_file(&log).unwrap();
     std::fs::create_dir_all(&log).unwrap();
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 44.0);
     std::fs::remove_dir_all(&log).unwrap();
     eframe::App::on_exit(&mut app, None);
-    assert_eq!(
-        saved_chords(),
-        44.0,
-        "the exit wrote the history, then the project"
-    );
+    assert!(std::fs::read_to_string(&log).unwrap().contains("\"44\""));
+    assert_eq!(saved_chords(), 42.0, "the exit never saves the project");
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -11312,6 +11354,12 @@ fn test_issue_149_save_project_anyway_during_a_history_hold() {
         "the marker is removed once the history has caught up"
     );
     assert!(!app.history_behind);
+    assert_eq!(
+        saved_chords_of(&file),
+        41.0,
+        "the edit is unsaved until Save"
+    );
+    assert!(app.save_project());
     assert_eq!(saved_chords_of(&file), 42.0);
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("\"42\""), "one merged entry, 20 → 42: {text}");
@@ -11320,8 +11368,9 @@ fn test_issue_149_save_project_anyway_during_a_history_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #149 review (HIGH) — Given the change history still cannot be written when the app
-/// exits, Then the project is saved anyway (nothing is lost), a marker names the missing edits,
+/// Issue #149 review (HIGH) / BAS-02 — Given the change history still cannot be written when the
+/// user closes the app and answers Save, Then the project is saved anyway (nothing is lost), a
+/// marker names the missing edits,
 /// and the next open adds them to the history and says so — or, if the history still cannot be
 /// written then, keeps the marker and says that.
 #[test]
@@ -11330,9 +11379,11 @@ fn test_issue_149_exit_with_a_failing_history_saves_the_project_and_marks_it() {
     let name = "Exit Study";
     let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
     assert_eq!(saved_chords_of(&file), 20.0);
+    // "Save changes?" → Save, then the window closes.
+    assert!(app.save_project());
     eframe::App::on_exit(&mut app, None);
     drop(app);
-    assert_eq!(saved_chords_of(&file), 41.0, "the exit saved the project");
+    assert_eq!(saved_chords_of(&file), 41.0, "Save saved the project");
     let marker = change_history::read_behind_marker(&dir, name)
         .unwrap()
         .expect("a marker");
@@ -11598,7 +11649,7 @@ fn test_issue_149_save_anyway_and_switch_to_a_new_project() {
         frame(&ctx, &mut app, vec![]);
     }
     let output = frames_until_visible(&ctx, &mut app, &["New Project"]);
-    click(&ctx, &mut app, &output, "New Project");
+    click_new_project(&ctx, &mut app, &output, UNSAVED_SAVE);
     let output = frames_until_visible(&ctx, &mut app, &["Create"]);
     click(&ctx, &mut app, &output, "Create");
     frame(&ctx, &mut app, vec![]);
@@ -11850,7 +11901,9 @@ fn test_issue_149_a_second_session_adds_to_the_marker_instead_of_replacing_it() 
     let dir = unique_dir("marker-two-sessions");
     let name = "Two Sessions";
     let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
-    eframe::App::on_exit(&mut app, None); // session 1: edit 20 → 41 is in the marker
+    // Session 1: Save (as "Save changes?" does on close), so edit 20 → 41 is in the marker.
+    app.save_project();
+    eframe::App::on_exit(&mut app, None);
     drop(app);
     assert_eq!(
         change_history::read_behind_marker(&dir, name)
@@ -11867,6 +11920,7 @@ fn test_issue_149_a_second_session_adds_to_the_marker_instead_of_replacing_it() 
     app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 50.0);
     app.writer.flush();
     assert!(app.history_hold);
+    app.save_project();
     eframe::App::on_exit(&mut app, None);
     drop(app);
     let marker = change_history::read_behind_marker(&dir, name)
@@ -11904,6 +11958,7 @@ fn test_issue_149_an_unapplied_marker_is_applied_when_the_history_catches_up() {
     let dir = unique_dir("marker-catch-up");
     let name = "Catch Up";
     let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
+    app.save_project();
     eframe::App::on_exit(&mut app, None);
     drop(app);
     let mut app = test_app();
@@ -11961,7 +12016,7 @@ fn test_issue_149_no_marker_is_written_when_the_project_could_not_be_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #149 round 2 (LOW) — When the marker cannot be written at exit either, the next launch
+/// Issue #149 round 2 (LOW) — When the marker cannot be written on Save at exit either, the next launch
 /// still says that the project is newer than its history, and by which edits (the app's own state
 /// file, in another folder, carries it).
 #[test]
@@ -11970,6 +12025,7 @@ fn test_issue_149_a_marker_that_could_not_be_written_is_raised_at_the_next_launc
     let name = "No Marker";
     let (mut app, _ctx, file, log) = project_with_unwritable_history(&dir, name);
     std::fs::create_dir_all(change_history::behind_marker_path(&dir, name)).unwrap();
+    app.save_project();
     eframe::App::on_exit(&mut app, None);
     let persisted = app.persisted_state();
     drop(app);
@@ -13780,7 +13836,13 @@ fn test_close_during_a_solve_asks_first_and_stop_and_close_stops_the_solver() {
         case_dir.join("7/U").is_file(),
         "the reached time was written"
     );
-    // Once it has stopped, a close goes ahead.
+    // Once it has stopped, the close goes on to the project's unsaved changes (BAS-02): the
+    // run changed the project, so "Save changes?" asks first; Discard lets the window close.
+    if app.has_unsaved_changes() {
+        assert!(app.close_requested());
+        let output = frames_until_visible(&ctx, &mut app, &[UNSAVED_DISCARD]);
+        press_and_release(&ctx, &mut app, &output, UNSAVED_DISCARD);
+    }
     assert!(!app.close_requested());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -13791,4 +13853,317 @@ fn test_close_with_no_solve_running_goes_ahead() {
     let mut app = test_app();
     assert!(!app.close_requested());
     assert!(!app.close_confirm_open);
+}
+
+// ---- TOR-08-gt80cPn / TOR-08-fGp7jsF / TOR-08-iKPL4lA (BAS-01, BAS-02, REL-01, REL-02) ----
+
+/// The domain distance the project file on disk holds.
+fn saved_downstream(dir: &Path, name: &str) -> f64 {
+    project_store::autosave::load_stamped::<ProjectState>(&project_path(dir, name))
+        .unwrap()
+        .0
+        .geometry
+        .domain
+        .downstream_chords
+}
+
+/// Presses Ctrl+S as one real keyboard frame.
+fn press_save_keys(ctx: &egui::Context, app: &mut StokesFoamApp) {
+    let size = WINDOW_SIZE.with(|s| s.get());
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![key(egui::Key::S, egui::Modifiers::COMMAND)],
+        modifiers: egui::Modifiers::COMMAND,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
+}
+
+/// TOR-08-gt80cPn (BAS-02) — Given an open project, When the user edits it, Then the window
+/// title shows the unsaved marker and the project file is unchanged; When the user presses
+/// Ctrl+S, Then the project file holds the edit and the marker goes. The edit types: a geometry
+/// value, a Case Setup field, an undo, and a redo each mark the project unsaved.
+#[test]
+fn test_tor_08_gt80cpn_an_edit_shows_the_unsaved_marker_until_ctrl_s() {
+    let dir = unique_dir("unsaved-marker");
+    let name = "Marker Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.has_unsaved_changes());
+    assert!(!app.window_title().starts_with(UNSAVED_MARKER));
+
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.has_unsaved_changes());
+    assert_eq!(
+        app.window_title(),
+        format!("{UNSAVED_MARKER}{}", window_title_for_tab(app.active_tab))
+    );
+    assert_eq!(app.last_title, app.window_title(), "sent to the window");
+    assert_eq!(saved_downstream(&dir, name), 20.0, "not saved until Save");
+
+    press_save_keys(&ctx, &mut app);
+    assert!(!app.has_unsaved_changes());
+    assert!(!app.window_title().starts_with(UNSAVED_MARKER));
+    assert_eq!(saved_downstream(&dir, name), 33.0, "Ctrl+S saved the edit");
+
+    // Undo, redo, and a Case Setup field are edits too.
+    app.do_undo();
+    assert!(app.has_unsaved_changes(), "an undo is unsaved");
+    assert!(app.save_project());
+    assert_eq!(saved_downstream(&dir, name), 20.0);
+    app.do_redo();
+    assert!(app.has_unsaved_changes(), "a redo is unsaved");
+    assert!(app.save_project());
+    app.with_undo_snapshot(|app| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[MeshPatch {
+                name: "domain".to_string(),
+                patch_type: Some("patch".to_string()),
+            }],
+        );
+    });
+    assert!(app.has_unsaved_changes(), "a Case Setup edit is unsaved");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-08-gt80cPn (BAS-02) — Given a project with unsaved changes, When the window is asked to
+/// close, Then the close is held and "Save changes?" offers exactly Save, Discard and Cancel, with
+/// Cancel focused; Escape cancels (the window stays, the edit stays unsaved); Save saves the
+/// project and lets the window close; Discard lets it close with the project file unchanged.
+#[test]
+fn test_tor_08_gt80cpn_closing_with_unsaved_changes_asks_save_discard_cancel() {
+    for answer in [UNSAVED_SAVE, UNSAVED_DISCARD] {
+        let dir = unique_dir("unsaved-close");
+        let name = "Close Study";
+        let mut app = test_app();
+        open_test_project(&mut app, &dir, name);
+        let ctx = egui::Context::default();
+        app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 34.0);
+
+        assert!(app.close_requested(), "the close is held");
+        let output = frames_until_visible(&ctx, &mut app, &[UNSAVED_CONFIRM_TITLE]);
+        let painted = text_list(&output);
+        for choice in ["Cancel", UNSAVED_SAVE, UNSAVED_DISCARD] {
+            assert!(painted.iter().any(|t| t == choice), "{choice}: {painted:?}");
+        }
+        assert!(app.any_modal_open());
+        frame(&ctx, &mut app, vec![]);
+        let focused = ctx.memory(|m| m.focused());
+        assert!(focused.is_some(), "a choice has focus");
+        let cancel_text = rect_of(&output, "Cancel").center();
+        let focused_rect = focused.and_then(|id| ctx.read_response(id)).map(|r| r.rect);
+        assert!(
+            focused_rect.is_some_and(|r| r.contains(cancel_text)),
+            "Cancel is the default"
+        );
+
+        // Escape cancels.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(app.unsaved_confirm.is_none());
+        assert!(app.has_unsaved_changes(), "the edit is kept");
+        assert_eq!(saved_downstream(&dir, name), 20.0);
+
+        // Asked again, the user answers.
+        assert!(app.close_requested());
+        let output = frames_until_visible(&ctx, &mut app, &[answer]);
+        press_and_release(&ctx, &mut app, &output, answer);
+        assert!(app.unsaved_confirm.is_none());
+        assert!(!app.close_requested(), "{answer}: the close goes ahead");
+        eframe::App::on_exit(&mut app, None);
+        drop(app);
+        let expected = if answer == UNSAVED_SAVE { 34.0 } else { 20.0 };
+        assert_eq!(saved_downstream(&dir, name), expected, "{answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// TOR-08-gt80cPn (BAS-02) — Given a project with unsaved changes, When the user opens another
+/// project, Then "Save changes?" asks first: Cancel keeps the project open with its edit; Discard
+/// opens the other project and leaves this one as last saved; with no unsaved changes nothing
+/// is asked.
+#[test]
+fn test_tor_08_gt80cpn_opening_another_project_asks_about_unsaved_changes() {
+    let dir = unique_dir("unsaved-switch");
+    let (alpha, gamma) = ("Alpha Study", "Gamma Study");
+    let mut other = test_app();
+    open_test_project(&mut other, &dir, gamma);
+    eframe::App::on_exit(&mut other, None);
+    drop(other);
+    let gamma_file = project_file_path(&dir, gamma);
+
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, alpha);
+    let ctx = egui::Context::default();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 35.0);
+    app.open_picked_project(gamma_file.clone());
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha), "asked first");
+    let output = frames_until_visible(&ctx, &mut app, &[UNSAVED_CONFIRM_TITLE]);
+    press_and_release(&ctx, &mut app, &output, "Cancel");
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    assert_eq!(app.geometry.domain.downstream_chords, 35.0);
+
+    app.open_picked_project(gamma_file.clone());
+    let output = frames_until_visible(&ctx, &mut app, &[UNSAVED_DISCARD]);
+    press_and_release(&ctx, &mut app, &output, UNSAVED_DISCARD);
+    assert_eq!(app.open_project_name.as_deref(), Some(gamma));
+    assert!(!app.has_unsaved_changes());
+    assert_eq!(saved_downstream(&dir, alpha), 20.0, "Alpha as last saved");
+
+    // Gamma is clean: opening Alpha again asks nothing.
+    app.open_picked_project(project_file_path(&dir, alpha));
+    assert!(app.unsaved_confirm.is_none());
+    assert_eq!(app.open_project_name.as_deref(), Some(alpha));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TOR-08-fGp7jsF (REL-01, REL-02) — Given an open project with no unsaved changes, When the
+/// autosave interval passes, Then nothing is written; Given an unsaved edit, Then a recovery
+/// copy holds it and the project file does not; an unchanged state is not written again; and
+/// opening the project cleanly removes old recovery copies.
+#[test]
+fn test_tor_08_fgp7jsf_autosave_writes_only_unsaved_changes_and_never_the_project_file() {
+    use project_store::autosave::{segment_path, Generation};
+    let dir = unique_dir("autosave-unsaved");
+    let name = "Autosave Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    let segments = [Generation::A, Generation::B].map(|g| segment_path(&dir, name, g));
+    autosave_now(&mut app);
+    assert!(
+        segments.iter().all(|s| !s.exists()),
+        "nothing unsaved: no autosave"
+    );
+    assert!(!app.autosave_active());
+
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 36.0);
+    assert!(app.autosave_active());
+    autosave_now(&mut app);
+    let written: Vec<_> = segments.iter().filter(|s| s.exists()).collect();
+    assert_eq!(written.len(), 1);
+    let (copy, _) = project_store::autosave::load_stamped::<ProjectState>(written[0]).unwrap();
+    assert_eq!(copy.geometry.domain.downstream_chords, 36.0);
+    assert_eq!(
+        saved_downstream(&dir, name),
+        20.0,
+        "the saved project is untouched"
+    );
+    // Unchanged since: not written again.
+    autosave_now(&mut app);
+    assert_eq!(segments.iter().filter(|s| s.exists()).count(), 1);
+
+    // Saved, then reopened cleanly: the old recovery copy goes.
+    assert!(app.save_project());
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let mut app = test_app();
+    app.open_project_file(&project_file_path(&dir, name));
+    assert_eq!(app.open_project_name.as_deref(), Some(name));
+    assert!(segments.iter().all(|s| !s.exists()), "old copies removed");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a Save As to `new_name` in `dir` to its end.
+fn save_as_to(app: &mut StokesFoamApp, dir: &Path, new_name: &str) {
+    let picked = dir.join(format!("{new_name}.stokesfoam.json"));
+    app.save_as_dialog = Box::new(move |_| Some(picked.clone()));
+    app.start_save_as();
+    let start = Instant::now();
+    while app.save_as_job.is_some() {
+        app.poll_save_as();
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "save as never ended"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// TOR-08-iKPL4lA (BAS-01) — Given an open project with unsaved edits, a case folder, change
+/// history and run history, When the user saves it as a new name, Then the new project holds the
+/// state on screen, a copy of the case folder, the change history, and the run history (its
+/// records pointing at the copy's case folder), and it is the open, locked, saved project; the
+/// original keeps its last saved state and its files; and a name already used is refused.
+#[test]
+fn test_tor_08_ikpl4la_save_as_copies_the_project_and_switches_to_it() {
+    let dir = unique_dir("save-as");
+    let (name, copy) = ("Original Study", "Copy Study");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    let case = crate::project::case_dir(&dir, name);
+    assert_eq!(app.mesh.case_dir, case);
+    std::fs::create_dir_all(case.join("constant/polyMesh")).unwrap();
+    std::fs::write(case.join("constant/polyMesh/points"), "(0 0 0)").unwrap();
+    app.run_monitoring
+        .history
+        .records
+        .push(run_control::history::RunRecord {
+            id: "run-1".to_string(),
+            started_at: "2026-12-11T10:00:00Z".to_string(),
+            status: run_control::history::RunStatusRecord::Converged,
+            source: run_control::history::RunSource::Interactive,
+            log_path: Some(case.join("log.simpleFoam")),
+            locked: false,
+            case_dir: Some(case.clone()),
+            final_iteration: Some(10),
+        });
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 37.0);
+    assert!(app.has_unsaved_changes());
+    let original_bytes = std::fs::read(project_file_path(&dir, name)).unwrap();
+
+    // A name already in use is refused, naming the fix; nothing starts.
+    save_as_to(&mut app, &dir, name);
+    let banner = app.project_banner.take().expect("refused");
+    assert!(
+        banner.next_action.contains("Choose another name"),
+        "{banner:?}"
+    );
+    assert_eq!(app.open_project_name.as_deref(), Some(name));
+
+    save_as_to(&mut app, &dir, copy);
+    assert!(app.project_banner.is_none(), "{:?}", app.project_banner);
+    assert_eq!(app.open_project_name.as_deref(), Some(copy));
+    assert!(!app.has_unsaved_changes(), "the copy is saved");
+    let copy_file = project_file_path(&dir, copy);
+    let (saved, _) = project_store::autosave::load_stamped::<ProjectState>(&copy_file).unwrap();
+    assert_eq!(saved.geometry.domain.downstream_chords, 37.0);
+    assert_eq!(saved.project.as_ref().unwrap().name, copy);
+    assert_eq!(app.geometry.project.as_ref().unwrap().name, copy);
+    let copy_case = crate::project::case_dir(&dir, copy);
+    assert_eq!(app.mesh.case_dir, copy_case);
+    assert_eq!(
+        std::fs::read_to_string(copy_case.join("constant/polyMesh/points")).unwrap(),
+        "(0 0 0)"
+    );
+    assert!(change_history::history_path(&dir, copy).is_file());
+    let runs = run_control::history::RunHistory::load(
+        &run_control::history::history_file_for_project(&dir, copy),
+    )
+    .unwrap();
+    assert_eq!(runs.records.len(), 1);
+    assert_eq!(
+        runs.records[0].case_dir.as_deref(),
+        Some(copy_case.as_path())
+    );
+    assert!(project_store::lock::is_held(&copy_file).unwrap());
+    assert!(!project_store::lock::is_held(&project_file_path(&dir, name)).unwrap());
+    // The original is as it was last saved, with its own files.
+    assert_eq!(
+        std::fs::read(project_file_path(&dir, name)).unwrap(),
+        original_bytes
+    );
+    assert!(case.join("constant/polyMesh/points").is_file());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
 }

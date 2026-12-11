@@ -197,6 +197,15 @@ Scenario: [TOR-01-HVR247g] The Geometry Workspace shall support box-select to na
     When the user box-selects a region of faces and names them as a patch
     Then the patch list should show that patch with exactly the box-selected face count
 
+Scenario: [TOR-01-g7DEJr1] The Geometry Workspace shall let the user give each named patch a type of wall, inlet, outlet, or symmetry, used by meshing and Case Setup (GEO-08)
+    Given an imported geometry with patches named "wing", "inflow", "outflow", and "mirror"
+    When the user sets their types to wall, inlet, outlet, and symmetry and meshes
+    Then snappyHexMeshDict should give "wing" type wall, "inflow" and "outflow" type patch, and "mirror" type symmetry
+    And only "wing" should get boundary layers
+    And a patch whose type was never set should be a wall
+    When the user starts Case Setup
+    Then "wing" should start with the Wall role, "inflow" with Inlet, and "outflow" with Outlet
+
 Scenario: [TOR-01-Mni3Uff] The Geometry Workspace shall define a domain box using chord multiples upstream and downstream of the geometry
     Given an imported geometry with a known chord length
     When the user sets upstream to 10 chords and downstream to 20 chords

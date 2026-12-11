@@ -258,8 +258,8 @@ pub struct RecoveryOutcome<T> {
     pub unrecoverable: Option<String>,
 }
 
-/// Recovers the newest readable state among both recovery segments and `project_file` (saved
-/// after every edit), ordered by their save stamps. Any candidate that exists but cannot be read
+/// Recovers the newest readable state among both recovery segments and `project_file` (written
+/// on every explicit Save), ordered by their save stamps. Any candidate that exists but cannot be read
 /// — unless it is clearly older than what was recovered — means edits after the recovered
 /// state's time may be lost, and the outcome says so.
 pub fn recover<T: DeserializeOwned>(

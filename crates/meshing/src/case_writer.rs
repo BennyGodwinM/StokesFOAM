@@ -15,7 +15,7 @@
 use crate::refinement_zone::{RefinementZone, ZoneShape, DEFAULT_BOX_ZONE_LEVEL};
 use geometry::domain::{DomainBox, RefinementBox};
 use geometry::mesh::TriangleMesh;
-use geometry::patch::PatchSet;
+use geometry::patch::{PatchKind, PatchSet};
 use std::path::Path;
 
 /// `nCellsBetweenLevels` in `snappyHexMeshDict` — the transition buffer (in cells of each
@@ -720,6 +720,17 @@ pub fn write_case(
         })?;
         region_levels.push(levels.clone());
     }
+    // GEO-08: each region's patch type, as the user set it (faces no patch names are a wall).
+    let region_kinds: Vec<PatchKind> = regions
+        .iter()
+        .map(|region| {
+            patches
+                .patches
+                .iter()
+                .find(|p| p.name.trim() == region.as_str())
+                .map_or(PatchKind::Wall, |p| p.kind)
+        })
+        .collect();
 
     let (dmin, dmax) = domain_bounds(mesh, domain);
     let base = settings
@@ -758,6 +769,7 @@ pub fn write_case(
             &box_levels,
             &settings.zones,
             &region_levels,
+            &region_kinds,
             material_point,
             settings,
             unit,
@@ -881,6 +893,7 @@ fn snappy_hex_mesh_dict_text(
     box_levels: &[u32],
     zones: &[RefinementZone],
     region_levels: &[PatchLevels],
+    region_kinds: &[PatchKind],
     material_point: [f32; 3],
     settings: &MeshSettings,
     unit: LengthUnit,
@@ -961,17 +974,23 @@ fn snappy_hex_mesh_dict_text(
     let mut region_names = String::new();
     let mut region_level_text = String::new();
     let mut layer_entries = String::new();
-    for levels in region_levels {
+    for (i, levels) in region_levels.iter().enumerate() {
         let wall = &levels.patch;
+        // GEO-08: the patch type the user gave it; only walls get boundary layers.
+        let kind = region_kinds.get(i).copied().unwrap_or_default();
         region_names.push_str(&format!("            {wall} {{ name {wall}; }}\n"));
         region_level_text.push_str(&format!(
-            "                {wall}\n                {{\n                    level ({} {});\n                    patchInfo {{ type wall; }}\n                }}\n",
-            levels.min, levels.max
+            "                {wall}\n                {{\n                    level ({} {});\n                    patchInfo {{ type {}; }}\n                }}\n",
+            levels.min,
+            levels.max,
+            kind.openfoam_type()
         ));
-        layer_entries.push_str(&format!(
-            "        {wall}\n        {{\n            nSurfaceLayers {};\n        }}\n",
-            settings.layers.n_surface_layers
-        ));
+        if kind.has_layers() {
+            layer_entries.push_str(&format!(
+                "        {wall}\n        {{\n            nSurfaceLayers {};\n        }}\n",
+                settings.layers.n_surface_layers
+            ));
+        }
     }
     let layers = settings.layers;
     let [px, py, pz] = material_point.map(|p| m(p as f64));
@@ -1530,6 +1549,7 @@ mod tests {
             &[],
             &[],
             &levels,
+            &[],
             [0.0, 0.0, 0.0],
             &MeshSettings::default(),
             LengthUnit::Metre,
@@ -1538,6 +1558,50 @@ mod tests {
         assert!(text.contains("                    level (0 1);\n"));
         assert!(text.contains("    nCellsBetweenLevels 3;\n"));
         assert!(text.contains("    resolveFeatureAngle 30;\n"));
+    }
+
+    /// TOR-01-g7DEJr1 (GEO-08): each region's `patchInfo` type is the type the user gave its
+    /// patch, and only walls get boundary layers.
+    #[test]
+    fn test_tor_01_g7dejr1_region_patch_types_follow_the_users_types() {
+        let levels: Vec<PatchLevels> = ["wing", "inflow", "outflow", "mirror"]
+            .iter()
+            .map(|p| PatchLevels {
+                patch: p.to_string(),
+                min: 1,
+                max: 2,
+                derived: false,
+            })
+            .collect();
+        let text = snappy_hex_mesh_dict_text(
+            &[],
+            &[],
+            &[],
+            &levels,
+            &PatchKind::ALL,
+            [0.0, 0.0, 0.0],
+            &MeshSettings::default(),
+            LengthUnit::Metre,
+        );
+        for (name, kind) in [
+            ("wing", "wall"),
+            ("inflow", "patch"),
+            ("outflow", "patch"),
+            ("mirror", "symmetry"),
+        ] {
+            let block = format!(
+                "                {name}\n                {{\n                    level (1 2);\n                    patchInfo {{ type {kind}; }}"
+            );
+            assert!(text.contains(&block), "{name}: {text}");
+        }
+        let layers = &text[text.find("addLayersControls").unwrap()..];
+        assert!(layers.contains("        wing\n"), "the wall gets layers");
+        for name in ["inflow", "outflow", "mirror"] {
+            assert!(
+                !layers.contains(&format!("        {name}\n")),
+                "{name}: no layers"
+            );
+        }
     }
 
     /// The value of the top-level-or-nested `key value;` line inside `block` of a dict text.
