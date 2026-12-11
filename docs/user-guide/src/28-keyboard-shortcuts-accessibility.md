@@ -90,9 +90,9 @@ Face selection in the 3D viewport uses a drag rectangle (box-select) and has no 
 | Screen | Notes |
 |---|---|
 | Geometry | The model tree, the Properties panel and the Log panel are dock panels reached with Tab. Naming a patch needs a selection made with the pointer. |
-| Mesh | **Start**, **Cancel**, the refusal **OK** button and the override dialog are keyboard operable. |
+| Mesh | The mesh buttons, the refusal **OK** button and the dialog `Override mesh-quality gate?` are keyboard operable. |
 | Case Setup | Each step is a form. Tab moves between fields. The error for a field is shown next to it. |
-| Run & Monitor | F5 and Shift+F5 start and stop. **Stop** asks nothing; **Kill now** ends the run at once. |
+| Run & Monitor | F5 and Shift+F5 start and stop. **Kill now** ends the run at once. |
 | Post-Processing | **Pick at Plane Centre** replaces the click. Ctrl+E exports. |
 | History & Trust | Row buttons, both dialogs and the study form are reachable with Tab. Escape cancels dialogs. |
 
