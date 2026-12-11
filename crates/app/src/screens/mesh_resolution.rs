@@ -116,6 +116,17 @@ impl ZoneKind {
         }
     }
 
+    /// The zone's coordinate fields grouped by point, for its form: each row's label and the
+    /// index of its X field (Y and Z follow).
+    fn coordinate_rows(self) -> &'static [(&'static str, usize)] {
+        match self {
+            ZoneKind::Box => &[("Min corner", 0), ("Max corner", 3)],
+            ZoneKind::Sphere => &[("Centre", 0)],
+            ZoneKind::Cylinder => &[("Axis start", 0), ("Axis end", 3)],
+            ZoneKind::ClosedSurface => &[],
+        }
+    }
+
     fn has_radius(self) -> bool {
         matches!(self, ZoneKind::Sphere | ZoneKind::Cylinder)
     }
@@ -1130,67 +1141,101 @@ impl ResolutionPanel {
         for i in 0..self.zones.len() {
             let name = self.zone_name(i);
             let kind = self.zones[i].kind;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(&name);
-                for (c, label) in kind.coordinate_labels().iter().enumerate() {
-                    Self::text_field(
-                        ui,
-                        &format!("{label} ({unit})"),
-                        &mut self.zones[i].coordinates[c],
-                        ResolutionField::ZoneCoordinate(i, c),
-                        if c == 0 && focus == Some(ResolutionField::ZoneCoordinates(i)) {
-                            Some(ResolutionField::ZoneCoordinate(i, 0))
-                        } else {
-                            focus
-                        },
-                        56.0,
-                    );
-                }
-                if kind.has_radius() {
-                    Self::text_field(
-                        ui,
-                        &format!("Radius ({unit})"),
-                        &mut self.zones[i].radius,
-                        ResolutionField::ZoneRadius(i),
-                        focus,
-                        56.0,
-                    );
-                }
-                if kind == ZoneKind::ClosedSurface {
-                    let shown = self.zones[i]
-                        .source
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "No file chosen".to_string());
-                    ui.label(shown);
-                    if ui
-                        .add(egui::Button::new("Browse…"))
-                        .on_hover_text("Choose a closed STL surface")
-                        .clicked()
-                    {
-                        action.browse_zone = Some(i);
-                    }
-                }
-                Self::text_field(
-                    ui,
-                    "Level",
-                    &mut self.zones[i].level,
-                    ResolutionField::ZoneLevel(i),
-                    focus,
-                    32.0,
-                );
-                if ui.button("Remove").clicked() {
+            // The zone's name and Remove, then its fields as the y-plus and layer forms lay
+            // theirs out: a label column, the fields, and a units column.
+            ui.add_space(crate::theme::space::XS);
+            ui.horizontal(|ui| {
+                ui.label(crate::theme::font::semibold(ui.ctx(), &name));
+                if kit::tertiary_button(ui, "Remove").clicked() {
                     self.pending_remove = Some(i);
                     self.remove_needs_focus = true;
                 }
             });
+            egui::Grid::new(("zone_fields", i))
+                .num_columns(3)
+                .spacing([crate::theme::space::M, crate::theme::space::XS])
+                .show(ui, |ui| {
+                    for &(row, first) in kind.coordinate_rows() {
+                        let row_label = ui.label(row);
+                        ui.horizontal(|ui| {
+                            for (axis, axis_name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                let c = first + axis;
+                                let field = ResolutionField::ZoneCoordinate(i, c);
+                                let axis_label = kit::unit_label(ui, axis_name);
+                                let response = ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.zones[i].coordinates[c],
+                                        )
+                                        .id(field.id())
+                                        .desired_width(56.0),
+                                    )
+                                    .labelled_by(row_label.id)
+                                    .labelled_by(axis_label.id);
+                                let wanted = if c == 0
+                                    && focus == Some(ResolutionField::ZoneCoordinates(i))
+                                {
+                                    Some(field)
+                                } else {
+                                    focus
+                                };
+                                if wanted == Some(field) {
+                                    response.request_focus();
+                                }
+                            }
+                        });
+                        kit::unit_label(ui, unit);
+                        ui.end_row();
+                    }
+                    if kind.has_radius() {
+                        Self::text_field(
+                            ui,
+                            "Radius",
+                            &mut self.zones[i].radius,
+                            ResolutionField::ZoneRadius(i),
+                            focus,
+                            56.0,
+                        );
+                        kit::unit_label(ui, unit);
+                        ui.end_row();
+                    }
+                    if kind == ZoneKind::ClosedSurface {
+                        ui.label("Surface");
+                        let shown = self.zones[i]
+                            .source
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "No file chosen".to_string());
+                        ui.horizontal(|ui| {
+                            ui.label(shown);
+                            if kit::secondary_button(ui, "Browse…")
+                                .on_hover_text("Choose a closed STL surface")
+                                .clicked()
+                            {
+                                action.browse_zone = Some(i);
+                            }
+                        });
+                        kit::unit_label(ui, "STL");
+                        ui.end_row();
+                    }
+                    Self::text_field(
+                        ui,
+                        "Level",
+                        &mut self.zones[i].level,
+                        ResolutionField::ZoneLevel(i),
+                        focus,
+                        32.0,
+                    );
+                    kit::unit_label(ui, "level");
+                    ui.end_row();
+                });
             // UX Baseline "Destructive actions": removing a zone discards its fields, so it is
             // confirmed first; Cancel is the default and Escape cancels.
             if self.pending_remove == Some(i) {
                 ui.horizontal(|ui| {
                     ui.label(format!("Remove {name}? Its settings will be discarded."));
-                    let cancel = ui.button("Cancel");
+                    let cancel = kit::secondary_button(ui, "Cancel");
                     if self.remove_needs_focus {
                         cancel.request_focus();
                         self.remove_needs_focus = false;
@@ -1198,7 +1243,7 @@ impl ResolutionPanel {
                     let escape = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
                     if cancel.clicked() || escape {
                         self.pending_remove = None;
-                    } else if ui.button("Remove zone").clicked() {
+                    } else if kit::destructive_button(ui, "Remove zone").clicked() {
                         remove = Some(i);
                         self.pending_remove = None;
                     }
@@ -1218,14 +1263,20 @@ impl ResolutionPanel {
             self.error = None;
         }
         ui.add_space(crate::theme::space::XS);
-        ui.menu_button("Add Zone", |ui| {
-            for kind in ZoneKind::ALL {
-                if ui.button(kind.label()).clicked() {
-                    self.add_zone(kind);
-                    ui.close_menu();
+        kit::menu_button(
+            ui,
+            kit::ButtonKind::Secondary,
+            Some(crate::icons::Icon::Plus),
+            "Add Zone",
+            |ui| {
+                for kind in ZoneKind::ALL {
+                    if ui.button(kind.label()).clicked() {
+                        self.add_zone(kind);
+                        ui.close_menu();
+                    }
                 }
-            }
-        });
+            },
+        );
         action
     }
 }

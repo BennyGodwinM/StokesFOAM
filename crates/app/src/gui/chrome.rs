@@ -301,20 +301,22 @@ fn palette_hint(ui: &mut Ui) -> Response {
 
 // ---- toasts queued from code that has no `Context` ------------------------------------------------
 
-static QUEUED_TOASTS: std::sync::Mutex<Vec<(Status, String)>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// Toasts queued on the UI thread (the only thread that queues them) for its next frame. Per
+    /// thread, so one window's toast never shows in another's (each test's app runs on its own
+    /// test thread; a shared queue let one test's toast land in another's frame).
+    static QUEUED_TOASTS: std::cell::RefCell<Vec<(Status, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Queues a toast from application logic (saved, exported, recovered); the frame shows it.
 pub(super) fn queue_toast(status: Status, text: impl Into<String>) {
-    if let Ok(mut q) = QUEUED_TOASTS.lock() {
-        q.push((status, text.into()));
-    }
+    let text = text.into();
+    QUEUED_TOASTS.with(|q| q.borrow_mut().push((status, text)));
 }
 
 pub(super) fn take_queued_toasts() -> Vec<(Status, String)> {
-    QUEUED_TOASTS
-        .lock()
-        .map(|mut q| std::mem::take(&mut *q))
-        .unwrap_or_default()
+    QUEUED_TOASTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 // ---- status bar --------------------------------------------------------------------------------

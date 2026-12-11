@@ -563,6 +563,22 @@ impl RunMonitoring {
             .and_then(|s| s.archive_note.as_deref())
     }
 
+    /// Brings the plotted series up to date with the run's samples (cleared with no run).
+    pub fn update_plot_series(&mut self) {
+        if let Some(session) = &self.session {
+            self.residual_series.update(session.samples());
+            self.force_series.update(session.force_coeff_samples());
+        } else {
+            self.residual_series.clear();
+            self.force_series.clear();
+        }
+    }
+
+    /// The residual series as S-04's plot draws them (call `update_plot_series` first).
+    pub fn residual_series(&self) -> &run_control::plot_series::ResidualSeries {
+        &self.residual_series
+    }
+
     pub fn samples(&self) -> &[run_control::residual::ResidualSample] {
         self.session.as_ref().map(|s| s.samples()).unwrap_or(&[])
     }
@@ -807,50 +823,12 @@ impl RunMonitoring {
         });
         ui.add_space(crate::theme::space::M);
 
-        let (residual_series, force_series) = (&mut self.residual_series, &mut self.force_series);
-        if let Some(session) = &self.session {
-            residual_series.update(session.samples());
-            force_series.update(session.force_coeff_samples());
-        } else {
-            residual_series.clear();
-            force_series.clear();
-        }
+        self.update_plot_series();
         let visuals = ui.visuals().clone();
 
         // Residuals span decades, so they are plotted on a log10 axis (ticks read 1e-3 ...).
         kit::field_tag(ui, "Residuals · log scale");
-        let residuals = self.residual_series.drawn();
-        let has_residuals = residuals.iter().any(|(_, p)| !p.is_empty());
-        egui_plot::Plot::new("residual_plot")
-            .height(220.0)
-            .x_axis_label("Iteration")
-            .allow_scroll(false)
-            .show_x(has_residuals)
-            .show_y(has_residuals)
-            .y_axis_formatter(|mark, _range| format!("1e{}", mark.value.round() as i64))
-            .y_grid_spacer(egui_plot::uniform_grid_spacer(|_| [1.0, 1.0, 1.0]))
-            .label_formatter(|name, point| {
-                if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "{name}\niteration {:.0}\n{:.3e}",
-                        point.x,
-                        10f64.powf(point.y)
-                    )
-                }
-            })
-            .legend(egui_plot::Legend::default().position(egui_plot::Corner::RightTop))
-            .show(ui, |plot_ui| {
-                for (i, (field, points)) in residuals.into_iter().enumerate() {
-                    let logged: Vec<[f64; 2]> = points
-                        .into_iter()
-                        .filter(|[_, y]| *y > 0.0)
-                        .map(|[x, y]| [x, y.log10()])
-                        .collect();
-                    plot_ui.line(series_line(&visuals, i, field, logged));
-                }
-            });
+        residual_plot(ui, "residual_plot", 220.0, self.residual_series.drawn());
         ui.add_space(crate::theme::space::M);
 
         kit::field_tag(ui, "Force coefficients");
@@ -1279,6 +1257,51 @@ fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
         )
         .wrap(),
     );
+}
+
+/// The residual plot: one line per field on a log10 axis (ticks read 1e-3 …), in the theme's
+/// series colours. S-04's plot and the detachable Residuals tool both draw through this, so a
+/// plot looks the same docked, detached or on another monitor. `residuals` are the drawn
+/// (decimated) series, `(field, [iteration, residual])`.
+pub fn residual_plot(
+    ui: &mut egui::Ui,
+    id_source: &str,
+    height: f32,
+    residuals: Vec<(&str, Vec<[f64; 2]>)>,
+) -> egui::Response {
+    let visuals = ui.visuals().clone();
+    let has_residuals = residuals.iter().any(|(_, p)| !p.is_empty());
+    egui_plot::Plot::new(id_source)
+        .height(height)
+        .x_axis_label("Iteration")
+        .allow_scroll(false)
+        .show_x(has_residuals)
+        .show_y(has_residuals)
+        .y_axis_formatter(|mark, _range| format!("1e{}", mark.value.round() as i64))
+        .y_grid_spacer(egui_plot::uniform_grid_spacer(|_| [1.0, 1.0, 1.0]))
+        .label_formatter(|name, point| {
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{name}\niteration {:.0}\n{:.3e}",
+                    point.x,
+                    10f64.powf(point.y)
+                )
+            }
+        })
+        .legend(egui_plot::Legend::default().position(egui_plot::Corner::RightTop))
+        .show(ui, |plot_ui| {
+            for (i, (field, points)) in residuals.into_iter().enumerate() {
+                let logged: Vec<[f64; 2]> = points
+                    .into_iter()
+                    .filter(|[_, y]| *y > 0.0)
+                    .map(|[x, y]| [x, y.log10()])
+                    .collect();
+                plot_ui.line(series_line(&visuals, i, field, logged));
+            }
+        })
+        .response
 }
 
 /// Plot series `i` in the brand categorical order; past the fifth colour the order repeats

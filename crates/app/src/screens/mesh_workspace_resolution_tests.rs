@@ -612,3 +612,136 @@ fn test_remove_zone_asks_first_and_escape_keeps_it() {
     assert_eq!(ws.resolution.zones.len(), 1, "the zone is kept");
     let _ = std::fs::remove_dir_all(&ws.case_dir);
 }
+
+/// One frame with `events`; every painted text with its rectangle and font family.
+fn frame_with(
+    ctx: &egui::Context,
+    ws: &mut MeshWorkspace,
+    events: Vec<egui::Event>,
+) -> Vec<(String, egui::Rect, egui::FontFamily)> {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+        events,
+        ..Default::default()
+    };
+    let output = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ws.render_screen(ui, Instant::now());
+        });
+    });
+    fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, egui::FontFamily)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((
+                t.galley.text().to_string(),
+                t.galley.rect.translate(t.pos.to_vec2()),
+                t.galley
+                    .job
+                    .sections
+                    .first()
+                    .map_or(egui::FontFamily::Proportional, |s| {
+                        s.format.font_id.family.clone()
+                    }),
+            )),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+/// S-02 redesign — a refinement zone's form is laid out like the y-plus and layer forms: a
+/// label column ("Centre", "Radius", "Level"), the fields, and a units column (the length unit
+/// beside each length, not inside its label); "Add Zone" is a kit button whose menu adds a zone.
+#[test]
+fn test_zone_form_has_a_units_column_and_add_zone_is_a_kit_menu_button() {
+    let ctx = egui::Context::default();
+    crate::theme::install_style(&ctx);
+    let mut ws = wing_workspace("zone-form", 120);
+    sync(&mut ws);
+    ws.resolution.add_zone(ZoneKind::Sphere);
+    frame_with(&ctx, &mut ws, vec![]);
+    frame_with(&ctx, &mut ws, vec![]);
+    let texts = frame_with(&ctx, &mut ws, vec![]);
+    let find = |texts: &[(String, egui::Rect, egui::FontFamily)], t: &str| {
+        texts
+            .iter()
+            .find(|(s, _, _)| s == t)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{t:?} is not on screen: {:?}",
+                    texts.iter().map(|x| &x.0).collect::<Vec<_>>()
+                )
+            })
+    };
+    for gone in ["Centre X (mm)", "Radius (mm)", "Centre X"] {
+        assert!(
+            !texts.iter().any(|(s, _, _)| s == gone),
+            "{gone:?} is no longer a label"
+        );
+    }
+    let centre = find(&texts, "Centre").1;
+    let radius = find(&texts, "Radius").1;
+    // The zone's Level row (a geometry box above has a "Level" field of its own).
+    let level = texts
+        .iter()
+        .filter(|(s, r, _)| s == "Level" && r.min.y > radius.max.y)
+        .map(|(_, r, _)| *r)
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the zone's Level row");
+    // The units column: an "mm" on the Centre row and on the Radius row, one above the other.
+    let unit_on = |row: egui::Rect| {
+        texts
+            .iter()
+            .filter(|(s, r, _)| s == "mm" && (r.center().y - row.center().y).abs() < 6.0)
+            .map(|(_, r, _)| *r)
+            .next_back()
+            .unwrap_or_else(|| panic!("an mm unit on the row at {row:?}"))
+    };
+    let (centre_unit, radius_unit) = (unit_on(centre), unit_on(radius));
+    assert!(
+        (centre_unit.min.x - radius_unit.min.x).abs() < 1.0,
+        "one units column: {centre_unit:?} vs {radius_unit:?}"
+    );
+    assert!(
+        (centre.min.x - radius.min.x).abs() < 1.0 && (radius.min.x - level.min.x).abs() < 1.0,
+        "one label column"
+    );
+
+    // "Add Zone": the kit's button (its semibold face), and its menu adds the chosen zone.
+    let (_, add, family) = find(&texts, "Add Zone");
+    assert_eq!(family, crate::theme::font::semibold_family(&ctx));
+    let at = add.center();
+    frame_with(&ctx, &mut ws, vec![egui::Event::PointerMoved(at)]);
+    let press = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame_with(&ctx, &mut ws, vec![press(true)]);
+    frame_with(&ctx, &mut ws, vec![press(false)]);
+    let texts = frame_with(&ctx, &mut ws, vec![]);
+    let cylinder = find(&texts, "Cylinder").1.center();
+    frame_with(&ctx, &mut ws, vec![egui::Event::PointerMoved(cylinder)]);
+    let click = |pressed| egui::Event::PointerButton {
+        pos: cylinder,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame_with(&ctx, &mut ws, vec![click(true)]);
+    frame_with(&ctx, &mut ws, vec![click(false)]);
+    assert_eq!(ws.resolution.zones.len(), 2);
+    assert_eq!(ws.resolution.zones[1].kind, ZoneKind::Cylinder);
+    // A new grid sizes itself on its first frame and paints on the next.
+    frame_with(&ctx, &mut ws, vec![]);
+    let texts = frame_with(&ctx, &mut ws, vec![]);
+    find(&texts, "Axis start");
+    find(&texts, "Axis end");
+    let _ = std::fs::remove_dir_all(&ws.case_dir);
+}

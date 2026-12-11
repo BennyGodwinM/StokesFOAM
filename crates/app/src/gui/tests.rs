@@ -2823,6 +2823,89 @@ fn test_tor_04_alxx3vv_run_adds_one_residual_point_per_iteration() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// UI polish — once ParaView listens for the Catalyst stream ("Connect ParaView (Catalyst
+/// live)"), the line under the ParaView bar says what is true for the run as it is now, with the
+/// next action: no run yet (start it), a run going with Catalyst (it streams live; never "Start
+/// the run" while it runs), or a run going without Catalyst (stop it, turn Catalyst on, start
+/// again).
+#[test]
+fn test_the_catalyst_line_follows_the_run() {
+    use super::paraview::{catalyst_live_line, catalyst_live_text, CONNECT_LIVE_TITLE};
+    let (dir, _, _, mut app, ctx) = s04_app("s04-catalyst-line");
+    let port = paraview_bridge::catalyst::DEFAULT_PORT;
+    app.paraview.catalyst.enabled = true;
+    app.paraview.finished = Some((
+        CONNECT_LIVE_TITLE.to_string(),
+        paraview_bridge::job::JobOutcome::Succeeded {
+            summary: catalyst_live_text(port, false, true),
+        },
+        Vec::new(),
+    ));
+    let line = |running: bool, on: bool| catalyst_live_line(port, running, on);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    assert!(
+        painted(&output, &line(false, true)),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(line(false, true).contains("Start the run (F5)"));
+    assert!(line(true, true).starts_with("Catalyst live: "));
+
+    // The solver runs inside WSL2, which takes only `<drive>:\...` case folders, so the run is
+    // started on a Windows-form folder name (as the guide's screenshots do). With one core
+    // and the stub backend, starting it only reads that (absent) folder; nothing is written.
+    let backend = StubBackend::new()
+        .with_output_per_poll(vec![iteration_lines(1, 0.5, 0.6)])
+        .with_keeps_running();
+    app.run_monitoring.begin_run(
+        std::path::Path::new(r"C:\sf-test\catalyst-line\case"),
+        dir.join("catalyst-line-history.json"),
+        "2026-12-11T10:00:00Z".to_string(),
+        &v2406(),
+        || Box::new(backend),
+    );
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..20 {
+        if app.run_monitoring.is_running() {
+            break;
+        }
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    assert!(
+        app.run_monitoring.is_running(),
+        "{:?} {:?}",
+        app.run_monitoring.run_status(),
+        text_list(&output)
+    );
+    assert!(
+        painted(&output, &line(true, true)),
+        "{:?}",
+        text_list(&output)
+    );
+    assert!(
+        !text_list(&output)
+            .iter()
+            .any(|t| t.contains("Start the run")),
+        "no 'Start the run' while it runs"
+    );
+    // A run going without Catalyst (the toggle was off when it started).
+    app.paraview.catalyst.enabled = false;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, &line(true, false)),
+        "{:?}",
+        text_list(&output)
+    );
+    for text in [line(true, false), line(false, false)] {
+        assert!(
+            text.to_lowercase()
+                .contains("turn on \"stream to paraview while solving (catalyst)\""),
+            "{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Item 1: the active run keeps being polled while another tab is showing.
 #[test]
 fn test_active_run_is_polled_while_another_tab_shows() {
@@ -10420,6 +10503,65 @@ fn test_about_and_layouts_dialogs_open_centred() {
     centred(&rect_of(&output, "Workspace Layouts"), "Workspace Layouts");
 }
 
+/// UI polish — Given New Project, "Repair this mesh?" or "Name as patch" is opened, Then the
+/// dialog opens in the middle of the window, like About and Workspace Layouts, not at its
+/// top-left corner over the screen's heading.
+#[test]
+fn test_new_project_repair_and_name_as_patch_dialogs_open_centred() {
+    let dir = unique_dir("dialogs-centred");
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let screen = ctx.screen_rect();
+    // The dialog's whole window (egui keys a window's area by its title).
+    let window_of = |ctx: &egui::Context, title: &str| {
+        ctx.memory(|m| m.area_rect(egui::Id::new(title)))
+            .unwrap_or_else(|| panic!("{title} is not open"))
+    };
+    let centred = |window: egui::Rect, name: &str| {
+        assert!(
+            (window.center().x - screen.center().x).abs() < 2.0
+                && (window.center().y - screen.center().y).abs() < 2.0,
+            "{name} {window:?} is centred in {screen:?}"
+        );
+        assert!(
+            window.min.y > screen.height() * 0.15,
+            "{name} {window:?} is clear of the screen heading"
+        );
+    };
+    let settle = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+        for _ in 0..4 {
+            frame(ctx, app, vec![]);
+        }
+    };
+
+    app.geometry.new_project_dialog_open = true;
+    settle(&ctx, &mut app);
+    centred(window_of(&ctx, "New Project"), "New Project");
+    app.geometry.new_project_dialog_open = false;
+
+    project_in(
+        &mut app,
+        &dir,
+        "Centred Dialogs",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    app.geometry.import_from_path(&stl);
+    app.geometry.repair_confirm_open = true;
+    settle(&ctx, &mut app);
+    centred(window_of(&ctx, "Repair this mesh?"), "Repair this mesh?");
+    app.geometry.repair_confirm_open = false;
+
+    app.geometry.selected_faces = vec![0];
+    app.geometry.patch_naming_dialog_open = true;
+    settle(&ctx, &mut app);
+    centred(window_of(&ctx, "Name as patch"), "Name as patch");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #52 — Escape in the About dialog closes only the About dialog, even over Settings >
 /// OpenFOAM (which Escape also closes when it is the one on top).
 #[test]
@@ -11314,20 +11456,34 @@ fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_i
     assert_eq!(app.general.saved.autosave_seconds, 45);
     let project_dir = dir.join("project");
     std::fs::create_dir_all(&project_dir).unwrap();
+    // The app's clock is pinned (and advanced below by hand): what is checked is the interval,
+    // not how fast a loaded machine runs the frames in between.
+    let t0 = Instant::now();
+    app.clock_base = Some(t0);
     open_test_project(&mut app, &project_dir, "Auto Study");
     let ctx = egui::Context::default();
     let output = frame(&ctx, &mut app, vec![]);
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 12.5);
-    let t0 = Instant::now();
+    // The edit's history entry waits for the case snapshot stored on a background thread, and
+    // an autosave waits for the entry (TOR-08-YN7t1Kz): wait for that, however long it takes,
+    // before the interval is measured.
+    let waited = Instant::now();
+    while !(app.pending_state_edits.is_empty() && app.deferred_save.is_none()) {
+        assert!(
+            waited.elapsed() < Duration::from_secs(120),
+            "the edit's history entry was never written"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        frame(&ctx, &mut app, vec![]);
+    }
     app.last_autosave = t0;
     let segment = project_store::autosave::segment_path(
         &project_dir,
         "Auto Study",
         project_store::autosave::Generation::A,
     );
-    app.maybe_autosave_at(t0 + Duration::from_secs(20));
     app.writer.flush();
-    assert!(!segment.exists(), "not yet: the interval is 45 seconds");
+    assert!(!segment.exists(), "nothing autosaved yet");
     // The window wakes for it at the set interval, not the 30 s default. Frames advance egui's
     // clock by 1/60 s each, so 30 of them let every UI transition (`motion::SLOW` = 260 ms)
     // land before the idle repaint delay is read.
@@ -11341,7 +11497,14 @@ fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_i
         "{delay:?} (first frame {:?})",
         repaint_delay(&output)
     );
-    app.maybe_autosave_at(t0 + Duration::from_secs(46));
+    // 20 seconds on, a frame (which autosaves when one is due) writes nothing.
+    app.clock_offset = Duration::from_secs(20);
+    frame(&ctx, &mut app, vec![]);
+    app.writer.flush();
+    assert!(!segment.exists(), "not yet: the interval is 45 seconds");
+    // 46 seconds on, it does.
+    app.clock_offset = Duration::from_secs(46);
+    frame(&ctx, &mut app, vec![]);
     app.writer.flush();
     assert!(segment.exists(), "written once 45 seconds have passed");
     force_stop_launch(app);
@@ -12035,6 +12198,8 @@ fn test_issue_149_clear_leftovers_never_acts_on_a_retyped_name() {
     app.geometry.new_project_leftovers = vec!["x".to_string()];
     app.geometry.new_project_leftovers_for = stale.to_string();
     app.geometry.new_project_dialog_open = true;
+    // The dialog is centred: it settles at its new height (one more line) on the next frame.
+    frame(&ctx, &mut app, vec![]);
     let output = frame(&ctx, &mut app, vec![]);
     click(&ctx, &mut app, &output, "Clear leftovers…");
     let confirm = frames_until_visible(

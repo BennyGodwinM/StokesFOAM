@@ -41,6 +41,7 @@ fn main() {
                     &cli.capture_theme,
                     cli.capture_scale,
                     &cli.capture_only,
+                    cli.capture_window.as_deref(),
                 ));
             }
             logging::init();
