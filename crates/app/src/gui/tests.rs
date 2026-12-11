@@ -10293,6 +10293,9 @@ fn open_about(ctx: &egui::Context, app: &mut StokesFoamApp) -> egui::FullOutput 
     app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
     frame(ctx, app, vec![]);
     assert!(app.show_about, "Help > About opened the dialog");
+    // The dialog is centred: egui places it once its size is known, so the widget rects egui
+    // reports for it settle a frame after it first shows.
+    frame(ctx, app, vec![]);
     frame(ctx, app, vec![])
 }
 
@@ -10383,6 +10386,38 @@ fn test_issue_52_about_takes_focus_and_escape_closes_it() {
     let output = open_about(&ctx, &mut app);
     click(&ctx, &mut app, &output, "Close");
     assert!(!app.show_about, "Close closed it");
+}
+
+/// Screenshot review — Given the About dialog or View > Layouts… is opened, Then it opens in
+/// the middle of the window, like every other dialog, not at its top-left corner over the
+/// screen's heading.
+#[test]
+fn test_about_and_layouts_dialogs_open_centred() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let screen = ctx.screen_rect();
+    let centred = |title: &egui::Rect, name: &str| {
+        assert!(
+            (title.center().x - screen.center().x).abs() < 40.0,
+            "{name} title {title:?} is centred in {screen:?}"
+        );
+        assert!(
+            title.min.y > screen.height() * 0.15,
+            "{name} title {title:?} is clear of the screen heading"
+        );
+    };
+    open_about(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    centred(&rect_of(&output, "About StokesFOAM"), "About");
+    app.show_about = false;
+
+    app.workspace.dialog.open();
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for _ in 0..3 {
+        output = frame(&ctx, &mut app, vec![]);
+    }
+    centred(&rect_of(&output, "Workspace Layouts"), "Workspace Layouts");
 }
 
 /// Issue #52 — Escape in the About dialog closes only the About dialog, even over Settings >

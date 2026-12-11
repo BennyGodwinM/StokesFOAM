@@ -16,7 +16,7 @@ pub(super) static ALL: &[Shot] = &[
         setup: main_window,
         crops: &[Crop {
             name: "main-window-crop-workflow-bar",
-            rect: [0.0, 0.0, 740.0, 24.0],
+            rect: [0.0, 0.0, 1140.0, 42.0],
         }],
     },
     Shot {
@@ -49,7 +49,7 @@ pub(super) static ALL: &[Shot] = &[
         setup: s01_populated,
         crops: &[Crop {
             name: "s01-geometry-crop-patch-list",
-            rect: [270.0, 420.0, 930.0, 208.0],
+            rect: [16.0, 130.0, 232.0, 300.0],
         }],
     },
     Shot {
@@ -72,12 +72,12 @@ pub(super) static ALL: &[Shot] = &[
         setup: s02_populated,
         crops: &[
             Crop {
-                name: "s02-mesh-crop-quality-table",
-                rect: [0.0, 130.0, 900.0, 80.0],
+                name: "s02-mesh-crop-summary-strip",
+                rect: [0.0, 128.0, 1600.0, 84.0],
             },
             Crop {
                 name: "s02-mesh-crop-viewport",
-                rect: [560.0, 260.0, 480.0, 240.0],
+                rect: [0.0, 216.0, 1600.0, 534.0],
             },
         ],
     },
@@ -92,11 +92,19 @@ pub(super) static ALL: &[Shot] = &[
         crops: &[],
     },
     Shot {
+        name: "s02-mesh-quality-checks",
+        setup: s02_quality_checks,
+        crops: &[Crop {
+            name: "s02-mesh-crop-quality-table",
+            rect: [0.0, 120.0, 1600.0, 480.0],
+        }],
+    },
+    Shot {
         name: "s03-case-setup-empty",
         setup: s03_empty,
         crops: &[Crop {
             name: "s03-case-setup-crop-solver-family",
-            rect: [0.0, 28.0, 420.0, 90.0],
+            rect: [0.0, 100.0, 760.0, 195.0],
         }],
     },
     Shot {
@@ -104,7 +112,7 @@ pub(super) static ALL: &[Shot] = &[
         setup: s03_step1,
         crops: &[Crop {
             name: "s03-case-setup-crop-patch-roles",
-            rect: [0.0, 28.0, 520.0, 170.0],
+            rect: [0.0, 96.0, 790.0, 320.0],
         }],
     },
     Shot {
@@ -132,7 +140,7 @@ pub(super) static ALL: &[Shot] = &[
         setup: s04_running,
         crops: &[Crop {
             name: "s04-run-crop-residual-plot",
-            rect: [0.0, 55.0, 1600.0, 265.0],
+            rect: [0.0, 388.0, 1600.0, 248.0],
         }],
     },
     Shot {
@@ -165,7 +173,7 @@ pub(super) static ALL: &[Shot] = &[
         setup: s06_populated,
         crops: &[Crop {
             name: "s06-history-crop-history-table",
-            rect: [0.0, 30.0, 1140.0, 450.0],
+            rect: [0.0, 100.0, 1600.0, 500.0],
         }],
     },
     Shot {
@@ -176,6 +184,66 @@ pub(super) static ALL: &[Shot] = &[
     Shot {
         name: "s06-history-dependency-dialog",
         setup: s06_dependency_dialog,
+        crops: &[],
+    },
+    Shot {
+        name: "command-palette",
+        setup: command_palette,
+        crops: &[],
+    },
+    Shot {
+        name: "detached-window",
+        setup: detached_window,
+        crops: &[],
+    },
+    Shot {
+        name: "workspace-layouts",
+        setup: workspace_layouts,
+        crops: &[],
+    },
+    Shot {
+        name: "viewer-menus",
+        setup: viewer_view_menu,
+        crops: &[],
+    },
+    Shot {
+        name: "viewer-menu-colour",
+        setup: viewer_colour_menu,
+        crops: &[],
+    },
+    Shot {
+        name: "viewer-menu-select",
+        setup: viewer_select_menu,
+        crops: &[],
+    },
+    Shot {
+        name: "viewer-image-export",
+        setup: viewer_image_export,
+        crops: &[],
+    },
+    Shot {
+        name: "s05-post-field",
+        setup: s05_field,
+        crops: &[],
+    },
+    Shot {
+        name: "help-panel",
+        setup: help_panel,
+        crops: &[],
+    },
+    Shot {
+        name: "paraview-settings",
+        setup: paraview_settings,
+        crops: &[],
+    },
+    Shot {
+        name: "paraview-split-button",
+        setup: paraview_split_button,
+        crops: &[],
+    },
+    Shot {
+        name: "paraview-catalyst",
+        setup: paraview_catalyst,
         crops: &[],
     },
 ];
@@ -201,6 +269,11 @@ pub(super) fn fresh_app(theme: ThemeChoice) -> StokesFoamApp {
     app.openfoam
         .set_probe(Arc::new(stub_backend::FixtureProbe::reference()));
     app.set_detected_physical_cores(Ok(8));
+    // The ParaView installations of the demo, and a launcher that starts nothing.
+    app.paraview
+        .settings
+        .set_probe(Arc::new(demo::DemoParaView));
+    app.paraview.launcher = Arc::new(|_| Ok(()));
     app.state_saver = None;
     app.first_frame_logged = true;
     app
@@ -230,7 +303,12 @@ impl Stage<'_> {
         };
         eframe::App::raw_input_hook(self.app, self.shadow, &mut input);
         let app = &mut *self.app;
-        self.shadow.run(input, |ctx| app.ui_frame(ctx, None))
+        self.shadow.run(input, |ctx| {
+            // The window's fonts and spacing, as `update()` installs them: the shadow lays out
+            // where the window draws (a menu opened here sits under its button there).
+            crate::theme::install_style(ctx);
+            app.ui_frame(ctx, None)
+        })
     }
 
     /// Runs frames until every text of `wanted` is painted and the layout has stopped moving.
@@ -313,7 +391,65 @@ impl Stage<'_> {
             });
         });
         self.settle_screen()?;
+        self.settle_paraview()?;
         Ok(())
+    }
+
+    /// Finishes the ParaView detection now, so a screen with the ParaView bar shows the demo
+    /// installation in its chip rather than "looking…".
+    pub fn settle_paraview(&mut self) -> Result<(), String> {
+        self.app.paraview.ensure_detection();
+        self.wait_until("the ParaView detection", |app| {
+            !app.paraview.settings.is_busy()
+                && matches!(
+                    app.paraview.settings.detection,
+                    crate::screens::paraview_settings::DetectionState::Done(_)
+                )
+        })
+    }
+
+    /// Clicks the painted text `label`, then lets the screen settle with its menu or popup open
+    /// (the window is given this state: [`Stage::share_ui`]).
+    pub fn open_menu(&mut self, label: &str) -> Result<(), String> {
+        self.share_ui = true;
+        self.click(label)?;
+        self.settle(&[label])?;
+        Ok(())
+    }
+
+    /// Drags the painted text `label` (a window's title) by `by` points.
+    pub fn drag(&mut self, label: &str, by: egui::Vec2) -> Result<(), String> {
+        let output = self.settle(&[label])?;
+        let from = texts(&output)
+            .into_iter()
+            .find(|(t, _)| t == label)
+            .map(|(_, r)| r.center())
+            .ok_or_else(|| format!("{label:?} is not on screen"))?;
+        self.frame(vec![egui::Event::PointerMoved(from)]);
+        self.frame(vec![pointer(from, true)]);
+        for step in 1..=10 {
+            let at = from + by * (step as f32 / 10.0);
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+        }
+        self.frame(vec![pointer(from + by, false)]);
+        self.frame(vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]);
+        Ok(())
+    }
+
+    /// Scrolls the content under `at` by `delta` points (positive: towards the end; over a 3D
+    /// view, negative zooms in).
+    pub fn scroll(&mut self, at: egui::Pos2, delta: f32) {
+        self.share_ui = true;
+        self.frame(vec![egui::Event::PointerMoved(at)]);
+        self.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -delta),
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
+        self.frame(vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]);
     }
 }
 
@@ -610,6 +746,166 @@ fn s06_dependency_dialog(st: &mut Stage) -> Result<Outcome, String> {
     Ok(Outcome::Ready)
 }
 
+/// The gate-failed mesh, scrolled to its Mesh checks table (the failed checks in red).
+fn s02_quality_checks(st: &mut Stage) -> Result<Outcome, String> {
+    st.meshed(MeshKind::GateFailed)?;
+    st.scroll(egui::pos2(800.0, 900.0), 720.0);
+    st.settle(&["Mesh checks"])?;
+    Ok(Outcome::Ready)
+}
+
+/// Ctrl+K with "lay" typed: the layout commands.
+fn command_palette(st: &mut Stage) -> Result<Outcome, String> {
+    st.wing_geometry()?;
+    st.share_ui = true;
+    super::chrome::open_palette(st.shadow);
+    st.frame(vec![]);
+    st.frame(vec![]);
+    st.frame(vec![egui::Event::Text("lay".to_string())]);
+    st.settle(&["Reset Layout"])?;
+    Ok(Outcome::Ready)
+}
+
+/// The Residuals tool torn off the Run & Monitor stage while the solver runs.
+fn detached_window(st: &mut Stage) -> Result<Outcome, String> {
+    st.solved_case()?;
+    st.set_solver_backend(|| solver_backend(SolverKind::Running));
+    st.open_tab(3)?;
+    st.click(RUN_BUTTON)?;
+    st.wait_until("160 iterations", |app| {
+        app.run_monitoring.samples().len() >= RUNNING_ITERATIONS as usize
+    })?;
+    let app = &mut *st.app;
+    app.workspace.detach(
+        &mut app.dock_state,
+        workspace::tools::RESIDUALS,
+        3,
+        None,
+        None,
+    );
+    st.share_ui = true;
+    st.settle(&["Dock Back"])?;
+    // Inside the main window the tool opens at its top-left corner; it is moved off the
+    // screen's heading, onto the right of the window, as a user would place it.
+    let title = workspace::tools::window_title(workspace::tools::RESIDUALS);
+    st.drag(&title, egui::vec2(900.0, 160.0))?;
+    st.settle(&["Dock Back"])?;
+    Ok(Outcome::Ready)
+}
+
+/// View > Layouts… with two saved layouts.
+fn workspace_layouts(st: &mut Stage) -> Result<Outcome, String> {
+    st.wing_geometry()?;
+    for name in ["Wide viewport", "Two monitors"] {
+        let layout = st.app.workspace.snapshot(&st.app.dock_state);
+        st.app.workspace.named_layouts.push(workspace::NamedLayout {
+            name: name.to_string(),
+            layout,
+        });
+    }
+    st.app.workspace.dialog.open();
+    st.share_ui = true;
+    st.settle(&["Wide viewport", "Two monitors"])?;
+    Ok(Outcome::Ready)
+}
+
+/// The 3D viewer's View menu, on Geometry.
+fn viewer_view_menu(st: &mut Stage) -> Result<Outcome, String> {
+    st.wing_geometry()?;
+    st.open_menu("View")?;
+    Ok(Outcome::Ready)
+}
+
+/// The 3D viewer's Colour menu on Post-Processing, where it lists the result fields.
+fn viewer_colour_menu(st: &mut Stage) -> Result<Outcome, String> {
+    st.post_processing_ready()?;
+    st.open_menu("Colour")?;
+    Ok(Outcome::Ready)
+}
+
+/// The 3D viewer's Select menu (the pick modes), on Geometry.
+fn viewer_select_menu(st: &mut Stage) -> Result<Outcome, String> {
+    st.wing_geometry()?;
+    st.open_menu("Select")?;
+    Ok(Outcome::Ready)
+}
+
+/// Image… on Post-Processing: the EXPORT IMAGE popover.
+fn viewer_image_export(st: &mut Stage) -> Result<Outcome, String> {
+    st.post_processing_ready()?;
+    st.open_menu("Image\u{2026}")?;
+    st.settle(&["EXPORT IMAGE"])?;
+    Ok(Outcome::Ready)
+}
+
+/// Post-Processing with the velocity field on the section, zoomed in on the wing.
+fn s05_field(st: &mut Stage) -> Result<Outcome, String> {
+    st.post_processing_ready()?;
+    st.click("Colour")?;
+    st.click("|U| [m/s]")?;
+    st.settle_screen()?;
+    if let Some(rect) = st.app.post_processing.viewport_rect {
+        st.scroll(rect.center(), -600.0);
+    }
+    st.share_ui = false;
+    st.settle_screen()?;
+    Ok(Outcome::Ready)
+}
+
+/// F1 on the Mesh screen, at the expansion ratio's topic.
+fn help_panel(st: &mut Stage) -> Result<Outcome, String> {
+    st.meshed(MeshKind::Passing)?;
+    let topic = "mesh.expansion_ratio";
+    st.app.help.open_at(topic);
+    let title = crate::help::catalog::catalog()
+        .get(topic)
+        .map(|t| t.title.clone())
+        .ok_or_else(|| format!("the help has no topic '{topic}'"))?;
+    st.settle(&[title.as_str()])?;
+    Ok(Outcome::Ready)
+}
+
+/// Settings > ParaView over the Mesh screen, with the demo's two installations.
+fn paraview_settings(st: &mut Stage) -> Result<Outcome, String> {
+    st.meshed(MeshKind::Passing)?;
+    st.app.paraview.settings.open_screen(None);
+    st.settle(&[crate::screens::paraview_settings::SETTINGS_TITLE])?;
+    Ok(Outcome::Ready)
+}
+
+/// Post-Processing: the ParaView bar with its More… menu open.
+fn paraview_split_button(st: &mut Stage) -> Result<Outcome, String> {
+    st.post_processing_ready()?;
+    st.open_menu("More\u{2026}")?;
+    Ok(Outcome::Ready)
+}
+
+/// Run & Monitor with Catalyst on, ParaView started listening, and the solver running.
+fn paraview_catalyst(st: &mut Stage) -> Result<Outcome, String> {
+    st.solved_case()?;
+    st.open_tab(3)?;
+    st.app.paraview.catalyst.adaptor = Some(true);
+    st.click("Stream to ParaView while solving (Catalyst)")?;
+    if !st.app.paraview.catalyst.enabled {
+        return Err(format!(
+            "the Catalyst box did not turn on: {:?}",
+            st.app.paraview.catalyst.problem
+        ));
+    }
+    st.app.paraview_run(
+        super::paraview::Origin::Run,
+        super::paraview::Command::ConnectLive,
+    );
+    st.wait_until("ParaView to listen", |app| app.paraview.finished.is_some())?;
+    st.set_solver_backend(|| solver_backend(SolverKind::Running));
+    st.click(RUN_BUTTON)?;
+    st.wait_until("160 iterations", |app| {
+        app.run_monitoring.samples().len() >= RUNNING_ITERATIONS as usize
+    })?;
+    st.settle_screen()?;
+    Ok(Outcome::Ready)
+}
+
 // ---- demo state ----------------------------------------------------------------------------
 
 /// How the stub mesher's run ends.
@@ -870,6 +1166,16 @@ impl Stage<'_> {
         self.open_tab(3)?;
         self.click(RUN_BUTTON)?;
         self.wait_until("the run to converge", |app| app.active_tab == 4)?;
+        Ok(())
+    }
+
+    /// A converged run with its results loaded, on Post-Processing.
+    pub fn post_processing_ready(&mut self) -> Result<(), String> {
+        self.converged_run()?;
+        self.wait_until("the results to load", |app| {
+            app.post_processing.state == PostProcessingScreenState::Populated
+        })?;
+        self.open_tab(4)?;
         Ok(())
     }
 

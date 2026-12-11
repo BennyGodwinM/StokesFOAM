@@ -80,6 +80,10 @@ pub(super) struct Stage<'a> {
     /// The scratch folder every demo project and case lives in.
     pub root: &'a Path,
     pub theme: ThemeChoice,
+    /// The shot's state lives partly in egui's own memory (an open menu or popup, the command
+    /// palette, a scroll position, a window's place): the window then starts from the shadow
+    /// context's memory instead of its own (see [`Driver::share_memory`]).
+    pub share_ui: bool,
 }
 
 /// The window's size as the shadow context lays it out.
@@ -226,12 +230,30 @@ impl Driver {
         self.shots[self.next]
     }
 
+    /// Gives the window the shadow context's egui memory (open menus and popups, the palette,
+    /// scroll offsets, focus, window positions), keeping the window's own options (its zoom
+    /// factor and style).
+    fn share_memory(&self, ctx: &egui::Context) {
+        let shared = self.shadow.memory(|m| m.clone());
+        ctx.memory_mut(|m| {
+            let options = m.options.clone();
+            *m = shared;
+            m.options = options;
+        });
+    }
+
     /// One step of the state machine, before the app draws its frame.
     fn tick(&mut self, app: &mut StokesFoamApp, ctx: &egui::Context) {
         ctx.request_repaint();
         match self.phase {
             Phase::Finished => {}
             Phase::Next => {
+                // The window installs its fonts and type styles over its first frames; the first
+                // shot waits for them, since sharing the shadow's memory also shares its record
+                // that they are installed.
+                if ctx.frame_nr() < 3 {
+                    return;
+                }
                 if self.next >= self.shots.len() {
                     self.phase = Phase::Finished;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -240,15 +262,32 @@ impl Driver {
                 let shot = self.current();
                 tracing::debug!("capture: {}", shot.name);
                 crate::logging::restart_recent_lines();
-                let result = {
+                // Each shot drives a shadow context of its own: a menu, popup or palette left
+                // open by the previous shot must not catch this one's clicks.
+                self.shadow = egui::Context::default();
+                let (result, share_ui) = {
                     let mut stage = Stage {
                         app,
                         shadow: &self.shadow,
                         root: &self.root,
                         theme: self.theme,
+                        share_ui: false,
                     };
-                    (shot.setup)(&mut stage)
+                    let result = (shot.setup)(&mut stage);
+                    (result, stage.share_ui)
                 };
+                if matches!(result, Ok(Outcome::Ready)) {
+                    if share_ui {
+                        self.share_memory(ctx);
+                    } else {
+                        // Nothing of an earlier shot's menus, popups or scrolling stays open.
+                        ctx.memory_mut(|m| {
+                            let options = m.options.clone();
+                            *m = egui::Memory::default();
+                            m.options = options;
+                        });
+                    }
+                }
                 // The setup's own log lines are the picture's Log panel.
                 app.first_frame_logged = true;
                 match result {
@@ -472,6 +511,9 @@ pub fn capture_screens(dir: &Path, theme: &str, scale: u32, only: &[String]) -> 
             options,
             Box::new(move |cc| {
                 cc.egui_ctx.set_zoom_factor(scale as f32);
+                // A detached tool is drawn as a window inside the main one: the screenshot is of
+                // the main window only.
+                cc.egui_ctx.set_embed_viewports(true);
                 let app = shots::fresh_app(theme);
                 let driver = Driver {
                     out_dir,

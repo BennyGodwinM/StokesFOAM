@@ -299,7 +299,7 @@ The wake box dominates. Dropping it to level 3 (25 mm) gives $8.4\times10^8/25^3
 4. Add the wake zone of section 3.2.
 5. Click **Mesh**. Read the Mesh Check table: Named patches (0 failed), Non-orthogonality (max 70), Skewness (max 4), Aspect ratio (max 1000), Min volume, Volume ratio. Read the Layer Coverage table for the cylinder patch.
 
-![Mesh workspace after a run: the Mesh Check table and the Layer Coverage table.](img/screens/s02-mesh-populated-dark.png){#fig:cyl-mesh width=90%}
+![Mesh workspace after a run: the summary strip with the cell count, the checks passed and the gate. The Mesh Check and Layer Coverage tables are further down the screen.](img/screens/s02-mesh-populated-dark.png){#fig:cyl-mesh width=90%}
 
 *Source: application screenshot of the example geometry, not of this cylinder.*
 

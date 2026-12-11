@@ -46,6 +46,54 @@ pub(super) fn reset_scratch(root: &Path) -> Result<(), String> {
     })
 }
 
+// ---- ParaView ------------------------------------------------------------------------------
+
+/// The ParaView installations the pictures show: ParaView 5.12.0 in Program Files (with
+/// `pvpython` and `pvbatch`) and ParaView 5.11.2 in the `Ubuntu` WSL2 distribution. Nothing on
+/// the computer running the capture is looked at.
+pub(super) struct DemoParaView;
+
+fn paraview_exe(program: paraview_bridge::discovery::Program) -> PathBuf {
+    PathBuf::from(r"C:\Program Files\ParaView 5.12.0\bin").join(program.native_file_name())
+}
+
+impl paraview_bridge::discovery::ParaViewProbe for DemoParaView {
+    fn native_candidates(&self) -> Vec<(PathBuf, paraview_bridge::discovery::InstallSource)> {
+        vec![(
+            paraview_exe(paraview_bridge::discovery::Program::ParaView),
+            paraview_bridge::discovery::InstallSource::ProgramFiles,
+        )]
+    }
+    fn exists(&self, path: &Path) -> bool {
+        use paraview_bridge::discovery::Program;
+        [Program::ParaView, Program::PvPython, Program::PvBatch]
+            .into_iter()
+            .any(|p| paraview_exe(p) == path)
+    }
+    fn version_output(&self, exe: &Path) -> Option<String> {
+        (exe == paraview_exe(paraview_bridge::discovery::Program::PvPython))
+            .then(|| "paraview version 5.12.0".to_string())
+    }
+    fn wsl_distributions(&self) -> Result<Vec<String>, String> {
+        Ok(vec!["Ubuntu".to_string()])
+    }
+    fn wsl_probe(
+        &self,
+        distribution: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<String, String> {
+        Ok(if distribution == "Ubuntu" {
+            "BIN\tparaview\t/usr/bin/paraview\nBIN\tpvpython\t/usr/bin/pvpython\nBIN\tpvbatch\t\
+             /usr/bin/pvbatch\nBIN\tparaFoam\t/usr/lib/openfoam/openfoam2406/bin/paraFoam\n\
+             VERSION\tparaview version 5.11.2\n"
+                .to_string()
+        } else {
+            String::new()
+        })
+    }
+}
+
 // ---- the wing ------------------------------------------------------------------------------
 
 /// Half the number of points that describe the section's outline (upper surface = lower).

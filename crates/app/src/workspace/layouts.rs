@@ -236,6 +236,9 @@ impl LayoutsDialog {
             .collapsible(false)
             .resizable(true)
             .default_width(420.0)
+            // Opens centred (not over the screen's heading); it can still be moved.
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label("Built-in workspaces, one per workflow stage:");

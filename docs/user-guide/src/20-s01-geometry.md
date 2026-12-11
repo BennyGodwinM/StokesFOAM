@@ -54,6 +54,18 @@ The 3D Viewport panel shows one of four states.
 
 : The four states. {#tbl:20-2-the-four-states}
 
+![The Empty state of a new project, with Import Geometry, New Project and Open Project.](img/screens/s01-geometry-empty-dark.png){#fig:s01-empty width=90% fig-alt="The Geometry screen before any import: the 3D Viewport panel says No geometry imported yet, with the Import Geometry button and, below it, New Project and Open Project."}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
+![The Loading state of a long import, with its progress bar and the Cancel button.](img/screens/s01-geometry-loading-dark.png){#fig:s01-loading width=90% fig-alt="The 3D Viewport panel during an import: the line Importing geometry, a progress bar and a Cancel button."}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
+![The Error state after a failed import, with the problem, the fix and Retry.](img/screens/s01-geometry-error-dark.png){#fig:s01-error width=90% fig-alt="A red banner in the 3D Viewport panel: Could not import this file, the STL data is unreadable, then Choose a valid STL file and the Retry button. The Log panel shows the same error."}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 ::: warning
 **Import Geometry…** appears only in the Empty state. Once a surface is imported, there is no button to import a different one into the same project. To work on another surface, create a new project with **New Project** (it switches to the new project), or open a different project.
 :::

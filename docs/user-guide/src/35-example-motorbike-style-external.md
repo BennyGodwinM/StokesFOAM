@@ -284,7 +284,7 @@ A mesh near one million cells solves in a few thousand iterations on a workstati
 
 The repository's parallel check on the wing-box case (4 cores, both OpenFOAM lines) completes the full pipeline and its boundary face counts agree with plain `checkMesh`; the layer coverage reported was 2.61 layers and 85.6 % of the requested thickness on v2406 and 2.92 layers and 97 % on OpenFOAM 11 (`VERIFIED` for that case). The same two quantities are what to expect to differ between the installations on your bike mesh: they depend on the snappyHexMesh version.
 
-![Mesh workspace after a run: the Mesh Check table with limits and status per check.](img/screens/s02-mesh-populated-dark.png){#fig:mb-mesh width=90%}
+![Mesh workspace after a run: the summary strip with the cell count, the checks passed and the gate. The Mesh Check table, with limits and status per check, is further down the screen.](img/screens/s02-mesh-populated-dark.png){#fig:mb-mesh width=90%}
 
 *Source: application screenshot of the example geometry. Not of the motorbike.*
 

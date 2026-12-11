@@ -117,6 +117,19 @@ fn test_every_screen_of_the_guide_has_exactly_one_shot() {
         "s06-history-populated",
         "s06-history-rollback-dialog",
         "s06-history-dependency-dialog",
+        "s02-mesh-quality-checks",
+        "s05-post-field",
+        "command-palette",
+        "detached-window",
+        "workspace-layouts",
+        "viewer-menus",
+        "viewer-menu-colour",
+        "viewer-menu-select",
+        "viewer-image-export",
+        "help-panel",
+        "paraview-settings",
+        "paraview-split-button",
+        "paraview-catalyst",
     ] {
         assert!(names.contains(&expected), "no shot named {expected}");
     }
@@ -203,6 +216,7 @@ fn test_a_shot_that_needs_no_project_runs_without_a_window() {
         shadow: &shadow,
         root: &root,
         theme: ThemeChoice::Light,
+        share_ui: false,
     };
     assert!(matches!((shot.setup)(&mut stage), Ok(Outcome::Ready)));
 }

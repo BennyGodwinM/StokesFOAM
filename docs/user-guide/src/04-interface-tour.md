@@ -90,7 +90,7 @@ The version button `StokesFOAM v0.1.0` opens **About StokesFOAM**. The dialog sh
 
 Press **Ctrl+K**, or click the search pill in the workflow bar, to open the command palette. It lists the app's commands with their shortcuts.
 
-![The command palette with the query "lay" typed.](img/screens/command-palette-dark.png){#fig:command-palette width=70% fig-alt="A search field reading 'Type a command' above a list of commands; each row shows its shortcut at the right."}
+![The command palette with the query "lay" typed.](img/screens/command-palette-dark.png){#fig:command-palette width=70% fig-alt="The command palette over the Geometry screen: a search field with 'lay' typed, above the one matching command, Reset Layout."}
 
 1. Type part of a command's name in the field (`Type a command`). Every word you type must appear in the name; case does not matter. `exp rep` finds **Export Report…**.
 2. Move the selection with the Up and Down arrows.
@@ -151,7 +151,7 @@ The default Geometry layout puts the Model Tree at the left (17 % of the width),
 
 Drag a tab out of the main window, or choose **Detach to New Window** on its tab, to open the tool in a window of its own. The window is titled `StokesFOAM — <tool>`, for example `StokesFOAM — Residuals`. Move it to another monitor if you have one.
 
-![A detached Residuals window beside the main window.](img/screens/detached-window-dark.png){#fig:detached-window width=80% fig-alt="A separate window titled StokesFOAM — Residuals with a header holding a grip, an Always on top check box and a Dock Back button, above the residual plot."}
+![A detached Residuals window, moved over the Run & Monitor screen.](img/screens/detached-window-dark.png){#fig:detached-window width=80% fig-alt="A window titled StokesFOAM — Residuals over the Run & Monitor screen, with a header holding a grip, an Always on top check box and a Dock Back button, above the residual plot."}
 
 The window's header holds:
 
@@ -261,12 +261,24 @@ The keys act while the pointer is over the view or the view has keyboard focus. 
 - **Tools.** **Select**, **Probe (point and value)**, **Measure distance**, **Measure angle**, **Clear measurements**. **CLIP**: **Clip plane** (axis X, Y, Z or View, a position slider, **Flip side**) and **Clip box**. **SLICE**: **Slice** with axis, position and **Clip model at slice**.
 - **View.** **STANDARD VIEWS** (+X, −X, +Y, −Y, +Z, −Z, Iso); **Fit all (F)**; **Fit selection (Shift+F)**; **Turntable rotation** or **Trackball rotation**; **Perspective** or **Orthographic**; **Save view** (saved as `View 1`, `View 2`…; click one to return to it, × deletes it); **SHORTCUTS**.
 
+![The Colour menu on Post-Processing, with the result fields p and |U|.](img/screens/viewer-menu-colour-dark.png){#fig:viewer-menu-colour width=80% fig-alt="The Colour menu: Solid colour, By patch (no patches yet), the fields p and |U| with p chosen, the colour map Viridis, Auto range with the minimum and maximum, Log scale and Bands."}
+
+*Source: StokesFOAM 0.1.0, dark theme.*
+
+![The Select menu on Geometry.](img/screens/viewer-menu-select-dark.png){#fig:viewer-menu-select width=80% fig-alt="The Select menu: PICK MODE with Face chosen, then Cell, Patch, Point, Edge, Box region and Lasso region, followed by Clear selection (Esc), Select all and Drag selects a box."}
+
+*Source: StokesFOAM 0.1.0, dark theme.*
+
 Right-click the view for a context menu. Over the model: **Query here**, **Rotate about this point**, **Select patch “<name>”**, **Hide patch “<name>”**, **Isolate patch** and **Copy coordinates**. With a selection: **Fit selection** and **Clear selection**. Always: **Show all patches** (when one is hidden), **Fit all** and the **Standard view** submenu. A screen can add its own items at the top, such as **Name as patch…** on Geometry.
 
 ### Export an image {#sec:tour-viewer-image}
 
 1. Set up the view.
 2. Click **Image…**. A popover **EXPORT IMAGE** opens. Choose the **Scale**, **1×**, **2×** (the default) or **4×** the size of the view on screen; the pixel size is shown below it. Tick **Transparent background** for a PNG with no background.
+![The EXPORT IMAGE popover, at 2× with the pixel size below the scale.](img/screens/viewer-image-export-dark.png){#fig:viewer-image-export width=80% fig-alt="The Image popover under the viewer toolbar: EXPORT IMAGE, Scale 1×, 2× (chosen) and 4×, the size 3120 × 997 px, Transparent background and Save PNG…."}
+
+*Source: StokesFOAM 0.1.0, dark theme.*
+
 3. Click **Save PNG…**. The Windows dialog **Export view image** opens with the filter **PNG image** and the name `view.png`.
 4. Choose a folder and a name, then click **Save**.
 

@@ -41,7 +41,7 @@ In version 0.1.0 the case is written to the fixed folder `%TEMP%\stokesfoam-case
 
 ## Anatomy
 
-![The Mesh screen in the populated state: viewport, Mesh Check table and the settings below.](img/screens/s02-mesh-populated-dark.png){#fig:s02-populated width=90%}
+![The Mesh screen in the populated state: the summary strip (cells, quality, gate, Re-mesh) above the viewport. The Mesh Check table and the settings are further down the screen.](img/screens/s02-mesh-populated-dark.png){#fig:s02-populated width=90%}
 
 *Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
@@ -83,6 +83,12 @@ The screenshot @fig:s02-empty shows the Empty state, and @fig:s02-gate shows the
 *Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 ![A mesh that failed the quality gate and offers Override….](img/screens/s02-mesh-gate-failed-dark.png){#fig:s02-gate width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
+Scroll down to read the Mesh Check table (@fig:s02-checks).
+
+![The same mesh scrolled to its Mesh Check table: two failed checks, the advisory rows, and Override… beside the locked gate.](img/screens/s02-mesh-quality-checks-dark.png){#fig:s02-checks width=90% fig-alt="The Mesh checks table with columns Check, Value, Limit and Status: Non-orthogonality and Skewness fail, the other checks pass, Cell determinant shows Advisory, not a failure. Below it the advisory note, the line Case Setup is locked: a check failed, the Override… button and the Layer Coverage table."}
 
 *Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
