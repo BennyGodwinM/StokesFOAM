@@ -579,6 +579,15 @@ fn fv_schemes_text(state: &WizardState) -> String {
     )
 }
 
+/// `fvSolution`'s `residualControl` criteria, which OpenFOAM applies to each field's *Initial*
+/// residual. `run_control::residual` judges "Converged" against these same values, so the GUI
+/// and the solver agree on when a run has converged.
+pub const RESIDUAL_CONTROL_P: f64 = 1e-4;
+/// See `RESIDUAL_CONTROL_P`: `U` (every solved component).
+pub const RESIDUAL_CONTROL_U: f64 = 1e-5;
+/// See `RESIDUAL_CONTROL_P`: `k` and its dissipation field (`epsilon`/`omega`).
+pub const RESIDUAL_CONTROL_TURBULENCE: f64 = 1e-5;
+
 fn fv_solution_text(model: TurbulenceModel) -> String {
     let dissipation = model.dissipation_field();
     let smooth = |field: &str, tolerance: &str| {
@@ -590,7 +599,10 @@ fn fv_solution_text(model: TurbulenceModel) -> String {
     // OpenFOAM 11's incompressibleFluid module reads `PIMPLE`. `pRefCell`/`pRefValue` are read
     // only when no patch fixes the pressure level.
     let loop_controls = format!(
-        "{{\n    nNonOrthogonalCorrectors 0;\n    pRefCell 0;\n    pRefValue 0;\n    residualControl\n    {{\n        p 1e-4;\n        U 1e-5;\n        k 1e-5;\n        {dissipation} 1e-5;\n    }}\n}}\n"
+        "{{\n    nNonOrthogonalCorrectors 0;\n    pRefCell 0;\n    pRefValue 0;\n    residualControl\n    {{\n        p {p:e};\n        U {u:e};\n        k {t:e};\n        {dissipation} {t:e};\n    }}\n}}\n",
+        p = RESIDUAL_CONTROL_P,
+        u = RESIDUAL_CONTROL_U,
+        t = RESIDUAL_CONTROL_TURBULENCE,
     );
     format!(
         "{header}solvers\n{{\n    p\n    {{\n        solver GAMG;\n        smoother GaussSeidel;\n        tolerance 1e-06;\n        relTol 0.1;\n    }}\n{u}{k}{d}}}\n\n\

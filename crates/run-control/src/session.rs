@@ -2288,10 +2288,10 @@ mod tests {
         let backend = StubBackend::new()
             .with_output_per_poll(vec![lines(
                 "Time = 1
-smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3
-smoothSolver:  Solving for Uy, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3
-smoothSolver:  Solving for Uz, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3
-GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterations 5",
+smoothSolver:  Solving for Ux, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3
+smoothSolver:  Solving for Uy, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3
+smoothSolver:  Solving for Uz, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3
+GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No Iterations 5",
             )])
             .with_exit_code(0);
         let mut session = RunSession::start(&v2406(), &unique_dir("case"), Box::new(backend), 1)

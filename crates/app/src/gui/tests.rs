@@ -1072,8 +1072,8 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     let backend = stub_backend::StubBackend::new()
         .with_output_per_poll(vec![
             "Time = 1\n\
-             smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3\n\
-             GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterations 5"
+             smoothSolver:  Solving for Ux, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3\n\
+             GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No Iterations 5"
                 .lines()
                 .map(str::to_string)
                 .collect(),
@@ -2463,7 +2463,7 @@ use std::sync::{Arc, Mutex};
 use stub_backend::StubBackend;
 
 /// One solver iteration's output exactly as `simpleFoam` prints it, ending with OpenFOAM's
-/// end-of-iteration `ExecutionTime` line. `u`/`p` are the iteration's Final residuals.
+/// end-of-iteration `ExecutionTime` line. `u`/`p` are the iteration's Initial (and Final) residuals.
 fn iteration_lines(i: u32, u: f64, p: f64) -> Vec<String> {
     vec![
         format!("Time = {i}"),
@@ -2762,7 +2762,7 @@ fn test_tor_04_toxhzlq_converged_run_is_marked_and_opens_post_processing() {
         .with_output_per_poll(vec![
             iteration_lines(1, 0.5, 0.5),
             iteration_lines(2, 0.01, 0.05),
-            iteration_lines(3, 0.00005, 0.0005),
+            iteration_lines(3, 0.000005, 0.00005),
         ])
         .with_exit_code(0);
     queue_stub_backends(&mut app, vec![backend]);
