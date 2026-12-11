@@ -158,6 +158,79 @@ fn test_detach_then_dock_back_keeps_the_tool() {
     assert!(layout_has_each_panel_once(&app.dock_state));
 }
 
+/// UI polish — "Detach to New Window" (no drag) opens the tool's window over the middle of the
+/// main window, each further one cascaded down-right, never at the display's top-left corner;
+/// a torn-off tool keeps the place it was dropped. The embedded stand-in window opens centred
+/// the same way.
+#[test]
+fn test_a_detached_window_opens_over_the_main_window_cascaded() {
+    let (mut app, ctx) = geometry_app();
+    let screen = ctx.screen_rect();
+    let centre_px = |p: WindowPlacementPx| {
+        egui::pos2(
+            p.outer_pos[0] as f32 + p.inner_size[0] as f32 / 2.0,
+            p.outer_pos[1] as f32 + p.inner_size[1] as f32 / 2.0,
+        )
+    };
+    for tool in [tools::LOG, tools::MODEL_TREE] {
+        app.workspace.actions.push(workspace::Action::Detach {
+            stage: 0,
+            tool: tool.to_string(),
+            at: None,
+        });
+        settle_frames(&ctx, &mut app, 1);
+    }
+    let placed = |app: &StokesFoamApp, tool: &str| {
+        app.workspace
+            .detached
+            .iter()
+            .find(|d| d.tool() == tool)
+            .and_then(|d| d.window.placement)
+            .unwrap_or_else(|| panic!("{tool} has a placement"))
+    };
+    let log = centre_px(placed(&app, tools::LOG));
+    assert!(
+        (log - screen.center()).length() <= 1.0,
+        "the first opens centred: {log:?} vs {:?}",
+        screen.center()
+    );
+    let tree = centre_px(placed(&app, tools::MODEL_TREE));
+    let step = tree - log;
+    assert!(
+        step.x >= 16.0 && (step.x - step.y).abs() <= 1.0,
+        "the next is cascaded down-right: {step:?}"
+    );
+    // The stand-in window (no native windows here) opens at the same place, in points.
+    frames_until_visible(&ctx, &mut app, &["StokesFOAM — Log"]);
+    settle_frames(&ctx, &mut app, 2);
+    let embedded = ctx
+        .memory(|m| m.area_rect(egui::Id::new(("stokesfoam-detached-embedded", tools::LOG))))
+        .expect("the Log window");
+    assert!(
+        (embedded.center() - screen.center()).length() <= 1.0,
+        "{embedded:?} is centred in {screen:?}"
+    );
+    assert!(
+        embedded.min.y > screen.height() * 0.15,
+        "clear of the heading"
+    );
+
+    // A torn-off tool opens where it was dropped.
+    let at = WindowPlacementPx {
+        outer_pos: [1530, 96],
+        inner_size: [640, 420],
+        scale: 1.0,
+        maximized: false,
+    };
+    app.workspace.actions.push(workspace::Action::Detach {
+        stage: 0,
+        tool: tools::PROPERTIES.to_string(),
+        at: Some(at),
+    });
+    settle_frames(&ctx, &mut app, 1);
+    assert_eq!(placed(&app, tools::PROPERTIES), at);
+}
+
 /// Closing a detached window (its title bar's close button; here, the stand-in window's) docks
 /// the tool back rather than losing it.
 #[test]

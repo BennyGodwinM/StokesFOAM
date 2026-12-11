@@ -745,14 +745,12 @@ impl StokesFoamApp {
             Command::ConnectLive => {
                 let install = install.expect("checked by paraview_available");
                 let port = catalyst::DEFAULT_PORT;
-                spawn_task("Connecting ParaView", wake, move || {
+                // The summary as of now; it is re-read from the run every frame it shows
+                // (`catalyst_live_text`), as a run starts or stops after ParaView is listening.
+                let summary = catalyst_live_text(port, false, self.paraview.catalyst.enabled);
+                spawn_task(CONNECT_LIVE_TITLE, wake, move || {
                     match launcher(&launch::connect_live(&install, port)) {
-                        Ok(()) => JobOutcome::Succeeded {
-                            summary: format!(
-                                "ParaView is waiting for the solver's Catalyst stream on port \
-                                 {port}. Start the run (F5) with Catalyst on."
-                            ),
-                        },
+                        Ok(()) => JobOutcome::Succeeded { summary },
                         Err(e) => failure(
                             format!("ParaView could not be started ({e})."),
                             "Open Settings > ParaView, choose Verify, then try again.",
@@ -1296,7 +1294,16 @@ impl StokesFoamApp {
             }
         }
         if let Some((title, outcome, log)) = &self.paraview.finished {
-            let text = format!("{title}: {}", outcome.text());
+            let text = match outcome {
+                // ParaView listening for the Catalyst stream: what that means (and what to do
+                // next) depends on the run as it is now, not as it was when ParaView started.
+                JobOutcome::Succeeded { .. } if title == CONNECT_LIVE_TITLE => catalyst_live_line(
+                    catalyst::DEFAULT_PORT,
+                    self.run_monitoring.is_running(),
+                    self.paraview.catalyst.enabled,
+                ),
+                _ => format!("{title}: {}", outcome.text()),
+            };
             ui.horizontal_wrapped(|ui| {
                 match outcome {
                     JobOutcome::Failed { .. } => {
@@ -1334,6 +1341,49 @@ impl StokesFoamApp {
             }
         }
     }
+}
+
+/// The job title of "Connect ParaView (Catalyst live)".
+pub(super) const CONNECT_LIVE_TITLE: &str = "Connecting ParaView";
+
+/// What a ParaView listening for the Catalyst stream on `port` means for the run, and the next
+/// action: no run yet (with Catalyst on or off), a run going without Catalyst (it streams
+/// nothing until restarted), or a run streaming live. `catalyst_on` is S-04's toggle, which
+/// cannot change while a run is going (the solver reads it when it starts).
+pub(super) fn catalyst_live_text(port: u16, running: bool, catalyst_on: bool) -> String {
+    match (running, catalyst_on) {
+        (false, true) => format!(
+            "ParaView is waiting for the solver's Catalyst stream on port {port}. Start the run \
+             (F5) to stream each time step to it."
+        ),
+        (false, false) => format!(
+            "ParaView is waiting for the solver's Catalyst stream on port {port}. Turn on \
+             \"Stream to ParaView while solving (Catalyst)\", then start the run (F5)."
+        ),
+        (true, false) => format!(
+            "ParaView is waiting on port {port}, but this run was started without Catalyst, so \
+             nothing is streamed. Stop the run, turn on \"Stream to ParaView while solving \
+             (Catalyst)\", then start it again (F5)."
+        ),
+        (true, true) => format!(
+            "ParaView is receiving each time step from the running solver on port {port}. Watch \
+             the run in ParaView's window; stop the run to end the stream."
+        ),
+    }
+}
+
+/// The whole job-row line for a ParaView listening for the Catalyst stream: headed "Catalyst
+/// live" while a run streams to it, "Connecting ParaView" while it still waits.
+pub(super) fn catalyst_live_line(port: u16, running: bool, catalyst_on: bool) -> String {
+    let title = if running && catalyst_on {
+        "Catalyst live"
+    } else {
+        CONNECT_LIVE_TITLE
+    };
+    format!(
+        "{title}: {}",
+        catalyst_live_text(port, running, catalyst_on)
+    )
 }
 
 fn outcome_kind(o: &JobOutcome) -> &'static str {

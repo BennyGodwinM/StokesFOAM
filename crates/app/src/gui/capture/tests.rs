@@ -164,13 +164,37 @@ fn test_the_close_ups_are_named_for_their_screen_and_fit_the_window() {
 fn test_capture_screens_refuses_a_bad_theme_scale_or_shot_name() {
     let dir = std::env::temp_dir().join("sf-capture-never-written");
     let invalid = crate::cli::EXIT_INVALID_INVOCATION;
-    assert_eq!(capture_screens(&dir, "sepia", 1, &[]), invalid);
-    assert_eq!(capture_screens(&dir, "dark", 3, &[]), invalid);
+    assert_eq!(capture_screens(&dir, "sepia", 1, &[], None), invalid);
+    assert_eq!(capture_screens(&dir, "dark", 3, &[], None), invalid);
     assert_eq!(
-        capture_screens(&dir, "dark", 1, &["no-such-shot".to_string()]),
+        capture_screens(&dir, "dark", 1, &["no-such-shot".to_string()], None),
         invalid
     );
     assert!(!dir.exists());
+}
+
+/// The layout-floor check runs the shots at another window size; it may not go below the app's
+/// 1024 x 768 minimum window.
+#[test]
+fn test_the_capture_window_size_parses_and_refuses_below_the_minimum() {
+    assert_eq!(parse_window("1024x768"), Ok((1024.0, 768.0)));
+    assert_eq!(parse_window("1920X1080"), Ok((1920.0, 1080.0)));
+    for bad in ["1023x768", "1024x767", "800x600", "1024", "axb", ""] {
+        assert!(parse_window(bad).is_err(), "{bad}");
+    }
+    use clap::Parser;
+    let cli = crate::cli::Cli::try_parse_from([
+        "stokesfoam",
+        "--capture-screens",
+        "out",
+        "--capture-window",
+        "1024x768",
+    ])
+    .unwrap();
+    assert_eq!(cli.capture_window.as_deref(), Some("1024x768"));
+    assert!(
+        crate::cli::Cli::try_parse_from(["stokesfoam", "--capture-window", "1024x768"]).is_err()
+    );
 }
 
 #[test]

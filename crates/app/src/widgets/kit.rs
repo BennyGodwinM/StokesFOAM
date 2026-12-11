@@ -161,6 +161,26 @@ pub fn button(
     }
 }
 
+/// A kit button that opens a drop-down menu under it, with egui's menu behaviour: a click opens
+/// or closes it, a click outside or Escape closes it, and `ui.close_menu()` inside closes it
+/// (after a choice). Returns the button's response and, while the menu is open, what
+/// `add_contents` returned.
+pub fn menu_button<R>(
+    ui: &mut Ui,
+    kind: ButtonKind,
+    icon: Option<Icon>,
+    text: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    // Keyed like `Ui::menu_button` (the parent `Ui`'s id), so one row can hold several.
+    let bar_id = ui.id().with(("kit_menu", text));
+    let mut bar = egui::menu::BarState::load(ui.ctx(), bar_id);
+    let response = button(ui, kind, icon, text, true);
+    let inner = bar.bar_menu(&response, add_contents);
+    bar.store(ui.ctx(), bar_id);
+    egui::InnerResponse::new(inner.map(|r| r.inner), response)
+}
+
 pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
     button(ui, ButtonKind::Primary, None, text, true)
 }
@@ -354,6 +374,14 @@ pub fn page_header<R>(
     // The tag sits beside the title on one row at every window size, so the page's content
     // (the 3D view above all, UIX-29) keeps the height.
     let compact = true;
+    // How wide the actions and tag at the right were last frame: the subtitle stops short of
+    // them (a narrow screen, or the help panel open beside it, would otherwise draw it under the
+    // step tag) and is cut with an ellipsis, its whole text on hover.
+    let actions_id = ui.id().with(("page_header_actions", title));
+    let reserved = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(actions_id))
+        .unwrap_or(0.0);
     ui.vertical(|ui| {
         if !compact {
             ui.label(font::label_tag(label_tag, color32(tk.accent)));
@@ -365,12 +393,28 @@ pub fn page_header<R>(
             ));
             if let Some(subtitle) = subtitle {
                 ui.add_space(space::S);
-                ui.label(egui::RichText::new(subtitle).color(color32(tk.mid)));
+                let width = (ui.available_width() - reserved - space::M).max(0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(width);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(subtitle).color(color32(tk.mid)))
+                                .truncate(),
+                        );
+                    },
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 result = Some(actions(ui));
                 if compact {
                     ui.label(font::label_tag(label_tag, color32(tk.accent)));
+                }
+                let used = ui.min_rect().width();
+                if (used - reserved).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(actions_id, used));
+                    ui.ctx().request_repaint();
                 }
             });
         });
@@ -1774,6 +1818,63 @@ mod tests {
             walk(&c.shape, &mut v);
         }
         v
+    }
+
+    /// Layout floor — Given a page header narrower than its title, subtitle and actions (the
+    /// Mesh screen at 1024 x 768 with the help panel open), When it has settled, Then the
+    /// subtitle is cut short of the step tag and the actions instead of drawn under them.
+    #[test]
+    fn test_a_narrow_page_header_never_draws_its_subtitle_under_the_actions() {
+        let ctx = Context::default();
+        theme::install_style(&ctx);
+        motion::configure(&ctx, true);
+        let subtitle = "Set the mesh resolution, refinement and boundary layers.";
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(680.0, 200.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        page_header(ui, "STEP 2 OF 6", "Mesh", Some(subtitle), |ui| {
+                            let _ = secondary_button(ui, "Help (F1)");
+                        });
+                    });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let mut rects: Vec<(String, Rect)> = Vec::new();
+        fn walk(s: &egui::Shape, v: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => v.push((
+                    t.galley.text().to_owned(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(l) => l.iter().for_each(|s| walk(s, v)),
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            walk(&c.shape, &mut rects);
+        }
+        let find = |prefix: &str| {
+            rects
+                .iter()
+                .find(|(t, _)| t.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix} not painted: {rects:?}"))
+                .1
+        };
+        let sub = find("Set the mesh");
+        for other in ["STEP 2 OF 6", "Help (F1)"] {
+            let r = find(other);
+            assert!(
+                sub.max.x <= r.min.x,
+                "the subtitle {sub:?} runs under '{other}' {r:?}"
+            );
+        }
     }
 
     /// Screenshot review — Given a data table below the first screenful of a scrolling screen

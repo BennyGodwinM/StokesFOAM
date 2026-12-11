@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Regenerates the User Guide screenshots from the real application (docs/user-guide/screenshots/README.md).
 #
-#   scripts/capture-screens.sh [--out DIR] [--themes "dark light"] [--scales "1 2"] [--only a,b,c] [--no-build]
+#   scripts/capture-screens.sh [--out DIR] [--themes "dark light"] [--scales "1 2"] [--only a,b,c]
+#                              [--window WxH] [--no-build]
 #
 # Builds the debug binary, then runs it once per theme and scale under Xvfb with a software Vulkan
 # adapter (lavapipe); `stokesfoam --capture-screens` writes one PNG per screen state. Linux only.
+# --window runs the window at another size in points (default 1600x1000, the guide's; for the
+# layout-floor check, e.g. 1024x768) and cuts no close-ups.
 # Environment: CARGO_TARGET_DIR (where the binary is built), SCREENS_OUT (same as --out).
 set -euo pipefail
 
@@ -13,6 +16,7 @@ out="${SCREENS_OUT:-$root/docs/user-guide/src/img/screens}"
 themes="dark light"
 scales="1 2"
 only=""
+window=""
 build=1
 
 while [ $# -gt 0 ]; do
@@ -21,8 +25,9 @@ while [ $# -gt 0 ]; do
     --themes) themes="$2"; shift 2 ;;
     --scales) scales="$2"; shift 2 ;;
     --only) only="$2"; shift 2 ;;
+    --window) window="$2"; shift 2 ;;
     --no-build) build=0; shift ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "Unknown option '$1'. Run $0 --help." >&2; exit 2 ;;
   esac
 done
@@ -57,8 +62,9 @@ for scale in $scales; do
     echo "== theme $theme, scale $scale =="
     args=(--capture-screens "$out" --capture-theme "$theme" --capture-scale "$scale")
     [ -n "$only" ] && args+=(--capture-only "$only")
-    # 3200 x 2000 needs a display at least that big at scale 2.
-    xvfb-run -a -s "-screen 0 3400x2200x24" "$bin" "${args[@]}" || failed=1
+    [ -n "$window" ] && args+=(--capture-window "$window")
+    # 3200 x 2000 (3840 x 2160 for --window 1920x1080) needs a display at least that big at scale 2.
+    xvfb-run -a -s "-screen 0 4000x2400x24" "$bin" "${args[@]}" || failed=1
   done
 done
 

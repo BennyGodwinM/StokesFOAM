@@ -61,6 +61,11 @@ pub struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, hide = true, requires = "capture_screens", value_delimiter = ',')]
     pub capture_only: Vec<String>,
+    /// With `--capture-screens`: the window size in points, `<width>x<height>` (default
+    /// 1600x1000, the guide's); close-ups are cut only at the default. For the layout-floor check.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true, requires = "capture_screens", value_name = "WxH")]
+    pub capture_window: Option<String>,
 }
 
 #[derive(clap::Subcommand, Debug)]

@@ -30,6 +30,33 @@ mod shots;
 /// is clipped, and small enough to read when printed at the User Guide's column width.
 const WINDOW_POINTS: (f32, f32) = (1600.0, 1000.0);
 
+/// The window's size in points for this run: [`WINDOW_POINTS`] unless `--capture-window` named
+/// another (the layout-floor check runs every shot at 1024 x 768, and at 1920 x 1080 for 200%
+/// scaling on a 4K display). Set once, before the window opens.
+static WINDOW: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+
+fn window_points() -> (f32, f32) {
+    *WINDOW.get().unwrap_or(&WINDOW_POINTS)
+}
+
+/// The size a `--capture-window` value names, `<width>x<height>` in points, no smaller than the
+/// app's 1024 x 768 minimum window.
+pub(super) fn parse_window(text: &str) -> Result<(f32, f32), String> {
+    let problem = || {
+        format!(
+            "'{text}' is not a window size. Use --capture-window <width>x<height> in points, \
+             at least 1024x768 (for example 1024x768)."
+        )
+    };
+    let (w, h) = text.split_once(['x', 'X']).ok_or_else(problem)?;
+    let w: u32 = w.trim().parse().map_err(|_| problem())?;
+    let h: u32 = h.trim().parse().map_err(|_| problem())?;
+    if w < 1024 || h < 768 || w > 4000 || h > 3000 {
+        return Err(problem());
+    }
+    Ok((w as f32, h as f32))
+}
+
 /// How many frames the window draws after a state is reached before its screenshot is requested:
 /// the dock layout, scroll areas and the wgpu viewport settle over the first few.
 const SETTLE_FRAMES: u32 = 12;
@@ -88,7 +115,8 @@ pub(super) struct Stage<'a> {
 
 /// The window's size as the shadow context lays it out.
 fn window_size() -> egui::Vec2 {
-    egui::vec2(WINDOW_POINTS.0, WINDOW_POINTS.1)
+    let (w, h) = window_points();
+    egui::vec2(w, h)
 }
 
 /// The theme a `--capture-theme` value names.
@@ -344,9 +372,10 @@ impl Driver {
     /// Writes the shot's picture and its close-ups.
     fn save(&mut self, shot: &Shot, image: &egui::ColorImage) -> Result<(), String> {
         let picture = Picture::from_color_image(image);
+        let points = window_points();
         let want = (
-            (WINDOW_POINTS.0 * self.scale as f32) as usize,
-            (WINDOW_POINTS.1 * self.scale as f32) as usize,
+            (points.0 * self.scale as f32) as usize,
+            (points.1 * self.scale as f32) as usize,
         );
         if (picture.width, picture.height) != want {
             return Err(format!(
@@ -360,7 +389,13 @@ impl Driver {
         let path = picture_path(&self.out_dir, shot.name, self.theme, self.scale);
         picture.write_png(&path)?;
         self.report.written.push(shot.name.to_string());
-        for crop in shot.crops {
+        // The close-ups are cut at the guide's window size; another size only checks the layout.
+        let crops = if window_points() == WINDOW_POINTS {
+            shot.crops
+        } else {
+            &[]
+        };
+        for crop in crops {
             let part = picture
                 .crop(crop.rect, self.scale)
                 .ok_or_else(|| format!("close-up '{}' is outside the window", crop.name))?;
@@ -417,7 +452,24 @@ pub(super) fn shot_names() -> Vec<&'static str> {
 /// `--capture-screens`: opens the window and takes every picture. Returns the exit code: 0 when
 /// every shot was taken (or is named as missing from this build), 1 when one failed, 2 for an
 /// invalid invocation.
-pub fn capture_screens(dir: &Path, theme: &str, scale: u32, only: &[String]) -> i32 {
+pub fn capture_screens(
+    dir: &Path,
+    theme: &str,
+    scale: u32,
+    only: &[String],
+    window: Option<&str>,
+) -> i32 {
+    if let Some(text) = window {
+        match parse_window(text) {
+            Ok(size) => {
+                let _ = WINDOW.set(size);
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                return crate::cli::EXIT_INVALID_INVOCATION;
+            }
+        }
+    }
     let theme = match parse_theme(theme) {
         Ok(theme) => theme,
         Err(message) => {
@@ -487,10 +539,8 @@ pub fn capture_screens(dir: &Path, theme: &str, scale: u32, only: &[String]) -> 
 
     let exit_code = Arc::new(Mutex::new(None));
     let report_out = Arc::new(Mutex::new(Report::default()));
-    let size = [
-        WINDOW_POINTS.0 * scale as f32,
-        WINDOW_POINTS.1 * scale as f32,
-    ];
+    let points = window_points();
+    let size = [points.0 * scale as f32, points.1 * scale as f32];
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(size)

@@ -141,7 +141,18 @@ There are two ways to watch a run in ParaView:
 
 Catalyst needs OpenFOAM v2406 built with its Catalyst adaptor (`libcatalystFoam`, from `$WM_PROJECT_DIR/modules/catalyst`) and ParaView 5.10 or later with Catalyst. Choose **Check** to look for the adaptor (`Checking for the Catalyst adaptor…` while it runs). OpenFOAM 11 has no Catalyst function object; the box is disabled and says so. While a run is in progress the box cannot be changed: it shows its state as text (`…: on` or `…: off`), with the hover `Stop the run to change this; the solver reads it when it starts.` For a Windows ParaView, the solver in WSL2 connects to Windows through WSL's mirrored networking, or the Windows host address under NAT networking; allow `paraview.exe` through the Windows firewall if asked.
 
-![Run & Monitor with Catalyst on: ParaView listens on port 22222 while the run is in progress.](img/screens/paraview-catalyst-dark.png){#fig:paraview-catalyst width=90% fig-alt="Run & Monitor during a run. Under the ParaView bar: Stream to ParaView while solving (Catalyst): on, and the line Connecting ParaView: ParaView is waiting for the solver's Catalyst stream on port 22222. Below, the running solver at iteration 160 and the residual plot."}
+Once ParaView is listening, the line under the ParaView bar says what is happening and what to do next. It follows the run:
+
+| Run | Catalyst box | Line |
+|-----|--------------|------|
+| No run | on | `Connecting ParaView: ParaView is waiting for the solver's Catalyst stream on port 22222. Start the run (F5) to stream each time step to it.` |
+| No run | off | `Connecting ParaView: ParaView is waiting for the solver's Catalyst stream on port 22222. Turn on "Stream to ParaView while solving (Catalyst)", then start the run (F5).` |
+| Running | off | `Connecting ParaView: ParaView is waiting on port 22222, but this run was started without Catalyst, so nothing is streamed. Stop the run, turn on "Stream to ParaView while solving (Catalyst)", then start it again (F5).` |
+| Running | on | `Catalyst live: ParaView is receiving each time step from the running solver on port 22222. Watch the run in ParaView's window; stop the run to end the stream.` |
+
+: The Catalyst line under the ParaView bar. {#tbl:paraview-catalyst-line}
+
+![Run & Monitor with Catalyst on: ParaView receives the run on port 22222 while it is in progress.](img/screens/paraview-catalyst-dark.png){#fig:paraview-catalyst width=90% fig-alt="Run & Monitor during a run. Under the ParaView bar: Stream to ParaView while solving (Catalyst): on, and the line Catalyst live: ParaView is receiving each time step from the running solver on port 22222. Watch the run in ParaView's window; stop the run to end the stream. Below, the running solver at iteration 160 and the residual plot."}
 
 *Source: StokesFOAM 0.1.0, dark theme.*
 

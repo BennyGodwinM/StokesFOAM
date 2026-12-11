@@ -869,6 +869,10 @@ struct StokesFoamApp {
     /// Added to `Instant::now()` for every elapsed-time decision (S-04's Cancel-after-10-s);
     /// zero in the app, advanced by tests instead of sleeping.
     clock_offset: std::time::Duration,
+    /// The instant `now()` counts from: `None` in the app (the system clock); tests pin it so an
+    /// elapsed-time decision (the autosave interval) does not depend on how fast the machine
+    /// runs the frames in between.
+    clock_base: Option<Instant>,
     /// `true` for the frame the Post-Processing tab is entered — S-05 then re-checks the case
     /// folder for results from a run made outside the application.
     post_processing_entered: bool,
@@ -989,6 +993,38 @@ fn tear_off_placement(
         outer_pos: [
             corner_px(origin.x, pointer.x, 24.0),
             corner_px(origin.y, pointer.y, 12.0),
+        ],
+        inner_size: [
+            scaling::points_to_px(size.x, native, zoom),
+            scaling::points_to_px(size.y, native, zoom),
+        ],
+        scale: native,
+        maximized: false,
+    }
+}
+
+/// Where a tool detached without a drag ("Detach to New Window") opens: its preferred size,
+/// centred on the main window and cascaded down-right by `index` steps (so several detached
+/// tools do not stack exactly), in physical pixels. `Detached::new` then clamps it onto a
+/// visible display.
+fn detach_placement(ctx: &egui::Context, tool: &str, index: usize) -> workspace::WindowPlacementPx {
+    let screen = ctx.screen_rect();
+    let (main, native) = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            v.inner_rect.unwrap_or(screen),
+            v.native_pixels_per_point.unwrap_or(1.0),
+        )
+    });
+    let zoom = ctx.zoom_factor();
+    let size = tools::spec_of(tool)
+        .map_or(egui::vec2(480.0, 360.0), |t| t.preferred)
+        .max(TORN_OFF_MIN);
+    let corner = main.center() - size / 2.0 + detached::cascade_offset(index);
+    workspace::WindowPlacementPx {
+        outer_pos: [
+            scaling::points_to_px(corner.x, native, zoom),
+            scaling::points_to_px(corner.y, native, zoom),
         ],
         inner_size: [
             scaling::points_to_px(size.x, native, zoom),
@@ -1320,6 +1356,7 @@ impl StokesFoamApp {
             project_cores: crate::widgets::core_count::CoreCountField::detect(),
             log_opener: Box::new(open_in_notepad),
             clock_offset: std::time::Duration::ZERO,
+            clock_base: None,
             post_processing_entered: false,
             report_save_dialog: Box::new(save_report_dialog),
             new_project_state: ProjectState::default(),
@@ -2923,7 +2960,7 @@ impl StokesFoamApp {
         self.clear_pending_state_snapshots();
         self.open_project_dir = Some(dir);
         self.open_project_name = Some(name);
-        self.last_autosave = Instant::now();
+        self.last_autosave = self.now();
         self.recovery_generation = project_store::autosave::Generation::A;
         // A new/switched project has its own history file — re-open it next time the tab shows.
         self.history_trust_opened = false;
@@ -3114,7 +3151,7 @@ impl StokesFoamApp {
             .general
             .saved
             .autosave_interval()
-            .saturating_sub(self.last_autosave.elapsed());
+            .saturating_sub(self.now().saturating_duration_since(self.last_autosave));
         ctx.request_repaint_after(due);
     }
 
@@ -3281,7 +3318,7 @@ impl StokesFoamApp {
             self.openfoam.usable().map_err(|refusal| refusal.banner());
 
         self.report_write_failures();
-        self.maybe_autosave_at(Instant::now());
+        self.maybe_autosave_at(self.now());
         self.schedule_next_autosave(ctx);
 
         // TOR-04-alxx3vv / TOR-04-TOXhzlQ: the active run is polled every frame whichever tab
@@ -4534,9 +4571,10 @@ impl StokesFoamApp {
         );
     }
 
-    /// The clock every elapsed-time decision uses (`clock_offset` lets tests advance it).
+    /// The clock every elapsed-time decision uses (`clock_base` and `clock_offset` let tests pin
+    /// and advance it).
     fn now(&self) -> Instant {
-        Instant::now() + self.clock_offset
+        self.clock_base.unwrap_or_else(Instant::now) + self.clock_offset
     }
 
     /// TOR-04-alxx3vv / TOR-04-TOXhzlQ: polls the in-flight run once (called every frame,
@@ -4973,6 +5011,8 @@ impl StokesFoamApp {
             egui::Window::new("New Project")
                 .collapsible(false)
                 .resizable(false)
+                // Centred like every other dialog, not over the screen's heading.
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ui.ctx(), |ui| {
                     self.geometry
                         .render_new_project_dialog(ui, new_project_button_id);
@@ -5485,7 +5525,9 @@ impl StokesFoamApp {
             }
             tools::RESIDUALS => {
                 let status = self.run_monitoring.status_text();
-                workspace::views::residuals(ui, self.run_monitoring.samples(), &status);
+                self.run_monitoring.update_plot_series();
+                let drawn = self.run_monitoring.residual_series().drawn();
+                workspace::views::residuals(ui, drawn, &status);
             }
             tools::MESH_QUALITY => workspace::views::mesh_quality(ui, self.mesh.checks()),
             tools::SECOND_VIEW => self.render_second_view(ui, render_state),
@@ -5814,6 +5856,11 @@ impl StokesFoamApp {
         for action in actions {
             match action {
                 workspace::Action::Detach { stage, tool, at } => {
+                    // Torn off: where it was dropped. Otherwise (the tab's "Detach to New
+                    // Window"): over the main window, cascaded, never the OS's top-left default.
+                    let at = at.or_else(|| {
+                        Some(detach_placement(ctx, &tool, self.workspace.detached.len()))
+                    });
                     self.workspace
                         .detach(&mut self.dock_state, &tool, stage, at, displays)
                 }

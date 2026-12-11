@@ -785,10 +785,16 @@ fn detached_window(st: &mut Stage) -> Result<Outcome, String> {
     );
     st.share_ui = true;
     st.settle(&["Dock Back"])?;
-    // Inside the main window the tool opens at its top-left corner; it is moved off the
-    // screen's heading, onto the right of the window, as a user would place it.
+    // Inside the main window the tool opens over its middle; it is moved onto the right of the
+    // window, clear of the run's plot, as a user would place it.
     let title = workspace::tools::window_title(workspace::tools::RESIDUALS);
-    st.drag(&title, egui::vec2(900.0, 160.0))?;
+    let area = egui::Id::new(("stokesfoam-detached-embedded", workspace::tools::RESIDUALS));
+    let rect = st
+        .shadow
+        .memory(|m| m.area_rect(area))
+        .ok_or("the detached Residuals window is not laid out")?;
+    let target = egui::pos2(window_size().x - rect.width() - 16.0, 200.0);
+    st.drag(&title, target - rect.min)?;
     st.settle(&["Dock Back"])?;
     Ok(Outcome::Ready)
 }

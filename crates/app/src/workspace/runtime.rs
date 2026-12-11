@@ -350,7 +350,7 @@ impl Workspace {
             dock::remove_tool(d, tool);
         }
         self.hidden.retain(|h| h != tool);
-        self.detached.push(Detached::new(
+        let mut window = Detached::new(
             DetachedWindow {
                 tool: tool.to_string(),
                 placement: at,
@@ -358,7 +358,9 @@ impl Workspace {
                 origin_stage,
             },
             displays,
-        ));
+        );
+        window.cascade = self.detached.len();
+        self.detached.push(window);
     }
 
     /// Puts a detached tool back: into the dock of the stage it came from (or `current`, if it

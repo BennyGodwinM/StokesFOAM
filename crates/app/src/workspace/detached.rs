@@ -38,6 +38,25 @@ pub struct Detached {
     grip: Option<egui::Pos2>,
     /// Whether the window was in full screen (F11 inside it) — its placement is not recorded then.
     fullscreen: bool,
+    /// How many detached windows were open when this one was: the embedded stand-in window is
+    /// cascaded by that many steps from the main window's centre.
+    pub cascade: usize,
+}
+
+/// How far (points) each further window opened without a drag is cascaded from the last.
+const CASCADE_STEP: f32 = 28.0;
+/// After how many steps the cascade starts over at the centre.
+const CASCADE_STEPS: usize = 6;
+
+/// How far (points, down and right) the `index`-th window opened without a drag is moved from
+/// the main window's centre, so several detached tools do not stack exactly.
+pub fn cascade_offset(index: usize) -> egui::Vec2 {
+    egui::Vec2::splat((index % CASCADE_STEPS) as f32 * CASCADE_STEP)
+}
+
+/// Where the centre of the `cascade`-th embedded window opens in the main window `screen`.
+pub fn embedded_centre(screen: egui::Rect, cascade: usize) -> egui::Pos2 {
+    screen.center() + cascade_offset(cascade)
 }
 
 /// What a detached window asked for this frame.
@@ -70,6 +89,7 @@ impl Detached {
             corrections: 0,
             grip: None,
             fullscreen: false,
+            cascade: 0,
         }
     }
 
@@ -188,11 +208,15 @@ pub fn show(
     ctx.show_viewport_immediate(id, builder, |ctx, class| {
         if class == egui::ViewportClass::Embedded {
             let mut open = true;
+            let size = tools::spec_of(d.tool()).map_or(egui::vec2(480.0, 360.0), |s| s.preferred);
             egui::Window::new(tools::window_title(d.tool()))
                 .id(egui::Id::new(("stokesfoam-detached-embedded", d.tool())))
-                .default_size(
-                    tools::spec_of(d.tool()).map_or(egui::vec2(480.0, 360.0), |s| s.preferred),
-                )
+                .default_size(size)
+                // Opens over the middle of the main window (cascaded like the native windows),
+                // not at its top-left corner over the screen's heading; it can still be moved.
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(embedded_centre(ctx.screen_rect(), d.cascade))
+                .constrain(true)
                 .open(&mut open)
                 .show(ctx, |ui| {
                     header(ui, d, &mut outcome, None, None);

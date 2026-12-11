@@ -2204,6 +2204,8 @@ impl GeometryWorkspace {
             egui::Window::new("Repair this mesh?")
                 .collapsible(false)
                 .resizable(false)
+                // Centred like every other dialog, not over the screen's heading.
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ui.ctx(), |ui| {
                     ui.set_max_width(420.0);
                     ui.add(
@@ -2285,6 +2287,8 @@ impl GeometryWorkspace {
             egui::Window::new("Name as patch")
                 .collapsible(false)
                 .resizable(false)
+                // Centred like every other dialog, not over the screen's heading.
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ui.ctx(), |ui| {
                     kit::unit_label(
                         ui,

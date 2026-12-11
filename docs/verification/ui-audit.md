@@ -96,12 +96,19 @@ Rules: numbers, paths and code in mono; units in column headers; the one amber v
 
 ## Remaining per screen (for follow-up agents)
 
-* **S-01 Geometry:** model tree is plain text lines (use `section` + `table`); patch list is a long
+* **S-01 Geometry:** *Done* (S-01/S-02 design-system polish: model tree in `kit::section`s with
+  a patch table, `empty_state` with Import as the primary, summary strip over the viewport,
+  grouped domain fields with mono units and field-side validation; "Repair this mesh?" and
+  "Name as patch" now open centred, see below). Originally: model tree is plain text lines (use `section` + `table`); patch list is a long
   ungrouped list (collapsible, selected-row highlight glide); empty state is text + three buttons
   (use `empty_state` with Import as the primary); viewport overlay text overlaps the canvas;
   domain fields are bare label + input rows (group, show units in mono, validation text beside the
   field). Dock tab chrome is the workspace agent's.
-* **S-02 Mesh:** one long form: group into collapsible `section`s with a summary strip on top (cell
+* **S-02 Mesh:** *Done* (summary strip with cell count, quality chips and the amber value;
+  tagged sections; primary Mesh/Re-mesh; quality table on `kit::data_table`; y-plus inputs with a
+  units column; and, in the UI polish below, the refinement-zone form: **Add Zone** is a kit
+  button with a menu, and each zone is a grid of row label | X Y Z fields | unit, like the y-plus
+  calculator, instead of units inside the labels). Originally: one long form: group into collapsible `section`s with a summary strip on top (cell
   count, quality chips, one amber value); "Mesh" is a plain `ui.button` (use primary); the
   near-surface refinement sentence is a wall of text (small table); disabled `Add Zone` and
   y-plus calculator inputs have no units column; quality table needs `kit::table`.
@@ -121,10 +128,45 @@ Rules: numbers, paths and code in mono; units in column headers; the one amber v
   plain buttons; convert to `kit::banner`.
 * Plots (`egui_plot`) and the 3D viewport are untouched here (viewer agent owns the latter).
 
+## UI polish: dialogs, detached windows, Catalyst line, layout floor
+
+| # | Defect | Fix | Regression test |
+|---|--------|-----|-----------------|
+| 15 | "New Project", "Repair this mesh?" and "Name as patch" opened at the top-left of the window, over the page heading (egui places an un-anchored window at its default spot). | Anchored at the centre of the window, like About and Workspace Layouts (`gui.rs`, `screens/geometry_workspace.rs`). Every other `egui::Window` was checked: the rest were already anchored or centred by `widgets::modal`. | `gui::tests::test_new_project_repair_and_name_as_patch_dialogs_open_centred` |
+| 16 | **Detach to New Window** (no drag) opened the tool's window at the display's top-left corner. | No tear-off point: the window opens over the middle of the main window, each further one cascaded 28 pt down-right (6 steps), and is clamped to a visible display. A drag keeps its drop point; a restored layout keeps its saved positions. The embedded stand-in window (no multi-viewport support) follows the same rule (`gui.rs::detach_placement`, `workspace/detached.rs`). | `gui::tests::workspace_tests::test_a_detached_window_opens_over_the_main_window_cascaded` |
+| 17 | The detached **Residuals** tool drew its own plot: a different palette and a `log10 residual` axis instead of S-04's `1e-n` ticks. | One plot: `screens::run_monitoring::residual_plot`, used by S-04 and by the Residuals tool, fed by the same smoothed series. | `workspace::views::tests::test_the_residuals_tool_uses_the_run_screens_series_colours_and_axis` |
+| 18 | After **Connect ParaView (Catalyst live)**, the line kept saying "Start the run (F5) with Catalyst on." while a run was already going, and named no next step for a run started without Catalyst. | The line is worked out each frame from the run and the toggle: no run (start it, or turn Catalyst on first), a run without Catalyst (stop, turn it on, start again), a run streaming (`Catalyst live: …`, stop the run to end it) (`gui/paraview.rs::catalyst_live_line`). | `gui::tests::test_the_catalyst_line_follows_the_run` |
+| 19 | S-02 refinement zones: **Add Zone** was a plain egui menu button, and units sat inside the field labels (`Centre X (mm)`). | `kit::menu_button` (new: a kit button that opens a menu); a units column as for the y-plus and layer inputs. | `screens::mesh_workspace::resolution_tests::test_zone_form_has_a_units_column_and_add_zone_is_a_kit_menu_button` |
+| 20 | Layout floor: at 1024 x 768 with the help panel open, the Mesh page subtitle ran under `STEP 2 OF 6` and the Expert switch. | `kit::page_header` stops the subtitle short of the actions (measured the frame before) and ends it with an ellipsis; the whole text shows on hover. | `widgets::kit::tests::test_a_narrow_page_header_never_draws_its_subtitle_under_the_actions` |
+| 21 | `test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_it` failed now and then in the full suite. | Two causes: a case snapshot still being stored on its background thread held the autosave back (by design), and toasts queued by one test thread were shown by another (the queue was process-wide). The test now pins the app clock (`clock_base`) and waits, bounded, until the edit is recorded before it measures; the toast queue is per thread. The assertions are unchanged. | the test itself (passed 3 of 3 full `gui::tests` runs) |
+
+### Layout floor check (1024 x 768, and 200 % on 4K)
+
+`scripts/capture-screens.sh --window WxH` (debug-only `--capture-window`) runs every shot at
+another window size. Every shot was captured and looked at, dark theme:
+
+* **1024 x 768 at 100 %:** 39 of 41 shots: main window, S-01 empty/loading/error/populated,
+  S-02 empty/loading/error/populated/gate failed/quality checks, S-03 empty and steps 1-4, S-04
+  idle/running/failed/converged, S-05 empty/populated/field, S-06 empty/populated, About,
+  first-run check, Settings > OpenFOAM, Settings > ParaView, ParaView split button, Catalyst,
+  command palette, help panel, Workspace Layouts, detached window, viewer menus (View, Colour,
+  Select) and image export. One defect (#20, fixed). Nothing else clipped, overlapped or out of
+  reach: long screens scroll, side panels narrower than useful collapse to their rail
+  (Properties shows as a vertical rail at this width, by design), dialogs fit and stay centred.
+  The two S-06 dialog shots (rollback, dependency) could not be driven: at this height the row
+  they click is below the fold of the history table and the capture driver does not scroll; the
+  rows are reachable by scrolling.
+* **1920 x 1080 at 200 % (3840 x 2160 pixels, 4K):** all 41 shots captured, including the two
+  S-06 dialogs. Looked at: S-01 populated, S-02 populated, S-03 step 3, S-04 Catalyst and
+  detached window, S-06 rollback dialog, help panel; the rest were checked for capture errors
+  only. No clipping or overlap: the default layout has room to spare, every dialog is centred,
+  text renders at 2x with no blurred or doubled glyphs.
+
 ## Unverified
 
 * No Windows build or run (this container is Linux): the Windows reduced-motion FFI is the
   existing, unchanged call moved into `motion.rs` (`SystemParametersInfoW`), not `windows-sys`.
-* 1920x1080 and 200 % scale were not captured; layout there is the same code with more room.
+* 1920x1080 at 200 % and 1024x768 are now captured (see "Layout floor check" above); a real
+  Windows display at 200 % (per-monitor DPI changes while running) is still not exercised.
 * The Instrument Sans wordmark (About dialog only) is a Latin subset converted from WOFF.
 * Animations were verified by unit tests and by single frames, not by watching them move.
