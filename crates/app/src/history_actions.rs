@@ -49,6 +49,9 @@ pub struct Applied {
     /// `Some` when the action changed anything the mesh is built from (the geometry or the mesh
     /// settings).
     pub mesh_change: Option<MeshChange>,
+    /// The change that was suppressed, restored or rolled back to (for "undo a roll-back": the
+    /// roll-back that was undone): what the mesh-currency check is told about, always.
+    pub change_id: u64,
 }
 
 /// `<project_dir>/<project_name>.stokesfoam.json` — the project file.
@@ -734,6 +737,7 @@ pub fn carry_out_with(
         description: performed.summary.clone(),
     });
     Ok(Applied {
+        change_id: performed.anchor,
         state: performed.state,
         outcome: HistoryOutcome {
             summary: performed.summary,

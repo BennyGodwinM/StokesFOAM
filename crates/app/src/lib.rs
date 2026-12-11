@@ -5,6 +5,7 @@ pub mod gui;
 pub mod history_actions;
 pub mod history_requests;
 pub mod logging;
+pub mod mesh_currency;
 pub mod project;
 pub mod project_state;
 pub mod screens;

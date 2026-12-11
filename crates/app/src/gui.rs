@@ -488,6 +488,7 @@ struct HistoryJob {
     handle: std::thread::JoinHandle<HistoryJobDone>,
     /// The case as it was, for the undo stack.
     before: ProjectState,
+    request: crate::history_requests::HistoryRequest,
 }
 
 struct StokesFoamApp {
@@ -1959,10 +1960,6 @@ impl StokesFoamApp {
         }
     }
 
-    /// Epic czhzI0d: the mesh and what is built on it may no longer match the case, because change
-    /// `change_id` was suppressed, restored or rolled back to. Filled in by the mesh-status code.
-    fn note_case_changed_by_history(&mut self, _change_id: u64, _description: String) {}
-
     /// Epic czhzI0d: once a frame — finishes a roll-back or suppression whose background thread has
     /// ended, hands the screen its context, and starts the request the screen left.
     fn drive_history_requests(&mut self, ctx: &egui::Context) {
@@ -2083,7 +2080,7 @@ impl StokesFoamApp {
                 }
             },
         };
-        let (before, wake) = (live.clone(), ctx.clone());
+        let (before, wake, request_kept) = (live.clone(), ctx.clone(), request.clone());
         let spawned = std::thread::Builder::new()
             .name("stokesfoam-history".to_string())
             .spawn(move || {
@@ -2104,7 +2101,13 @@ impl StokesFoamApp {
                 }
             });
         match spawned {
-            Ok(handle) => self.history_job = Some(HistoryJob { handle, before }),
+            Ok(handle) => {
+                self.history_job = Some(HistoryJob {
+                    handle,
+                    before,
+                    request: request_kept,
+                })
+            }
             Err(e) => {
                 // The snapshotter went with the closure; the next use opens it again.
                 tracing::error!("history action could not start a thread: {e}");
@@ -2153,9 +2156,20 @@ impl StokesFoamApp {
                 self.undo.push(job.before);
                 self.resync_snapshot();
                 tracing::info!("history action done: {}", applied.outcome.summary);
-                if let Some(change) = applied.mesh_change {
-                    self.note_case_changed_by_history(change.change_id, change.description);
-                }
+                // The mesh-currency check is told after every action: it marks the mesh out of
+                // date, or clears the mark when the case equals the state the mesh was built from.
+                let how = match job.request {
+                    crate::history_requests::HistoryRequest::RollBack { .. }
+                    | crate::history_requests::HistoryRequest::UndoRollback { .. } => {
+                        crate::mesh_currency::HowChanged::RolledBack
+                    }
+                    _ => crate::mesh_currency::HowChanged::Suppressed,
+                };
+                self.note_case_changed(
+                    applied.change_id,
+                    applied.outcome.summary.clone(),
+                    Some(how),
+                );
                 self.history_trust.finish_request(Ok(applied.outcome));
             }
             Err(banner) => {
@@ -2504,6 +2518,7 @@ impl StokesFoamApp {
             }
         }
         self.apply_state(&state);
+        self.adopt_mesh_basis_if_missing();
         // A loaded state is the starting point for change recording, not an edit.
         self.case_setup.rebaseline_history();
         self.open_project(dir.to_path_buf(), name.to_string());
@@ -3577,6 +3592,8 @@ impl StokesFoamApp {
             self.run_monitoring.acknowledge_process_gone();
         }
         self.mesh.length_unit = self.geometry.length_units().map(Into::into);
+        // Epic czhzI0d (TOR-06-7j3FtMm): the out-of-date-mesh text.
+        crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
         if let Some(mesh) = &self.geometry.imported_mesh {
             self.mesh.resolution.sync_cached(
                 mesh,
@@ -3637,6 +3654,9 @@ impl StokesFoamApp {
     /// Empty and Populated states. The tab itself is gated behind `self.case_setup.solved`.
     fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
         let mut history_action = None;
+        // Epic czhzI0d (TOR-06-7j3FtMm / TOR-06-CGM1u0g): the out-of-date-mesh text.
+        self.drop_stale_out_of_date_refusal();
+        crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
         // Issue #101 review: the way back from an unconfirmed process comes from the marker on
         // disk, so it is offered in every state and after a restart.
         if crate::widgets::unconfirmed_banner::show(ui, &self.mesh.case_dir) {
@@ -3685,7 +3705,11 @@ impl StokesFoamApp {
                     // An "Open Settings" refusal action opens S-07 instead (TOR-04-WPrADCJ).
                     if banner.ui(ui).clicked() && !banner.opens_settings() {
                         self.run_monitoring.error = None;
-                        self.start_solver_run();
+                        if banner.action_label == currency::GO_TO_MESH_LABEL {
+                            self.leave_refused_run_for_mesh_workspace();
+                        } else {
+                            self.start_solver_run();
+                        }
                     }
                 }
                 // The settings a failed start may name as the fix (e.g. the core count).
@@ -3781,6 +3805,8 @@ impl StokesFoamApp {
     /// suppression/restoration applies its rebuilt values to the live Case Setup (and so to
     /// the project file and the case written next).
     fn render_history_trust(&mut self, ui: &mut egui::Ui) {
+        // Epic czhzI0d (TOR-06-7j3FtMm): the credibility record follows the out-of-date mark.
+        self.sync_out_of_date_flags();
         if !self.history_trust_opened {
             let (dir, name) = self.project_dir_and_name();
             self.history_trust.open(&dir, &name);
@@ -3852,6 +3878,10 @@ impl StokesFoamApp {
         self.post_processing
             .sync(&case_dir, &case_name, signal, entered, now);
         self.post_processing.poll();
+        // Epic czhzI0d (TOR-06-7j3FtMm): the out-of-date-results text, and the flag on a credibility
+        // record already attached to the report.
+        self.sync_out_of_date_flags();
+        crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
 
         match self.post_processing.state {
             PostProcessingScreenState::Empty => {
@@ -3923,6 +3953,12 @@ impl StokesFoamApp {
     /// own Run History file. Also how Retry and Resume run the case again: a stopped case's
     /// `controlDict` already says `startFrom latestTime;`.
     fn start_solver_run(&mut self) {
+        // TOR-06-CGM1u0g: no solver starts on a mesh a suppression or roll-back made out of
+        // date; the message names the change and says to mesh again.
+        if let Some(banner) = self.out_of_date_refusal() {
+            self.run_monitoring.show_refusal(banner);
+            return;
+        }
         // Issue #101 review: every entry (Run, Resume, Re-run, F5) refuses while the case has an
         // unconfirmed process — the banner above the buttons has the way back.
         if let Some(reason) = wsl2_bridge::unconfirmed_refusal(&self.mesh.case_dir) {
@@ -3970,6 +4006,15 @@ impl StokesFoamApp {
         if let Err(banner) = result {
             self.run_monitoring.show_history_problem(banner);
         }
+    }
+
+    // ---- Epic czhzI0d: mesh currency (TOR-06-7j3FtMm / TOR-06-EA4pCRv) -----------------------
+    /// Marks the mesh out of date, naming change `change_id`, or clears the mark when a state
+    /// comparison finds the case equal to the state the mesh was built from, without saying how
+    /// the case changed. The history actions call `note_case_changed` with the wording.
+    #[cfg(test)]
+    pub(crate) fn note_case_changed_by_history(&mut self, change_id: u64, description: String) {
+        self.note_case_changed(change_id, description, None);
     }
 
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
@@ -4030,6 +4075,8 @@ impl StokesFoamApp {
         if case_rewritten {
             self.case_setup.solved = false;
         }
+        // Epic czhzI0d: the case this run meshes is the mesh's basis if the run succeeds.
+        self.record_pending_mesh_basis();
         // Issue #83 review: Mesh was refused for an invalid S-01 domain or refinement-box
         // value. Go to the Geometry Workspace with that field focused, where its message is
         // shown next to it. The S-02 banner stays for when the user comes back.
@@ -4615,6 +4662,7 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
     );
 }
 
+mod currency;
 #[cfg(test)]
 mod tests;
 
