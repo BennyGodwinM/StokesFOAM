@@ -108,6 +108,7 @@ fn test_restores_size_position_clamped() {
         layout: None,
         general: GeneralSettings::default(),
         unrecorded_history: Vec::new(),
+        recent_projects: RecentProjects::default(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -12988,6 +12989,11 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             total_edits: 7,
             earlier_session: true,
         }],
+        recent_projects: {
+            let mut recent = RecentProjects::default();
+            recent.record(std::path::Path::new("C:/projects/wing"), "Wing Study");
+            recent
+        },
     };
     serde_json::to_value(&state).unwrap()
 }

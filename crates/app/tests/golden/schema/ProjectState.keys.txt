@@ -3,6 +3,17 @@ case_setup.chord_m: float
 case_setup.solved: bool
 case_setup.step_index: integer
 case_setup.wizard: object
+case_setup.wizard.controls: object
+case_setup.wizard.controls.angle_of_attack_text: string
+case_setup.wizard.controls.iterations_text: string
+case_setup.wizard.controls.relaxation_p_text: string
+case_setup.wizard.controls.relaxation_turbulence_text: string
+case_setup.wizard.controls.relaxation_u_text: string
+case_setup.wizard.controls.residual_p_text: string
+case_setup.wizard.controls.residual_turbulence_text: string
+case_setup.wizard.controls.residual_u_text: string
+case_setup.wizard.controls.sideslip_text: string
+case_setup.wizard.controls.simplec: bool
 case_setup.wizard.drag_direction_text: string
 case_setup.wizard.force_monitoring: bool
 case_setup.wizard.freestream_density_text: string

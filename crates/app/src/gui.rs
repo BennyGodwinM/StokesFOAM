@@ -8,6 +8,7 @@
 //! on relaunch and offered for recovery in a modal dialog drawn over whichever tab is active.
 
 use crate::project_state::{run_history_file_name, ProjectState, Screens, ScreensMut};
+use crate::recent_projects::{RecentAction, RecentProjects};
 use crate::screens::case_setup_wizard::CaseSetupWizard;
 use crate::screens::general_settings::{GeneralSettings, GeneralSettingsScreen};
 use crate::screens::geometry_workspace::{
@@ -365,6 +366,9 @@ struct PersistedState {
     /// Issue #149 review: see `UnrecordedHistory`.
     #[serde(default)]
     unrecorded_history: Vec<UnrecordedHistory>,
+    /// BAS-04: the last 10 projects opened or created, newest first.
+    #[serde(default)]
+    recent_projects: RecentProjects,
 }
 
 /// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
@@ -557,6 +561,8 @@ struct StokesFoamApp {
     marker_from_earlier_session: bool,
     /// Issue #149 review: see `UnrecordedHistory`.
     unrecorded_history: Vec<UnrecordedHistory>,
+    /// BAS-04: see `PersistedState::recent_projects`.
+    recent_projects: RecentProjects,
     /// Issue #149 round 4: the strip is folded to its title (this run only; nothing is cleared),
     /// and the "Discard this record?" confirmation is open, still to take focus.
     unrecorded_collapsed: bool,
@@ -894,6 +900,7 @@ impl StokesFoamApp {
             history_hold_reason: String::new(),
             marker_from_earlier_session: false,
             unrecorded_history: Vec::new(),
+            recent_projects: RecentProjects::default(),
             unrecorded_collapsed: false,
             unrecorded_confirm_open: false,
             unrecorded_confirm_needs_focus: false,
@@ -950,6 +957,7 @@ impl StokesFoamApp {
         app.set_detected_physical_cores(crate::widgets::core_count::detected_physical_cores());
         app.new_project_state = app.current_project_state();
         app.last_fingerprint = app.fingerprint();
+        app.recent_projects = persisted.recent_projects.clone();
 
         if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
         {
@@ -1019,6 +1027,7 @@ impl StokesFoamApp {
             layout: layout_to_json(&self.dock_state),
             general: self.general.saved,
             unrecorded_history: self.unrecorded_history.clone(),
+            recent_projects: self.recent_projects.clone(),
         }
     }
 
@@ -1982,6 +1991,8 @@ impl StokesFoamApp {
                 "Dismiss",
             ));
         }
+        // BAS-04: every project opened or created goes to the top of the recent list.
+        self.recent_projects.record(&dir, &name);
         self.open_project_dir = Some(dir);
         self.open_project_name = Some(name);
         self.last_autosave = Instant::now();
@@ -3078,6 +3089,15 @@ impl StokesFoamApp {
                 let (_label, button) = GeometryWorkspace::render_empty_state(ui);
                 if button.clicked() {
                     self.open_import_dialog();
+                }
+                match crate::recent_projects::render(ui, &self.recent_projects) {
+                    Some(RecentAction::Open(entry)) => {
+                        self.project_banner = self.load_project(&entry.dir, &entry.name).err();
+                    }
+                    Some(RecentAction::Remove(entry)) => {
+                        self.recent_projects.remove(&entry.dir, &entry.name);
+                    }
+                    None => {}
                 }
             }
             ScreenState::Loading => {
