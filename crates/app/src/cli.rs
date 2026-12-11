@@ -318,6 +318,19 @@ pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
     }
 }
 
+/// TOR-06-CGM1u0g: the refusal text when the project file `<dir>/<name>.stokesfoam.json` marks
+/// its mesh out of date (it names the change and the next action, exactly as the GUI's refused
+/// Run does); `None` when the mesh is current, or the project has no readable project file.
+pub fn out_of_date_mesh_refusal(
+    project_dir: &std::path::Path,
+    project_name: &str,
+) -> Option<String> {
+    let path = project_dir.join(format!("{project_name}.stokesfoam.json"));
+    let (state, _) =
+        project_store::autosave::load_stamped::<crate::project_state::ProjectState>(&path).ok()?;
+    state.mesh.out_of_date.map(|mark| mark.refusal_text())
+}
+
 /// TOR-04-QSCqMYm / TOR-04-UKZ58Gn / TOR-04-dOtQK8Z / TOR-01-wCJb3Tc / TOR-01-3Vko3rn:
 /// validates the sweep script, generates one case variant per combination (each with its own
 /// parameter values written into its dictionaries), runs them respecting the configured
@@ -336,6 +349,13 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
             return EXIT_INVALID_INVOCATION;
         }
     };
+
+    // Epic czhzI0d (TOR-06-CGM1u0g): a project whose mesh a suppression or roll-back made out of
+    // date is not run — same refusal text as the GUI's Run, nothing written or started.
+    if let Some(refusal) = out_of_date_mesh_refusal(&sweep.project_dir, &sweep.project_name) {
+        eprintln!("Error: {refusal}");
+        return EXIT_OPERATIONAL_FAILURE;
+    }
 
     // Epic 5VCJdAl: the installation is settled before anything is written or started.
     let saved: SavedState = match &options.app_state {
