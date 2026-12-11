@@ -28,11 +28,6 @@ pub const RECOVER_DIALOG_BODY: &str = "An unclean shutdown was detected. Recover
 /// Label of the action button on import errors (TOR-01-fYqRRO5).
 pub const RETRY_LABEL: &str = "Retry";
 
-/// Above this many triangles the preview draws sampled centroids instead of every edge, so a
-/// million-triangle import keeps the frame time inside the responsiveness budget.
-const PREVIEW_EDGE_LIMIT: usize = 20_000;
-const PREVIEW_POINT_BUDGET: usize = 20_000;
-
 /// What a background import thread hands back to the UI thread.
 pub struct ImportOutcome {
     pub file_name: Option<String>,
@@ -139,43 +134,6 @@ pub fn open_edge_loops_text(n: usize) -> String {
     count_of(n, "open-edge loop", "open-edge loops")
 }
 
-/// Maps the mesh's XY bounding box (top-down orthographic view) into a screen rectangle and
-/// back, with Y flipped so model +Y points up on screen.
-#[derive(Clone, Copy, Debug)]
-pub struct PreviewTransform {
-    pub rect: egui::Rect,
-    model_min: [f32; 2],
-    scale: f32,
-}
-
-impl PreviewTransform {
-    pub fn fit(mesh: &TriangleMesh, rect: egui::Rect) -> Self {
-        let bbox = mesh.bounding_box();
-        let du = bbox.extent(0).max(f32::EPSILON);
-        let dv = bbox.extent(1).max(f32::EPSILON);
-        let scale = (rect.width() / du).min(rect.height() / dv);
-        Self {
-            rect,
-            model_min: [bbox.min[0], bbox.min[1]],
-            scale,
-        }
-    }
-
-    pub fn to_screen(&self, p: [f32; 3]) -> egui::Pos2 {
-        egui::pos2(
-            self.rect.left() + (p[0] - self.model_min[0]) * self.scale,
-            self.rect.bottom() - (p[1] - self.model_min[1]) * self.scale,
-        )
-    }
-
-    pub fn to_model(&self, p: egui::Pos2) -> [f32; 2] {
-        [
-            self.model_min[0] + (p.x - self.rect.left()) / self.scale,
-            self.model_min[1] + (self.rect.bottom() - p.y) / self.scale,
-        ]
-    }
-}
-
 /// Minimum window size per TOR-01-4yTl4vG.
 pub const MIN_WINDOW_SIZE: (f32, f32) = (1024.0, 768.0);
 
@@ -262,11 +220,17 @@ pub struct GeometryWorkspace {
     /// ctrl-click = add a face, drag a rectangle on the preview = box-select) and the patches
     /// named from it so far.
     pub selected_faces: Vec<u32>,
-    /// The preview's screen-to-model mapping from the last frame it was drawn.
-    pub preview_transform: Option<PreviewTransform>,
     /// Where the top-down preview was last painted: the box-select surface (issue #123 tests
     /// start their drags on its edges).
     pub preview_rect: Option<egui::Rect>,
+    /// Issue #121: the shaded 3D view of the imported geometry (replaces the flat top-down
+    /// outline). Box-select drags, face clicks and right-click "Name as patch…" go through it.
+    pub viewer: crate::viewer::Viewer,
+    /// The GPU renderer for `viewer`, set by the app each frame (`None` in headless tests).
+    pub render_state: Option<egui_wgpu::RenderState>,
+    /// What `viewer` was last given: (mesh revision, patch signature) and the selection.
+    pub viewer_synced: Option<(u64, usize, usize)>,
+    pub viewer_selection: Vec<u32>,
     pub preview_drag_start: Option<egui::Pos2>,
     pub patches: PatchSet,
     pub patch_naming_dialog_open: bool,
@@ -347,8 +311,16 @@ impl Default for GeometryWorkspace {
             pending_repair: None,
             repair_started_at: None,
             selected_faces: Vec::new(),
-            preview_transform: None,
             preview_rect: None,
+            viewer: {
+                let mut v = crate::viewer::Viewer::new();
+                // Selection-first workspace: a drag in the view box-selects faces.
+                v.settings.drag_selects = true;
+                v
+            },
+            render_state: None,
+            viewer_synced: None,
+            viewer_selection: Vec::new(),
             preview_drag_start: None,
             patches: PatchSet::default(),
             patch_naming_dialog_open: false,
@@ -850,18 +822,6 @@ impl GeometryWorkspace {
         if !self.selected_faces.contains(&face) {
             self.selected_faces.push(face);
         }
-    }
-
-    /// TOR-01-HVR247g: selects every face whose centroid, seen top-down (XY), falls inside
-    /// the screen rectangle spanned by `a` and `b` on the preview.
-    pub fn box_select_screen(&mut self, a: egui::Pos2, b: egui::Pos2) {
-        let (Some(mesh), Some(t)) = (&self.imported_mesh, &self.preview_transform) else {
-            return;
-        };
-        let (ma, mb) = (t.to_model(a), t.to_model(b));
-        let min = [ma[0].min(mb[0]), ma[1].min(mb[1])];
-        let max = [ma[0].max(mb[0]), ma[1].max(mb[1])];
-        self.selected_faces = geometry::patch::faces_in_box(mesh, 0, 1, min, max);
     }
 
     /// Names the current selection as a new patch and clears the selection.
@@ -1711,64 +1671,83 @@ impl GeometryWorkspace {
         });
     }
 
-    /// TOR-01-HVR247g: a top-down preview of the mesh; dragging on it box-selects faces, and
-    /// right-clicking it offers "Name as patch…" for the selection.
+    /// TOR-01-HVR247g / issue #121: the shaded 3D view of the geometry. Dragging in it
+    /// box-selects faces (all depths), a click picks a face (Ctrl adds), patches are coloured,
+    /// and right-clicking offers "Name as patch…" for the selection before the view's own
+    /// commands.
     pub fn render_preview(&mut self, ui: &mut egui::Ui) {
         let Some(mesh) = &self.imported_mesh else {
             return;
         };
-        let size = egui::vec2(ui.available_width().clamp(200.0, 480.0), 220.0);
-        let (response, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
-        let transform = PreviewTransform::fit(mesh, response.rect.shrink(8.0));
-        let stroke =
-            egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.fg_stroke.color);
-        let selected_color = ui.visuals().selection.bg_fill;
-
-        if mesh.triangles.len() <= PREVIEW_EDGE_LIMIT {
-            for (i, tri) in mesh.triangles.iter().enumerate() {
-                let pts: Vec<egui::Pos2> = tri
+        let assigned: usize = self
+            .patches
+            .patches
+            .iter()
+            .map(|p| p.face_indices.len())
+            .sum();
+        let key = (self.mesh_revision, self.patches.patches.len(), assigned);
+        if self.viewer_synced.map(|k| (k.0, k.1, k.2)) != Some(key) {
+            let refit = self.viewer_synced.map(|k| k.0) != Some(self.mesh_revision);
+            let mut input = crate::viewer::scene::MeshInput::from_triangle_mesh(mesh);
+            if !self.patches.patches.is_empty() {
+                // Unnamed faces get the index after the last patch.
+                let unnamed = self.patches.patches.len() as u32;
+                let mut patch = vec![unnamed; mesh.triangles.len()];
+                for (i, p) in self.patches.patches.iter().enumerate() {
+                    for &f in &p.face_indices {
+                        if let Some(slot) = patch.get_mut(f as usize) {
+                            *slot = i as u32;
+                        }
+                    }
+                }
+                input.triangle_patch = patch;
+                let mut names: Vec<String> = self
+                    .patches
+                    .patches
                     .iter()
-                    .map(|&v| transform.to_screen(mesh.vertices[v as usize]))
+                    .map(|p| p.name.clone())
                     .collect();
-                let s = if self.selected_faces.contains(&(i as u32)) {
-                    egui::Stroke::new(2.0_f32, selected_color)
-                } else {
-                    stroke
-                };
-                painter.add(egui::Shape::closed_line(pts, s));
+                names.push("(unnamed)".to_string());
+                self.viewer.set_patch_names(names);
+                self.viewer.settings.color_by = crate::viewer::ColorBy::Patch;
             }
-        } else {
-            let step = mesh.triangles.len().div_ceil(PREVIEW_POINT_BUDGET);
-            for tri in mesh.triangles.iter().step_by(step) {
-                let p = transform.to_screen(mesh.triangle_centroid(tri));
-                painter.circle_filled(p, 1.0, stroke.color);
+            self.viewer.set_mesh(input, refit);
+            self.viewer_synced = Some(key);
+            self.viewer_selection.clear();
+        }
+        if let Some(units) = self.length_units() {
+            self.viewer.set_units(&units.to_string(), 1.0);
+        }
+        if self.viewer_selection != self.selected_faces {
+            self.viewer.set_selection(&self.selected_faces);
+            self.viewer_selection = self.selected_faces.clone();
+        }
+        let width = ui.available_width();
+        let size = egui::vec2(width, (width * 0.62).clamp(300.0, 640.0));
+        let mut name_clicked = false;
+        let has_selection = !self.selected_faces.is_empty();
+        let out = self
+            .viewer
+            .show(ui, self.render_state.as_ref(), size, &mut |ui, _target| {
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Name as patch\u{2026}"))
+                    .clicked()
+                {
+                    name_clicked = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+            });
+        if name_clicked {
+            self.patch_naming_dialog_open = true;
+        }
+        for event in out.events {
+            if let crate::viewer::ViewerEvent::SelectionChanged(faces) = event {
+                self.viewer_selection = faces.clone();
+                self.selected_faces = faces;
             }
         }
-
-        if response.drag_started() {
-            self.preview_drag_start = ui.input(|i| i.pointer.press_origin());
-        }
-        let current = ui.input(|i| i.pointer.interact_pos());
-        if let (Some(start), Some(end)) = (self.preview_drag_start, current) {
-            painter.rect_stroke(
-                egui::Rect::from_two_pos(start, end),
-                0.0_f32,
-                egui::Stroke::new(1.0_f32, selected_color),
-            );
-        }
-        self.preview_transform = Some(transform);
-        self.preview_rect = Some(response.rect);
-        if response.drag_stopped() {
-            if let (Some(start), Some(end)) = (self.preview_drag_start.take(), current) {
-                self.box_select_screen(start, end);
-            }
-        }
-        response.context_menu(|ui| {
-            if ui.button("Name as patch…").clicked() {
-                self.patch_naming_dialog_open = true;
-                ui.close_menu();
-            }
-        });
+        self.preview_rect = Some(out.response.rect);
     }
 }
 
@@ -2385,12 +2364,8 @@ endsolid cube
         };
         frame(&mut screen, vec![]);
 
-        // Right-click on the preview opens the context menu.
-        let preview = screen
-            .preview_transform
-            .expect("preview drawn")
-            .rect
-            .center();
+        // Right-click on the 3D view opens the context menu.
+        let preview = screen.preview_rect.expect("preview drawn").center();
         let click = |pos: egui::Pos2, button, pressed| egui::Event::PointerButton {
             pos,
             button,
@@ -2457,12 +2432,21 @@ endsolid cube
             let _ = ctx.end_frame();
         };
         frame(&mut screen, vec![]);
-        let t = screen.preview_transform.expect("preview drawn");
+        // Look straight down (+Z view, orthographic), as the old top-down preview did.
+        let rect = screen.preview_rect.expect("preview drawn");
+        let viewer = &mut screen.viewer;
+        viewer.camera.projection = crate::viewer::camera::Projection::Orthographic;
+        let pose = viewer.camera.standard_pose(
+            crate::viewer::camera::StandardView::PosZ,
+            rect.width() / rect.height(),
+        );
+        viewer.camera.set_pose(pose);
+        let to_screen = |p: [f32; 3]| viewer.camera.world_to_screen(p.into(), rect).unwrap();
 
-        // Drag from just outside the cube's top-left corner (inside the preview's margin) to
-        // just below x = 0.5: the left half of the unit cube's top view.
-        let start = t.rect.left_top() - egui::vec2(4.0, 4.0);
-        let end = egui::pos2(t.to_screen([0.5, 0.0, 0.0]).x, t.rect.bottom() + 4.0);
+        // Drag from just outside the cube's top-left corner to just right of x = 0.5 below
+        // the cube: the left half of the unit cube's top view.
+        let start = to_screen([-0.05, 1.05, 1.0]);
+        let end = to_screen([0.5005, -0.05, 1.0]);
         let press = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
