@@ -164,6 +164,10 @@ pub enum FieldId {
     /// written scaled to unit length).
     DragDirection,
     LiftDirection,
+    /// PRJ-09: the project's reference pressure `pRef`, Pa (blank = 0) — the pressure the
+    /// force function objects subtract before integrating, so a gauge or absolute pressure
+    /// field gives the same forces.
+    ReferencePressure,
     DivScheme,
     GradScheme,
     LaplacianScheme,
@@ -299,6 +303,9 @@ pub struct WizardState {
     /// TOR-03-PgMEjaV: the lift direction as typed — three numbers, e.g. `(0, 0, 1)`.
     #[serde(default)]
     pub lift_direction_text: String,
+    /// PRJ-09: the reference pressure as typed, Pa; blank means 0.
+    #[serde(default)]
+    pub reference_pressure_text: String,
     /// `true` once `reference_length_text` / `reference_area_text` are in the project's length
     /// unit. Project files written before Epic KkBQccl lack it (`false`): their reference values
     /// are metres, converted once by `migrate_legacy_reference_units`.
@@ -406,6 +413,8 @@ pub struct ForceReferences {
     pub drag_dir: [f64; 3],
     /// Unit lift direction (`liftDir`).
     pub lift_dir: [f64; 3],
+    /// PRJ-09: reference pressure (`pRef`), Pa.
+    pub p_ref_pa: f64,
     /// Unit pitch axis, lift × drag (`pitchAxis`) — the axis OpenFOAM v2406 derives from
     /// `liftDir` and `dragDir` itself, written explicitly so OpenFOAM 11 uses the same one.
     pub pitch_axis: [f64; 3],
@@ -622,6 +631,24 @@ fn parse_signed(text: &str, id: FieldId, name: &str, unit: &str) -> Result<f64, 
         _ => Err(FieldError::field(
             id,
             format!("{name} must be a number. Enter a value in {unit}, e.g. 0."),
+        )),
+    }
+}
+
+/// PRJ-09: the reference pressure — optional (blank is 0 Pa), any finite number (a gauge
+/// reference can be negative).
+fn parse_reference_pressure(text: &str) -> Result<f64, FieldError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0.0);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(FieldError::field(
+            FieldId::ReferencePressure,
+            "Reference pressure must be a number. Enter a value in Pa, e.g. 0 or 101325, or \
+             leave it blank for 0."
+                .to_string(),
         )),
     }
 }
@@ -1025,7 +1052,9 @@ impl WizardState {
             )),
             (_, l) => l,
         };
+        let p_ref = parse_reference_pressure(&self.reference_pressure_text);
         let density = density.map_err(|e| errors.push(e)).ok();
+        let p_ref = p_ref.map_err(|e| errors.push(e)).ok();
         let length = length.map_err(|e| errors.push(e)).ok();
         let area = area.map_err(|e| errors.push(e)).ok();
         let drag = drag.map_err(|e| errors.push(e)).ok();
@@ -1033,8 +1062,8 @@ impl WizardState {
         if !errors.is_empty() || !centre_ok {
             return Err(errors);
         }
-        let (Some(rho_inf), Some(l), Some(a), Some(drag_dir), Some(lift_dir)) =
-            (density, length, area, drag, lift)
+        let (Some(rho_inf), Some(l), Some(a), Some(drag_dir), Some(lift_dir), Some(p_ref_pa)) =
+            (density, length, area, drag, lift, p_ref)
         else {
             return Err(errors);
         };
@@ -1045,6 +1074,7 @@ impl WizardState {
             a_ref_m2: unit.area_to_square_metres(a),
             drag_dir,
             lift_dir,
+            p_ref_pa,
             pitch_axis: unit_vector(cross(lift_dir, drag_dir)),
         }))
     }
@@ -1142,7 +1172,7 @@ impl WizardState {
 /// by. The first `PHYSICAL_HISTORY_FIELDS` are the fluid/inflow values; the force and moment
 /// references follow (Epic KkBQccl: lengths in the project's unit, hence no unit in the name);
 /// the schemes are last (from `SCHEME_HISTORY_FIELDS_START`).
-pub const HISTORY_FIELDS: [(FieldId, &str); 24] = [
+pub const HISTORY_FIELDS: [(FieldId, &str); 25] = [
     (FieldId::InletVelocity, "Inlet velocity (m/s)"),
     (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
     (
@@ -1158,6 +1188,7 @@ pub const HISTORY_FIELDS: [(FieldId, &str); 24] = [
     (FieldId::ReferenceArea, "Reference area"),
     (FieldId::DragDirection, "Drag direction"),
     (FieldId::LiftDirection, "Lift direction"),
+    (FieldId::ReferencePressure, "Reference pressure (Pa)"),
     (FieldId::DivScheme, "Divergence scheme"),
     (FieldId::GradScheme, "Gradient scheme"),
     (FieldId::LaplacianScheme, "Laplacian scheme"),
@@ -1181,9 +1212,9 @@ pub const HISTORY_FIELDS: [(FieldId, &str); 24] = [
 /// How many leading `HISTORY_FIELDS` are the fluid/inflow values.
 pub const PHYSICAL_HISTORY_FIELDS: usize = 4;
 /// Where the scheme entries start in `HISTORY_FIELDS`.
-pub const SCHEME_HISTORY_FIELDS_START: usize = 12;
+pub const SCHEME_HISTORY_FIELDS_START: usize = 13;
 /// Where the PHY-07 / PHY-16 flow-angle and solver-control entries start in `HISTORY_FIELDS`.
-pub const SOLVER_CONTROL_HISTORY_FIELDS_START: usize = 15;
+pub const SOLVER_CONTROL_HISTORY_FIELDS_START: usize = 16;
 
 /// PHY-07: the change-history name of the SIMPLEC choice.
 pub const SIMPLEC_FIELD: &str = "SIMPLEC";
@@ -1387,6 +1418,7 @@ impl WizardState {
             FieldId::FreestreamDensity => &self.freestream_density_text,
             FieldId::DragDirection => &self.drag_direction_text,
             FieldId::LiftDirection => &self.lift_direction_text,
+            FieldId::ReferencePressure => &self.reference_pressure_text,
             FieldId::DivScheme => &self.schemes.div_scheme,
             FieldId::GradScheme => &self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &self.schemes.laplacian_scheme,
@@ -1417,6 +1449,7 @@ impl WizardState {
             FieldId::FreestreamDensity => &mut self.freestream_density_text,
             FieldId::DragDirection => &mut self.drag_direction_text,
             FieldId::LiftDirection => &mut self.lift_direction_text,
+            FieldId::ReferencePressure => &mut self.reference_pressure_text,
             FieldId::DivScheme => &mut self.schemes.div_scheme,
             FieldId::GradScheme => &mut self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &mut self.schemes.laplacian_scheme,

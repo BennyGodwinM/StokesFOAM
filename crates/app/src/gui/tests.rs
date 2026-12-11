@@ -5372,6 +5372,7 @@ fn test_s05_force_breakdown_empty_and_error_states_are_explicit() {
         drag_dir: [1.0, 0.0, 0.0],
         lift_dir: [0.0, 0.0, 1.0],
         pitch_axis: [0.0, 1.0, 0.0],
+        p_ref_pa: 0.0,
     };
     case_writer::forces_function_object::write_forces_function_objects(
         &case_dir,

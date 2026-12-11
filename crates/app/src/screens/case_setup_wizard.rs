@@ -803,6 +803,10 @@ impl CaseSetupWizard {
                 FieldId::LiftDirection,
                 "Lift direction (x, y, z)".to_string(),
             ),
+            (
+                FieldId::ReferencePressure,
+                "Reference pressure (Pa, blank = 0)".to_string(),
+            ),
         ];
         egui::Frame::group(ui.style()).show(ui, |ui| {
             for (id, label) in labels {
@@ -1036,7 +1040,8 @@ impl CaseSetupWizard {
     /// Review step's force and moment lines — "Force and moment monitoring: off", or every value
     /// the force function objects will be written with, with its unit: the moment centre and
     /// reference lengths in the project's unit (as entered), the density, the freestream speed
-    /// (the inlet speed), and the unit drag and lift directions with the derived pitch axis.
+    /// (the inlet speed), the PRJ-09 reference pressure, and the unit drag and lift directions
+    /// with the derived pitch axis.
     pub fn force_monitoring_review_lines(&self) -> Vec<String> {
         if !self.wizard.force_monitoring {
             return vec!["Force and moment monitoring: off".to_string()];
@@ -1069,6 +1074,11 @@ impl CaseSetupWizard {
             format!(
                 "Freestream speed: {} m/s (the inlet speed)",
                 shown(&w.inlet_velocity_text)
+            ),
+            format!(
+                "Reference pressure: {} Pa",
+                refs.map(|r| r.p_ref_pa.to_string())
+                    .unwrap_or_else(|| shown(&w.reference_pressure_text))
             ),
             format!("Drag direction: {}", direction(refs.map(|r| r.drag_dir))),
             format!("Lift direction: {}", direction(refs.map(|r| r.lift_dir))),

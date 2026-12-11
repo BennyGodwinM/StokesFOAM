@@ -31,6 +31,7 @@ case_setup.wizard.raw_overrides: object
 case_setup.wizard.reference_area_text: string
 case_setup.wizard.reference_length_text: string
 case_setup.wizard.reference_lengths_in_project_unit: bool
+case_setup.wizard.reference_pressure_text: string
 case_setup.wizard.schemes: object
 case_setup.wizard.schemes.div_scheme: string
 case_setup.wizard.schemes.grad_scheme: string
