@@ -58,26 +58,54 @@ impl TriangleMesh {
         BoundingBox { min, max }
     }
 
+    /// The mean of all vertex positions, in `f64`. Used as the reference point for
+    /// [`TriangleMesh::volume_magnitude`] so that value does not depend on where the mesh sits
+    /// in space.
+    pub fn vertex_centroid(&self) -> [f64; 3] {
+        if self.vertices.is_empty() {
+            return [0.0; 3];
+        }
+        let mut sum = [0.0_f64; 3];
+        for v in &self.vertices {
+            for axis in 0..3 {
+                sum[axis] += v[axis] as f64;
+            }
+        }
+        let n = self.vertices.len() as f64;
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    }
+
     /// The mesh's enclosed volume magnitude, computed from the sum of signed tetrahedron
-    /// volumes formed by each triangle and the origin, then made non-negative. Correct for a
-    /// closed (watertight) mesh regardless of the origin's position; used only to measure the
-    /// *change* in volume before/after repair, so an open mesh's "volume" here is just a
-    /// consistent scalar to diff, not a physical claim. Named `_magnitude`, not `signed_*`,
-    /// because the tetrahedron sum's sign (which would indicate winding/orientation) is
-    /// discarded below — callers must not rely on this ever being negative.
+    /// volumes formed by each triangle and the mesh's own vertex centroid, then made
+    /// non-negative.
+    ///
+    /// For a closed (watertight) mesh the sum is the same for any reference point, so this is
+    /// the true enclosed volume. For an open mesh the sum *does* depend on the reference point
+    /// (the open boundary leaks flux); measuring against the vertex centroid rather than the
+    /// coordinate origin makes the number invariant under translating the mesh (#122), and it
+    /// also keeps the arithmetic small for a mesh modelled far from the origin. An open mesh's
+    /// "volume" is therefore a consistent, translation-invariant scalar to diff, not a
+    /// physical claim. Named `_magnitude`, not `signed_*`, because the tetrahedron sum's sign
+    /// (which would indicate winding/orientation) is discarded below — callers must not rely
+    /// on this ever being negative.
     pub fn volume_magnitude(&self) -> f64 {
+        let o = self.vertex_centroid();
+        let rel = |i: u32| {
+            let v = self.vertices[i as usize];
+            [v[0] as f64 - o[0], v[1] as f64 - o[1], v[2] as f64 - o[2]]
+        };
         let mut volume = 0.0_f64;
         for tri in &self.triangles {
-            let a = self.vertices[tri[0] as usize];
-            let b = self.vertices[tri[1] as usize];
-            let c = self.vertices[tri[2] as usize];
+            let a = rel(tri[0]);
+            let b = rel(tri[1]);
+            let c = rel(tri[2]);
             // Scalar triple product a . (b x c), divided by 6.
             let cross = [
-                b[1] as f64 * c[2] as f64 - b[2] as f64 * c[1] as f64,
-                b[2] as f64 * c[0] as f64 - b[0] as f64 * c[2] as f64,
-                b[0] as f64 * c[1] as f64 - b[1] as f64 * c[0] as f64,
+                b[1] * c[2] - b[2] * c[1],
+                b[2] * c[0] - b[0] * c[2],
+                b[0] * c[1] - b[1] * c[0],
             ];
-            let dot = a[0] as f64 * cross[0] + a[1] as f64 * cross[1] + a[2] as f64 * cross[2];
+            let dot = a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2];
             volume += dot / 6.0;
         }
         volume.abs()

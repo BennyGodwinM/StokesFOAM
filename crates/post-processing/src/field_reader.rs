@@ -169,8 +169,9 @@ impl ResultFields {
                     return Err(mismatch(
                         name,
                         format!(
-                            "it holds {} values but the mesh has {cell_count} cells",
-                            values.len()
+                            "it holds {} but the mesh has {}",
+                            foam_files::count_of(values.len(), "value", "values"),
+                            foam_files::count_of(cell_count, "cell", "cells")
                         ),
                     ));
                 }
@@ -562,6 +563,43 @@ internalField   nonuniform List<vector>
         let error = named(fields.validate_against_cell_count(3, time));
         assert_eq!(error.file, "1000/U");
         assert!(!error.to_string().contains("someone"), "{error}");
+    }
+
+    /// #176: the mismatch message says "1 value" / "1 cell", not "1 values" / "1 cells".
+    #[test]
+    fn test_issue_176_mismatch_message_uses_singular_for_one() {
+        let mut fields = ResultFields::default();
+        fields.fields.insert(
+            "p".to_string(),
+            FieldData::NonUniform(vec![FieldValue::Scalar(1.0)]),
+        );
+        let error = fields
+            .validate_against_cell_count(1_000, Path::new("case/1"))
+            .unwrap_err();
+        let error = match error {
+            PostProcessingError::File(e) => e.to_string(),
+            other => panic!("a named file error, got {other:?}"),
+        };
+        assert!(
+            error.contains("it holds 1 value but the mesh has 1000 cells"),
+            "{error}"
+        );
+        let mut fields = ResultFields::default();
+        fields.fields.insert(
+            "p".to_string(),
+            FieldData::NonUniform(vec![FieldValue::Scalar(1.0), FieldValue::Scalar(2.0)]),
+        );
+        let error = fields
+            .validate_against_cell_count(1, Path::new("case/1"))
+            .unwrap_err();
+        let error = match error {
+            PostProcessingError::File(e) => e.to_string(),
+            other => panic!("a named file error, got {other:?}"),
+        };
+        assert!(
+            error.contains("it holds 2 values but the mesh has 1 cell."),
+            "{error}"
+        );
     }
 
     #[test]

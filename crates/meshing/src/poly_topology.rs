@@ -66,9 +66,9 @@ impl PolyTopology {
     fn validate(&self) -> Result<(), String> {
         if self.owner.len() != self.faces.len() {
             return Err(format!(
-                "constant/polyMesh/owner has {} entries for {} faces",
-                self.owner.len(),
-                self.faces.len()
+                "constant/polyMesh/owner has {} for {}",
+                post_processing::foam_files::count_of(self.owner.len(), "entry", "entries"),
+                post_processing::foam_files::count_of(self.faces.len(), "face", "faces")
             ));
         }
         if self.neighbour.len() > self.faces.len() {
@@ -205,7 +205,8 @@ pub fn failed_cells_for_check(
             let n_cells = topology.n_cells();
             if let Some(bad) = ids.iter().find(|&&c| c >= n_cells) {
                 return Err(format!(
-                    "constant/polyMesh/sets/{set_name} names cell {bad}, but the mesh has {n_cells} cells"
+                    "constant/polyMesh/sets/{set_name} names cell {bad}, but the mesh has {}",
+                    post_processing::foam_files::count_of(n_cells, "cell", "cells")
                 ));
             }
             let mut cells: Vec<usize> = ids;
@@ -292,5 +293,20 @@ mod tests {
         };
         let err = topology.validate().unwrap_err();
         assert!(err.contains("cell index"), "{err}");
+    }
+
+    /// #176: the owner/face count message uses singular forms for exactly one.
+    #[test]
+    fn test_issue_176_owner_count_message_uses_singular_for_one() {
+        let topology = |faces: usize, owner: usize| PolyTopology {
+            points: vec![],
+            faces: vec![vec![]; faces],
+            owner: vec![0; owner],
+            neighbour: vec![],
+        };
+        let err = topology(2, 1).validate().unwrap_err();
+        assert!(err.contains("has 1 entry for 2 faces"), "{err}");
+        let err = topology(1, 2).validate().unwrap_err();
+        assert!(err.contains("has 2 entries for 1 face"), "{err}");
     }
 }

@@ -298,7 +298,7 @@ mod tests {
             Err(CaseLoadError::Mismatched { file, detail }) => {
                 assert_eq!(file, "1000/p");
                 assert!(
-                    detail.contains("3 values but the mesh has 1 cells"),
+                    detail.contains("3 values but the mesh has 1 cell"),
                     "{detail}"
                 );
             }
