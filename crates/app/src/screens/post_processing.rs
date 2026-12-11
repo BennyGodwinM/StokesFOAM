@@ -937,9 +937,9 @@ impl PostProcessing {
         match &self.solver {
             Ok(solver) => report::case_line(&self.case_name, solver, self.cell_count()),
             Err(problem) => format!(
-                "Case: {}, solver unknown ({problem}), {} cells.",
+                "Case: {}, solver unknown ({problem}), {}.",
                 self.case_name,
-                report::format_thousands(self.cell_count())
+                report::cells_text(self.cell_count())
             ),
         }
     }

@@ -134,6 +134,12 @@ impl std::fmt::Display for FileError {
     }
 }
 
+/// A count with its noun in the right number: "1 entry", "2 entries" (#176). Message text
+/// built from a count goes through this so a single item never reads "1 entries".
+pub fn count_of(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 /// `path` relative to the case: `constant/polyMesh/sets/skewFaces`, `system/controlDict`,
 /// `<time>/<field>` for a result field, or just the file name. Never an absolute path, and never
 /// a folder above the case: a case that sits under a folder called `system` or `constant`
@@ -163,7 +169,26 @@ pub fn case_relative(path: &Path) -> String {
     }
     // The case is not on disk (or the file is outside it): read the layout from the names.
     let parts = parts_of(path);
-    let is_time = |s: &str| s.parse::<f64>().is_ok() || s == "0.orig";
+    // A time folder is a plain number (`0`, `0.5`, `1e-05`) or `0.orig`. `inf`, `NaN` and
+    // `+5` parse as numbers but are not time names.
+    let is_time_name = |s: &str| {
+        s == "0.orig"
+            || (s
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit() || b == b'.')
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'-' | b'+'))
+                && s.parse::<f64>().is_ok())
+    };
+    // Outside a case on disk nothing else says a numeric folder is a time directory, so also
+    // require the file to look like an OpenFOAM field: no extension (`p`, `U`, `phi`), or the
+    // `.orig` / `.gz` suffixes OpenFOAM itself uses. `C:\2024\notes.txt` is not `2024/notes.txt`
+    // (#176).
+    let is_field_file = |name: &str| match name.rsplit_once('.') {
+        None => true,
+        Some((stem, ext)) => !stem.is_empty() && matches!(ext, "orig" | "gz"),
+    };
     let is_processor = |s: &str| {
         s.strip_prefix("processor")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -176,7 +201,10 @@ pub fn case_relative(path: &Path) -> String {
             i
         }
     };
-    if parts.len() >= 2 && is_time(&parts[parts.len() - 2]) {
+    if parts.len() >= 2
+        && is_time_name(&parts[parts.len() - 2])
+        && is_field_file(&parts[parts.len() - 1])
+    {
         let i = with_processor(parts.len() - 2);
         return parts[i..].join("/");
     }
@@ -435,7 +463,10 @@ impl Cursor<'_> {
             .ok_or_else(|| {
                 FileProblem::new(
                     FileErrorKind::Incomplete,
-                    format!("the list declares {count} entries but the file ends sooner"),
+                    format!(
+                        "the list declares {} but the file ends sooner",
+                        count_of(count, "entry", "entries")
+                    ),
                 )
             })?;
         let data = &self.bytes[self.pos..self.pos + size];
@@ -569,7 +600,8 @@ pub fn parse_label_list(text: &str) -> Result<Vec<usize>, FileProblem> {
         .collect::<Result<_, _>>()?;
     if values.len() != count {
         return Err(damaged(format!(
-            "the list declares {count} entries but holds {}",
+            "the list declares {} but holds {}",
+            count_of(count, "entry", "entries"),
             values.len()
         )));
     }
@@ -923,6 +955,46 @@ mod tests {
             "constant/polyMesh/points"
         );
         assert_eq!(case_relative(Path::new(r"C:\system\wing\0.5\p")), "0.5/p");
+    }
+
+    /// #176: with no case on disk, a numeric parent folder is a time directory only when the
+    /// file looks like an OpenFOAM field. A year-named folder holding `notes.txt` is not.
+    #[test]
+    fn test_issue_176_numeric_folder_is_not_a_time_directory_for_ordinary_files() {
+        assert_eq!(
+            case_relative(Path::new("/nowhere/2024/notes.txt")),
+            "notes.txt"
+        );
+        assert_eq!(case_relative(Path::new("/nowhere/2024/run.log")), "run.log");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/2024/report.pdf")),
+            "report.pdf"
+        );
+        // Names that parse as numbers but are not time names.
+        assert_eq!(case_relative(Path::new("/nowhere/inf/p")), "p");
+        assert_eq!(case_relative(Path::new("/nowhere/NaN/p")), "p");
+        assert_eq!(case_relative(Path::new("/nowhere/+5/p")), "p");
+        // Real time directories still work.
+        assert_eq!(case_relative(Path::new("/nowhere/case/1000/p")), "1000/p");
+        assert_eq!(case_relative(Path::new("/nowhere/case/0.5/U")), "0.5/U");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/case/0.orig/p")),
+            "0.orig/p"
+        );
+        assert_eq!(case_relative(Path::new("/nowhere/case/1e-05/p")), "1e-05/p");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/case/processor1/100/phi.gz")),
+            "processor1/100/phi.gz"
+        );
+    }
+
+    /// #176: counts in messages use the singular for exactly one.
+    #[test]
+    fn test_issue_176_counts_use_singular_and_plural() {
+        assert_eq!(count_of(0, "cell", "cells"), "0 cells");
+        assert_eq!(count_of(1, "cell", "cells"), "1 cell");
+        assert_eq!(count_of(2, "entry", "entries"), "2 entries");
+        assert_eq!(count_of(1, "entry", "entries"), "1 entry");
     }
 
     /// Issue #151 review: every path inside the case keeps its case-relative path — multi-region
