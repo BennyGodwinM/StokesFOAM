@@ -13,8 +13,9 @@
 
 use case_writer::units::LengthUnit;
 use case_writer::wizard_state::{
-    depends_on_inflow_patch, ErrorLocation, FieldError, FieldId, MeshPatch, PatchRole,
-    SchemeDefaults, SolverControls, SolverFamily, TurbulenceModel, WizardState, UNASSIGNED_ROLE,
+    depends_on_inflow_patch, BoundaryField, ErrorLocation, FieldError, FieldId, MeshPatch,
+    PatchAssignment, PatchRole, SchemeDefaults, SolverControls, SolverFamily, TurbulenceModel,
+    WizardState, UNASSIGNED_ROLE,
 };
 use change_history::{ChangeEntry, FieldChange};
 use geometry::patch::PatchSet;
@@ -477,6 +478,10 @@ impl CaseSetupWizard {
                 Some((_, old)) => old.clone(),
                 // A patch the baseline did not have starts unassigned (how rows are seeded).
                 None if field.starts_with("Patch role (") => UNASSIGNED_ROLE.to_string(),
+                // PHY-14: a new patch's condition types start at the role default.
+                None if field.contains(" condition (") => {
+                    case_writer::wizard_state::DEFAULT_CONDITION.to_string()
+                }
                 None => String::new(),
             };
             if old_value == new_value {
@@ -641,7 +646,7 @@ impl CaseSetupWizard {
         false
     }
 
-    /// TOR-03-uvQrkP0: one row per mesh patch — name, role control (labelled by the name), and
+    /// TOR-03-uvQrkP0 / PHY-14: one row per mesh patch — name, role control (labelled by the name), and
     /// that row's validation error beside it.
     fn render_patch_roles_step(&mut self, ui: &mut egui::Ui) {
         let errors = WizardStep::PatchRoles.errors(&self.wizard, self.length_unit);
@@ -660,12 +665,19 @@ impl CaseSetupWizard {
         egui::Grid::new("case_setup_patch_roles").show(ui, |ui| {
             ui.label("Patch");
             ui.label("Role");
+            // PHY-14: the condition type per field, from the types valid for that field.
+            for field in BoundaryField::ALL {
+                ui.label(field.label());
+            }
             ui.end_row();
             for (index, (name, constraint)) in rows.iter().enumerate() {
                 let location = ErrorLocation::Patch(name.clone());
                 let name_label = ui.label(name);
                 if let Some(constraint) = constraint {
                     ui.label(format!("{constraint} (set by the mesh)"));
+                    for _ in BoundaryField::ALL {
+                        ui.label(constraint.as_str());
+                    }
                 } else {
                     let assignment = &mut self.wizard.patch_roles[index];
                     let mut selected = false;
@@ -688,6 +700,18 @@ impl CaseSetupWizard {
                     ids.push((name.clone(), response.id));
                     if self.take_focus(&errors, &location) {
                         response.request_focus();
+                    }
+                    let family = self
+                        .wizard
+                        .solver_family
+                        .unwrap_or(SolverFamily::SteadyIncompressibleRans);
+                    for field in BoundaryField::ALL {
+                        self.commit_requested |= render_condition_choice(
+                            ui,
+                            &mut self.wizard.patch_roles[index],
+                            field,
+                            family,
+                        );
                     }
                 }
                 match self.visible_error(&errors, &location, false) {
@@ -1262,6 +1286,46 @@ impl CaseSetupWizard {
     }
 }
 
+/// PHY-14: the condition-type control for one field of one patch: "Default (<type>)" — the
+/// role's type — then only the types valid for that field. Labelled "<field> for <patch>".
+/// Returns whether the choice changed.
+fn render_condition_choice(
+    ui: &mut egui::Ui,
+    assignment: &mut PatchAssignment,
+    field: BoundaryField,
+    family: SolverFamily,
+) -> bool {
+    let default_text = match assignment.role {
+        Some(role) => format!("Default ({})", field.role_default(role).keyword()),
+        None => "Default (choose a role)".to_string(),
+    };
+    let selected_text = match assignment.chosen_condition(field) {
+        Some(c) => c.keyword().to_string(),
+        None => default_text.clone(),
+    };
+    let label = format!("{} for {}", field.label(), assignment.patch_name);
+    let choice = assignment.chosen_condition_mut(field);
+    let mut changed = false;
+    egui::ComboBox::from_id_source(("patch_condition", field.file(), label.clone()))
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            changed |= crate::widgets::selectable::selectable_value(ui, choice, None, default_text)
+                .changed();
+            for condition in field.valid_conditions(family) {
+                changed |= crate::widgets::selectable::selectable_value(
+                    ui,
+                    choice,
+                    Some(*condition),
+                    condition.keyword(),
+                )
+                .changed();
+            }
+        })
+        .response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &label));
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1624,6 +1688,73 @@ mod tests {
             "the message sits directly beneath the field: {message_rect:?} vs {field_rect:?}"
         );
         assert_eq!(h.focused(), Some(inlet_velocity_field_id()));
+    }
+
+    // ---- PHY-14 ------------------------------------------------------------------------
+
+    /// PHY-14: each patch row has a Velocity (U) and a Pressure (p) condition control. The
+    /// pressure list offers only pressure types (no noSlip), the velocity list only velocity
+    /// types (no totalPressure); picking one is what the wizard holds.
+    #[test]
+    fn test_phy_14_condition_type_per_field_offers_only_that_fields_types() {
+        let dir = unique_dir("phy14");
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("outlet", "patch")]),
+        );
+        wizard.wizard.patch_roles[0].role = Some(PatchRole::Outlet);
+        let mut h = Harness::new(wizard, dir);
+        let output = h.settle();
+        let shown = text_list(&output);
+        assert!(shown.contains(&"Velocity (U)".to_string()));
+        assert!(shown.contains(&"Pressure (p)".to_string()));
+        assert!(
+            shown.contains(&"Default (zeroGradient)".to_string()),
+            "U on an outlet"
+        );
+        assert!(
+            shown.contains(&"Default (fixedValue)".to_string()),
+            "p on an outlet"
+        );
+
+        // The pressure list.
+        let p_rect = rect_of(&output, "Default (fixedValue)");
+        let listed = text_list(&h.click_at(p_rect.center()));
+        assert!(listed.contains(&"totalPressure".to_string()));
+        assert!(listed.contains(&"freestreamPressure".to_string()));
+        for velocity_only in [
+            "noSlip",
+            "slip",
+            "pressureInletOutletVelocity",
+            "freestreamVelocity",
+        ] {
+            assert!(
+                !listed.contains(&velocity_only.to_string()),
+                "{velocity_only} offered for p"
+            );
+        }
+        h.click_text("totalPressure");
+        assert_eq!(
+            h.wizard.wizard.patch_roles[0].pressure_condition,
+            Some(case_writer::wizard_state::FieldCondition::TotalPressure)
+        );
+
+        // The velocity list.
+        let output = h.settle();
+        let listed = text_list(&h.click_at(rect_of(&output, "Default (zeroGradient)").center()));
+        assert!(listed.contains(&"noSlip".to_string()));
+        for pressure_only in ["totalPressure", "freestreamPressure"] {
+            let count = listed
+                .iter()
+                .filter(|t| t.as_str() == pressure_only)
+                .count();
+            // totalPressure is still the p control's selected text, once; never in the U list.
+            assert!(
+                count <= usize::from(pressure_only == "totalPressure"),
+                "{pressure_only} offered for U"
+            );
+        }
     }
 
     // ---- PHY-07 / PHY-16 ---------------------------------------------------------------

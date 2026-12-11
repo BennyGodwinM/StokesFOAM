@@ -4,6 +4,16 @@
     "Y",
     "Z"
   ],
+  "FieldCondition": [
+    "FixedValue",
+    "FreestreamPressure",
+    "FreestreamVelocity",
+    "NoSlip",
+    "PressureInletOutletVelocity",
+    "Slip",
+    "TotalPressure",
+    "ZeroGradient"
+  ],
   "GeometryTransform": [
     "Mirror",
     "Rotate",

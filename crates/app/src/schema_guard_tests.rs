@@ -376,6 +376,8 @@ fn test_issue_118_the_populated_fixture_reaches_the_nested_structs() {
         "mesh.mesh_settings.surface_levels[].patch",
         "case_setup.wizard.schemes.div_scheme",
         "case_setup.wizard.patch_roles[].role",
+        "case_setup.wizard.patch_roles[].velocity_condition",
+        "case_setup.wizard.patch_roles[].pressure_condition",
     ] {
         assert!(
             tree.contains_key(must),

@@ -30,8 +30,8 @@
 
 use crate::units::LengthUnit;
 use crate::wizard_state::{
-    flow_direction, ErrorLocation, FieldError, ForceReferences, PatchAssignment, PatchRole,
-    PhysicalInputs, SolverSettings, TurbulenceModel, WizardState,
+    flow_direction, BoundaryField, ErrorLocation, FieldCondition, FieldError, ForceReferences,
+    PatchAssignment, PatchRole, PhysicalInputs, SolverSettings, TurbulenceModel, WizardState,
 };
 use std::path::Path;
 
@@ -781,6 +781,14 @@ fn momentum_transport_text(model: TurbulenceModel) -> String {
 /// gets its own type; every other patch gets `entry(role)`. Only called after `write_case`'s
 /// `all_errors` check, which guarantees every non-constraint patch has a role.
 fn patch_boundary_entries(state: &WizardState, entry: impl Fn(PatchRole) -> String) -> String {
+    patch_boundary_entries_by(state, |_, role| entry(role))
+}
+
+/// As `patch_boundary_entries`, with the whole assignment (PHY-14: its chosen condition types).
+fn patch_boundary_entries_by(
+    state: &WizardState,
+    entry: impl Fn(&PatchAssignment, PatchRole) -> String,
+) -> String {
     let mut text = String::new();
     for assignment in &state.patch_roles {
         let body = boundary_entry_body(assignment, &entry);
@@ -794,11 +802,11 @@ fn patch_boundary_entries(state: &WizardState, entry: impl Fn(PatchRole) -> Stri
 
 fn boundary_entry_body(
     assignment: &PatchAssignment,
-    entry: &impl Fn(PatchRole) -> String,
+    entry: &impl Fn(&PatchAssignment, PatchRole) -> String,
 ) -> String {
     match (assignment.constraint_type(), assignment.role) {
         (Some(constraint), _) => format!("        type {constraint};\n"),
-        (None, Some(role)) => entry(role),
+        (None, Some(role)) => entry(assignment, role),
         (None, None) => unreachable!("write_case validates every non-constraint patch's role"),
     }
 }
@@ -830,29 +838,53 @@ fn velocity_field_text(
     settings: &SolverSettings,
 ) -> String {
     let u = foam_vector(inflow_velocity(inputs, settings));
-    let boundary = patch_boundary_entries(state, |role| {
-        match role {
-        PatchRole::Inlet => format!("        type fixedValue;\n        value uniform {u};\n"),
-        PatchRole::Outlet => "        type zeroGradient;\n".to_string(),
-        PatchRole::Wall => "        type noSlip;\n".to_string(),
-        PatchRole::Freestream => format!(
-            "        type freestreamVelocity;\n        freestreamValue uniform {u};\n        value uniform {u};\n"
-        ),
-    }
+    // PHY-14: the patch's chosen velocity type, else its role's default.
+    let boundary = patch_boundary_entries_by(state, |assignment, role| {
+        let condition = assignment
+            .chosen_condition(BoundaryField::Velocity)
+            .unwrap_or_else(|| BoundaryField::Velocity.role_default(role));
+        velocity_entry(condition, &u)
     });
     field_file("volVectorField", "U", "[0 1 -1 0 0 0 0]", &u, boundary)
 }
 
-fn pressure_field_text(state: &WizardState) -> String {
-    let boundary = patch_boundary_entries(state, |role| {
-        match role {
-        PatchRole::Inlet | PatchRole::Wall => "        type zeroGradient;\n".to_string(),
-        PatchRole::Outlet => "        type fixedValue;\n        value uniform 0;\n".to_string(),
-        PatchRole::Freestream => {
-            "        type freestreamPressure;\n        freestreamValue uniform 0;\n        value uniform 0;\n"
-                .to_string()
+/// PHY-14: one velocity entry body; `u` is the inflow vector.
+fn velocity_entry(condition: FieldCondition, u: &str) -> String {
+    let keyword = condition.keyword();
+    match condition {
+        FieldCondition::FixedValue => format!("        type {keyword};\n        value uniform {u};\n"),
+        FieldCondition::FreestreamVelocity => format!(
+            "        type {keyword};\n        freestreamValue uniform {u};\n        value uniform {u};\n"
+        ),
+        FieldCondition::PressureInletOutletVelocity => {
+            format!("        type {keyword};\n        value uniform {u};\n")
         }
+        // Validation keeps pressure-only types off U; the rest need no value.
+        _ => format!("        type {keyword};\n"),
     }
+}
+
+/// PHY-14: one kinematic-pressure entry body (0 gauge wherever a value is needed).
+fn pressure_entry(condition: FieldCondition) -> String {
+    let keyword = condition.keyword();
+    match condition {
+        FieldCondition::FixedValue => format!("        type {keyword};\n        value uniform 0;\n"),
+        FieldCondition::FreestreamPressure => format!(
+            "        type {keyword};\n        freestreamValue uniform 0;\n        value uniform 0;\n"
+        ),
+        FieldCondition::TotalPressure => {
+            format!("        type {keyword};\n        p0 uniform 0;\n        value uniform 0;\n")
+        }
+        _ => format!("        type {keyword};\n"),
+    }
+}
+
+fn pressure_field_text(state: &WizardState) -> String {
+    let boundary = patch_boundary_entries_by(state, |assignment, role| {
+        let condition = assignment
+            .chosen_condition(BoundaryField::Pressure)
+            .unwrap_or_else(|| BoundaryField::Pressure.role_default(role));
+        pressure_entry(condition)
     });
     field_file("volScalarField", "p", "[0 2 -2 0 0 0 0]", "0", boundary)
 }
@@ -1144,6 +1176,92 @@ mod tests {
             assignment.role = role;
         }
         state
+    }
+
+    /// PHY-14: a patch's chosen velocity and pressure types are what 0/U and 0/p carry; the
+    /// other patches keep their role's types.
+    #[test]
+    fn test_phy_14_chosen_condition_types_are_written_per_field() {
+        let dir = meshed_case_dir("phy14-write");
+        let mut state = valid_state();
+        let outlet = state
+            .patch_roles
+            .iter_mut()
+            .find(|p| p.patch_name == "outlet")
+            .unwrap();
+        outlet.velocity_condition = Some(FieldCondition::PressureInletOutletVelocity);
+        outlet.pressure_condition = Some(FieldCondition::TotalPressure);
+        let walls = state
+            .patch_roles
+            .iter_mut()
+            .find(|p| p.patch_name == "walls")
+            .unwrap();
+        walls.velocity_condition = Some(FieldCondition::Slip);
+        write_case(&dir, &state, M).unwrap();
+        let u = read(&dir, "0/U");
+        let p = read(&dir, "0/p");
+        assert_eq!(
+            boundary_entry(&u, "outlet").unwrap(),
+            "        type pressureInletOutletVelocity;\n        value uniform (20 0 0);"
+        );
+        assert_eq!(
+            boundary_entry(&p, "outlet").unwrap(),
+            "        type totalPressure;\n        p0 uniform 0;\n        value uniform 0;"
+        );
+        assert_eq!(boundary_entry(&u, "walls").unwrap(), "        type slip;");
+        // Unchosen: the role's default, as before.
+        assert_eq!(
+            boundary_entry(&p, "walls").unwrap(),
+            "        type zeroGradient;"
+        );
+        assert!(boundary_entry(&u, "inlet")
+            .unwrap()
+            .starts_with("        type fixedValue;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PHY-14: the types offered for a field never include one for the other field, and a
+    /// loaded project naming such a type is refused with the patch and the fix.
+    #[test]
+    fn test_phy_14_a_velocity_type_is_never_a_pressure_condition() {
+        let family = SolverFamily::SteadyIncompressibleRans;
+        let velocity = BoundaryField::Velocity.valid_conditions(family);
+        let pressure = BoundaryField::Pressure.valid_conditions(family);
+        for only_u in [
+            FieldCondition::NoSlip,
+            FieldCondition::Slip,
+            FieldCondition::PressureInletOutletVelocity,
+            FieldCondition::FreestreamVelocity,
+        ] {
+            assert!(velocity.contains(&only_u) && !pressure.contains(&only_u));
+        }
+        for only_p in [
+            FieldCondition::TotalPressure,
+            FieldCondition::FreestreamPressure,
+        ] {
+            assert!(pressure.contains(&only_p) && !velocity.contains(&only_p));
+        }
+        // Every role default is one of the offered types.
+        for role in PatchRole::ALL {
+            for field in BoundaryField::ALL {
+                assert!(field
+                    .valid_conditions(family)
+                    .contains(&field.role_default(role)));
+            }
+        }
+
+        let mut state = valid_state();
+        state.patch_roles[1].pressure_condition = Some(FieldCondition::NoSlip);
+        let errors = state.all_errors(M);
+        let error = errors
+            .iter()
+            .find(|e| e.location == ErrorLocation::Patch("outlet".to_string()))
+            .expect("the outlet's pressure type is refused");
+        assert!(error.message.contains("noSlip"), "{}", error.message);
+        assert!(error.message.contains("Choose one of the p types"));
+        let dir = meshed_case_dir("phy14-refused");
+        assert!(write_case(&dir, &state, M).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A case directory as the meshing step leaves it: `system/controlDict` present.

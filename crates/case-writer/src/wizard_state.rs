@@ -81,9 +81,147 @@ pub struct PatchAssignment {
     pub patch_name: String,
     pub mesh_patch_type: Option<String>,
     pub role: Option<PatchRole>,
+    /// PHY-14: the velocity (`U`) condition the user chose for this patch; `None` uses the
+    /// role's default (`BoundaryField::Velocity.role_default`).
+    #[serde(default)]
+    pub velocity_condition: Option<FieldCondition>,
+    /// PHY-14: the pressure (`p`) condition the user chose; `None` uses the role's default.
+    #[serde(default)]
+    pub pressure_condition: Option<FieldCondition>,
+}
+
+/// PHY-14: the boundary condition types the wizard offers. Which of them a field may use is
+/// `BoundaryField::valid_conditions` — a velocity type is never offered for pressure, nor the
+/// reverse. Every type is a standard incompressible condition in both OpenFOAM v2406 and
+/// OpenFOAM 11, and needs no input beyond the wizard's own (inflow velocity, 0 gauge pressure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FieldCondition {
+    /// `fixedValue`: the inflow velocity for `U`, 0 gauge for `p`.
+    FixedValue,
+    ZeroGradient,
+    NoSlip,
+    Slip,
+    PressureInletOutletVelocity,
+    FreestreamVelocity,
+    FreestreamPressure,
+    /// `totalPressure` with `p0` 0 gauge.
+    TotalPressure,
+}
+
+impl FieldCondition {
+    pub const ALL: [FieldCondition; 8] = [
+        FieldCondition::FixedValue,
+        FieldCondition::ZeroGradient,
+        FieldCondition::NoSlip,
+        FieldCondition::Slip,
+        FieldCondition::PressureInletOutletVelocity,
+        FieldCondition::FreestreamVelocity,
+        FieldCondition::FreestreamPressure,
+        FieldCondition::TotalPressure,
+    ];
+
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.keyword() == keyword)
+    }
+
+    /// The OpenFOAM `type` keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            FieldCondition::FixedValue => "fixedValue",
+            FieldCondition::ZeroGradient => "zeroGradient",
+            FieldCondition::NoSlip => "noSlip",
+            FieldCondition::Slip => "slip",
+            FieldCondition::PressureInletOutletVelocity => "pressureInletOutletVelocity",
+            FieldCondition::FreestreamVelocity => "freestreamVelocity",
+            FieldCondition::FreestreamPressure => "freestreamPressure",
+            FieldCondition::TotalPressure => "totalPressure",
+        }
+    }
+}
+
+/// PHY-14: the fields whose condition type the user picks per patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundaryField {
+    Velocity,
+    Pressure,
+}
+
+impl BoundaryField {
+    pub const ALL: [BoundaryField; 2] = [BoundaryField::Velocity, BoundaryField::Pressure];
+
+    /// The field's file name in `0/`.
+    pub fn file(self) -> &'static str {
+        match self {
+            BoundaryField::Velocity => "U",
+            BoundaryField::Pressure => "p",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BoundaryField::Velocity => "Velocity (U)",
+            BoundaryField::Pressure => "Pressure (p)",
+        }
+    }
+
+    /// The types this field may use with `family`'s physics (incompressible, kinematic `p`).
+    pub fn valid_conditions(self, family: SolverFamily) -> &'static [FieldCondition] {
+        match (family, self) {
+            (SolverFamily::SteadyIncompressibleRans, BoundaryField::Velocity) => &[
+                FieldCondition::FixedValue,
+                FieldCondition::ZeroGradient,
+                FieldCondition::NoSlip,
+                FieldCondition::Slip,
+                FieldCondition::PressureInletOutletVelocity,
+                FieldCondition::FreestreamVelocity,
+            ],
+            (SolverFamily::SteadyIncompressibleRans, BoundaryField::Pressure) => &[
+                FieldCondition::FixedValue,
+                FieldCondition::ZeroGradient,
+                FieldCondition::TotalPressure,
+                FieldCondition::FreestreamPressure,
+            ],
+        }
+    }
+
+    /// The type written when the user has not chosen one: what each role always wrote.
+    pub fn role_default(self, role: PatchRole) -> FieldCondition {
+        match (self, role) {
+            (BoundaryField::Velocity, PatchRole::Inlet) => FieldCondition::FixedValue,
+            (BoundaryField::Velocity, PatchRole::Outlet) => FieldCondition::ZeroGradient,
+            (BoundaryField::Velocity, PatchRole::Wall) => FieldCondition::NoSlip,
+            (BoundaryField::Velocity, PatchRole::Freestream) => FieldCondition::FreestreamVelocity,
+            (BoundaryField::Pressure, PatchRole::Inlet | PatchRole::Wall) => {
+                FieldCondition::ZeroGradient
+            }
+            (BoundaryField::Pressure, PatchRole::Outlet) => FieldCondition::FixedValue,
+            (BoundaryField::Pressure, PatchRole::Freestream) => FieldCondition::FreestreamPressure,
+        }
+    }
 }
 
 impl PatchAssignment {
+    /// PHY-14: the user's chosen type for `field`, if any.
+    pub fn chosen_condition(&self, field: BoundaryField) -> Option<FieldCondition> {
+        match field {
+            BoundaryField::Velocity => self.velocity_condition,
+            BoundaryField::Pressure => self.pressure_condition,
+        }
+    }
+
+    pub fn chosen_condition_mut(&mut self, field: BoundaryField) -> &mut Option<FieldCondition> {
+        match field {
+            BoundaryField::Velocity => &mut self.velocity_condition,
+            BoundaryField::Pressure => &mut self.pressure_condition,
+        }
+    }
+
+    /// PHY-14: the type written for `field` on this (non-constraint, role-assigned) patch.
+    pub fn condition(&self, field: BoundaryField) -> Option<FieldCondition> {
+        self.chosen_condition(field)
+            .or_else(|| self.role.map(|r| field.role_default(r)))
+    }
+
     /// `Some(type)` when the mesh fixes this patch's boundary condition (`empty`, `symmetry`, …).
     pub fn constraint_type(&self) -> Option<&str> {
         self.mesh_patch_type
@@ -890,6 +1028,8 @@ impl WizardState {
                 patch_name: p.name.clone(),
                 mesh_patch_type: p.patch_type.clone(),
                 role: None,
+                velocity_condition: None,
+                pressure_condition: None,
             })
             .collect();
     }
@@ -933,6 +1073,28 @@ impl WizardState {
                     ),
                 }),
                 _ => {}
+            }
+            // PHY-14: a loaded project can still name a type the field may not use.
+            let family = self
+                .solver_family
+                .unwrap_or(SolverFamily::SteadyIncompressibleRans);
+            for field in BoundaryField::ALL {
+                if let Some(chosen) = p.chosen_condition(field) {
+                    if !field.valid_conditions(family).contains(&chosen) {
+                        errors.push(FieldError {
+                            location: ErrorLocation::Patch(p.patch_name.clone()),
+                            message: format!(
+                                "Patch '{}' uses {} for {}, which is not a {} condition. \
+                                 Choose one of the {} types listed for it.",
+                                p.patch_name,
+                                chosen.keyword(),
+                                field.label(),
+                                field.file(),
+                                field.file()
+                            ),
+                        });
+                    }
+                }
             }
         }
         errors
@@ -1406,6 +1568,15 @@ pub fn patch_role_field(patch_name: &str) -> String {
     format!("Patch role ({patch_name})")
 }
 
+/// PHY-14: how an unchosen (role default) condition type is written in the change history.
+pub const DEFAULT_CONDITION: &str = "Default";
+
+/// PHY-14: the change-history name of one patch's condition type for `field`
+/// ("U condition (outlet)").
+pub fn patch_condition_field(field: BoundaryField, patch_name: &str) -> String {
+    format!("{} condition ({patch_name})", field.file())
+}
+
 /// The inflow boundary-condition values: their validity depends on the patch that receives
 /// them (the Inlet/Freestream-role patch), so their recorded edits reference that patch.
 pub fn depends_on_inflow_patch(field: &str) -> bool {
@@ -1445,6 +1616,21 @@ impl WizardState {
                 )
             })
             .collect();
+        // PHY-14: each patch's chosen condition types.
+        for p in self
+            .patch_roles
+            .iter()
+            .filter(|p| p.constraint_type().is_none())
+        {
+            for field in BoundaryField::ALL {
+                values.push((
+                    patch_condition_field(field, &p.patch_name),
+                    p.chosen_condition(field)
+                        .map_or(DEFAULT_CONDITION, FieldCondition::keyword)
+                        .to_string(),
+                ));
+            }
+        }
         for (id, name) in &HISTORY_FIELDS[..PHYSICAL_HISTORY_FIELDS] {
             values.push((name.to_string(), self.field_text(*id).to_string()));
         }
@@ -1585,6 +1771,28 @@ impl WizardState {
                 .ok_or_else(|| format!("the mesh has no patch '{patch}'"))?;
             assignment.role = role;
             return Ok(true);
+        }
+        for condition_field in BoundaryField::ALL {
+            let prefix = format!("{} condition (", condition_field.file());
+            if let Some(patch) = field
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
+                let condition = if value == DEFAULT_CONDITION {
+                    None
+                } else {
+                    Some(FieldCondition::from_keyword(value).ok_or_else(|| {
+                        format!("'{value}' is not a boundary condition type this wizard offers")
+                    })?)
+                };
+                let assignment = self
+                    .patch_roles
+                    .iter_mut()
+                    .find(|p| p.patch_name == patch)
+                    .ok_or_else(|| format!("the mesh has no patch '{patch}'"))?;
+                *assignment.chosen_condition_mut(condition_field) = condition;
+                return Ok(true);
+            }
         }
         Ok(false)
     }

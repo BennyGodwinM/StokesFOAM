@@ -511,7 +511,7 @@ fn fast_hash_u32s(data: &[u32]) -> u64 {
 pub(crate) mod tests {
     use super::*;
     use crate::project::Units;
-    use case_writer::wizard_state::{PatchAssignment, PatchRole, SolverFamily};
+    use case_writer::wizard_state::{FieldCondition, PatchAssignment, PatchRole, SolverFamily};
     use meshing::quality_parser::QualityCheck;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -639,6 +639,8 @@ pub(crate) mod tests {
                         patch_name: "inlet".to_string(),
                         mesh_patch_type: Some("wall".to_string()),
                         role: Some(PatchRole::Inlet),
+                        velocity_condition: Some(FieldCondition::FixedValue),
+                        pressure_condition: Some(FieldCondition::TotalPressure),
                     }],
                     inlet_velocity_text: "25".to_string(),
                     turbulence_intensity_text: "1".to_string(),
