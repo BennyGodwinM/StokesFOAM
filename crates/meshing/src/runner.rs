@@ -250,6 +250,15 @@ pub struct MeshRunOutcome {
 }
 
 impl MeshRunOutcome {
+    /// MSH-14: the share of wall faces that got layers, read from this run's snappyHexMesh log
+    /// (its last `Extruding N out of M faces (P%)` line). `None` if layer addition never ran.
+    pub fn wall_face_coverage(&self) -> Option<layer_coverage::WallFaceCoverage> {
+        layer_coverage::parse_wall_face_coverage(stage_log(
+            &self.log_text,
+            MeshStage::SnappyHexMesh,
+        ))
+    }
+
     fn failed(
         stage: MeshStage,
         cause: FailureCause,

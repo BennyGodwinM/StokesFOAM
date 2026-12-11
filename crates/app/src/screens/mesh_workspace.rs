@@ -43,6 +43,15 @@ pub fn override_justification_field_id() -> egui::Id {
     egui::Id::new("mesh_override_justification_field")
 }
 
+/// MSH-14: the Layer Coverage summary line — wall faces that got layers, the percentage exactly
+/// as snappyHexMesh's log printed it.
+pub fn wall_face_coverage_text(c: &meshing::layer_coverage::WallFaceCoverage) -> String {
+    format!(
+        "Wall faces with layers: {}% ({} of {} faces)",
+        c.percent, c.extruded_faces, c.total_faces
+    )
+}
+
 /// TOR-02-u3UOhXx / UX Baseline "Screen states": the Layer Coverage section when the last
 /// run's snappyHexMesh log has no layer-addition summary.
 pub const LAYER_COVERAGE_EMPTY_TEXT: &str =
@@ -1762,6 +1771,14 @@ impl MeshWorkspace {
                         ui.end_row();
                     }
                 });
+        }
+        // MSH-14: the share of all wall faces that got layers, as snappyHexMesh's log gave it.
+        if let Some(c) = self
+            .last_outcome
+            .as_ref()
+            .and_then(|o| o.wall_face_coverage())
+        {
+            ui.label(wall_face_coverage_text(&c));
         }
         if let Some(n) = self.last_outcome.as_ref().and_then(|o| o.snappy_processes) {
             ui.label(format!("snappyHexMesh log: nProcs {n}"));

@@ -4502,6 +4502,22 @@ fn test_tor_02_u3uohxx_layer_coverage_rows_equal_the_snappy_log() {
         );
     }
     assert!(!painted(&output, LAYER_COVERAGE_EMPTY_TEXT));
+    // MSH-14: the share of all wall faces that got layers, exactly as the log's last
+    // `Extruding N out of M faces (P%)` line gave it.
+    let extruding = stub_backend::fixtures::SNAPPY_PARALLEL_LAYERS
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("Extruding "))
+        .expect("the log's extrusion line");
+    let (_, after) = extruding.split_once('(').unwrap();
+    let (percent, _) = after.split_once("%)").unwrap();
+    assert!(
+        painted(
+            &output,
+            &format!("Wall faces with layers: {percent}% (7384 of 7384 faces)")
+        ),
+        "the summary equals the log's {percent}%"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
