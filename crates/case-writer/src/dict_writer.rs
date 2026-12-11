@@ -185,6 +185,12 @@ pub fn write_case(
         Err(errors) => return Err(errors),
     }
 
+    // PHY-21: the probes, residuals, field-averaging and surface-sampling objects the user
+    // picked, rewritten on every Solve (validated above via `all_errors`).
+    let objects = state.function_objects_config(unit)?;
+    crate::function_objects::write_function_objects(case_dir, &objects)
+        .map_err(|e| io_error("system/controlDict", e))?;
+
     Ok(())
 }
 
@@ -1669,6 +1675,62 @@ mod tests {
         assert!(errors.iter().any(|e| e.location
             == ErrorLocation::Field(FieldId::ReferencePressure)
             && e.message.contains("Enter a value in Pa")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PHY-21: Solve writes each picked function object (probe points converted to metres) and
+    /// removes it once unpicked; a bad probe point or surface sampling with no Wall patch is a
+    /// named error and nothing is written.
+    #[test]
+    fn test_phy_21_write_case_writes_and_removes_function_objects() {
+        use crate::function_objects as fo;
+        let dir = meshed_case_dir("fo");
+        let mut state = mm_state();
+        state.function_objects = crate::wizard_state::FunctionObjectChoices {
+            probes: true,
+            probe_locations_text: "(250, 0, 50)".to_string(),
+            residuals: true,
+            field_average: true,
+            surface_sampling: true,
+        };
+        write_case(&dir, &state, MM).unwrap();
+        let control = read(&dir, "system/controlDict");
+        for name in [
+            fo::PROBES_ENTRY,
+            fo::RESIDUALS_ENTRY,
+            fo::FIELD_AVERAGE_ENTRY,
+            fo::SURFACES_ENTRY,
+        ] {
+            assert!(function_block(&control, name).contains(fo::OWNER_MARKER));
+        }
+        assert!(function_block(&control, fo::PROBES_ENTRY).contains("(0.25 0 0.05)"));
+        assert!(function_block(&control, fo::RESIDUALS_ENTRY).contains("fields          (p U k "));
+        assert!(control.contains("forceCoeffs1"), "forces kept: {control}");
+
+        state.function_objects.probe_locations_text = "(1, 2)".to_string();
+        let errors = write_case(&dir, &state, MM).unwrap_err();
+        assert!(errors.iter().any(
+            |e| e.location == ErrorLocation::Field(FieldId::ProbeLocations)
+                && e.message.contains("is not three numbers")
+        ));
+
+        state.function_objects = Default::default();
+        write_case(&dir, &state, MM).unwrap();
+        let control = read(&dir, "system/controlDict");
+        assert!(!control.contains(fo::OWNER_MARKER), "{control}");
+        assert!(control.contains("forceCoeffs1"), "{control}");
+
+        state.function_objects.surface_sampling = true;
+        for p in &mut state.patch_roles {
+            if p.role == Some(PatchRole::Wall) {
+                p.role = Some(PatchRole::Outlet);
+            }
+        }
+        state.force_monitoring = false;
+        let errors = write_case(&dir, &state, MM).unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|e| e.location == ErrorLocation::FunctionObjects));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

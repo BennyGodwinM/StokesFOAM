@@ -185,6 +185,9 @@ pub enum FieldId {
     RelaxationP,
     RelaxationU,
     RelaxationTurbulence,
+    /// PHY-21: the probe points, `(x, y, z)` triples separated by `;`, in the project's length
+    /// unit (written in metres).
+    ProbeLocations,
 }
 
 /// What a `FieldError` is about.
@@ -196,6 +199,8 @@ pub enum ErrorLocation {
     /// TOR-03-U7VCOFp: the "Monitor forces and moments" choice itself (e.g. switched on with no
     /// Wall patch to integrate over).
     ForceMonitoring,
+    /// PHY-21: the function-object choices (e.g. surface sampling with no Wall patch).
+    FunctionObjects,
     /// Writing the case to disk (not a form field).
     CaseDirectory,
 }
@@ -321,6 +326,55 @@ pub struct WizardState {
     /// is written. Saved only after the syntax check passed.
     #[serde(default)]
     pub raw_overrides: std::collections::BTreeMap<String, String>,
+    /// PHY-21: the function objects picked from the list beyond forces and force coefficients
+    /// (which `force_monitoring` switches). Older project files select none.
+    #[serde(default)]
+    pub function_objects: FunctionObjectChoices,
+}
+
+/// PHY-21: the optional function objects, each off until the user picks it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FunctionObjectChoices {
+    /// p and U at the probe points, every iteration.
+    pub probes: bool,
+    /// The probe points as typed (`FieldId::ProbeLocations`).
+    pub probe_locations_text: String,
+    /// The solved fields' initial residuals, every iteration.
+    pub residuals: bool,
+    /// The running mean of U and p.
+    pub field_average: bool,
+    /// p and U on the Wall patches, as VTK surfaces, at every write time.
+    pub surface_sampling: bool,
+}
+
+/// PHY-21: the change-history names of the function-object choices, with how each is read
+/// and set.
+pub const FUNCTION_OBJECT_FIELDS: [&str; 4] = [
+    "Function object: probes",
+    "Function object: residuals",
+    "Function object: field averaging",
+    "Function object: surface sampling",
+];
+
+impl FunctionObjectChoices {
+    fn flag_mut(&mut self, index: usize) -> &mut bool {
+        match index {
+            0 => &mut self.probes,
+            1 => &mut self.residuals,
+            2 => &mut self.field_average,
+            _ => &mut self.surface_sampling,
+        }
+    }
+
+    fn flag(&self, index: usize) -> bool {
+        match index {
+            0 => self.probes,
+            1 => self.residuals,
+            2 => self.field_average,
+            _ => self.surface_sampling,
+        }
+    }
 }
 
 /// PHY-07 / PHY-16: the flow angles and the steady pressure-velocity controls, as typed. Each is
@@ -653,6 +707,56 @@ fn parse_reference_pressure(text: &str) -> Result<f64, FieldError> {
     }
 }
 
+/// PHY-21: the probe points — required while probes are selected: one or more `(x, y, z)`
+/// triples separated by `;`, in the project's length unit; returned in metres.
+fn parse_probe_locations(
+    text: &str,
+    unit: Option<LengthUnit>,
+) -> Result<Vec<[f64; 3]>, FieldError> {
+    let id = FieldId::ProbeLocations;
+    let example = "(0.5, 0, 0); (1, 0, 0.1)";
+    let Some(unit) = unit else {
+        return Err(FieldError::field(
+            id,
+            "The project has no length unit, so the probe points cannot be converted to \
+             metres. Create a project with \"New Project\" on the Geometry Workspace (S-01) to \
+             choose its unit."
+                .to_string(),
+        ));
+    };
+    let u = unit.label();
+    let parts: Vec<&str> = text
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(FieldError::field(
+            id,
+            format!(
+                "Probe locations are required while Probes is selected. Enter one or more \
+                 points in {u}, e.g. {example}, or clear Probes."
+            ),
+        ));
+    }
+    parts
+        .iter()
+        .map(|part| {
+            parse_vector(part)
+                .map(|v| v.map(|c| unit.to_metres(c)))
+                .ok_or_else(|| {
+                    FieldError::field(
+                        id,
+                        format!(
+                            "Probe location '{part}' is not three numbers. Enter each point as \
+                             (x, y, z) in {u}, separated by ';', e.g. {example}."
+                        ),
+                    )
+                })
+        })
+        .collect()
+}
+
 /// TOR-03-Wd0rSt2: the freestream density — required, a number, and greater than zero.
 fn parse_density(text: &str) -> Result<f64, FieldError> {
     let id = FieldId::FreestreamDensity;
@@ -841,7 +945,65 @@ impl WizardState {
         let mut errors = self.physical_inputs().err().unwrap_or_default();
         errors.extend(self.flow_angle_errors());
         errors.extend(self.force_references(unit).err().unwrap_or_default());
+        errors.extend(self.function_objects_config(unit).err().unwrap_or_default());
         errors
+    }
+
+    /// PHY-21: the selected function objects as written — probe points in metres, the residual
+    /// fields of the chosen turbulence model, and the Wall patches to sample. `Err` naming the
+    /// problem and the fix: probes with no valid points, or surface sampling with no Wall patch.
+    pub fn function_objects_config(
+        &self,
+        unit: Option<LengthUnit>,
+    ) -> Result<crate::function_objects::FunctionObjectsConfig, Vec<FieldError>> {
+        let choices = &self.function_objects;
+        let mut errors = Vec::new();
+        let probes = if choices.probes {
+            match parse_probe_locations(&choices.probe_locations_text, unit) {
+                Ok(points) => Some(points),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let residual_fields = choices.residuals.then(|| {
+            let dissipation = match self.schemes.turbulence_model {
+                TurbulenceModel::KEpsilon => "epsilon",
+                TurbulenceModel::KOmegaSst => "omega",
+            };
+            ["p", "U", "k", dissipation].map(str::to_string).to_vec()
+        });
+        let surface_patches = if choices.surface_sampling {
+            let walls: Vec<String> = self
+                .patch_roles
+                .iter()
+                .filter(|p| p.constraint_type().is_none() && p.role == Some(PatchRole::Wall))
+                .map(|p| p.patch_name.clone())
+                .collect();
+            if walls.is_empty() {
+                errors.push(FieldError {
+                    location: ErrorLocation::FunctionObjects,
+                    message: "Surface sampling needs a Wall patch to sample on. Give a patch \
+                              the Wall role on the Patch Roles step, or clear Surface sampling."
+                        .to_string(),
+                });
+            }
+            Some(walls)
+        } else {
+            None
+        };
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(crate::function_objects::FunctionObjectsConfig {
+            probes,
+            residual_fields,
+            field_average: choices.field_average,
+            surface_patches,
+        })
     }
 
     /// PHY-16: the angle of attack and sideslip errors (Boundary Conditions step).
@@ -1172,7 +1334,7 @@ impl WizardState {
 /// by. The first `PHYSICAL_HISTORY_FIELDS` are the fluid/inflow values; the force and moment
 /// references follow (Epic KkBQccl: lengths in the project's unit, hence no unit in the name);
 /// the schemes are last (from `SCHEME_HISTORY_FIELDS_START`).
-pub const HISTORY_FIELDS: [(FieldId, &str); 25] = [
+pub const HISTORY_FIELDS: [(FieldId, &str); 26] = [
     (FieldId::InletVelocity, "Inlet velocity (m/s)"),
     (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
     (
@@ -1207,6 +1369,7 @@ pub const HISTORY_FIELDS: [(FieldId, &str); 25] = [
         FieldId::RelaxationTurbulence,
         "Relaxation factor turbulence",
     ),
+    (FieldId::ProbeLocations, "Probe locations"),
 ];
 
 /// How many leading `HISTORY_FIELDS` are the fluid/inflow values.
@@ -1318,6 +1481,17 @@ impl WizardState {
             }
             .to_string(),
         ));
+        for (i, name) in FUNCTION_OBJECT_FIELDS.iter().enumerate() {
+            values.push((
+                name.to_string(),
+                if self.function_objects.flag(i) {
+                    FORCE_MONITORING_ON
+                } else {
+                    FORCE_MONITORING_OFF
+                }
+                .to_string(),
+            ));
+        }
         for (path, text) in &self.raw_overrides {
             values.push((raw_edit_field(path), raw_edit_summary(text)));
         }
@@ -1358,6 +1532,18 @@ impl WizardState {
                 _ => {
                     return Err(format!(
                         "'{value}' is not a force-monitoring choice (expected On or Off)"
+                    ))
+                }
+            };
+            return Ok(true);
+        }
+        if let Some(i) = FUNCTION_OBJECT_FIELDS.iter().position(|n| *n == field) {
+            *self.function_objects.flag_mut(i) = match value {
+                FORCE_MONITORING_ON => true,
+                FORCE_MONITORING_OFF => false,
+                _ => {
+                    return Err(format!(
+                        "'{value}' is not a function-object choice (expected On or Off)"
                     ))
                 }
             };
@@ -1431,6 +1617,7 @@ impl WizardState {
             FieldId::RelaxationP => &self.controls.relaxation_p_text,
             FieldId::RelaxationU => &self.controls.relaxation_u_text,
             FieldId::RelaxationTurbulence => &self.controls.relaxation_turbulence_text,
+            FieldId::ProbeLocations => &self.function_objects.probe_locations_text,
         }
     }
 
@@ -1462,6 +1649,7 @@ impl WizardState {
             FieldId::RelaxationP => &mut self.controls.relaxation_p_text,
             FieldId::RelaxationU => &mut self.controls.relaxation_u_text,
             FieldId::RelaxationTurbulence => &mut self.controls.relaxation_turbulence_text,
+            FieldId::ProbeLocations => &mut self.function_objects.probe_locations_text,
         }
     }
 }
