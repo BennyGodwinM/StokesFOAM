@@ -27,6 +27,7 @@ case_setup.wizard.patch_roles[]: object
 case_setup.wizard.patch_roles[].mesh_patch_type: string
 case_setup.wizard.patch_roles[].patch_name: string
 case_setup.wizard.patch_roles[].role: string
+case_setup.wizard.raw_overrides: object
 case_setup.wizard.reference_area_text: string
 case_setup.wizard.reference_length_text: string
 case_setup.wizard.reference_lengths_in_project_unit: bool

@@ -105,6 +105,8 @@ pub struct CaseSetupWizard {
     pending_history: Vec<ChangeEntry>,
     /// Committed edits whose write to the change history failed; written ahead of the next.
     unsaved_history: Vec<ChangeEntry>,
+    /// PHY-22: the Review step's generated-file preview and raw editor.
+    pub raw_editor: crate::screens::raw_file_editor::RawFileEditor,
 }
 
 /// What applying a History & Trust rebuild did to the written case.
@@ -403,6 +405,21 @@ impl CaseSetupWizard {
                 entry.patch_referenced = inflow_patch.clone();
             }
             self.pending_history.push(entry);
+        }
+        // PHY-22: a reverted raw edit drops its field; record it going back to generated.
+        for (field, old_value) in baseline {
+            if field.starts_with(case_writer::wizard_state::RAW_EDIT_FIELD_PREFIX)
+                && !self
+                    .committed_values
+                    .as_ref()
+                    .is_some_and(|c| c.iter().any(|(f, _)| *f == field))
+            {
+                self.pending_history.push(ChangeEntry::field_edit(
+                    field,
+                    old_value,
+                    case_writer::wizard_state::RAW_EDIT_REVERTED.to_string(),
+                ));
+            }
         }
     }
 
@@ -897,6 +914,22 @@ impl CaseSetupWizard {
                 "off"
             }
         ));
+
+        ui.separator();
+        use crate::screens::raw_file_editor::RawEditAction;
+        match self.raw_editor.ui(ui, &self.wizard, self.length_unit) {
+            RawEditAction::None => {}
+            RawEditAction::Save { path, text } => {
+                tracing::info!("case setup: saved a raw edit of {path}");
+                self.wizard.raw_overrides.insert(path, text);
+                self.commit_requested = true;
+            }
+            RawEditAction::Revert { path } => {
+                tracing::info!("case setup: reverted the raw edit of {path}");
+                self.wizard.raw_overrides.remove(&path);
+                self.commit_requested = true;
+            }
+        }
 
         let errors = self.wizard.all_errors(self.length_unit);
         let all_valid = errors.is_empty();
@@ -1595,6 +1628,89 @@ mod tests {
         let u = std::fs::read_to_string(dir.join("0/U")).unwrap();
         assert!(u.contains("type freestreamVelocity;"));
         assert!(u.contains("freestreamValue uniform (20 0 0);"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PHY-22: on the Review step the user previews each generated file, edits its raw text;
+    /// a syntax error blocks the save and shows its line; a valid edit is saved, recorded in the
+    /// change history, and written by Solve in place of the generated file.
+    #[test]
+    fn test_phy22_preview_raw_edit_syntax_error_blocks_save() {
+        let dir = meshed_case_dir("phy22");
+        let mut h = Harness::new(CaseSetupWizard::default(), dir.clone());
+        h.size = egui::vec2(1024.0, 3200.0);
+        h.geometry = geometry_patches(&["wing"]);
+        h.click_text("Select a solver family");
+        h.click_text("Steady incompressible RANS (simpleFoam)");
+        h.click_text("—");
+        h.click_text("Freestream");
+        h.click_text("Next");
+        h.type_into(inlet_velocity_field_id(), "20");
+        h.type_into(field_id(FieldId::TurbulenceIntensity), "5");
+        h.type_into(field_id(FieldId::TurbulenceLengthScale), "0.01");
+        h.click_text("Next");
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Review);
+        h.wizard.take_all_history();
+
+        h.click_text("Generated files (preview and edit)");
+        let output = h.click_text("system/fvSchemes");
+        assert!(text_list(&output).contains(&"Raw text of system/fvSchemes".to_string()));
+        let generated = h.wizard.raw_editor.text.clone();
+        assert!(generated.contains("ddtSchemes"), "{generated}");
+
+        // A missing ';' (as typed in the editor) blocks the save and names the line.
+        let line = generated
+            .lines()
+            .position(|l| l.contains("steadyState;"))
+            .expect("ddt line")
+            + 1;
+        h.wizard.raw_editor.text = generated.replacen("steadyState;", "steadyState", 1);
+        let output = h.click_text("Save edit");
+        let shown = text_list(&output);
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.starts_with(&format!("Not saved: Line {line}: "))),
+            "{shown:?}"
+        );
+        assert!(h.wizard.wizard.raw_overrides.is_empty());
+
+        // Fixed: saved, and Solve writes it.
+        let edited = generated.replacen("steadyState;", "steadyState; // by hand", 1);
+        h.wizard.raw_editor.text = edited.clone();
+        h.click_text("Save edit");
+        assert_eq!(
+            h.wizard.wizard.raw_overrides.get("system/fvSchemes"),
+            Some(&edited)
+        );
+        h.click_text("Solve");
+        assert!(h.wizard.solved, "{:?}", h.wizard.error_messages);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("system/fvSchemes")).unwrap(),
+            edited
+        );
+        let history = h.wizard.take_all_history();
+        assert!(
+            history
+                .iter()
+                .any(|e| e.field.as_deref() == Some("Raw edit (system/fvSchemes)")),
+            "{history:?}"
+        );
+
+        // Back on the Review step (what reopening the case setup does), Revert goes back to
+        // the generated text and is recorded too.
+        h.wizard.solved = false;
+        h.click_text("Revert to generated");
+        assert!(h.wizard.wizard.raw_overrides.is_empty());
+        h.settle();
+        let history = h.wizard.take_all_history();
+        assert!(
+            history
+                .iter()
+                .any(|e| e.new_value.as_deref() == Some("generated")),
+            "{history:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
