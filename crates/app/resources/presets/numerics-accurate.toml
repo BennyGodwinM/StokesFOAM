@@ -1,0 +1,8 @@
+name = "Accurate"
+kind = "numerics"
+description = "Second-order convection with unlimited gradients and full non-orthogonal correction: needs a good-quality mesh."
+
+[numerics]
+div_scheme = "Gauss linearUpwind grad(U)"
+grad_scheme = "Gauss linear"
+laplacian_scheme = "Gauss linear corrected"

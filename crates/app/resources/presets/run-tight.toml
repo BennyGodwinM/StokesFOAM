@@ -1,0 +1,8 @@
+name = "Tight convergence"
+kind = "run"
+description = "Stop once Cd changes less than 0.01% over 200 iterations: for grid studies and GCI."
+
+[run]
+quantity = "Cd"
+tolerance_percent = 0.01
+window = 200

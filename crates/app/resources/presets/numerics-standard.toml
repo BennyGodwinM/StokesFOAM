@@ -1,0 +1,8 @@
+name = "Standard"
+kind = "numerics"
+description = "Second-order linearUpwind convection with limited gradients: the usual choice for steady RANS."
+
+[numerics]
+div_scheme = "Gauss linearUpwind grad(U)"
+grad_scheme = "cellLimited Gauss linear 1"
+laplacian_scheme = "Gauss linear limited corrected 0.5"
