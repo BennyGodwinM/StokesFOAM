@@ -57,6 +57,40 @@ fn test_help_topics_menu_item_and_palette_open_the_screen_topic() {
     assert!(!app.help.open);
 }
 
+/// A UI zoom change shows the new percentage at once, and the status bar shows it while it
+/// is not 100%.
+#[test]
+fn test_zoom_change_shows_the_percentage_and_the_status_bar_keeps_it() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    settle_frames(&ctx, &mut app, 2);
+    let ctrl = egui::Modifiers::COMMAND;
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(!text_list(&output).iter().any(|t| t.starts_with("Zoom ")));
+
+    frame(&ctx, &mut app, vec![key(egui::Key::Equals, ctrl)]);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.workspace.ui_zoom, 1.1);
+    assert_eq!(
+        crate::workspace::zoom_indicator::shown_text(&ctx).as_deref(),
+        Some("Zoom 110%")
+    );
+    let shown = text_list(&output)
+        .into_iter()
+        .filter(|t| t == "Zoom 110%")
+        .count();
+    assert_eq!(shown, 2, "the indicator and the status bar");
+
+    frame(&ctx, &mut app, vec![key(egui::Key::Num0, ctrl)]);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.workspace.ui_zoom, 1.0);
+    let shown = text_list(&output)
+        .into_iter()
+        .filter(|t| t == "Zoom 100%")
+        .count();
+    assert_eq!(shown, 1, "the indicator only: the status bar hides 100%");
+}
+
 /// S-05 hands the case's fields and its volume mesh to the viewer: the viewer's field list,
 /// colour map and range are the ones the legend under the view reports; the image export
 /// popover offers 1x/2x/4x and a transparent background.

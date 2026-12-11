@@ -3474,6 +3474,7 @@ impl StokesFoamApp {
             crate::widgets::kit::toast(ctx, status, text);
         }
         crate::widgets::kit::show_toasts(ctx);
+        workspace::zoom_indicator::show(ctx);
 
         // Last, so everything this frame changed (a project opened or recovered, the window
         // moved) is what gets saved.
@@ -3909,6 +3910,7 @@ impl StokesFoamApp {
                 openfoam_ready: self.openfoam.usable().is_ok(),
                 run_active: self.run_monitoring.is_running(),
                 history_held: self.history_hold,
+                ui_zoom: self.workspace.ui_zoom,
             },
         );
     }
@@ -5575,6 +5577,7 @@ impl StokesFoamApp {
                 }
                 workspace::Action::Zoom(command) => {
                     self.workspace.ui_zoom = command.apply(self.workspace.ui_zoom);
+                    workspace::zoom_indicator::announce(ctx, self.workspace.ui_zoom);
                     ctx.request_repaint();
                 }
                 workspace::Action::ToggleFullscreen => self.sync_fullscreen(ctx, true),
