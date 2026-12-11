@@ -2,9 +2,9 @@
 //! under 30 s and under 4 GB).
 //!
 //! ```text
-//! cargo run --release -p post-processing --example perf_bench -- gen <case> <n> ascii|binary
-//! cargo run --release -p post-processing --example perf_bench -- mesh <case>
-//! cargo run --release -p post-processing --example perf_bench -- case <case>
+//! cargo run --release -p post-processing --example open_case_bench -- gen <case> <n> ascii|binary
+//! cargo run --release -p post-processing --example open_case_bench -- mesh <case>
+//! cargo run --release -p post-processing --example open_case_bench -- case <case>
 //! ```
 //!
 //! `gen` writes an `n x n x n` hex block (`n³` cells) as an OpenFOAM case: `constant/polyMesh`
@@ -37,7 +37,8 @@ fn report(label: &str, start: Instant) {
     );
 }
 
-const HEADER_END: &str = "}\n// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //\n\n";
+const HEADER_END: &str =
+    "}\n// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //\n\n";
 
 fn header(out: &mut impl Write, binary: bool, class: &str, object: &str) {
     let format = if binary { "binary" } else { "ascii" };
@@ -49,7 +50,7 @@ fn header(out: &mut impl Write, binary: bool, class: &str, object: &str) {
     write!(
         out,
         "/*--------------------------------*- C++ -*----------------------------------*\\\n\
-         | perf_bench generated case                                                  |\n\
+         | open_case_bench generated case                                             |\n\
          \\*---------------------------------------------------------------------------*/\n\
          FoamFile\n{{\n    version     2.0;\n    format      {format};\n{arch}    \
          class       {class};\n    object      {object};\n{HEADER_END}"
@@ -349,8 +350,10 @@ fn generate(case: &Path, n: usize, binary: bool) {
                 writeln!(out, "{}", values[0]).unwrap();
             }
         }
-        out.write_all(b")\n;\n\nboundaryField\n{\n    \".*\"\n    {\n        type zeroGradient;\n    }\n}\n")
-            .unwrap();
+        out.write_all(
+            b")\n;\n\nboundaryField\n{\n    \".*\"\n    {\n        type zeroGradient;\n    }\n}\n",
+        )
+        .unwrap();
     }
     println!(
         "generated {cells} cells, {} points, {} faces ({internal} internal), {}",
@@ -370,7 +373,7 @@ fn checksum(values: &[[f64; 3]]) -> f64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: perf_bench gen <case> <n> ascii|binary | mesh <case> | case <case>";
+    let usage = "usage: open_case_bench gen <case> <n> ascii|binary | mesh <case> | case <case>";
     let case = Path::new(args.get(1).expect(usage));
     match args.first().map(String::as_str) {
         Some("gen") => {

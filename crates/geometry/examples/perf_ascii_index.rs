@@ -43,10 +43,8 @@ fn main() {
         sphere.triangles.len(),
         std::env::var("STOKESFOAM_THREADS").unwrap_or_else(|_| "default".into())
     );
-    let path = std::env::temp_dir().join(format!(
-        "stokesfoam-perf-ascii-{}.stl",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("stokesfoam-perf-ascii-{}.stl", std::process::id()));
     geometry::stl::write(&sphere, &path).expect("write ASCII STL");
     let size_mb = std::fs::metadata(&path).map_or(0.0, |m| m.len() as f64 / 1e6);
     println!("ASCII STL: {size_mb:.0} MB");
