@@ -224,7 +224,13 @@ pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathErro
         .to_string();
     let mut s = raw.as_str();
     if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        // Compare bytes, not a `str` slice: byte 4 can fall inside a non-ASCII first folder
+        // name (`\\?\D:\Études`), and slicing there would panic.
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"))
+        {
             return Err(WslPathError::NetworkPath(name));
         }
         s = rest;
@@ -861,6 +867,21 @@ mod tests {
             "/mnt/e/proj/case"
         );
         assert_eq!(windows_to_wsl_path(Path::new(r"C:\")).unwrap(), "/mnt/c");
+    }
+
+    /// A verbatim path whose first folder starts with a multi-byte character must translate,
+    /// not panic on a `str` slice that splits that character.
+    #[test]
+    fn test_windows_to_wsl_path_handles_non_ascii_after_verbatim_prefix() {
+        use std::path::Path;
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"\\?\D:\Études\case")).unwrap(),
+            "/mnt/d/Études/case"
+        );
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"\\?\C:\é")).unwrap(),
+            "/mnt/c/é"
+        );
     }
 
     /// TOR-02-yyvFKQN: paths WSL2 cannot reach by drive letter, or that carry shell
