@@ -907,15 +907,24 @@ impl ResolutionPanel {
 
     fn show_error(&self, ui: &mut egui::Ui, field: ResolutionField) {
         if let Some(message) = self.error_for(field) {
-            ui.colored_label(ui.visuals().error_fg_color, message);
+            crate::widgets::kit::field_error(ui, message, ui.available_width().min(640.0));
         }
+    }
+
+    /// A group heading inside the panel: semibold, with its help.
+    fn subhead(ui: &mut egui::Ui, title: &str, topic: &'static str) {
+        ui.add_space(crate::theme::space::M);
+        ui.horizontal(|ui| {
+            ui.label(crate::theme::font::semibold(ui.ctx(), title));
+            crate::help::info(ui, topic);
+        });
     }
 
     /// Draws the panel (`unit` is the project's length unit symbol, e.g. "mm").
     pub fn ui(&mut self, ui: &mut egui::Ui, unit: &str) -> ResolutionAction {
         let mut action = ResolutionAction::default();
+        use crate::widgets::kit;
         let focus = self.focus.take();
-        ui.label(egui::RichText::new("Mesh resolution").strong());
 
         // TOR-02-92ZLqEt / TOR-02-uCWaKpo: base cell size and the achieved size per axis.
         ui.horizontal(|ui| {
@@ -929,6 +938,7 @@ impl ResolutionPanel {
             ) {
                 self.base_derived = false;
             }
+            kit::unit_label(ui, unit);
             crate::help::field_help(ui, crate::hid!("mesh.base_cell_size"));
             if self.base_derived {
                 ui.weak(DERIVED_LABEL);
@@ -936,15 +946,19 @@ impl ResolutionPanel {
         });
         self.show_error(ui, ResolutionField::Base);
         if let Some([x, y, z]) = self.achieved_cell_size() {
-            ui.label(format!(
-                "Achieved background cell size: {x:.1} {unit} along X, {y:.1} {unit} along Y, \
-                 {z:.1} {unit} along Z"
-            ));
+            ui.label(
+                egui::RichText::new(format!(
+                    "Achieved background cell size: {x:.1} {unit} along X, {y:.1} {unit} along \
+                     Y, {z:.1} {unit} along Z"
+                ))
+                .color(crate::theme::color32(
+                    crate::theme::tokens_for(ui.visuals()).mid,
+                )),
+            );
         }
 
         // TOR-02-lPT1Yub: per-surface levels.
-        ui.add_space(4.0);
-        crate::help::label_with_info(ui, "Surface refinement", crate::hid!("mesh.surface_levels"));
+        Self::subhead(ui, "Surface refinement", crate::hid!("mesh.surface_levels"));
         if self.rows.is_empty() {
             ui.weak("Import a geometry on the Geometry Workspace (S-01) to set surface levels.");
         }
@@ -981,19 +995,40 @@ impl ResolutionPanel {
         }
         // The near-surface refinement StokesFOAM adds so these levels are reached
         // (`case_writer::near_surface_refinement`): shown, never applied unseen.
+        // A small table (level, distance) under its explanation, not one long sentence.
         let shell = self.near_surface_refinement();
         if !shell.is_empty() {
-            crate::help::label_with_info(
-                ui,
-                format!("{NEAR_SURFACE_LABEL}: {}", shell_text(&shell, unit)),
-                crate::hid!("mesh.near_surface"),
-            );
+            ui.add_space(crate::theme::space::XS);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(NEAR_SURFACE_LABEL).color(crate::theme::color32(
+                        crate::theme::tokens_for(ui.visuals()).mid,
+                    )),
+                );
+                crate::help::info(ui, crate::hid!("mesh.near_surface"));
+            });
+            egui::Grid::new("near_surface_table")
+                .num_columns(2)
+                .min_row_height(18.0)
+                .spacing([crate::theme::space::L, crate::theme::space::XXS])
+                .show(ui, |ui| {
+                    for (distance, level) in &shell {
+                        ui.label(egui::RichText::new(format!("level {level}")).monospace());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "within {} {unit}",
+                                format_length(*distance)
+                            ))
+                            .monospace(),
+                        );
+                        ui.end_row();
+                    }
+                });
         }
 
         // Epic hjPfSiw: distance refinement shells (TOR-02-ejYjM26, TOR-02-YpaSDLh), per
         // surface, off by default, merged with the automatic block above.
-        ui.add_space(4.0);
-        crate::help::label_with_info(ui, "Refinement shells", crate::hid!("mesh.shells"));
+        Self::subhead(ui, "Refinement shells", crate::hid!("mesh.shells"));
         if ui
             .checkbox(&mut self.shells_on, "Use refinement shells")
             .changed()
@@ -1057,8 +1092,7 @@ impl ResolutionPanel {
         }
 
         // TOR-02-MJCfHfs / TOR-02-5mrbAla: refinement zones.
-        ui.add_space(4.0);
-        crate::help::label_with_info(ui, "Refinement zones", crate::hid!("mesh.refinement_zone"));
+        Self::subhead(ui, "Refinement zones", crate::hid!("mesh.refinement_zone"));
         if self.boxes.is_empty() && self.zones.is_empty() {
             ui.weak(ZONES_EMPTY_TEXT);
         }
@@ -1183,6 +1217,7 @@ impl ResolutionPanel {
             self.zones.remove(i);
             self.error = None;
         }
+        ui.add_space(crate::theme::space::XS);
         ui.menu_button("Add Zone", |ui| {
             for kind in ZoneKind::ALL {
                 if ui.button(kind.label()).clicked() {

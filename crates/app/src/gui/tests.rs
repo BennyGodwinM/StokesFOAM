@@ -584,14 +584,16 @@ fn frames_until_visible(
     app: &mut StokesFoamApp,
     wanted: &[&str],
 ) -> egui::FullOutput {
+    let mut last = Vec::new();
     for _ in 0..20 {
         let output = frame(ctx, app, vec![]);
         let painted = text_list(&output);
         if wanted.iter().all(|w| painted.iter().any(|p| p == w)) {
             return output;
         }
+        last = painted;
     }
-    panic!("{wanted:?} never became visible");
+    panic!("{wanted:?} never became visible; painted: {last:?}");
 }
 
 /// A deterministic PRNG (xorshift64*) for "random" edits that replay identically.
@@ -4493,8 +4495,9 @@ fn test_tor_02_u3uohxx_layer_coverage_rows_equal_the_snappy_log() {
             .map(|t| t.iter().map(|s| s.to_string()).collect())
             .expect("the patch's summary row")
     };
-    assert!(painted(&output, "Average layers"));
-    assert!(painted(&output, "Layer thickness (% of requested)"));
+    // The table's header is set in uppercase mono.
+    assert!(painted(&output, "AVERAGE LAYERS"));
+    assert!(painted(&output, "LAYER THICKNESS (% OF REQUESTED)"));
     for patch in ["wing", "fuselage"] {
         let log = log_row(patch);
         let row = texts_right_of(&output, patch);

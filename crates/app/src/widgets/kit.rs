@@ -390,15 +390,35 @@ pub fn section<R>(
     header_slot: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+    section_impl(ui, id_source, title, default_open, true, header_slot, body)
+}
+
+/// [`section`], with or without its hairline rule above (a [`tagged_section`] draws the rule
+/// above its label tag instead).
+fn section_impl<R>(
+    ui: &mut Ui,
+    id_source: impl std::hash::Hash,
+    title: &str,
+    default_open: bool,
+    rule: bool,
+    header_slot: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let tk = tokens(ui);
     let id = ui.make_persistent_id(id_source);
     let mut open = ui
         .ctx()
         .data_mut(|d| *d.get_persisted_mut_or(id, default_open));
-    ui.separator();
+    if rule {
+        ui.separator();
+    }
     let header = ui.horizontal(|ui| {
         let row = ui.allocate_response(
-            Vec2::new(ui.available_width() - 120.0, ui.spacing().interact_size.y),
+            // The header slot keeps 120 pt at the right; a narrow panel keeps 30 % for it.
+            Vec2::new(
+                (ui.available_width() - 120.0_f32.min(ui.available_width() * 0.3)).max(0.0),
+                ui.spacing().interact_size.y,
+            ),
             Sense::click(),
         );
         row.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
@@ -1343,6 +1363,314 @@ pub fn stat(ui: &mut Ui, label: &str, value: &str, emphasis: bool) -> Response {
     .inner
 }
 
+// ---- metrics, tagged sections, data tables, field grids -----------------------------------------
+
+/// One figure of a summary strip: a small uppercase mono label tag above the value. The value
+/// is mono; `key` paints it in amber (the one key number of a screen) and a step larger.
+/// `tooltip` says what the number is and where it comes from.
+pub fn metric(ui: &mut Ui, label: &str, value: &str, key: bool, tooltip: &str) -> Response {
+    let tk = tokens(ui);
+    let r = ui
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = space::XXS;
+            ui.label(font::label_tag(label, color32(tk.mid)));
+            let size = if key {
+                type_scale::SECTION
+            } else {
+                type_scale::SUBHEAD + 1.0
+            };
+            let color = if key { tk.amber } else { tk.ink };
+            ui.label(
+                egui::RichText::new(value)
+                    .font(FontId::new(size, egui::FontFamily::Monospace))
+                    .color(color32(color)),
+            );
+        })
+        .response;
+    if tooltip.is_empty() {
+        r
+    } else {
+        r.on_hover_text(tooltip)
+    }
+}
+
+/// A summary strip: a quiet framed row (surface fill, hairline, 12 px radius) that holds
+/// [`metric`]s and chips, separated by hairline rules ([`strip_rule`]). Wraps at narrow widths.
+pub fn summary_strip<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let tk = tokens(ui);
+    egui::Frame::none()
+        .fill(color32(tk.fill))
+        .stroke(Stroke::new(stroke::HAIRLINE, color32(tk.hairline)))
+        .rounding(Rounding::same(radius::LG))
+        .inner_margin(egui::Margin::symmetric(space::L, space::M))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = space::L;
+                add_contents(ui)
+            })
+            .inner
+        })
+        .inner
+}
+
+/// A vertical hairline between figures of a [`summary_strip`].
+pub fn strip_rule(ui: &mut Ui) {
+    let tk = tokens(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 34.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.y_range(),
+        Stroke::new(stroke::HAIRLINE, color32(tk.hairline)),
+    );
+}
+
+/// [`section`] with a small uppercase mono label tag (accent) above its title, as the brand's
+/// section headings have. Same behaviour: a hairline above, a chevron that turns, the body
+/// opening and closing over `BASE` (instant under reduced motion). The header slot sits at the
+/// right of the title row (an info button, a count chip).
+pub fn tagged_section<R>(
+    ui: &mut Ui,
+    id_source: impl std::hash::Hash,
+    tag: &str,
+    title: &str,
+    default_open: bool,
+    header_slot: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let tk = tokens(ui);
+    ui.add_space(space::S);
+    ui.separator();
+    ui.add_space(space::XS);
+    ui.label(font::label_tag(tag, color32(tk.accent)));
+    ui.add_space(-space::XS);
+    section_impl(
+        ui,
+        id_source,
+        title,
+        default_open,
+        false,
+        header_slot,
+        |ui| {
+            ui.add_space(space::XS);
+            let r = body(ui);
+            ui.add_space(space::S);
+            r
+        },
+    )
+}
+
+/// What [`data_table`] reports: the row clicked this frame (with the click's modifiers).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TableClick {
+    pub row: Option<usize>,
+    pub modifiers: egui::Modifiers,
+}
+
+/// A data table whose cells are laid out by the caller (labels, chips, info buttons): the
+/// mono uppercase header (units in it), hairline row rules, a hover wash, the selected rows on
+/// an accent tint that fades in, and a 2 px accent bar that glides to the first selected row.
+/// A column of `width <= 0` takes the rest of the width; numeric columns lay out right to left
+/// (mono numbers line up). Rows are focusable (Tab, Enter or Space picks one) and show the
+/// focus ring. `on_row` gets each drawn row's response (for a context menu). Virtualised: only
+/// the rows in view are drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn data_table(
+    ui: &mut Ui,
+    id_source: impl std::hash::Hash,
+    columns: &[Column],
+    rows: usize,
+    max_height: f32,
+    selected: impl Fn(usize) -> bool,
+    mut cell: impl FnMut(&mut Ui, usize, usize),
+    mut on_row: impl FnMut(usize, &Response),
+) -> TableClick {
+    let tk = tokens(ui);
+    let id = ui.make_persistent_id(id_source);
+    let row_h = 28.0;
+    let total = ui.available_width();
+    let fixed: f32 = columns.iter().map(|c| c.width.max(0.0)).sum();
+    let widths: Vec<f32> = columns
+        .iter()
+        .map(|c| {
+            if c.width > 0.0 {
+                c.width
+            } else {
+                (total - fixed).max(48.0)
+            }
+        })
+        .collect();
+    let mut click = TableClick::default();
+    // Header.
+    let (head, _) = ui.allocate_exact_size(Vec2::new(total, 24.0), Sense::hover());
+    let mut x = head.min.x;
+    for (col, w) in columns.iter().zip(&widths) {
+        let galley = ui.painter().layout_no_wrap(
+            col.header.to_uppercase(),
+            FontId::new(type_scale::LABEL, egui::FontFamily::Monospace),
+            color32(tk.mid),
+        );
+        let tx = if col.numeric {
+            x + w - galley.size().x - space::S
+        } else {
+            x + space::S
+        };
+        ui.painter().galley(
+            Pos2::new(tx, head.center().y - galley.size().y / 2.0),
+            galley,
+            color32(tk.mid),
+        );
+        x += w;
+    }
+    ui.painter().hline(
+        head.x_range(),
+        head.max.y,
+        Stroke::new(stroke::HAIRLINE, color32(tk.line).gamma_multiply(0.5)),
+    );
+    let mut first_selected: Option<f32> = None;
+    let mut list_top = None;
+    egui::ScrollArea::vertical()
+        .id_source(id.with("scroll"))
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_h, rows, |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let start = range.start;
+            for row in range {
+                let (rect, r) = ui.allocate_exact_size(Vec2::new(total, row_h), Sense::click());
+                if row == start {
+                    list_top = Some(rect.min.y - row_h * start as f32);
+                }
+                let is_sel = selected(row);
+                r.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::SelectableLabel, true, is_sel, "Row")
+                });
+                let hover = motion::bool_t(
+                    ui.ctx(),
+                    id.with(("hover", row)),
+                    r.hovered(),
+                    duration::FAST,
+                    Easing::EaseOut,
+                );
+                let sel = motion::bool_t(
+                    ui.ctx(),
+                    id.with(("sel", row)),
+                    is_sel,
+                    duration::FAST,
+                    Easing::EaseOut,
+                );
+                if is_sel && first_selected.is_none() {
+                    first_selected = Some(row as f32);
+                }
+                {
+                    let p = ui.painter();
+                    p.rect_filled(rect, Rounding::ZERO, rgb_with_alpha(tk.hover, hover));
+                    if sel > 0.0 {
+                        p.rect_filled(
+                            rect,
+                            Rounding::ZERO,
+                            color32(tk.accent_fill).gamma_multiply(0.16 * sel),
+                        );
+                    }
+                    p.hline(
+                        rect.x_range(),
+                        rect.max.y - 0.5,
+                        Stroke::new(stroke::HAIRLINE, color32(tk.hairline)),
+                    );
+                }
+                let mut x = rect.min.x;
+                for (c, (col, w)) in columns.iter().zip(&widths).enumerate() {
+                    let cell_rect =
+                        Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(*w, row_h))
+                            .shrink2(Vec2::new(space::S, 0.0));
+                    let layout = if col.numeric {
+                        egui::Layout::right_to_left(egui::Align::Center)
+                    } else {
+                        egui::Layout::left_to_right(egui::Align::Center)
+                    };
+                    let mut child = ui.child_ui(cell_rect, layout, None);
+                    child.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
+                    child.spacing_mut().item_spacing.x = space::XS;
+                    cell(&mut child, row, c);
+                    x += w;
+                }
+                let focus = motion::focus_ring(ui.ctx(), id.with(("f", row)), r.has_focus());
+                paint_focus_ring(ui, rect.shrink(2.0), radius::SM, focus);
+                if r.clicked() {
+                    click = TableClick {
+                        row: Some(row),
+                        modifiers: ui.input(|i| i.modifiers),
+                    };
+                }
+                on_row(row, &r);
+            }
+        });
+    // The selection bar glides to the first selected row on screen.
+    if let (Some(row), Some(top)) = (first_selected, list_top) {
+        let y = motion::glide(
+            ui.ctx(),
+            id.with("bar"),
+            top + row * row_h,
+            duration::BASE,
+            Easing::EaseOut,
+        );
+        let clip = ui.clip_rect().intersect(Rect::from_min_max(
+            Pos2::new(head.min.x, head.max.y),
+            Pos2::new(head.max.x, ui.min_rect().max.y),
+        ));
+        ui.painter().with_clip_rect(clip).rect_filled(
+            Rect::from_min_size(Pos2::new(head.min.x, y + 3.0), Vec2::new(2.0, row_h - 6.0)),
+            Rounding::same(1.0),
+            color32(tk.accent),
+        );
+    }
+    click
+}
+
+/// A unit beside a field: mono, muted ("mm", "chords", "m/s").
+pub fn unit_label(ui: &mut Ui, unit: &str) -> Response {
+    let tk = tokens(ui);
+    ui.label(
+        egui::RichText::new(unit)
+            .font(FontId::new(
+                type_scale::CAPTION,
+                egui::FontFamily::Monospace,
+            ))
+            .color(color32(tk.mid)),
+    )
+}
+
+/// A validation message beside a field: the error icon and the text (problem and fix) in the
+/// error colour, wrapped to `max_width`. Never colour alone: the icon and the words carry it.
+pub fn field_error(ui: &mut Ui, message: &str, max_width: f32) -> Response {
+    field_message(ui, Status::Error, message, max_width)
+}
+
+/// [`field_error`] for any status (a warning beside a field that is valid but suspect).
+pub fn field_message(ui: &mut Ui, status: Status, message: &str, max_width: f32) -> Response {
+    let tk = tokens(ui);
+    let fg = color32(match status {
+        Status::Error => tk.error,
+        Status::Warn => tk.warn,
+        other => tk.status_color(other),
+    });
+    let icon = match status {
+        Status::Ok => Icon::Check,
+        Status::Warn => Icon::Warning,
+        Status::Error => Icon::Error,
+        Status::Info => Icon::Info,
+    };
+    ui.horizontal_top(|ui| {
+        // The width is set before anything is placed (setting it later moves the cursor back
+        // to the row's start, over the icon).
+        ui.set_max_width(max_width);
+        ui.spacing_mut().item_spacing.x = space::XS;
+        icons::icon(ui, icon, theme::icon_size::SM, fg);
+        ui.add(egui::Label::new(egui::RichText::new(message).color(fg)).wrap())
+    })
+    .inner
+}
+
 /// A horizontal colour bar for a field colour map: the gradient sampled from
 /// `theme::colormap`, with the low and high values in mono at its ends. `label` is its
 /// accessible name (the full legend sentence).
@@ -1395,6 +1723,12 @@ pub fn color_bar(ui: &mut Ui, width: f32, low: &str, high: &str, label: &str) ->
         p.galley_with_override_text_color(Pos2::new(rect.max.x - hw, y), hi, color32(tk.ink));
     }
     response
+}
+
+/// Muted secondary text (a note under a group): body size, `mid`, wrapping.
+pub fn note(ui: &mut Ui, text: &str) -> Response {
+    let tk = tokens(ui);
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color32(tk.mid))).wrap())
 }
 
 #[cfg(test)]

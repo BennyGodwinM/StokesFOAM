@@ -1050,10 +1050,203 @@ impl MeshWorkspace {
 }
 
 impl MeshWorkspace {
-    /// TOR-02-yyvFKQN: the Empty state's text and its one action.
-    pub fn render_empty_state(ui: &mut egui::Ui) -> egui::Response {
-        ui.label("No mesh generated yet.");
-        ui.button("Mesh")
+    /// TOR-02-yyvFKQN: the Empty state's text and its one action, in the summary strip at the
+    /// top of the screen with the settings the run will use (base cell size in amber).
+    pub fn render_empty_state(&self, ui: &mut egui::Ui) -> egui::Response {
+        use crate::widgets::kit;
+        let tk = crate::theme::tokens_for(ui.visuals());
+        let unit = self.unit_label();
+        let base = self.resolution.base.trim();
+        let base = if base.is_empty() {
+            "—".to_string()
+        } else {
+            format!("{base} {unit}")
+        };
+        let surfaces = self.resolution.rows.len();
+        let layers = self.mesh_settings.layers.n_surface_layers;
+        kit::summary_strip(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XXS;
+                ui.label(crate::theme::font::label_tag(
+                    "Step 2 · Mesh",
+                    crate::theme::color32(tk.accent),
+                ));
+                ui.label(crate::theme::font::semibold(
+                    ui.ctx(),
+                    "No mesh generated yet.",
+                ));
+                ui.label(
+                    egui::RichText::new("Check the settings below, then mesh.")
+                        .size(crate::theme::type_scale::CAPTION)
+                        .color(crate::theme::color32(tk.mid)),
+                );
+            });
+            kit::strip_rule(ui);
+            kit::metric(
+                ui,
+                "Base cell",
+                &base,
+                true,
+                "The background cell size blockMesh starts from (Mesh resolution below)",
+            );
+            kit::metric(
+                ui,
+                "Surfaces",
+                &surfaces.to_string(),
+                false,
+                "Surfaces refined by snappyHexMesh (one row each under Surface refinement)",
+            );
+            kit::metric(
+                ui,
+                "Layers",
+                &layers.to_string(),
+                false,
+                "Boundary layers added on every wall patch",
+            );
+            kit::strip_rule(ui);
+            Self::strip_action(ui, "Mesh")
+        })
+    }
+
+    /// The strip's primary action, centred on the figures beside it.
+    fn strip_action(ui: &mut egui::Ui, text: &str) -> egui::Response {
+        ui.vertical(|ui| {
+            ui.add_space(crate::theme::space::S);
+            crate::widgets::kit::button(
+                ui,
+                crate::widgets::kit::ButtonKind::Primary,
+                Some(crate::icons::Icon::Play),
+                text,
+                true,
+            )
+        })
+        .inner
+    }
+
+    /// The project's length unit symbol, or "project unit" before a project sets one.
+    fn unit_label(&self) -> &'static str {
+        self.length_unit
+            .map(|u| u.label())
+            .unwrap_or("project unit")
+    }
+
+    /// The cell count checkMesh reported for the last run (its last "cells:" line), if any.
+    pub fn cell_count(&self) -> Option<u64> {
+        self.last_outcome.as_ref().and_then(|o| {
+            o.log_text.lines().rev().find_map(|line| {
+                let rest = line.trim().strip_prefix("cells:")?;
+                rest.split_whitespace().next()?.parse().ok()
+            })
+        })
+    }
+
+    /// The Populated state's summary strip: the cell count (the screen's one amber number), the
+    /// check results as chips, the Case Setup gate, and "Re-mesh". Returns whether Re-mesh was
+    /// clicked.
+    fn render_populated_summary(&mut self, ui: &mut egui::Ui) -> bool {
+        use crate::theme::Status;
+        use crate::widgets::kit;
+        let checks = self.checks();
+        let total = checks.len();
+        let failed = checks
+            .iter()
+            .filter(|c| !c.passed && c.advisory.is_none())
+            .count();
+        let flagged = checks.iter().filter(|c| c.advisory == Some(true)).count();
+        let passed = total - failed - flagged;
+        let cells = self.cell_count();
+        let unlocked = self.case_setup_unlocked();
+        let tk = crate::theme::tokens_for(ui.visuals());
+        let remesh = kit::summary_strip(ui, |ui| {
+            match cells {
+                Some(n) => kit::metric(
+                    ui,
+                    "Cells",
+                    &group_thousands(n),
+                    true,
+                    "Cells in the mesh, as checkMesh counted them",
+                ),
+                None => kit::metric(
+                    ui,
+                    "Checks",
+                    &format!("{passed}/{total}"),
+                    true,
+                    "Mesh checks that passed",
+                ),
+            };
+            kit::strip_rule(ui);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XS;
+                ui.label(crate::theme::font::label_tag(
+                    "Quality",
+                    crate::theme::color32(tk.mid),
+                ));
+                ui.horizontal(|ui| {
+                    kit::status_chip(ui, Status::Ok, &format!("{passed} passed"));
+                    if failed > 0 {
+                        kit::status_chip(ui, Status::Error, &format!("{failed} failed"));
+                    }
+                    if flagged > 0 {
+                        kit::status_chip(ui, Status::Warn, &format!("{flagged} advisory"));
+                    }
+                });
+            });
+            kit::strip_rule(ui);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XS;
+                ui.label(crate::theme::font::label_tag(
+                    "Gate",
+                    crate::theme::color32(tk.mid),
+                ));
+                if unlocked {
+                    kit::status_chip(ui, Status::Ok, "Case Setup open");
+                } else {
+                    kit::status_chip(ui, Status::Warn, "Case Setup locked");
+                }
+            });
+            kit::strip_rule(ui);
+            Self::strip_action(ui, REMESH_LABEL)
+        });
+        self.take_restored_focus(ui, &remesh);
+        remesh.clicked()
+    }
+
+    /// The settings every state but Loading shows (a re-run uses them): the parallel run, the
+    /// mesh resolution and the boundary layers, each a collapsible section.
+    fn render_settings(&mut self, ui: &mut egui::Ui) -> ResolutionAction {
+        use crate::widgets::kit;
+        kit::tagged_section(
+            ui,
+            "mesh_run_section",
+            "Run",
+            "Parallel run",
+            true,
+            |_| {},
+            |ui| self.render_core_count_field(ui),
+        );
+        let action = kit::tagged_section(
+            ui,
+            "mesh_resolution_section",
+            "Resolution",
+            "Mesh resolution",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.base_cell_size"));
+            },
+            |ui| self.render_resolution(ui),
+        );
+        kit::tagged_section(
+            ui,
+            "mesh_layers_section",
+            "Layers",
+            "Boundary layers (every wall patch)",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.layers"));
+            },
+            |ui| self.render_layer_settings(ui),
+        );
+        action.unwrap_or_default()
     }
 
     /// TOR-02-beIdTso: the project's parallel core count, used by both meshing and solving.
@@ -1071,14 +1264,8 @@ impl MeshWorkspace {
     /// Issue #55: the "Mesh resolution" panel (base cell size, surface levels, zones), in the
     /// project's length unit.
     pub fn render_resolution(&mut self, ui: &mut egui::Ui) -> ResolutionAction {
-        let unit = self
-            .length_unit
-            .map(|u| u.label())
-            .unwrap_or("project unit");
-        ui.separator();
-        let action = self.resolution.ui(ui, unit);
-        ui.separator();
-        action
+        let unit = self.unit_label();
+        self.resolution.ui(ui, unit)
     }
 
     /// The settings a project save records: the resolution fields as they stand (if they
@@ -1097,134 +1284,191 @@ impl MeshWorkspace {
 
     /// TOR-02-u3UOhXx: the boundary-layer settings written for every wall patch — visible,
     /// labelled, range-limited fields (no hidden default), with the declared defaults noted.
+    /// Each row: the label with its help, the field, and what the value is relative to.
     pub fn render_layer_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
         let layers = &mut self.mesh_settings.layers;
         let defaults = meshing::case_writer::LayerSettings::default();
-        crate::help::label_with_info(
+        egui::Grid::new("layer_settings_grid")
+            .num_columns(3)
+            .spacing([crate::theme::space::M, crate::theme::space::XS])
+            .show(ui, |ui| {
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Layers per wall patch",
+                    crate::hid!("mesh.layers"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut layers.n_surface_layers)
+                        .range(1..=meshing::case_writer::MAX_SURFACE_LAYERS),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(
+                    ui,
+                    &format!("layers (1–{})", meshing::case_writer::MAX_SURFACE_LAYERS),
+                );
+                ui.end_row();
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Expansion ratio",
+                    crate::hid!("mesh.expansion_ratio"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut layers.expansion_ratio)
+                        .range(1.0..=meshing::case_writer::MAX_EXPANSION_RATIO)
+                        .speed(0.01),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(ui, "× per layer");
+                ui.end_row();
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Final layer thickness (relative to cell)",
+                    crate::hid!("mesh.final_layer_thickness"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut layers.final_layer_thickness)
+                        .range(0.01..=1.0)
+                        .speed(0.01),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(ui, "× local cell");
+                ui.end_row();
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Minimum thickness (relative to cell)",
+                    crate::hid!("mesh.min_thickness"),
+                );
+                let max_min = layers.final_layer_thickness;
+                ui.add(
+                    egui::DragValue::new(&mut layers.min_thickness)
+                        .range(0.001..=max_min)
+                        .speed(0.005),
+                )
+                .labelled_by(label.id);
+                kit::unit_label(ui, "× local cell");
+                ui.end_row();
+            });
+        ui.add_space(crate::theme::space::XS);
+        kit::note(
             ui,
-            "Boundary layers (every wall patch)",
-            crate::hid!("mesh.layers"),
+            &format!(
+                "Default: {} layers, expansion {}, final layer {}, minimum {} (OpenFOAM \
+                 motorBike tutorial values).",
+                defaults.n_surface_layers,
+                defaults.expansion_ratio,
+                defaults.final_layer_thickness,
+                defaults.min_thickness
+            ),
         );
-        egui::Grid::new("layer_settings_grid").show(ui, |ui| {
-            let label = crate::help::label_with_info(
-                ui,
-                "Layers per wall patch",
-                crate::hid!("mesh.layers"),
-            );
-            ui.add(
-                egui::DragValue::new(&mut layers.n_surface_layers)
-                    .range(1..=meshing::case_writer::MAX_SURFACE_LAYERS),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-            let label = crate::help::label_with_info(
-                ui,
-                "Expansion ratio",
-                crate::hid!("mesh.expansion_ratio"),
-            );
-            ui.add(
-                egui::DragValue::new(&mut layers.expansion_ratio)
-                    .range(1.0..=meshing::case_writer::MAX_EXPANSION_RATIO)
-                    .speed(0.01),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-            let label = crate::help::label_with_info(
-                ui,
-                "Final layer thickness (relative to cell)",
-                crate::hid!("mesh.final_layer_thickness"),
-            );
-            ui.add(
-                egui::DragValue::new(&mut layers.final_layer_thickness)
-                    .range(0.01..=1.0)
-                    .speed(0.01),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-            let label = crate::help::label_with_info(
-                ui,
-                "Minimum thickness (relative to cell)",
-                crate::hid!("mesh.min_thickness"),
-            );
-            let max_min = layers.final_layer_thickness;
-            ui.add(
-                egui::DragValue::new(&mut layers.min_thickness)
-                    .range(0.001..=max_min)
-                    .speed(0.005),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
-        });
-        ui.weak(format!(
-            "Default: {} layers, expansion {}, final layer {}, minimum {} (OpenFOAM motorBike \
-             tutorial values).",
-            defaults.n_surface_layers,
-            defaults.expansion_ratio,
-            defaults.final_layer_thickness,
-            defaults.min_thickness
-        ));
     }
 
     /// TOR-02-Ioz8qju: the y-plus first-layer-thickness calculator panel, with the Cf formula it
     /// uses stated alongside the result. UX Baseline "Forms": every field is labelled, and an
     /// invalid field's error is shown next to it and takes focus.
     pub fn render_yplus_calculator(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        crate::help::label_with_info(ui, "y-plus calculator", crate::hid!("mesh.yplus_target"));
+        crate::widgets::kit::tagged_section(
+            ui,
+            "mesh_yplus_section",
+            "Tools",
+            "y-plus calculator",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.yplus_target"));
+            },
+            |ui| self.render_yplus_body(ui),
+        );
+    }
+
+    fn render_yplus_body(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
         let focus = self.yplus_focus.take();
         let error = self.yplus_error.clone();
-        egui::Grid::new("yplus_calculator_grid").show(ui, |ui| {
-            for (i, value) in [
-                &mut self.yplus_freestream_speed,
-                &mut self.yplus_reference_length,
-                &mut self.yplus_density,
-                &mut self.yplus_viscosity,
-                &mut self.yplus_target_y_plus,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let label = ui.label(YPLUS_FIELDS[i].0);
-                let response = ui
-                    .add(egui::TextEdit::singleline(value).id(yplus_field_id(i)))
-                    .labelled_by(label.id);
-                if focus == Some(i) {
-                    response.request_focus();
-                }
-                match &error {
-                    Some((field, message)) if *field == i => {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
+        let message_width = (ui.available_width() - 420.0).max(200.0);
+        egui::Grid::new("yplus_calculator_grid")
+            .num_columns(4)
+            .spacing([crate::theme::space::M, crate::theme::space::XS])
+            .show(ui, |ui| {
+                for (i, value) in [
+                    &mut self.yplus_freestream_speed,
+                    &mut self.yplus_reference_length,
+                    &mut self.yplus_density,
+                    &mut self.yplus_viscosity,
+                    &mut self.yplus_target_y_plus,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let label = ui.label(YPLUS_FIELDS[i].0);
+                    let response = ui
+                        .add_sized(
+                            [120.0, ui.spacing().interact_size.y],
+                            egui::TextEdit::singleline(value).id(yplus_field_id(i)),
+                        )
+                        .labelled_by(label.id);
+                    if focus == Some(i) {
+                        response.request_focus();
                     }
-                    _ => {
-                        ui.label("");
+                    kit::unit_label(ui, YPLUS_FIELDS[i].2);
+                    match &error {
+                        Some((field, message)) if *field == i => {
+                            kit::field_error(ui, message, message_width);
+                        }
+                        _ => {
+                            ui.label("");
+                        }
                     }
+                    ui.end_row();
                 }
-                ui.end_row();
-            }
-        });
-        if ui.button("Calculate").clicked() {
+            });
+        ui.add_space(crate::theme::space::XS);
+        if kit::secondary_button(ui, "Calculate").clicked() {
             self.calculate_yplus();
         }
-        ui.label(yplus::CF_FORMULA_STATEMENT);
         match &self.yplus_result {
             Some(Ok(value)) => {
-                ui.label(format!("First-layer thickness: {value:.3e} m"));
+                ui.horizontal(|ui| {
+                    ui.label(format!("First-layer thickness: {value:.3e} m"));
+                });
             }
             Some(Err(message)) if self.yplus_error.is_none() => {
-                ui.colored_label(ui.visuals().error_fg_color, message);
+                kit::field_error(ui, message, ui.available_width());
             }
             _ => {}
         }
+        kit::note(ui, yplus::CF_FORMULA_STATEMENT);
     }
 
     /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: progress indicator always visible; Cancel only once the
     /// run has been going for at least `CANCEL_AFTER`. Mirrors
     /// `GeometryWorkspace::render_loading_state`'s elapsed-time gate.
-    pub fn render_loading_state(ui: &mut egui::Ui, elapsed: Duration) -> bool {
-        ui.label("Generating mesh…");
-        ui.spinner();
+    /// `stage` ("Running snappyHexMesh") is shown under the title.
+    pub fn render_loading_state(ui: &mut egui::Ui, elapsed: Duration, stage: Option<&str>) -> bool {
+        use crate::widgets::kit;
+        ui.horizontal(|ui| {
+            kit::spinner(ui, crate::theme::icon_size::MD);
+            ui.label(crate::theme::font::semibold(ui.ctx(), "Generating mesh…"));
+            ui.label(
+                egui::RichText::new(format!("{} s", elapsed.as_secs()))
+                    .monospace()
+                    .color(crate::theme::color32(
+                        crate::theme::tokens_for(ui.visuals()).mid,
+                    )),
+            );
+        });
+        if let Some(stage) = stage {
+            ui.label(
+                egui::RichText::new(stage)
+                    .monospace()
+                    .color(crate::theme::color32(
+                        crate::theme::tokens_for(ui.visuals()).mid,
+                    )),
+            );
+        }
+        kit::progress_bar(ui, None, "Generating mesh");
         if elapsed >= CANCEL_AFTER {
-            ui.button("Cancel").clicked()
+            ui.add_space(crate::theme::space::XS);
+            kit::secondary_button(ui, "Cancel").clicked()
         } else {
             false
         }
@@ -1239,18 +1483,34 @@ impl MeshWorkspace {
             .map(|t| now.saturating_duration_since(t))
             .unwrap_or_default();
         let stage = self.current_stage.lock().ok().and_then(|s| *s);
-        if let Some(stage) = stage {
-            ui.label(format!("Running {}", stage.program()));
-        }
-        if self.mesh_stopping {
-            ui.label("Stopping the mesher…");
-            ui.spinner();
-            if ui.button(KILL_NOW_LABEL).clicked() {
-                self.kill_now();
-            }
-        } else if Self::render_loading_state(ui, elapsed) {
-            self.cancel_mesh();
-        }
+        let tk = crate::theme::tokens_for(ui.visuals());
+        crate::widgets::kit::summary_strip(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XS;
+                ui.label(crate::theme::font::label_tag(
+                    "Step 2 · Mesh",
+                    crate::theme::color32(tk.accent),
+                ));
+                let stage = stage.map(|s| format!("Running {}", s.program()));
+                if self.mesh_stopping {
+                    ui.horizontal(|ui| {
+                        crate::widgets::kit::spinner(ui, crate::theme::icon_size::MD);
+                        ui.label(crate::theme::font::semibold(
+                            ui.ctx(),
+                            "Stopping the mesher…",
+                        ));
+                    });
+                    if let Some(stage) = &stage {
+                        ui.label(egui::RichText::new(stage).monospace());
+                    }
+                    if crate::widgets::kit::secondary_button(ui, KILL_NOW_LABEL).clicked() {
+                        self.kill_now();
+                    }
+                } else if Self::render_loading_state(ui, elapsed, stage.as_deref()) {
+                    self.cancel_mesh();
+                }
+            });
+        });
     }
 
     /// TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-GAvLFt0: Mesh was refused before any mesher
@@ -1333,11 +1593,22 @@ impl MeshWorkspace {
             banner_clicked: banner.ui(ui).clicked() && !banner.opens_settings(),
             ..ErrorAction::default()
         };
-        if banner.action_label == VIEW_LOG_LABEL && ui.button(REMESH_LABEL).clicked() {
-            action.remesh = true;
+        if banner.action_label == VIEW_LOG_LABEL {
+            ui.add_space(crate::theme::space::XS);
+            if crate::widgets::kit::button(
+                ui,
+                crate::widgets::kit::ButtonKind::Primary,
+                Some(crate::icons::Icon::Play),
+                REMESH_LABEL,
+                true,
+            )
+            .clicked()
+            {
+                action.remesh = true;
+            }
         }
         if let Some(problem) = &self.log_problem {
-            ui.colored_label(ui.visuals().error_fg_color, problem);
+            crate::widgets::kit::field_error(ui, problem, ui.available_width());
         }
         action
     }
@@ -1357,137 +1628,171 @@ impl MeshWorkspace {
     }
 
     fn render_populated_body(&mut self, ui: &mut egui::Ui, action: &mut PopulatedAction) {
+        use crate::theme::Status;
+        use crate::widgets::kit;
         let checks = self.checks().to_vec();
-        egui::Grid::new("mesh_check_table")
-            .striped(false)
-            .show(ui, |ui| {
-                crate::help::label_with_info(ui, "Check", crate::hid!("quality.gate"));
-                ui.label("Value");
-                ui.label("Limit");
-                ui.label("Status");
-                ui.end_row();
-                for (i, check) in checks.iter().enumerate() {
-                    let selected = self.highlighted_check == Some(i);
-                    let clicked = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let row = crate::widgets::selectable::selectable_label(
-                                ui,
-                                selected,
-                                &check.name,
-                            );
-                            crate::help::info(ui, crate::help::quality_topic(&check.name));
-                            row.clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        action.row_clicked = Some(i);
-                    }
-                    // TOR-02-O3QQncJ: the measured value exactly as checkMesh printed it.
-                    if check.value_text.is_empty() {
-                        ui.label(format!("{}", check.value));
-                    } else {
-                        ui.label(&check.value_text);
-                    }
-                    ui.label(&check.limit);
-                    // Issue #81: an advisory -allGeometry row never fails the mesh; past its
-                    // threshold it says so in text, in the warning colour.
-                    match check.advisory {
-                        Some(true) => {
-                            ui.colored_label(ui.visuals().warn_fg_color, check.status_text());
+        let highlighted = self.highlighted_check;
+        kit::tagged_section(
+            ui,
+            "mesh_checks_section",
+            "Quality",
+            "Mesh checks",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("quality.gate"));
+            },
+            |ui| {
+                let columns = [
+                    kit::Column {
+                        header: "Check",
+                        numeric: false,
+                        width: 0.0,
+                    },
+                    kit::Column {
+                        header: "Value",
+                        numeric: true,
+                        width: 120.0,
+                    },
+                    kit::Column {
+                        header: "Limit",
+                        numeric: true,
+                        width: 120.0,
+                    },
+                    kit::Column {
+                        header: "Status",
+                        numeric: false,
+                        width: 220.0,
+                    },
+                ];
+                let click = kit::data_table(
+                    ui,
+                    "mesh_check_table",
+                    &columns,
+                    checks.len(),
+                    28.0 * checks.len().max(1) as f32,
+                    |row| highlighted == Some(row),
+                    |ui, row, col| {
+                        let check = &checks[row];
+                        match col {
+                            0 => {
+                                ui.label(&check.name);
+                                crate::help::info(ui, crate::help::quality_topic(&check.name));
+                            }
+                            // TOR-02-O3QQncJ: the measured value exactly as checkMesh printed it.
+                            1 => {
+                                let value = if check.value_text.is_empty() {
+                                    format!("{}", check.value)
+                                } else {
+                                    check.value_text.clone()
+                                };
+                                ui.label(egui::RichText::new(value).monospace());
+                            }
+                            2 => {
+                                ui.label(egui::RichText::new(&check.limit).monospace());
+                            }
+                            // Issue #81: an advisory -allGeometry row never fails the mesh;
+                            // past its threshold it says so in text, in the warning colour.
+                            _ => {
+                                let status = match check.advisory {
+                                    Some(true) => Status::Warn,
+                                    Some(false) => Status::Ok,
+                                    None if check.passed => Status::Ok,
+                                    None => Status::Error,
+                                };
+                                kit::status_chip(ui, status, check.status_text());
+                            }
                         }
-                        Some(false) => {
-                            ui.label(check.status_text());
-                        }
-                        None if check.passed => {
-                            ui.label(check.status_text());
-                        }
-                        None => {
-                            ui.strong(check.status_text());
-                        }
-                    }
-                    ui.end_row();
+                    },
+                    |row, r| {
+                        r.clone().on_hover_text(if checks[row].passed {
+                            "Click to highlight this check's cells in the view"
+                        } else {
+                            "Click to highlight the failed cells in the view"
+                        });
+                    },
+                );
+                if click.row.is_some() {
+                    action.row_clicked = click.row;
                 }
-            });
-        if checks.iter().any(|c| c.advisory.is_some()) {
-            ui.label(ADVISORY_NOTE);
-        }
+                if checks.iter().any(|c| c.advisory.is_some()) {
+                    ui.add_space(crate::theme::space::XS);
+                    kit::note(ui, ADVISORY_NOTE);
+                }
+            },
+        );
         if let Some(index) = action.row_clicked {
             self.toggle_highlighted_check(index);
         }
         if let Some(highlight) = &self.highlight {
-            ui.label(format!(
-                "Highlighting {} failed cells in the viewport.",
-                highlight.cells.len()
-            ));
+            kit::field_message(
+                ui,
+                Status::Info,
+                &format!(
+                    "Highlighting {} failed cells in the viewport.",
+                    highlight.cells.len()
+                ),
+                ui.available_width(),
+            );
         }
         if let Some(problem) = &self.highlight_problem {
-            ui.colored_label(ui.visuals().error_fg_color, problem);
+            kit::field_error(ui, problem, ui.available_width());
         }
         // TOR-02-EioUsOx: a failed check StokesFOAM computes itself names its problem and fix.
         for check in checks.iter().filter(|c| !c.passed) {
             if let Some(problem) = &check.problem {
-                ui.colored_label(ui.visuals().error_fg_color, problem);
+                kit::field_error(ui, problem, ui.available_width());
             }
         }
 
-        // TOR-02-u3UOhXx: one row per wall patch from snappyHexMesh's layer-addition summary,
-        // the percentage exactly as the log printed it; an explicit empty state otherwise.
-        let layer_coverage = self.layer_coverage().to_vec();
-        ui.separator();
-        crate::help::label_with_info(ui, "Layer Coverage", crate::hid!("mesh.layer_coverage"));
-        if layer_coverage.is_empty() {
-            ui.label(LAYER_COVERAGE_EMPTY_TEXT);
-        } else {
-            egui::Grid::new("layer_coverage_table")
-                .striped(false)
-                .show(ui, |ui| {
-                    ui.label("Patch");
-                    ui.label("Faces");
-                    ui.label("Average layers");
-                    ui.label("Layer thickness (% of requested)");
-                    ui.end_row();
-                    for row in &layer_coverage {
-                        ui.label(&row.patch);
-                        ui.label(row.faces.to_string());
-                        ui.label(row.average_layers.to_string());
-                        ui.label(format!("{}%", row.percent));
-                        ui.end_row();
-                    }
-                });
-        }
-        if let Some(n) = self.last_outcome.as_ref().and_then(|o| o.snappy_processes) {
-            ui.label(format!("snappyHexMesh log: nProcs {n}"));
-        }
-
         if let Some(problem) = &self.suggested_fix_problem {
-            ui.separator();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Suggested Fix").strong());
+            Self::suggested_fix_card(ui, |ui| {
                 ui.label(problem.as_str());
             });
         }
         if let Some(fix) = &self.suggested_fix {
             let remedy = fix.remedy.clone();
-            ui.separator();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Suggested Fix").strong());
-                ui.label(remedy);
-                if ui.button("Apply and Re-mesh").clicked() {
-                    action.apply_fix = self.apply_suggested_fix();
-                }
+            let mut apply = false;
+            Self::suggested_fix_card(ui, |ui| {
+                ui.add(egui::Label::new(remedy).wrap());
+                ui.add_space(crate::theme::space::XS);
+                apply = kit::primary_button(ui, "Apply and Re-mesh").clicked();
             });
+            if apply {
+                action.apply_fix = self.apply_suggested_fix();
+            }
         }
 
-        ui.separator();
+        // The quality gate: what Case Setup needs, and the override when one is allowed.
+        ui.add_space(crate::theme::space::S);
         if self.case_setup_unlocked() {
-            ui.label("Case Setup is unlocked.");
+            kit::field_message(
+                ui,
+                Status::Ok,
+                "Case Setup is unlocked.",
+                ui.available_width(),
+            );
         } else if self.non_overridable_failure() {
             // TOR-02-JUj2d4X: no override is offered for a named patch with 0 faces.
-            ui.label("Case Setup stays locked until every named patch has faces in the mesh.");
+            kit::field_message(
+                ui,
+                Status::Warn,
+                "Case Setup stays locked until every named patch has faces in the mesh.",
+                ui.available_width(),
+            );
         } else {
             let response = ui
-                .push_id("mesh_override_open_button", |ui| ui.button("Override…"))
+                .push_id("mesh_override_open_button", |ui| {
+                    ui.horizontal(|ui| {
+                        kit::field_message(
+                            ui,
+                            Status::Warn,
+                            "Case Setup is locked: a check failed.",
+                            320.0,
+                        );
+                        kit::secondary_button(ui, "Override…")
+                    })
+                    .inner
+                })
                 .inner;
             self.override_button_id = Some(response.id);
             if response.clicked() {
@@ -1497,6 +1802,111 @@ impl MeshWorkspace {
                 self.override_write_error = None;
             }
         }
+
+        // TOR-02-u3UOhXx: one row per wall patch from snappyHexMesh's layer-addition summary,
+        // the percentage exactly as the log printed it; an explicit empty state otherwise.
+        let layer_coverage = self.layer_coverage().to_vec();
+        let processes = self.last_outcome.as_ref().and_then(|o| o.snappy_processes);
+        kit::tagged_section(
+            ui,
+            "mesh_layer_coverage_section",
+            "Layers",
+            "Layer Coverage",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("mesh.layer_coverage"));
+            },
+            |ui| {
+                if layer_coverage.is_empty() {
+                    kit::note(ui, LAYER_COVERAGE_EMPTY_TEXT);
+                } else {
+                    let columns = [
+                        kit::Column {
+                            header: "Patch",
+                            numeric: false,
+                            width: 0.0,
+                        },
+                        kit::Column {
+                            header: "Faces",
+                            numeric: true,
+                            width: 96.0,
+                        },
+                        kit::Column {
+                            header: "Average layers",
+                            numeric: true,
+                            width: 150.0,
+                        },
+                        kit::Column {
+                            header: "Layer thickness (% of requested)",
+                            numeric: true,
+                            width: 280.0,
+                        },
+                    ];
+                    kit::data_table(
+                        ui,
+                        "layer_coverage_table",
+                        &columns,
+                        layer_coverage.len(),
+                        28.0 * 8.0,
+                        |_| false,
+                        |ui, row, col| {
+                            let r = &layer_coverage[row];
+                            match col {
+                                0 => {
+                                    ui.label(&r.patch);
+                                }
+                                1 => {
+                                    ui.label(egui::RichText::new(r.faces.to_string()).monospace());
+                                }
+                                2 => {
+                                    ui.label(
+                                        egui::RichText::new(r.average_layers.to_string())
+                                            .monospace(),
+                                    );
+                                }
+                                _ => {
+                                    ui.label(
+                                        egui::RichText::new(format!("{}%", r.percent)).monospace(),
+                                    );
+                                }
+                            }
+                        },
+                        |_, _| {},
+                    );
+                }
+                if let Some(n) = processes {
+                    ui.add_space(crate::theme::space::XS);
+                    kit::unit_label(ui, &format!("snappyHexMesh log: nProcs {n}"));
+                }
+            },
+        );
+    }
+
+    /// The Suggested Fix card: a hairline frame with its title, the text, and its action.
+    fn suggested_fix_card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+        let tk = crate::theme::tokens_for(ui.visuals());
+        ui.add_space(crate::theme::space::S);
+        egui::Frame::none()
+            .fill(crate::theme::color32(tk.fill))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                crate::theme::color32(tk.hairline),
+            ))
+            .rounding(egui::Rounding::same(crate::theme::radius::LG))
+            .inner_margin(egui::Margin::same(crate::theme::space::M))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    crate::icons::icon(
+                        ui,
+                        crate::icons::Icon::Info,
+                        crate::theme::icon_size::SM,
+                        crate::theme::color32(tk.accent),
+                    );
+                    ui.label(crate::theme::font::semibold(ui.ctx(), "Suggested Fix"));
+                });
+                body(ui);
+            });
     }
 
     fn close_override_dialog(&mut self, ctx: &egui::Context) {
@@ -1630,20 +2040,30 @@ pub struct ScreenAction {
 }
 
 impl MeshWorkspace {
-    /// The Mesh Workspace body for its current state (the 3D viewport, which `gui.rs` owns, is
-    /// drawn above this in the Populated state). `now` drives the Loading state's Cancel gate.
+    /// The Mesh Workspace for its current state: `render_header` then `render_body` (in the
+    /// Populated state `gui.rs` draws the 3D viewport, which it owns, between the two). `now`
+    /// drives the Loading state's Cancel gate.
     pub fn render_screen(&mut self, ui: &mut egui::Ui, now: Instant) -> ScreenAction {
+        let mut action = self.render_header(ui, now);
+        let body = self.render_body(ui);
+        action.start_mesh |= body.start_mesh;
+        action.view_log |= body.view_log;
+        action.browse_zone = action.browse_zone.or(body.browse_zone);
+        action
+    }
+
+    /// The top of the screen: the summary strip with the state's primary action (Empty: "Mesh";
+    /// Populated: the cell count, check chips, gate and "Re-mesh"), the Loading progress, or the
+    /// Error banner with "Re-mesh".
+    pub fn render_header(&mut self, ui: &mut egui::Ui, now: Instant) -> ScreenAction {
         let mut action = ScreenAction::default();
         match self.state {
             ScreenState::Empty => {
-                let mesh_button = Self::render_empty_state(ui);
+                let mesh_button = self.render_empty_state(ui);
                 self.take_restored_focus(ui, &mesh_button);
                 if mesh_button.clicked() {
                     action.start_mesh = true;
                 }
-                self.render_core_count_field(ui);
-                action.browse_zone = self.render_resolution(ui).browse_zone;
-                self.render_layer_settings(ui);
             }
             ScreenState::Loading => {
                 if !self.poll_mesh() {
@@ -1665,11 +2085,34 @@ impl MeshWorkspace {
                         self.state = ScreenState::Empty;
                     }
                 }
-                // Re-mesh uses these settings, so they stay editable here.
-                self.render_core_count_field(ui);
-                action.browse_zone = self.render_resolution(ui).browse_zone;
-                self.render_layer_settings(ui);
             }
+            ScreenState::Populated => {
+                crate::widgets::skippable::add_enabled_ui_behind_modal(
+                    ui,
+                    self.modal_open(),
+                    |ui| {
+                        // Issue #55: the resolution is editable here, so a new run with it must be
+                        // one click away (seen on screen: no way to mesh again otherwise).
+                        if self.render_populated_summary(ui) {
+                            action.start_mesh = true;
+                        }
+                    },
+                );
+            }
+        }
+        action
+    }
+
+    /// Below the header (and the viewport): the Populated state's checks, fix, gate and layer
+    /// coverage, then the settings a run uses (every state but Loading; Re-mesh uses them, so
+    /// they stay editable on the Error state too).
+    pub fn render_body(&mut self, ui: &mut egui::Ui) -> ScreenAction {
+        let mut action = ScreenAction::default();
+        match self.state {
+            ScreenState::Empty | ScreenState::Error => {
+                action.browse_zone = self.render_settings(ui).browse_zone;
+            }
+            ScreenState::Loading => {}
             ScreenState::Populated => {
                 if self.render_populated_state(ui).apply_fix {
                     action.start_mesh = true;
@@ -1678,16 +2121,7 @@ impl MeshWorkspace {
                     ui,
                     self.modal_open(),
                     |ui| {
-                        // Issue #55: the resolution is editable here, so a new run with it must be
-                        // one click away (seen on screen: no way to mesh again otherwise).
-                        let remesh = ui.button(REMESH_LABEL);
-                        self.take_restored_focus(ui, &remesh);
-                        if remesh.clicked() {
-                            action.start_mesh = true;
-                        }
-                        self.render_core_count_field(ui);
-                        action.browse_zone = self.render_resolution(ui).browse_zone;
-                        self.render_layer_settings(ui);
+                        action.browse_zone = self.render_settings(ui).browse_zone;
                     },
                 );
             }
@@ -1712,6 +2146,19 @@ impl MeshWorkspace {
             }
         }
     }
+}
+
+/// "1234567" → "1,234,567": a count as the summary strip shows it.
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2083,7 +2530,7 @@ pub(crate) mod tests {
         let texts = text_list(&output);
         let header = texts
             .iter()
-            .position(|t| t == "Status")
+            .position(|t| t == "STATUS")
             .expect("table header");
         assert_eq!(
             texts[header + 1..header + 5],
@@ -2421,13 +2868,13 @@ pub(crate) mod tests {
         let texts = text_list(&output);
         let header = texts
             .iter()
-            .position(|t| t == "Check")
+            .position(|t| t == "CHECK")
             .expect("table header");
         let expected = [
-            "Check",
-            "Value",
-            "Limit",
-            "Status",
+            "CHECK",
+            "VALUE",
+            "LIMIT",
+            "STATUS",
             "Non-orthogonality",
             "82.4",
             "max 70",
