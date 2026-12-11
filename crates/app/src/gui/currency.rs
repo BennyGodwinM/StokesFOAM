@@ -35,6 +35,7 @@ impl StokesFoamApp {
         if self.mesh.last_outcome.is_none() {
             return;
         }
+        self.state_revision += 1;
         let mut change = OutOfDate::new(change_id, description);
         change.how = how;
         let inputs = match self.current_case_inputs() {
@@ -59,17 +60,28 @@ impl StokesFoamApp {
 
     /// A mesh run has just started on the case as it is: the basis it will take if it succeeds.
     pub(super) fn record_pending_mesh_basis(&mut self) {
+        self.mesh.pending_basis = None;
+        self.mesh.pending_basis_job = None;
         if self.mesh.state != super::MeshScreenState::Loading {
-            self.mesh.pending_basis = None;
             return;
         }
-        self.mesh.pending_basis = match self.current_case_inputs() {
-            Ok(inputs) => Some(MeshBasis::from_case_inputs(&inputs)),
-            Err(e) => {
-                tracing::warn!("mesh currency: the case inputs could not be recorded ({e})");
-                None
-            }
-        };
+        // Performance audit: the case inputs store the surface in the snapshot store (encode,
+        // hash, write) — about 200 ms at 1 M triangles — so they are worked out on a thread
+        // from the state as it is at the click; the run takes the result when it finishes.
+        let (dir, name) = self.project_dir_and_name();
+        let state = self.current_project_state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let basis = match Snapshotter::open(&dir, &name).and_then(|mut s| s.inputs(&state)) {
+                Ok(inputs) => Some(MeshBasis::from_case_inputs(&inputs)),
+                Err(e) => {
+                    tracing::warn!("mesh currency: the case inputs could not be recorded ({e})");
+                    None
+                }
+            };
+            let _ = tx.send(basis);
+        });
+        self.mesh.pending_basis_job = Some(rx);
     }
 
     /// A project saved before bases were recorded: the mesh it holds is taken to be the mesh of
