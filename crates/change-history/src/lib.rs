@@ -436,6 +436,50 @@ pub fn append_entries(
     Ok(())
 }
 
+/// Epic czhzI0d (TOR-06-1nZkFiD): cuts the history file back to its first `keep` entries,
+/// all-or-nothing — the file is rewritten to a temporary file beside it, flushed, and renamed
+/// over the original, so a crash leaves the whole old log or the whole new one, never a torn
+/// one. Used to undo the entries of an interrupted roll-back (the log is otherwise append-only;
+/// nothing the user ever recorded before `keep` is touched). A line that is cut off at the end
+/// of the file (a torn append) is dropped with the entries after `keep`. Returns how many
+/// entries were removed; a file with `keep` entries or fewer is left exactly as it is.
+pub fn truncate_history(
+    project_dir: &Path,
+    project_name: &str,
+    keep: usize,
+) -> io::Result<usize> {
+    let path = history_path(project_dir, project_name);
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= keep {
+        return Ok(0);
+    }
+    let mut kept = String::new();
+    for line in &lines[..keep] {
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    let mut temp = path.clone().into_os_string();
+    temp.push(".tmp");
+    let temp = std::path::PathBuf::from(temp);
+    let written = (|| -> io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(kept.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
+    Ok(lines.len() - keep)
+}
+
 mod rollback;
 pub use rollback::{RollbackOutcome, Suppressibility};
 
@@ -1415,6 +1459,39 @@ mod tests {
             std::fs::read_to_string(aside_of(".unreadable.2")).unwrap(),
             "garbage two"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// TOR-06-1nZkFiD: cutting the log back keeps the first entries exactly, drops the rest (and
+    /// a torn last line), and leaves a log that is already short enough alone.
+    #[test]
+    fn test_tor_06_1nzkfid_truncate_history_keeps_the_first_entries_and_drops_a_torn_tail() {
+        let dir = unique_dir("truncate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Cut";
+        let entries: Vec<ChangeEntry> = (1..=6)
+            .map(|n| ChangeEntry::field_edit(format!("F{n}"), "a", "b"))
+            .collect();
+        append_entries(&dir, name, &entries).unwrap();
+        // A crash mid-append left half a line.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(history_path(&dir, name))
+            .unwrap();
+        file.write_all(b"{\"timestamp\":\"2026").unwrap();
+        drop(file);
+        assert!(ChangeLog::load(&dir, name).is_err(), "the torn line is refused");
+
+        assert_eq!(truncate_history(&dir, name, 4).unwrap(), 3);
+        let log = ChangeLog::load(&dir, name).unwrap();
+        assert_eq!(log.entries(), &entries[..4]);
+        // Already short enough: untouched.
+        assert_eq!(truncate_history(&dir, name, 4).unwrap(), 0);
+        assert_eq!(truncate_history(&dir, name, 9).unwrap(), 0);
+        assert_eq!(ChangeLog::load(&dir, name).unwrap().entries(), &entries[..4]);
+        // No leftover temporary file.
+        assert!(!dir.join(format!("{name}.history.jsonl.tmp")).exists());
+        // A project with no history file: nothing to cut.
+        assert_eq!(truncate_history(&dir, "Nothing", 0).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
