@@ -4184,6 +4184,9 @@ dependencies = [
 [[package]]
 name = "spec-check"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "spirv"
