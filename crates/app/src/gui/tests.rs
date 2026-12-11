@@ -2516,6 +2516,24 @@ fn record_opened_logs(app: &mut StokesFoamApp) -> Arc<Mutex<Vec<PathBuf>>> {
 /// Given a validated case ready to solve: a project whose Case Setup is solved (the Run &
 /// Monitor tab is enabled), its case written (`system/controlDict` present), single-core, with
 /// Run & Monitoring (S-04) showing.
+/// PHY-23: the initial fields and schemes a case needs to pass the pre-run check (no mesh
+/// patches, so no boundary conditions are needed).
+fn write_runnable_case_files(case_dir: &std::path::Path) {
+    std::fs::create_dir_all(case_dir.join("0")).unwrap();
+    for field in ["U", "p"] {
+        std::fs::write(
+            case_dir.join("0").join(field),
+            "internalField uniform 0;\nboundaryField\n{\n}\n",
+        )
+        .unwrap();
+    }
+    let schemes: String = case_writer::preflight::SCHEME_SECTIONS
+        .iter()
+        .map(|s| format!("{s} {{ default Gauss linear; }}\n"))
+        .collect();
+    std::fs::write(case_dir.join("system/fvSchemes"), schemes).unwrap();
+}
+
 fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui::Context) {
     let dir = unique_dir(label);
     let name = "Run Study";
@@ -2527,6 +2545,7 @@ fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui:
          endTime         1000;\nwriteControl    timeStep;\nwriteInterval   1;\n",
     )
     .unwrap();
+    write_runnable_case_files(&case_dir);
     let mut app = test_app();
     open_test_project(&mut app, &dir, name);
     app.case_setup.solved = true;
@@ -2687,8 +2706,16 @@ fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
     for i in 1..=500 {
         output_500.extend(iteration_lines(i, 0.01, 0.02));
     }
+    // A real solver writes every field at each write time (PHY-23 checks them on Resume).
     let time_dirs: Vec<(String, String)> = (1..=5)
-        .map(|k| (format!("{}/U", k * 100), "time directory data".to_string()))
+        .flat_map(|k| {
+            ["U", "p"].map(|f| {
+                (
+                    format!("{}/{f}", k * 100),
+                    "internalField uniform 0;\nboundaryField\n{\n}\n".to_string(),
+                )
+            })
+        })
         .collect();
     let solver = StubBackend::new()
         .with_output_per_poll(vec![output_500])
@@ -14178,4 +14205,44 @@ fn test_msh_36_failed_mesh_check_blocks_the_solver_start_until_overridden() {
         .map(|b| b.display_text())
         .unwrap_or_default();
     assert!(!after.contains("failed Max skewness"), "{after}");
+}
+
+/// PHY-23: Given a case whose outlet has no condition for p, When Run is pressed, Then no
+/// solver starts and the banner gives the patch and the field; once the condition is back,
+/// the same Run starts the solver.
+#[test]
+fn test_phy_23_missing_boundary_condition_blocks_the_solver_start() {
+    let (_dir, _name, case_dir, mut app, _ctx) = s04_app("phy23-gate");
+    std::fs::create_dir_all(case_dir.join("constant/polyMesh")).unwrap();
+    std::fs::write(
+        case_dir.join("constant/polyMesh/boundary"),
+        "1\n(\n    outlet\n    {\n        type patch;\n    }\n)\n",
+    )
+    .unwrap();
+    let with_outlet =
+        "internalField uniform 0;\nboundaryField\n{\n    outlet { type zeroGradient; }\n}\n";
+    std::fs::write(case_dir.join("0/U"), with_outlet).unwrap();
+    let backend = StubBackend::new().with_output(iteration_lines(1, 0.5, 0.5));
+    let starts = backend.detached_starts();
+    queue_stub_backends(&mut app, vec![backend]);
+    app.start_solver_run();
+    let banner = app
+        .run_monitoring
+        .error
+        .as_ref()
+        .expect("the start is refused")
+        .display_text();
+    assert!(
+        banner.contains("Patch 'outlet' has no boundary condition for field 'p'"),
+        "{banner}"
+    );
+    assert!(starts.lock().unwrap().is_empty(), "no solver started");
+
+    std::fs::write(case_dir.join("0/p"), with_outlet).unwrap();
+    app.start_solver_run();
+    assert!(
+        app.run_monitoring.is_running(),
+        "{:?}",
+        app.run_monitoring.error
+    );
 }

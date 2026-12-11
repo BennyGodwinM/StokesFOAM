@@ -3894,6 +3894,23 @@ impl StokesFoamApp {
             ));
             return;
         }
+        // PHY-23: the case is checked before every start — each field has initial values,
+        // every patch a condition in every field, and the schemes are complete. The first
+        // problem is shown with the patch and field it concerns.
+        let problems = case_writer::preflight::check_case(&self.mesh.case_dir);
+        if let Some(first) = problems.first() {
+            let more = match problems.len() {
+                1 => String::new(),
+                n => format!(" ({} more problem(s) after this one.)", n - 1),
+            };
+            tracing::warn!("pre-run check found {} problem(s)", problems.len());
+            self.run_monitoring.show_refusal(ErrorBanner::new(
+                format!("The case cannot run yet: {}{more}", first.message),
+                "Fix it, then click Run again.",
+                "Dismiss",
+            ));
+            return;
+        }
         if self.mesh.override_recorded {
             tracing::warn!(
                 "solver started on a mesh that failed the quality gate; override reason: {}",

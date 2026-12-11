@@ -2295,6 +2295,45 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// PHY-23: the case Solve writes, for each turbulence model, passes the pre-run check —
+    /// and removing one patch's condition from it fails, naming that patch and field.
+    #[test]
+    fn test_phy_23_written_case_passes_the_pre_run_check() {
+        for model in crate::wizard_state::TurbulenceModel::ALL {
+            let dir = meshed_case_dir(&format!("phy23-{}", model.name()));
+            let mut state = valid_state();
+            state.schemes.turbulence_model = model;
+            write_case(&dir, &state, M).expect("valid state writes");
+            // The mesh's own patch list, as blockMesh/snappyHexMesh write it.
+            let list: String = MESH
+                .iter()
+                .map(|(name, kind, _)| {
+                    format!("    {name}\n    {{\n        type {kind};\n    }}\n")
+                })
+                .collect();
+            std::fs::create_dir_all(dir.join("constant/polyMesh")).unwrap();
+            std::fs::write(
+                dir.join("constant/polyMesh/boundary"),
+                format!(
+                    "FoamFile {{ object boundary; }}\n{}\n(\n{list})\n",
+                    MESH.len()
+                ),
+            )
+            .unwrap();
+            let problems = crate::preflight::check_case(&dir);
+            assert_eq!(problems, [], "{model:?}");
+            let p = read(&dir, "0/p");
+            let start = p.find("    outlet").expect("outlet entry");
+            let end = start + p[start..].find('}').unwrap() + 1;
+            std::fs::write(dir.join("0/p"), format!("{}{}", &p[..start], &p[end..])).unwrap();
+            let problems = crate::preflight::check_case(&dir);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems[0].patch.as_deref(), Some("outlet"));
+            assert_eq!(problems[0].field.as_deref(), Some("p"));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// REL-12.1: a run killed at any iteration restarts from a written time at most one write
     /// interval back, and the interval is never more than 100 iterations or a twentieth of
     /// the run.
