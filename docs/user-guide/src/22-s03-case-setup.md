@@ -45,6 +45,10 @@ The four steps are **Patch Roles**, **Boundary Conditions**, **Numerics** and **
 
 : The states. {#tbl:22-1-the-states}
 
+![The Empty state: choose a solver family to begin.](img/screens/s03-case-setup-empty-dark.png){#fig:s03-empty width=90% fig-alt="The Case Setup screen before a solver family is chosen: the heading Choose a solver family to begin, a short explanation, and the Solver family list showing Select a solver family."}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 Choosing the family reads the patch list from the mesh and starts the wizard on step 1 with one row per patch, every role unassigned. Nothing is chosen for you. The wizard prefills only two values that have a declared default: the kinematic viscosity and the turbulence length scale. It never prefills the inlet velocity or the turbulence intensity.
 
 ### The Error state

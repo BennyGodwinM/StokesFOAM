@@ -58,7 +58,11 @@ The reader errors in "Messages" name the file and the fix.
 
 *Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
-![The Populated state with a cut plane and a picked point.](img/screens/s05-post-populated-dark.png){#fig:s05-populated width=90%}
+![The Populated state: the pressure p on the section, with its colour legend and the field summary.](img/screens/s05-post-populated-dark.png){#fig:s05-populated width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
+![The velocity magnitude |U| chosen under Colour by, zoomed in with the wheel.](img/screens/s05-post-field-dark.png){#fig:s05-field width=90% fig-alt="Post-Processing with Colour by set to |U|: the 2D section coloured from dark blue to yellow, faster flow in yellow above and below the body, and the legend |U| [m/s] from 0.9 to 59.4."}
 
 *Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 

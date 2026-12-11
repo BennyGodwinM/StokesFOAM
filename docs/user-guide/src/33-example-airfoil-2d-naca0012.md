@@ -520,7 +520,7 @@ These totals are estimates from a scaling rule and one reference case, not predi
 5. Click **Mesh**. The status line moves through "Running blockMesh", the parallel stages and "Generating mesh…". If it runs longer than ten seconds a **Cancel** button appears (and **Kill now** after one click).
 6. When the run ends, the Mesh Check table appears. Look at the columns Check, Value, Limit and Status.
 
-![Mesh workspace after a run: the Mesh Check table with limits and status per check.](img/screens/s02-mesh-populated-dark.png){#fig:wing-mesh width=90%}
+![Mesh workspace after a run: the summary strip with the cell count, the checks passed and the gate. The Mesh Check table, with limits and status per check, is further down the screen.](img/screens/s02-mesh-populated-dark.png){#fig:wing-mesh width=90%}
 
 Compare what you see with @fig:wing-mesh. Rows to read in order:
 
