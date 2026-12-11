@@ -13800,3 +13800,95 @@ fn test_prj07_export_case_command_writes_a_clean_copy_and_says_so() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// RUN-10: on Run & Monitoring the user queues case folders ("Add case folder…"; a folder that
+/// is not a case is refused with the fix), sets a priority, and "Run queue" runs them one at a
+/// time in the shown order; a case cancelled before its turn never starts.
+#[test]
+fn test_run10_queue_cases_from_run_monitoring_and_run_them_in_order() {
+    use run_control::queue::{Priority, QueueState};
+    let dir = unique_dir("run10-queue");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Queue Study");
+    app.case_setup.solved = true;
+    app.active_tab = 3;
+    let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../meshing/tests/golden/issue-112/sheared-asc-v2406/constant/polyMesh");
+    let mut folders = Vec::new();
+    for name in ["alpha", "beta", "gamma"] {
+        let case = dir.join(name);
+        std::fs::create_dir_all(case.join("system")).unwrap();
+        std::fs::write(case.join("system/controlDict"), "application simpleFoam;\n").unwrap();
+        std::fs::create_dir_all(case.join("constant/polyMesh")).unwrap();
+        for entry in std::fs::read_dir(&mesh).unwrap().flatten() {
+            if entry.path().is_file() {
+                std::fs::copy(
+                    entry.path(),
+                    case.join("constant/polyMesh").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+        }
+        folders.push(case);
+    }
+    folders.insert(1, dir.join("not-a-case"));
+    let picks = Arc::new(Mutex::new(folders.into_iter()));
+    let source = Arc::clone(&picks);
+    app.queue_folder_dialog = Box::new(move || source.lock().unwrap().next());
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&made);
+    app.queue_backend = Arc::new(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::new(stub_backend::StubBackend::new().with_exit_code(0))
+    });
+
+    let ctx = egui::Context::default();
+    let add = crate::screens::run_queue::ADD_CASE_LABEL;
+    let mut output = frames_until_visible(&ctx, &mut app, &[add]);
+    output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    let refusal = "That folder is not an OpenFOAM case: it has no system/controlDict. Choose a \
+                   case folder.";
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[refusal]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &["1. alpha", "2. beta", "3. gamma"],
+    );
+    let ids: Vec<u64> = app.run_queue.queue.entries().iter().map(|e| e.id).collect();
+    // gamma first (High), beta cancelled.
+    app.run_queue.queue.set_priority(ids[2], Priority::High);
+    app.run_queue.queue.cancel(ids[1]);
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &["1. gamma", "Cancelled (not run)"],
+    );
+    click_text_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &output,
+        crate::screens::run_queue::START_LABEL,
+    );
+    assert_eq!(app.run_queue.problem, None);
+    assert!(app
+        .run_queue
+        .queue
+        .wait_idle(std::time::Duration::from_secs(30)));
+    assert_eq!(app.run_queue.queue.started_order(), vec![ids[2], ids[0]]);
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let beta = app
+        .run_queue
+        .queue
+        .entries()
+        .into_iter()
+        .find(|e| e.id == ids[1])
+        .unwrap();
+    assert_eq!(beta.state, QueueState::Cancelled);
+    let _ = std::fs::remove_dir_all(&dir);
+}

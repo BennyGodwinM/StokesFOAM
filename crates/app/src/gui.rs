@@ -664,7 +664,20 @@ struct StokesFoamApp {
     case_export_dialog: ReportPathPicker,
     /// PRJ-07: the last case export's outcome, shown above every tab until dismissed.
     export_note: Option<String>,
+    /// RUN-10: the user's run queue (Run & Monitoring).
+    run_queue: crate::screens::run_queue::RunQueuePanel,
+    /// RUN-10: asks for a case folder to queue (a native folder picker; tests substitute one).
+    queue_folder_dialog: Box<dyn FnMut() -> Option<PathBuf>>,
+    /// RUN-10: makes each queued case's backend (on the queue's worker thread).
+    queue_backend: QueueBackendFactory,
 }
+
+/// RUN-10: makes a backend for a queued case, on the queue's own worker thread.
+type QueueBackendFactory = std::sync::Arc<
+    dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn wsl2_bridge::Backend + Send>
+        + Send
+        + Sync,
+>;
 
 /// Makes a backend for the chosen OpenFOAM installation (Epic 5VCJdAl).
 type SolverBackendFactory =
@@ -984,6 +997,15 @@ impl StokesFoamApp {
             report_save_dialog: Box::new(save_report_dialog),
             case_export_dialog: Box::new(export_case_dialog),
             export_note: None,
+            run_queue: Default::default(),
+            queue_folder_dialog: Box::new(|| {
+                rfd::FileDialog::new()
+                    .set_title("Choose a case folder to queue")
+                    .pick_folder()
+            }),
+            queue_backend: std::sync::Arc::new(|installation| {
+                Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
+            }),
             new_project_state: ProjectState::default(),
         };
         // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
@@ -3348,6 +3370,8 @@ impl StokesFoamApp {
                 history_action = Some(self.run_monitoring.render_run_history(ui));
             }
         }
+        ui.separator();
+        self.render_run_queue(ui);
         if let Some(action) = history_action {
             if let Some(index) = action.open_log {
                 self.open_run_log(index);
@@ -3364,6 +3388,51 @@ impl StokesFoamApp {
                     self.start_solver_run();
                 }
             }
+        }
+    }
+
+    /// RUN-10: the run queue panel and its two actions: queue a case folder, run the queue.
+    fn render_run_queue(&mut self, ui: &mut egui::Ui) {
+        let action = self.run_queue.ui(ui);
+        if action.add_case {
+            if let Some(dir) = (self.queue_folder_dialog)() {
+                if dir.join("system/controlDict").is_file() {
+                    self.run_queue.problem = None;
+                    self.run_queue.queue.add(dir);
+                } else {
+                    self.run_queue.problem = Some(
+                        "That folder is not an OpenFOAM case: it has no system/controlDict. \
+                         Choose a case folder."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if action.start {
+            let installation = match self.openfoam.usable() {
+                Ok(installation) => installation,
+                Err(refusal) => {
+                    let banner = refusal.banner();
+                    self.run_queue.problem =
+                        Some(format!("{} {}", banner.problem, banner.next_action));
+                    return;
+                }
+            };
+            self.run_queue.problem = None;
+            let factory = std::sync::Arc::clone(&self.queue_backend);
+            let backend_installation = installation.clone();
+            let ctx = ui.ctx().clone();
+            // Queued cases run one at a time, so one case meshes with all the default cores.
+            let pre_solve: run_control::sweep::PreSolve =
+                std::sync::Arc::new(|case_dir, installation, backend, stop| {
+                    crate::cli::headless_mesh(case_dir, installation, backend, 1, stop)
+                });
+            self.run_queue.queue.start(
+                installation,
+                std::sync::Arc::new(move || factory(&backend_installation)),
+                pre_solve,
+                std::sync::Arc::new(move || ctx.request_repaint()),
+            );
         }
     }
 

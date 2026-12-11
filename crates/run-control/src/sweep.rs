@@ -571,7 +571,7 @@ pub type PreSolve = Arc<
 
 /// Runs one case to completion on the calling worker thread, stopping it (issue #92) when
 /// `control` says so.
-fn run_one_case(
+pub(crate) fn run_one_case(
     index: usize,
     dir: PathBuf,
     installation: &OpenFoamInstallation,

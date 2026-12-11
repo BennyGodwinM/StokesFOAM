@@ -12,3 +12,4 @@ pub mod plot_series;
 pub mod post_processing;
 pub mod raw_file_editor;
 pub mod run_monitoring;
+pub mod run_queue;
