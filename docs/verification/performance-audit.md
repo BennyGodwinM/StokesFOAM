@@ -99,6 +99,39 @@ wasted work that adds up per frame or per load, **L** worth knowing.
 | 13 | `geometry` `mesh.rs`, `patch.rs`, `domain.rs` | Volume, bounding box, box select and the material-point ray count were serial. | L at 1 M, M at 10 M | Parallel, same results (volume summed in fixed 8192-triangle runs: identical up to 8192 triangles, within rounding above, independent of thread count; property test). |
 | 14 | `meshing/src/poly_topology.rs` | `faces_of_cells` looked each face up in a `BTreeSet`; `validate` was serial. | M | Bit map and parallel filter. |
 | 15 | `geometry/src/wrap.rs` | Own `available_parallelism` worker count. | L | Uses the shared helper (`STOKESFOAM_THREADS` applies). |
+| 16 | `post-processing/src/poly_mesh.rs` `PolyMesh` | `faces: Vec<Vec<usize>>` and `cell_neighbours: Vec<Vec<usize>>` allocated per face and per cell (tens of millions of allocations at 10 M cells); `compute_cell_centers` and `compute_cell_neighbours` were serial. | H at 10 M cells | Flat rows (`IndexRows`: `usize` offsets, `u32` indices), with `FaceList`, `BoundaryFaces` (`face(i)` gives `&[u32]` and the owner cell) and `PolyMesh::neighbours_of(cell)`. The faces are parsed straight into the flat layout. Cell-to-face rows come from a parallel counting sort, and each row is then sorted by face index, so centres are summed in face order. They are bit-identical to the serial pass for any thread count. Tests compare 1 against 4 threads on a 27 000-cell block and on `load_poly_mesh`, and check against the previous nested implementation. `meshing::PolyTopology` still reads `Vec<Vec<usize>>` through `foam_files::read_faces` (follow-up below). |
+| 17 | `post-processing/src/foam_files.rs` `read_bytes`, `field_reader.rs` (PST-16) | Every mesh and field file was read whole into memory before parsing, next to the parsed values. | H at 10 M cells | Files of 64 MB or more are streamed (`foam_stream`) in 16 MiB windows: ascii lists line-aligned and folded on the workers, binary lists decoded block by block. Only the layout OpenFOAM writes is streamed. Anything else (a comment in a list, a bad entry, a count mismatch, a missing `)`, non-UTF-8 text, a `uniform` field) falls back to the whole-file reader, so results and error messages are unchanged (tests compare both on good and broken ascii and binary files). **Streamed rather than memory-mapped:** a mapped file that OpenFOAM truncates mid-read faults the process (SIGBUS) instead of returning an error, and on Windows an open mapping stops the solver from truncating its own output. **Safe while OpenFOAM writes:** every read, whole or streamed, records the file's length and modification time at open. A short read, or a changed length or time at the end, gives `Incomplete` ("it changed while it was being read"), which is tested for truncation, growth and rewrite. Time-directory discovery already ran before any field load (`case_loader::load_case` lists the time folders, then reads only the latest one's `U`, `p`, `k` and `epsilon`), so nothing changed there. |
+| 18 | `post-processing/src/derived_fields.rs` wall samples | Cloned the patch name `String` for every wall face. | L | `WallFaceSample::patch` is an `Arc<str>`: one per patch, shared by its samples. |
+| 19 | `geometry/src/stl.rs` ASCII parse | One thread, a `String` per line. | M | The file is split after `endfacet` lines (a run then starts with no vertex pending, as the line reader would have it). Runs are parsed and welded on the workers and merged in file order with the binary path's merge, which now accepts runs of different lengths. Vertex numbering is identical. Any problem falls back to the line-by-line parser, so error text is unchanged. Tested against the line parser for 1 and 4 threads, including errors deep in the file. |
+| 20 | `geometry/src/wrap.rs` `TriangleIndex::new` | Serial grid build. | L | Runs of 8 k triangles are bucketed on the workers and joined by an order-preserving `reduce`, so every bucket lists ascending triangle numbers whatever the thread count (test: 1 against 4 threads, identical buckets and distances). |
+
+### Items 16 to 20 measured
+
+Release build, the `open_case_bench` and `perf_ascii_index` examples. The case is a generated
+160 x 160 x 160 hex block: 4 096 000 cells, 4 173 281 points, 12 364 800 faces, a `walls` wall
+patch, and nonuniform `U` and `p` in time `1`. The ascii case is 975 MB on disk and the binary
+case 551 MB. The STL is a 1 002 000-triangle sphere written as 185 MB of ascii. The machine had
+4 cores and a load average of about 23 from other work, so times vary by about 30 % from run to
+run. The before and after binaries were run alternately on the same inputs. Peak RSS is the
+process high-water mark. Every run printed identical checksums (cell-centre sum, vorticity sum,
+wall-sample count and y+ sum, STL vertex and triangle checksums, index distance checksum).
+
+| Input / step | Before, default threads | After, default threads | Before, 1 thread | After, 1 thread |
+|---|---|---|---|---|
+| ascii `load_poly_mesh` | 9 323 ms, 1 661 MB | 8 308 ms, 850 MB | 8 536 ms, 1 653 MB | 8 088 ms, 819 MB |
+| ascii `load_case` (mesh, fields, derived) | 13 287 ms, 1 784 MB | 12 035 ms, 989 MB | 13 017 ms, 1 652 MB | 12 187 ms, 833 MB |
+| binary `load_poly_mesh` | 6 977 ms, 1 769 MB | 3 394 ms, 819 MB | 4 183 ms, 1 655 MB | 3 090 ms, 819 MB |
+| binary `load_case` | 7 190 ms, 1 771 MB | 4 913 ms, 947 MB | 5 625 ms, 1 655 MB | 4 483 ms, 832 MB |
+| ascii STL load (1 M triangles) | 1 994 ms, 221 MB | 1 285 ms, 242 MB | 2 157 ms, 218 MB | 1 302 ms, 218 MB |
+| `TriangleIndex::new` (h = diagonal / 200) | 323 ms | 352 ms | 376 ms | 257 ms |
+
+Peak memory for opening a case roughly halves. What remains is the mesh itself (points, flat
+faces, owner, neighbour, centres and neighbour rows), so it now grows with the mesh, not with
+the files. Extrapolated linearly, PST-16's 4 GB holds a mesh of about 20 M cells. A 50 GB case
+whose latest time directory and mesh are smaller than that should open within the budget. The
+30 s target was not measured at 50 GB here (no such fixture on this shared disk). The ascii
+read is bound by number parsing on 4 busy cores. The index build shows no gain at this load;
+its parallel speed-up needs idle cores.
 
 New primitive, not yet wired in: `geometry::pick::TriangleBvh`, a bounding-volume hierarchy for
 repeated ray picks (hover highlight, UIX-36). A single linear pick over 1 M triangles already
@@ -113,11 +146,7 @@ the 0.5 s build is done off the UI thread).
 | `gui.rs` ~3154 | Calls `viewport.set_mesh` and `set_highlight_overlay` every frame. Now harmless (item 2) but still O(1) hashing of 512 samples per frame. | Call only when the mesh revision or highlight changes. |
 | `screens/mesh_workspace.rs` `begin_mesh` | `write_case`, the material-point check and the case writer run on the UI thread when the user clicks Run. After item 1 and 5 the write is about 1 s at 1 M triangles instead of 17 s, but that is still over the 200 ms acknowledgement budget. | Run `begin_mesh`'s preparation on a thread and report through the existing channel. |
 | `screens/mesh_workspace.rs` `topology()` | `PolyTopology::load` reads the whole mesh on the UI thread at the first Mesh Check highlight click. The readers are faster now, not off-thread. | Load on a thread when the check results arrive. |
-| `post-processing/src/poly_mesh.rs` | `faces: Vec<Vec<usize>>` and `cell_neighbours: Vec<Vec<usize>>` allocate per face and per cell (tens of millions of allocations at 10 M cells); `compute_cell_centers` and `compute_cell_neighbours` are serial. | CSR layout (offsets and indices); needs a coordinated change to every user of `PolyMesh`. |
-| `post-processing/src/foam_files.rs` `read_bytes` | Reads whole files into memory (PST-16: 50 GB case in 30 s under 4 GB). | Memory-mapped or streamed readers; time-directory discovery before field loading. |
-| `derived_fields.rs` wall samples | Clones the patch name `String` per wall face. | Share an `Arc<str>` per patch. |
-| `geometry/src/stl.rs` ASCII parse | Still one thread (ASCII files are rare and slow to write anyway). | Split at `endfacet` boundaries. |
-| `geometry/src/wrap.rs` `TriangleIndex::new` | Serial; already runs on a background thread. | Parallel grid build. |
+| `meshing/src/poly_topology.rs` `PolyTopology` | Still reads `faces` as `Vec<Vec<usize>>` (through `foam_files::read_faces`, which now converts from the flat list) and reads files whole. | Store the flat `FaceList` and use `read_face_list`. |
 | `run_monitoring.rs` | Plot point lists are copied once per frame because `egui_plot::PlotPoints` takes ownership (about 3 MB for 20 variables x 10 000). | None needed below the decimation threshold. |
 | Project store / autosave | Not inspected (outside scope). REL-04 asks for under 50 ms frames during a 500 MB autosave. | Audit the autosave path for IO on the UI thread. |
 
