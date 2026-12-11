@@ -14,7 +14,7 @@
 use case_writer::units::LengthUnit;
 use case_writer::wizard_state::{
     depends_on_inflow_patch, ErrorLocation, FieldError, FieldId, MeshPatch, PatchRole,
-    SchemeDefaults, SolverFamily, TurbulenceModel, WizardState, UNASSIGNED_ROLE,
+    SchemeDefaults, SolverControls, SolverFamily, TurbulenceModel, WizardState, UNASSIGNED_ROLE,
 };
 use change_history::{ChangeEntry, FieldChange};
 use geometry::patch::PatchSet;
@@ -188,6 +188,23 @@ pub fn mesh_patches(case_dir: &Path, geometry: &PatchSet) -> Result<Vec<MeshPatc
         )),
     }
 }
+
+/// PHY-07: the Numerics step's solver-control fields, in on-screen order.
+const SOLVER_CONTROL_FIELDS: [(FieldId, &str); 7] = [
+    (FieldId::Iterations, "Number of iterations"),
+    (FieldId::ResidualTargetP, "Residual target, p"),
+    (FieldId::ResidualTargetU, "Residual target, U"),
+    (
+        FieldId::ResidualTargetTurbulence,
+        "Residual target, turbulence fields",
+    ),
+    (FieldId::RelaxationP, "Relaxation factor, p"),
+    (FieldId::RelaxationU, "Relaxation factor, U"),
+    (
+        FieldId::RelaxationTurbulence,
+        "Relaxation factor, turbulence fields",
+    ),
+];
 
 /// A labelled single-line text field with its validation error (if any) directly beneath it.
 /// Returns `true` when the edit was completed this frame (the field lost focus — which Enter
@@ -594,6 +611,9 @@ impl CaseSetupWizard {
                 "Turbulence length scale (m)",
             ),
             (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
+            // PHY-16: the flow direction.
+            (FieldId::AngleOfAttack, "Angle of attack (deg)"),
+            (FieldId::Sideslip, "Sideslip angle (deg)"),
         ];
         for (id, label) in fields {
             let location = ErrorLocation::Field(id);
@@ -762,6 +782,39 @@ impl CaseSetupWizard {
             self.wizard.schemes = SchemeDefaults::default();
             self.commit_requested = true;
         }
+
+        // PHY-07: the steady run's iteration count, convergence targets and relaxation.
+        ui.separator();
+        ui.strong("Solver controls");
+        for (id, label) in SOLVER_CONTROL_FIELDS {
+            let location = ErrorLocation::Field(id);
+            let focus = self.take_focus(&errors, &location);
+            let error = self
+                .visible_error(&errors, &location, true)
+                .map(str::to_string);
+            self.commit_requested |= text_field(
+                ui,
+                label,
+                self.text_of_mut(id),
+                field_id(id),
+                error.as_deref(),
+                focus,
+            );
+        }
+        self.commit_requested |= ui
+            .checkbox(
+                &mut self.wizard.controls.simplec,
+                "Use SIMPLEC (consistent) pressure-velocity coupling",
+            )
+            .changed();
+        if ui.button("Reset solver controls to defaults").clicked() {
+            self.wizard.controls = SolverControls {
+                angle_of_attack_text: self.wizard.controls.angle_of_attack_text.clone(),
+                sideslip_text: self.wizard.controls.sideslip_text.clone(),
+                ..SolverControls::default()
+            };
+            self.commit_requested = true;
+        }
     }
 
     /// The hint shown under a field still holding its declared default (TOR-03-IKDRVS2).
@@ -815,6 +868,8 @@ impl CaseSetupWizard {
                 "m",
             ),
             (FieldId::KinematicViscosity, "Kinematic viscosity", "m^2/s"),
+            (FieldId::AngleOfAttack, "Angle of attack", "deg"),
+            (FieldId::Sideslip, "Sideslip angle", "deg"),
         ] {
             let text = self.text_of(id).trim();
             let text = if text.is_empty() { "—" } else { text };
@@ -827,6 +882,21 @@ impl CaseSetupWizard {
         for line in self.force_monitoring_review_lines() {
             ui.label(line);
         }
+        for (id, label) in SOLVER_CONTROL_FIELDS {
+            let text = self.text_of(id).trim();
+            ui.label(format!(
+                "{label}: {}",
+                if text.is_empty() { "—" } else { text }
+            ));
+        }
+        ui.label(format!(
+            "SIMPLEC: {}",
+            if self.wizard.controls.simplec {
+                "on"
+            } else {
+                "off"
+            }
+        ));
 
         let errors = self.wizard.all_errors(self.length_unit);
         let all_valid = errors.is_empty();
@@ -1328,6 +1398,56 @@ mod tests {
             "the message sits directly beneath the field: {message_rect:?} vs {field_rect:?}"
         );
         assert_eq!(h.focused(), Some(inlet_velocity_field_id()));
+    }
+
+    // ---- PHY-07 / PHY-16 ---------------------------------------------------------------
+
+    /// PHY-07: the Numerics step shows the solver controls prefilled with their declared
+    /// defaults; an out-of-range relaxation factor blocks Next with its message under the field
+    /// and focus on it; the corrected value is what the wizard holds.
+    #[test]
+    fn test_phy_07_numerics_step_solver_controls_validate_and_focus() {
+        let dir = unique_dir("phy07");
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("domain", "patch")]),
+        );
+        wizard.wizard.patch_roles[0].role = Some(PatchRole::Freestream);
+        fill_valid_values(&mut wizard);
+        let mut h = Harness::new(wizard, dir);
+        h.click_text("Next");
+        // PHY-16: the flow angles sit on the Boundary Conditions step, prefilled with 0.
+        let shown = text_list(&h.settle());
+        assert!(
+            shown.contains(&"Angle of attack (deg)".to_string()),
+            "{shown:?}"
+        );
+        assert!(shown.contains(&"Sideslip angle (deg)".to_string()));
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Numerics);
+        let shown = text_list(&h.settle());
+        for (_, label) in SOLVER_CONTROL_FIELDS {
+            assert!(
+                shown.contains(&label.to_string()),
+                "{label} missing: {shown:?}"
+            );
+        }
+        assert_eq!(h.wizard.wizard.controls.iterations_text, "1000");
+
+        h.wizard.wizard.controls.relaxation_u_text.clear();
+        h.type_into(field_id(FieldId::RelaxationU), "1.5");
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Numerics);
+        let message = "Relaxation factor for U must be at most 1. Enter a value such as 0.7.";
+        assert!(text_list(&output).contains(&message.to_string()));
+        assert_eq!(h.focused(), Some(field_id(FieldId::RelaxationU)));
+
+        h.wizard.wizard.controls.relaxation_u_text.clear();
+        h.type_into(field_id(FieldId::RelaxationU), "0.9");
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Review);
+        assert_eq!(h.wizard.wizard.controls.relaxation_u_text, "0.9");
     }
 
     // ---- TOR-03-sQ3UyPe -----------------------------------------------------------------
