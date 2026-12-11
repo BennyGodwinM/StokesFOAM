@@ -2085,6 +2085,67 @@ mod tests {
         assert!(session.log_text().contains("reconnected to simpleFoam"));
     }
 
+    /// REL-13 — Given a run whose GUI crashed mid-solve (the session is lost without any
+    /// cleanup), When the app starts again and reconnects to the solver, Then the residual
+    /// history and the force history both show from iteration 1 with zero missing points: both
+    /// are rebuilt from the files on disk (the solver log, postProcessing/forceCoeffs), not from
+    /// anything the crashed GUI held in memory.
+    #[test]
+    fn test_rel_13_crash_and_restart_shows_every_residual_and_force_point() {
+        let dir = unique_dir("rel13-crash");
+        let post = dir.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&post).unwrap();
+        let force_rows = |n: u32| {
+            let mut text = "# Time Cm Cd Cl\n".to_string();
+            for i in 1..=n {
+                text.push_str(&format!("{i} 0.01 0.0{i} 0.03\n"));
+            }
+            text
+        };
+        std::fs::write(post.join("forceCoeffs.dat"), force_rows(3)).unwrap();
+
+        // The first run of the app sees three iterations, then crashes: nothing it held in
+        // memory survives, and its Drop never runs.
+        let mut batches = vec![residual_lines(3)];
+        batches.extend(std::iter::repeat_n(Vec::new(), 50));
+        let backend = StubBackend::new()
+            .with_output_per_poll(batches)
+            .with_exit_code(0);
+        let mut first = RunSession::start_with(&v2406(), &dir, Box::new(backend), 1, true).unwrap();
+        for _ in 0..10 {
+            first.poll();
+        }
+        assert_eq!(first.samples().len(), 3, "the first run saw iterations 1-3");
+        assert_eq!(first.force_coeff_samples().len(), 3);
+        std::mem::forget(first);
+
+        // The solver carries on to iteration 6 while the app is down.
+        std::fs::write(post.join("forceCoeffs.dat"), force_rows(6)).unwrap();
+        let process = DetachedProcess {
+            pid: 4242,
+            program: "simpleFoam".to_string(),
+            files: solver_run_files("/mnt/c/case", "simpleFoam"),
+        };
+        let backend = StubBackend::new()
+            .with_output(residual_lines(6))
+            .with_delay_polls(1)
+            .with_exit_code(0);
+        let mut session =
+            RunSession::reattach(&v2406(), &dir, Box::new(backend), 1, &process).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        let residual_points: Vec<u32> = session.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(residual_points, (1..=6).collect::<Vec<_>>());
+        let force_points: Vec<u32> = session
+            .force_coeff_samples()
+            .iter()
+            .map(|s| s.iteration)
+            .collect();
+        assert_eq!(force_points, (1..=6).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// REL-11: a solver that ended unobserved, with no exit code and no `End` line, fails under
     /// its own name; the same code from a solver this session started is just its exit code.
     #[test]
