@@ -1724,10 +1724,10 @@ mod tests {
                 name: "wing".to_string(),
                 units: crate::project::Units::Millimeters,
             }),
-            imported_mesh: Some(geometry::mesh::TriangleMesh {
+            imported_mesh: Some(std::sync::Arc::new(geometry::mesh::TriangleMesh {
                 vertices: vec![[0.0, 0.0, 0.0], [200.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
                 triangles: vec![[0, 1, 2]],
-            }),
+            })),
             ..Default::default()
         };
         let chord_m = geometry.chord_meters().expect("chord known");

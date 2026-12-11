@@ -9,6 +9,7 @@
 use super::model::{InletValues, MeshValues, NumericsValues, PresetKind, PresetValues, RunValues};
 use crate::screens::mesh_resolution::{display_patch, format_length};
 use case_writer::wizard_state::WizardState;
+use meshing::resolution_defaults::GeometryDefaults;
 use run_control::force_coeffs::MonitoredQuantity;
 
 /// One field a preset sets: its label (with unit) and its value as shown.
@@ -96,22 +97,28 @@ fn wrong_kind(expected: PresetKind) -> String {
 
 // ---- Mesh ----------------------------------------------------------------------------------
 
-/// The Mesh Workspace with the geometry its defaults are derived from.
+/// The Mesh Workspace with the geometry-derived defaults its presets scale.
 pub struct MeshTarget<'a> {
     pub mesh: &'a mut crate::screens::mesh_workspace::MeshWorkspace,
-    pub geometry: Option<&'a geometry::mesh::TriangleMesh>,
-    pub patches: &'a geometry::patch::PatchSet,
+    /// The defaults of the surface on screen (`MeshWorkspace::geometry_defaults`, read once per
+    /// surface revision); `None` with no geometry. The picker diffs every chip against the
+    /// screen every frame, so nothing here reads the triangles.
+    pub defaults: Option<std::sync::Arc<GeometryDefaults>>,
     /// The project's length unit label, for the diff.
     pub unit: String,
 }
 
 impl MeshTarget<'_> {
+    fn defaults(&self) -> Result<&GeometryDefaults, String> {
+        self.defaults
+            .as_deref()
+            .ok_or_else(|| "a geometry (Geometry Workspace)".to_string())
+    }
+
     fn settings_after(&self, v: &MeshValues) -> Result<meshing::case_writer::MeshSettings, String> {
-        let geometry = self
-            .geometry
-            .ok_or_else(|| "a geometry (Geometry Workspace)".to_string())?;
+        let defaults = self.defaults()?;
         let mut new = self.mesh.settings_for_save();
-        let derived_base = meshing::resolution_defaults::default_base_cell_size(geometry);
+        let derived_base = defaults.base_cell_size();
         let base = match v.base_cell_size_factor {
             Some(f) => {
                 new.base_cell_size = Some(round_sig(f * derived_base));
@@ -122,8 +129,7 @@ impl MeshTarget<'_> {
         };
         if v.level_offset_min.is_some() || v.level_offset_max.is_some() {
             let max = meshing::case_writer::MAX_SURFACE_LEVEL as i32;
-            let derived =
-                meshing::resolution_defaults::default_surface_levels(geometry, self.patches, base);
+            let derived = defaults.surface_levels(base);
             let (lo, hi) = (
                 v.level_offset_min.unwrap_or(0),
                 v.level_offset_max.unwrap_or(0),
@@ -209,7 +215,7 @@ impl PresetTarget for MeshTarget<'_> {
     }
 
     fn unavailable(&self) -> Option<String> {
-        self.geometry
+        self.defaults
             .is_none()
             .then(|| "a geometry (Geometry Workspace)".to_string())
     }
@@ -238,14 +244,11 @@ impl PresetTarget for MeshTarget<'_> {
     }
 
     fn capture(&self) -> Result<PresetValues, String> {
-        let geometry = self
-            .geometry
-            .ok_or_else(|| "a geometry (Geometry Workspace)".to_string())?;
+        let defaults = self.defaults()?;
         let settings = self.mesh.settings_for_save();
-        let derived_base = meshing::resolution_defaults::default_base_cell_size(geometry);
+        let derived_base = defaults.base_cell_size();
         let base = settings.base_cell_size.unwrap_or(derived_base);
-        let derived =
-            meshing::resolution_defaults::default_surface_levels(geometry, self.patches, base);
+        let derived = defaults.surface_levels(base);
         // The offset of the first region the screen lists (every region of a preset-made mesh
         // shares it).
         let offsets = settings.surface_levels.iter().find_map(|l| {
@@ -590,8 +593,9 @@ mod tests {
         ));
         let mut target = MeshTarget {
             mesh: &mut mesh,
-            geometry: Some(&geometry),
-            patches: &patches,
+            defaults: Some(std::sync::Arc::new(GeometryDefaults::of(
+                &geometry, &patches,
+            ))),
             unit: "m".into(),
         };
         assert!(matches(&target, &preset(PresetKind::Mesh, "Medium")));
@@ -613,8 +617,7 @@ mod tests {
 
         let none = MeshTarget {
             mesh: &mut crate::screens::mesh_workspace::MeshWorkspace::default(),
-            geometry: None,
-            patches: &patches,
+            defaults: None,
             unit: "m".into(),
         };
         assert!(none.unavailable().is_some());

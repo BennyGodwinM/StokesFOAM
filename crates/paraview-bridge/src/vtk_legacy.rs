@@ -15,21 +15,37 @@ pub struct SelectedFace {
 }
 
 /// The faces of `cells` in an OpenFOAM mesh (`owner`/`neighbour` per face): each face bounding
-/// a selected cell once per selected cell it bounds.
-pub fn faces_of_cells(
-    faces: &[Vec<usize>],
+/// a selected cell once per selected cell it bounds. `faces` is any list of point-index rows: a
+/// nested `Vec<Vec<usize>>`, or the rows of a flat face list (`&[u32]` each), which are only
+/// copied for the faces selected.
+pub fn faces_of_cells<F, R, I>(
+    faces: F,
     owner: &[usize],
     neighbour: &[usize],
     cells: &[usize],
-) -> Vec<SelectedFace> {
+) -> Vec<SelectedFace>
+where
+    F: IntoIterator<Item = R>,
+    R: AsRef<[I]>,
+    I: Copy,
+    usize: TryFrom<I>,
+{
     let wanted: std::collections::BTreeSet<usize> = cells.iter().copied().collect();
     let mut out = Vec::new();
-    for (f, vertices) in faces.iter().enumerate() {
+    for (f, row) in faces.into_iter().enumerate() {
+        let mut vertices: Option<Vec<usize>> = None;
         for cell in [owner.get(f).copied(), neighbour.get(f).copied()]
             .into_iter()
             .flatten()
         {
             if wanted.contains(&cell) {
+                // An index that does not fit is out of range, which `write_faces` refuses.
+                let vertices = vertices.get_or_insert_with(|| {
+                    row.as_ref()
+                        .iter()
+                        .map(|&v| usize::try_from(v).unwrap_or(usize::MAX))
+                        .collect()
+                });
                 out.push(SelectedFace {
                     vertices: vertices.clone(),
                     cell,

@@ -13,6 +13,7 @@ use meshing::case_writer::{LengthUnit, MeshSettings};
 use meshing::layer_coverage::LayerCoverage;
 use meshing::poly_topology::{CellHighlight, PolyTopology};
 use meshing::quality_parser::QualityCheck;
+use meshing::resolution_defaults::GeometryDefaults;
 use meshing::runner::{run_mesh_sequence_with_kill, FailureCause, MeshRunOutcome, MeshStage};
 use meshing::suggested_fix::SuggestedFix;
 use meshing::yplus::{self, YPlusInputs};
@@ -213,6 +214,36 @@ fn load_topology(
     Ok(Arc::new(PolyTopology::load(case_dir)?.into_unit(unit)))
 }
 
+/// What the preset row's cached defaults were read from: the Geometry Workspace's
+/// `mesh_revision` and, per patch, its name and its face list's identity (address, length and a
+/// hash of up to 64 evenly spaced entries and the last). Patch face lists are replaced when a
+/// patch is named or changed, never edited in place, so a changed patch changes its key.
+type PresetDefaultsKey = (u64, Vec<(String, usize, usize, u64)>);
+
+fn preset_defaults_key(mesh_revision: u64, patches: &PatchSet) -> PresetDefaultsKey {
+    let faces = |f: &[u32]| {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let step = (f.len() / 64).max(1);
+        for &x in f.iter().step_by(step).chain(f.last()) {
+            h = (h ^ u64::from(x))
+                .wrapping_mul(0x0000_0100_0000_01B3)
+                .rotate_left(23);
+        }
+        (f.as_ptr() as usize, f.len(), h)
+    };
+    (
+        mesh_revision,
+        patches
+            .patches
+            .iter()
+            .map(|p| {
+                let (ptr, len, sample) = faces(&p.face_indices);
+                (p.name.clone(), ptr, len, sample)
+            })
+            .collect(),
+    )
+}
+
 pub struct MeshWorkspace {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -275,6 +306,11 @@ pub struct MeshWorkspace {
     pending_highlight: Option<usize>,
     /// The `revision` a restored outcome's topology was last read ahead for.
     prefetched_for: Option<u64>,
+    /// The preset row's geometry-derived defaults, with the surface revision and patch set they
+    /// were read for (`geometry_defaults`).
+    preset_defaults: Option<(PresetDefaultsKey, Arc<GeometryDefaults>)>,
+    /// How many times `geometry_defaults` read the surface (tests count these).
+    pub preset_defaults_reads: u64,
 
     /// TOR-02-tJ0k0k0: the snappyHexMesh settings the last run wrote (resolution from
     /// `resolution`, layers edited here); a Suggested Fix changes these before re-meshing.
@@ -394,6 +430,8 @@ impl Default for MeshWorkspace {
             topology_job: None,
             pending_highlight: None,
             prefetched_for: None,
+            preset_defaults: None,
+            preset_defaults_reads: 0,
             mesh_settings: MeshSettings::default(),
             resolution: ResolutionPanel::default(),
             meshed_geometry: None,
@@ -1647,6 +1685,33 @@ impl MeshWorkspace {
         self.resolution
             .parse(self.mesh_settings.layers, false)
             .unwrap_or_else(|_| self.mesh_settings.clone())
+    }
+
+    /// The geometry-derived defaults (base cell size, per-region target cell size) the preset
+    /// row compares every chip against, every frame. Read from the surface once per
+    /// `mesh_revision` and patch set; an unchanged surface costs a key comparison (BAS-08: a
+    /// 1 M triangle read per chip per frame overran the 50 ms frame budget). `None` with no
+    /// surface.
+    pub fn geometry_defaults(
+        &mut self,
+        mesh: Option<&TriangleMesh>,
+        mesh_revision: u64,
+        patches: &PatchSet,
+    ) -> Option<Arc<GeometryDefaults>> {
+        let Some(mesh) = mesh else {
+            self.preset_defaults = None;
+            return None;
+        };
+        let key = preset_defaults_key(mesh_revision, patches);
+        if let Some((at, defaults)) = &self.preset_defaults {
+            if *at == key {
+                return Some(defaults.clone());
+            }
+        }
+        let defaults = Arc::new(GeometryDefaults::of(mesh, patches));
+        self.preset_defaults_reads += 1;
+        self.preset_defaults = Some((key, defaults.clone()));
+        Some(defaults)
     }
 
     /// Restores saved settings into the screen (project load, recovery, undo/redo).

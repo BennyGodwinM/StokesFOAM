@@ -27,10 +27,14 @@ pub fn mesh_presets(ui: &mut egui::Ui, mesh: &mut MeshWorkspace, geometry: &Geom
         .length_unit
         .map(|u| u.label().to_string())
         .unwrap_or_default();
+    let defaults = mesh.geometry_defaults(
+        geometry.imported_mesh.as_deref(),
+        geometry.mesh_revision,
+        &geometry.patches,
+    );
     let mut target = MeshTarget {
         mesh,
-        geometry: geometry.imported_mesh.as_ref(),
-        patches: &geometry.patches,
+        defaults,
         unit,
     };
     crate::presets::picker(ui, &mut target, hid!("presets"));

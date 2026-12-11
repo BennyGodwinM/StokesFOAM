@@ -192,7 +192,7 @@ fn cell_bounds(topology: &PolyTopology, n_cells: usize) -> Vec<([f64; 3], [f64; 
         for c in cells {
             for &p in face {
                 for a in 0..3 {
-                    let v = topology.points[p][a] * 1000.0;
+                    let v = topology.points[p as usize][a] * 1000.0;
                     bounds[c].0[a] = bounds[c].0[a].min(v);
                     bounds[c].1[a] = bounds[c].1[a].max(v);
                 }
