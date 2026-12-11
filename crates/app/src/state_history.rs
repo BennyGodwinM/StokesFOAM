@@ -195,7 +195,9 @@ fn sections(state: &ProjectState) -> Vec<(String, Section)> {
     out.push(scalar(
         "First layer thickness",
         l.first_layer_thickness_m
-            .map_or("relative to the cell".to_string(), |t| format!("{} m", number(t))),
+            .map_or("relative to the cell".to_string(), |t| {
+                format!("{} m", number(t))
+            }),
     ));
     if let Some(cores) = m.num_cores {
         out.push(scalar("Core count", cores.to_string()));
