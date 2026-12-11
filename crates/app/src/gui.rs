@@ -2969,6 +2969,8 @@ impl StokesFoamApp {
     ) {
         // TOR-01-vMMxqON: restore the saved window placement, then track the live one.
         self.sync_window_placement();
+        // Issue #121: the Geometry view draws through the GPU renderer too.
+        self.geometry.render_state = wgpu_render_state.cloned();
 
         // Issue #50: only when the title changes — a viewport command requests a repaint, so
         // sending it every frame kept an idle window repainting (and burning CPU) forever.

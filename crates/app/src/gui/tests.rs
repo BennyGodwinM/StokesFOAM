@@ -14194,3 +14194,173 @@ fn test_tor_06_emazp5m_a_roll_back_works_after_a_legacy_case_setup_suppression()
     let _ = std::fs::remove_dir_all(&dir);
 }
 mod workspace_tests;
+
+/// A tapered, swept NACA 0012 wing (chord along X, thickness along Z, span along Y) as ASCII
+/// STL: `stations` spanwise sections of `2 * half` profile points, closed by fan caps. The
+/// triangles come out as the sides first, then the root cap, then the tip cap.
+fn naca_wing_stl(half: usize, stations: usize) -> String {
+    let thickness = |x: f32| {
+        0.6 * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x.powi(3)
+            - 0.1036 * x.powi(4))
+    };
+    // Closed profile loop: upper surface TE -> LE, then lower surface LE -> TE.
+    let mut profile = Vec::new();
+    for i in 0..half {
+        let x = 0.5 * (1.0 + (std::f32::consts::PI * i as f32 / half as f32).cos());
+        profile.push([x, thickness(x)]);
+    }
+    for i in 0..half {
+        let x = 0.5 * (1.0 - (std::f32::consts::PI * i as f32 / half as f32).cos());
+        profile.push([x, -thickness(x)]);
+    }
+    let n = profile.len();
+    let section = |j: usize| -> Vec<[f32; 3]> {
+        let s = j as f32 / (stations - 1) as f32;
+        let (chord, sweep) = (1.0 - 0.45 * s, 0.35 * s);
+        profile
+            .iter()
+            .map(|p| [sweep + chord * p[0], 2.4 * s, chord * p[1]])
+            .collect()
+    };
+    let sections: Vec<Vec<[f32; 3]>> = (0..stations).map(section).collect();
+    let mut tris: Vec<[[f32; 3]; 3]> = Vec::new();
+    for j in 0..stations - 1 {
+        for i in 0..n {
+            let k = (i + 1) % n;
+            let (a, b) = (sections[j][i], sections[j][k]);
+            let (c, d) = (sections[j + 1][i], sections[j + 1][k]);
+            tris.push([a, b, d]);
+            tris.push([a, d, c]);
+        }
+    }
+    for (j, flip) in [(0, true), (stations - 1, false)] {
+        let ring = &sections[j];
+        let mut c = [0.0f32; 3];
+        for p in ring {
+            for a in 0..3 {
+                c[a] += p[a] / n as f32;
+            }
+        }
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            tris.push(if flip { [c, b, a] } else { [c, a, b] });
+        }
+    }
+    let mut out = String::from("solid wing\n");
+    for t in tris {
+        out.push_str(" facet normal 0 0 0\n  outer loop\n");
+        for v in t {
+            out.push_str(&format!("   vertex {} {} {}\n", v[0], v[1], v[2]));
+        }
+        out.push_str("  endloop\n endfacet\n");
+    }
+    out.push_str("endsolid wing\n");
+    out
+}
+
+/// Viewer gallery (issue #121): the real app's Geometry workspace with an imported wing, captured
+/// off-screen through the same wgpu paint path as the window, in the dark and light themes at
+/// 1280x800 and 1920x1080 and at 2x scale. Writes PNGs to `STOKESFOAM_GALLERY` (default
+/// `docs/verification/viewer`). Run with
+/// `cargo test -p app --lib gui::tests::viewer_gallery -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes screenshots; run explicitly"]
+fn viewer_gallery() {
+    let Some(rs) = crate::viewer::tests::render_state() else {
+        return;
+    };
+    let out_dir = std::env::var("STOKESFOAM_GALLERY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/viewer")
+        });
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let shots = [
+        (
+            "geometry-dark-1920x1080",
+            Mode::Dark,
+            egui::vec2(1920.0, 1080.0),
+            1.0,
+        ),
+        (
+            "geometry-light-1920x1080",
+            Mode::Light,
+            egui::vec2(1920.0, 1080.0),
+            1.0,
+        ),
+        (
+            "geometry-dark-1280x800",
+            Mode::Dark,
+            egui::vec2(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "geometry-light-1280x800",
+            Mode::Light,
+            egui::vec2(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "geometry-dark-1280x800@2x",
+            Mode::Dark,
+            egui::vec2(1280.0, 800.0),
+            2.0,
+        ),
+    ];
+    for (name, mode, size, ppp) in shots {
+        let dir = unique_dir(&format!("gallery-{name}"));
+        let mut app = StokesFoamApp::from_persisted(PersistedState::default(), mode, false, None);
+        settle_detection(&mut app);
+        project_in(&mut app, &dir, "Wing Study", crate::project::Units::Meters);
+        let stl = dir.join("wing.stl");
+        std::fs::write(&stl, naca_wing_stl(64, 24)).unwrap();
+        app.geometry.import_from_path(&stl);
+        app.active_tab = 0;
+        let ctx = egui::Context::default();
+        let run = |app: &mut StokesFoamApp, ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(ppp),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            };
+            ctx.set_pixels_per_point(ppp);
+            ctx.run(input, |ctx| app.ui_frame(ctx, Some(&rs)))
+        };
+        // Every frame's texture changes are kept: the one capture at the end needs them all.
+        let mut textures = egui::TexturesDelta::default();
+        let mut output = run(&mut app, &ctx);
+        textures.append(std::mem::take(&mut output.textures_delta));
+        for _ in 0..40 {
+            if app.geometry.imported_mesh.is_some() && !app.geometry.viewer.is_preparing() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            output = run(&mut app, &ctx);
+            textures.append(std::mem::take(&mut output.textures_delta));
+        }
+        // Name the tip cap as its own patch and select a strip of the upper surface, so
+        // patch colours and the selection highlight both show.
+        let tris = app.geometry.imported_mesh.as_ref().unwrap().triangles.len() as u32;
+        app.geometry.selected_faces = (tris - 128..tris).collect();
+        app.geometry.name_selected_as_patch("tip");
+        app.geometry.selected_faces = (0..tris - 256).filter(|f| f % 256 < 24).collect();
+        // Let the textures settle (fonts, icons) and any camera transition finish.
+        for _ in 0..12 {
+            output = run(&mut app, &ctx);
+            textures.append(std::mem::take(&mut output.textures_delta));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        output.textures_delta = textures;
+        let (px, w, h) = crate::viewer::export::render_full_output(&ctx, &rs, output);
+        let path = out_dir.join(format!("{name}.png"));
+        crate::viewer::export::write_png(&path, &px, w, h).unwrap();
+        eprintln!("wrote {}", path.display());
+    }
+}
