@@ -16,12 +16,42 @@ pub(crate) fn strip_comments(text: &str) -> String {
         .join("\n")
 }
 
-/// Finds the first `<count>\n(\n...\n)` block — the FoamFile header's dictionary uses `{`/`}`,
-/// never a bare `(` line, so the first digit-only line immediately followed by a bare `(` line
-/// is always the list's own count, skipping the header.
+/// Finds the first list in `text` and returns its count and its items, one per line. Two forms:
+///
+/// - `<count>\n(\n...\n)` — the usual one, body lines kept as written. The FoamFile header's
+///   dictionary uses `{`/`}`, never a bare `(` line, so the first digit-only line immediately
+///   followed by a bare `(` line is always the list's own count, skipping the header.
+/// - `<count>(a b c)` on one line — OpenFOAM writes a list of 10 or fewer plain values (labels,
+///   scalars, vectors) this way, e.g. the 8 points of a one-cell mesh or a small field's
+///   `internalField nonuniform List<scalar> 4(1 2 3 4);`. Its items are split at top-level
+///   whitespace, so `(0 0 0) (1 0 0)` gives one vector per line.
+///
+/// Whichever form comes first in the text wins (a field's one-line `internalField` must not be
+/// passed over for a multi-line `value` list further down in `boundaryField`).
 pub(crate) fn find_count_and_list_body(text: &str) -> Option<(usize, String)> {
     let cleaned = strip_comments(text);
-    let lines: Vec<&str> = cleaned.lines().map(|l| l.trim()).collect();
+    let block = find_block_list(&cleaned);
+    let inline = find_inline_list(&cleaned);
+    match (block, inline) {
+        (Some((at_b, b)), Some((at_i, i))) => Some(if at_i < at_b { i } else { b }),
+        (Some((_, b)), None) => Some(b),
+        (None, Some((_, i))) => Some(i),
+        // A block that started but never closed (truncated write) also lands here.
+        (None, None) => None,
+    }
+}
+
+/// The `<count>\n(\n...\n)` form, with the byte offset of its count line; `None` when there
+/// is none or it never closes (a truncated write).
+fn find_block_list(cleaned: &str) -> Option<(usize, (usize, String))> {
+    let mut offsets = Vec::new();
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for line in cleaned.split_inclusive('\n') {
+        offsets.push(at);
+        lines.push(line.trim());
+        at += line.len();
+    }
     for i in 0..lines.len() {
         let Ok(count) = lines[i].parse::<usize>() else {
             continue;
@@ -40,7 +70,59 @@ pub(crate) fn find_count_and_list_body(text: &str) -> Option<(usize, String)> {
         if j >= lines.len() {
             return None; // no closing ")" — an incomplete/truncated write.
         }
-        return Some((count, body.join("\n")));
+        return Some((offsets[i], (count, body.join("\n"))));
+    }
+    None
+}
+
+/// The `<count>(...)` form, with the byte offset of its count. The count must start a word and
+/// be followed directly by `(`; the list must close on balanced parentheses (`None` if it never
+/// does — a truncated write).
+fn find_inline_list(cleaned: &str) -> Option<(usize, (usize, String))> {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let word_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if !(word_start && bytes[i].is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let digits_end = i + bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if bytes.get(digits_end) != Some(&b'(') {
+            i = digits_end;
+            continue;
+        }
+        let count: usize = cleaned[i..digits_end].parse().ok()?;
+        let mut depth = 0usize;
+        let mut items = Vec::new();
+        let mut item = String::new();
+        for c in cleaned[digits_end..].chars() {
+            match c {
+                '(' => {
+                    depth += 1;
+                    if depth > 1 {
+                        item.push(c);
+                    }
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if !item.is_empty() {
+                            items.push(std::mem::take(&mut item));
+                        }
+                        return Some((i, (count, items.join("\n"))));
+                    }
+                    item.push(c);
+                }
+                c if c.is_whitespace() && depth == 1 => {
+                    if !item.is_empty() {
+                        items.push(std::mem::take(&mut item));
+                    }
+                }
+                c => item.push(c),
+            }
+        }
+        return None; // unbalanced: truncated
     }
     None
 }
@@ -402,7 +484,9 @@ fn validate_mesh_consistency(
         return Err(PostProcessingError::Incomplete);
     }
     for face in faces {
-        if face.iter().any(|&idx| idx >= points.len()) {
+        // A face needs at least 3 points: an empty one (accepted by the binary reader when two
+        // offsets are equal) would divide by zero in `compute_cell_centers` and spread NaN.
+        if face.len() < 3 || face.iter().any(|&idx| idx >= points.len()) {
             return Err(PostProcessingError::Incomplete);
         }
     }
@@ -569,6 +653,19 @@ FoamFile
         assert_eq!(centers.len(), 2);
         assert_eq!(centers[0], [0.5, 0.5, 0.5]);
         assert_eq!(centers[1], [0.5, 0.5, 1.5]);
+    }
+
+    #[test]
+    fn test_single_line_lists_parse() {
+        // A one-cell blockMesh writes its 8 points on one line.
+        let points = parse_points(
+            "FoamFile\n{\n    version 2.0;\n    format ascii;\n    class vectorField;\n}\n\n8((0 0 0) (1 0 0) (1 1 0) (0 1 0) (0 0 1) (1 0 1) (1 1 1) (0 1 1))\n",
+        )
+        .expect("one-line points");
+        assert_eq!(points.len(), 8);
+        assert_eq!(points[6], [1.0, 1.0, 1.0]);
+        // A truncated one-line list is still incomplete.
+        assert!(parse_points("8((0 0 0) (1 0 0)").is_err());
     }
 
     #[test]
@@ -741,6 +838,17 @@ FoamFile
             validate_mesh_consistency(&points, &faces, &owner, &neighbour),
             Err(PostProcessingError::Incomplete)
         );
+    }
+
+    #[test]
+    fn test_validate_mesh_consistency_rejects_a_face_with_fewer_than_three_points() {
+        let points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for face in [vec![], vec![0, 1]] {
+            assert_eq!(
+                validate_mesh_consistency(&points, &[face], &[0], &[]),
+                Err(PostProcessingError::Incomplete)
+            );
+        }
     }
 
     #[test]

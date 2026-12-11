@@ -48,9 +48,23 @@ pub fn close_loop(mesh: &mut TriangleMesh, loop_: &OpenEdgeLoop) {
     if verts.len() < 3 {
         return;
     }
-    let anchor = verts[0];
-    for i in 1..(verts.len() - 1) {
-        mesh.triangles.push([anchor, verts[i], verts[i + 1]]);
+    // The loop's direction comes from the order boundary edges were found in, not from the
+    // surface. The cap must cross each boundary edge opposite to the triangle that already
+    // owns it, or its normals point inward and it subtracts its area's worth of volume. If a
+    // triangle already runs verts[0] -> verts[1], walk the loop the other way.
+    let (a, b) = (verts[0], verts[1]);
+    let owner_runs_forward = mesh
+        .triangles
+        .iter()
+        .any(|t| (0..3).any(|k| t[k] == a && t[(k + 1) % 3] == b));
+    let ordered: Vec<u32> = if owner_runs_forward {
+        verts.iter().rev().copied().collect()
+    } else {
+        verts.clone()
+    };
+    let anchor = ordered[0];
+    for i in 1..(ordered.len() - 1) {
+        mesh.triangles.push([anchor, ordered[i], ordered[i + 1]]);
     }
 }
 
@@ -58,15 +72,21 @@ pub fn close_loop(mesh: &mut TriangleMesh, loop_: &OpenEdgeLoop) {
 /// Re-runs the watertight check afterward so `remaining_open_loops` reflects reality rather
 /// than an assumption that fan triangulation always succeeds.
 pub fn repair(mesh: &mut TriangleMesh) -> RepairReport {
-    let volume_before = mesh.volume_magnitude();
     let loops = open_edge_loops(mesh);
     let loops_fixed = loops.iter().filter(|l| l.closed).count();
+    // An open mesh has no well-defined volume: the signed-tetrahedron sum depends on the apex
+    // it is taken from. Taking it from the centroid of the hole rims makes it independent of
+    // where the part sits in space, and for a single flat hole the apex lies in the hole's
+    // plane, so `volume_before` is the volume with that hole capped flat and a perfect repair
+    // reports ~0% change instead of a number that depends on the distance to the origin.
+    let apex = hole_rim_centroid(mesh, &loops);
+    let volume_before = mesh.volume_magnitude_about(apex);
 
     for loop_ in &loops {
         close_loop(mesh, loop_);
     }
 
-    let volume_after = mesh.volume_magnitude();
+    let volume_after = mesh.volume_magnitude_about(apex);
     let remaining_open_loops = open_edge_loops(mesh).len();
 
     RepairReport {
@@ -75,6 +95,23 @@ pub fn repair(mesh: &mut TriangleMesh) -> RepairReport {
         volume_after,
         remaining_open_loops,
     }
+}
+
+/// Mean position of the vertices on every open-edge loop, or the origin when there are none.
+fn hole_rim_centroid(mesh: &TriangleMesh, loops: &[OpenEdgeLoop]) -> [f64; 3] {
+    let mut sum = [0.0_f64; 3];
+    let mut n = 0usize;
+    for v in loops.iter().flat_map(|l| l.vertices.iter()) {
+        let p = mesh.vertices[*v as usize];
+        for k in 0..3 {
+            sum[k] += p[k] as f64;
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return [0.0; 3];
+    }
+    sum.map(|s| s / n as f64)
 }
 
 #[cfg(test)]
@@ -137,6 +174,42 @@ mod tests {
         );
     }
 
+    /// Whichever triangle of the cube is missing, the cap is wound like the surface around it:
+    /// the repaired volume is the cube's and every edge is crossed once in each direction.
+    #[test]
+    fn test_repair_cap_matches_the_surface_winding_for_every_hole() {
+        for removed in 0..12 {
+            let mut mesh = cube_with_one_hole();
+            mesh.triangles.insert(0, [0, 1, 2]); // the full cube again
+            let original = mesh.triangles.remove(removed);
+            let report = repair(&mut mesh);
+            assert_eq!(report.remaining_open_loops, 0, "hole {original:?}");
+            // The repaired cube is the unit cube again, and a flat cap over a flat hole is
+            // reported as no volume change wherever the hole sits.
+            assert!(
+                report.volume_change_percent() < 1e-6,
+                "hole {original:?}: reported change {}%",
+                report.volume_change_percent()
+            );
+            assert!(
+                (mesh.volume_magnitude() - 1.0).abs() < 1e-9,
+                "hole {original:?}: repaired volume {}",
+                mesh.volume_magnitude()
+            );
+            let mut directed = std::collections::HashSet::new();
+            for t in &mesh.triangles {
+                for k in 0..3 {
+                    assert!(
+                        directed.insert((t[k], t[(k + 1) % 3])),
+                        "hole {original:?}: edge {}->{} used twice in one direction",
+                        t[k],
+                        t[(k + 1) % 3]
+                    );
+                }
+            }
+        }
+    }
+
     /// Two holes sharing one vertex (a non-manifold junction) must not be fan-triangulated as
     /// if they were one ring: repair() must leave them open rather than silently splicing and
     /// closing them into corrupted geometry.
@@ -170,6 +243,29 @@ mod tests {
             mesh.triangles.len(),
             triangle_count_before,
             "no fan-triangulated triangles should have been added for an unclosed chain"
+        );
+    }
+
+    /// The reported change does not depend on where the part sits: the same holed cube far from
+    /// the origin reports the same ~0% as at the origin (it used to report ~20% for a hole
+    /// whose plane missed the origin, and a different figure after a translation).
+    #[test]
+    fn test_volume_change_percent_is_independent_of_position() {
+        let mut mesh = cube_with_one_hole();
+        mesh.triangles.insert(0, [0, 1, 2]);
+        mesh.triangles.remove(2); // a top triangle: its plane z = 1 misses the origin
+        for v in &mut mesh.vertices {
+            v[0] += 100.0;
+            v[1] -= 50.0;
+            v[2] += 25.0;
+        }
+        let report = repair(&mut mesh);
+        assert_eq!(report.remaining_open_loops, 0);
+        assert!((report.volume_after - 1.0).abs() < 1e-6);
+        assert!(
+            report.volume_change_percent() < 1e-4,
+            "got {}%",
+            report.volume_change_percent()
         );
     }
 

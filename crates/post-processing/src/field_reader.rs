@@ -528,6 +528,24 @@ internalField   nonuniform List<vector>
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 
+    /// OpenFOAM writes a field of 10 or fewer values on one line; it must parse, and must not
+    /// be passed over for a multi-line `value` list further down in `boundaryField`.
+    #[test]
+    fn test_single_line_nonuniform_fields_parse() {
+        let text = "FoamFile\n{\n    class volScalarField;\n}\ndimensions [0 2 -2 0 0 0 0];\n\ninternalField   nonuniform List<scalar> 4(1 2.5 -3e-2 4);\n\nboundaryField\n{\n    outlet\n    {\n        type calculated;\n        value nonuniform List<scalar>\n12\n(\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n)\n;\n    }\n}\n";
+        match parse_field_file(text).expect("one-line field") {
+            FieldData::NonUniform(values) => assert_eq!(values.len(), 4),
+            other => panic!("expected 4 values, got {other:?}"),
+        }
+        let vectors = "internalField nonuniform List<vector> 2((1 0 0) (0 1 0));\n";
+        match parse_field_file(vectors).expect("one-line vector field") {
+            FieldData::NonUniform(values) => {
+                assert_eq!(values[1], FieldValue::Vector([0.0, 1.0, 0.0]))
+            }
+            other => panic!("expected 2 vectors, got {other:?}"),
+        }
+    }
+
     /// A field list shorter than the mesh's cell count, or a `U` written as scalars, is
     /// `Incomplete` — never zero-filled downstream.
     #[test]

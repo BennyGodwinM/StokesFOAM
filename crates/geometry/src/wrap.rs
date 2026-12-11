@@ -209,31 +209,59 @@ impl TriangleIndex {
             .collect();
         let mut buckets: HashMap<Cell, Vec<u32>> = HashMap::new();
         let half_diagonal = 0.5 * 3f64.sqrt() * cell * (1.0 + 1e-9);
+        // Each triangle's cells are found by a flood fill from the cell of its first vertex
+        // over the 26 neighbours, keeping cells whose centre is within half a cell diagonal of
+        // the triangle (inside its box). Walking the triangle's whole box instead cost its
+        // volume in cells: a long sliver lying along a diagonal at a fine cell size meant ~1e9
+        // distance tests for a few thousand listed cells. The fill finds the same cells: every
+        // point of the triangle lies in a listed cell (its centre is within half a diagonal),
+        // those cells are connected as the triangle is, and any other listed cell is within
+        // one cell on each axis of one of them.
+        let cell_of = |v: V3| -> Cell {
+            let k = |axis: usize| ((v[axis] - origin[axis]) / cell).floor() as i64;
+            (k(0), k(1), k(2))
+        };
+        let mut seen: std::collections::HashSet<Cell> = std::collections::HashSet::new();
+        let mut frontier: Vec<Cell> = Vec::new();
         for (ti, tri) in triangles.iter().enumerate() {
-            let mut lo = [i64::MAX; 3];
-            let mut hi = [i64::MIN; 3];
-            for v in tri {
-                for axis in 0..3 {
-                    let k = ((v[axis] - origin[axis]) / cell).floor() as i64;
-                    lo[axis] = lo[axis].min(k);
-                    hi[axis] = hi[axis].max(k);
+            let corners = tri.map(cell_of);
+            let lo = [
+                corners.iter().map(|c| c.0).min().unwrap_or(0),
+                corners.iter().map(|c| c.1).min().unwrap_or(0),
+                corners.iter().map(|c| c.2).min().unwrap_or(0),
+            ];
+            let hi = [
+                corners.iter().map(|c| c.0).max().unwrap_or(0),
+                corners.iter().map(|c| c.1).max().unwrap_or(0),
+                corners.iter().map(|c| c.2).max().unwrap_or(0),
+            ];
+            seen.clear();
+            frontier.clear();
+            seen.insert(corners[0]);
+            frontier.push(corners[0]);
+            while let Some((i, j, k)) = frontier.pop() {
+                let center = [
+                    origin[0] + (i as f64 + 0.5) * cell,
+                    origin[1] + (j as f64 + 0.5) * cell,
+                    origin[2] + (k as f64 + 0.5) * cell,
+                ];
+                // A cell the triangle passes through has its centre within half a cell
+                // diagonal of the triangle; listing exactly those cells (a superset of the
+                // touched ones) keeps big triangles from flooding their whole box.
+                if point_to_triangle_distance(center, tri[0], tri[1], tri[2]) > half_diagonal {
+                    continue;
                 }
-            }
-            for i in lo[0]..=hi[0] {
-                for j in lo[1]..=hi[1] {
-                    for k in lo[2]..=hi[2] {
-                        let center = [
-                            origin[0] + (i as f64 + 0.5) * cell,
-                            origin[1] + (j as f64 + 0.5) * cell,
-                            origin[2] + (k as f64 + 0.5) * cell,
-                        ];
-                        // A cell the triangle passes through has its centre within half a cell
-                        // diagonal of the triangle; listing exactly those cells (a superset of
-                        // the touched ones) keeps big triangles from flooding their whole AABB.
-                        if point_to_triangle_distance(center, tri[0], tri[1], tri[2])
-                            <= half_diagonal
-                        {
-                            buckets.entry((i, j, k)).or_default().push(ti as u32);
+                buckets.entry((i, j, k)).or_default().push(ti as u32);
+                for di in -1..=1 {
+                    for dj in -1..=1 {
+                        for dk in -1..=1 {
+                            let next = (i + di, j + dj, k + dk);
+                            let inside = (lo[0]..=hi[0]).contains(&next.0)
+                                && (lo[1]..=hi[1]).contains(&next.1)
+                                && (lo[2]..=hi[2]).contains(&next.2);
+                            if inside && seen.insert(next) {
+                                frontier.push(next);
+                            }
                         }
                     }
                 }
@@ -647,7 +675,9 @@ pub fn wrap_surface_with_control(
             ])
         })
         .sum();
-    let estimated_voxels = (area / (h * h)).ceil() as u64 * voxels_per_cell;
+    // Saturating: a large part at a tiny typed resolution must be refused as too fine, not
+    // overflow (a panic in debug builds, a wrapped small count that passes in release).
+    let estimated_voxels = ((area / (h * h)).ceil() as u64).saturating_mul(voxels_per_cell);
     if estimated_voxels > MAX_CANDIDATE_VOXELS {
         return Err(WrapError::TooFine {
             candidate_voxels: estimated_voxels,
@@ -978,6 +1008,17 @@ mod tests {
         }
     }
 
+    /// A resolution far too fine for the part is refused as too fine — the voxel estimate
+    /// saturates instead of overflowing.
+    #[test]
+    fn test_wrap_refuses_an_absurdly_fine_resolution_without_overflow() {
+        let original = two_overlapping_parts_with_gaps();
+        assert!(matches!(
+            wrap_surface(&original, 1e-12),
+            Err(WrapError::TooFine { .. })
+        ));
+    }
+
     /// Cancelling stops the wrap with `Cancelled` instead of a result.
     #[test]
     fn test_cancelled_wrap_returns_cancelled() {
@@ -1008,6 +1049,75 @@ mod tests {
                 "{p:?}: {indexed} vs {brute}"
             );
         }
+    }
+
+    /// The index lists exactly the cells within half a cell diagonal of each triangle (the
+    /// brute-force walk over the triangle's whole box), and a long sliver along a diagonal at
+    /// a fine cell size is indexed quickly instead of testing every cell of its box (~1e9).
+    #[test]
+    fn test_index_lists_the_same_cells_as_a_full_box_walk_and_slivers_stay_cheap() {
+        let mesh = two_overlapping_parts_with_gaps();
+        let (origin, cell) = ([-3.0, -3.0, -3.0], 0.37);
+        let index = TriangleIndex::new(&mesh, origin, cell);
+        let half_diagonal = 0.5 * 3f64.sqrt() * cell * (1.0 + 1e-9);
+        let mut expected: HashMap<Cell, Vec<u32>> = HashMap::new();
+        for (ti, tri) in index.triangles.iter().enumerate() {
+            let cell_of = |v: V3, a: usize| ((v[a] - origin[a]) / cell).floor() as i64;
+            let lo = |a: usize| tri.iter().map(|v| cell_of(*v, a)).min().unwrap();
+            let hi = |a: usize| tri.iter().map(|v| cell_of(*v, a)).max().unwrap();
+            for i in lo(0)..=hi(0) {
+                for j in lo(1)..=hi(1) {
+                    for k in lo(2)..=hi(2) {
+                        let c = [
+                            origin[0] + (i as f64 + 0.5) * cell,
+                            origin[1] + (j as f64 + 0.5) * cell,
+                            origin[2] + (k as f64 + 0.5) * cell,
+                        ];
+                        let d = point_to_triangle_distance(c, tri[0], tri[1], tri[2]);
+                        // Cells right at the boundary may round either way.
+                        if d <= half_diagonal * (1.0 - 1e-9) {
+                            expected.entry((i, j, k)).or_default().push(ti as u32);
+                        } else if d > half_diagonal * (1.0 + 1e-9) {
+                            assert!(
+                                !index
+                                    .buckets
+                                    .get(&(i, j, k))
+                                    .is_some_and(|b| b.contains(&(ti as u32))),
+                                "triangle {ti} listed in far cell {:?}",
+                                (i, j, k)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for (key, tris) in &expected {
+            let got = index.buckets.get(key).cloned().unwrap_or_default();
+            for t in tris {
+                assert!(got.contains(t), "cell {key:?} is missing triangle {t}");
+            }
+            let mut dedup = got.clone();
+            dedup.dedup();
+            assert_eq!(dedup, got, "cell {key:?} lists a triangle twice");
+        }
+
+        // A 100-unit sliver along the body diagonal at h = 0.01: its box is 1e12 cells.
+        let sliver = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [100.0, 100.0, 100.0],
+                [100.0, 100.0, 100.01],
+            ],
+            triangles: vec![[0, 1, 2]],
+        };
+        let started = std::time::Instant::now();
+        let index = TriangleIndex::new(&sliver, [-0.01; 3], 0.01);
+        assert!(!index.buckets.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

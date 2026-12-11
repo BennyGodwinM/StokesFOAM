@@ -715,6 +715,15 @@ fn fv_schemes_text(state: &WizardState) -> String {
     )
 }
 
+/// `fvSolution`'s `residualControl` criteria, which OpenFOAM applies to each field's *Initial*
+/// residual, as defaulted in the Case Setup wizard (`wizard_state`'s `residual_*_text`). `run_control::residual` judges "Converged" against these same values, so the GUI
+/// and the solver agree on when a run with the default targets has converged.
+pub const RESIDUAL_CONTROL_P: f64 = 1e-4;
+/// See `RESIDUAL_CONTROL_P`: `U` (every solved component).
+pub const RESIDUAL_CONTROL_U: f64 = 1e-5;
+/// See `RESIDUAL_CONTROL_P`: `k` and its dissipation field (`epsilon`/`omega`).
+pub const RESIDUAL_CONTROL_TURBULENCE: f64 = 1e-5;
+
 /// PHY-07: the residual targets and relaxation factors are the user's values, written exactly as
 /// entered (Rust's shortest round-trip form of the parsed number), and SIMPLEC adds
 /// `consistent yes;` to the pressure-velocity loop.

@@ -160,12 +160,40 @@ pub struct ForceCoeffsTail {
     polls_since_search: u32,
     /// The columns the file's header line named (read once it has been tailed).
     columns: Option<CoeffColumns>,
+    /// Coefficient files that already existed when the run started, with their length then. A
+    /// file still at that length belongs to an earlier run and is never tailed: a re-run writes
+    /// `coefficient_0.dat` beside the old file, and a resume writes under `<startTime>/`, so
+    /// without this the plot (and a monitored-quantity criterion) would read the old run.
+    stale: Vec<(PathBuf, u64)>,
     /// REL-15: a resumed run reads only a file in a start-time folder at least this late.
     pub min_start: Option<f64>,
 }
 
 impl ForceCoeffsTail {
     pub const SEARCH_EVERY_POLLS: u32 = 20;
+
+    /// How much older than the run's start a coefficient file must be to count as an earlier
+    /// run's. The margin keeps a file written moments before the start (by the caller, or by a
+    /// solver clock running slightly ahead) from being ignored.
+    pub const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A tail for a run about to start in `case_dir`: every coefficient file already there and
+    /// last written more than `STALE_AGE` ago is remembered as stale and ignored unless it grows.
+    pub fn ignoring_existing(case_dir: &Path) -> Self {
+        let now = std::time::SystemTime::now();
+        Self {
+            stale: force_coeffs_candidates(case_dir)
+                .into_iter()
+                .filter(|c| {
+                    c.modified
+                        .and_then(|m| now.duration_since(m).ok())
+                        .is_some_and(|age| age > Self::STALE_AGE)
+                })
+                .map(|c| (c.path, c.len))
+                .collect(),
+            ..Self::default()
+        }
+    }
 
     /// New samples appended since the last call (empty when nothing new arrived). If the file
     /// shrank (rewritten from scratch), `Reset` is returned with every sample in it.
@@ -177,7 +205,11 @@ impl ForceCoeffsTail {
                 return TailUpdate::Appended(Vec::new());
             }
             self.polls_since_search = 1;
-            self.path = find_force_coeffs_file_from(case_dir, self.min_start);
+            let (stale, min_start) = (&self.stale, self.min_start);
+            self.path = newest(force_coeffs_candidates(case_dir).into_iter().filter(|c| {
+                starts_at_least(&c.path, min_start)
+                    && !stale.iter().any(|(p, len)| *p == c.path && *len == c.len)
+            }));
         }
         let Some(path) = self.path.clone() else {
             return TailUpdate::Appended(Vec::new());
@@ -227,56 +259,103 @@ pub enum TailUpdate {
 }
 
 /// Finds the forceCoeffs function object's output file under `case_dir/postProcessing`. Real
-/// OpenFOAM nests it under `postProcessing/<functionObjectName>/<startTime>/<file>`; this walks
-/// for a file named either `coefficient.dat` (ESI OpenFOAM v2406) or `forceCoeffs.dat`
-/// (OpenFOAM 11).
+/// OpenFOAM nests it under `postProcessing/<functionObjectName>/<startTime>/<file>`, named
+/// `coefficient.dat` (ESI OpenFOAM v2406) or `forceCoeffs.dat` (OpenFOAM 11) — or, when that
+/// name is already taken by an earlier run, `coefficient_<startTime>.dat`. With several, the
+/// most recently written one is the latest run's (a resume writes a new `<startTime>/` folder,
+/// and `read_dir` order would otherwise pick the old `0/` file).
 pub fn find_force_coeffs_file(case_dir: &Path) -> Option<PathBuf> {
     find_force_coeffs_file_from(case_dir, None)
 }
 
-/// REL-15: like `find_force_coeffs_file`, but a run that wrote several start-time folders
-/// (`postProcessing/<name>/0/`, then `.../500/` after a resume) gives the file in the newest
-/// one. With `min_start`, only folders whose time is at least that count (a resumed run must
-/// not re-read the stopped run's file while its own does not exist yet).
+/// REL-15: like `find_force_coeffs_file`, but with `min_start` only files in a start-time folder
+/// (`postProcessing/<name>/<startTime>/`) at least that late count (a resumed run must not
+/// re-read the stopped run's file while its own does not exist yet).
 pub fn find_force_coeffs_file_from(case_dir: &Path, min_start: Option<f64>) -> Option<PathBuf> {
-    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+    newest(
+        force_coeffs_candidates(case_dir)
+            .into_iter()
+            .filter(|c| starts_at_least(&c.path, min_start)),
+    )
+}
+
+struct Candidate {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn is_force_coeffs_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".dat") else {
+        return false;
+    };
+    ["coefficient", "forceCoeffs"].iter().any(|base| {
+        stem.strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+    })
+}
+
+fn force_coeffs_candidates(case_dir: &Path) -> Vec<Candidate> {
+    fn walk(dir: &Path, out: &mut Vec<Candidate>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                walk(&path, found);
-            } else if matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some("coefficient.dat") | Some("forceCoeffs.dat")
-            ) {
-                found.push(path);
+                walk(&path, out);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_force_coeffs_name)
+            {
+                let meta = entry.metadata().ok();
+                out.push(Candidate {
+                    len: meta.as_ref().map_or(0, |m| m.len()),
+                    modified: meta.and_then(|m| m.modified().ok()),
+                    path,
+                });
             }
         }
     }
-    let start_of = |path: &PathBuf| {
-        path.parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-    };
-    let mut found = Vec::new();
-    walk(&case_dir.join("postProcessing"), &mut found);
-    found
-        .into_iter()
-        .filter(|p| match min_start {
-            Some(min) => start_of(p).is_some_and(|t| t >= min),
-            None => true,
-        })
+    let mut out = Vec::new();
+    walk(&case_dir.join("postProcessing"), &mut out);
+    out
+}
+
+/// REL-15: the start time a file's folder names (`postProcessing/<name>/<startTime>/<file>`).
+fn start_of(path: &Path) -> Option<f64> {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// True when there is no `min_start`, or the file's start-time folder is at least that late.
+fn starts_at_least(path: &Path, min_start: Option<f64>) -> bool {
+    match min_start {
+        Some(min) => start_of(path).is_some_and(|t| t >= min),
+        None => true,
+    }
+}
+
+/// The latest run's candidate: the newest start-time folder (REL-15: a resume writes
+/// `<startTime>/` beside `0/`), then the most recently modified file in it (a re-run writes
+/// `coefficient_0.dat` beside the old file), then the later path name, so the choice never
+/// depends on `read_dir` order.
+fn newest(candidates: impl Iterator<Item = Candidate>) -> Option<PathBuf> {
+    candidates
         .max_by(|a, b| {
             let (ta, tb) = (
-                start_of(a).unwrap_or(f64::MIN),
-                start_of(b).unwrap_or(f64::MIN),
+                start_of(&a.path).unwrap_or(f64::MIN),
+                start_of(&b.path).unwrap_or(f64::MIN),
             );
-            ta.total_cmp(&tb).then_with(|| b.cmp(a))
+            ta.total_cmp(&tb)
+                .then_with(|| a.modified.cmp(&b.modified))
+                .then_with(|| a.path.cmp(&b.path))
         })
+        .map(|c| c.path)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,5 +719,114 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].cd, 0.6);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unique_case(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-fc-{tag}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn set_age(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// A file written just before the run starts is not mistaken for an earlier run's.
+    #[test]
+    fn test_tail_keeps_a_file_written_just_before_the_start() {
+        let case = unique_case("fresh");
+        let dir = case.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("forceCoeffs.dat"),
+            format!("{HEADER}1\t0.5\t0.25\t0.1\n"),
+        )
+        .unwrap();
+        let mut tail = ForceCoeffsTail::ignoring_existing(&case);
+        let samples = match tail.poll(&case) {
+            TailUpdate::Appended(v) | TailUpdate::Reset(v) => v,
+        };
+        assert_eq!(samples.len(), 1);
+        let _ = std::fs::remove_dir_all(&case);
+    }
+
+    const HEADER: &str = "# Time\tCd\tCl\tCmPitch\n";
+
+    #[test]
+    fn test_force_coeffs_file_names_include_the_suffixed_form() {
+        assert!(is_force_coeffs_name("coefficient.dat"));
+        assert!(is_force_coeffs_name("coefficient_0.dat"));
+        assert!(is_force_coeffs_name("forceCoeffs.dat"));
+        assert!(is_force_coeffs_name("forceCoeffs_500.dat"));
+        assert!(!is_force_coeffs_name("coefficients.dat"));
+        assert!(!is_force_coeffs_name("forces.dat"));
+        assert!(!is_force_coeffs_name("coefficient.dat.bak"));
+    }
+
+    /// A re-run or resume: the old run's file is left in place and must not be the one the new
+    /// run's tail reads — only the file the new run writes.
+    #[test]
+    fn test_tail_ignores_the_previous_runs_file() {
+        let case = unique_case("stale");
+        let old_dir = case.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(
+            old_dir.join("coefficient.dat"),
+            format!("{HEADER}1\t9\t9\t9\n"),
+        )
+        .unwrap();
+        set_age(&old_dir.join("coefficient.dat"), 3600);
+
+        let mut tail = ForceCoeffsTail::ignoring_existing(&case);
+        match tail.poll(&case) {
+            TailUpdate::Appended(v) => assert!(v.is_empty(), "old run's samples: {v:?}"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // The new run writes beside it (ESI's `_<startTime>` name when the old one exists).
+        std::fs::write(
+            old_dir.join("coefficient_0.dat"),
+            format!("{HEADER}1\t0.5\t0.25\t0.1\n"),
+        )
+        .unwrap();
+        tail.polls_since_search = ForceCoeffsTail::SEARCH_EVERY_POLLS;
+        let samples = match tail.poll(&case) {
+            TailUpdate::Appended(v) | TailUpdate::Reset(v) => v,
+        };
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        assert_eq!(samples[0].cd, 0.5);
+        let _ = std::fs::remove_dir_all(&case);
+    }
+
+    /// After a resume there are files under `0/` and `<startTime>/`; the newest is the run's.
+    #[test]
+    fn test_find_picks_the_most_recently_written_file() {
+        let case = unique_case("newest");
+        let base = case.join("postProcessing/forceCoeffs1");
+        std::fs::create_dir_all(base.join("0")).unwrap();
+        std::fs::create_dir_all(base.join("500")).unwrap();
+        std::fs::write(base.join("500/coefficient.dat"), HEADER).unwrap();
+        std::fs::write(base.join("0/coefficient.dat"), HEADER).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(base.join("0/coefficient.dat"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(
+            find_force_coeffs_file(&case),
+            Some(base.join("500/coefficient.dat"))
+        );
+        let _ = std::fs::remove_dir_all(&case);
     }
 }

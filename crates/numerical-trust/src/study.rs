@@ -654,21 +654,36 @@ fn copy_dir_all(src: &Path, dst: &Path, cancelled: &AtomicBool) -> io::Result<()
     Ok(())
 }
 
-/// The mesh's cell count, from `constant/polyMesh/owner` (every cell owns at least one face,
-/// so the largest owner index + 1 is the cell count).
+/// The mesh's cell count: the largest cell index in `constant/polyMesh/owner` or `neighbour`,
+/// plus one. Read with the format-aware `foam_files::read_labels`, so a case written with
+/// `writeFormat binary` works too. `neighbour` matters: OpenFOAM orders internal faces with the
+/// lower-numbered cell as owner, so the highest-numbered cell owns a face only if it touches
+/// the boundary — an interior last cell appears only in `neighbour`, and `max(owner) + 1`
+/// would undercount the mesh (and skew the GCI refinement ratios).
 pub fn read_cell_count(case_dir: &Path) -> Result<usize, String> {
-    let path = case_dir.join("constant").join("polyMesh").join("owner");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| "has no mesh (constant/polyMesh/owner)".to_string())?;
-    let owner = post_processing::poly_mesh::parse_owner_or_neighbour(&text)
-        .map_err(|_| "has an unreadable mesh owner file".to_string())?;
+    let mesh_dir = case_dir.join("constant").join("polyMesh");
+    let owner_path = mesh_dir.join("owner");
+    if !owner_path.is_file() {
+        return Err("has no mesh (constant/polyMesh/owner)".to_string());
+    }
+    let owner = read_mesh_labels(&owner_path)
+        .ok_or_else(|| "has an unreadable mesh owner file".to_string())?;
+    // A mesh with a single cell (or no internal faces) may have no neighbour file entries.
+    let neighbour_path = mesh_dir.join("neighbour");
+    let neighbour = if neighbour_path.is_file() {
+        read_mesh_labels(&neighbour_path)
+            .ok_or_else(|| "has an unreadable mesh neighbour file".to_string())?
+    } else {
+        Vec::new()
+    };
     let max = *owner
         .iter()
+        .chain(neighbour.iter())
         .max()
         .ok_or_else(|| "has an empty mesh".to_string())?;
-    // Every cell owns at least one face, so a valid mesh never has more cells than faces. A
-    // larger index means a corrupt (or hostile) owner file — rejected rather than trusted,
-    // which also rules out `max + 1` overflowing.
+    // A valid mesh never has more cells than faces. A larger index means a corrupt (or
+    // hostile) mesh file — rejected rather than trusted, which also rules out `max + 1`
+    // overflowing.
     if max >= owner.len() {
         return Err(format!(
             "has a corrupt mesh owner file (cell index {max} with only {} faces)",
@@ -676,6 +691,16 @@ pub fn read_cell_count(case_dir: &Path) -> Result<usize, String> {
         ));
     }
     Ok(max + 1)
+}
+
+/// An `owner`/`neighbour` label list: through the header-aware (ascii or binary) reader first,
+/// then as a bare ascii list for a file with no `FoamFile` header.
+fn read_mesh_labels(path: &Path) -> Option<Vec<usize>> {
+    if let Ok(labels) = post_processing::foam_files::read_labels(path) {
+        return Some(labels);
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    post_processing::poly_mesh::parse_owner_or_neighbour(&text).ok()
 }
 
 fn read_final_values(case_dir: &Path) -> Result<ForceValues, String> {
@@ -1786,6 +1811,20 @@ pub(crate) mod tests {
         assert!(err.contains("corrupt mesh owner file"), "{err}");
         write_owner(&root, 5);
         assert_eq!(read_cell_count(&root), Ok(5));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The highest-numbered cell owns a face only if it touches the boundary; an interior last
+    /// cell appears only in `neighbour`, so it must count too. Here 3 cells in a row, the last
+    /// face list ordered so cell 2 never owns a face: owner max is 1, but there are 3 cells.
+    #[test]
+    fn test_read_cell_count_counts_a_cell_that_appears_only_as_neighbour() {
+        let root = unique_dir("owner-neighbour");
+        let dir = root.join("constant").join("polyMesh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("owner"), "4\n(\n0\n1\n0\n1\n)\n").unwrap();
+        std::fs::write(dir.join("neighbour"), "2\n(\n1\n2\n)\n").unwrap();
+        assert_eq!(read_cell_count(&root), Ok(3));
         let _ = std::fs::remove_dir_all(&root);
     }
 

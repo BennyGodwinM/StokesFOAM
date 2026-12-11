@@ -235,13 +235,13 @@ fn achieved(base: f64) -> [f64; 3] {
 }
 
 fn assert_size(bounds: &([f64; 3], [f64; 3]), want: [f64; 3], what: &str) {
-    for a in 0..3 {
+    for (a, &want_a) in want.iter().enumerate() {
         let got = bounds.1[a] - bounds.0[a];
-        let err = (got - want[a]).abs() / want[a];
+        let err = (got - want_a).abs() / want_a;
         assert!(
             err < 0.01,
             "{what}: axis {a} edge {got:.4} mm vs {:.4} mm ({:.3}% off)",
-            want[a],
+            want_a,
             err * 100.0
         );
     }
