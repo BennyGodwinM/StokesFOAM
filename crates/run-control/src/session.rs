@@ -16,7 +16,9 @@ use crate::convergence::{self, ConvergenceCriterion};
 use crate::force_coeffs::{ForceCoeffSample, ForceCoeffsTail, TailUpdate};
 use crate::residual::{is_converged, ResidualAccumulator, ResidualSample};
 use std::path::{Path, PathBuf};
-use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation, SolverCommand};
+use wsl2_bridge::{
+    Backend, BackendError, DetachedProcess, OpenFoamInstallation, RunFiles, SolverCommand,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -54,6 +56,9 @@ pub enum RunFailure {
     },
     /// A later stage could not even be started (problem text from the backend).
     StartFailed(String),
+    /// REL-11: the solver this run reconnected to had ended while StokesFOAM was closed, left
+    /// no exit code, and its log does not end with OpenFOAM's `End` line.
+    EndedUnobserved { program: String },
 }
 
 impl std::fmt::Display for RunFailure {
@@ -84,6 +89,11 @@ impl std::fmt::Display for RunFailure {
                 write!(f, "{program} exited with code {code}")
             }
             RunFailure::StartFailed(message) => write!(f, "{message}"),
+            RunFailure::EndedUnobserved { program } => write!(
+                f,
+                "{program} ended while StokesFOAM was closed without finishing its run (its log \
+                 does not end with 'End'); the log shows the cause"
+            ),
         }
     }
 }
@@ -190,6 +200,10 @@ pub struct RunSession {
     case_dir_arg: String,
     num_cores: u32,
     stage: Stage,
+    /// REL-11: this session reconnected to a solver an earlier run of the app started.
+    reattached: bool,
+    /// REL-11: the solver is started detached (`start_with`).
+    detach: bool,
     /// Issue #79: the times the recovery reconstruct must have written at the case root.
     recovering_times: Vec<String>,
     /// Issue #79: set when this run archived an earlier decomposition (`archive_note`), shown on
@@ -568,6 +582,19 @@ fn move_into(dirs: &[PathBuf], target: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// REL-11: the file in the case folder a detached solver writes its exit code to.
+pub const SOLVER_EXIT_FILE: &str = ".stokesfoam-solver-exit";
+
+/// REL-11: where the solver's output (`log.<solver>`, OpenFOAM's own naming) and exit code go,
+/// as WSL2 paths inside the case folder `case_dir_arg`.
+pub fn solver_run_files(case_dir_arg: &str, solver_program: &str) -> RunFiles {
+    let dir = case_dir_arg.trim_end_matches('/');
+    RunFiles {
+        log: format!("{dir}/log.{solver_program}"),
+        exit_file: format!("{dir}/{SOLVER_EXIT_FILE}"),
+    }
+}
+
 /// The one-line note shown on S-04 (and logged) when a run started after archiving.
 pub fn archive_note(id: &str) -> String {
     format!(
@@ -780,8 +807,22 @@ impl RunSession {
     pub fn start(
         installation: &OpenFoamInstallation,
         case_dir: &Path,
+        backend: Box<dyn Backend + Send>,
+        num_cores: u32,
+    ) -> Result<Self, BackendError> {
+        Self::start_with(installation, case_dir, backend, num_cores, false)
+    }
+
+    /// REL-11: `start`, with the solver itself started detached (`Backend::start_detached`)
+    /// when `detach` is set: it keeps running if the app stops, and `solver_process` gives
+    /// what the Run History records to reconnect to it (`reattach`). The GUI detaches; a
+    /// headless sweep, which nothing would reconnect, does not.
+    pub fn start_with(
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
         mut backend: Box<dyn Backend + Send>,
         num_cores: u32,
+        detach: bool,
     ) -> Result<Self, BackendError> {
         // Issue #101 review: a stopped process of this case that could not be confirmed ended
         // may still be writing to it.
@@ -875,7 +916,13 @@ impl RunSession {
         } else {
             let mut args = solver.args.clone();
             args.extend(["-case".to_string(), case_dir_arg.clone()]);
-            backend.start(distribution, solver.program, &args)?;
+            // REL-11: detached, so the solve carries on if the app stops.
+            if detach {
+                let files = solver_run_files(&case_dir_arg, solver.program);
+                backend.start_detached(distribution, solver.program, &args, &files)?;
+            } else {
+                backend.start(distribution, solver.program, &args)?;
+            }
             Stage::Solving
         };
 
@@ -887,22 +934,81 @@ impl RunSession {
             ));
         }
 
-        Ok(Self {
+        let mut session = Self::assemble(
             backend,
-            distribution: distribution.to_string(),
+            installation,
+            case_dir,
+            case_dir_arg,
+            num_cores,
+            stage,
+        );
+        session.detach = detach;
+        session.recovering_times = recovering_times;
+        session.archive_note = archive_note;
+        session.log_text = log_text;
+        Ok(session)
+    }
+
+    /// REL-11: reconnects to the solver of an earlier run of the app that kept running after
+    /// the app stopped (`process`, from the Run History). Its whole log is read again from the
+    /// first line, so every residual sample is rebuilt (the history has no gap), and the run
+    /// carries on as if this session had started it: live residuals, Stop, convergence and,
+    /// for a parallel run, the reconstruct once it ends. A solver that has already ended is
+    /// read to its end and reported Converged/Finished/Failed by its exit code (or log).
+    pub fn reattach(
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
+        mut backend: Box<dyn Backend + Send>,
+        num_cores: u32,
+        process: &DetachedProcess,
+    ) -> Result<Self, BackendError> {
+        let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
+            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+        backend.reattach(&installation.distribution, process)?;
+        let mut session = Self::assemble(
+            backend,
+            installation,
+            case_dir,
+            case_dir_arg,
+            num_cores.max(1),
+            Stage::Solving,
+        );
+        session.reattached = true;
+        session.detach = true;
+        session.log_text = format!(
+            "StokesFOAM: reconnected to {} (Linux process {}), which kept running while \
+             StokesFOAM was closed; its log is read again from the start\n",
+            process.program, process.pid
+        );
+        Ok(session)
+    }
+
+    fn assemble(
+        backend: Box<dyn Backend + Send>,
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
+        case_dir_arg: String,
+        num_cores: u32,
+        stage: Stage,
+    ) -> Self {
+        Self {
+            backend,
+            distribution: installation.distribution.clone(),
             installation: installation.clone(),
-            solver,
+            solver: installation.version.solver_command(),
             case_dir: case_dir.to_path_buf(),
             case_dir_arg,
             num_cores,
             stage,
-            recovering_times,
-            archive_note,
+            reattached: false,
+            detach: false,
+            recovering_times: Vec::new(),
+            archive_note: None,
             accumulator: ResidualAccumulator::default(),
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
             force_coeffs_tail: ForceCoeffsTail::default(),
-            log_text,
+            log_text: String::new(),
             status: RunStatus::Running,
             failure: None,
             convergence_criterion: None,
@@ -918,6 +1024,29 @@ impl RunSession {
             final_write_note: None,
             residual_notice: None,
             original_stop_at: None,
+        }
+    }
+
+    /// REL-11: the solver process this run is waiting on, once the backend knows its Linux id
+    /// — what the Run History records so a later start of the app can reconnect to it. `None`
+    /// before the solve stage, and once it is over.
+    pub fn solver_process(&self) -> Option<DetachedProcess> {
+        if !self.detach
+            || !matches!(self.stage, Stage::Solving | Stage::FinalWrite { .. })
+            || self.status != RunStatus::Running
+        {
+            return None;
+        }
+        let pid = self.backend.process_id()?;
+        let program = if self.num_cores > 1 {
+            "mpirun"
+        } else {
+            self.solver.program
+        };
+        Some(DetachedProcess {
+            pid,
+            program: program.to_string(),
+            files: solver_run_files(&self.case_dir_arg, self.solver.program),
         })
     }
 
@@ -1231,6 +1360,7 @@ impl RunSession {
         match self.backend.try_wait() {
             Some(Ok(0)) => {
                 let case_dir_arg = self.case_dir_arg.clone();
+                let case_dir_arg_for_files = case_dir_arg.clone();
                 self.log_text.push_str(&format!(
                     "Running {} in parallel on {} processes\n",
                     self.solver.program, self.num_cores
@@ -1242,7 +1372,14 @@ impl RunSession {
                 ];
                 args.extend(self.solver.args.iter().cloned());
                 args.extend(["-parallel".to_string(), "-case".to_string(), case_dir_arg]);
-                let start_result = self.backend.start(&self.distribution, "mpirun", &args);
+                // REL-11: detached, so the solve carries on if the app stops.
+                let start_result = if self.detach {
+                    let files = solver_run_files(&case_dir_arg_for_files, self.solver.program);
+                    self.backend
+                        .start_detached(&self.distribution, "mpirun", &args, &files)
+                } else {
+                    self.backend.start(&self.distribution, "mpirun", &args)
+                };
                 match start_result {
                     Ok(()) => {
                         self.stage = Stage::Solving;
@@ -1319,6 +1456,11 @@ impl RunSession {
             Some(Ok(code)) => {
                 if let Some(last) = self.accumulator.finish() {
                     self.samples.push(last);
+                }
+                if code == wsl2_bridge::REATTACH_EXIT_UNKNOWN && self.reattached {
+                    return self.fail(RunFailure::EndedUnobserved {
+                        program: self.solver.program.to_string(),
+                    });
                 }
                 if code != 0 {
                     return self.fail(RunFailure::ProgramExited {
@@ -1656,6 +1798,11 @@ impl RunSession {
     }
 
     /// The case directory this run solves.
+    /// The number of processes the run solves on (1 for a serial run).
+    pub fn num_cores(&self) -> u32 {
+        self.num_cores
+    }
+
     pub fn case_dir(&self) -> &Path {
         &self.case_dir
     }
@@ -1718,6 +1865,129 @@ mod tests {
                  '12 CAD'), so convergence on residuals cannot be detected."
             )
         );
+    }
+
+    fn residual_lines(iterations: u32) -> Vec<String> {
+        (1..=iterations)
+            .flat_map(|i| {
+                [
+                    format!("Time = {i}"),
+                    "smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = \
+                     0.1, No Iterations 3"
+                        .to_string(),
+                    "ExecutionTime = 0.1 s  ClockTime = 0 s".to_string(),
+                ]
+            })
+            .collect()
+    }
+
+    /// REL-11: the GUI's start runs the solver detached, with its log and exit code in the
+    /// case folder, and names the process for the Run History until the run is over; a plain
+    /// `start` (a headless sweep) does neither.
+    #[test]
+    fn test_rel_11_a_detached_start_names_its_solver_process() {
+        let dir = unique_dir("rel11-detached");
+        let case = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_output(residual_lines(2))
+            .with_delay_polls(2)
+            .with_exit_code(0);
+        let detached = backend.detached_starts();
+        let mut session =
+            RunSession::start_with(&v2406(), &dir, Box::new(backend), 1, true).unwrap();
+        let files = RunFiles {
+            log: format!("{case}/log.simpleFoam"),
+            exit_file: format!("{case}/{SOLVER_EXIT_FILE}"),
+        };
+        assert_eq!(
+            *detached.lock().unwrap(),
+            vec![("simpleFoam".to_string(), files.clone())]
+        );
+        assert_eq!(
+            session.solver_process(),
+            Some(DetachedProcess {
+                pid: stub_backend::STUB_PID,
+                program: "simpleFoam".to_string(),
+                files,
+            })
+        );
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.solver_process(), None);
+
+        let backend = StubBackend::new().with_exit_code(0);
+        let detached = backend.detached_starts();
+        let session = RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap();
+        assert!(detached.lock().unwrap().is_empty());
+        assert_eq!(session.solver_process(), None);
+    }
+
+    /// REL-11: reconnecting to a solver that kept running reads its log again from the first
+    /// line — every residual sample is rebuilt, so the history has no gap — and the run then
+    /// ends by the solver's own exit code.
+    #[test]
+    fn test_rel_11_reattach_rebuilds_the_whole_residual_history() {
+        let dir = unique_dir("rel11-reattach");
+        let process = DetachedProcess {
+            pid: 777,
+            program: "simpleFoam".to_string(),
+            files: solver_run_files("/mnt/c/case", "simpleFoam"),
+        };
+        let backend = StubBackend::new()
+            .with_output(residual_lines(3))
+            .with_delay_polls(1)
+            .with_exit_code(0);
+        let reattached = backend.reattached();
+        let mut session =
+            RunSession::reattach(&v2406(), &dir, Box::new(backend), 1, &process).unwrap();
+        assert_eq!(*reattached.lock().unwrap(), vec![process.clone()]);
+        assert_eq!(session.status, RunStatus::Running);
+        assert!(
+            session.solver_process().is_some(),
+            "Stop and the record still apply"
+        );
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        let iterations: Vec<u32> = session.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(iterations, vec![1, 2, 3]);
+        assert_eq!(session.status, RunStatus::Finished);
+        assert!(session.log_text().contains("reconnected to simpleFoam"));
+    }
+
+    /// REL-11: a solver that ended unobserved, with no exit code and no `End` line, fails under
+    /// its own name; the same code from a solver this session started is just its exit code.
+    #[test]
+    fn test_rel_11_an_unobserved_end_is_named() {
+        let dir = unique_dir("rel11-unknown");
+        let process = DetachedProcess {
+            pid: 777,
+            program: "simpleFoam".to_string(),
+            files: solver_run_files("/mnt/c/case", "simpleFoam"),
+        };
+        let backend = StubBackend::new().with_exit_code(wsl2_bridge::REATTACH_EXIT_UNKNOWN);
+        let mut session =
+            RunSession::reattach(&v2406(), &dir, Box::new(backend), 1, &process).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(
+            session.failure,
+            Some(RunFailure::EndedUnobserved {
+                program: "simpleFoam".to_string()
+            })
+        );
+
+        let backend = StubBackend::new().with_exit_code(wsl2_bridge::REATTACH_EXIT_UNKNOWN);
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert!(matches!(
+            session.failure,
+            Some(RunFailure::ProgramExited { code: 122, .. })
+        ));
     }
 
     /// (launched program, args) of every start the stub saw.

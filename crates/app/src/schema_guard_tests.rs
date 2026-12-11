@@ -249,6 +249,13 @@ fn populated_run_history() -> run_control::history::RunHistory {
         locked: true,
         case_dir: Some(PathBuf::from("case")),
         final_iteration: Some(420),
+        solver_process: Some(run_control::history::SolverProcessRecord {
+            pid: 4242,
+            program: "mpirun".to_string(),
+            log: "/mnt/c/case/log.simpleFoam".to_string(),
+            exit_file: "/mnt/c/case/.stokesfoam-solver-exit".to_string(),
+            num_cores: 4,
+        }),
     });
     history
 }

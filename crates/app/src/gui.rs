@@ -2171,7 +2171,34 @@ impl StokesFoamApp {
         self.note_unsaved_history(dir, name, saved_at);
         self.reconcile_history_marker(dir, name);
         tracing::info!("project opened");
+        self.reattach_running_solver();
         Ok(())
+    }
+
+    /// REL-11: a solve of this project's case that kept running while the app was closed is
+    /// reconnected as the project opens, and Run & Monitor shows it. Needs a usable
+    /// installation (the one the solve runs in); with none, the row stays Running and the
+    /// next open tries again.
+    fn reattach_running_solver(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        if self
+            .run_monitoring
+            .history
+            .reattachable(&case_dir)
+            .is_none()
+        {
+            return;
+        }
+        let Ok(installation) = self.openfoam.usable() else {
+            return;
+        };
+        let backend = (self.solver_backend)(&installation);
+        if self
+            .run_monitoring
+            .reattach_run(&case_dir, &installation, move || backend)
+        {
+            self.active_tab = 3;
+        }
     }
 
     /// Opens a project file the user picked (File > Open Project…, Ctrl+O, or the button).
@@ -4376,6 +4403,8 @@ impl StokesFoamApp {
                         ) {
                             self.reconcile_history_marker(&dir, &name);
                         }
+                        // REL-11: a solve the crash left running is reconnected too.
+                        self.reattach_running_solver();
                     }
                     None => {
                         let problem = unrecoverable

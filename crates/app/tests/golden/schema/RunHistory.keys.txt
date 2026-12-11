@@ -5,6 +5,12 @@ records[].final_iteration: integer
 records[].id: string
 records[].locked: bool
 records[].log_path: string
+records[].solver_process: object
+records[].solver_process.exit_file: string
+records[].solver_process.log: string
+records[].solver_process.num_cores: integer
+records[].solver_process.pid: integer
+records[].solver_process.program: string
 records[].source: object
 records[].source.Headless: string
 records[].started_at: string

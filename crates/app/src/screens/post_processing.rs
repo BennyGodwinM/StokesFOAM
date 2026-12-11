@@ -2064,6 +2064,7 @@ mod tests {
             locked: false,
             case_dir: Some(case_dir.to_path_buf()),
             final_iteration: Some(1204),
+            solver_process: None,
         });
         history
     }
