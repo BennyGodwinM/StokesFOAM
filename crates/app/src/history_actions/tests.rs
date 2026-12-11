@@ -1086,3 +1086,62 @@ fn test_rolling_back_a_geometry_change_reads_the_stored_surface_once() {
     );
     assert!(applied.mesh_change.is_some());
 }
+
+#[test]
+fn test_ten_roll_backs_on_a_one_million_triangle_project_do_not_keep_ten_copies_of_it() {
+    let big = Arc::new(TriangleMesh {
+        vertices: (0..1_000_002u32).map(|i| [i as f32, 0.5, 0.25]).collect(),
+        triangles: (0..1_000_000u32).map(|i| [i, i + 1, i + 2]).collect(),
+    });
+    let mut base = ProjectState::default();
+    base.geometry.imported_mesh = Some(big);
+    base.geometry.imported_file_name = Some("big.stl".into());
+    let mut p = Project::new("big-growth", base);
+    for n in 1..=3 {
+        p.edit(edit(move |s| {
+            s.geometry.domain.upstream_chords = 5.0 + f64::from(n)
+        }));
+    }
+    // The project file as the actions rewrite it: its size is the cost of one copy.
+    let first = p.run(HistoryRequest::RollBack { id: 1 }).unwrap();
+    p.state = first.state;
+    let project_bytes = std::fs::metadata(project_file_path(&p.dir, p.name))
+        .unwrap()
+        .len();
+    assert!(
+        project_bytes > 10_000_000,
+        "the project file is large: {project_bytes}"
+    );
+    let undone = p
+        .run(HistoryRequest::UndoRollback {
+            rollback_id: p.log.len() as u64,
+        })
+        .unwrap();
+    p.state = undone.state;
+
+    let before = p.snap.store().size_bytes().unwrap();
+    for _ in 0..5 {
+        let rolled = p.run(HistoryRequest::RollBack { id: 1 }).unwrap();
+        p.state = rolled.state;
+        let undone = p
+            .run(HistoryRequest::UndoRollback {
+                rollback_id: p.log.len() as u64,
+            })
+            .unwrap();
+        p.state = undone.state;
+    }
+    let grown = p.snap.store().size_bytes().unwrap() - before;
+    assert!(
+        grown < project_bytes / 2,
+        "ten actions grew the store by {grown} bytes; one copy of the project is {project_bytes}"
+    );
+    // The store holds no stray copy of the project file: only the surface and the entries.
+    for object in std::fs::read_dir(p.snap.store().root().join("objects")).unwrap() {
+        let size = std::fs::metadata(object.unwrap().path()).unwrap().len();
+        assert!(
+            size < project_bytes,
+            "an object the size of the project file is kept"
+        );
+    }
+    assert!(!p.journal_present());
+}

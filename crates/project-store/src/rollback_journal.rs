@@ -51,6 +51,10 @@ pub struct Apply {
 struct Journal {
     /// The object holding the project file's bytes from before.
     prior_project_object: String,
+    /// Whether this journal stored that object (it was not there already): then it is the
+    /// journal's alone, and is removed with it. Absent in a journal written before this field.
+    #[serde(default)]
+    prior_was_new: bool,
     /// How many lines the history had.
     history_lines: u64,
     /// The highest snapshot entry number there was.
@@ -76,8 +80,11 @@ pub fn apply_atomically(plan: &Apply, after_step: &mut dyn FnMut(u32)) -> io::Re
 
     // 1. The journal: the state before, recorded before anything changes.
     let prior = std::fs::read(&project)?;
+    let prior_hash = crate::snapshots::sha256_hex(&prior);
+    let prior_was_new = !store.has_object(&prior_hash);
     let journal = Journal {
         prior_project_object: store.put_object(&prior)?,
+        prior_was_new,
         history_lines: history_line_count(&history)?,
         entries_before: store.last_entry()?,
     };
@@ -115,6 +122,12 @@ pub fn apply_atomically(plan: &Apply, after_step: &mut dyn FnMut(u32)) -> io::Re
 
     // 5. The commit: the journal goes last.
     std::fs::remove_file(journal_path(&plan.project_dir, &plan.name))?;
+    // The copy of the old project file was only for undoing this: nothing refers to it now, so
+    // it does not pile up (a large surface makes the project file tens of megabytes). A crash
+    // between the two lines leaves one stray file, which is harmless.
+    if prior_was_new {
+        let _ = store.remove_object(&prior_hash);
+    }
     after_step(5);
     Ok(())
 }
@@ -170,5 +183,8 @@ pub fn recover(project_dir: &Path, name: &str) -> io::Result<Recovery> {
 
     // Last: the journal, so a crash above is repaired again by the next call.
     std::fs::remove_file(&journal)?;
+    if journal_data.prior_was_new {
+        let _ = store.remove_object(&journal_data.prior_project_object);
+    }
     Ok(Recovery::RolledBackToBefore)
 }

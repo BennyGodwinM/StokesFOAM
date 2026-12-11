@@ -544,7 +544,17 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
     out
 }
 
+/// Epic czhzI0d: what the screen needs to keep a snapshot for the entries a legacy Case Setup
+/// suppress, restore or resolve records. The application lends it before each draw of the
+/// screen (its snapshot store, and the project as it stands) and takes it back after.
+pub struct LegacySnapshots {
+    pub snapshotter: crate::case_snapshots::Snapshotter,
+    pub base: crate::project_state::ProjectState,
+}
+
 pub struct HistoryTrust {
+    /// Lent by the application while the screen is drawn; `None` in a bare screen.
+    pub legacy_snapshots: Option<LegacySnapshots>,
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
     log: ChangeLog,
@@ -607,6 +617,7 @@ pub struct HistoryTrust {
 impl Default for HistoryTrust {
     fn default() -> Self {
         Self {
+            legacy_snapshots: None,
             state: ScreenState::Empty,
             error: None,
             log: ChangeLog::new(),
@@ -1432,6 +1443,45 @@ impl HistoryTrust {
         }
     }
 
+    /// Epic czhzI0d: a snapshot of the case with `wizard` applied for each entry from `start` on,
+    /// so a later roll-back or undo finds the case as the last snapshot kept it. Only when the
+    /// application lent its snapshot store; an entry that could not get one is recorded without
+    /// (and the result names that), as for every other edit.
+    fn keep_snapshots(
+        &mut self,
+        start: usize,
+        wizard: &case_writer::wizard_state::WizardState,
+    ) -> Option<ErrorBanner> {
+        let legacy = self.legacy_snapshots.as_mut()?;
+        let first = change_history::history_line_count(&self.project_dir, &self.project_name)
+            .ok()? as u64
+            + 1;
+        let mut state = legacy.base.clone();
+        state.case_setup.wizard = wizard.clone();
+        let mut entries = self.log.entries()[start..].to_vec();
+        if let Err(e) = legacy
+            .snapshotter
+            .assign_current(first, &state, &mut entries)
+        {
+            tracing::error!("snapshots could not be kept: {e}");
+            return Some(ErrorBanner::new(
+                format!(
+                    "The change was recorded, but a snapshot of the case could not be kept ({e}), \
+                     so the newest change cannot be rolled back to or suppressed."
+                ),
+                "Check the project folder is writable and the disk is not full; later changes \
+                 keep their snapshots once it is.",
+                "Dismiss",
+            ));
+        }
+        for (i, entry) in entries.into_iter().enumerate() {
+            if let Some(snapshot) = entry.snapshot {
+                self.log.set_snapshot((start + i + 1) as u64, snapshot);
+            }
+        }
+        None
+    }
+
     /// All-or-nothing: checks the rebuilt values apply to Case Setup, persists every new log
     /// entry in one append, and only then applies them to the live case. Any failure rolls the
     /// in-memory log back to `start` (so the screen never shows an effect that was not saved
@@ -1466,6 +1516,7 @@ impl HistoryTrust {
                 return;
             }
         };
+        let snapshot_problem = self.keep_snapshots(start, &wizard);
         if let Err(e) = self
             .log
             .persist_from(&self.project_dir, &self.project_name, start)
@@ -1490,7 +1541,7 @@ impl HistoryTrust {
             outcome.changes.len(),
             resolved.len()
         );
-        self.persist_error = None;
+        self.persist_error = snapshot_problem;
         self.state = ScreenState::Populated;
         self.last_outcome = None;
         self.last_rebuild = Some(RebuildReport {
