@@ -481,6 +481,25 @@
       }
     },
     {
+      "id": "TOR-01-g7DEJr1",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Geometry preparation includes naming face groups as patches and saying what each one is (GEO-08)."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S1",
+            "step": 2,
+            "paraphrase": "The engineer names the inlet, outlet, and wall surfaces before meshing so the case is set up from them."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
       "id": "TOR-01-Mni3Uff",
       "traces_to": {
         "vision": [

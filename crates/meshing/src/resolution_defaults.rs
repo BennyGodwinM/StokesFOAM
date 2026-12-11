@@ -164,6 +164,7 @@ mod tests {
             patches: vec![Patch {
                 name: "wing".to_string(),
                 face_indices: (0..12).collect(),
+                kind: Default::default(),
             }],
         };
         (mesh, patches)

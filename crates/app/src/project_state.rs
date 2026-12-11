@@ -524,6 +524,8 @@ pub(crate) mod tests {
         };
         let mut patches = PatchSet::default();
         patches.name_patch(&[0], "inlet");
+        // GEO-08: a non-default patch type survives the round trip.
+        patches.patches[0].kind = geometry::patch::PatchKind::Inlet;
         ProjectState {
             project: Some(Project {
                 name: "Wing Study".to_string(),
