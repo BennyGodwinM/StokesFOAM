@@ -54,6 +54,11 @@ pub struct ImportOutcome {
     pub defects: Option<GeometryDefects>,
 }
 
+/// GEO-17: what the Repair confirmation says. A repair is one change in the project, so Edit >
+/// Undo restores the unrepaired surface (it used to say it could not be undone).
+pub const REPAIR_CONFIRM_TEXT: &str = "Repair closes every open-edge loop by filling it with \
+     new triangles. This changes the mesh; Edit > Undo (Ctrl+Z) restores the unrepaired surface.";
+
 /// BAS-07: the Cancel button shown while a repair runs past 1 s.
 pub const REPAIR_CANCEL_LABEL: &str = "Cancel repair";
 
@@ -1776,11 +1781,7 @@ impl GeometryWorkspace {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        "Repair closes every open-edge loop by filling it with new triangles. \
-                         This changes the mesh in place and can't be undone — re-import the \
-                         file to get the original geometry back.",
-                    );
+                    ui.label(REPAIR_CONFIRM_TEXT);
                     ui.horizontal(|ui| {
                         let cancel = ui.button("Cancel");
                         if self.repair_confirm_needs_initial_focus {

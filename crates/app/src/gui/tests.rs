@@ -4057,6 +4057,53 @@ fn test_tor_01_puc1mpt_wrap_surface_2mm_watertight_and_both_deviations_match_ind
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// GEO-17: a repair is one undoable change — the confirmation says Edit > Undo restores the
+/// unrepaired surface, and Undo does restore it, with its open-edge loop count.
+#[test]
+fn test_geo_17_repair_is_undone_by_edit_undo() {
+    let dir = unique_dir("s01-repair-undo");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Repair Undo",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("gaps.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.with_undo_snapshot(|app| app.geometry.import_from_path(&stl));
+    let original = app.geometry.imported_mesh.clone().unwrap();
+    let loops = app.geometry.watertight_loop_count;
+    assert!(loops > 0);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Repair"]);
+    click(&ctx, &mut app, &output, "Repair");
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[crate::screens::geometry_workspace::REPAIR_CONFIRM_TEXT],
+    );
+    assert!(app.geometry.repair_confirm_open, "{:?}", text_list(&output));
+    // The dialog's own Repair button (as gui.rs's confirm does).
+    app.geometry.repair_confirm_open = false;
+    app.geometry.begin_repair();
+    frames_until(&ctx, &mut app, "the repair finishing", |app| {
+        app.geometry.pending_repair.is_none()
+    });
+    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert!(app.geometry.watertight_loop_count < loops);
+
+    app.do_undo();
+    assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert_eq!(app.geometry.watertight_loop_count, loops);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A wrap through the real S-01 panel clears the patches named on the old surface (their face
 /// indices refer to triangles that no longer exist), shows what happened and the next step, and
 /// Undo brings back the unwrapped surface together with its patches as one step.
