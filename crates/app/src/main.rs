@@ -44,7 +44,7 @@ fn main() {
                     std::process::exit(cli::EXIT_INVALID_INVOCATION);
                 }
             }
-            gui::run(cli.app_data);
+            gui::run(cli.app_data, cli.backend);
         }
     }
 }

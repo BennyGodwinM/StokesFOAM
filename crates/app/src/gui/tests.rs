@@ -14360,3 +14360,40 @@ fn test_destructive_solve_asks_before_overwriting_hand_edited_case_files() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// ARC-06.2: the test backend replaces WSL2 through the `--backend stub` setting alone: the
+/// same GUI code detects an installation, starts the run and follows it to convergence, and no
+/// process is started.
+#[test]
+fn test_arc_06_stub_backend_by_setting_runs_the_case() {
+    use crate::cli::Cli;
+    use clap::Parser;
+    let cli = Cli::try_parse_from(["stokesfoam", "--backend", "stub"]).unwrap();
+    assert_eq!(cli.backend, ExecutionBackend::Stub);
+    let cli = Cli::try_parse_from(["stokesfoam"]).unwrap();
+    assert_eq!(cli.backend, ExecutionBackend::Wsl2, "WSL2 by default");
+
+    let (_dir, _name, _case_dir, mut app, ctx) = s04_app("arc06-stub");
+    // Every backend the GUI could reach now is the stub (WSL2 ones would fail on this host).
+    app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.use_execution_backend(ExecutionBackend::Stub);
+    settle_detection(&mut app);
+    app.openfoam.choice.chosen = Some(v2406());
+    assert!(app.openfoam.usable().is_ok());
+    app.start_solver_run();
+    assert!(
+        app.run_monitoring.error.is_none(),
+        "{:?}",
+        app.run_monitoring.error
+    );
+    for _ in 0..40 {
+        frame(&ctx, &mut app, vec![]);
+        if !app.run_monitoring.is_running() {
+            break;
+        }
+    }
+    assert_eq!(
+        app.run_monitoring.history.records.last().map(|r| r.status),
+        Some(run_control::history::RunStatusRecord::Converged)
+    );
+}

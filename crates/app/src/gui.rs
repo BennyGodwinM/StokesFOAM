@@ -484,6 +484,27 @@ fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation:
 /// The `eframe` app name.
 const APP_ID: &str = "stokesfoam";
 
+impl StokesFoamApp {
+    /// ARC-06: runs OpenFOAM (meshing, solving, installation detection) through `backend`.
+    pub fn use_execution_backend(&mut self, backend: ExecutionBackend) {
+        if backend == ExecutionBackend::Stub {
+            tracing::warn!(
+                "running with the test execution backend: no OpenFOAM process is started"
+            );
+            self.solver_backend = Box::new(|_| Box::new(stub_solver_backend()));
+            self.mesh_backend = Box::new(|_| {
+                Box::new(
+                    stub_backend::StubBackend::new()
+                        .with_golden_snappy_log()
+                        .with_exit_code(0),
+                )
+            });
+            self.openfoam
+                .set_probe(std::sync::Arc::new(stub_backend::FixtureProbe::reference()));
+        }
+    }
+}
+
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
 }
@@ -680,6 +701,37 @@ type QueueBackendFactory = std::sync::Arc<
 >;
 
 /// Makes a backend for the chosen OpenFOAM installation (Epic 5VCJdAl).
+/// ARC-06: what the GUI runs OpenFOAM through. WSL2 is the default; `Stub` is the test
+/// backend (`--backend stub`), which answers like a solver and a mesher without starting any
+/// process — swapped in by this setting alone, with no change to the GUI code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExecutionBackend {
+    #[default]
+    Wsl2,
+    Stub,
+}
+
+/// ARC-06: the test backend's solver — a short steady run whose residuals fall below the
+/// convergence criterion, then a clean exit.
+fn stub_solver_backend() -> stub_backend::StubBackend {
+    let batches = (1..=5u32)
+        .map(|i| {
+            let r = 10f64.powi(-(i as i32 + 1));
+            vec![
+                format!("Time = {i}"),
+                format!("smoothSolver:  Solving for Ux, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("smoothSolver:  Solving for Uy, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("smoothSolver:  Solving for Uz, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("GAMG:  Solving for p, Initial residual = {r}, Final residual = {r}, No Iterations 4"),
+                "ExecutionTime = 0.1 s  ClockTime = 0 s".to_string(),
+            ]
+        })
+        .collect();
+    stub_backend::StubBackend::new()
+        .with_output_per_poll(batches)
+        .with_exit_code(0)
+}
+
 type SolverBackendFactory =
     Box<dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn wsl2_bridge::Backend + Send>>;
 type LogOpener = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
@@ -4555,7 +4607,7 @@ pub fn window_note(ctx: &egui::Context) -> String {
 /// Launches the GUI. Issue #146: `app_data` (the `--app-data` flag, listed in `--help` under
 /// "Advanced/testing") puts the saved state in that folder and the single-instance lock under a
 /// name of its own (one per folder, however the folder is spelled); `None` is a normal launch.
-pub fn run(app_data: Option<std::path::PathBuf>) {
+pub fn run(app_data: Option<std::path::PathBuf>, backend: ExecutionBackend) {
     let lock_name = match &app_data {
         Some(dir) => single_instance::lock_name_for(dir).unwrap_or_else(|message| {
             eprintln!("{message}");
@@ -4597,7 +4649,9 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 egui_ctx.request_repaint();
             });
-            Ok(Box::new(StokesFoamApp::new(cc, instance_guard, state_file)))
+            let mut app = StokesFoamApp::new(cc, instance_guard, state_file);
+            app.use_execution_backend(backend);
+            Ok(Box::new(app))
         }),
     );
 }
