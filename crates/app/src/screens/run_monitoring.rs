@@ -154,6 +154,8 @@ pub struct RunMonitoring {
     /// MON-09: the residual plot's series, appended to as samples arrive and drawn decimated,
     /// instead of rebuilt from every sample each frame.
     residual_series: std::cell::RefCell<crate::screens::plot_series::ResidualSeries>,
+    /// REL-11: the current run's solver process is in the Run History.
+    recorded_process: bool,
 }
 
 impl Default for RunMonitoring {
@@ -192,6 +194,7 @@ impl Default for RunMonitoring {
             pending_history: Vec::new(),
             hidden_residuals: Default::default(),
             residual_series: Default::default(),
+            recorded_process: false,
         }
     }
 }
@@ -250,6 +253,14 @@ fn failure_banner(failure: &RunFailure, log: &str) -> ErrorBanner {
                 None => ErrorBanner::solver_crashed(program, *code),
             }
         }
+        RunFailure::EndedUnobserved { program } => ErrorBanner::new(
+            format!(
+                "The solver process stopped unexpectedly: {program} ended while StokesFOAM was \
+                 closed, without finishing its run."
+            ),
+            "Open the run's log from Run History to see why, fix the cause, then click Retry.",
+            "Retry",
+        ),
         RunFailure::StartFailed(message) => ErrorBanner::new(
             format!("The solver process stopped unexpectedly: the next stage could not start ({message})"),
             "Click Retry to run the case again.",
@@ -333,7 +344,8 @@ impl RunMonitoring {
             self.state = ScreenState::Error;
             return;
         }
-        match RunSession::start(installation, case_dir, make_backend(), num_cores) {
+        // REL-11: the solver is detached, so it carries on if the app stops.
+        match RunSession::start_with(installation, case_dir, make_backend(), num_cores, true) {
             Ok(mut session) => {
                 session.convergence_criterion = self.convergence_criterion;
                 let id = next_run_id();
@@ -347,8 +359,10 @@ impl RunMonitoring {
                     locked: false,
                     case_dir: Some(case_dir.to_path_buf()),
                     final_iteration: None,
+                    solver_process: None,
                 });
                 self.save_history();
+                self.recorded_process = false;
                 self.session = Some(session);
                 self.error = None;
                 self.load_live_values();
@@ -451,6 +465,21 @@ impl RunMonitoring {
             return RunMonitoringEvent::None;
         };
         let event = session.poll();
+        // REL-11: once the solver's Linux id is known, the Run History records it, so a later
+        // start of the app can reconnect to it.
+        let process = (!self.recorded_process)
+            .then(|| session.solver_process())
+            .flatten();
+        if let (Some(process), Some(id)) = (process, self.current_run_id.clone()) {
+            let record =
+                run_control::history::SolverProcessRecord::new(&process, session.num_cores());
+            self.history.set_solver_process(&id, Some(record));
+            self.recorded_process = true;
+            self.save_history();
+        }
+        let Some(session) = &mut self.session else {
+            return RunMonitoringEvent::None;
+        };
         match event {
             RunEvent::Progress => {
                 if self.state == ScreenState::Loading && !session.samples().is_empty() {
@@ -521,6 +550,8 @@ impl RunMonitoring {
             }
         };
         self.history.update_status(&id, status, log_path);
+        // REL-11: an ended run has no process to reconnect to.
+        self.history.set_solver_process(&id, None);
         let final_iteration = self.samples().last().map(|s| s.iteration);
         self.history.set_final_iteration(&id, final_iteration);
         self.save_history();
@@ -1172,6 +1203,72 @@ impl RunMonitoring {
                 "Check the project folder is writable, then try again.",
                 "Dismiss",
             ));
+        }
+    }
+
+    /// REL-11: reconnects to the solver of this case's newest Running run that recorded one — a
+    /// solve that kept running while the app was closed. The run continues under its own Run
+    /// History row, its residuals rebuilt from the solver's whole log (no gap). Returns whether
+    /// a run was reconnected. If the reconnect itself fails, the row stays Running (a later
+    /// open tries again) and the screen says why.
+    pub fn reattach_run(
+        &mut self,
+        case_dir: &std::path::Path,
+        installation: &OpenFoamInstallation,
+        make_backend: impl FnOnce() -> Box<dyn Backend + Send>,
+    ) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.status == RunStatus::Running)
+        {
+            return false;
+        }
+        let Some(record) = self.history.reattachable(case_dir).cloned() else {
+            return false;
+        };
+        let Some(saved) = record.solver_process.clone() else {
+            return false;
+        };
+        self.case_dir = case_dir.to_path_buf();
+        match RunSession::reattach(
+            installation,
+            case_dir,
+            make_backend(),
+            saved.num_cores,
+            &saved.process(),
+        ) {
+            Ok(mut session) => {
+                tracing::info!(
+                    "reconnected to a solver that kept running while the app was closed"
+                );
+                session.convergence_criterion = self.convergence_criterion;
+                self.current_run_id = Some(record.id.clone());
+                self.recorded_process = true;
+                self.session = Some(session);
+                self.error = None;
+                self.run_message = None;
+                self.load_live_values();
+                self.run_started_at = Some(std::time::Instant::now());
+                self.state = ScreenState::Loading;
+                true
+            }
+            Err(e) => {
+                tracing::error!("could not reconnect to the running solver");
+                self.session = None;
+                self.error = Some(ErrorBanner::new(
+                    format!(
+                        "Could not reconnect to the solver of run {}, which was running when \
+                         StokesFOAM closed: {}.",
+                        record.id,
+                        e.describe()
+                    ),
+                    "Check WSL2 is running, then reopen the project to reconnect.",
+                    "Dismiss",
+                ));
+                self.state = ScreenState::Error;
+                false
+            }
         }
     }
 

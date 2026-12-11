@@ -860,6 +860,7 @@ pub(crate) mod tests {
             locked: false,
             case_dir: Some(case_dir.to_path_buf()),
             final_iteration: None,
+            solver_process: None,
         });
         runs.save(&path).unwrap();
     }

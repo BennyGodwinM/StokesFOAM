@@ -917,6 +917,7 @@ pub fn record_headless_history(
             locked: false,
             case_dir: Some(case.dir.clone()),
             final_iteration: None,
+            solver_process: None,
         });
     }
     history.save(&history_path)

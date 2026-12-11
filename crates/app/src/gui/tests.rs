@@ -1215,6 +1215,7 @@ fn run_screen_with_one_run(
         locked: false,
         case_dir: None,
         final_iteration: None,
+        solver_process: None,
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -3120,6 +3121,7 @@ fn test_run_history_refuses_a_log_outside_the_records_case_folder() {
         locked: false,
         case_dir: Some(case_dir),
         final_iteration: None,
+        solver_process: None,
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -3255,6 +3257,7 @@ fn record_run(
             locked: false,
             case_dir: Some(case_dir.to_path_buf()),
             final_iteration,
+            solver_process: None,
         });
 }
 
@@ -3622,7 +3625,7 @@ fn test_tor_05_qgkx7gx_empty_state_until_a_run_converges_links_to_run_monitor() 
     // A run in progress (fields already on disk) or one that ended without converging.
     write_reference_case(&case_dir);
     for status in [
-        RunStatusRecord::Running,
+        run_control::history::RunStatusRecord::Running,
         RunStatusRecord::Failed,
         RunStatusRecord::Stopped,
     ] {
@@ -9225,6 +9228,7 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
         });
     app.case_setup.commit_edits();
     app.writer.flush();
@@ -13991,4 +13995,122 @@ fn test_prj08_project_tree_items_and_every_menu_entry_work() {
     }
     assert!(used >= 10, "only {used} entries exercised");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// REL-11: Given a solve running when StokesFOAM closes, the solver is left running (the Run
+/// History records its process); When the app starts again and the project opens, Then it
+/// reconnects at once, Run & Monitor shows the run, every residual sample is rebuilt from the
+/// solver's log (no gap) and the same Run History row carries on to the run's end.
+#[test]
+fn test_rel_11_a_solve_left_running_is_reconnected_when_the_project_reopens() {
+    let (dir, name, case_dir, mut app, _ctx) = s04_app("rel11-reattach");
+    let first = StubBackend::new()
+        .with_output(iteration_lines(1, 0.5, 0.5))
+        .with_keeps_running();
+    let detached = first.detached_starts();
+    queue_stub_backends(&mut app, vec![first]);
+    app.start_solver_run();
+    for _ in 0..5 {
+        app.run_monitoring.poll();
+    }
+    assert_eq!(
+        detached.lock().unwrap().len(),
+        1,
+        "the solve starts detached"
+    );
+    let record = app.run_monitoring.history.records[0].clone();
+    assert_eq!(
+        record.status,
+        run_control::history::RunStatusRecord::Running
+    );
+    let saved = record
+        .solver_process
+        .clone()
+        .expect("the solver process is recorded");
+    assert_eq!(saved.pid, stub_backend::STUB_PID);
+    assert_eq!(saved.program, "simpleFoam");
+    assert!(saved.log.ends_with("/log.simpleFoam"));
+
+    // The app closes; nothing stops the solver.
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let history_path = dir.join(run_history_file_name(name));
+    let on_disk = run_control::history::RunHistory::load(&history_path).unwrap();
+    assert_eq!(on_disk.records[0].solver_process.as_ref(), Some(&saved));
+
+    // The next start: the solver's log so far plus what it writes from now on.
+    let mut app = test_app();
+    let log: Vec<String> = (1..=3).flat_map(|i| iteration_lines(i, 0.5, 0.5)).collect();
+    let second = StubBackend::new()
+        .with_output(log)
+        .with_delay_polls(1)
+        .with_exit_code(0);
+    let reattached = second.reattached();
+    queue_stub_backends(&mut app, vec![second]);
+    // The case folder is the app's own, not the project's (the same folder each launch).
+    app.mesh.case_dir = case_dir.clone();
+    let began = std::time::Instant::now();
+    app.load_project(&dir, name).unwrap();
+    assert_eq!(*reattached.lock().unwrap(), vec![saved.process()]);
+    assert!(app.run_monitoring.is_running());
+    assert_eq!(app.active_tab, 3, "Run & Monitor shows the reconnected run");
+    while app.run_monitoring.samples().is_empty() {
+        app.run_monitoring.poll();
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "live residuals continue within 5 s"
+    );
+    while app.run_monitoring.is_running() {
+        app.run_monitoring.poll();
+    }
+    let iterations: Vec<u32> = app
+        .run_monitoring
+        .samples()
+        .iter()
+        .map(|s| s.iteration)
+        .collect();
+    assert_eq!(iterations, vec![1, 2, 3], "the history has no gap");
+    let records = &app.run_monitoring.history.records;
+    assert_eq!(records.len(), 1, "the same run carries on");
+    assert_eq!(records[0].id, record.id);
+    assert_eq!(
+        records[0].status,
+        run_control::history::RunStatusRecord::Finished
+    );
+    assert_eq!(
+        records[0].solver_process, None,
+        "an ended run has nothing to reconnect to"
+    );
+}
+
+/// REL-11: a Running row whose solver cannot be reached (WSL2 down) is not lost: the screen
+/// names the problem and the next action, and the row stays Running for the next open.
+#[test]
+fn test_rel_11_a_failed_reconnect_says_so_and_keeps_the_run() {
+    let (dir, name, case_dir, mut app, _ctx) = s04_app("rel11-unreachable");
+    queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    app.start_solver_run();
+    for _ in 0..3 {
+        app.run_monitoring.poll();
+    }
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    let mut app = test_app();
+    queue_stub_backends(&mut app, vec![StubBackend::forced_unreachable("Ubuntu")]);
+    app.mesh.case_dir = case_dir.clone();
+    app.load_project(&dir, name).unwrap();
+    assert!(!app.run_monitoring.is_running());
+    let banner = app
+        .run_monitoring
+        .error
+        .clone()
+        .expect("the failure is shown");
+    assert!(banner.problem.contains("Could not reconnect to the solver"));
+    assert!(banner.problem.contains("'Ubuntu' could not be reached"));
+    assert_eq!(
+        app.run_monitoring.history.records[0].status,
+        run_control::history::RunStatusRecord::Running
+    );
 }

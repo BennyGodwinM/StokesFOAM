@@ -45,6 +45,48 @@ pub struct RunRecord {
     /// before this field existed, and runs that never iterated, read as `None`.
     #[serde(default)]
     pub final_iteration: Option<u32>,
+    /// REL-11: while the run is Running, the solver process it waits on (kept running when the
+    /// app stops) — what the next start of the app reconnects to. Cleared once the run ends.
+    /// Histories written before this field existed read as `None`.
+    #[serde(default)]
+    pub solver_process: Option<SolverProcessRecord>,
+}
+
+/// REL-11: a detached solver process as the Run History keeps it (see
+/// `wsl2_bridge::DetachedProcess`), with the run's core count (a parallel run reconstructs
+/// once the reconnected solver ends).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverProcessRecord {
+    pub pid: u32,
+    pub program: String,
+    /// The solver's log file, as its path inside the WSL2 distribution.
+    pub log: String,
+    /// The file the solver's exit code is written to, as its path inside the distribution.
+    pub exit_file: String,
+    pub num_cores: u32,
+}
+
+impl SolverProcessRecord {
+    pub fn new(process: &wsl2_bridge::DetachedProcess, num_cores: u32) -> Self {
+        Self {
+            pid: process.pid,
+            program: process.program.clone(),
+            log: process.files.log.clone(),
+            exit_file: process.files.exit_file.clone(),
+            num_cores,
+        }
+    }
+
+    pub fn process(&self) -> wsl2_bridge::DetachedProcess {
+        wsl2_bridge::DetachedProcess {
+            pid: self.pid,
+            program: self.program.clone(),
+            files: wsl2_bridge::RunFiles {
+                log: self.log.clone(),
+                exit_file: self.exit_file.clone(),
+            },
+        }
+    }
 }
 
 impl RunStatusRecord {
@@ -99,6 +141,23 @@ impl RunHistory {
                 record.log_path = log_path;
             }
         }
+    }
+
+    /// REL-11: records (or, with `None`, clears) the solver process run `id` waits on.
+    pub fn set_solver_process(&mut self, id: &str, process: Option<SolverProcessRecord>) {
+        if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
+            record.solver_process = process;
+        }
+    }
+
+    /// REL-11: the newest Running run of `case_dir` with a recorded solver process — the one a
+    /// start of the app reconnects to.
+    pub fn reattachable(&self, case_dir: &Path) -> Option<&RunRecord> {
+        self.records.iter().rev().find(|r| {
+            r.status == RunStatusRecord::Running
+                && r.solver_process.is_some()
+                && r.case_dir.as_deref() == Some(case_dir)
+        })
     }
 
     /// Records the iteration run `id` ended at (see `RunRecord::final_iteration`).
@@ -165,6 +224,7 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
         });
         history.push(RunRecord {
             id: "run-2".to_string(),
@@ -175,6 +235,7 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
         });
         history.push(RunRecord {
             id: "run-3".to_string(),
@@ -185,6 +246,7 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
         });
 
         assert_eq!(history.records.len(), 3);
@@ -210,6 +272,7 @@ mod tests {
             locked: true,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
         });
         history.update_status(
             "run-1",
@@ -239,6 +302,7 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
         });
         assert!(history.set_locked("run-1", true));
         assert_eq!(
