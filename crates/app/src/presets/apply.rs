@@ -295,13 +295,11 @@ impl WizardTarget<'_> {
                     out.push(fv(LAPLACIAN, wizard.schemes.laplacian_scheme.trim()));
                 }
             }
-            PresetValues::Inlet(i) => {
-                if i.turbulence_intensity_percent.is_some() {
-                    out.push(fv(
-                        INTENSITY,
-                        number_text(&wizard.turbulence_intensity_text),
-                    ));
-                }
+            PresetValues::Inlet(i) if i.turbulence_intensity_percent.is_some() => {
+                out.push(fv(
+                    INTENSITY,
+                    number_text(&wizard.turbulence_intensity_text),
+                ));
             }
             _ => {}
         }
@@ -490,5 +488,136 @@ impl PresetTarget for RunTarget<'_> {
             tolerance_percent: Some(tolerance),
             window: Some(window),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presets::{PresetKind, PresetLibrary};
+
+    fn preset(kind: PresetKind, name: &str) -> PresetValues {
+        PresetLibrary::builtin_only()
+            .find(kind, name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .preset
+            .values
+            .clone()
+    }
+
+    fn rows(changes: &[FieldChange]) -> Vec<(&str, &str, &str)> {
+        changes
+            .iter()
+            .map(|c| (c.field.as_str(), c.current.as_str(), c.preset.as_str()))
+            .collect()
+    }
+
+    /// The diff lists exactly the fields that change, current → preset; a preset already
+    /// matching shows none.
+    #[test]
+    fn test_numerics_diff_lists_exactly_the_changed_fields() {
+        let mut wizard = WizardState::default();
+        let target = WizardTarget {
+            wizard: &mut wizard,
+            kind: PresetKind::Numerics,
+        };
+        // Defaults: Gauss upwind / Gauss linear / Gauss linear corrected.
+        let accurate = diff(&target, &preset(PresetKind::Numerics, "Accurate")).unwrap();
+        assert_eq!(
+            rows(&accurate),
+            [(DIV, "Gauss upwind", "Gauss linearUpwind grad(U)")]
+        );
+        let robust = diff(&target, &preset(PresetKind::Numerics, "Robust start")).unwrap();
+        assert_eq!(
+            rows(&robust),
+            [
+                (GRAD, "Gauss linear", "cellLimited Gauss linear 1"),
+                (
+                    LAPLACIAN,
+                    "Gauss linear corrected",
+                    "Gauss linear limited corrected 0.33"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_inlet_and_run_diffs_compare_by_value() {
+        let mut wizard = WizardState {
+            turbulence_intensity_text: "5.0".into(),
+            ..WizardState::default()
+        };
+        let mut target = WizardTarget {
+            wizard: &mut wizard,
+            kind: PresetKind::Inlet,
+        };
+        assert!(matches(&target, &preset(PresetKind::Inlet, "Medium (5%)")));
+        let high = preset(PresetKind::Inlet, "High (10%)");
+        assert_eq!(
+            rows(&diff(&target, &high).unwrap()),
+            [(INTENSITY, "5", "10")]
+        );
+        target.apply(&high).unwrap();
+        assert!(matches(&target, &high));
+        assert_eq!(target.capture().unwrap(), high);
+
+        let mut run = crate::screens::run_monitoring::RunMonitoring::default();
+        let mut target = RunTarget { run: &mut run };
+        let tight = preset(PresetKind::Run, "Tight convergence");
+        let changed: Vec<String> = diff(&target, &tight)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.field)
+            .collect();
+        assert!(changed.contains(&TOLERANCE.to_string()), "{changed:?}");
+        assert!(changed.contains(&WINDOW.to_string()), "{changed:?}");
+        target.apply(&tight).unwrap();
+        assert!(matches(&target, &tight));
+        assert!(
+            target.run.convergence_criterion.is_some(),
+            "the rule is applied"
+        );
+    }
+
+    /// Mesh presets scale the geometry-derived defaults; applying one leaves the screen
+    /// matching it, and Medium is the defaults themselves.
+    #[test]
+    fn test_mesh_preset_diff_and_apply() {
+        let (geometry, patches, _) = crate::screens::mesh_resolution::tests::wing_box();
+        let mut mesh = crate::screens::mesh_workspace::MeshWorkspace::default();
+        mesh.restore_settings(&meshing::resolution_defaults::default_settings(
+            &geometry, &patches,
+        ));
+        let mut target = MeshTarget {
+            mesh: &mut mesh,
+            geometry: Some(&geometry),
+            patches: &patches,
+            unit: "m".into(),
+        };
+        assert!(matches(&target, &preset(PresetKind::Mesh, "Medium")));
+        let fine = preset(PresetKind::Mesh, "Fine");
+        let changes = diff(&target, &fine).unwrap();
+        let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields[0], "Base cell size");
+        assert!(
+            fields[1..].iter().all(|f| f.starts_with("Surface levels")),
+            "{fields:?}"
+        );
+        assert!(
+            !fields.contains(&"Layers per wall patch"),
+            "3 layers is unchanged"
+        );
+        target.apply(&fine).unwrap();
+        assert!(matches(&target, &fine));
+        assert!(!matches(&target, &preset(PresetKind::Mesh, "Medium")));
+
+        let none = MeshTarget {
+            mesh: &mut crate::screens::mesh_workspace::MeshWorkspace::default(),
+            geometry: None,
+            patches: &patches,
+            unit: "m".into(),
+        };
+        assert!(none.unavailable().is_some());
+        assert!(diff(&none, &fine).is_err());
     }
 }

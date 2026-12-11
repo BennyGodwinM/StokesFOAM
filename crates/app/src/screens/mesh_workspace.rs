@@ -1043,11 +1043,14 @@ impl MeshWorkspace {
 
     /// TOR-02-beIdTso: the project's parallel core count, used by both meshing and solving.
     pub fn render_core_count_field(&mut self, ui: &mut egui::Ui) {
-        self.cores.ui(
-            ui,
-            "Parallel core count",
-            egui::Id::new("mesh_core_count_field"),
-        );
+        ui.horizontal(|ui| {
+            self.cores.ui(
+                ui,
+                "Parallel core count",
+                egui::Id::new("mesh_core_count_field"),
+            );
+            crate::help::field_help(ui, crate::hid!("mesh.core_count"));
+        });
     }
 
     /// Issue #55: the "Mesh resolution" panel (base cell size, surface levels, zones), in the
@@ -1082,16 +1085,28 @@ impl MeshWorkspace {
     pub fn render_layer_settings(&mut self, ui: &mut egui::Ui) {
         let layers = &mut self.mesh_settings.layers;
         let defaults = meshing::case_writer::LayerSettings::default();
-        ui.label("Boundary layers (every wall patch)");
+        crate::help::label_with_info(
+            ui,
+            "Boundary layers (every wall patch)",
+            crate::hid!("mesh.layers"),
+        );
         egui::Grid::new("layer_settings_grid").show(ui, |ui| {
-            let label = ui.label("Layers per wall patch");
+            let label = crate::help::label_with_info(
+                ui,
+                "Layers per wall patch",
+                crate::hid!("mesh.layers"),
+            );
             ui.add(
                 egui::DragValue::new(&mut layers.n_surface_layers)
                     .range(1..=meshing::case_writer::MAX_SURFACE_LAYERS),
             )
             .labelled_by(label.id);
             ui.end_row();
-            let label = ui.label("Expansion ratio");
+            let label = crate::help::label_with_info(
+                ui,
+                "Expansion ratio",
+                crate::hid!("mesh.expansion_ratio"),
+            );
             ui.add(
                 egui::DragValue::new(&mut layers.expansion_ratio)
                     .range(1.0..=meshing::case_writer::MAX_EXPANSION_RATIO)
@@ -1099,7 +1114,11 @@ impl MeshWorkspace {
             )
             .labelled_by(label.id);
             ui.end_row();
-            let label = ui.label("Final layer thickness (relative to cell)");
+            let label = crate::help::label_with_info(
+                ui,
+                "Final layer thickness (relative to cell)",
+                crate::hid!("mesh.final_layer_thickness"),
+            );
             ui.add(
                 egui::DragValue::new(&mut layers.final_layer_thickness)
                     .range(0.01..=1.0)
@@ -1107,7 +1126,11 @@ impl MeshWorkspace {
             )
             .labelled_by(label.id);
             ui.end_row();
-            let label = ui.label("Minimum thickness (relative to cell)");
+            let label = crate::help::label_with_info(
+                ui,
+                "Minimum thickness (relative to cell)",
+                crate::hid!("mesh.min_thickness"),
+            );
             let max_min = layers.final_layer_thickness;
             ui.add(
                 egui::DragValue::new(&mut layers.min_thickness)
@@ -1132,7 +1155,7 @@ impl MeshWorkspace {
     /// invalid field's error is shown next to it and takes focus.
     pub fn render_yplus_calculator(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.label("y-plus calculator");
+        crate::help::label_with_info(ui, "y-plus calculator", crate::hid!("mesh.yplus_target"));
         let focus = self.yplus_focus.take();
         let error = self.yplus_error.clone();
         egui::Grid::new("yplus_calculator_grid").show(ui, |ui| {
@@ -1323,16 +1346,26 @@ impl MeshWorkspace {
         egui::Grid::new("mesh_check_table")
             .striped(false)
             .show(ui, |ui| {
-                ui.label("Check");
+                crate::help::label_with_info(ui, "Check", crate::hid!("quality.gate"));
                 ui.label("Value");
                 ui.label("Limit");
                 ui.label("Status");
                 ui.end_row();
                 for (i, check) in checks.iter().enumerate() {
                     let selected = self.highlighted_check == Some(i);
-                    if crate::widgets::selectable::selectable_label(ui, selected, &check.name)
-                        .clicked()
-                    {
+                    let clicked = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let row = crate::widgets::selectable::selectable_label(
+                                ui,
+                                selected,
+                                &check.name,
+                            );
+                            crate::help::info(ui, crate::help::quality_topic(&check.name));
+                            row.clicked()
+                        })
+                        .inner;
+                    if clicked {
                         action.row_clicked = Some(i);
                     }
                     // TOR-02-O3QQncJ: the measured value exactly as checkMesh printed it.
@@ -1387,7 +1420,7 @@ impl MeshWorkspace {
         // the percentage exactly as the log printed it; an explicit empty state otherwise.
         let layer_coverage = self.layer_coverage().to_vec();
         ui.separator();
-        ui.label("Layer Coverage");
+        crate::help::label_with_info(ui, "Layer Coverage", crate::hid!("mesh.layer_coverage"));
         if layer_coverage.is_empty() {
             ui.label(LAYER_COVERAGE_EMPTY_TEXT);
         } else {

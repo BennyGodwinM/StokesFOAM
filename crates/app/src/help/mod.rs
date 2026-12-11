@@ -16,6 +16,7 @@
 pub mod catalog;
 pub mod components;
 pub mod expert;
+pub mod hooks;
 pub mod panel;
 pub mod preview;
 pub mod strings;
@@ -24,7 +25,7 @@ pub mod widgets;
 pub use catalog::{catalog, HelpTopic};
 pub use expert::{advanced_section, expert_on, set_expert};
 pub use strings::{ui_fmt, ui_text};
-pub use widgets::{dict_rows, info, label_with_info};
+pub use widgets::{dict_rows, field_help, info, label_with_info};
 
 /// Marks a help topic id in code: expands to the string literal. The tests read every
 /// `hid!(<id literal>)` in `crates/app/src` and check the topic exists.
@@ -49,6 +50,24 @@ pub fn request_topic(ctx: &egui::Context, topic: &str) {
 /// The topic requested since the panel last looked, if any (taken).
 pub fn take_requested_topic(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| d.remove_temp::<String>(requested_topic_id()))
+}
+
+/// The help topic for a Mesh Check row, by the row name the quality parser gives it.
+pub fn quality_topic(check: &str) -> &'static str {
+    let name = check.trim().to_ascii_lowercase();
+    match () {
+        _ if name.starts_with("non-orthogonality") => hid!("quality.non_orthogonality"),
+        _ if name.starts_with("skewness") => hid!("quality.skewness"),
+        _ if name.starts_with("aspect ratio") => hid!("quality.aspect_ratio"),
+        _ if name.starts_with("min volume") => hid!("quality.min_volume"),
+        _ if name.starts_with("volume ratio") => hid!("quality.volume_ratio"),
+        _ if name.starts_with("face tets") => hid!("quality.face_tets"),
+        _ if name.starts_with("cell determinant") => hid!("quality.cell_determinant"),
+        _ if name.starts_with("concave cells") => hid!("quality.concave_cells"),
+        _ if name.starts_with("interpolation weight") => hid!("quality.interpolation_weight"),
+        _ if name.starts_with("named patches") => hid!("quality.named_patches"),
+        _ => hid!("quality.other_checks"),
+    }
 }
 
 /// The screen topic F1 opens on each workflow tab (0 Geometry … 5 History & Trust).

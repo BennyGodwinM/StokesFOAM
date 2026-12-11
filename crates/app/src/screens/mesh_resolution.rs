@@ -929,6 +929,7 @@ impl ResolutionPanel {
             ) {
                 self.base_derived = false;
             }
+            crate::help::field_help(ui, crate::hid!("mesh.base_cell_size"));
             if self.base_derived {
                 ui.weak(DERIVED_LABEL);
             }
@@ -943,7 +944,7 @@ impl ResolutionPanel {
 
         // TOR-02-lPT1Yub: per-surface levels.
         ui.add_space(4.0);
-        ui.label("Surface refinement");
+        crate::help::label_with_info(ui, "Surface refinement", crate::hid!("mesh.surface_levels"));
         if self.rows.is_empty() {
             ui.weak("Import a geometry on the Geometry Workspace (S-01) to set surface levels.");
         }
@@ -982,16 +983,17 @@ impl ResolutionPanel {
         // (`case_writer::near_surface_refinement`): shown, never applied unseen.
         let shell = self.near_surface_refinement();
         if !shell.is_empty() {
-            ui.label(format!(
-                "{NEAR_SURFACE_LABEL}: {}",
-                shell_text(&shell, unit)
-            ));
+            crate::help::label_with_info(
+                ui,
+                format!("{NEAR_SURFACE_LABEL}: {}", shell_text(&shell, unit)),
+                crate::hid!("mesh.near_surface"),
+            );
         }
 
         // Epic hjPfSiw: distance refinement shells (TOR-02-ejYjM26, TOR-02-YpaSDLh), per
         // surface, off by default, merged with the automatic block above.
         ui.add_space(4.0);
-        ui.label("Refinement shells");
+        crate::help::label_with_info(ui, "Refinement shells", crate::hid!("mesh.shells"));
         if ui
             .checkbox(&mut self.shells_on, "Use refinement shells")
             .changed()
@@ -1022,6 +1024,7 @@ impl ResolutionPanel {
                     focus,
                     72.0,
                 );
+                crate::help::field_help(ui, crate::hid!("mesh.shell_inner_distance"));
             });
             self.show_error(ui, ResolutionField::ShellInner);
             ui.horizontal_wrapped(|ui| {
@@ -1033,6 +1036,7 @@ impl ResolutionPanel {
                     focus,
                     48.0,
                 );
+                crate::help::field_help(ui, crate::hid!("mesh.shell_growth_ratio"));
             });
             self.show_error(ui, ResolutionField::ShellRatio);
             ui.horizontal_wrapped(|ui| {
@@ -1044,6 +1048,7 @@ impl ResolutionPanel {
                     focus,
                     32.0,
                 );
+                crate::help::field_help(ui, crate::hid!("mesh.shell_count"));
             });
             self.show_error(ui, ResolutionField::ShellCount);
             for line in self.shell_lines(unit) {
@@ -1053,7 +1058,7 @@ impl ResolutionPanel {
 
         // TOR-02-MJCfHfs / TOR-02-5mrbAla: refinement zones.
         ui.add_space(4.0);
-        ui.label("Refinement zones");
+        crate::help::label_with_info(ui, "Refinement zones", crate::hid!("mesh.refinement_zone"));
         if self.boxes.is_empty() && self.zones.is_empty() {
             ui.weak(ZONES_EMPTY_TEXT);
         }

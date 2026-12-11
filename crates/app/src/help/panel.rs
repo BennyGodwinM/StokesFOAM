@@ -40,16 +40,37 @@ pub struct HelpState {
     pub run_preview: DictPreview,
     /// The executable's folder, where the installer puts the offline guide.
     exe_dir: Option<PathBuf>,
+    /// The preset library every picker uses (installed in the context each frame).
+    pub presets: crate::presets::SharedLibrary,
+    /// Keyboard focus was inside the panel at the end of the last frame (Escape closes it).
+    focus_was_inside: bool,
 }
 
 impl Default for HelpState {
+    /// Nothing persists: in-memory preferences and built-in presets only.
     fn default() -> Self {
-        Self::new(PrefsStore::default())
+        Self::new(
+            PrefsStore::default(),
+            crate::presets::PresetLibrary::builtin_only(),
+        )
     }
 }
 
 impl HelpState {
-    pub fn new(prefs: PrefsStore) -> Self {
+    /// Help state whose preferences and user presets live beside the app's state file, in
+    /// `dir` (`help-prefs.json`, `presets/`).
+    pub fn beside(dir: &std::path::Path) -> Self {
+        Self::new(
+            PrefsStore::at(Some(crate::state_file::StateFile::at(
+                dir.join(super::expert::PREFS_FILE_NAME),
+            ))),
+            crate::presets::PresetLibrary::with_dir(
+                dir.join(crate::presets::library::PRESETS_DIR_NAME),
+            ),
+        )
+    }
+
+    pub fn new(prefs: PrefsStore, presets: crate::presets::PresetLibrary) -> Self {
         Self {
             open: false,
             topic: super::screen_topic(0).to_string(),
@@ -64,6 +85,8 @@ impl HelpState {
             exe_dir: std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(PathBuf::from)),
+            presets: std::sync::Arc::new(std::sync::Mutex::new(presets)),
+            focus_was_inside: false,
         }
     }
 
@@ -91,6 +114,7 @@ impl HelpState {
     /// dialog is open (its keys are its own).
     pub fn begin_frame(&mut self, ctx: &egui::Context, tab: usize, modal_open: bool) {
         expert::set_expert(ctx, self.prefs.prefs.expert);
+        crate::presets::install(ctx, self.presets.clone());
         if let Some(topic) = take_requested_topic(ctx) {
             self.open_at(&topic);
         }
@@ -132,6 +156,17 @@ impl HelpState {
     /// The side panel, when open. Call before the central panel.
     pub fn show(&mut self, ctx: &egui::Context, modal_open: bool) {
         if !self.open {
+            self.focus_was_inside = false;
+            return;
+        }
+        // Escape with focus inside the panel closes it. egui drops keyboard focus on Escape
+        // before any widget runs, so where focus was is taken from the end of the last frame.
+        if !modal_open
+            && self.focus_was_inside
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close(ctx);
+            self.focus_was_inside = false;
             return;
         }
         let response = egui::SidePanel::right("stokesfoam_help_panel")
@@ -145,18 +180,11 @@ impl HelpState {
                         .show(ui, |ui| self.body(ui));
                 });
             });
-        // Escape with focus inside the panel closes it.
-        let panel_rect = response.response.rect;
-        let focus_inside = ctx
+        let panel = response.response.rect;
+        self.focus_was_inside = ctx
             .memory(|m| m.focused())
             .and_then(|id| ctx.read_response(id))
-            .is_some_and(|r| panel_rect.contains_rect(r.rect));
-        if !modal_open
-            && focus_inside
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.close(ctx);
-        }
+            .is_some_and(|r| panel.contains_rect(r.rect));
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -269,11 +297,19 @@ impl HelpState {
 
         if !topic.theory.trim().is_empty() {
             section_header(ui, ui_text("help.theory"));
-            ui.label(
-                egui::RichText::new(topic.theory.trim())
-                    .monospace()
-                    .size(12.5),
-            );
+            // Equations keep their line layout: no wrapping, scrolled sideways if wide.
+            egui::ScrollArea::horizontal()
+                .id_source("help_theory")
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(topic.theory.trim())
+                                .monospace()
+                                .size(12.5),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                });
         }
         if !topic.dictionary.is_empty() {
             section_header(ui, ui_text("help.dictionary"));

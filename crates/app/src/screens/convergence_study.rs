@@ -546,6 +546,8 @@ impl ConvergenceStudyPanel {
             if start.clicked() {
                 self.open_form();
             }
+            // After the button, so the button stays the region's first Tab stop.
+            crate::help::field_help(ui, crate::hid!("trust.gci"));
         });
 
         if let Some(banner) = self.save_error.clone() {

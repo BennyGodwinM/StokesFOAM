@@ -569,6 +569,9 @@ struct StokesFoamApp {
     /// Issue #183: the workflow bar's open tab takes focus next frame (the control that had it
     /// went away).
     focus_active_tab: bool,
+    /// Contextual help: the F1 side panel, the Expert switch, the dictionary previews and the
+    /// preset library (`crate::help`, `crate::presets`).
+    help: crate::help::panel::HelpState,
     /// Issue #149: set while the user-confirmed "save anyway and switch" runs.
     force_switch: bool,
     /// Issue #149: what the project banner's action does, kept with the banner it belongs to —
@@ -791,6 +794,10 @@ impl StokesFoamApp {
     ) -> Self {
         let persisted: PersistedState = file.as_ref().and_then(|f| f.load()).unwrap_or_default();
         let mut app = Self::from_persisted(persisted, mode, reduced_motion, instance_guard);
+        // The Expert switch and the user's presets live beside the state file.
+        if let Some(dir) = file.as_ref().and_then(|f| f.path().parent()) {
+            app.help = crate::help::panel::HelpState::beside(dir);
+        }
         app.state_saver = file.and_then(|f| match StateSaver::new(f) {
             Ok(saver) => Some(saver),
             Err(err) => {
@@ -900,6 +907,7 @@ impl StokesFoamApp {
             unrecorded_confirm_focus: crate::widgets::modal::ModalFocus::default(),
             unrecorded_confirm_return: None,
             focus_active_tab: false,
+            help: crate::help::panel::HelpState::default(),
             force_switch: false,
             banner_action: None,
             switch_confirm: None,
@@ -2271,7 +2279,9 @@ impl StokesFoamApp {
             self.last_title = title;
         }
 
-        let modal_open = self.any_modal_open();
+        let modal_open = self.any_modal_open() || crate::presets::ui::dialog_open(ctx);
+        // F1 and the info icons' requests (held while a dialog is open).
+        self.help.begin_frame(ctx, self.active_tab, modal_open);
         while let Ok(event) = self.menu_events.try_recv() {
             self.handle_menu_event(&event.id, modal_open);
         }
@@ -2393,6 +2403,8 @@ impl StokesFoamApp {
                     {
                         self.show_about = true;
                     }
+                    ui.separator();
+                    self.help.chrome(ui, self.active_tab);
                 })
             });
         });
@@ -2538,6 +2550,7 @@ impl StokesFoamApp {
             self.flush_state_history();
             self.flush_case_history();
         }
+        self.help.show(ctx, modal_open);
         self.with_undo_snapshot(|app| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 // Keyboard & focus: while a modal dialog is open, nothing behind it can take
@@ -3158,6 +3171,7 @@ impl StokesFoamApp {
             self.viewport.ui(ui, render_state);
             ui.label("Click a failed check below to highlight its cells above.");
         }
+        crate::help::hooks::mesh_presets(ui, &mut self.mesh, &self.geometry);
         let action = self.mesh.render_screen(ui, Instant::now());
         if action.start_mesh {
             self.start_mesh_run();
@@ -3175,6 +3189,12 @@ impl StokesFoamApp {
             }
         }
         self.mesh.render_yplus_calculator(ui);
+        crate::help::hooks::mesh_advanced(
+            ui,
+            &mut self.help.mesh_preview,
+            &self.mesh,
+            &self.geometry,
+        );
     }
 
     /// TOR-03-gpGbgWg / TOR-03-tJKl1WO / TOR-03-IKDRVS2 / TOR-03-sQ3UyPe / TOR-03-2PuprqL /
@@ -3191,6 +3211,13 @@ impl StokesFoamApp {
             &self.mesh.case_dir,
             &self.geometry.patches,
             self.geometry.chord_meters(),
+        );
+        crate::help::hooks::case_advanced(
+            ui,
+            &mut self.help.case_preview,
+            &self.mesh.case_dir,
+            &self.case_setup.wizard,
+            self.case_setup.length_unit,
         );
     }
 
@@ -3289,6 +3316,12 @@ impl StokesFoamApp {
                 }
             }
         }
+        crate::help::hooks::run_advanced(
+            ui,
+            &mut self.help.run_preview,
+            &self.mesh.case_dir,
+            self.run_monitoring.cores.value,
+        );
     }
 
     /// The clock every elapsed-time decision uses (`clock_offset` lets tests advance it).
@@ -4167,6 +4200,8 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
     );
 }
 
+#[cfg(test)]
+mod help_tests;
 #[cfg(test)]
 mod tests;
 

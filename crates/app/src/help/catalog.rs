@@ -251,6 +251,7 @@ pub fn guide_url(guide: &str, exe_dir: Option<&std::path::Path>) -> String {
     let page = guide_page(guide);
     if let Some(dir) = exe_dir.map(|d| d.join(LOCAL_GUIDE_DIR)) {
         if dir.join("index.html").is_file() {
+            // path-ok: a file:// URL handed to the browser, never shown as a message
             let path = dir.to_string_lossy().replace('\\', "/");
             let path = path.trim_start_matches('/');
             return format!("file:///{path}/{page}");

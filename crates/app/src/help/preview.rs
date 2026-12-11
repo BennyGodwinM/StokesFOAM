@@ -154,6 +154,7 @@ fn read_back(dir: &Path) -> Result<Vec<PreviewFile>, String> {
                 let relative = path
                     .strip_prefix(dir)
                     .map_err(|e| e.to_string())?
+                    // path-ok: relative to the scratch folder (e.g. system/controlDict)
                     .to_string_lossy()
                     .replace('\\', "/");
                 let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;

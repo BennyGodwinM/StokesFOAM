@@ -216,12 +216,12 @@ fn menu_items(
     let ctx = ui.ctx().clone();
     let lib = library(&ctx);
 
-    if ui
-        .add_enabled(
-            target.unavailable().is_none(),
-            egui::Button::new(ui_text("presets.save_as")),
-        )
-        .clicked()
+    if crate::widgets::skippable::add_enabled_skippable(
+        ui,
+        target.unavailable().is_none(),
+        egui::Button::new(ui_text("presets.save_as")),
+    )
+    .clicked()
     {
         state.dialog = Dialog::SaveAs {
             name: String::new(),
@@ -236,10 +236,13 @@ fn menu_items(
         None => ui_text(key).to_string(),
     };
     let own = chosen.is_some() && !chosen_builtin;
-    if ui
-        .add_enabled(own, egui::Button::new(label("presets.rename")))
-        .on_disabled_hover_text(ui_text("presets.readonly"))
-        .clicked()
+    if crate::widgets::skippable::add_enabled_skippable(
+        ui,
+        own,
+        egui::Button::new(label("presets.rename")),
+    )
+    .on_disabled_hover_text(ui_text("presets.readonly"))
+    .clicked()
     {
         if let Some(c) = &chosen {
             state.dialog = Dialog::Rename {
@@ -251,12 +254,12 @@ fn menu_items(
         }
         ui.close_menu();
     }
-    if ui
-        .add_enabled(
-            chosen.is_some(),
-            egui::Button::new(label("presets.duplicate")),
-        )
-        .clicked()
+    if crate::widgets::skippable::add_enabled_skippable(
+        ui,
+        chosen.is_some(),
+        egui::Button::new(label("presets.duplicate")),
+    )
+    .clicked()
     {
         if let Some(c) = &chosen {
             let result = lib
@@ -273,10 +276,13 @@ fn menu_items(
         }
         ui.close_menu();
     }
-    if ui
-        .add_enabled(own, egui::Button::new(label("presets.delete")))
-        .on_disabled_hover_text(ui_text("presets.readonly"))
-        .clicked()
+    if crate::widgets::skippable::add_enabled_skippable(
+        ui,
+        own,
+        egui::Button::new(label("presets.delete")),
+    )
+    .on_disabled_hover_text(ui_text("presets.readonly"))
+    .clicked()
     {
         if let Some(c) = &chosen {
             state.dialog = Dialog::Delete { name: c.clone() };
@@ -285,9 +291,12 @@ fn menu_items(
         ui.close_menu();
     }
     ui.separator();
-    if ui
-        .add_enabled(chosen.is_some(), egui::Button::new(label("presets.export")))
-        .clicked()
+    if crate::widgets::skippable::add_enabled_skippable(
+        ui,
+        chosen.is_some(),
+        egui::Button::new(label("presets.export")),
+    )
+    .clicked()
     {
         ui.close_menu();
         if let Some(c) = &chosen {
@@ -413,8 +422,11 @@ fn dialogs(
                 ui.horizontal(|ui| {
                     let cancel = ui.add(egui::Button::new(ui_text("presets.cancel")));
                     let can_apply = changes.as_ref().is_ok_and(|c| !c.is_empty());
-                    let apply =
-                        ui.add_enabled(can_apply, egui::Button::new(ui_text("presets.apply")));
+                    let apply = crate::widgets::skippable::add_enabled_skippable(
+                        ui,
+                        can_apply,
+                        egui::Button::new(ui_text("presets.apply")),
+                    );
                     if focus_now {
                         cancel.request_focus();
                     }

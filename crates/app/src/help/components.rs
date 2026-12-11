@@ -15,21 +15,26 @@ pub fn muted(ui: &egui::Ui) -> egui::Color32 {
     theme::color32(theme::tokens_for(ui.visuals()).mid)
 }
 
-/// A mono, upper-case, letter-spaced blue label (brand "label tag").
+/// What a label tag shows for `text` (upper case), for tests that look for it on screen.
+pub fn tag_text(text: &str) -> String {
+    text.to_uppercase()
+}
+
+/// A mono, upper-case, letter-spaced blue label (brand "label tag"). The spacing is layout
+/// spacing, so the text itself (and what a screen reader reads) stays the plain words.
 pub fn tag(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let spaced: String = text
-        .to_uppercase()
-        .chars()
-        .flat_map(|c| [c, '\u{2009}'])
-        .collect::<String>()
-        .trim_end()
-        .to_string();
-    ui.label(
-        egui::RichText::new(spaced)
-            .monospace()
-            .size(11.0)
-            .color(accent(ui)),
-    )
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &tag_text(text),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::monospace(11.0),
+            color: accent(ui),
+            extra_letter_spacing: 1.0,
+            ..Default::default()
+        },
+    );
+    ui.label(job)
 }
 
 /// A section header: label tag, then a hairline rule.

@@ -93,22 +93,28 @@ pub fn label_with_info(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let label = ui.label(text);
-        info(ui, id);
-        if super::expert_on(ui.ctx()) {
-            if let Some(entry) = catalog().get(id).map(|t| short_entry(&t.dictionary)) {
-                if !entry.is_empty() {
-                    ui.label(
-                        egui::RichText::new(entry)
-                            .monospace()
-                            .size(11.0)
-                            .color(components::muted(ui)),
-                    );
-                }
-            }
-        }
+        field_help(ui, id);
         label
     })
     .inner
+}
+
+/// The ⓘ after a field, and in Expert mode the field's OpenFOAM entry in mono.
+pub fn field_help(ui: &mut egui::Ui, id: &'static str) -> egui::Response {
+    let response = info(ui, id);
+    if super::expert_on(ui.ctx()) {
+        if let Some(entry) = catalog().get(id).map(|t| short_entry(&t.dictionary)) {
+            if !entry.is_empty() {
+                ui.label(
+                    egui::RichText::new(entry)
+                        .monospace()
+                        .size(11.0)
+                        .color(components::muted(ui)),
+                );
+            }
+        }
+    }
+    response
 }
 
 /// The dictionary entry without its file part: `addLayersControls.expansionRatio` from
@@ -138,4 +144,78 @@ pub fn dict_rows(ui: &mut egui::Ui, grid_id: &str, rows: &[(&'static str, String
                 ui.end_row();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn painted(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        output.shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                label_with_info(ui, "Expansion ratio", crate::hid!("mesh.expansion_ratio"));
+            });
+        })
+    }
+
+    /// Keyboard only: Tab focuses the ⓘ and its explanation shows without a pointer; Enter
+    /// asks the help panel to open at the topic.
+    #[test]
+    fn test_info_icon_tooltip_on_keyboard_focus_and_enter_opens_topic() {
+        let ctx = egui::Context::default();
+        let before = painted(&frame(&ctx, vec![]));
+        assert!(
+            !before.iter().any(|t| t == "Layer expansion ratio"),
+            "{before:?}"
+        );
+
+        frame(&ctx, vec![key(egui::Key::Tab)]);
+        let shown = painted(&frame(&ctx, vec![]));
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "Tab reaches the info icon"
+        );
+        assert!(
+            shown.iter().any(|t| t == "Layer expansion ratio"),
+            "the explanation shows on focus: {shown:?}"
+        );
+        assert!(shown.iter().any(|t| t.contains("Typical:")), "{shown:?}");
+
+        frame(&ctx, vec![key(egui::Key::Enter)]);
+        assert_eq!(
+            crate::help::take_requested_topic(&ctx).as_deref(),
+            Some("mesh.expansion_ratio")
+        );
+    }
 }

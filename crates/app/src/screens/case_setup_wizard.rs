@@ -200,7 +200,10 @@ fn text_field(
     error: Option<&str>,
     focus: bool,
 ) -> bool {
-    let label = ui.label(label);
+    let label = match help_topic(id) {
+        Some(topic) => crate::help::label_with_info(ui, label, topic),
+        None => ui.label(label),
+    };
     let response = ui
         .add(egui::TextEdit::singleline(text).id(id))
         .labelled_by(label.id);
@@ -211,6 +214,37 @@ fn text_field(
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
     response.lost_focus()
+}
+
+/// The help topic for a wizard field, by its egui id.
+fn help_topic(id: egui::Id) -> Option<&'static str> {
+    use crate::hid;
+    [
+        (FieldId::InletVelocity, hid!("case.inlet_velocity")),
+        (
+            FieldId::TurbulenceIntensity,
+            hid!("case.turbulence_intensity"),
+        ),
+        (FieldId::TurbulenceLengthScale, hid!("case.length_scale")),
+        (
+            FieldId::KinematicViscosity,
+            hid!("case.kinematic_viscosity"),
+        ),
+        (FieldId::ReferenceLength, hid!("case.reference_length")),
+        (FieldId::ReferenceArea, hid!("case.reference_area")),
+        (FieldId::MomentCentreX, hid!("case.moment_centre")),
+        (FieldId::MomentCentreY, hid!("case.moment_centre")),
+        (FieldId::MomentCentreZ, hid!("case.moment_centre")),
+        (FieldId::FreestreamDensity, hid!("case.freestream_density")),
+        (FieldId::DragDirection, hid!("case.drag_direction")),
+        (FieldId::LiftDirection, hid!("case.lift_direction")),
+        (FieldId::DivScheme, hid!("case.div_scheme")),
+        (FieldId::GradScheme, hid!("case.grad_scheme")),
+        (FieldId::LaplacianScheme, hid!("case.laplacian_scheme")),
+    ]
+    .into_iter()
+    .find(|(field, _)| field_id(*field) == id)
+    .map(|(_, topic)| topic)
 }
 
 impl CaseSetupWizard {
@@ -315,7 +349,8 @@ impl CaseSetupWizard {
     pub fn render_empty_state(ui: &mut egui::Ui) -> Option<SolverFamily> {
         ui.label("Choose a solver family to begin.");
         let mut chosen = None;
-        let label = ui.label("Solver family");
+        let label =
+            crate::help::label_with_info(ui, "Solver family", crate::hid!("case.solver_family"));
         egui::ComboBox::from_id_source("case_setup_solver_family")
             .selected_text("Select a solver family")
             .show_ui(ui, |ui| {
@@ -538,7 +573,7 @@ impl CaseSetupWizard {
             .collect();
         egui::Grid::new("case_setup_patch_roles").show(ui, |ui| {
             ui.label("Patch");
-            ui.label("Role");
+            crate::help::label_with_info(ui, "Role", crate::hid!("case.patch_role"));
             ui.end_row();
             for (index, (name, constraint)) in rows.iter().enumerate() {
                 let location = ErrorLocation::Patch(name.clone());
@@ -586,6 +621,16 @@ impl CaseSetupWizard {
     /// TOR-03-tJKl1WO: the inflow and fluid values, each required, with inline errors.
     fn render_boundary_conditions_step(&mut self, ui: &mut egui::Ui) {
         let errors = WizardStep::BoundaryConditions.errors(&self.wizard, self.length_unit);
+        // Inflow-turbulence presets set the intensity field below; Undo reverts them.
+        let applied = crate::presets::picker(
+            ui,
+            &mut crate::presets::apply::WizardTarget {
+                wizard: &mut self.wizard,
+                kind: crate::presets::PresetKind::Inlet,
+            },
+            crate::hid!("case.turbulence_intensity"),
+        );
+        self.commit_requested |= applied != crate::presets::PickerOutcome::None;
         let fields = [
             (FieldId::InletVelocity, "Inlet velocity (m/s)"),
             (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
@@ -618,7 +663,11 @@ impl CaseSetupWizard {
 
         self.render_force_monitoring(ui, &errors);
 
-        let label = ui.label("Turbulence model");
+        let label = crate::help::label_with_info(
+            ui,
+            "Turbulence model",
+            crate::hid!("case.turbulence_model"),
+        );
         let model = &mut self.wizard.schemes.turbulence_model;
         let mut selected = false;
         egui::ComboBox::from_id_source("case_setup_turbulence_model")
@@ -645,10 +694,16 @@ impl CaseSetupWizard {
     /// lengths) and its error beneath it; then the pitch axis the drag and lift directions give
     /// (lift × drag), read-only.
     fn render_force_monitoring(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
-        if ui
-            .checkbox(&mut self.wizard.force_monitoring, FORCE_MONITORING_LABEL)
-            .changed()
-        {
+        let toggled = ui
+            .horizontal(|ui| {
+                let changed = ui
+                    .checkbox(&mut self.wizard.force_monitoring, FORCE_MONITORING_LABEL)
+                    .changed();
+                crate::help::field_help(ui, crate::hid!("case.force_monitoring"));
+                changed
+            })
+            .inner;
+        if toggled {
             self.commit_requested = true;
         }
         if let Some(error) = self
@@ -739,6 +794,16 @@ impl CaseSetupWizard {
 
     fn render_numerics_step(&mut self, ui: &mut egui::Ui) {
         let errors = WizardStep::Numerics.errors(&self.wizard, self.length_unit);
+        // Scheme presets fill the three fields below; Undo reverts them.
+        let applied = crate::presets::picker(
+            ui,
+            &mut crate::presets::apply::WizardTarget {
+                wizard: &mut self.wizard,
+                kind: crate::presets::PresetKind::Numerics,
+            },
+            crate::hid!("presets"),
+        );
+        self.commit_requested |= applied != crate::presets::PickerOutcome::None;
         for (id, label) in [
             (FieldId::DivScheme, "Divergence scheme"),
             (FieldId::GradScheme, "Gradient scheme"),
