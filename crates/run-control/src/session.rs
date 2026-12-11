@@ -218,6 +218,10 @@ pub struct RunSession {
     /// REL-15: a resumed run's last carried-over residual iteration; newer samples only.
     residual_floor: Option<u32>,
     log_text: String,
+    /// RUN-17: a resumed run's log up to where the stopped run ended (its own joined log), kept
+    /// because the resumed solver writes `log.<solver>` afresh. Empty for a run that was not
+    /// resumed.
+    earlier_log: std::sync::Arc<str>,
     pub status: RunStatus,
     /// TOR-04-g5MAzhl: why the run failed, once it has.
     pub failure: Option<RunFailure>,
@@ -1033,6 +1037,7 @@ impl RunSession {
             force_coeff_floor: None,
             residual_floor: None,
             log_text: String::new(),
+            earlier_log: std::sync::Arc::from(""),
             status: RunStatus::Running,
             failure: None,
             convergence_criterion: None,
@@ -1871,6 +1876,12 @@ impl RunSession {
         &self.log_text
     }
 
+    /// RUN-17: what came before `log.<solver>` in a resumed run (`continue_from`) — empty for
+    /// a run that was not resumed.
+    pub fn earlier_log(&self) -> std::sync::Arc<str> {
+        std::sync::Arc::clone(&self.earlier_log)
+    }
+
     /// Records finished residual samples; after a resume (REL-15) only those past the
     /// carried-over ones.
     fn add_samples(&mut self, samples: impl IntoIterator<Item = ResidualSample>) {
@@ -1927,6 +1938,9 @@ impl RunSession {
         if let Some(t) = start_time.or(floor.map(f64::from)) {
             self.force_coeffs_tail.min_start = Some(t);
         }
+        // RUN-17: the resumed solver rewrites `log.<solver>`; the in-app log view shows this
+        // first, so the stopped run's lines are not lost from it.
+        self.earlier_log = std::sync::Arc::from(previous.log_text.as_str());
         let mut log = previous.log_text.clone();
         if !log.is_empty() && !log.ends_with('\n') {
             log.push('\n');
@@ -2787,7 +2801,10 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         resumed.log_text = "Time = 4\n".into();
         // The restart line opens the resumed part of the one continuing log.
         resumed.prepend_log_line("StokesFOAM: restarting from the latest time: time 3");
+        assert!(resumed.earlier_log().is_empty(), "not resumed yet");
         resumed.continue_from(&previous, None);
+        // RUN-17: the stopped run's log is kept for the log view (the file is rewritten).
+        assert_eq!(&*resumed.earlier_log(), "Time = 1\nTime = 2\nTime = 3\n");
         let iterations: Vec<u32> = resumed.samples().iter().map(|s| s.iteration).collect();
         assert_eq!(iterations, [1, 2, 3, 4], "no gap in the iteration numbers");
         let coeffs: Vec<u32> = resumed
