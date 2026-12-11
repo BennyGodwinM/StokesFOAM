@@ -513,6 +513,60 @@ pub(crate) fn text_of(bytes: &[u8]) -> Result<&str, FileProblem> {
 /// read. Errors (rather than guessing) when the count does not match the entries; a list cut off
 /// before its `)` is `Incomplete` (still being written), anything else `Damaged`.
 pub fn parse_label_list(text: &str) -> Result<Vec<usize>, FileProblem> {
+    match parse_label_list_fast(text) {
+        Some(values) => Ok(values),
+        None => parse_label_list_reference(text),
+    }
+}
+
+/// `parse_label_list` for the layout OpenFOAM writes (header, banner comments, `N`, `(`, entries,
+/// `)`), without copying the text and with the entries parsed on the worker threads. Only the
+/// part before the `(` — header and banner, where the comments are — is comment-stripped. `None`
+/// whenever anything is unusual (no header, a comment or bad token inside the list, a count that
+/// does not match, an unclosed list), so every error message comes from the reference reader.
+fn parse_label_list_fast(text: &str) -> Option<Vec<usize>> {
+    let header = text.find("FoamFile")?;
+    let close = header + text[header..].find('}')?;
+    let open = close + text[close..].find('(')?;
+    // The reference reader strips comments from the whole text first; here only the head.
+    let head = clean_comments(&text[..=open]);
+    let after_header = &head[head.find("FoamFile")?..];
+    let body = after_header[after_header.find('}')? + 1..].trim_start();
+    let count_end = body.find(|c: char| !c.is_ascii_digit())?;
+    let count: usize = body[..count_end].parse().ok()?;
+    if body[count_end..].trim_start() != "(" {
+        return None;
+    }
+    let rest = &text[open + 1..];
+    let inner = &rest[..rest.find(')')?];
+    let values = crate::list_parse::par_map_tokens(inner, |token| token.parse::<usize>().ok())?;
+    (values.len() == count).then_some(values)
+}
+
+/// `text` without its `/* */` and `//` comments (a `/*` that never closes drops the rest).
+fn clean_comments(text: &str) -> String {
+    let mut without_block = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("/*") {
+        without_block.push_str(&rest[..i]);
+        match rest[i..].find("*/") {
+            Some(j) => rest = &rest[i + j + 2..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    without_block.push_str(rest);
+    without_block
+        .lines()
+        .map(|l| l.find("//").map(|i| &l[..i]).unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The reference reader for `parse_label_list`: the whole text is comment-stripped first.
+fn parse_label_list_reference(text: &str) -> Result<Vec<usize>, FileProblem> {
     let damaged = |detail: String| FileProblem::new(FileErrorKind::Damaged, detail);
     let without_block_comments = {
         let mut out = String::new();
@@ -623,13 +677,41 @@ fn read_labels_inner(path: &Path) -> Result<Vec<usize>, FileProblem> {
                 bytes: &bytes,
                 pos: header.end,
             };
-            cursor
-                .list(label_bytes)?
-                .chunks_exact(label_bytes)
-                .map(|c| decode_label(c, big_endian))
-                .collect()
+            decode_labels(cursor.list(label_bytes)?, label_bytes, big_endian)
         }
     }
+}
+
+/// A binary label list's entries, decoded on the worker threads for a large list. A bad entry
+/// is reported by file order (the first one), whichever worker finds it.
+fn decode_labels(
+    data: &[u8],
+    label_bytes: usize,
+    big_endian: bool,
+) -> Result<Vec<usize>, FileProblem> {
+    use parallel::prelude::*;
+    let entries = data.len() / label_bytes;
+    if !parallel::worth_parallel(entries) {
+        return data
+            .chunks_exact(label_bytes)
+            .map(|c| decode_label(c, big_endian))
+            .collect();
+    }
+    let per_task = parallel::balanced_chunk_len(entries, 8192) * label_bytes;
+    let parts: Vec<Result<Vec<usize>, FileProblem>> = parallel::install(|| {
+        data.par_chunks(per_task)
+            .map(|part| {
+                part.chunks_exact(label_bytes)
+                    .map(|c| decode_label(c, big_endian))
+                    .collect()
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(entries);
+    for part in parts {
+        out.extend(part?);
+    }
+    Ok(out)
 }
 
 fn read_points_inner(path: &Path) -> Result<Vec<[f64; 3]>, FileProblem> {
@@ -651,15 +733,20 @@ fn read_points_inner(path: &Path) -> Result<Vec<[f64; 3]>, FileProblem> {
                 pos: header.end,
             };
             let data = cursor.list(3 * scalar_bytes)?;
-            Ok(data
-                .chunks_exact(3 * scalar_bytes)
-                .map(|p| {
-                    let c = |i: usize| {
-                        decode_scalar(&p[i * scalar_bytes..(i + 1) * scalar_bytes], big_endian)
-                    };
-                    [c(0), c(1), c(2)]
-                })
-                .collect())
+            let point = |p: &[u8]| {
+                let c = |i: usize| {
+                    decode_scalar(&p[i * scalar_bytes..(i + 1) * scalar_bytes], big_endian)
+                };
+                [c(0), c(1), c(2)]
+            };
+            if parallel::worth_parallel(data.len() / (3 * scalar_bytes)) {
+                use parallel::prelude::*;
+                Ok(parallel::install(|| {
+                    data.par_chunks_exact(3 * scalar_bytes).map(point).collect()
+                }))
+            } else {
+                Ok(data.chunks_exact(3 * scalar_bytes).map(point).collect())
+            }
         }
     }
 }
@@ -692,11 +779,7 @@ fn read_faces_inner(path: &Path) -> Result<Vec<Vec<usize>>, FileProblem> {
                 bytes: &bytes,
                 pos: header.end,
             };
-            let to_labels = |data: &[u8]| -> Result<Vec<usize>, FileProblem> {
-                data.chunks_exact(label_bytes)
-                    .map(|c| decode_label(c, big_endian))
-                    .collect()
-            };
+            let to_labels = |data: &[u8]| decode_labels(data, label_bytes, big_endian);
             let offsets = to_labels(cursor.list(label_bytes)?)?;
             let labels = to_labels(cursor.list(label_bytes)?)?;
             if offsets.first() != Some(&0) || offsets.last() != Some(&labels.len()) {
@@ -705,20 +788,24 @@ fn read_faces_inner(path: &Path) -> Result<Vec<Vec<usize>>, FileProblem> {
                     "its face offsets do not match its point list",
                 ));
             }
-            offsets
-                .windows(2)
-                .map(|w| {
-                    labels
-                        .get(w[0]..w[1])
-                        .map(<[usize]>::to_vec)
-                        .ok_or_else(|| {
-                            FileProblem::new(
-                                FileErrorKind::Damaged,
-                                "its face offsets are out of order",
-                            )
-                        })
-                })
-                .collect()
+            use parallel::prelude::*;
+            let face = |w: &[usize]| {
+                labels
+                    .get(w[0]..w[1])
+                    .map(<[usize]>::to_vec)
+                    .ok_or_else(|| {
+                        FileProblem::new(
+                            FileErrorKind::Damaged,
+                            "its face offsets are out of order",
+                        )
+                    })
+            };
+            if parallel::worth_parallel(offsets.len()) {
+                // Every failure carries the same message, so which one is reported is moot.
+                parallel::install(|| offsets.par_windows(2).map(face).collect())
+            } else {
+                offsets.windows(2).map(face).collect()
+            }
         }
     }
 }
@@ -1105,5 +1192,33 @@ mod tests {
             err.detail.contains("faceCompactList") && err.to_string().contains("writeFormat ascii"),
             "{err}"
         );
+    }
+
+    /// The fast label-list reader and the reference reader agree, including on a list large
+    /// enough to be parsed in parallel, comments, bad tokens and miscounted lists.
+    #[test]
+    fn test_fast_label_list_reader_agrees_with_the_reference_reader() {
+        let header = "/*--- banner ---*/\nFoamFile\n{\n    version 2.0;\n    format ascii;\n    class labelList;\n    object owner;\n}\n// ***\n\n";
+        let big: String = (0..100_000)
+            .map(|i| format!("{}\n", i * 3 % 1000))
+            .collect();
+        let cases = [
+            format!("{header}100000\n(\n{big})\n"),
+            format!("{header}3(1 2 3)\n"),
+            format!("{header}3\n(\n1\n2 // two\n3\n)\n"),
+            format!("{header}3\n(\n1\n2\n)\n"),
+            format!("{header}3\n(\n1\nx\n3\n)\n"),
+            format!("{header}3\n(\n1\n2\n3\n"),
+            format!("{header}0\n(\n)\n"),
+            "3\n(\n1\n2\n3\n)\n".to_string(),
+        ];
+        for text in &cases {
+            assert_eq!(
+                parse_label_list(text),
+                parse_label_list_reference(text),
+                "first 60 chars: {:?}",
+                &text[..60.min(text.len())]
+            );
+        }
     }
 }
