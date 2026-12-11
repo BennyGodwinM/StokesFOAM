@@ -3365,6 +3365,9 @@ impl StokesFoamApp {
         if action.start_mesh {
             self.start_mesh_run();
         }
+        if action.check_only {
+            self.start_check_only();
+        }
         if action.view_log {
             self.open_mesh_log();
         }
@@ -4021,6 +4024,26 @@ impl StokesFoamApp {
 
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
     /// project's imported geometry, domain, refinement boxes, and patches.
+    /// RUN-02: checks the existing mesh alone (no re-mesh), in the usable installation.
+    fn start_check_only(&mut self) {
+        let installation = match self.openfoam.usable() {
+            Ok(installation) => installation,
+            Err(refusal) => {
+                self.mesh.show_refusal(refusal.banner());
+                return;
+            }
+        };
+        let named = match &self.geometry.imported_mesh {
+            Some(mesh) => {
+                meshing::case_writer::named_patches_with_faces(mesh, &self.geometry.patches)
+            }
+            None => Vec::new(),
+        };
+        let backend = (self.mesh_backend)(&installation);
+        self.mesh
+            .begin_check_only(named, &installation, move || backend);
+    }
+
     fn start_mesh_run(&mut self) {
         let Some(mesh) = self.geometry.imported_mesh.clone() else {
             return;

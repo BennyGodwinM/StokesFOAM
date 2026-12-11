@@ -89,6 +89,8 @@ pub struct HighlightLayer {
 }
 
 /// MSH-33: the colour map switch and the cell-set choice.
+/// RUN-02: checks the existing mesh alone.
+pub const CHECK_ONLY_LABEL: &str = "Check mesh only";
 pub const COLOUR_BY_CHECK_LABEL: &str = "Colour failed cells by check";
 pub const CELL_SET_LABEL: &str = "Cell set";
 pub const NO_CELL_SET: &str = "None";
@@ -498,6 +500,71 @@ impl MeshWorkspace {
             let _ = tx.send(outcome);
         }));
 
+        self.pending_mesh = Some(rx);
+        self.mesh_started_at = Some(Instant::now());
+        self.state = ScreenState::Loading;
+        true
+    }
+
+    /// RUN-02: checks the mesh already in the case (`checkMesh -allGeometry` alone, plus the
+    /// named-patches check) without meshing again — the same Loading state, Cancel and Mesh
+    /// Check table as a full run. Refused (returns `false`) while a mesher is still stopping or
+    /// a run is in flight.
+    pub fn begin_check_only(
+        &mut self,
+        named_patches: Vec<String>,
+        installation: &OpenFoamInstallation,
+        make_backend: impl FnOnce() -> Box<dyn Backend + Send> + Send + 'static,
+    ) -> bool {
+        if self.mesh_stopping || self.pending_mesh.is_some() {
+            return false;
+        }
+        self.override_recorded = false;
+        self.highlighted_check = None;
+        self.highlight = None;
+        self.highlight_problem = None;
+        self.highlight_layers.clear();
+        self.selected_set = None;
+        self.available_sets = None;
+        self.topology = None;
+        self.suggested_fix = None;
+        self.suggested_fix_problem = None;
+        self.log_problem = None;
+        self.error = None;
+        self.mesh_cancelled = Arc::new(AtomicBool::new(false));
+        self.current_stage = Arc::new(Mutex::new(None));
+        self.mesh_kill_now = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&self.mesh_cancelled);
+        let kill_now = Arc::clone(&self.mesh_kill_now);
+        let current_stage = Arc::clone(&self.current_stage);
+        let case_dir = self.case_dir.clone();
+        self.installation = Some(installation.clone());
+        let run_installation = installation.clone();
+        tracing::info!("meshing: checking the existing mesh only");
+        let (tx, rx) = mpsc::channel();
+        self.mesh_thread = Some(std::thread::spawn(move || {
+            let mut backend = make_backend();
+            let mut outcome = meshing::runner::run_check_only_sequence(
+                &mut *backend,
+                &run_installation,
+                &case_dir,
+                &cancelled,
+                &kill_now,
+                &|stage| {
+                    if let Ok(mut current) = current_stage.lock() {
+                        *current = Some(stage);
+                    }
+                },
+            );
+            if outcome.stage_failed.is_none() && !outcome.cancelled && !outcome.checks.is_empty() {
+                if let Some(check) =
+                    meshing::patch_faces::named_patches_check(&case_dir, &named_patches)
+                {
+                    outcome.checks.push(check);
+                }
+            }
+            let _ = tx.send(outcome);
+        }));
         self.pending_mesh = Some(rx);
         self.mesh_started_at = Some(Instant::now());
         self.state = ScreenState::Loading;
@@ -1862,6 +1929,8 @@ pub struct ErrorAction {
 pub struct ScreenAction {
     /// "Mesh", "Re-mesh", or "Apply and Re-mesh" was clicked: write the case and start a run.
     pub start_mesh: bool,
+    /// RUN-02: "Check mesh only" was clicked: check the existing mesh without meshing again.
+    pub check_only: bool,
     /// "View log" was clicked: open `view_log()`'s file.
     pub view_log: bool,
     /// TOR-02-MJCfHfs: "Browse…" was clicked for this closed-surface zone: open a native STL
@@ -1927,10 +1996,12 @@ impl MeshWorkspace {
                         if remesh.clicked() {
                             action.start_mesh = true;
                         }
+                        if ui.button(CHECK_ONLY_LABEL).clicked() {
+                            action.check_only = true;
+                        }
                         self.render_core_count_field(ui);
                         action.browse_zone = self.render_resolution(ui).browse_zone;
                         self.render_layer_settings(ui);
-                        self.render_feature_angle(ui);
                         self.render_feature_angle(ui);
                     },
                 );
@@ -2792,6 +2863,67 @@ pub(crate) mod tests {
     }
 
     // ---- TOR-02-Yo3vqyT -----------------------------------------------------------------
+
+    /// RUN-02 — Given a meshed case whose check failed, When the user clicks "Check mesh only",
+    /// Then only checkMesh runs (no blockMesh or snappyHexMesh), the mesh on disk is kept, and
+    /// the Mesh Check table shows the new report; a case with no mesh says to mesh first.
+    #[test]
+    fn test_run_02_check_mesh_only_runs_checkmesh_alone_on_the_existing_mesh() {
+        let ctx = egui::Context::default();
+        let mut ws = workspace();
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(failing_checkmesh_backend()),
+        );
+        wait_for_run(&mut ws);
+        assert_eq!(ws.state, ScreenState::Populated);
+        assert!(ws.checks().iter().any(|c| !c.passed));
+        let faces = std::fs::read(dir.join("constant/polyMesh/faces")).unwrap();
+
+        let now = Instant::now();
+        screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        let (output, _) = screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        let (_, action) = click_text(&ctx, &mut ws, &output, CHECK_ONLY_LABEL, now, &dir);
+        assert!(action.check_only);
+
+        let backend = StubBackend::new()
+            .with_program_output("checkMesh", fixtures::lines(fixtures::CHECKMESH_PASS));
+        let observed = backend.observations();
+        assert!(ws.begin_check_only(vec![], &test_install(), move || Box::new(backend)));
+        assert_eq!(ws.state, ScreenState::Loading);
+        wait_for_run(&mut ws);
+        let programs: Vec<String> = observed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.launched.clone())
+            .collect();
+        assert_eq!(programs, ["checkMesh"]);
+        assert_eq!(
+            std::fs::read(dir.join("constant/polyMesh/faces")).unwrap(),
+            faces
+        );
+        assert_eq!(ws.state, ScreenState::Populated);
+        assert!(ws.checks().iter().all(|c| c.passed), "{:?}", ws.checks());
+
+        // No mesh: a named problem, and checkMesh never starts.
+        std::fs::remove_dir_all(dir.join("constant/polyMesh")).unwrap();
+        let backend = StubBackend::new();
+        let observed = backend.observations();
+        assert!(ws.begin_check_only(vec![], &test_install(), move || Box::new(backend)));
+        wait_for_run(&mut ws);
+        assert_eq!(ws.state, ScreenState::Error);
+        assert!(observed.lock().unwrap().is_empty());
+        let banner = ws.error.as_ref().unwrap().display_text();
+        assert!(banner.contains("no mesh yet"), "{banner}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// MSH-33 — Given a mesh with 3 failed checks, When the user checks "Colour failed cells by
     /// check", Then every failed check's cells are drawn in its own colour, with a legend naming
