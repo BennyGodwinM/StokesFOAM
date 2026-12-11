@@ -17,7 +17,7 @@ e_a21 = |(φ1 − φ2) / φ1|
 GCI_fine21 = F_s e_a21 / (r21^p − 1),   F_s = 1.25 (three meshes)
 '''
 related = ["trust.refinement_ratio", "trust.observed_order", "trust.extrapolated_value", "trust.asymptotic_range", "trust.tolerance"]
-guide = "25-s06-history-trust#method"
+guide = "25-s06-history-trust#s06-history-trust-method"
 
 [[topic]]
 id = "trust.refinement_ratio"
@@ -32,7 +32,7 @@ theory = '''
 r = h_coarse / h_fine,   h = N^(−1/d)
 cells per step: r^d   (d = 2 or 3)
 '''
-guide = "25-s06-history-trust#method"
+guide = "25-s06-history-trust#s06-history-trust-method"
 
 [[topic]]
 id = "trust.observed_order"
@@ -47,7 +47,7 @@ p = | ln|ε32/ε21| + q(p) | / ln r21
 q(p) = ln( (r21^p − s) / (r32^p − s) ),   s = sign(ε32/ε21)
 (fixed-point iteration)
 '''
-guide = "25-s06-history-trust#method"
+guide = "25-s06-history-trust#s06-history-trust-method"
 
 [[topic]]
 id = "trust.extrapolated_value"
@@ -61,7 +61,7 @@ theory = '''
 φ_ext21 = (r21^p φ1 − φ2) / (r21^p − 1)
 e_ext21 = |(φ_ext21 − φ1) / φ_ext21|
 '''
-guide = "25-s06-history-trust#method"
+guide = "25-s06-history-trust#s06-history-trust-method"
 
 [[topic]]
 id = "trust.asymptotic_range"
@@ -74,7 +74,7 @@ risk = "A fail means refine further or treat the GCI as indicative only."
 theory = '''
 ratio = GCI_32 / (r21^p · GCI_21)  ≈ 1
 '''
-guide = "25-s06-history-trust#method"
+guide = "25-s06-history-trust#s06-history-trust-method"
 
 [[topic]]
 id = "trust.tolerance"
@@ -84,7 +84,7 @@ unit = "% (greater than 0, at most 100)"
 typical = "1–2 % for numbers that go into a report; 5 % for trends."
 effect = "Sets the study's Pass/Fail verdict and what the credibility record states."
 risk = "A tolerance chosen after seeing the result is not a test."
-guide = "25-s06-history-trust#method"
+guide = "25-s06-history-trust#s06-history-trust-method"
 
 [[topic]]
 id = "trust.credibility_record"
@@ -94,4 +94,4 @@ unit = "—"
 typical = "Exported with the result it supports."
 effect = "Lets a reader see the evidence behind a number."
 risk = "Items marked Not Done are not evidence."
-guide = "25-s06-history-trust#credibility-record"
+guide = "25-s06-history-trust#s06-history-trust-credibility-record"

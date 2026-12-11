@@ -14,7 +14,7 @@ C_D = F · d̂ / (½ ρ_∞ U_∞² A_ref)
 F = pressure force + viscous force, integrated over the wall patches
 '''
 dictionary = "postProcessing/forceCoeffs1/<time>/coefficient.dat › Cd"
-guide = "24-s05-post-processing#force-breakdown"
+guide = "24-s05-post-processing#s05-post-processing-force-breakdown"
 
 [[topic]]
 id = "post.cl"
@@ -29,7 +29,7 @@ C_L = F · l̂ / (½ ρ_∞ U_∞² A_ref)
 thin airfoil: C_L ≈ 2π α
 '''
 dictionary = "postProcessing/forceCoeffs1/<time>/coefficient.dat › Cl"
-guide = "24-s05-post-processing#force-breakdown"
+guide = "24-s05-post-processing#s05-post-processing-force-breakdown"
 
 [[topic]]
 id = "post.cm"
@@ -43,7 +43,7 @@ theory = '''
 C_M = M · p̂ / (½ ρ_∞ U_∞² A_ref l_ref)       p̂ = l̂ × d̂ (pitch axis)
 '''
 dictionary = "postProcessing/forceCoeffs1/<time>/coefficient.dat › CmPitch"
-guide = "24-s05-post-processing#force-breakdown"
+guide = "24-s05-post-processing#s05-post-processing-force-breakdown"
 
 [[topic]]
 id = "post.yplus"
@@ -58,7 +58,7 @@ theory = '''
 u_τ = sqrt(τ_w)         (kinematic)
 y+ = d u_τ / ν
 '''
-guide = "11-turbulence-and-rans#near-wall-turbulence-and-y"
+guide = "11-turbulence-and-rans#turbulence-and-rans-near-wall-turbulence-and-y"
 
 [[topic]]
 id = "post.wall_shear"
@@ -68,7 +68,7 @@ unit = "m²/s² (multiply by ρ for Pa)"
 typical = "Highest near leading edges and stagnation regions; near zero at separation."
 effect = "Its sign change along a surface marks separation and reattachment."
 risk = "First-order estimate from one cell: coarse near-wall meshes under-resolve it."
-guide = "24-s05-post-processing#derived-fields"
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
 
 [[topic]]
 id = "post.total_pressure"
@@ -81,7 +81,7 @@ risk = "Solver p is kinematic (p/ρ), not pascals."
 theory = '''
 p_0 = p + ½ |U|²
 '''
-guide = "24-s05-post-processing#derived-fields"
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
 
 [[topic]]
 id = "post.vorticity"
@@ -94,7 +94,7 @@ risk = "Boundary layers dominate it; use the Q-criterion to separate vortices fr
 theory = '''
 ω = ∇ × U = (∂w/∂y − ∂v/∂z, ∂u/∂z − ∂w/∂x, ∂v/∂x − ∂u/∂y)
 '''
-guide = "24-s05-post-processing#derived-fields"
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
 
 [[topic]]
 id = "post.q_criterion"
@@ -108,7 +108,7 @@ theory = '''
 Q = ½ (|Ω|² − |S|²)
 Ω = ½ (∇U − ∇Uᵀ),  S = ½ (∇U + ∇Uᵀ)
 '''
-guide = "24-s05-post-processing#derived-fields"
+guide = "24-s05-post-processing#s05-post-processing-derived-fields"
 
 [[topic]]
 id = "post.residuals"
@@ -118,4 +118,4 @@ unit = "dimensionless"
 typical = "Drops 3–5 orders and levels off for a converged steady run."
 effect = "Shows whether the run has settled; spikes mark a disturbance (a mesh problem, a scheme change)."
 risk = "Flat-lining residuals at a high level mean the steady solution does not exist (unsteady flow) or the mesh is poor."
-guide = "23-s04-run-monitoring#the-plots"
+guide = "23-s04-run-monitoring#s04-run-monitoring-the-plots"

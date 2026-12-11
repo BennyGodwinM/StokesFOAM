@@ -6,8 +6,11 @@
 //! are normal, and the risk of a wrong value. They are `summary`, `effect`, `typical` and `risk`,
 //! all required. `how_to_choose`, `values` (a typical-values table), `theory` and `dictionary`
 //! (the OpenFOAM dictionary entry the value is written to) are the help panel's deeper layers.
-//! `guide` names the user-guide section, as `<chapter file stem>#<anchor>`
-//! (`21-s02-mesh#base-cell-size`).
+//! `guide` names the user-guide section, as `<chapter file stem>#<heading id>`
+//! (`21-s02-mesh#s02-mesh-base-cell-size`). The id is the one the guide build gives the heading:
+//! an explicit `{#id}` as written, else the chapter slug, a hyphen and the slugged heading text
+//! (`docs/user-guide/site/filters/guide.lua`). `test_every_guide_ref_names_a_real_heading` checks
+//! every reference against the chapter sources.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -202,7 +205,7 @@ pub fn catalog() -> &'static HelpCatalog {
 }
 
 /// Whether `guide` is `<known chapter>#<anchor>`, the anchor in lower-case words joined by
-/// hyphens (pandoc's automatic heading ids).
+/// hyphens, or an explicit id such as `sec:tour-units` (the guide build's heading ids).
 pub fn guide_ref_problem(guide: &str) -> Option<String> {
     let Some((chapter, anchor)) = guide.split_once('#') else {
         return Some(format!("'{guide}' has no '#anchor'"));
@@ -211,7 +214,7 @@ pub fn guide_ref_problem(guide: &str) -> Option<String> {
         return Some(format!("'{chapter}' is not a user-guide chapter"));
     }
     let words_ok = !anchor.is_empty()
-        && anchor.split('-').all(|w| {
+        && anchor.split(['-', ':']).all(|w| {
             !w.is_empty()
                 && w.chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -224,8 +227,9 @@ pub fn guide_ref_problem(guide: &str) -> Option<String> {
     None
 }
 
-/// The guide page for `guide` (`21-s02-mesh#base-cell-size` → `s02-mesh.html#base-cell-size`):
-/// the guide build names each page after its chapter file with the number prefix dropped.
+/// The guide page for `guide` (`21-s02-mesh#s02-mesh-base-cell-size` →
+/// `s02-mesh.html#s02-mesh-base-cell-size`): the guide build names each page after its chapter
+/// file with the number prefix dropped. The anchor is the heading's id, used as written.
 pub fn guide_page(guide: &str) -> String {
     let (chapter, anchor) = guide.split_once('#').unwrap_or((guide, ""));
     let slug = chapter
@@ -332,21 +336,258 @@ mod tests {
 
     #[test]
     fn test_guide_ref_format() {
-        assert_eq!(guide_ref_problem("21-s02-mesh#base-cell-size"), None);
+        assert_eq!(
+            guide_ref_problem("21-s02-mesh#s02-mesh-base-cell-size"),
+            None
+        );
+        assert_eq!(guide_ref_problem("04-interface-tour#sec:tour-units"), None);
         assert!(guide_ref_problem("21-s02-mesh").is_some());
         assert!(guide_ref_problem("99-nowhere#x").is_some());
         assert!(guide_ref_problem("21-s02-mesh#Base Cell").is_some());
     }
 
+    /// The page slug the guide build gives a chapter file (`_slug_from_file` in
+    /// `docs/user-guide/site/guide_build/common.py`): the number prefix dropped, the rest
+    /// lower-cased with non-alphanumeric runs as one hyphen.
+    fn chapter_slug(stem: &str) -> String {
+        let rest = stem.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = rest.trim_start_matches(['-', '_']);
+        let rest = if rest.is_empty() { stem } else { rest };
+        slugify(rest)
+    }
+
+    /// `slugify` in `docs/user-guide/site/filters/guide.lua`: ASCII lower case, every run of
+    /// characters other than ASCII letters and digits one hyphen, no hyphen at either end.
+    fn slugify(text: &str) -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_lowercase());
+            } else if !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        let out = out.trim_matches('-').to_string();
+        if out.is_empty() {
+            "section".into()
+        } else {
+            out
+        }
+    }
+
+    /// The plain text pandoc's `stringify` gives an ATX heading's inline Markdown, to the extent
+    /// the id rule can see it: link targets, raw HTML tags and `{...}` attribute blocks drop out;
+    /// the other markup characters are not letters or digits, so `slugify` turns them into
+    /// hyphens anyway.
+    fn heading_text(inline: &str) -> String {
+        let mut out = String::new();
+        let mut chars = inline.chars().peekable();
+        let mut in_code = false;
+        while let Some(c) = chars.next() {
+            if c == '`' {
+                in_code = !in_code;
+                out.push(c);
+                continue;
+            }
+            if in_code {
+                // A code span is heading text as written.
+                out.push(c);
+                continue;
+            }
+            match c {
+                '{' => {
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                }
+                // Raw inline HTML (<name> outside a code span) is not heading text.
+                '<' if chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == '/') =>
+                {
+                    for c in chars.by_ref() {
+                        if c == '>' {
+                            break;
+                        }
+                    }
+                }
+                ']' if chars.peek() == Some(&'(') => {
+                    let mut depth = 0;
+                    for c in chars.by_ref() {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// The HTML ids the guide build gives the headings of every chapter in
+    /// `docs/user-guide/src`, keyed by chapter file stem: `pass_a_header` in
+    /// `docs/user-guide/site/filters/guide.lua`. A heading's explicit `{#id}` is kept; any other
+    /// heading gets `<chapter slug>-<slugified text>`, with `-2`, `-3`, ... on a repeat. A
+    /// chapter's leading `# Title` is dropped (the chapter title replaces it), and the chapter
+    /// title itself carries the chapter slug.
+    fn guide_heading_ids() -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/user-guide/src");
+        let mut files: Vec<_> = std::fs::read_dir(&src)
+            .expect("docs/user-guide/src is readable")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .collect();
+        files.sort();
+        let mut used = std::collections::BTreeSet::new();
+        let mut by_chapter = BTreeMap::new();
+        for path in files {
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            let slug = chapter_slug(&stem);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut ids = std::collections::BTreeSet::from([slug.clone()]);
+            used.insert(slug.clone());
+            let mut lines = text.lines().peekable();
+            // YAML front matter
+            if lines.peek() == Some(&"---") {
+                lines.next();
+                for l in lines.by_ref() {
+                    if l == "---" || l == "..." {
+                        break;
+                    }
+                }
+            }
+            let mut fence: Option<String> = None;
+            let mut in_comment = false;
+            let mut seen_content = false;
+            for line in lines {
+                let trimmed = line.trim_start();
+                if let Some(f) = &fence {
+                    if trimmed.starts_with(f.as_str()) {
+                        fence = None;
+                    }
+                    continue;
+                }
+                if in_comment {
+                    if line.contains("-->") {
+                        in_comment = false;
+                    }
+                    continue;
+                }
+                if trimmed.starts_with("<!--") {
+                    in_comment = !trimmed.contains("-->");
+                    continue;
+                }
+                if line.len() - trimmed.len() < 4
+                    && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
+                {
+                    let ch = trimmed.chars().next().unwrap();
+                    let n = trimmed.chars().take_while(|&c| c == ch).count();
+                    fence = Some(std::iter::repeat_n(ch, n).collect());
+                    seen_content = true;
+                    continue;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let level = line.chars().take_while(|&c| c == '#').count();
+                let is_heading = (1..=6).contains(&level) && line[level..].starts_with(' ');
+                if !is_heading {
+                    seen_content = true;
+                    continue;
+                }
+                let first = !seen_content;
+                seen_content = true;
+                if first && level == 1 {
+                    continue; // replaced by the chapter title
+                }
+                let mut body = line[level..].trim().to_string();
+                let mut explicit = None;
+                if body.ends_with('}') {
+                    if let Some(open) = body.rfind('{') {
+                        explicit = body[open + 1..body.len() - 1]
+                            .split_whitespace()
+                            .find_map(|a| a.strip_prefix('#'))
+                            .map(str::to_string);
+                        body.truncate(open);
+                    }
+                }
+                let body = body.trim().trim_end_matches('#').trim();
+                let base =
+                    explicit.unwrap_or_else(|| format!("{slug}-{}", slugify(&heading_text(body))));
+                let mut id = base.clone();
+                let mut n = 1;
+                while used.contains(&id) {
+                    n += 1;
+                    id = format!("{base}-{n}");
+                }
+                used.insert(id.clone());
+                ids.insert(id);
+            }
+            by_chapter.insert(stem, ids);
+        }
+        by_chapter
+    }
+
+    /// Every "Learn more" link lands on a heading that exists in the user guide, so a renamed
+    /// heading fails here rather than opening the page at its top.
+    #[test]
+    fn test_every_guide_ref_names_a_real_heading() {
+        let ids = guide_heading_ids();
+        assert!(
+            ids.get("21-s02-mesh")
+                .is_some_and(|s| s.contains("s02-mesh-base-cell-size")),
+            "the heading-id rule no longer matches the guide build"
+        );
+        let catalog = HelpCatalog::parse(SOURCES).unwrap();
+        let mut broken = Vec::new();
+        for t in catalog.topics() {
+            let (chapter, anchor) = t.guide.split_once('#').unwrap_or((&t.guide, ""));
+            if !ids.get(chapter).is_some_and(|s| s.contains(anchor)) {
+                broken.push(format!("{} -> {}", t.id, t.guide));
+            }
+        }
+        assert!(
+            broken.is_empty(),
+            "help topics link to guide headings that do not exist:\n{}",
+            broken.join("\n")
+        );
+    }
+
+    /// Writes the computed ids when `STOKESFOAM_DUMP_GUIDE_IDS` names a file (to compare the
+    /// rule with a real guide build).
+    #[test]
+    fn dump_guide_ids_for_comparison() {
+        if let Ok(out) = std::env::var("STOKESFOAM_DUMP_GUIDE_IDS") {
+            let mut s = String::new();
+            for (stem, ids) in guide_heading_ids() {
+                for id in ids {
+                    s.push_str(&format!("{} {id}\n", chapter_slug(&stem)));
+                }
+            }
+            std::fs::write(out, s).unwrap();
+        }
+    }
+
     #[test]
     fn test_guide_page_and_url() {
         assert_eq!(
-            guide_page("21-s02-mesh#base-cell-size"),
-            "s02-mesh.html#base-cell-size"
+            guide_page("21-s02-mesh#s02-mesh-base-cell-size"),
+            "s02-mesh.html#s02-mesh-base-cell-size"
         );
         assert_eq!(
-            guide_url("10-cfd-fundamentals#reynolds-number-and-flow-regimes", None),
-            "https://bennygodwinm.github.io/StokesFOAM/cfd-fundamentals.html#reynolds-number-and-flow-regimes"
+            guide_url("10-cfd-fundamentals#cfd-fundamentals-reynolds-number-and-flow-regimes", None),
+            "https://bennygodwinm.github.io/StokesFOAM/cfd-fundamentals.html#cfd-fundamentals-reynolds-number-and-flow-regimes"
         );
         let dir = std::env::temp_dir().join(format!("stokesfoam-guide-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(LOCAL_GUIDE_DIR)).unwrap();
@@ -355,10 +596,10 @@ mod tests {
             "<html></html>",
         )
         .unwrap();
-        let url = guide_url("21-s02-mesh#boundary-layers", Some(&dir));
+        let url = guide_url("21-s02-mesh#s02-mesh-boundary-layers", Some(&dir));
         assert!(url.starts_with("file:///"), "{url}");
         assert!(
-            url.ends_with("/guide/s02-mesh.html#boundary-layers"),
+            url.ends_with("/guide/s02-mesh.html#s02-mesh-boundary-layers"),
             "{url}"
         );
         let _ = std::fs::remove_dir_all(&dir);

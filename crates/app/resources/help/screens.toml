@@ -11,7 +11,7 @@ effect = "Everything later is built on this surface: the mesh follows its faces,
 risk = "An open surface, faces left unnamed, or a domain too close to the body give a mesh that leaks, a boundary condition on the wrong faces, or a far field that blocks the flow."
 how_to_choose = "Work top to bottom: create the project (its unit), import, repair or wrap until the surface is watertight, name patches, then set the domain and refinement boxes and the material point."
 related = ["geometry.patches", "geometry.domain_upstream", "geometry.domain_downstream", "geometry.refinement_box", "geometry.material_point", "geometry.units"]
-guide = "20-s01-geometry#purpose"
+guide = "20-s01-geometry#s01-geometry-purpose"
 
 [[topic]]
 id = "screen.mesh"
@@ -28,7 +28,7 @@ cell size at level L:   Δ_L = Δ_0 / 2^L      (Δ_0 = base cell size)
 cells per refined cell: 8 in 3D (2 per axis)
 '''
 related = ["mesh.base_cell_size", "mesh.surface_levels", "mesh.refinement_zone", "mesh.shells", "mesh.layers", "mesh.expansion_ratio", "mesh.final_layer_thickness", "mesh.min_thickness", "mesh.stage_castellated", "mesh.stage_snap", "mesh.stage_layers", "mesh.core_count", "mesh.yplus_target", "quality.gate"]
-guide = "21-s02-mesh#purpose"
+guide = "21-s02-mesh#s02-mesh-purpose"
 
 [[topic]]
 id = "screen.case_setup"
@@ -40,7 +40,7 @@ effect = "Solve writes 0/, constant/ and system/ dictionaries that both OpenFOAM
 risk = "A wrong role (an outlet set as inlet), a velocity in the wrong unit, or a reference area that does not match the coefficient's convention gives a case that runs but answers the wrong question."
 how_to_choose = "Step through the four steps; each blocks Next until its fields are valid. Review shows every value before anything is written."
 related = ["case.solver_family", "case.patch_role", "case.inlet_velocity", "case.reynolds_number", "case.mach_number", "case.turbulence_intensity", "case.length_scale", "case.kinematic_viscosity", "case.turbulence_model", "case.force_monitoring", "case.angle_of_attack", "case.div_scheme", "case.grad_scheme", "case.laplacian_scheme"]
-guide = "22-s03-case-setup#purpose"
+guide = "22-s03-case-setup#s03-case-setup-purpose"
 
 [[topic]]
 id = "screen.run"
@@ -51,7 +51,7 @@ typical = "Physical cores − 1; stop on Cd changing less than 0.1 % over 100 it
 effect = "Each run is recorded in the Run History with its settings, status and log."
 risk = "A run judged on residuals alone may stop before the forces settle; a tolerance that is too loose reports a number that is still drifting."
 related = ["run.cores", "run.residual_control", "run.convergence_monitor", "run.convergence_tolerance", "run.convergence_window", "run.end_time", "run.write_interval", "run.relaxation", "run.linear_solvers", "post.residuals"]
-guide = "23-s04-run-monitoring#purpose"
+guide = "23-s04-run-monitoring#s04-run-monitoring-purpose"
 
 [[topic]]
 id = "screen.post"
@@ -62,7 +62,7 @@ typical = "Check y+ on the walls first, then Cd and Cl against the run's converg
 effect = "Nothing here changes the case; the report exports what is shown."
 risk = "Reading a picture from a run that has not converged, or forces from a mesh whose y+ does not match the wall treatment, gives a confident wrong answer."
 related = ["post.cd", "post.cl", "post.cm", "post.yplus", "post.wall_shear", "post.total_pressure", "post.vorticity", "post.q_criterion", "post.residuals"]
-guide = "24-s05-post-processing#purpose"
+guide = "24-s05-post-processing#s05-post-processing-purpose"
 
 [[topic]]
 id = "screen.history"
@@ -73,7 +73,7 @@ typical = "Run a three-mesh study at ratio √2 before reporting a number; a GCI
 effect = "The study re-meshes and re-runs the case at three resolutions and reports the discretisation uncertainty of Cd, Cl or Cm."
 risk = "A number reported without a study has an unknown mesh error; a study outside the asymptotic range understates it."
 related = ["trust.gci", "trust.refinement_ratio", "trust.observed_order", "trust.extrapolated_value", "trust.asymptotic_range", "trust.tolerance", "trust.credibility_record"]
-guide = "25-s06-history-trust#purpose"
+guide = "25-s06-history-trust#s06-history-trust-purpose"
 
 [[topic]]
 id = "presets"
@@ -91,4 +91,4 @@ mesh presets scale the geometry-derived defaults:
   surface level  = derived level + offset   (clamped to 0..10)
 '''
 related = ["screen.mesh", "mesh.base_cell_size", "mesh.surface_levels", "mesh.layers", "case.div_scheme", "case.turbulence_intensity", "run.convergence_tolerance"]
-guide = "04-interface-tour#presets"
+guide = "04-interface-tour#sec:tour-presets-values"

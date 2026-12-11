@@ -10,7 +10,7 @@ typical = "Default: physical cores − 1. One project value shared with the Mesh
 effect = "Roughly divides the run time while each process keeps more than about 20 000 cells."
 risk = "More processes than physical cores, or very few cells per process, makes the run slower, not faster."
 dictionary = "system/decomposeParDict › numberOfSubdomains"
-guide = "23-s04-run-monitoring#what-runs"
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"
 
 [[topic]]
 id = "run.residual_control"
@@ -24,7 +24,7 @@ theory = '''
 r = Σ|b − A x| / normFactor     (OpenFOAM's scaled residual, first iteration of each solve)
 '''
 dictionary = "system/fvSolution › SIMPLE.residualControl { p 1e-4; U 1e-5; k 1e-5; … }"
-guide = "23-s04-run-monitoring#convergence-two-rules"
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
 
 [[topic]]
 id = "run.convergence_monitor"
@@ -39,7 +39,7 @@ theory = '''
 spread % = (max − min) / max(|mean|, 1e-6) × 100   over the last W samples
 converged when spread % < tolerance
 '''
-guide = "23-s04-run-monitoring#convergence-two-rules"
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
 
 [[topic]]
 id = "run.convergence_tolerance"
@@ -49,7 +49,7 @@ unit = "% (> 0)"
 typical = "0.1 % for reported numbers; 1 % for a quick look."
 effect = "Smaller tolerance: longer runs, steadier numbers."
 risk = "Tighter than the iteration noise of the case, the rule never fires and the run ends at 1000 iterations."
-guide = "23-s04-run-monitoring#convergence-two-rules"
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
 
 [[topic]]
 id = "run.convergence_window"
@@ -59,7 +59,7 @@ unit = "iterations (whole number > 0)"
 typical = "100; longer (200+) for slowly oscillating flows."
 effect = "A longer window catches slow drifts and oscillations."
 risk = "Shorter than one oscillation period, the spread looks small on a flow that has not settled."
-guide = "23-s04-run-monitoring#convergence-two-rules"
+guide = "23-s04-run-monitoring#s04-run-monitoring-convergence-two-rules"
 
 [[topic]]
 id = "run.end_time"
@@ -71,7 +71,7 @@ effect = "Caps the run length; residualControl or the monitored-quantity rule us
 risk = "A run that reaches 1000 without converging ends as Finished (not converged)."
 dictionary = "system/controlDict › endTime 1000; deltaT 1;"
 advanced = true
-guide = "23-s04-run-monitoring#what-runs"
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"
 
 [[topic]]
 id = "run.write_interval"
@@ -83,7 +83,7 @@ effect = "Resume and the final write after a convergence stop rely on it."
 risk = "Frequent writes cost disk space on large meshes."
 dictionary = "system/controlDict › writeControl timeStep; writeInterval 1;"
 advanced = true
-guide = "23-s04-run-monitoring#stopping-killing-and-resuming"
+guide = "23-s04-run-monitoring#s04-run-monitoring-stopping-killing-and-resuming"
 
 [[topic]]
 id = "run.relaxation"
@@ -95,7 +95,7 @@ effect = "Lower values are more stable and slower; the pair p + U ≈ 1 is the u
 risk = "Higher values can diverge on a poor mesh; much lower values stall convergence."
 dictionary = "system/fvSolution › relaxationFactors { fields { p 0.3; } equations { U 0.7; … } }"
 advanced = true
-guide = "23-s04-run-monitoring#what-runs"
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"
 
 [[topic]]
 id = "run.linear_solvers"
@@ -107,4 +107,4 @@ effect = "relTol 0.1 solves each equation only partly per iteration, which is en
 risk = "None to set here."
 dictionary = "system/fvSolution › solvers"
 advanced = true
-guide = "23-s04-run-monitoring#what-runs"
+guide = "23-s04-run-monitoring#s04-run-monitoring-what-runs"
