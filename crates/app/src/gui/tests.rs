@@ -464,6 +464,20 @@ fn frame(
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
     let size = WINDOW_SIZE.with(|s| s.get());
+    // What `update()` does before `ui_frame`: the bundled fonts and the type/spacing styles. A
+    // blank warm-up frame makes the fonts live (egui applies them one frame later) so the first
+    // real frame draws as the app does and, like a settled window, asks for no repaint.
+    if ctx.frame_nr() == 0 {
+        crate::theme::install_style(ctx);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        crate::theme::install_style(ctx);
+    }
     let mut input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         events,
@@ -13864,9 +13878,9 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
     );
     assert!(!app.unrecorded_confirm_open, "the dialog closed");
     let landed = focused_rect(&ctx).expect("focus did not go nowhere");
-    // The workflow bar is the top row (y 2 to 20); its first tab is the window's first control.
+    // The workflow bar is the top row (y 4 to 38 with the 34 px tabs); its first tab is the window's first control.
     assert!(
-        landed.max.y < 30.0 && landed.min.x > 150.0,
+        landed.max.y < 48.0 && landed.min.x > 150.0,
         "focus is on the open (second) workflow tab, not the first control: {landed:?}"
     );
     // The next Tab goes on from there rather than restarting at the first control.

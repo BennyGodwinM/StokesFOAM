@@ -2,6 +2,7 @@ active_tab: integer
 general: object
 general.autosave_seconds: integer
 general.default_unit: string
+general.reduce_motion: bool
 general.theme: string
 last_project_dir: string
 last_project_name: string

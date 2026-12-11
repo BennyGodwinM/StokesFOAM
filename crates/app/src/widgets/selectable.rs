@@ -105,7 +105,7 @@ mod tests {
             let fill = fill_at_label.expect("a fill was painted behind the selected label");
             assert_eq!(
                 (fill.r(), fill.g(), fill.b()),
-                tokens.accent,
+                tokens.accent_fill,
                 "the selected label's own fill is the selection fill, not the panel"
             );
             let ratio = contrast_ratio(
@@ -127,9 +127,10 @@ mod tests {
         for (tokens, mode) in [(DARK, Mode::Dark), (LIGHT, Mode::Light)] {
             let v = egui_visuals(tokens, mode);
             let rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
-            assert_eq!(rgb(v.selection.bg_fill), tokens.accent);
+            assert_eq!(rgb(v.selection.bg_fill), tokens.accent_fill);
             assert_eq!(rgb(v.selection.stroke.color), tokens.accent);
             assert!(contrast_ratio(tokens.accent, tokens.fill) >= 3.0);
+            assert!(contrast_ratio(tokens.accent_fill, tokens.fill) >= 3.0);
         }
     }
 

@@ -1604,8 +1604,10 @@ impl GeometryWorkspace {
             .map(|m| m.triangles.len())
             .unwrap_or(0);
         let row_height = ui.spacing().interact_size.y;
+        // Whole rows only (five of them), so the list's bottom edge never cuts a row in half.
+        let row_pitch = row_height + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
-            .max_height(140.0)
+            .max_height(row_pitch * 5.0)
             .id_source("geometry_face_list")
             .show_rows(ui, row_height, triangle_count, |ui, rows| {
                 for face in rows.map(|r| r as u32) {

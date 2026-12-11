@@ -121,20 +121,29 @@ impl ErrorBanner {
     /// "Open Settings" button (or has it as its own action); clicking it records a request the
     /// app shell turns into opening S-07 this frame (`take_open_settings_request`).
     pub fn ui(&self, ui: &mut egui::Ui) -> egui::Response {
-        ui.colored_label(ui.visuals().error_fg_color, &self.problem);
-        ui.label(&self.next_action);
-        let action = ui.button(&self.action_label);
-        if self.opens_settings() {
-            if action.clicked() {
-                request_open_settings(ui.ctx(), action.id);
-            }
-        } else if self.names_openfoam_settings() {
-            let open = ui.button(OPEN_SETTINGS_LABEL);
-            if open.clicked() {
-                request_open_settings(ui.ctx(), open.id);
-            }
-        }
-        action
+        crate::widgets::kit::banner(
+            ui,
+            crate::theme::Status::Error,
+            &self.problem,
+            Some(&self.next_action),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let action = crate::widgets::kit::secondary_button(ui, &self.action_label);
+                    if self.opens_settings() {
+                        if action.clicked() {
+                            request_open_settings(ui.ctx(), action.id);
+                        }
+                    } else if self.names_openfoam_settings() {
+                        let open = crate::widgets::kit::tertiary_button(ui, OPEN_SETTINGS_LABEL);
+                        if open.clicked() {
+                            request_open_settings(ui.ctx(), open.id);
+                        }
+                    }
+                    action
+                })
+                .inner
+            },
+        )
     }
 }
 
