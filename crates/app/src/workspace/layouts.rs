@@ -2,7 +2,7 @@
 //! the layouts the user saves under a name (save, rename, update, delete, recall; up to
 //! `MAX_NAMED_LAYOUTS`), with the View > Layouts… window that manages them.
 
-use super::dock::{self, new_dock};
+use super::dock::new_dock;
 use super::tools;
 use super::{LayoutSnapshot, NamedLayout, MAX_NAMED_LAYOUTS};
 use egui_dock::{DockState, NodeIndex};
@@ -398,6 +398,7 @@ impl LayoutsDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::dock;
 
     fn named(names: &[&str]) -> Vec<NamedLayout> {
         names
@@ -443,7 +444,6 @@ mod tests {
                 Ok(i)
             );
         }
-        assert!(MAX_NAMED_LAYOUTS >= 10);
         let full = save_as(&mut list, "One more", default_snapshot()).unwrap_err();
         assert!(full.contains("Delete one first"), "{full}");
         rename(&mut list, 3, "Results review").unwrap();

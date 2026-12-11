@@ -29,7 +29,8 @@ use crate::theme::{self, Mode};
 use crate::viewport::MeshViewport;
 use crate::widgets::error_banner::{take_open_settings_request, ErrorBanner};
 use crate::window_placement;
-use egui_dock::{DockArea, DockState, Node, NodeIndex, TabViewer};
+use crate::workspace::{self, detached, dock as wdock, layouts, responsive, scaling, tools};
+use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use project_store::autosave::{BackgroundWriter, WriteTarget};
@@ -74,10 +75,32 @@ struct NativeMenu {
     quit_id: muda::MenuId,
     /// Issue #53: View > Reset Layout.
     reset_layout_id: muda::MenuId,
+    /// View > Full Screen, Zoom In / Zoom Out / Actual Size, Layouts…, Dock All Windows, the
+    /// workspace presets and View > Tools (BAS-15, UIX-26).
+    full_screen_id: muda::MenuId,
+    zoom_in_id: muda::MenuId,
+    zoom_out_id: muda::MenuId,
+    zoom_reset_id: muda::MenuId,
+    layouts_id: muda::MenuId,
+    dock_all_id: muda::MenuId,
+    preset_ids: Vec<muda::MenuId>,
+    tool_ids: Vec<(muda::MenuId, &'static str)>,
 }
 
 /// Issue #53: View > Reset Layout — puts every dock panel back where it starts.
 const RESET_LAYOUT_MENU_TEXT: &str = "Reset Layout";
+
+/// BAS-15: View > Full Screen (F11) and the UI zoom (Ctrl+= / Ctrl+- / Ctrl+0).
+const FULL_SCREEN_MENU_TEXT: &str = "Full Screen";
+const ZOOM_IN_MENU_TEXT: &str = "Zoom In";
+const ZOOM_OUT_MENU_TEXT: &str = "Zoom Out";
+const ZOOM_RESET_MENU_TEXT: &str = "Actual Size";
+/// UIX-26: View > Workspace (the presets), View > Layouts… (named layouts), View > Tools and
+/// View > Dock All Windows.
+const WORKSPACE_MENU_TEXT: &str = "Workspace";
+const LAYOUTS_MENU_TEXT: &str = "Layouts…";
+const TOOLS_MENU_TEXT: &str = "Tools";
+const DOCK_ALL_MENU_TEXT: &str = "Dock All Windows";
 
 impl Drop for NativeMenu {
     fn drop(&mut self) {
@@ -208,7 +231,55 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = edit_menu.append(&PredefinedMenuItem::select_all(Some("Select All")));
 
     let view_menu = Submenu::new("View", true);
+    let full_screen_item = MenuItem::new(
+        FULL_SCREEN_MENU_TEXT,
+        true,
+        Some(Accelerator::new(None, Code::F11)),
+    );
+    let zoom_in_item = MenuItem::new(
+        ZOOM_IN_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(Modifiers::CONTROL), Code::Equal)),
+    );
+    let zoom_out_item = MenuItem::new(
+        ZOOM_OUT_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(Modifiers::CONTROL), Code::Minus)),
+    );
+    let zoom_reset_item = MenuItem::new(
+        ZOOM_RESET_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(Modifiers::CONTROL), Code::Digit0)),
+    );
+    let workspace_menu = Submenu::new(WORKSPACE_MENU_TEXT, true);
+    let preset_items: Vec<MenuItem> = layouts::PRESETS
+        .iter()
+        .map(|p| MenuItem::new(p.name, true, None::<Accelerator>))
+        .collect();
+    for item in &preset_items {
+        let _ = workspace_menu.append(item);
+    }
+    let layouts_item = MenuItem::new(LAYOUTS_MENU_TEXT, true, None::<Accelerator>);
+    let tools_menu = Submenu::new(TOOLS_MENU_TEXT, true);
+    let tool_items: Vec<(MenuItem, &'static str)> = tools::OPENABLE
+        .iter()
+        .map(|t| (MenuItem::new(*t, true, None::<Accelerator>), *t))
+        .collect();
+    for (item, _) in &tool_items {
+        let _ = tools_menu.append(item);
+    }
+    let dock_all_item = MenuItem::new(DOCK_ALL_MENU_TEXT, true, None::<Accelerator>);
     let reset_layout_item = MenuItem::new(RESET_LAYOUT_MENU_TEXT, true, None::<Accelerator>);
+    let _ = view_menu.append(&full_screen_item);
+    let _ = view_menu.append(&zoom_in_item);
+    let _ = view_menu.append(&zoom_out_item);
+    let _ = view_menu.append(&zoom_reset_item);
+    let _ = view_menu.append(&PredefinedMenuItem::separator());
+    let _ = view_menu.append(&workspace_menu);
+    let _ = view_menu.append(&layouts_item);
+    let _ = view_menu.append(&tools_menu);
+    let _ = view_menu.append(&dock_all_item);
+    let _ = view_menu.append(&PredefinedMenuItem::separator());
     let _ = view_menu.append(&reset_layout_item);
 
     let run_menu = Submenu::new("Run", true);
@@ -249,6 +320,17 @@ fn build_native_menu_unlocked() -> NativeMenu {
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
         reset_layout_id: reset_layout_item.id().clone(),
+        full_screen_id: full_screen_item.id().clone(),
+        zoom_in_id: zoom_in_item.id().clone(),
+        zoom_out_id: zoom_out_item.id().clone(),
+        zoom_reset_id: zoom_reset_item.id().clone(),
+        layouts_id: layouts_item.id().clone(),
+        dock_all_id: dock_all_item.id().clone(),
+        preset_ids: preset_items.iter().map(|i| i.id().clone()).collect(),
+        tool_ids: tool_items
+            .iter()
+            .map(|(i, t)| (i.id().clone(), *t))
+            .collect(),
     }
 }
 
@@ -365,28 +447,20 @@ struct PersistedState {
     /// Issue #149 review: see `UnrecordedHistory`.
     #[serde(default)]
     unrecorded_history: Vec<UnrecordedHistory>,
+    /// BAS-14 / BAS-15 / UIX-26: every other workflow stage's dock, the detached tool windows
+    /// (monitor, position, size, maximized), hidden panels, the UI zoom, full screen, and the
+    /// named layouts (`workspace::WorkspaceState`).
+    #[serde(default)]
+    workspace: workspace::WorkspaceState,
 }
 
-/// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
-const DOCK_PANELS: [&str; 4] = ["3D Viewport", "Model Tree", "Properties", "Log"];
-
-/// The dock layout as the state file keeps it: split fractions, tabs and active tabs only.
-/// `egui_dock` also serialises what it measured last frame (each node's rectangle, the tab bar
-/// scroll) and which node has focus; those change with every window resize or click, and are
-/// recomputed on the next frame, so they are blanked (to an empty rectangle, as in a layout that has not been
-/// drawn yet holds) — a resize then does not look like a changed layout. `None` when the layout
-/// is the default one (nothing to keep) or cannot be serialised.
+/// The dock layout as the state file keeps it: split fractions, tabs, active tabs and floating
+/// windows only (`workspace::dock::to_json`: what egui_dock measured last frame is blanked, so a
+/// resize does not look like a changed layout). `None` when the layout is the default one
+/// (nothing to keep) or cannot be serialised.
 fn layout_to_json(layout: &DockState<String>) -> Option<serde_json::Value> {
-    let json = match serde_json::to_value(layout) {
-        Ok(json) => blank_measurements(json),
-        Err(e) => {
-            tracing::error!("the dock layout could not be saved: {e}");
-            return None;
-        }
-    };
-    let default = serde_json::to_value(default_dock_layout())
-        .ok()
-        .map(blank_measurements);
+    let json = wdock::to_json(layout)?;
+    let default = wdock::to_json(&default_dock_layout());
     if default.as_ref() == Some(&json) {
         None
     } else {
@@ -394,64 +468,52 @@ fn layout_to_json(layout: &DockState<String>) -> Option<serde_json::Value> {
     }
 }
 
-fn blank_measurements(value: serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, v)| {
-                    let v = match key.as_str() {
-                        "rect" | "viewport" => serde_json::json!(
-                            {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 0.0, "y": 0.0}}
-                        ),
-                        "scroll" => serde_json::json!(0.0),
-                        "focused_node" | "focused_surface" => Value::Null,
-                        _ => blank_measurements(v),
-                    };
-                    (key, v)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.into_iter().map(blank_measurements).collect()),
-        other => other,
-    }
-}
-
 /// The layout saved by the last run, or — with none saved, or a saved one that cannot be used
 /// (unreadable, or not holding each panel exactly once: a file from another version, a hand
 /// edit) — the default layout. A saved layout that is refused is said so in the log.
+#[cfg(test)]
 fn restored_layout(saved: Option<&serde_json::Value>) -> DockState<String> {
-    let Some(saved) = saved else {
-        return default_dock_layout();
+    restored_layout_with(saved, &[])
+}
+
+/// `restored_layout`, with `elsewhere` the core panels that are not in the dock on purpose
+/// (detached into windows of their own, or hidden): those count as present. They are taken out
+/// of the default layout too.
+fn restored_layout_with(
+    saved: Option<&serde_json::Value>,
+    elsewhere: &[String],
+) -> DockState<String> {
+    let fallback = || {
+        let mut layout = default_dock_layout();
+        for tool in elsewhere {
+            wdock::remove_tool(&mut layout, tool);
+        }
+        layout
     };
-    match serde_json::from_value::<DockState<String>>(saved.clone()) {
-        Ok(layout) if layout_has_each_panel_once(&layout) => layout,
+    let Some(saved) = saved else {
+        return fallback();
+    };
+    match wdock::from_json(saved) {
+        Ok(layout) if wdock::usable_geometry_dock(&layout, elsewhere) => layout,
         Ok(_) => {
             tracing::warn!(
                 "the saved dock layout does not hold each panel exactly once; using the default \
                  layout"
             );
-            default_dock_layout()
+            fallback()
         }
         Err(e) => {
             tracing::warn!(
                 "the saved dock layout could not be read ({e}); using the default layout"
             );
-            default_dock_layout()
+            fallback()
         }
     }
 }
 
+#[cfg(test)]
 fn layout_has_each_panel_once(layout: &DockState<String>) -> bool {
-    let mut tabs: Vec<&str> = layout.iter_all_tabs().map(|(_, t)| t.as_str()).collect();
-    tabs.sort_unstable();
-    let mut wanted = DOCK_PANELS;
-    wanted.sort_unstable();
-    let active_in_range = layout.iter_all_nodes().all(|(_, node)| match node {
-        Node::Leaf { tabs, active, .. } => active.0 < tabs.len(),
-        _ => true,
-    });
-    active_in_range && tabs == wanted
+    wdock::usable_geometry_dock(layout, &[])
 }
 
 /// How installations are found: `wsl.exe` in the app. Unit tests never touch the machine's
@@ -602,6 +664,9 @@ struct StokesFoamApp {
     /// idle window does not repaint every frame.
     last_title: String,
     dock_state: DockState<String>,
+    /// BAS-14 / BAS-15 / UIX-26: every other stage's dock, detached tool windows, zoom, full
+    /// screen and named layouts (`crate::workspace`).
+    workspace: workspace::Workspace,
     /// TOR-01-vMMxqON: the window's live placement, read from the real window each frame once
     /// the saved one has been restored — `save()` persists this, not placeholders.
     window: Option<window_placement::Placement>,
@@ -710,21 +775,22 @@ fn dock_style(
     dock_style
 }
 
+/// UIX-29: the default layout (`workspace::layouts::geometry_default`): model tree left, 3D
+/// view centre (at least half of a 1920 x 1080 window), properties right, log below.
 fn default_dock_layout() -> DockState<String> {
-    let mut state = DockState::new(vec!["3D Viewport".to_string()]);
-    let surface = state.main_surface_mut();
-    let [viewport, _props] =
-        surface.split_right(NodeIndex::root(), 0.75, vec!["Properties".to_string()]);
-    let [viewport, _tree] = surface.split_left(viewport, 0.22, vec!["Model Tree".to_string()]);
-    let [_viewport, _log] = surface.split_below(viewport, 0.75, vec!["Log".to_string()]);
-    state
+    layouts::geometry_default()
 }
 
-struct GeometryDockViewer<'a> {
+/// Draws one workflow stage's dock: each tab is a tool (`workspace::tools`), drawn by
+/// `StokesFoamApp::render_tool`; its context menu detaches, collapses or opens tools, and what it
+/// asks for is queued on the workspace (`workspace::Action`) and carried out after the dock.
+struct WorkspaceTabViewer<'a> {
     app: &'a mut StokesFoamApp,
+    stage: usize,
+    render_state: Option<&'a egui_wgpu::RenderState>,
 }
 
-impl<'a> TabViewer for GeometryDockViewer<'a> {
+impl<'a> TabViewer for WorkspaceTabViewer<'a> {
     type Tab = String;
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
@@ -732,32 +798,91 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
-        match tab.as_str() {
-            "3D Viewport" => self.app.render_geometry_workspace(ui),
-            "Model Tree" => self.app.geometry.render_geometry_tree(ui),
-            "Properties" => {
-                ui.label("No selection.");
+        // Layout floor: a side panel squeezed narrower than it is useful is drawn as a rail that
+        // expands it again (BAS-15: nothing clips at 1024 x 768).
+        if responsive::shows_as_rail(tab, ui.available_size()) {
+            if workspace::views::rail(ui, tab) {
+                self.app.workspace.actions.push(workspace::Action::Expand {
+                    stage: self.stage,
+                    tool: tab.clone(),
+                });
             }
-            "Log" => {
-                // Issue #53: the application's own log lines (what it writes to stderr), newest
-                // at the bottom.
-                // Issue #125: sized by the line count; only the rows on screen are copied.
-                let line_count = crate::logging::recent_line_count();
-                if line_count == 0 {
-                    ui.label("StokesFOAM log output appears here.");
-                } else {
-                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show_rows(ui, row_height, line_count, |ui, rows| {
-                            for line in crate::logging::recent_lines_in(rows) {
-                                ui.monospace(line);
-                            }
-                        });
+            return;
+        }
+        self.app.render_tool(ui, tab, self.render_state);
+    }
+
+    fn context_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: &mut Self::Tab,
+        surface: egui_dock::SurfaceIndex,
+        _node: NodeIndex,
+    ) {
+        let stage = self.stage;
+        let actions = &mut self.app.workspace.actions;
+        if tools::detachable(tab) && ui.button("Detach to New Window").clicked() {
+            actions.push(workspace::Action::Detach {
+                stage,
+                tool: tab.clone(),
+                at: None,
+            });
+            ui.close_menu();
+        }
+        let side = tools::spec_of(tab).is_some_and(|t| t.edge != tools::Edge::Centre);
+        if side && surface.is_main() {
+            if ui.button("Collapse to Rail").clicked() {
+                actions.push(workspace::Action::Collapse {
+                    stage,
+                    tool: tab.clone(),
+                });
+                ui.close_menu();
+            }
+            if ui.button("Expand").clicked() {
+                actions.push(workspace::Action::Expand {
+                    stage,
+                    tool: tab.clone(),
+                });
+                ui.close_menu();
+            }
+        }
+        ui.menu_button("Open Tool", |ui| {
+            for tool in tools::OPENABLE {
+                if tools::allowed_in_stage(tool, stage) && ui.button(tool).clicked() {
+                    actions.push(workspace::Action::OpenTool(tool.to_string()));
+                    ui.close_menu();
                 }
             }
-            _ => {}
+        });
+        if ui.button("Layouts…").clicked() {
+            actions.push(workspace::Action::OpenLayouts);
+            ui.close_menu();
+        }
+        ui.separator();
+    }
+
+    /// A stage's screen is the page itself: it cannot be hidden or torn off.
+    fn closeable(&mut self, tab: &mut Self::Tab) -> bool {
+        tools::detachable(tab)
+    }
+
+    fn on_close(&mut self, tab: &mut Self::Tab) -> bool {
+        self.app
+            .workspace
+            .actions
+            .push(workspace::Action::Hidden(tab.clone()));
+        true
+    }
+
+    fn allowed_in_windows(&self, tab: &mut Self::Tab) -> bool {
+        tools::detachable(tab)
+    }
+
+    /// The screens, the plots and the 3D views scroll (or fill) on their own.
+    fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
+        match tools::spec_of(tab).map(|t| t.kind) {
+            Some(tools::ToolKind::Core) => [true, true],
+            _ => [false, false],
         }
     }
 }
@@ -838,9 +963,14 @@ impl StokesFoamApp {
         reduced_motion: bool,
         instance_guard: Option<single_instance::InstanceGuard>,
     ) -> Self {
-        let dock_state = restored_layout(persisted.layout.as_ref());
+        let workspace = workspace::Workspace::from_state(
+            &persisted.workspace,
+            workspace::displays::system_displays().as_deref(),
+        );
+        let dock_state = restored_layout_with(persisted.layout.as_ref(), &workspace.elsewhere());
         let mut last_saved = persisted.clone();
         last_saved.layout = layout_to_json(&dock_state);
+        last_saved.workspace = workspace.to_state();
         let geometry = GeometryWorkspace::default();
         let mesh = MeshWorkspace::default();
         let case_setup = CaseSetupWizard::default();
@@ -917,6 +1047,7 @@ impl StokesFoamApp {
             menu_event_sender,
             last_title: String::new(),
             dock_state,
+            workspace,
             window: persisted.window,
             hwnd: None,
             pending_restore: None,
@@ -1016,9 +1147,10 @@ impl StokesFoamApp {
             last_project_dir,
             last_project_name,
             openfoam: self.openfoam.choice.clone(),
-            layout: layout_to_json(&self.dock_state),
+            layout: layout_to_json(&self.workspace.settled(&self.dock_state, 0)),
             general: self.general.saved,
             unrecorded_history: self.unrecorded_history.clone(),
+            workspace: self.workspace.to_state(),
         }
     }
 
@@ -1037,6 +1169,11 @@ impl StokesFoamApp {
                     tracing::warn!("could not restore the window's last size and position");
                 }
             }
+        }
+        // BAS-15: in full screen the window covers its monitor; the placement kept is the one it
+        // leaves full screen to.
+        if self.workspace.fullscreen {
+            return;
         }
         if let Some(placement) = window_placement::read(hwnd) {
             self.window = Some(placement);
@@ -2299,37 +2436,12 @@ impl StokesFoamApp {
             ctx.request_repaint();
         }
 
-        if !modal_open {
-            let (undo, redo, open, export, run, stop) = ctx.input(|i| {
-                let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
-                (
-                    z && !i.modifiers.shift,
-                    z && i.modifiers.shift,
-                    open_project_shortcut_pressed(i),
-                    export_report_shortcut_pressed(i),
-                    run_shortcut_pressed(i),
-                    stop_shortcut_pressed(i),
-                )
-            });
-            if undo {
-                self.do_undo();
-            }
-            if redo {
-                self.do_redo();
-            }
-            if open {
-                self.open_existing_project();
-            }
-            if export {
-                self.export_report_command();
-            }
-            if run {
-                self.run_command();
-            }
-            if stop {
-                self.stop_command();
-            }
-        }
+        // BAS-15: the UI zoom (Ctrl+= / Ctrl+- / Ctrl+0) and full screen (F11).
+        self.apply_zoom(ctx);
+        let toggle_fullscreen = ctx.input(scaling::fullscreen_toggle_pressed);
+        self.sync_fullscreen(ctx, toggle_fullscreen);
+        let shortcuts = ctx.input(Shortcuts::read);
+        self.apply_shortcuts(shortcuts, modal_open);
 
         // TOR-04-pSBKRkN / TOR-04-bUeOlDv: the installations are looked for once at startup (on a
         // background thread), so the single one is chosen without opening Settings > OpenFOAM.
@@ -2544,48 +2656,22 @@ impl StokesFoamApp {
                 // focus or clicks.
                 crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
                     ui.heading(page_heading_for_tab(active_tab));
-                    if active_tab == 0 {
-                        let mut dock_state =
-                            std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
-                        // Issue #123: the separator's grab zone stays inside its gutter (see
-                        // `dock_style`), so a press at a panel's edge goes to the panel.
-                        let dock_style = dock_style(
-                            ui.style().as_ref(),
-                            ui.ctx().pixels_per_point(),
-                            theme::gutter_focus_color(&app.mode.tokens()),
-                        );
-                        DockArea::new(&mut dock_state)
-                            .style(dock_style)
-                            .show_inside(ui, &mut GeometryDockViewer { app });
-                        app.dock_state = dock_state;
+                    // BAS-14 / UIX-26: the Geometry stage is its dock; another stage is too once
+                    // tools sit beside its screen — alone, the screen is drawn as it always was.
+                    let bare = app
+                        .workspace
+                        .stage_dock(active_tab)
+                        .is_some_and(|d| wdock::is_bare(d, active_tab));
+                    if active_tab == 0 || !bare {
+                        app.show_stage_dock(ui, active_tab, wgpu_render_state);
                         return;
                     }
-                    if active_tab == 5 {
-                        // History & Trust owns its own single vertical scroll area
-                        // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
-                        // vertical `ScrollArea` would nest two and break its layout.
-                        app.render_history_trust(ui);
-                        return;
-                    }
-                    // Layout floor: every other tab's body scrolls instead of clipping at the
-                    // 1024x768 minimum window size.
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if active_tab == 1 {
-                                app.render_mesh_workspace(ui, wgpu_render_state);
-                            } else if active_tab == 2 {
-                                app.render_case_setup_wizard(ui);
-                            } else if active_tab == 3 {
-                                app.render_run_monitoring(ui);
-                            } else if active_tab == 4 {
-                                app.render_post_processing(ui, wgpu_render_state);
-                            } else {
-                                ui.label("This workflow area is built by a later epic.");
-                            }
-                        });
+                    app.render_stage_body(ui, active_tab, wgpu_render_state);
                 });
             });
+            // Detached tool windows (and, off a multi-viewport backend, their embedded stand-ins)
+            // are drawn here, inside the undo snapshot: an edit in one is an edit like any other.
+            app.show_detached_windows(ctx, wgpu_render_state, modal_open);
             if active_tab == 1 {
                 let (dir, name) = app.project_dir_and_name();
                 app.mesh.render_override_dialog(ctx, &dir, &name);
@@ -2602,6 +2688,11 @@ impl StokesFoamApp {
         self.flush_case_history();
         self.flush_settled_state_history(ctx);
         self.track_case_file_writes();
+
+        // UIX-26: View > Layouts…, then whatever the docks, windows, menus and shortcuts asked of
+        // the workspace this frame.
+        self.show_layouts_dialog(ctx);
+        self.process_workspace_actions(ctx);
 
         // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
         self.geometry.render_recover_modal(ctx);
@@ -4071,7 +4162,590 @@ impl StokesFoamApp {
         } else if *id == self.native_menu.stop_id && !modal_open {
             self.stop_command();
         } else if *id == self.native_menu.reset_layout_id && !modal_open {
-            self.dock_state = default_dock_layout();
+            self.workspace.actions.push(workspace::Action::Reset);
+        } else if *id == self.native_menu.full_screen_id {
+            self.workspace
+                .actions
+                .push(workspace::Action::ToggleFullscreen);
+        } else if *id == self.native_menu.zoom_in_id {
+            self.workspace
+                .actions
+                .push(workspace::Action::Zoom(scaling::ZoomCommand::In));
+        } else if *id == self.native_menu.zoom_out_id {
+            self.workspace
+                .actions
+                .push(workspace::Action::Zoom(scaling::ZoomCommand::Out));
+        } else if *id == self.native_menu.zoom_reset_id {
+            self.workspace
+                .actions
+                .push(workspace::Action::Zoom(scaling::ZoomCommand::Reset));
+        } else if *id == self.native_menu.layouts_id && !modal_open {
+            self.workspace.actions.push(workspace::Action::OpenLayouts);
+        } else if *id == self.native_menu.dock_all_id && !modal_open {
+            self.workspace.actions.push(workspace::Action::DockAll);
+        } else if let Some(i) = self.native_menu.preset_ids.iter().position(|p| p == id) {
+            if !modal_open {
+                self.workspace
+                    .actions
+                    .push(workspace::Action::ApplyPreset(i));
+            }
+        } else if let Some((_, tool)) = self.native_menu.tool_ids.iter().find(|(t, _)| t == id) {
+            if !modal_open {
+                self.workspace
+                    .actions
+                    .push(workspace::Action::OpenTool(tool.to_string()));
+            }
+        }
+    }
+}
+
+/// The workspace (BAS-14, BAS-15, UIX-26, UIX-29): the stage docks, detached tool windows, UI
+/// zoom, full screen and layouts — see `crate::workspace`.
+impl StokesFoamApp {
+    /// A workflow stage's screen as it is drawn on its own: History & Trust with its own scroll
+    /// area, every other screen inside one vertical scroll area (Layout floor: it scrolls
+    /// instead of clipping at the 1024 x 768 minimum window size).
+    fn render_stage_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        stage: usize,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        if stage == 5 {
+            // History & Trust owns its own single vertical scroll area
+            // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
+            // vertical `ScrollArea` would nest two and break its layout.
+            self.render_history_trust(ui);
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if stage == 1 {
+                    self.render_mesh_workspace(ui, render_state);
+                } else if stage == 2 {
+                    self.render_case_setup_wizard(ui);
+                } else if stage == 3 {
+                    self.render_run_monitoring(ui);
+                } else if stage == 4 {
+                    self.render_post_processing(ui, render_state);
+                } else {
+                    ui.label("This workflow area is built by a later epic.");
+                }
+            });
+    }
+
+    /// One tool's contents, wherever it is: docked, floating or in a window of its own.
+    fn render_tool(
+        &mut self,
+        ui: &mut egui::Ui,
+        tool: &str,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        match tool {
+            tools::VIEWPORT => self.render_geometry_workspace(ui),
+            tools::MODEL_TREE => self.geometry.render_geometry_tree(ui),
+            tools::PROPERTIES => {
+                ui.label("No selection.");
+            }
+            tools::LOG => {
+                // Issue #53: the application's own log lines (what it writes to stderr), newest
+                // at the bottom.
+                // Issue #125: sized by the line count; only the rows on screen are copied.
+                let line_count = crate::logging::recent_line_count();
+                if line_count == 0 {
+                    ui.label("StokesFOAM log output appears here.");
+                } else {
+                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show_rows(ui, row_height, line_count, |ui, rows| {
+                            for line in crate::logging::recent_lines_in(rows) {
+                                ui.monospace(line);
+                            }
+                        });
+                }
+            }
+            tools::RESIDUALS => {
+                let status = self.run_monitoring.status_text();
+                workspace::views::residuals(ui, self.run_monitoring.samples(), &status);
+            }
+            tools::MESH_QUALITY => workspace::views::mesh_quality(ui, self.mesh.checks()),
+            tools::SECOND_VIEW => self.render_second_view(ui, render_state),
+            other => match tools::spec_of(other).map(|t| t.kind) {
+                Some(tools::ToolKind::Screen(stage)) => {
+                    self.render_stage_body(ui, stage, render_state)
+                }
+                _ => {
+                    ui.label(format!("'{other}' is not a StokesFOAM panel."));
+                }
+            },
+        }
+    }
+
+    /// "3D View 2": the imported geometry through a camera of its own — beside the first view,
+    /// or on another monitor.
+    fn render_second_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        let Some(mesh) = &self.geometry.imported_mesh else {
+            ui.label(
+                "No geometry to show yet. Import one on the Geometry screen and it appears here \
+                 too, with a camera of its own.",
+            );
+            return;
+        };
+        let ws = &mut self.workspace;
+        if ws.second_view_revision != Some(self.geometry.mesh_revision) {
+            ws.second_view.set_mesh(mesh);
+            ws.second_view_revision = Some(self.geometry.mesh_revision);
+        }
+        ui.label("Drag to orbit, scroll to zoom. This view has its own camera.");
+        ws.second_view.ui(ui, render_state);
+    }
+
+    /// Draws workflow stage `stage`'s dock: the layout switch animation, the responsive minimum
+    /// sizes (without rewriting the user's layout), the dock itself, and tabs dropped outside
+    /// the main window torn off into windows of their own.
+    fn show_stage_dock(
+        &mut self,
+        ui: &mut egui::Ui,
+        stage: usize,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        let now = ui.input(|i| i.time);
+        let animation_time = ui.style().animation_time;
+        let (opacity, animating) =
+            self.workspace
+                .step_transition(&mut self.dock_state, stage, now, animation_time);
+        if animating {
+            ui.ctx().request_repaint();
+        }
+        let slot = if stage == 0 {
+            &mut self.dock_state
+        } else {
+            match self.workspace.stage_dock(stage) {
+                Some(d) => d,
+                None => return,
+            }
+        };
+        let mut dock_state = std::mem::replace(slot, DockState::new(vec![]));
+        // Issue #123: the separator's grab zone stays inside its gutter (see `dock_style`), so a
+        // press at a panel's edge goes to the panel.
+        let dock_style = dock_style(
+            ui.style().as_ref(),
+            ui.ctx().pixels_per_point(),
+            theme::gutter_focus_color(&self.mode.tokens()),
+        );
+        let clamped = responsive::clamp_to_minimums(
+            &mut dock_state,
+            ui.available_rect_before_wrap(),
+            DOCK_SEPARATOR_WIDTH,
+        );
+        let windows_before = wdock::window_surfaces(&dock_state);
+        if opacity < 1.0 {
+            ui.set_opacity(opacity);
+        }
+        let mut area = DockArea::new(&mut dock_state).style(dock_style);
+        if stage != 0 {
+            area = area.id(egui::Id::new(("stokesfoam-stage-dock", stage)));
+        }
+        area.show_inside(
+            ui,
+            &mut WorkspaceTabViewer {
+                app: self,
+                stage,
+                render_state,
+            },
+        );
+        responsive::restore_untouched(&mut dock_state, &clamped);
+        self.tear_off_dropped_windows(ui.ctx(), &mut dock_state, stage, &windows_before);
+        let slot = if stage == 0 {
+            &mut self.dock_state
+        } else {
+            match self.workspace.stage_dock(stage) {
+                Some(d) => d,
+                None => return,
+            }
+        };
+        *slot = dock_state;
+    }
+
+    /// A tab dragged out of the dock and dropped *outside the main window* becomes a native
+    /// window of its own where it was dropped (egui_dock made it a floating window; dropped
+    /// inside the main window, it stays one).
+    fn tear_off_dropped_windows(
+        &mut self,
+        ctx: &egui::Context,
+        dock_state: &mut DockState<String>,
+        stage: usize,
+        before: &[egui_dock::SurfaceIndex],
+    ) {
+        let new: Vec<_> = wdock::window_surfaces(dock_state)
+            .into_iter()
+            .filter(|s| !before.contains(s))
+            .collect();
+        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        if new.is_empty() || ctx.screen_rect().contains(pointer) {
+            return;
+        }
+        let (origin, native) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.inner_rect.map_or(egui::Pos2::ZERO, |r| r.min),
+                v.native_pixels_per_point.unwrap_or(1.0),
+            )
+        });
+        let zoom = ctx.zoom_factor();
+        let px = |v: f32| scaling::points_to_px(v, native, zoom);
+        for surface in new {
+            let tabs: Vec<String> = dock_state
+                .get_surface(surface)
+                .and_then(|s| s.node_tree())
+                .map(|t| t.tabs().cloned().collect())
+                .unwrap_or_default();
+            dock_state.remove_surface(surface);
+            for tool in tabs {
+                let size = tools::spec_of(&tool).map_or(egui::vec2(480.0, 360.0), |t| t.preferred);
+                let corner = origin + pointer.to_vec2() - egui::vec2(24.0, 12.0);
+                let at = workspace::WindowPlacementPx {
+                    outer_pos: [px(corner.x), px(corner.y)],
+                    inner_size: [px(size.x), px(size.y)],
+                    scale: native,
+                    maximized: false,
+                };
+                self.workspace.actions.push(workspace::Action::Detach {
+                    stage,
+                    tool,
+                    at: Some(at),
+                });
+            }
+        }
+    }
+
+    /// Every detached tool's window for this frame; what they ask for (dock back, shortcuts
+    /// pressed in them) is acted on as if asked in the main window.
+    fn show_detached_windows(
+        &mut self,
+        ctx: &egui::Context,
+        render_state: Option<&egui_wgpu::RenderState>,
+        modal_open: bool,
+    ) {
+        if self.workspace.detached.is_empty() {
+            return;
+        }
+        let zoom = ctx.zoom_factor();
+        let main_px = ctx.input(|i| {
+            let v = i.viewport();
+            v.inner_rect
+                .map(|r| detached::rect_to_px(r, v.native_pixels_per_point.unwrap_or(1.0), zoom))
+        });
+        let mut windows = std::mem::take(&mut self.workspace.detached);
+        let mut keys = Vec::new();
+        let mut hint = None;
+        for window in &mut windows {
+            let tool = window.tool().to_string();
+            let outcome = detached::show(ctx, window, zoom, main_px, modal_open, |ui| {
+                ui.push_id(("detached", tool.as_str()), |ui| {
+                    self.render_tool(ui, &tool, render_state)
+                });
+            });
+            if outcome.dock_back {
+                self.workspace
+                    .actions
+                    .push(workspace::Action::DockBack(tool.clone()));
+            }
+            if outcome.hovering_main {
+                hint = Some(tool.clone());
+            }
+            keys.extend(outcome.keys);
+        }
+        // Tools detached while these windows were drawn (none today) are kept too.
+        windows.append(&mut self.workspace.detached);
+        self.workspace.detached = windows;
+        if let Some(tool) = &hint {
+            // Where the tool will dock, drawn over the main window while its grip is over it.
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("stokesfoam-dock-drop-hint"),
+            ));
+            let rect = ctx.screen_rect().shrink(6.0);
+            let accent = ctx.style().visuals.selection.stroke.color;
+            painter.rect_stroke(rect, 6.0, egui::Stroke::new(3.0_f32, accent));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Release to dock {tool} here"),
+                egui::FontId::proportional(20.0),
+                accent,
+            );
+            ctx.request_repaint();
+        }
+        self.workspace.drop_hint = hint;
+        for input in keys {
+            let shortcuts = Shortcuts::read(&input);
+            self.apply_shortcuts(shortcuts, modal_open);
+        }
+    }
+
+    /// The shortcuts read from one window's input (the main one's, or a focused detached one's).
+    fn apply_shortcuts(&mut self, s: Shortcuts, modal_open: bool) {
+        if let Some(command) = s.zoom {
+            self.workspace
+                .actions
+                .push(workspace::Action::Zoom(command));
+        }
+        if modal_open {
+            return;
+        }
+        if s.undo {
+            self.do_undo();
+        }
+        if s.redo {
+            self.do_redo();
+        }
+        if s.open {
+            self.open_existing_project();
+        }
+        if s.export {
+            self.export_report_command();
+        }
+        if s.run {
+            self.run_command();
+        }
+        if s.stop {
+            self.stop_command();
+        }
+    }
+
+    /// BAS-15: hands the UI zoom to egui when it changes (100 % is never forced: until the user
+    /// zooms, the zoom is whatever the host has), and turns egui's own zoom keys off — the app's
+    /// steps and persistence replace them.
+    fn apply_zoom(&mut self, ctx: &egui::Context) {
+        let zoom = self.workspace.ui_zoom;
+        match self.workspace.zoom_applied {
+            Some(applied) if applied == zoom => {}
+            None if zoom == 1.0 => {
+                ctx.options_mut(|o| o.zoom_with_keyboard = false);
+                self.workspace.zoom_applied = Some(zoom);
+            }
+            _ => {
+                ctx.options_mut(|o| o.zoom_with_keyboard = false);
+                ctx.set_zoom_factor(zoom);
+                self.workspace.zoom_applied = Some(zoom);
+            }
+        }
+    }
+
+    /// BAS-15: true full screen (borderless, on the monitor the window is on) — F11, View > Full
+    /// Screen, and restored on relaunch. What the window reports is followed, so leaving full
+    /// screen another way is noticed too.
+    fn sync_fullscreen(&mut self, ctx: &egui::Context, toggle: bool) {
+        let reported = ctx.input(|i| i.viewport().fullscreen);
+        if !self.workspace.started {
+            self.workspace.started = true;
+            if self.workspace.fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                self.workspace.fullscreen_pending = Some((true, 0));
+            }
+        }
+        match self.workspace.fullscreen_pending {
+            Some((wanted, frames)) => {
+                self.workspace.fullscreen_pending = if reported == Some(wanted) || frames > 30 {
+                    None
+                } else {
+                    Some((wanted, frames + 1))
+                };
+            }
+            None => {
+                if let Some(reported) = reported {
+                    self.workspace.fullscreen = reported;
+                }
+            }
+        }
+        if toggle {
+            let wanted = !self.workspace.fullscreen;
+            self.workspace.fullscreen = wanted;
+            self.workspace.fullscreen_pending = Some((wanted, 0));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(wanted));
+        }
+    }
+
+    /// Carries out what was asked of the workspace this frame.
+    fn process_workspace_actions(&mut self, ctx: &egui::Context) {
+        let actions = std::mem::take(&mut self.workspace.actions);
+        if actions.is_empty() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let displays = workspace::displays::system_displays();
+        let displays = displays.as_deref();
+        for action in actions {
+            match action {
+                workspace::Action::Detach { stage, tool, at } => {
+                    self.workspace
+                        .detach(&mut self.dock_state, &tool, stage, at, displays)
+                }
+                workspace::Action::DockBack(tool) => {
+                    self.workspace
+                        .dock_back(&mut self.dock_state, &tool, self.active_tab)
+                }
+                workspace::Action::DockAll => {
+                    for tool in self.workspace.detached_tools() {
+                        self.workspace
+                            .dock_back(&mut self.dock_state, &tool, self.active_tab);
+                    }
+                }
+                workspace::Action::OpenTool(tool) => {
+                    if self.workspace.is_detached(&tool) {
+                        ctx.send_viewport_cmd_to(
+                            detached::viewport_id(&tool),
+                            egui::ViewportCommand::Focus,
+                        );
+                    } else {
+                        self.workspace
+                            .open_tool(&mut self.dock_state, &tool, self.active_tab);
+                    }
+                }
+                workspace::Action::Hidden(tool) => self.workspace.hide(&self.dock_state, &tool),
+                workspace::Action::Expand { stage, tool } => self.resize_panel(stage, &tool, true),
+                workspace::Action::Collapse { stage, tool } => {
+                    self.resize_panel(stage, &tool, false)
+                }
+                workspace::Action::Zoom(command) => {
+                    self.workspace.ui_zoom = command.apply(self.workspace.ui_zoom);
+                    ctx.request_repaint();
+                }
+                workspace::Action::ToggleFullscreen => self.sync_fullscreen(ctx, true),
+                workspace::Action::OpenLayouts => self.workspace.dialog.open(),
+                workspace::Action::ApplyPreset(i) => self.apply_preset(i, now),
+                workspace::Action::Reset => self.workspace.reset(&mut self.dock_state, now),
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// A rail's Expand (or a tab's Collapse to Rail): the split beside the panel moves so it gets
+    /// its preferred size (or a rail's).
+    fn resize_panel(&mut self, stage: usize, tool: &str, expand: bool) {
+        let Some(dock) = self.workspace.dock_mut(&mut self.dock_state, stage) else {
+            return;
+        };
+        let Some((node, _)) = dock.main_surface().find_tab(&tool.to_string()) else {
+            return;
+        };
+        let tree = dock.main_surface();
+        let change = if expand {
+            responsive::expanded_fraction(tree, node, tool, DOCK_SEPARATOR_WIDTH)
+        } else {
+            responsive::collapsed_fraction(tree, node, DOCK_SEPARATOR_WIDTH)
+        };
+        if let Some((parent, fraction)) = change {
+            wdock::set_fraction(dock, parent, fraction);
+        }
+    }
+
+    /// A built-in workspace preset: its stage's dock (tools detached elsewhere stay detached),
+    /// and that stage shown if it can be.
+    fn apply_preset(&mut self, index: usize, now: f64) {
+        let Some(preset) = layouts::PRESETS.get(index) else {
+            return;
+        };
+        let mut dock = (preset.build)();
+        for tool in self.workspace.detached_tools() {
+            wdock::remove_tool(&mut dock, &tool);
+        }
+        if preset.stage == 0 {
+            let shown = wdock::tools_in(&dock);
+            self.workspace.hidden.retain(|h| !shown.contains(h));
+        }
+        self.workspace
+            .switch_dock(&mut self.dock_state, preset.stage, dock, now);
+        if self.tab_enabled(preset.stage) {
+            self.active_tab = preset.stage;
+        }
+    }
+
+    /// View > Layouts… — the window, and what it asks for.
+    fn show_layouts_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self
+            .workspace
+            .dialog
+            .show(ctx, &self.workspace.named_layouts)
+        else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        match action {
+            layouts::LayoutAction::ApplyPreset(i) => self.apply_preset(i, now),
+            layouts::LayoutAction::ApplyNamed(i) => {
+                if let Some(named) = self.workspace.named_layouts.get(i).cloned() {
+                    let displays = workspace::displays::system_displays();
+                    self.workspace.apply_snapshot(
+                        &mut self.dock_state,
+                        &named.layout,
+                        displays.as_deref(),
+                        now,
+                    );
+                }
+            }
+            layouts::LayoutAction::SaveAs(name) => {
+                let snapshot = self.workspace.snapshot(&self.dock_state);
+                match layouts::save_as(&mut self.workspace.named_layouts, &name, snapshot) {
+                    Ok(_) => self.workspace.dialog.saved(),
+                    Err(e) => self.workspace.dialog.refused(e),
+                }
+            }
+            layouts::LayoutAction::Update(i) => {
+                let snapshot = self.workspace.snapshot(&self.dock_state);
+                if let Some(named) = self.workspace.named_layouts.get_mut(i) {
+                    named.layout = snapshot;
+                }
+            }
+            layouts::LayoutAction::Rename(i, name) => {
+                match layouts::rename(&mut self.workspace.named_layouts, i, &name) {
+                    Ok(()) => self.workspace.dialog.saved(),
+                    Err(e) => self.workspace.dialog.refused(e),
+                }
+            }
+            layouts::LayoutAction::Delete(i) => {
+                if i < self.workspace.named_layouts.len() {
+                    self.workspace.named_layouts.remove(i);
+                }
+            }
+            layouts::LayoutAction::Reset => self.workspace.reset(&mut self.dock_state, now),
+        }
+    }
+}
+
+/// The app's keyboard shortcuts, as read from one window's input this frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shortcuts {
+    undo: bool,
+    redo: bool,
+    open: bool,
+    export: bool,
+    run: bool,
+    stop: bool,
+    zoom: Option<scaling::ZoomCommand>,
+}
+
+impl Shortcuts {
+    fn read(i: &egui::InputState) -> Self {
+        let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
+        Self {
+            undo: z && !i.modifiers.shift,
+            redo: z && i.modifiers.shift,
+            open: open_project_shortcut_pressed(i),
+            export: export_report_shortcut_pressed(i),
+            run: run_shortcut_pressed(i),
+            stop: stop_shortcut_pressed(i),
+            zoom: scaling::zoom_command(i),
         }
     }
 }

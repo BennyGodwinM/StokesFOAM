@@ -19,14 +19,19 @@ pub mod displays;
 pub mod dock;
 pub mod layouts;
 pub mod responsive;
+pub mod runtime;
 pub mod scaling;
 pub mod tools;
 pub mod views;
+
+pub use runtime::{Action, Workspace};
 
 use serde::{Deserialize, Serialize};
 
 /// How many named layouts can be saved (UIX-26 asks for 10).
 pub const MAX_NAMED_LAYOUTS: usize = 20;
+// UIX-26 asks for at least 10 named layouts.
+const _: () = assert!(MAX_NAMED_LAYOUTS >= 10);
 
 /// The workspace as the state file keeps it (the Geometry dock is kept beside it, in
 /// `PersistedState::layout`, as it was before this existed).
