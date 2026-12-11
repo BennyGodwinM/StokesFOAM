@@ -1,0 +1,50 @@
+# StokesFOAM User Guide - book definition (see README.md for the full contract).
+#
+# Chapter files live in src/ and are listed here IN READING ORDER. A chapter listed here that
+# does not exist fails the build. The version is NOT set here: it is read from the workspace
+# Cargo.toml ([workspace.package] version), the project's single source of truth.
+
+title: StokesFOAM User Guide
+subtitle: From geometry to a result you can trust
+description: >-
+  The user guide for StokesFOAM, the Windows-native graphical front end for OpenFOAM:
+  geometry, meshing, case setup, run control, post-processing and numerical-trust tooling.
+authors:
+  - The StokesFOAM contributors
+
+repository: https://github.com/BennyGodwinM/StokesFOAM
+edit_branch: develop
+# The one place the published address is set (canonical URL, sitemap, 404 page). All other
+# links in the site are relative, so the site works from file:// and from any sub-path.
+# Override per build with the GUIDE_SITE_URL environment variable.
+site_url: https://bennygodwinm.github.io/StokesFOAM/
+
+license_file: ../../LICENSE      # shown in the footer; rendered as the License appendix at build time
+bibliography: bibliography.bib   # BibTeX / CSL-JSON; cite with [@key]
+paper: a4paper                   # a4paper | letterpaper (PDF)
+
+# Version switcher: a static list (placeholder until older versions are archived on the site).
+# versions:
+#   - {version: "0.1.0", label: latest}
+
+# Unnumbered front matter.
+front:
+  - 00-preface.md
+
+# Numbered chapters (Chapter 1, 2, ...) grouped in Parts (I-V). The content agents append the
+# chapter files of their part below, e.g.:   - 10-introduction.md
+parts:
+  - title: Getting started
+    chapters: []
+  - title: Concepts & theory
+    chapters: []
+  - title: Using StokesFOAM
+    chapters: []
+  - title: Worked examples
+    chapters: []
+  - title: Reference
+    chapters:
+      - 99-style-sample.md
+
+# Lettered appendices (Appendix A, B, ...). The License appendix is added by the build.
+appendices: []

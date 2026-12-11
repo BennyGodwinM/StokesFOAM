@@ -2,3 +2,7 @@
 *.pdb
 .vs/
 *.user
+
+# user guide build output
+/docs/user-guide/_build/
+__pycache__/
