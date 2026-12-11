@@ -473,9 +473,10 @@ impl GeometryWorkspace {
     }
 
     /// TOR-01-fYqRRO5: the error shown for a file whose extension the importer cannot read.
-    /// The dialog filter (TOR-01-3pa5mhK) still offers STEP so a user can pick one, but the
-    /// message must not suggest it as a working alternative — STEP parsing isn't implemented
-    /// until Phase 8a, so naming it here would just re-mislead the user into trying it again.
+    /// The dialog filter (TOR-01-3pa5mhK, #200) offers only STL, but a file can still arrive by
+    /// other routes (headless, drag-and-drop). The message names the one supported format and
+    /// must not suggest STEP as a working alternative — STEP import comes with the OpenCASCADE
+    /// interop.
     pub fn unsupported_format_error() -> ErrorBanner {
         ErrorBanner::new(
             "Could not import this file: unsupported format.",
