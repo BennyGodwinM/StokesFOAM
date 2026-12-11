@@ -300,7 +300,7 @@ A line per shell reads like `Shell 1: within 100 mm (0.1 chord), level 4`. The c
 The list **Refinement zones** holds two kinds of rows.
 
 - **Geometry box N (Box)** rows come from the Geometry screen's refinement boxes. Each shows its bounds and a **Level** field with default 2 (`Default: 2`).
-- Zones you add. Click **Add Zone** and choose **Box**, **Sphere**, **Cylinder** or **Closed surface**. Each zone has coordinate fields in the project unit, a **Level** field and a **Remove** button. Spheres and cylinders also have a **Radius**. A closed surface has a **Browse…** button that opens a file dialog titled `Choose a closed surface for the refinement zone` (STL only) and shows the chosen file name or `No file chosen`.
+- Zones you add. Click **Add Zone** and choose **Box**, **Sphere**, **Cylinder** or **Closed surface**. Each zone has rows of coordinates (**Min corner** and **Max corner** for a box, **Centre** for a sphere, **Axis start** and **Axis end** for a cylinder), each with **X**, **Y** and **Z** fields; the project unit is shown in a column to the right of the fields. Each zone also has a **Level** field and a **Remove** button. Spheres and cylinders also have a **Radius**. A closed surface has a **Browse…** button that opens a file dialog titled `Choose a closed surface for the refinement zone` (STL only) and shows the chosen file name or `No file chosen`.
 
 **Remove** asks for confirmation inline: `Remove <name>? Its settings will be discarded.` with **Cancel** (the default) and **Remove zone**.
 

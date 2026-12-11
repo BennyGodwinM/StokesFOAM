@@ -151,6 +151,8 @@ The default Geometry layout puts the Model Tree at the left (17 % of the width),
 
 Drag a tab out of the main window, or choose **Detach to New Window** on its tab, to open the tool in a window of its own. The window is titled `StokesFOAM — <tool>`, for example `StokesFOAM — Residuals`. Move it to another monitor if you have one.
 
+A window torn off by dragging opens where you dropped the tab. A window opened with **Detach to New Window** opens over the middle of the main window; each further one opens a little lower and to the right, so none hides another. A window is always kept on a visible display. A restored layout puts each detached window back where it was saved. The detached **Residuals** window draws the same plot as Run & Monitor: the same colour for each field and the same `1e-n` residual axis.
+
 ![A detached Residuals window, moved over the Run & Monitor screen.](img/screens/detached-window-dark.png){#fig:detached-window width=80% fig-alt="A window titled StokesFOAM — Residuals over the Run & Monitor screen, with a header holding a grip, an Always on top check box and a Dock Back button, above the residual plot."}
 
 The window's header holds:
@@ -376,7 +378,7 @@ StokesFOAM reports problems in a few consistent ways.
 - `Project saves are held (change history unwritable)` with the button **Save project anyway**. The change history could not be written, so StokesFOAM stops updating the project file to keep it from getting ahead of the history. Edits stay in memory and in recovery copies. The status bar shows `Saves held`.
 - `Change history is behind the saved project`, with **Hide for now**, **Show details** and **Discard the record…**. It lists edits that the project file has but the history does not, and which could not be recorded either. Chapter 26 explains both strips.
 
-**Dialogs.** A dialog is modal. While one is open, everything behind it is disabled, including the tab bar and the keyboard shortcuts. Keyboard focus moves to the dialog's first control and Tab stays inside the dialog. Escape cancels a dialog where the dialog offers **Cancel**. When a dialog asks you to confirm something that cannot be undone, **Cancel** is the default button.
+**Dialogs.** A dialog opens in the middle of the main window. A dialog is modal. While one is open, everything behind it is disabled, including the tab bar and the keyboard shortcuts. Keyboard focus moves to the dialog's first control and Tab stays inside the dialog. Escape cancels a dialog where the dialog offers **Cancel**. When a dialog asks you to confirm something that cannot be undone, **Cancel** is the default button.
 
 ## Themes
 
