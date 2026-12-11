@@ -252,7 +252,14 @@ pub enum ScreenState {
 pub enum RecoverChoice {
     Recovered,
     Discarded,
+    /// REL-05: list what Recover would change against the last save; the prompt stays open.
+    Compared,
 }
+
+/// REL-05: the heading over the Compare list in the Recover Project? prompt.
+pub const RECOVER_COMPARE_HEADING: &str = "What Recover restores, compared with the last save:";
+/// REL-05: shown by Compare when the recovered state matches the last save.
+pub const RECOVER_COMPARE_SAME: &str = "No differences: the recovered state matches the last save.";
 
 pub struct GeometryWorkspace {
     pub state: ScreenState,
@@ -382,6 +389,11 @@ pub struct GeometryWorkspace {
     pub recover_focus: ModalFocus,
     /// The "Recover Project?" dialog's (Discard, Recover) button ids, as last rendered.
     pub recover_button_ids: Option<(egui::Id, egui::Id)>,
+    /// REL-05: the prompt's Compare button id, as last rendered.
+    pub recover_compare_id: Option<egui::Id>,
+    /// REL-05: the Compare result shown in the prompt — one line per changed setting (empty:
+    /// no differences), or `Err` with a sentence saying why nothing could be compared.
+    pub recover_comparison: Option<Result<Vec<String>, String>>,
     /// `shared_mesh`'s cache: the mesh revision it was copied at, and the copy.
     pub shared_mesh_cache: std::cell::RefCell<Option<(u64, Arc<TriangleMesh>)>>,
     /// GEO-05: the transforms applied to the imported geometry since it was imported, in order
@@ -453,6 +465,8 @@ impl Default for GeometryWorkspace {
             mesh_revision: 0,
             recover_focus: ModalFocus::default(),
             recover_button_ids: None,
+            recover_compare_id: None,
+            recover_comparison: None,
             shared_mesh_cache: std::cell::RefCell::new(None),
             transforms: Vec::new(),
             transform_panel: Default::default(),
@@ -1595,7 +1609,7 @@ impl GeometryWorkspace {
     }
 
     /// Keyboard & focus: while the "Recover Project?" dialog is open, Tab only cycles its own
-    /// two buttons. Call before the frame runs (`eframe::App::raw_input_hook`).
+    /// three buttons. Call before the frame runs (`eframe::App::raw_input_hook`).
     pub fn filter_recover_modal_input(&mut self, raw_input: &mut egui::RawInput) {
         if self.recover_dialog_open {
             self.recover_focus.filter_input(raw_input);
@@ -1618,18 +1632,42 @@ impl GeometryWorkspace {
         }
         modal::backdrop(ctx, "recover_project_backdrop");
         let mut discard = None;
+        let mut compare = None;
         let mut recover = None;
+        let comparison = self.recover_comparison.clone();
         modal::dialog_window(RECOVER_DIALOG_TITLE).show(ctx, |ui| {
             ui.label(RECOVER_DIALOG_BODY);
+            // REL-05: Compare lists what Recover would change against the last save.
+            match &comparison {
+                None => {}
+                Some(Err(problem)) => {
+                    ui.label(problem);
+                }
+                Some(Ok(lines)) if lines.is_empty() => {
+                    ui.label(RECOVER_COMPARE_SAME);
+                }
+                Some(Ok(lines)) => {
+                    ui.label(egui::RichText::new(RECOVER_COMPARE_HEADING).strong());
+                    egui::ScrollArea::vertical()
+                        .id_source("recover_compare_list")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for line in lines {
+                                ui.label(line);
+                            }
+                        });
+                }
+            }
             ui.horizontal(|ui| {
                 discard = Some(ui.button("Discard"));
+                compare = Some(ui.button("Compare"));
                 recover = Some(
                     ui.push_id(recover_button_id(), |ui| ui.button("Recover"))
                         .inner,
                 );
             });
         });
-        let (Some(discard), Some(recover)) = (discard, recover) else {
+        let (Some(discard), Some(compare), Some(recover)) = (discard, compare, recover) else {
             return;
         };
         if self.recover_needs_initial_focus {
@@ -1643,8 +1681,12 @@ impl GeometryWorkspace {
             self.recover_needs_initial_focus = false;
         }
         self.recover_button_ids = Some((discard.id, recover.id));
-        self.recover_focus.cycle(ctx, &[discard.id, recover.id]);
-        if recover.clicked() {
+        self.recover_compare_id = Some(compare.id);
+        self.recover_focus
+            .cycle(ctx, &[discard.id, compare.id, recover.id]);
+        if compare.clicked() {
+            self.recover_result = Some(RecoverChoice::Compared);
+        } else if recover.clicked() {
             self.recover_dialog_open = false;
             self.recover_result = Some(RecoverChoice::Recovered);
         } else if discard.clicked() {

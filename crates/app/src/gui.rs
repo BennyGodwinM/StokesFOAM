@@ -4472,17 +4472,55 @@ impl StokesFoamApp {
         }
     }
 
+    /// REL-05: the prompt's Compare choice — lists, inside the still-open prompt, every setting
+    /// the state Recover would restore differs in from the project file's last save. Reads
+    /// only; nothing is written or restored until the user picks Recover or Discard.
+    fn compare_recovery(&mut self) {
+        let Some((dir, name)) = self.pending_recovery.clone() else {
+            return;
+        };
+        let project_path = project_file_path(&dir, &name);
+        let recovered =
+            project_store::autosave::recover::<ProjectState>(&dir, &name, &project_path).state;
+        let saved = project_store::autosave::load_stamped::<ProjectState>(&project_path);
+        let as_json = |s: &ProjectState| serde_json::to_value(s).unwrap_or_default();
+        self.geometry.recover_comparison = Some(match (saved, recovered) {
+            (_, None) => Err(
+                "Nothing could be recovered, so there is nothing to compare. \
+                              Choose Discard, then open the project's last save."
+                    .to_string(),
+            ),
+            (Err(e), Some(_)) => Err(format!(
+                "The last save could not be read ({}), so Recover's state cannot be compared \
+                 with it. Choose Recover to restore the autosave.",
+                e.kind()
+            )),
+            (Ok((saved, _)), Some(recovered)) => Ok(crate::recover_compare::differences(
+                &as_json(&saved),
+                &as_json(&recovered),
+            )),
+        });
+        tracing::info!("recovery compared with the last save");
+    }
+
     /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: carries out the "Recover Project?"
     /// choice. Recover restores the newest readable save (either autosave segment, or the
     /// project file saved after every edit), reopens the project, and names on a banner
     /// anything that could not be recovered. Discard leaves the project closed and its files
     /// untouched (File > Open Project… still opens its last save).
     fn handle_recover_result(&mut self, choice: RecoverChoice) {
+        if choice == RecoverChoice::Compared {
+            self.compare_recovery();
+            return;
+        }
+        self.geometry.recover_comparison = None;
         let Some((dir, name)) = self.pending_recovery.take() else {
             return;
         };
         let project_path = project_file_path(&dir, &name);
         match choice {
+            // Handled above: Compare never closes the prompt.
+            RecoverChoice::Compared => {}
             RecoverChoice::Discarded => {
                 tracing::info!("recovery discarded");
                 self.clear_stale_lock_or_report(&project_path, &name);

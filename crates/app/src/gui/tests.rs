@@ -2,7 +2,9 @@
 //! (the body of `update()`) with synthetic egui input.
 
 use super::*;
-use crate::screens::geometry_workspace::{RECOVER_DIALOG_BODY, RECOVER_DIALOG_TITLE};
+use crate::screens::geometry_workspace::{
+    RECOVER_COMPARE_HEADING, RECOVER_COMPARE_SAME, RECOVER_DIALOG_BODY, RECOVER_DIALOG_TITLE,
+};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -818,7 +820,8 @@ fn test_tor_08_9psr1ek_recover_dialog_traps_focus_and_escape_recovers() {
     let focused = |ctx: &egui::Context| ctx.memory(|m| m.focused());
     assert_eq!(focused(&ctx), Some(recover_id));
 
-    for expected in [discard_id, recover_id, discard_id] {
+    let compare_id = app.geometry.recover_compare_id.unwrap();
+    for expected in [discard_id, compare_id, recover_id, discard_id] {
         frame(
             &ctx,
             &mut app,
@@ -828,7 +831,7 @@ fn test_tor_08_9psr1ek_recover_dialog_traps_focus_and_escape_recovers() {
         assert_eq!(
             focused(&ctx),
             Some(expected),
-            "Tab must cycle Discard <-> Recover"
+            "Tab must cycle Discard -> Compare -> Recover"
         );
     }
     frame(
@@ -851,6 +854,76 @@ fn test_tor_08_9psr1ek_recover_dialog_traps_focus_and_escape_recovers() {
         "Escape recovers"
     );
     assert_eq!(app.geometry.domain.downstream_chords, 25.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// REL-05 — Given the application was force-stopped with edits newer than the project's last
+/// save, When it is relaunched and the user picks Compare on the Recover Project? prompt, Then
+/// the prompt stays open and lists the changed setting with its saved and recovered values,
+/// and Recover then restores the newer state.
+#[test]
+fn test_rel_05_recover_prompt_compare_lists_changes_against_the_last_save() {
+    let dir = unique_dir("recover-compare");
+    let name = "Crash Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    let start = Instant::now();
+    app.last_autosave = start;
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 25.0);
+    app.writer.flush();
+    // The project's last save: the file the app wrote with downstream chords at 25.
+    let last_save = std::fs::read(project_path(&dir, name)).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 40.0);
+    app.maybe_autosave_at(start + Duration::from_secs(60));
+    let persisted = force_stop(app);
+    std::fs::write(project_path(&dir, name), &last_save).unwrap();
+
+    let mut app = relaunch(persisted);
+    let ctx = egui::Context::default();
+    let shown = frames_until_visible(&ctx, &mut app, &[RECOVER_DIALOG_TITLE, "Compare"]);
+    // Wireframe order plus Compare: Discard, Compare, Recover.
+    assert!(rect_of(&shown, "Discard").min.x < rect_of(&shown, "Compare").min.x);
+    assert!(rect_of(&shown, "Compare").min.x < rect_of(&shown, "Recover").min.x);
+    click(&ctx, &mut app, &shown, "Compare");
+    frames_until_visible(&ctx, &mut app, &[RECOVER_COMPARE_HEADING]);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Compare keeps the prompt open"
+    );
+    let painted = text_list(&frame(&ctx, &mut app, vec![]));
+    assert!(
+        painted
+            .iter()
+            .any(|t| t.contains("downstream chords") && t.contains("25.0 → 40.0")),
+        "the changed setting is listed with both values: {painted:?}"
+    );
+    assert!(
+        !painted
+            .iter()
+            .any(|t| t.contains(&dir.display().to_string())),
+        "no machine path in the list"
+    );
+
+    let shown = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &shown, "Recover");
+    assert!(!app.geometry.recover_dialog_open);
+    assert_eq!(app.geometry.domain.downstream_chords, 40.0);
+    assert!(app.geometry.recover_comparison.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// REL-05: with nothing newer than the last save, Compare says the two match.
+#[test]
+fn test_rel_05_compare_says_when_the_recovered_state_matches_the_last_save() {
+    let dir = unique_dir("recover-compare-same");
+    let name = "Crash Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    let mut app = relaunch(persisted);
+    let ctx = egui::Context::default();
+    let shown = frames_until_visible(&ctx, &mut app, &[RECOVER_DIALOG_TITLE, "Compare"]);
+    click(&ctx, &mut app, &shown, "Compare");
+    frames_until_visible(&ctx, &mut app, &[RECOVER_COMPARE_SAME]);
+    assert!(app.geometry.recover_dialog_open);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -13512,7 +13585,9 @@ fn test_issue_177_a_modal_keeps_tab_inside_it_and_gives_the_screen_back_on_close
             step_with(&mut app, &ctx, modifiers, vec![]);
             let focused = ctx.memory(|m| m.focused());
             assert!(
-                focused == Some(discard) || focused == Some(recover),
+                focused == Some(discard)
+                    || focused == Some(recover)
+                    || focused == app.geometry.recover_compare_id,
                 "{modifiers:?} press {press}: focus left the prompt ({focused:?})"
             );
         }
