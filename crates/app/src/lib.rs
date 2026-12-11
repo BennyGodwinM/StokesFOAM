@@ -12,6 +12,7 @@ pub mod state_file;
 pub mod state_history;
 pub mod test_support;
 pub mod theme;
+pub mod viewer;
 pub mod viewport;
 pub mod widgets;
 pub mod window_close;

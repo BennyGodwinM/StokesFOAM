@@ -39,6 +39,10 @@ wgpu = "0.20"
 glow = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
+# The viewer prepares meshes (BVH, normals, edges, LOD) and slices on the rayon pool.
+rayon = "1"
+# PNG export of the 3D view.
+png = "0.17"
 egui_dock = { version = "0.13", features = ["serde"] }
 muda = "0.13"
 rfd = "0.14"
