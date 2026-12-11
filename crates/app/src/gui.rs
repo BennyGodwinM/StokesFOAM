@@ -1574,6 +1574,9 @@ impl StokesFoamApp {
     /// domain/refinement edits, a completed mesh run, an override, a case-setup field, …) with
     /// no per-action special-casing, since every one of them is reflected in `ProjectState`.
     /// A frame with no edit costs one fingerprint, never a clone of the project.
+    /// The frame loop runs the same check through the input-gated path; this wrapper is for
+    /// tests and the debug-only capture mode.
+    #[cfg(any(test, debug_assertions))]
     fn with_undo_snapshot(&mut self, render: impl FnOnce(&mut Self)) {
         render(self);
         self.sync_project_core_count();
