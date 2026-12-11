@@ -12,6 +12,7 @@ use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
 use run_control::live_parameters::{self, LiveParameter};
+use run_control::restart::{apply_restart, restart_log_line, written_times, RestartPoint};
 use run_control::session::{RunEvent, RunFailure, RunSession, RunStatus};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -40,6 +41,21 @@ pub const STOP_BUTTON: &str = "Stop";
 pub const KILL_NOW_BUTTON: &str = "Kill now";
 /// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
 pub const RESUME_BUTTON: &str = "Resume";
+
+/// RUN-09: the title of the confirmation shown before a restart clears later results.
+pub const CLEAR_RESULTS_DIALOG_TITLE: &str = "Clear later results?";
+
+/// RUN-09: which restart option the Stopped / ended run control has selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestartChoice {
+    /// Continue from the newest written time (the default; a Stop already set it up).
+    #[default]
+    Latest,
+    /// Start from the time chosen in the time list.
+    Selected,
+    /// Start again from the first (initial-conditions) time.
+    Start,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenState {
@@ -161,6 +177,19 @@ pub struct RunMonitoring {
     residual_series: std::cell::RefCell<crate::screens::plot_series::ResidualSeries>,
     /// REL-11: the current run's solver process is in the Run History.
     recorded_process: bool,
+    /// RUN-09: the restart option, the time picked for `Selected`, and whether results written
+    /// after the restart time are cleared.
+    pub restart_choice: RestartChoice,
+    pub restart_time: String,
+    pub clear_later_results: bool,
+    /// RUN-09: the case's written times, read when a run ends (offered for `Selected`).
+    pub restart_times: Vec<String>,
+    /// RUN-09: the restart the next `begin_run` applies (set by the Resume / Run click).
+    pending_restart: Option<(RestartPoint, bool)>,
+    /// RUN-09 + UX Baseline "Destructive actions": the "Clear later results?" confirmation.
+    pub restart_confirm: bool,
+    restart_confirm_needs_initial_focus: bool,
+    restart_focus: crate::widgets::modal::ModalFocus,
 }
 
 impl Default for RunMonitoring {
@@ -202,6 +231,14 @@ impl Default for RunMonitoring {
             hidden_residuals: Default::default(),
             residual_series: Default::default(),
             recorded_process: false,
+            restart_choice: RestartChoice::Latest,
+            restart_time: String::new(),
+            clear_later_results: false,
+            restart_times: Vec::new(),
+            pending_restart: None,
+            restart_confirm: false,
+            restart_confirm_needs_initial_focus: true,
+            restart_focus: crate::widgets::modal::ModalFocus::default(),
         }
     }
 }
@@ -332,6 +369,9 @@ impl RunMonitoring {
             self.history = loaded;
         }
         self.run_message = None;
+        // RUN-09 / REL-15: the run this one restarts (if the Resume / Run control started it).
+        let restart = self.pending_restart.take();
+        let previous = self.session.take();
         let Some(num_cores) = self.cores.value else {
             self.session = None;
             self.error = Some(ErrorBanner::new(
@@ -362,24 +402,71 @@ impl RunMonitoring {
             }
         }
         self.decomposition_case = Some(case_dir.to_path_buf());
+        // RUN-09: the chosen restart goes into the case's controlDict (and later results are
+        // cleared, if asked) before the solver starts.
+        let mut restart_line = None;
+        let mut restart_start = None;
+        let mut continues = None;
+        if let Some((point, clear)) = &restart {
+            match apply_restart(case_dir, point, *clear) {
+                Ok(plan) => {
+                    let line = restart_log_line(&plan);
+                    tracing::info!("{line}");
+                    restart_line = Some(line);
+                    restart_start = plan.start_time.parse::<f64>().ok();
+                    // REL-15: a stopped run resumed from its latest time continues the same
+                    // record, plots and log.
+                    continues = previous.filter(|p| {
+                        *point == RestartPoint::Latest
+                            && p.status == RunStatus::Stopped
+                            && p.case_dir() == case_dir
+                    });
+                }
+                Err(e) => {
+                    self.session = None;
+                    self.error = Some(ErrorBanner::new(
+                        format!("Could not restart the solver: {e}"),
+                        "Click Retry once that is fixed.",
+                        "Retry",
+                    ));
+                    self.state = ScreenState::Error;
+                    return;
+                }
+            }
+        }
         // REL-11: the solver is detached, so it carries on if the app stops.
         match RunSession::start_with(installation, case_dir, make_backend(), num_cores, true) {
             Ok(mut session) => {
                 session.convergence_criterion = self.convergence_criterion;
-                let id = next_run_id();
-                self.current_run_id = Some(id.clone());
-                self.history.push(RunRecord {
-                    id,
-                    started_at,
-                    status: RunStatusRecord::Running,
-                    source: RunSource::Interactive,
-                    log_path: None,
-                    locked: false,
-                    case_dir: Some(case_dir.to_path_buf()),
-                    final_iteration: None,
-                    solver_process: None,
-                    summary: Default::default(),
-                });
+                if let Some(line) = &restart_line {
+                    session.prepend_log_line(line);
+                }
+                let continued_id = continues
+                    .as_ref()
+                    .and(self.current_run_id.clone())
+                    .filter(|id| self.history.records.iter().any(|r| &r.id == id));
+                if let Some(id) = continued_id {
+                    if let Some(previous) = &continues {
+                        session.continue_from(previous, restart_start);
+                    }
+                    self.history
+                        .update_status(&id, RunStatusRecord::Running, None);
+                } else {
+                    let id = next_run_id();
+                    self.current_run_id = Some(id.clone());
+                    self.history.push(RunRecord {
+                        id,
+                        started_at,
+                        status: RunStatusRecord::Running,
+                        source: RunSource::Interactive,
+                        log_path: None,
+                        locked: false,
+                        case_dir: Some(case_dir.to_path_buf()),
+                        final_iteration: None,
+                        solver_process: None,
+                        summary: Default::default(),
+                    });
+                }
                 self.save_history();
                 self.recorded_process = false;
                 self.session = Some(session);
@@ -596,6 +683,80 @@ impl RunMonitoring {
         }
         self.history.set_summary(&id, summary);
         self.save_history();
+        self.refresh_restart_times();
+    }
+
+    /// RUN-09: re-reads the case's written times for the restart list; a picked time that is
+    /// no longer on disk falls back to the newest.
+    pub fn refresh_restart_times(&mut self) {
+        self.restart_times = written_times(&self.case_dir);
+        if !self.restart_times.contains(&self.restart_time) {
+            self.restart_time = self.restart_times.last().cloned().unwrap_or_default();
+        }
+    }
+
+    /// RUN-09: the restart the current choice asks for.
+    pub fn chosen_restart(&self) -> RestartPoint {
+        match self.restart_choice {
+            RestartChoice::Latest => RestartPoint::Latest,
+            RestartChoice::Selected => RestartPoint::Time(self.restart_time.clone()),
+            RestartChoice::Start => RestartPoint::Start,
+        }
+    }
+
+    /// RUN-09: the Resume / Run click. Clearing later results is irreversible, so it asks
+    /// first (`render_restart_confirm`); otherwise the restart is queued for `begin_run` and
+    /// `true` says to start now.
+    pub fn request_restart(&mut self) -> bool {
+        if self.clear_later_results {
+            self.restart_confirm = true;
+            self.restart_confirm_needs_initial_focus = true;
+            false
+        } else {
+            self.pending_restart = Some((self.chosen_restart(), false));
+            true
+        }
+    }
+
+    /// RUN-09: the restart options under Resume / Run — latest time, a chosen time, or the
+    /// start — and "Clear results after the restart time".
+    fn render_restart_options(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Restart from:");
+            ui.radio_value(
+                &mut self.restart_choice,
+                RestartChoice::Latest,
+                "Latest time",
+            );
+            ui.radio_value(
+                &mut self.restart_choice,
+                RestartChoice::Selected,
+                "Selected time",
+            );
+            if self.restart_choice == RestartChoice::Selected {
+                egui::ComboBox::from_label("Restart time")
+                    .selected_text(if self.restart_time.is_empty() {
+                        "no written times"
+                    } else {
+                        self.restart_time.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for time in self.restart_times.clone() {
+                            crate::widgets::selectable::selectable_value(
+                                ui,
+                                &mut self.restart_time,
+                                time.clone(),
+                                time,
+                            );
+                        }
+                    });
+            }
+            ui.radio_value(&mut self.restart_choice, RestartChoice::Start, "Start");
+        });
+        ui.checkbox(
+            &mut self.clear_later_results,
+            "Clear results written after the restart time",
+        );
     }
 
     /// MON-03: every field the solver has reported a residual for, sorted.
@@ -1079,14 +1240,18 @@ impl RunMonitoring {
                 }
             }
             Some(RunStatus::Stopped) => {
+                self.render_restart_options(ui);
                 if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RESUME_BUTTON))
                     .clicked()
+                    && self.request_restart()
                 {
                     action.run_clicked = true;
                 }
             }
             _ => {
+                self.render_restart_options(ui);
                 if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RUN_BUTTON)).clicked()
+                    && self.request_restart()
                 {
                     action.run_clicked = true;
                 }
@@ -1443,14 +1608,64 @@ impl RunMonitoring {
 
     /// Keyboard & focus: the Delete confirmation is modal.
     pub fn modal_open(&self) -> bool {
-        self.delete_confirm.is_some()
+        self.delete_confirm.is_some() || self.restart_confirm
     }
 
     /// Call before the frame runs (`eframe::App::raw_input_hook`).
     pub fn filter_modal_input(&mut self, raw_input: &mut egui::RawInput) {
-        if self.modal_open() {
+        if self.delete_confirm.is_some() {
             self.delete_focus.filter_input(raw_input);
+        } else if self.restart_confirm {
+            self.restart_focus.filter_input(raw_input);
         }
+    }
+
+    /// RUN-09 + UX Baseline "Destructive actions": the modal "Clear later results?"
+    /// confirmation. "Cancel" (the safe option) takes initial focus and Escape triggers it;
+    /// only "Clear and restart" removes the results. Returns `true` when the run should start.
+    pub fn render_restart_confirm(&mut self, ctx: &egui::Context) -> bool {
+        if !self.restart_confirm {
+            return false;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.restart_confirm = false;
+            return false;
+        }
+        let point = self.chosen_restart();
+        let from = match &point {
+            RestartPoint::Latest => "the latest time".to_string(),
+            RestartPoint::Time(t) => format!("time {t}"),
+            RestartPoint::Start => "the start".to_string(),
+        };
+        crate::widgets::modal::backdrop(ctx, "restart_clear_backdrop");
+        let mut cancel = None;
+        let mut clear = None;
+        crate::widgets::modal::dialog_window(CLEAR_RESULTS_DIALOG_TITLE).show(ctx, |ui| {
+            ui.label(format!(
+                "Restart from {from} and delete every result folder written after it? This \
+                 cannot be undone."
+            ));
+            ui.horizontal(|ui| {
+                cancel = Some(ui.button("Cancel"));
+                clear = Some(ui.button("Clear and restart"));
+            });
+        });
+        let (Some(cancel), Some(clear)) = (cancel, clear) else {
+            return false;
+        };
+        if self.restart_confirm_needs_initial_focus {
+            cancel.request_focus();
+            self.restart_confirm_needs_initial_focus = false;
+        }
+        self.restart_focus.cycle(ctx, &[cancel.id, clear.id]);
+        if cancel.clicked() {
+            self.restart_confirm = false;
+        } else if clear.clicked() {
+            self.restart_confirm = false;
+            self.pending_restart = Some((point, true));
+            return true;
+        }
+        false
     }
 
     /// TOR-08-HqCeiax + UX Baseline "Destructive actions": the modal "Delete run?"
@@ -2059,6 +2274,188 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(dir.join("500/U").exists());
         assert_eq!(screen.status_text(), "Status: Stopped (resumable)");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- RUN-09 / REL-15 --------------------------------------------------------------------
+
+    fn residual_lines(time: u32, p: f64) -> String {
+        format!(
+            "Time = {time}\nsmoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = {p}, No Iterations 3\n\
+             GAMG:  Solving for p, Initial residual = 0.5, Final residual = {p}, No Iterations 5"
+        )
+    }
+
+    /// REL-15 + RUN-09: a stopped run resumed from the latest time continues the same Run
+    /// History record, its residual plot carries on with no gap in the iteration numbers, and
+    /// the one log continues with the restart line naming the time it starts from.
+    #[test]
+    fn test_rel_15_resume_continues_the_same_record_plot_and_log() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("rel15");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::create_dir_all(dir.join("0")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let history_path = dir.join("test.runs.json");
+        let first = StubBackend::new()
+            .with_output_per_poll(vec![
+                lines(&residual_lines(1, 0.1)),
+                lines(&residual_lines(2, 0.05)),
+                lines(&residual_lines(3, 0.02)),
+            ])
+            .with_keeps_running();
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(first),
+        );
+        for _ in 0..4 {
+            screen.poll();
+        }
+        assert!(!screen.samples().is_empty());
+        screen.stop();
+        for _ in 0..4 {
+            screen.poll();
+        }
+        assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
+        // The stop wrote time 2; Latest restarts from it.
+        std::fs::create_dir_all(dir.join("2")).unwrap();
+        let before: Vec<u32> = screen.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(before, [1, 2]);
+
+        assert!(screen.request_restart(), "no clear: starts at once");
+        let second = StubBackend::new()
+            .with_output_per_poll(vec![
+                lines(&residual_lines(3, 0.01)),
+                lines(&residual_lines(4, 0.005)),
+            ])
+            .with_keeps_running();
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:30:00Z".to_string(),
+            &test_install(),
+            || Box::new(second),
+        );
+        for _ in 0..3 {
+            screen.poll();
+        }
+        assert_eq!(screen.history.records.len(), 1, "the same record continues");
+        assert_eq!(screen.history.records[0].started_at, "2026-12-11T09:00:00Z");
+        let after: Vec<u32> = screen.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(after, [1, 2, 3], "continues with no gap");
+        let log = screen.session.as_ref().unwrap().log_text();
+        assert!(
+            log.contains(
+                "StokesFOAM: restarting from the latest time: time 2 (earlier results kept)"
+            ),
+            "{log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-09: restarting from a chosen time or the start writes that time into controlDict
+    /// and starts a new record; clearing later results asks first, Escape keeps them, and
+    /// "Clear and restart" removes only the later folders.
+    #[test]
+    fn test_run_09_restart_options_and_clear_confirmation() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("run09");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        for t in ["0", "100", "200"] {
+            std::fs::create_dir_all(dir.join(t)).unwrap();
+        }
+        std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
+        let history_path = dir.join("test.runs.json");
+        let done = || StubBackend::new().with_exit_code(0);
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(done()),
+        );
+        screen.poll();
+        assert_eq!(screen.restart_times, ["0", "100", "200"]);
+
+        // A chosen time.
+        screen.restart_choice = RestartChoice::Selected;
+        screen.restart_time = "100".into();
+        assert!(screen.request_restart());
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:10:00Z".to_string(),
+            &test_install(),
+            || Box::new(done()),
+        );
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("startTime       100;"), "{control}");
+        assert_eq!(screen.history.records.len(), 2, "a new record");
+        let log = screen.session.as_ref().unwrap().log_text();
+        assert!(
+            log.starts_with("StokesFOAM: restarting from the selected time: time 100"),
+            "{log}"
+        );
+        screen.poll();
+
+        // The start, clearing later results: asks first; Escape keeps everything.
+        screen.restart_choice = RestartChoice::Start;
+        screen.clear_later_results = true;
+        assert!(!screen.request_restart(), "waits for the confirmation");
+        assert!(screen.restart_confirm && screen.modal_open());
+        let ctx = egui::Context::default();
+        let escape = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let mut start = false;
+        let _ = ctx.run(escape, |ctx| start = screen.render_restart_confirm(ctx));
+        assert!(!start && !screen.restart_confirm);
+        assert!(dir.join("200").exists(), "Escape is the safe option");
+
+        // Confirmed: only the later folders go, and the run starts from 0.
+        screen.request_restart();
+        let mut cancel_focused = false;
+        let _ = ctx.run(Default::default(), |ctx| {
+            screen.render_restart_confirm(ctx);
+        });
+        let _ = ctx.run(Default::default(), |ctx| {
+            screen.render_restart_confirm(ctx);
+            cancel_focused = ctx.memory(|m| m.focused()).is_some();
+        });
+        assert!(cancel_focused, "the safe option takes focus");
+        screen.pending_restart = Some((screen.chosen_restart(), true));
+        screen.restart_confirm = false;
+        screen.begin_run(
+            &dir,
+            history_path,
+            "2026-12-11T09:20:00Z".to_string(),
+            &test_install(),
+            || Box::new(done()),
+        );
+        assert_eq!(written_times(&dir), ["0"]);
+        let log = screen.session.as_ref().unwrap().log_text();
+        assert!(
+            log.starts_with(
+                "StokesFOAM: restarting from the start: time 0 (2 later result folder(s) cleared)"
+            ),
+            "{log}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

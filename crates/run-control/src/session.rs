@@ -213,6 +213,10 @@ pub struct RunSession {
     samples: Vec<ResidualSample>,
     force_coeff_samples: Vec<ForceCoeffSample>,
     force_coeffs_tail: ForceCoeffsTail,
+    /// REL-15: a resumed run's last carried-over force-coefficient iteration; newer samples only.
+    force_coeff_floor: Option<u32>,
+    /// REL-15: a resumed run's last carried-over residual iteration; newer samples only.
+    residual_floor: Option<u32>,
     log_text: String,
     pub status: RunStatus,
     /// TOR-04-g5MAzhl: why the run failed, once it has.
@@ -426,7 +430,7 @@ fn latest_time_dir(dir: &Path) -> Option<(f64, String)> {
 
 /// Every time directory (a folder whose name is a finite number) directly under `dir`, with its
 /// name as written.
-fn time_dirs(dir: &Path) -> Vec<(f64, String)> {
+pub(crate) fn time_dirs(dir: &Path) -> Vec<(f64, String)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1008,6 +1012,8 @@ impl RunSession {
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
             force_coeffs_tail: ForceCoeffsTail::default(),
+            force_coeff_floor: None,
+            residual_floor: None,
             log_text: String::new(),
             status: RunStatus::Running,
             failure: None,
@@ -1056,12 +1062,25 @@ impl RunSession {
     fn poll_force_coeffs(&mut self) -> bool {
         match self.force_coeffs_tail.poll(&self.case_dir) {
             TailUpdate::Appended(samples) => {
-                let arrived = !samples.is_empty();
-                self.force_coeff_samples.extend(samples);
-                arrived
+                let floor = self.force_coeff_floor;
+                let before = self.force_coeff_samples.len();
+                self.force_coeff_samples.extend(
+                    samples
+                        .into_iter()
+                        .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+                );
+                self.force_coeff_samples.len() > before
             }
             TailUpdate::Reset(samples) => {
-                self.force_coeff_samples = samples;
+                // REL-15: a reset keeps the samples carried over from the stopped run.
+                let floor = self.force_coeff_floor;
+                self.force_coeff_samples
+                    .retain(|s| floor.is_some_and(|f| s.iteration <= f));
+                self.force_coeff_samples.extend(
+                    samples
+                        .into_iter()
+                        .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+                );
                 true
             }
         }
@@ -1123,7 +1142,7 @@ impl RunSession {
         }
         let finished = self.accumulator.feed(&lines);
         self.check_residual_format();
-        self.samples.extend(finished);
+        self.add_samples(finished);
         self.poll_force_coeffs();
         let exited = match self.backend.try_wait() {
             Some(Ok(0)) => true,
@@ -1152,7 +1171,7 @@ impl RunSession {
         };
         if exited {
             if let Some(last) = self.accumulator.finish() {
-                self.samples.push(last);
+                self.add_samples([last]);
             }
         }
         self.after_final_write()
@@ -1441,7 +1460,7 @@ impl RunSession {
         let finished = self.accumulator.feed(&lines);
         self.check_residual_format();
         progressed |= !finished.is_empty();
-        self.samples.extend(finished);
+        self.add_samples(finished);
         progressed |= self.poll_force_coeffs();
 
         if self.check_monitored_convergence() {
@@ -1455,7 +1474,7 @@ impl RunSession {
         match self.backend.try_wait() {
             Some(Ok(code)) => {
                 if let Some(last) = self.accumulator.finish() {
-                    self.samples.push(last);
+                    self.add_samples([last]);
                 }
                 if code == wsl2_bridge::REATTACH_EXIT_UNKNOWN && self.reattached {
                     return self.fail(RunFailure::EndedUnobserved {
@@ -1826,6 +1845,70 @@ impl RunSession {
 
     pub fn log_text(&self) -> &str {
         &self.log_text
+    }
+
+    /// Records finished residual samples; after a resume (REL-15) only those past the
+    /// carried-over ones.
+    fn add_samples(&mut self, samples: impl IntoIterator<Item = ResidualSample>) {
+        let floor = self.residual_floor;
+        self.samples.extend(
+            samples
+                .into_iter()
+                .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+        );
+    }
+
+    /// RUN-09: puts `line` first in the run's log (the restart option and its start time).
+    pub fn prepend_log_line(&mut self, line: &str) {
+        self.log_text.insert_str(0, &format!("{line}\n"));
+    }
+
+    /// REL-15: a resumed run continues `previous` (the same case's stopped run): its residual
+    /// and force-coefficient samples and its log come first, so the plots, the convergence
+    /// check and the saved log carry on from where it stopped instead of starting empty.
+    /// `start_time` is the time the resumed solver starts from: anything the stopped run
+    /// computed after its last write is dropped (the solver computes it again), and the new
+    /// run's samples are added only after it, so no iteration appears twice.
+    pub fn continue_from(&mut self, previous: &RunSession, start_time: Option<f64>) {
+        let keep = |iteration: u32| start_time.is_none_or(|t| f64::from(iteration) <= t);
+        let mut samples: Vec<ResidualSample> = previous
+            .samples
+            .iter()
+            .filter(|s| keep(s.iteration))
+            .cloned()
+            .collect();
+        let floor = samples.last().map(|s| s.iteration);
+        samples.extend(
+            self.samples
+                .drain(..)
+                .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+        );
+        self.samples = samples;
+        self.residual_floor = floor;
+        // The resumed solver writes its coefficients in a new start-time folder.
+        let mut coeffs: Vec<ForceCoeffSample> = previous
+            .force_coeff_samples
+            .iter()
+            .filter(|s| keep(s.iteration))
+            .cloned()
+            .collect();
+        let floor = coeffs.last().map(|s| s.iteration);
+        coeffs.extend(
+            self.force_coeff_samples
+                .drain(..)
+                .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+        );
+        self.force_coeff_samples = coeffs;
+        self.force_coeff_floor = floor;
+        if let Some(t) = start_time.or(floor.map(f64::from)) {
+            self.force_coeffs_tail.min_start = Some(t);
+        }
+        let mut log = previous.log_text.clone();
+        if !log.is_empty() && !log.ends_with('\n') {
+            log.push('\n');
+        }
+        log.push_str(&self.log_text);
+        self.log_text = log;
     }
 }
 
@@ -2601,6 +2684,62 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(
             result.is_err(),
             "a path with a shell metacharacter must be rejected"
+        );
+    }
+
+    /// REL-15: a resumed run starts with the stopped run's residual samples, coefficients and
+    /// log, so the plots and log continue with no gap and nothing is counted twice.
+    #[test]
+    fn test_rel_15_continue_from_carries_samples_and_log() {
+        let dir = unique_dir("rel15-continue");
+        let sample = |iteration: u32| ResidualSample {
+            iteration,
+            fields: [("p".to_string(), 1.0 / f64::from(iteration))].into(),
+        };
+        let coeff = |iteration: u32| ForceCoeffSample {
+            iteration,
+            cl: 0.1,
+            cd: 0.2,
+            cm: 0.0,
+        };
+        let mut previous = RunSession::assemble(
+            Box::new(StubBackend::new()),
+            &v2406(),
+            &dir,
+            "/c".into(),
+            1,
+            Stage::Solving,
+        );
+        previous.samples = (1..=3).map(sample).collect();
+        previous.force_coeff_samples = (1..=3).map(coeff).collect();
+        previous.log_text = "Time = 1\nTime = 2\nTime = 3\n".into();
+        let mut resumed = RunSession::assemble(
+            Box::new(StubBackend::new()),
+            &v2406(),
+            &dir,
+            "/c".into(),
+            1,
+            Stage::Solving,
+        );
+        resumed.samples = vec![sample(4)];
+        // A coefficient row the resumed solver repeats (time 3) is not added twice.
+        resumed.force_coeff_samples = vec![coeff(3), coeff(4)];
+        resumed.log_text = "Time = 4\n".into();
+        // The restart line opens the resumed part of the one continuing log.
+        resumed.prepend_log_line("StokesFOAM: restarting from the latest time: time 3");
+        resumed.continue_from(&previous, None);
+        let iterations: Vec<u32> = resumed.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(iterations, [1, 2, 3, 4], "no gap in the iteration numbers");
+        let coeffs: Vec<u32> = resumed
+            .force_coeff_samples()
+            .iter()
+            .map(|s| s.iteration)
+            .collect();
+        assert_eq!(coeffs, [1, 2, 3, 4]);
+        assert_eq!(
+            resumed.log_text(),
+            "Time = 1\nTime = 2\nTime = 3\nStokesFOAM: restarting from the latest time: time 3\n\
+             Time = 4\n"
         );
     }
 

@@ -2717,6 +2717,12 @@ impl StokesFoamApp {
                 app.mesh.render_override_dialog(ctx, &dir, &name);
             }
             app.run_monitoring.render_delete_confirm(ctx);
+            // RUN-09: "Clear and restart" starts the run once the user has confirmed.
+            if app.run_monitoring.render_restart_confirm(ctx)
+                && !app.run_monitoring.process_unconfirmed()
+            {
+                app.start_solver_run();
+            }
             if active_tab == 5 {
                 app.history_trust
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);

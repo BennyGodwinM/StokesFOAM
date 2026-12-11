@@ -6,5 +6,6 @@ pub mod live_panel;
 pub mod live_parameters;
 pub mod queue;
 pub mod residual;
+pub mod restart;
 pub mod session;
 pub mod sweep;

@@ -2748,11 +2748,17 @@ fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
         run_control::history::RunStatusRecord::Stopped
     );
 
-    // Resume starts the solver again on the same case.
+    // Resume starts the solver again on the same case; REL-15: it continues the same Run
+    // History record instead of starting a new one.
     press_and_release(&ctx, &mut app, &output, RESUME_BUTTON);
     assert_eq!(taken.load(Ordering::SeqCst), 2);
     assert!(app.run_monitoring.is_running());
-    assert_eq!(saved_runs(&dir, name).records.len(), 2);
+    let runs = saved_runs(&dir, name);
+    assert_eq!(runs.records.len(), 1);
+    assert_eq!(
+        runs.records[0].status,
+        run_control::history::RunStatusRecord::Running
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
