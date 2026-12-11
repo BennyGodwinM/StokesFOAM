@@ -18,7 +18,8 @@ fn test_palette_redo_shows_ctrl_y_like_the_edit_menu() {
 }
 
 /// S-05 hands the case's fields and its volume mesh to the viewer: the viewer's field list,
-/// colour map and range are the ones the legend under the view reports.
+/// colour map and range are the ones the legend under the view reports; the image export
+/// popover offers 1x/2x/4x and a transparent background.
 #[test]
 fn test_s05_fields_and_volume_mesh_reach_the_viewer() {
     let (dir, case_dir, mut app, ctx) = s05_app("s05-viewer-fields");
@@ -77,5 +78,37 @@ fn test_s05_fields_and_volume_mesh_reach_the_viewer() {
         text_list(&output)
     );
 
+    // Image export options.
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, "Image\u{2026}");
+    for text in [
+        "1\u{00D7}",
+        "2\u{00D7}",
+        "4\u{00D7}",
+        "Transparent background",
+    ] {
+        assert!(
+            painted(&output, text),
+            "{text:?} in {:?}",
+            text_list(&output)
+        );
+    }
+    assert_eq!(app.post_viewport.viewer.export_options(), (2, false));
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, "4\u{00D7}");
+    let output = click_text_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &output,
+        "Transparent background",
+    );
+    assert_eq!(app.post_viewport.viewer.export_options(), (4, true));
+    // No GPU in the test context: Save PNG… says so instead of opening the save dialog.
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, "Save PNG\u{2026}");
+    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    assert!(
+        painted(&output, "Image export needs the GPU renderer."),
+        "{:?}",
+        text_list(&output)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

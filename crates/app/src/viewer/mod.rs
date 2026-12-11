@@ -1258,13 +1258,14 @@ impl Viewer {
                     self.slice.on = !self.slice.on;
                     self.slice_key = None;
                 }
-                if ui
-                    .button("Image\u{2026}")
-                    .on_hover_text("Export a PNG of this view")
-                    .clicked()
-                {
-                    self.export_dialog(ui.ctx(), render_state);
-                }
+                ui.menu_button("Image\u{2026}", |ui| {
+                    if self.image_menu(ui) {
+                        ui.close_menu();
+                        self.export_dialog(ui.ctx(), render_state);
+                    }
+                })
+                .response
+                .on_hover_text("Export a PNG of this view: choose the size and background");
                 if let Some(msg) = &self.status {
                     ui.label(egui::RichText::new(msg).small());
                 }
@@ -1580,6 +1581,39 @@ impl Viewer {
         }
         ui.separator();
         ui.label(egui::RichText::new(SHORTCUTS).small().monospace());
+    }
+
+    /// The image export options: the scale (1, 2 or 4) and whether the background is
+    /// transparent.
+    pub fn export_options(&self) -> (u32, bool) {
+        (self.export_scale, self.export_transparent)
+    }
+
+    /// The image export popover: the scale (1x, 2x or 4x the view's size on screen, with the
+    /// resulting pixel size) and a transparent background. True when "Save PNG…" was clicked.
+    fn image_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.label(egui::RichText::new("EXPORT IMAGE").small().monospace());
+        ui.horizontal(|ui| {
+            ui.label("Scale");
+            for scale in EXPORT_SCALES {
+                ui.radio_value(&mut self.export_scale, scale, format!("{scale}\u{00D7}"));
+            }
+        });
+        if let Some(rect) = self.last_rect {
+            let ppp = ui.ctx().pixels_per_point() * self.export_scale as f32;
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} \u{00D7} {} px",
+                    (rect.width() * ppp).round(),
+                    (rect.height() * ppp).round()
+                ))
+                .small()
+                .monospace(),
+            );
+        }
+        ui.checkbox(&mut self.export_transparent, "Transparent background");
+        ui.separator();
+        ui.button("Save PNG\u{2026}").clicked()
     }
 
     fn export_dialog(
@@ -2888,6 +2922,9 @@ impl Viewer {
         }
     }
 }
+
+/// The image export scales offered (times the view's size on screen).
+pub const EXPORT_SCALES: [u32; 3] = [1, 2, 4];
 
 pub const SHORTCUTS: &str = "Drag: rotate   Shift/middle drag: pan\n\
 Ctrl drag: zoom   Wheel: zoom to cursor\n\
