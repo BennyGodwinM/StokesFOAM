@@ -468,6 +468,19 @@ fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation:
     std::sync::Arc::new(stub_backend::FixtureProbe::reference())
 }
 
+/// Whether the debug-only controls (debug builds only) are drawn: not while the screenshot mode
+/// (`--capture-screens`) is taking the User Guide's pictures, which show what a release build shows.
+fn debug_controls_shown() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        !capture::is_active()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
 /// The `eframe` app name.
 const APP_ID: &str = "stokesfoam";
 
@@ -3113,7 +3126,7 @@ impl StokesFoamApp {
             }
         }
 
-        if cfg!(debug_assertions) && ui.button("Simulate WSL2 error (debug)").clicked() {
+        if debug_controls_shown() && ui.button("Simulate WSL2 error (debug)").clicked() {
             self.simulate_wsl2_error_debug(ui);
         }
 
@@ -4169,6 +4182,12 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
 
 #[cfg(test)]
 mod tests;
+
+/// The developer-only screenshot mode behind `--capture-screens` (debug builds only).
+#[cfg(debug_assertions)]
+mod capture;
+#[cfg(debug_assertions)]
+pub use capture::capture_screens;
 
 /// The schema guard (`project_state::schema_guard_tests`) reads the populated app state from here.
 #[cfg(test)]

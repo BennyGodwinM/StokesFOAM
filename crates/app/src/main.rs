@@ -33,6 +33,16 @@ fn main() {
             std::process::exit(cli::run_script(&file, &options));
         }
         None => {
+            #[cfg(debug_assertions)]
+            if let Some(dir) = &cli.capture_screens {
+                logging::init();
+                std::process::exit(gui::capture_screens(
+                    dir,
+                    &cli.capture_theme,
+                    cli.capture_scale,
+                    &cli.capture_only,
+                ));
+            }
             logging::init();
             if let Some(dir) = &cli.app_data {
                 if let Err(message) = cli::prepare_app_data(dir) {

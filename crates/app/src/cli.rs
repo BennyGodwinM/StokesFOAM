@@ -31,6 +31,36 @@ pub struct Cli {
         help_heading = "Advanced/testing"
     )]
     pub app_data: Option<std::path::PathBuf>,
+    /// Developer tool for the User Guide screenshots: runs the real window at a fixed size,
+    /// drives it through every screen state with demo data (the stub backend and a generated
+    /// wing STL, in a scratch folder; no network, no saved state) and writes one PNG per state
+    /// into `DIR`. Debug builds only: a release build has no such flag. Run through
+    /// `scripts/capture-screens.sh`.
+    #[cfg(debug_assertions)]
+    #[arg(
+        long,
+        hide = true,
+        value_name = "DIR",
+        conflicts_with_all = ["headless", "app_data"]
+    )]
+    pub capture_screens: Option<std::path::PathBuf>,
+    /// With `--capture-screens`: the colour theme, `dark` (the default) or `light`.
+    #[cfg(debug_assertions)]
+    #[arg(
+        long,
+        hide = true,
+        requires = "capture_screens",
+        default_value = "dark"
+    )]
+    pub capture_theme: String,
+    /// With `--capture-screens`: the display scale, 1 (the default) or 2 (print).
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true, requires = "capture_screens", default_value_t = 1)]
+    pub capture_scale: u32,
+    /// With `--capture-screens`: only the named shots (comma-separated); `list` prints them.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true, requires = "capture_screens", value_delimiter = ',')]
+    pub capture_only: Vec<String>,
 }
 
 #[derive(clap::Subcommand, Debug)]
