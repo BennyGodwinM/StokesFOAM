@@ -48,9 +48,23 @@ pub fn close_loop(mesh: &mut TriangleMesh, loop_: &OpenEdgeLoop) {
     if verts.len() < 3 {
         return;
     }
-    let anchor = verts[0];
-    for i in 1..(verts.len() - 1) {
-        mesh.triangles.push([anchor, verts[i], verts[i + 1]]);
+    // The loop's direction comes from the order boundary edges were found in, not from the
+    // surface. The cap must cross each boundary edge opposite to the triangle that already
+    // owns it, or its normals point inward and it subtracts its area's worth of volume. If a
+    // triangle already runs verts[0] -> verts[1], walk the loop the other way.
+    let (a, b) = (verts[0], verts[1]);
+    let owner_runs_forward = mesh
+        .triangles
+        .iter()
+        .any(|t| (0..3).any(|k| t[k] == a && t[(k + 1) % 3] == b));
+    let ordered: Vec<u32> = if owner_runs_forward {
+        verts.iter().rev().copied().collect()
+    } else {
+        verts.clone()
+    };
+    let anchor = ordered[0];
+    for i in 1..(ordered.len() - 1) {
+        mesh.triangles.push([anchor, ordered[i], ordered[i + 1]]);
     }
 }
 
@@ -135,6 +149,38 @@ mod tests {
             "expected volume change < 0.1%, got {}",
             report.volume_change_percent()
         );
+    }
+
+    /// Whichever triangle of the cube is missing, the cap is wound like the surface around it:
+    /// the repaired volume is the cube's and every edge is crossed once in each direction.
+    #[test]
+    fn test_repair_cap_matches_the_surface_winding_for_every_hole() {
+        for removed in 0..12 {
+            let mut mesh = cube_with_one_hole();
+            mesh.triangles.insert(0, [0, 1, 2]); // the full cube again
+            let original = mesh.triangles.remove(removed);
+            let report = repair(&mut mesh);
+            assert_eq!(report.remaining_open_loops, 0, "hole {original:?}");
+            // The repaired cube is the unit cube again. (`volume_change_percent` compares with
+            // the open mesh's volume, which depends on where the hole sits relative to the
+            // origin, so it is not the measure here.)
+            assert!(
+                (mesh.volume_magnitude() - 1.0).abs() < 1e-9,
+                "hole {original:?}: repaired volume {}",
+                mesh.volume_magnitude()
+            );
+            let mut directed = std::collections::HashSet::new();
+            for t in &mesh.triangles {
+                for k in 0..3 {
+                    assert!(
+                        directed.insert((t[k], t[(k + 1) % 3])),
+                        "hole {original:?}: edge {}->{} used twice in one direction",
+                        t[k],
+                        t[(k + 1) % 3]
+                    );
+                }
+            }
+        }
     }
 
     /// Two holes sharing one vertex (a non-manifold junction) must not be fan-triangulated as
