@@ -165,7 +165,7 @@ Undo is refused in these cases, and a banner says why:
 The same wording applies to redo, with `redo` and `Ctrl+Shift+Z`.
 
 ::: warning
-Undo cannot bring back a previous mesh, a previous solver run or a deleted run record. It also cannot undo the **Repair** of a surface: the confirmation says to re-import the file to get the original back (and see Chapter 20 for the one exception, wrapping).
+Undo cannot bring back a previous mesh, a previous solver run or a deleted run record. The **Repair** confirmation also states that a repair "can't be undone". Treat it as permanent. (Wrapping a surface is different: its message says **Edit > Undo** restores the unwrapped surface and its patches.)
 :::
 
 ## Saving and autosave: what you see

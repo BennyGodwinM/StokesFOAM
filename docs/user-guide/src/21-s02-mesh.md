@@ -99,7 +99,7 @@ Before any program starts, StokesFOAM checks the input. Each refusal is shown as
 | `StokesFOAM is still looking for OpenFOAM installations in WSL2.` | The startup search has not finished. | Wait a moment and click **Mesh** again. |
 | `Cannot mesh: the material point is inside the geometry, so the wrong region would be meshed.` | See Chapter 20. | Move the material point. |
 | `Cannot mesh: the material point is outside the domain.` | See Chapter 20. | Move the material point. |
-| `Cannot mesh: <field problem>` / `Correct it under Domain & Refinement on the Geometry Workspace (S-01); the field is selected there. Then click Mesh.` | A domain or refinement-box value is invalid. | Fix it on the Geometry screen. The banner clears itself. |
+| `Cannot mesh: <field problem>` / `Correct it under Domain & Refinement on the Geometry Workspace (S-01); the field is selected there. Then click Mesh.` | A domain or refinement-box value is invalid. StokesFOAM switches to the Geometry tab and selects the field. | Fix it there. The banner on the Mesh screen clears itself once every Geometry value is valid. |
 | `Cannot mesh: patch '<p>' lies on or outside the domain boundary, so the mesh would ...` | The domain does not enclose the patch. | Enlarge **Upstream** or **Downstream (chords)**. |
 | `Cannot mesh: the project has no folder, so the run could not be recorded in its ...` | No project is open. | Create or open a project. |
 | `Cannot mesh: the project has no length unit...` | No project is open. | Create or open a project. |
