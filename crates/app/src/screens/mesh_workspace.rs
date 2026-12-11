@@ -324,6 +324,7 @@ impl MeshWorkspace {
             return false;
         };
         settings.feature_angle_deg = self.mesh_settings.feature_angle_deg;
+        settings.stages = self.mesh_settings.stages;
         if let Some(patch) = meshing::case_writer::patch_outside_domain(mesh, patches, domain) {
             self.error = Some(ErrorBanner::new(
                 format!(
@@ -1103,6 +1104,7 @@ impl MeshWorkspace {
             .parse(self.mesh_settings.layers, false)
             .map(|mut settings| {
                 settings.feature_angle_deg = self.mesh_settings.feature_angle_deg;
+                settings.stages = self.mesh_settings.stages;
                 settings
             })
             .unwrap_or_else(|_| self.mesh_settings.clone())
@@ -1142,7 +1144,35 @@ impl MeshWorkspace {
         }
     }
 
+    /// MSH-03: one switch per snappyHexMesh stage. The layer fields below apply only while
+    /// layer addition is on.
+    pub fn render_stage_settings(&mut self, ui: &mut egui::Ui) {
+        let stages = &mut self.mesh_settings.stages;
+        ui.label("snappyHexMesh stages");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut stages.castellated, "Castellated mesh");
+            ui.add_enabled(
+                stages.castellated,
+                egui::Checkbox::new(&mut stages.snap, "Snap to surface"),
+            );
+            ui.add_enabled(
+                stages.castellated,
+                egui::Checkbox::new(&mut stages.add_layers, "Add boundary layers"),
+            );
+        });
+        if !stages.castellated {
+            // Snapping and layers act on the castellated mesh; with it off they cannot run.
+            stages.snap = false;
+            stages.add_layers = false;
+            ui.weak("Only the blockMesh background mesh is made.");
+        }
+    }
+
     pub fn render_layer_settings(&mut self, ui: &mut egui::Ui) {
+        self.render_stage_settings(ui);
+        if !self.mesh_settings.stages.add_layers {
+            return;
+        }
         let layers = &mut self.mesh_settings.layers;
         let defaults = meshing::case_writer::LayerSettings::default();
         ui.label("Boundary layers (every wall patch)");

@@ -621,6 +621,11 @@ pub(crate) mod tests {
                         min_thickness: 0.2,
                     },
                     feature_angle_deg: Some(45.0),
+                    stages: meshing::case_writer::SnappyStages {
+                        castellated: true,
+                        snap: true,
+                        add_layers: false,
+                    },
                     ..MeshSettings::default()
                 },
                 material_point: [0.25, 0.5, 0.0],

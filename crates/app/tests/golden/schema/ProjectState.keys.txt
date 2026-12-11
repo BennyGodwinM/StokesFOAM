@@ -149,6 +149,10 @@ mesh.mesh_settings.shells: object
 mesh.mesh_settings.shells.count: integer
 mesh.mesh_settings.shells.growth_ratio: float
 mesh.mesh_settings.shells.inner_distance: float
+mesh.mesh_settings.stages: object
+mesh.mesh_settings.stages.add_layers: bool
+mesh.mesh_settings.stages.castellated: bool
+mesh.mesh_settings.stages.snap: bool
 mesh.mesh_settings.surface_levels: array
 mesh.mesh_settings.surface_levels[]: object
 mesh.mesh_settings.surface_levels[].derived: bool

@@ -178,6 +178,11 @@ fn sections(state: &ProjectState) -> Vec<(String, Section)> {
             ));
         }
     }
+    // MSH-03: each snappyHexMesh stage switch is its own named change.
+    let on_off = |on: bool| if on { "on" } else { "off" }.to_string();
+    out.push(scalar("Castellated mesh", on_off(s.stages.castellated)));
+    out.push(scalar("Snap to surface", on_off(s.stages.snap)));
+    out.push(scalar("Add boundary layers", on_off(s.stages.add_layers)));
     let l = &s.layers;
     out.push(scalar("Layers", l.n_surface_layers.to_string()));
     out.push(scalar("Layer expansion ratio", number(l.expansion_ratio)));
@@ -777,6 +782,21 @@ mod tests {
 
     /// Review: no value any field of a fully populated state can record holds a path, a user
     /// name, or JSON.
+    /// MSH-03: switching a snappyHexMesh stage off is one named change in the history.
+    #[test]
+    fn test_msh_03_stage_switch_is_a_named_change() {
+        let mut after = ProjectState::default();
+        after.mesh.mesh_settings.stages.add_layers = false;
+        let entries = changes(&ProjectState::default(), &after, "t");
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].description.contains("Add boundary layers"),
+            "{entries:?}"
+        );
+        assert_eq!(entries[0].old_value.as_deref(), Some("on"));
+        assert_eq!(entries[0].new_value.as_deref(), Some("off"));
+    }
+
     #[test]
     fn test_issue_49_no_recorded_value_holds_a_path_or_json() {
         use meshing::refinement_zone::{RefinementZone, ZoneShape};
