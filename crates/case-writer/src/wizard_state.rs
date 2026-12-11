@@ -81,9 +81,147 @@ pub struct PatchAssignment {
     pub patch_name: String,
     pub mesh_patch_type: Option<String>,
     pub role: Option<PatchRole>,
+    /// PHY-14: the velocity (`U`) condition the user chose for this patch; `None` uses the
+    /// role's default (`BoundaryField::Velocity.role_default`).
+    #[serde(default)]
+    pub velocity_condition: Option<FieldCondition>,
+    /// PHY-14: the pressure (`p`) condition the user chose; `None` uses the role's default.
+    #[serde(default)]
+    pub pressure_condition: Option<FieldCondition>,
+}
+
+/// PHY-14: the boundary condition types the wizard offers. Which of them a field may use is
+/// `BoundaryField::valid_conditions` — a velocity type is never offered for pressure, nor the
+/// reverse. Every type is a standard incompressible condition in both OpenFOAM v2406 and
+/// OpenFOAM 11, and needs no input beyond the wizard's own (inflow velocity, 0 gauge pressure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FieldCondition {
+    /// `fixedValue`: the inflow velocity for `U`, 0 gauge for `p`.
+    FixedValue,
+    ZeroGradient,
+    NoSlip,
+    Slip,
+    PressureInletOutletVelocity,
+    FreestreamVelocity,
+    FreestreamPressure,
+    /// `totalPressure` with `p0` 0 gauge.
+    TotalPressure,
+}
+
+impl FieldCondition {
+    pub const ALL: [FieldCondition; 8] = [
+        FieldCondition::FixedValue,
+        FieldCondition::ZeroGradient,
+        FieldCondition::NoSlip,
+        FieldCondition::Slip,
+        FieldCondition::PressureInletOutletVelocity,
+        FieldCondition::FreestreamVelocity,
+        FieldCondition::FreestreamPressure,
+        FieldCondition::TotalPressure,
+    ];
+
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.keyword() == keyword)
+    }
+
+    /// The OpenFOAM `type` keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            FieldCondition::FixedValue => "fixedValue",
+            FieldCondition::ZeroGradient => "zeroGradient",
+            FieldCondition::NoSlip => "noSlip",
+            FieldCondition::Slip => "slip",
+            FieldCondition::PressureInletOutletVelocity => "pressureInletOutletVelocity",
+            FieldCondition::FreestreamVelocity => "freestreamVelocity",
+            FieldCondition::FreestreamPressure => "freestreamPressure",
+            FieldCondition::TotalPressure => "totalPressure",
+        }
+    }
+}
+
+/// PHY-14: the fields whose condition type the user picks per patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundaryField {
+    Velocity,
+    Pressure,
+}
+
+impl BoundaryField {
+    pub const ALL: [BoundaryField; 2] = [BoundaryField::Velocity, BoundaryField::Pressure];
+
+    /// The field's file name in `0/`.
+    pub fn file(self) -> &'static str {
+        match self {
+            BoundaryField::Velocity => "U",
+            BoundaryField::Pressure => "p",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BoundaryField::Velocity => "Velocity (U)",
+            BoundaryField::Pressure => "Pressure (p)",
+        }
+    }
+
+    /// The types this field may use with `family`'s physics (incompressible, kinematic `p`).
+    pub fn valid_conditions(self, family: SolverFamily) -> &'static [FieldCondition] {
+        match (family, self) {
+            (SolverFamily::SteadyIncompressibleRans, BoundaryField::Velocity) => &[
+                FieldCondition::FixedValue,
+                FieldCondition::ZeroGradient,
+                FieldCondition::NoSlip,
+                FieldCondition::Slip,
+                FieldCondition::PressureInletOutletVelocity,
+                FieldCondition::FreestreamVelocity,
+            ],
+            (SolverFamily::SteadyIncompressibleRans, BoundaryField::Pressure) => &[
+                FieldCondition::FixedValue,
+                FieldCondition::ZeroGradient,
+                FieldCondition::TotalPressure,
+                FieldCondition::FreestreamPressure,
+            ],
+        }
+    }
+
+    /// The type written when the user has not chosen one: what each role always wrote.
+    pub fn role_default(self, role: PatchRole) -> FieldCondition {
+        match (self, role) {
+            (BoundaryField::Velocity, PatchRole::Inlet) => FieldCondition::FixedValue,
+            (BoundaryField::Velocity, PatchRole::Outlet) => FieldCondition::ZeroGradient,
+            (BoundaryField::Velocity, PatchRole::Wall) => FieldCondition::NoSlip,
+            (BoundaryField::Velocity, PatchRole::Freestream) => FieldCondition::FreestreamVelocity,
+            (BoundaryField::Pressure, PatchRole::Inlet | PatchRole::Wall) => {
+                FieldCondition::ZeroGradient
+            }
+            (BoundaryField::Pressure, PatchRole::Outlet) => FieldCondition::FixedValue,
+            (BoundaryField::Pressure, PatchRole::Freestream) => FieldCondition::FreestreamPressure,
+        }
+    }
 }
 
 impl PatchAssignment {
+    /// PHY-14: the user's chosen type for `field`, if any.
+    pub fn chosen_condition(&self, field: BoundaryField) -> Option<FieldCondition> {
+        match field {
+            BoundaryField::Velocity => self.velocity_condition,
+            BoundaryField::Pressure => self.pressure_condition,
+        }
+    }
+
+    pub fn chosen_condition_mut(&mut self, field: BoundaryField) -> &mut Option<FieldCondition> {
+        match field {
+            BoundaryField::Velocity => &mut self.velocity_condition,
+            BoundaryField::Pressure => &mut self.pressure_condition,
+        }
+    }
+
+    /// PHY-14: the type written for `field` on this (non-constraint, role-assigned) patch.
+    pub fn condition(&self, field: BoundaryField) -> Option<FieldCondition> {
+        self.chosen_condition(field)
+            .or_else(|| self.role.map(|r| field.role_default(r)))
+    }
+
     /// `Some(type)` when the mesh fixes this patch's boundary condition (`empty`, `symmetry`, …).
     pub fn constraint_type(&self) -> Option<&str> {
         self.mesh_patch_type
@@ -97,27 +235,72 @@ impl PatchAssignment {
 pub enum TurbulenceModel {
     KEpsilon,
     KOmegaSst,
+    /// PHY-05: the one-equation Spalart-Allmaras model (transports `nuTilda`).
+    SpalartAllmaras,
 }
 
 impl TurbulenceModel {
-    pub const ALL: [TurbulenceModel; 2] = [TurbulenceModel::KEpsilon, TurbulenceModel::KOmegaSst];
+    pub const ALL: [TurbulenceModel; 3] = [
+        TurbulenceModel::KEpsilon,
+        TurbulenceModel::KOmegaSst,
+        TurbulenceModel::SpalartAllmaras,
+    ];
 
     /// The OpenFOAM model name (`RASModel` / `model` entry).
     pub fn name(&self) -> &'static str {
         match self {
             TurbulenceModel::KEpsilon => "kEpsilon",
             TurbulenceModel::KOmegaSst => "kOmegaSST",
+            TurbulenceModel::SpalartAllmaras => "SpalartAllmaras",
         }
     }
 
-    /// The model's second transported turbulence field besides `k`.
-    pub fn dissipation_field(&self) -> &'static str {
+    /// The turbulence fields the model transports (each gets a `0/` file, a solver, a
+    /// divergence scheme, a residual target and a relaxation factor).
+    pub fn transported_fields(&self) -> &'static [&'static str] {
         match self {
-            TurbulenceModel::KEpsilon => "epsilon",
-            TurbulenceModel::KOmegaSst => "omega",
+            TurbulenceModel::KEpsilon => &["k", "epsilon"],
+            TurbulenceModel::KOmegaSst => &["k", "omega"],
+            TurbulenceModel::SpalartAllmaras => &["nuTilda"],
         }
     }
 }
+
+/// PHY-05: the near-wall treatment. Wall functions bridge the viscous sublayer (first cell at
+/// y+ of about 30 or more); resolving the wall integrates through it (first cell at y+ of about
+/// 1, e.g. from the Mesh tab's y-plus calculator) and needs a model that is valid there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WallTreatment {
+    #[default]
+    WallFunctions,
+    ResolveWall,
+}
+
+impl WallTreatment {
+    pub const ALL: [WallTreatment; 2] = [WallTreatment::WallFunctions, WallTreatment::ResolveWall];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WallTreatment::WallFunctions => "Wall functions (first cell y+ 30 or more)",
+            WallTreatment::ResolveWall => "Resolve the wall (first cell y+ about 1)",
+        }
+    }
+
+    /// The change-history value.
+    pub fn history_value(self) -> &'static str {
+        match self {
+            WallTreatment::WallFunctions => "Wall functions",
+            WallTreatment::ResolveWall => "Resolve the wall",
+        }
+    }
+
+    pub fn from_history_value(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.history_value() == value)
+    }
+}
+
+/// PHY-05: the change-history name of the wall-treatment choice.
+pub const WALL_TREATMENT_FIELD: &str = "Wall treatment";
 
 /// A small, documented, fixed set of simpleFoam-appropriate schemes — not a scheme-
 /// recommendation engine computed from the mesh/flow regime (see this epic's Context).
@@ -164,9 +347,30 @@ pub enum FieldId {
     /// written scaled to unit length).
     DragDirection,
     LiftDirection,
+    /// PRJ-09: the project's reference pressure `pRef`, Pa (blank = 0) — the pressure the
+    /// force function objects subtract before integrating, so a gauge or absolute pressure
+    /// field gives the same forces.
+    ReferencePressure,
     DivScheme,
     GradScheme,
     LaplacianScheme,
+    /// PHY-16: the angle of attack alpha, degrees (rotation of the inflow from +x towards +z).
+    AngleOfAttack,
+    /// PHY-16: the sideslip angle beta, degrees (rotation of the inflow from +x towards +y).
+    Sideslip,
+    /// PHY-07: the number of steady iterations (`controlDict` `endTime`, `deltaT 1`).
+    Iterations,
+    /// PHY-07: the `residualControl` targets for p, U and the turbulence fields.
+    ResidualTargetP,
+    ResidualTargetU,
+    ResidualTargetTurbulence,
+    /// PHY-07: the relaxation factors for p (field), U and the turbulence fields (equations).
+    RelaxationP,
+    RelaxationU,
+    RelaxationTurbulence,
+    /// PHY-21: the probe points, `(x, y, z)` triples separated by `;`, in the project's length
+    /// unit (written in metres).
+    ProbeLocations,
 }
 
 /// What a `FieldError` is about.
@@ -178,6 +382,10 @@ pub enum ErrorLocation {
     /// TOR-03-U7VCOFp: the "Monitor forces and moments" choice itself (e.g. switched on with no
     /// Wall patch to integrate over).
     ForceMonitoring,
+    /// PHY-21: the function-object choices (e.g. surface sampling with no Wall patch).
+    FunctionObjects,
+    /// PHY-05: the wall treatment (resolving the wall with a model that cannot).
+    WallTreatment,
     /// Writing the case to disk (not a form field).
     CaseDirectory,
 }
@@ -225,6 +433,22 @@ pub const AIR_20C_KINEMATIC_VISCOSITY_M2PS: f64 = 1.5e-5;
 pub const LENGTH_SCALE_CHORD_FRACTION: f64 = 0.07;
 
 /// The text a declared default is prefilled as: 5 significant digits, then shortest form.
+/// PHY-22: the change-history field a raw edit of `path` is recorded under.
+pub fn raw_edit_field(path: &str) -> String {
+    format!("{RAW_EDIT_FIELD_PREFIX}{path})")
+}
+
+/// The start of every raw-edit history field name.
+pub const RAW_EDIT_FIELD_PREFIX: &str = "Raw edit (";
+
+/// The value a raw-edit history entry records: not the file itself, which can be long.
+pub fn raw_edit_summary(text: &str) -> String {
+    format!("edited by hand ({} lines)", text.lines().count())
+}
+
+/// What a raw-edit history entry records once the edit is reverted.
+pub const RAW_EDIT_REVERTED: &str = "generated";
+
 pub fn default_text(value: f64) -> String {
     let rounded: f64 = format!("{value:.4e}").parse().unwrap_or(value);
     rounded.to_string()
@@ -269,12 +493,145 @@ pub struct WizardState {
     /// TOR-03-PgMEjaV: the lift direction as typed — three numbers, e.g. `(0, 0, 1)`.
     #[serde(default)]
     pub lift_direction_text: String,
+    /// PRJ-09: the reference pressure as typed, Pa; blank means 0.
+    #[serde(default)]
+    pub reference_pressure_text: String,
     /// `true` once `reference_length_text` / `reference_area_text` are in the project's length
     /// unit. Project files written before Epic KkBQccl lack it (`false`): their reference values
     /// are metres, converted once by `migrate_legacy_reference_units`.
     #[serde(default)]
     pub reference_lengths_in_project_unit: bool,
+    /// PHY-07 / PHY-16: the flow direction and the steady solver controls. Project files from
+    /// before these existed get `SolverControls::default()` — the values the case writer used to
+    /// hard-code, so an older project writes the same case it always did.
+    #[serde(default)]
+    pub controls: SolverControls,
+    /// PHY-22: the generated files the user edited by hand in the raw editor, keyed by their
+    /// case-relative path (`system/fvSchemes`); each replaces the generated text when the case
+    /// is written. Saved only after the syntax check passed.
+    #[serde(default)]
+    pub raw_overrides: std::collections::BTreeMap<String, String>,
+    /// PHY-21: the function objects picked from the list beyond forces and force coefficients
+    /// (which `force_monitoring` switches). Older project files select none.
+    #[serde(default)]
+    pub function_objects: FunctionObjectChoices,
+    /// PHY-05: how the turbulence model treats walls. Older project files use wall functions,
+    /// which is what they always wrote.
+    #[serde(default)]
+    pub wall_treatment: WallTreatment,
 }
+
+/// PHY-21: the optional function objects, each off until the user picks it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FunctionObjectChoices {
+    /// p and U at the probe points, every iteration.
+    pub probes: bool,
+    /// The probe points as typed (`FieldId::ProbeLocations`).
+    pub probe_locations_text: String,
+    /// The solved fields' initial residuals, every iteration.
+    pub residuals: bool,
+    /// The running mean of U and p.
+    pub field_average: bool,
+    /// p and U on the Wall patches, as VTK surfaces, at every write time.
+    pub surface_sampling: bool,
+}
+
+/// PHY-21: the change-history names of the function-object choices, with how each is read
+/// and set.
+pub const FUNCTION_OBJECT_FIELDS: [&str; 4] = [
+    "Function object: probes",
+    "Function object: residuals",
+    "Function object: field averaging",
+    "Function object: surface sampling",
+];
+
+impl FunctionObjectChoices {
+    fn flag_mut(&mut self, index: usize) -> &mut bool {
+        match index {
+            0 => &mut self.probes,
+            1 => &mut self.residuals,
+            2 => &mut self.field_average,
+            _ => &mut self.surface_sampling,
+        }
+    }
+
+    fn flag(&self, index: usize) -> bool {
+        match index {
+            0 => self.probes,
+            1 => self.residuals,
+            2 => self.field_average,
+            _ => self.surface_sampling,
+        }
+    }
+}
+
+/// PHY-07 / PHY-16: the flow angles and the steady pressure-velocity controls, as typed. Each is
+/// a declared default, prefilled visibly in the wizard, editable, and still validated.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SolverControls {
+    /// Degrees.
+    pub angle_of_attack_text: String,
+    /// Degrees.
+    pub sideslip_text: String,
+    pub iterations_text: String,
+    pub residual_p_text: String,
+    pub residual_u_text: String,
+    pub residual_turbulence_text: String,
+    pub relaxation_p_text: String,
+    pub relaxation_u_text: String,
+    pub relaxation_turbulence_text: String,
+    /// PHY-07: use the SIMPLEC (`consistent yes;`) pressure-velocity coupling.
+    pub simplec: bool,
+}
+
+impl Default for SolverControls {
+    fn default() -> Self {
+        Self {
+            angle_of_attack_text: "0".into(),
+            sideslip_text: "0".into(),
+            iterations_text: "1000".into(),
+            residual_p_text: "1e-4".into(),
+            residual_u_text: "1e-5".into(),
+            residual_turbulence_text: "1e-5".into(),
+            relaxation_p_text: "0.3".into(),
+            relaxation_u_text: "0.7".into(),
+            relaxation_turbulence_text: "0.7".into(),
+            simplec: false,
+        }
+    }
+}
+
+/// PHY-07 / PHY-16: the validated flow direction and steady solver controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolverSettings {
+    pub angle_of_attack_deg: f64,
+    pub sideslip_deg: f64,
+    pub iterations: u64,
+    pub residual_p: f64,
+    pub residual_u: f64,
+    pub residual_turbulence: f64,
+    pub relaxation_p: f64,
+    pub relaxation_u: f64,
+    pub relaxation_turbulence: f64,
+    pub simplec: bool,
+}
+
+/// PHY-16: the unit inflow direction for angle of attack `alpha` and sideslip `beta` (degrees),
+/// in the meshing domain's axes (x downstream along the chord, y span, z up):
+/// `(cos α cos β, sin β, sin α cos β)`. α rotates the flow from +x towards +z (positive α gives
+/// a positive lift component along +z); β rotates it from +x towards +y. The vector is unit
+/// length for every α and β.
+pub fn flow_direction(alpha_deg: f64, beta_deg: f64) -> [f64; 3] {
+    let (a, b) = (alpha_deg.to_radians(), beta_deg.to_radians());
+    [a.cos() * b.cos(), b.sin(), a.sin() * b.cos()]
+}
+
+/// The largest angle of attack or sideslip the wizard accepts, degrees (exclusive).
+pub const MAX_FLOW_ANGLE_DEG: f64 = 90.0;
+/// The most steady iterations the wizard accepts.
+pub const MAX_ITERATIONS: u64 = 10_000_000;
 
 /// TOR-03-hwXMIep: a drag or lift direction shorter than this cannot define a coefficient.
 pub const MIN_DIRECTION_LENGTH: f64 = 1e-9;
@@ -299,6 +656,8 @@ pub struct ForceReferences {
     pub drag_dir: [f64; 3],
     /// Unit lift direction (`liftDir`).
     pub lift_dir: [f64; 3],
+    /// PRJ-09: reference pressure (`pRef`), Pa.
+    pub p_ref_pa: f64,
     /// Unit pitch axis, lift × drag (`pitchAxis`) — the axis OpenFOAM v2406 derives from
     /// `liftDir` and `dragDir` itself, written explicitly so OpenFOAM 11 uses the same one.
     pub pitch_axis: [f64; 3],
@@ -359,6 +718,104 @@ pub fn significant_text(value: f64) -> String {
 
 /// Parses one strictly positive, finite physical value, naming the problem and the fix on
 /// failure. `max` is an inclusive upper bound where the quantity has one.
+/// PHY-16: an angle in degrees strictly between -90 and 90.
+fn parse_angle(text: &str, id: FieldId, name: &str) -> Result<f64, FieldError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(FieldError::field(
+            id,
+            format!("{name} is required. Enter a value in degrees, e.g. 0."),
+        ));
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v.abs() < MAX_FLOW_ANGLE_DEG => Ok(v),
+        Ok(v) if v.is_finite() => Err(FieldError::field(
+            id,
+            format!(
+                "{name} must be between -{MAX_FLOW_ANGLE_DEG} and {MAX_FLOW_ANGLE_DEG} degrees. \
+                 Enter a smaller angle, e.g. 5."
+            ),
+        )),
+        _ => Err(FieldError::field(
+            id,
+            format!("{name} must be a number. Enter a number in degrees, e.g. 5."),
+        )),
+    }
+}
+
+/// PHY-07: a whole number of iterations, 1 to `MAX_ITERATIONS`.
+fn parse_iterations(text: &str) -> Result<u64, FieldError> {
+    let id = FieldId::Iterations;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(FieldError::field(
+            id,
+            "Number of iterations is required. Enter a whole number, e.g. 1000.".to_string(),
+        ));
+    }
+    match trimmed.parse::<u64>() {
+        Ok(n) if (1..=MAX_ITERATIONS).contains(&n) => Ok(n),
+        _ => Err(FieldError::field(
+            id,
+            format!(
+                "Number of iterations must be a whole number from 1 to {MAX_ITERATIONS}. \
+                 Enter a value such as 1000."
+            ),
+        )),
+    }
+}
+
+/// PHY-07: a value in the open-closed range (0, `max`]: residual targets use `max` < 1 (a target
+/// of 1 or more stops the run at once), relaxation factors use `max` = 1.
+fn parse_fraction(
+    text: &str,
+    id: FieldId,
+    name: &str,
+    example: &str,
+    max: f64,
+    max_inclusive: bool,
+) -> Result<f64, FieldError> {
+    let trimmed = text.trim();
+    let value = match trimmed.parse::<f64>() {
+        _ if trimmed.is_empty() => {
+            return Err(FieldError::field(
+                id,
+                format!("{name} is required. Enter a value such as {example}."),
+            ))
+        }
+        Ok(v) if v.is_finite() && v > 0.0 => v,
+        Ok(v) if v.is_finite() => {
+            return Err(FieldError::field(
+                id,
+                format!("{name} must be greater than 0. Enter a value such as {example}."),
+            ))
+        }
+        _ => {
+            return Err(FieldError::field(
+                id,
+                format!("{name} must be a number. Enter a value such as {example}."),
+            ))
+        }
+    };
+    let too_big = if max_inclusive {
+        value > max
+    } else {
+        value >= max
+    };
+    if too_big {
+        let bound = if max_inclusive {
+            "at most"
+        } else {
+            "less than"
+        };
+        return Err(FieldError::field(
+            id,
+            format!("{name} must be {bound} {max}. Enter a value such as {example}."),
+        ));
+    }
+    Ok(value)
+}
+
 fn parse_positive(
     text: &str,
     id: FieldId,
@@ -419,6 +876,74 @@ fn parse_signed(text: &str, id: FieldId, name: &str, unit: &str) -> Result<f64, 
             format!("{name} must be a number. Enter a value in {unit}, e.g. 0."),
         )),
     }
+}
+
+/// PRJ-09: the reference pressure — optional (blank is 0 Pa), any finite number (a gauge
+/// reference can be negative).
+fn parse_reference_pressure(text: &str) -> Result<f64, FieldError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0.0);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(FieldError::field(
+            FieldId::ReferencePressure,
+            "Reference pressure must be a number. Enter a value in Pa, e.g. 0 or 101325, or \
+             leave it blank for 0."
+                .to_string(),
+        )),
+    }
+}
+
+/// PHY-21: the probe points — required while probes are selected: one or more `(x, y, z)`
+/// triples separated by `;`, in the project's length unit; returned in metres.
+fn parse_probe_locations(
+    text: &str,
+    unit: Option<LengthUnit>,
+) -> Result<Vec<[f64; 3]>, FieldError> {
+    let id = FieldId::ProbeLocations;
+    let example = "(0.5, 0, 0); (1, 0, 0.1)";
+    let Some(unit) = unit else {
+        return Err(FieldError::field(
+            id,
+            "The project has no length unit, so the probe points cannot be converted to \
+             metres. Create a project with \"New Project\" on the Geometry Workspace (S-01) to \
+             choose its unit."
+                .to_string(),
+        ));
+    };
+    let u = unit.label();
+    let parts: Vec<&str> = text
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(FieldError::field(
+            id,
+            format!(
+                "Probe locations are required while Probes is selected. Enter one or more \
+                 points in {u}, e.g. {example}, or clear Probes."
+            ),
+        ));
+    }
+    parts
+        .iter()
+        .map(|part| {
+            parse_vector(part)
+                .map(|v| v.map(|c| unit.to_metres(c)))
+                .ok_or_else(|| {
+                    FieldError::field(
+                        id,
+                        format!(
+                            "Probe location '{part}' is not three numbers. Enter each point as \
+                             (x, y, z) in {u}, separated by ';', e.g. {example}."
+                        ),
+                    )
+                })
+        })
+        .collect()
 }
 
 /// TOR-03-Wd0rSt2: the freestream density — required, a number, and greater than zero.
@@ -554,6 +1079,8 @@ impl WizardState {
                 patch_name: p.name.clone(),
                 mesh_patch_type: p.patch_type.clone(),
                 role: None,
+                velocity_condition: None,
+                pressure_condition: None,
             })
             .collect();
     }
@@ -598,6 +1125,28 @@ impl WizardState {
                 }),
                 _ => {}
             }
+            // PHY-14: a loaded project can still name a type the field may not use.
+            let family = self
+                .solver_family
+                .unwrap_or(SolverFamily::SteadyIncompressibleRans);
+            for field in BoundaryField::ALL {
+                if let Some(chosen) = p.chosen_condition(field) {
+                    if !field.valid_conditions(family).contains(&chosen) {
+                        errors.push(FieldError {
+                            location: ErrorLocation::Patch(p.patch_name.clone()),
+                            message: format!(
+                                "Patch '{}' uses {} for {}, which is not a {} condition. \
+                                 Choose one of the {} types listed for it.",
+                                p.patch_name,
+                                chosen.keyword(),
+                                field.label(),
+                                field.file(),
+                                field.file()
+                            ),
+                        });
+                    }
+                }
+            }
         }
         errors
     }
@@ -607,8 +1156,182 @@ impl WizardState {
     /// and moment references. `unit` is the project's length unit.
     pub fn boundary_condition_errors(&self, unit: Option<LengthUnit>) -> Vec<FieldError> {
         let mut errors = self.physical_inputs().err().unwrap_or_default();
+        errors.extend(self.flow_angle_errors());
         errors.extend(self.force_references(unit).err().unwrap_or_default());
+        errors.extend(self.function_objects_config(unit).err().unwrap_or_default());
+        errors.extend(self.wall_treatment_error());
         errors
+    }
+
+    /// PHY-05: standard k-epsilon is a high-Reynolds model, so it cannot resolve the wall.
+    pub fn wall_treatment_error(&self) -> Option<FieldError> {
+        (self.wall_treatment == WallTreatment::ResolveWall
+            && self.schemes.turbulence_model == TurbulenceModel::KEpsilon)
+            .then(|| FieldError {
+                location: ErrorLocation::WallTreatment,
+                message: "k-epsilon cannot resolve the wall: it is valid only away from it. \
+                          Choose wall functions, or the kOmegaSST or SpalartAllmaras model."
+                    .to_string(),
+            })
+    }
+
+    /// PHY-21: the selected function objects as written — probe points in metres, the residual
+    /// fields of the chosen turbulence model, and the Wall patches to sample. `Err` naming the
+    /// problem and the fix: probes with no valid points, or surface sampling with no Wall patch.
+    pub fn function_objects_config(
+        &self,
+        unit: Option<LengthUnit>,
+    ) -> Result<crate::function_objects::FunctionObjectsConfig, Vec<FieldError>> {
+        let choices = &self.function_objects;
+        let mut errors = Vec::new();
+        let probes = if choices.probes {
+            match parse_probe_locations(&choices.probe_locations_text, unit) {
+                Ok(points) => Some(points),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let residual_fields = choices.residuals.then(|| {
+            ["p", "U"]
+                .iter()
+                .chain(self.schemes.turbulence_model.transported_fields())
+                .map(|f| f.to_string())
+                .collect()
+        });
+        let surface_patches = if choices.surface_sampling {
+            let walls: Vec<String> = self
+                .patch_roles
+                .iter()
+                .filter(|p| p.constraint_type().is_none() && p.role == Some(PatchRole::Wall))
+                .map(|p| p.patch_name.clone())
+                .collect();
+            if walls.is_empty() {
+                errors.push(FieldError {
+                    location: ErrorLocation::FunctionObjects,
+                    message: "Surface sampling needs a Wall patch to sample on. Give a patch \
+                              the Wall role on the Patch Roles step, or clear Surface sampling."
+                        .to_string(),
+                });
+            }
+            Some(walls)
+        } else {
+            None
+        };
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(crate::function_objects::FunctionObjectsConfig {
+            probes,
+            residual_fields,
+            field_average: choices.field_average,
+            surface_patches,
+        })
+    }
+
+    /// PHY-16: the angle of attack and sideslip errors (Boundary Conditions step).
+    pub fn flow_angle_errors(&self) -> Vec<FieldError> {
+        [
+            parse_angle(
+                &self.controls.angle_of_attack_text,
+                FieldId::AngleOfAttack,
+                "Angle of attack",
+            )
+            .err(),
+            parse_angle(
+                &self.controls.sideslip_text,
+                FieldId::Sideslip,
+                "Sideslip angle",
+            )
+            .err(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// PHY-07: the solver-control errors (Numerics step), in on-screen order.
+    pub fn solver_control_errors(&self) -> Vec<FieldError> {
+        self.solver_settings().err().unwrap_or_default()
+    }
+
+    /// PHY-07 / PHY-16: the validated flow angles and solver controls; every failure is reported.
+    pub fn solver_settings(&self) -> Result<SolverSettings, Vec<FieldError>> {
+        let c = &self.controls;
+        let alpha = parse_angle(
+            &c.angle_of_attack_text,
+            FieldId::AngleOfAttack,
+            "Angle of attack",
+        );
+        let beta = parse_angle(&c.sideslip_text, FieldId::Sideslip, "Sideslip angle");
+        let iterations = parse_iterations(&c.iterations_text);
+        let residual = |text: &str, id, name| parse_fraction(text, id, name, "1e-5", 1.0, false);
+        let relaxation = |text: &str, id, name| parse_fraction(text, id, name, "0.7", 1.0, true);
+        let rp = residual(
+            &c.residual_p_text,
+            FieldId::ResidualTargetP,
+            "Residual target for p",
+        );
+        let ru = residual(
+            &c.residual_u_text,
+            FieldId::ResidualTargetU,
+            "Residual target for U",
+        );
+        let rt = residual(
+            &c.residual_turbulence_text,
+            FieldId::ResidualTargetTurbulence,
+            "Residual target for the turbulence fields",
+        );
+        let xp = relaxation(
+            &c.relaxation_p_text,
+            FieldId::RelaxationP,
+            "Relaxation factor for p",
+        );
+        let xu = relaxation(
+            &c.relaxation_u_text,
+            FieldId::RelaxationU,
+            "Relaxation factor for U",
+        );
+        let xt = relaxation(
+            &c.relaxation_turbulence_text,
+            FieldId::RelaxationTurbulence,
+            "Relaxation factor for the turbulence fields",
+        );
+        match (alpha, beta, iterations, rp, ru, rt, xp, xu, xt) {
+            (Ok(a), Ok(b), Ok(n), Ok(rp), Ok(ru), Ok(rt), Ok(xp), Ok(xu), Ok(xt)) => {
+                Ok(SolverSettings {
+                    angle_of_attack_deg: a,
+                    sideslip_deg: b,
+                    iterations: n,
+                    residual_p: rp,
+                    residual_u: ru,
+                    residual_turbulence: rt,
+                    relaxation_p: xp,
+                    relaxation_u: xu,
+                    relaxation_turbulence: xt,
+                    simplec: c.simplec,
+                })
+            }
+            (a, b, n, rp, ru, rt, xp, xu, xt) => {
+                // The angles are reported by the Boundary Conditions step; the rest here.
+                let _ = (a, b);
+                Err([
+                    n.err(),
+                    rp.err(),
+                    ru.err(),
+                    rt.err(),
+                    xp.err(),
+                    xu.err(),
+                    xt.err(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect())
+            }
+        }
     }
 
     /// TOR-04-PAzJ5Rl: whether any non-constraint patch has the Wall role — the patches the
@@ -717,7 +1440,9 @@ impl WizardState {
             )),
             (_, l) => l,
         };
+        let p_ref = parse_reference_pressure(&self.reference_pressure_text);
         let density = density.map_err(|e| errors.push(e)).ok();
+        let p_ref = p_ref.map_err(|e| errors.push(e)).ok();
         let length = length.map_err(|e| errors.push(e)).ok();
         let area = area.map_err(|e| errors.push(e)).ok();
         let drag = drag.map_err(|e| errors.push(e)).ok();
@@ -725,8 +1450,8 @@ impl WizardState {
         if !errors.is_empty() || !centre_ok {
             return Err(errors);
         }
-        let (Some(rho_inf), Some(l), Some(a), Some(drag_dir), Some(lift_dir)) =
-            (density, length, area, drag, lift)
+        let (Some(rho_inf), Some(l), Some(a), Some(drag_dir), Some(lift_dir), Some(p_ref_pa)) =
+            (density, length, area, drag, lift, p_ref)
         else {
             return Err(errors);
         };
@@ -737,11 +1462,12 @@ impl WizardState {
             a_ref_m2: unit.area_to_square_metres(a),
             drag_dir,
             lift_dir,
+            p_ref_pa,
             pitch_axis: unit_vector(cross(lift_dir, drag_dir)),
         }))
     }
 
-    /// The Numerics step's errors.
+    /// The Numerics step's errors: the schemes, then the PHY-07 solver controls.
     pub fn numerics_errors(&self) -> Vec<FieldError> {
         [
             scheme_error(
@@ -765,6 +1491,7 @@ impl WizardState {
         ]
         .into_iter()
         .flatten()
+        .chain(self.solver_control_errors())
         .collect()
     }
 
@@ -833,7 +1560,7 @@ impl WizardState {
 /// by. The first `PHYSICAL_HISTORY_FIELDS` are the fluid/inflow values; the force and moment
 /// references follow (Epic KkBQccl: lengths in the project's unit, hence no unit in the name);
 /// the schemes are last (from `SCHEME_HISTORY_FIELDS_START`).
-pub const HISTORY_FIELDS: [(FieldId, &str); 15] = [
+pub const HISTORY_FIELDS: [(FieldId, &str); 26] = [
     (FieldId::InletVelocity, "Inlet velocity (m/s)"),
     (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
     (
@@ -849,15 +1576,37 @@ pub const HISTORY_FIELDS: [(FieldId, &str); 15] = [
     (FieldId::ReferenceArea, "Reference area"),
     (FieldId::DragDirection, "Drag direction"),
     (FieldId::LiftDirection, "Lift direction"),
+    (FieldId::ReferencePressure, "Reference pressure (Pa)"),
     (FieldId::DivScheme, "Divergence scheme"),
     (FieldId::GradScheme, "Gradient scheme"),
     (FieldId::LaplacianScheme, "Laplacian scheme"),
+    (FieldId::AngleOfAttack, "Angle of attack (deg)"),
+    (FieldId::Sideslip, "Sideslip angle (deg)"),
+    (FieldId::Iterations, "Number of iterations"),
+    (FieldId::ResidualTargetP, "Residual target p"),
+    (FieldId::ResidualTargetU, "Residual target U"),
+    (
+        FieldId::ResidualTargetTurbulence,
+        "Residual target turbulence",
+    ),
+    (FieldId::RelaxationP, "Relaxation factor p"),
+    (FieldId::RelaxationU, "Relaxation factor U"),
+    (
+        FieldId::RelaxationTurbulence,
+        "Relaxation factor turbulence",
+    ),
+    (FieldId::ProbeLocations, "Probe locations"),
 ];
 
 /// How many leading `HISTORY_FIELDS` are the fluid/inflow values.
 pub const PHYSICAL_HISTORY_FIELDS: usize = 4;
 /// Where the scheme entries start in `HISTORY_FIELDS`.
-pub const SCHEME_HISTORY_FIELDS_START: usize = 12;
+pub const SCHEME_HISTORY_FIELDS_START: usize = 13;
+/// Where the PHY-07 / PHY-16 flow-angle and solver-control entries start in `HISTORY_FIELDS`.
+pub const SOLVER_CONTROL_HISTORY_FIELDS_START: usize = 16;
+
+/// PHY-07: the change-history name of the SIMPLEC choice.
+pub const SIMPLEC_FIELD: &str = "SIMPLEC";
 
 /// TOR-03-U7VCOFp: the change-history name of the "Monitor forces and moments" choice.
 pub const FORCE_MONITORING_FIELD: &str = "Monitor forces and moments";
@@ -881,6 +1630,15 @@ pub const UNASSIGNED_ROLE: &str = "Unassigned";
 /// The change-history name of one patch's role field.
 pub fn patch_role_field(patch_name: &str) -> String {
     format!("Patch role ({patch_name})")
+}
+
+/// PHY-14: how an unchosen (role default) condition type is written in the change history.
+pub const DEFAULT_CONDITION: &str = "Default";
+
+/// PHY-14: the change-history name of one patch's condition type for `field`
+/// ("U condition (outlet)").
+pub fn patch_condition_field(field: BoundaryField, patch_name: &str) -> String {
+    format!("{} condition ({patch_name})", field.file())
 }
 
 /// The inflow boundary-condition values: their validity depends on the patch that receives
@@ -922,6 +1680,21 @@ impl WizardState {
                 )
             })
             .collect();
+        // PHY-14: each patch's chosen condition types.
+        for p in self
+            .patch_roles
+            .iter()
+            .filter(|p| p.constraint_type().is_none())
+        {
+            for field in BoundaryField::ALL {
+                values.push((
+                    patch_condition_field(field, &p.patch_name),
+                    p.chosen_condition(field)
+                        .map_or(DEFAULT_CONDITION, FieldCondition::keyword)
+                        .to_string(),
+                ));
+            }
+        }
         for (id, name) in &HISTORY_FIELDS[..PHYSICAL_HISTORY_FIELDS] {
             values.push((name.to_string(), self.field_text(*id).to_string()));
         }
@@ -941,8 +1714,40 @@ impl WizardState {
             TURBULENCE_MODEL_FIELD.to_string(),
             self.schemes.turbulence_model.name().to_string(),
         ));
-        for (id, name) in &HISTORY_FIELDS[SCHEME_HISTORY_FIELDS_START..] {
+        values.push((
+            WALL_TREATMENT_FIELD.to_string(),
+            self.wall_treatment.history_value().to_string(),
+        ));
+        for (id, name) in
+            &HISTORY_FIELDS[SCHEME_HISTORY_FIELDS_START..SOLVER_CONTROL_HISTORY_FIELDS_START]
+        {
             values.push((name.to_string(), self.field_text(*id).to_string()));
+        }
+        for (id, name) in &HISTORY_FIELDS[SOLVER_CONTROL_HISTORY_FIELDS_START..] {
+            values.push((name.to_string(), self.field_text(*id).to_string()));
+        }
+        values.push((
+            SIMPLEC_FIELD.to_string(),
+            if self.controls.simplec {
+                FORCE_MONITORING_ON
+            } else {
+                FORCE_MONITORING_OFF
+            }
+            .to_string(),
+        ));
+        for (i, name) in FUNCTION_OBJECT_FIELDS.iter().enumerate() {
+            values.push((
+                name.to_string(),
+                if self.function_objects.flag(i) {
+                    FORCE_MONITORING_ON
+                } else {
+                    FORCE_MONITORING_OFF
+                }
+                .to_string(),
+            ));
+        }
+        for (path, text) in &self.raw_overrides {
+            values.push((raw_edit_field(path), raw_edit_summary(text)));
         }
         values
     }
@@ -986,6 +1791,35 @@ impl WizardState {
             };
             return Ok(true);
         }
+        if let Some(i) = FUNCTION_OBJECT_FIELDS.iter().position(|n| *n == field) {
+            *self.function_objects.flag_mut(i) = match value {
+                FORCE_MONITORING_ON => true,
+                FORCE_MONITORING_OFF => false,
+                _ => {
+                    return Err(format!(
+                        "'{value}' is not a function-object choice (expected On or Off)"
+                    ))
+                }
+            };
+            return Ok(true);
+        }
+        if field == SIMPLEC_FIELD {
+            self.controls.simplec = match value {
+                FORCE_MONITORING_ON => true,
+                FORCE_MONITORING_OFF => false,
+                _ => {
+                    return Err(format!(
+                        "'{value}' is not a SIMPLEC choice (expected On or Off)"
+                    ))
+                }
+            };
+            return Ok(true);
+        }
+        if field == WALL_TREATMENT_FIELD {
+            self.wall_treatment = WallTreatment::from_history_value(value)
+                .ok_or_else(|| format!("'{value}' is not a wall treatment this wizard offers"))?;
+            return Ok(true);
+        }
         if field == TURBULENCE_MODEL_FIELD {
             self.schemes.turbulence_model = TurbulenceModel::from_name(value)
                 .ok_or_else(|| format!("'{value}' is not a turbulence model this wizard offers"))?;
@@ -1011,6 +1845,28 @@ impl WizardState {
             assignment.role = role;
             return Ok(true);
         }
+        for condition_field in BoundaryField::ALL {
+            let prefix = format!("{} condition (", condition_field.file());
+            if let Some(patch) = field
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
+                let condition = if value == DEFAULT_CONDITION {
+                    None
+                } else {
+                    Some(FieldCondition::from_keyword(value).ok_or_else(|| {
+                        format!("'{value}' is not a boundary condition type this wizard offers")
+                    })?)
+                };
+                let assignment = self
+                    .patch_roles
+                    .iter_mut()
+                    .find(|p| p.patch_name == patch)
+                    .ok_or_else(|| format!("the mesh has no patch '{patch}'"))?;
+                *assignment.chosen_condition_mut(condition_field) = condition;
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
 
@@ -1029,9 +1885,20 @@ impl WizardState {
             FieldId::FreestreamDensity => &self.freestream_density_text,
             FieldId::DragDirection => &self.drag_direction_text,
             FieldId::LiftDirection => &self.lift_direction_text,
+            FieldId::ReferencePressure => &self.reference_pressure_text,
             FieldId::DivScheme => &self.schemes.div_scheme,
             FieldId::GradScheme => &self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &self.schemes.laplacian_scheme,
+            FieldId::AngleOfAttack => &self.controls.angle_of_attack_text,
+            FieldId::Sideslip => &self.controls.sideslip_text,
+            FieldId::Iterations => &self.controls.iterations_text,
+            FieldId::ResidualTargetP => &self.controls.residual_p_text,
+            FieldId::ResidualTargetU => &self.controls.residual_u_text,
+            FieldId::ResidualTargetTurbulence => &self.controls.residual_turbulence_text,
+            FieldId::RelaxationP => &self.controls.relaxation_p_text,
+            FieldId::RelaxationU => &self.controls.relaxation_u_text,
+            FieldId::RelaxationTurbulence => &self.controls.relaxation_turbulence_text,
+            FieldId::ProbeLocations => &self.function_objects.probe_locations_text,
         }
     }
 
@@ -1050,9 +1917,20 @@ impl WizardState {
             FieldId::FreestreamDensity => &mut self.freestream_density_text,
             FieldId::DragDirection => &mut self.drag_direction_text,
             FieldId::LiftDirection => &mut self.lift_direction_text,
+            FieldId::ReferencePressure => &mut self.reference_pressure_text,
             FieldId::DivScheme => &mut self.schemes.div_scheme,
             FieldId::GradScheme => &mut self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &mut self.schemes.laplacian_scheme,
+            FieldId::AngleOfAttack => &mut self.controls.angle_of_attack_text,
+            FieldId::Sideslip => &mut self.controls.sideslip_text,
+            FieldId::Iterations => &mut self.controls.iterations_text,
+            FieldId::ResidualTargetP => &mut self.controls.residual_p_text,
+            FieldId::ResidualTargetU => &mut self.controls.residual_u_text,
+            FieldId::ResidualTargetTurbulence => &mut self.controls.residual_turbulence_text,
+            FieldId::RelaxationP => &mut self.controls.relaxation_p_text,
+            FieldId::RelaxationU => &mut self.controls.relaxation_u_text,
+            FieldId::RelaxationTurbulence => &mut self.controls.relaxation_turbulence_text,
+            FieldId::ProbeLocations => &mut self.function_objects.probe_locations_text,
         }
     }
 }

@@ -13,8 +13,9 @@
 
 use case_writer::units::LengthUnit;
 use case_writer::wizard_state::{
-    depends_on_inflow_patch, ErrorLocation, FieldError, FieldId, MeshPatch, PatchRole,
-    SchemeDefaults, SolverFamily, TurbulenceModel, WizardState, UNASSIGNED_ROLE,
+    depends_on_inflow_patch, BoundaryField, ErrorLocation, FieldError, FieldId, MeshPatch,
+    PatchAssignment, PatchRole, SchemeDefaults, SolverControls, SolverFamily, TurbulenceModel,
+    WallTreatment, WizardState, UNASSIGNED_ROLE, WALL_TREATMENT_FIELD,
 };
 use change_history::{ChangeEntry, FieldChange};
 use geometry::patch::PatchSet;
@@ -67,8 +68,19 @@ impl WizardStep {
     }
 }
 
+/// UX Baseline "Destructive actions": the title of the confirmation Solve shows before it
+/// overwrites case files that were edited outside StokesFOAM.
+pub const OVERWRITE_DIALOG_TITLE: &str = "Overwrite edited case files?";
+
 #[derive(Default)]
 pub struct CaseSetupWizard {
+    /// The Case Setup files as StokesFOAM last left them (kept by `gui.rs`); a file that
+    /// differs on disk was edited by someone else, and Solve asks before overwriting it.
+    pub files_as_written: Option<crate::case_files::SetupFileStamps>,
+    /// The edited files Solve is waiting to overwrite ("Overwrite edited case files?").
+    pub overwrite_confirm: Option<Vec<&'static str>>,
+    overwrite_needs_initial_focus: bool,
+    overwrite_focus: crate::widgets::modal::ModalFocus,
     pub state: ScreenState,
     pub wizard: WizardState,
     pub step_index: usize,
@@ -105,6 +117,8 @@ pub struct CaseSetupWizard {
     pending_history: Vec<ChangeEntry>,
     /// Committed edits whose write to the change history failed; written ahead of the next.
     unsaved_history: Vec<ChangeEntry>,
+    /// PHY-22: the Review step's generated-file preview and raw editor.
+    pub raw_editor: crate::screens::raw_file_editor::RawFileEditor,
 }
 
 /// What applying a History & Trust rebuild did to the written case.
@@ -122,6 +136,12 @@ pub enum CaseRebuild {
 
 /// TOR-03-U7VCOFp: the force and moment monitoring checkbox's label.
 pub const FORCE_MONITORING_LABEL: &str = "Monitor forces and moments";
+/// PHY-21: the function-object list's heading and choices.
+pub const FUNCTION_OBJECTS_HEADING: &str = "Function objects";
+pub const PROBES_LABEL: &str = "Probes (p and U at points, every iteration)";
+pub const RESIDUALS_LABEL: &str = "Residuals (written every iteration)";
+pub const FIELD_AVERAGE_LABEL: &str = "Field averaging (mean U and p)";
+pub const SURFACE_SAMPLING_LABEL: &str = "Surface sampling (p and U on Wall patches, VTK)";
 
 /// A direction as the Review step and the pitch read-out show it: `(1, 0, 0)` — components at
 /// full precision, with a negative zero shown as `0`.
@@ -188,6 +208,23 @@ pub fn mesh_patches(case_dir: &Path, geometry: &PatchSet) -> Result<Vec<MeshPatc
         )),
     }
 }
+
+/// PHY-07: the Numerics step's solver-control fields, in on-screen order.
+const SOLVER_CONTROL_FIELDS: [(FieldId, &str); 7] = [
+    (FieldId::Iterations, "Number of iterations"),
+    (FieldId::ResidualTargetP, "Residual target, p"),
+    (FieldId::ResidualTargetU, "Residual target, U"),
+    (
+        FieldId::ResidualTargetTurbulence,
+        "Residual target, turbulence fields",
+    ),
+    (FieldId::RelaxationP, "Relaxation factor, p"),
+    (FieldId::RelaxationU, "Relaxation factor, U"),
+    (
+        FieldId::RelaxationTurbulence,
+        "Relaxation factor, turbulence fields",
+    ),
+];
 
 /// A labelled single-line text field with its validation error (if any) directly beneath it.
 /// Returns `true` when the edit was completed this frame (the field lost focus — which Enter
@@ -271,26 +308,96 @@ impl CaseSetupWizard {
                     self.commit_edits();
                 }
                 if solve {
-                    match case_writer::dict_writer::write_case(
-                        case_dir,
-                        &self.wizard,
-                        self.length_unit,
-                    ) {
-                        Ok(()) => {
-                            tracing::info!("case setup: case written");
-                            self.solved = true;
-                            self.written_stamp = Some(crate::case_files::setup_stamp(case_dir));
-                        }
-                        Err(errors) => {
-                            for error in &errors {
-                                tracing::error!("case setup: {}", error.message);
-                            }
-                            self.error_messages = errors.into_iter().map(|e| e.message).collect();
-                            self.state = ScreenState::Error;
-                        }
+                    // Destructive actions: files changed outside StokesFOAM are never
+                    // overwritten without an explicit yes.
+                    let edited = self
+                        .files_as_written
+                        .as_ref()
+                        .map(|w| w.changed_on_disk(case_dir))
+                        .unwrap_or_default();
+                    if edited.is_empty() {
+                        self.write_solved_case(case_dir);
+                    } else {
+                        self.overwrite_confirm = Some(edited);
+                        self.overwrite_needs_initial_focus = true;
                     }
                 }
             }
+        }
+    }
+
+    /// Writes the case from the wizard (Solve): on success the case is solved; on failure the
+    /// Error state names each problem.
+    pub fn write_solved_case(&mut self, case_dir: &Path) {
+        match case_writer::dict_writer::write_case(case_dir, &self.wizard, self.length_unit) {
+            Ok(()) => {
+                tracing::info!("case setup: case written");
+                self.solved = true;
+                self.written_stamp = Some(crate::case_files::setup_stamp(case_dir));
+            }
+            Err(errors) => {
+                for error in &errors {
+                    tracing::error!("case setup: {}", error.message);
+                }
+                self.error_messages = errors.into_iter().map(|e| e.message).collect();
+                self.state = ScreenState::Error;
+            }
+        }
+    }
+
+    /// Keyboard & focus: the overwrite confirmation is modal.
+    pub fn modal_open(&self) -> bool {
+        self.overwrite_confirm.is_some()
+    }
+
+    /// Call before the frame runs (`eframe::App::raw_input_hook`).
+    pub fn filter_modal_input(&mut self, raw_input: &mut egui::RawInput) {
+        if self.modal_open() {
+            self.overwrite_focus.filter_input(raw_input);
+        }
+    }
+
+    /// UX Baseline "Destructive actions": "Overwrite edited case files?" names the files
+    /// edited outside StokesFOAM. "Cancel" (the safe option) takes initial focus and Escape
+    /// triggers it, leaving every file as it is; only "Overwrite" writes the case.
+    pub fn render_overwrite_confirm(&mut self, ctx: &egui::Context, case_dir: &Path) {
+        let Some(files) = self.overwrite_confirm.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.overwrite_confirm = None;
+            return;
+        }
+        crate::widgets::modal::backdrop(ctx, "case_overwrite_backdrop");
+        let mut cancel = None;
+        let mut overwrite = None;
+        crate::widgets::modal::dialog_window(OVERWRITE_DIALOG_TITLE).show(ctx, |ui| {
+            ui.label(format!(
+                "{} changed outside StokesFOAM since it last wrote {}. Solve replaces {} with \
+                 the Case Setup values, and the edits are lost. This cannot be undone.",
+                files.join(", "),
+                if files.len() == 1 { "it" } else { "them" },
+                if files.len() == 1 { "it" } else { "them" },
+            ));
+            ui.horizontal(|ui| {
+                cancel = Some(ui.button("Cancel"));
+                overwrite = Some(ui.button("Overwrite"));
+            });
+        });
+        let (Some(cancel), Some(overwrite)) = (cancel, overwrite) else {
+            return;
+        };
+        if self.overwrite_needs_initial_focus {
+            cancel.request_focus();
+            self.overwrite_needs_initial_focus = false;
+        }
+        self.overwrite_focus.cycle(ctx, &[cancel.id, overwrite.id]);
+        if cancel.clicked() {
+            self.overwrite_confirm = None;
+        } else if overwrite.clicked() {
+            self.overwrite_confirm = None;
+            tracing::info!("case setup: overwriting {} edited file(s)", files.len());
+            self.write_solved_case(case_dir);
         }
     }
 
@@ -371,6 +478,10 @@ impl CaseSetupWizard {
                 Some((_, old)) => old.clone(),
                 // A patch the baseline did not have starts unassigned (how rows are seeded).
                 None if field.starts_with("Patch role (") => UNASSIGNED_ROLE.to_string(),
+                // PHY-14: a new patch's condition types start at the role default.
+                None if field.contains(" condition (") => {
+                    case_writer::wizard_state::DEFAULT_CONDITION.to_string()
+                }
                 None => String::new(),
             };
             if old_value == new_value {
@@ -386,6 +497,21 @@ impl CaseSetupWizard {
                 entry.patch_referenced = inflow_patch.clone();
             }
             self.pending_history.push(entry);
+        }
+        // PHY-22: a reverted raw edit drops its field; record it going back to generated.
+        for (field, old_value) in baseline {
+            if field.starts_with(case_writer::wizard_state::RAW_EDIT_FIELD_PREFIX)
+                && !self
+                    .committed_values
+                    .as_ref()
+                    .is_some_and(|c| c.iter().any(|(f, _)| *f == field))
+            {
+                self.pending_history.push(ChangeEntry::field_edit(
+                    field,
+                    old_value,
+                    case_writer::wizard_state::RAW_EDIT_REVERTED.to_string(),
+                ));
+            }
         }
     }
 
@@ -520,7 +646,7 @@ impl CaseSetupWizard {
         false
     }
 
-    /// TOR-03-uvQrkP0: one row per mesh patch — name, role control (labelled by the name), and
+    /// TOR-03-uvQrkP0 / PHY-14: one row per mesh patch — name, role control (labelled by the name), and
     /// that row's validation error beside it.
     fn render_patch_roles_step(&mut self, ui: &mut egui::Ui) {
         let errors = WizardStep::PatchRoles.errors(&self.wizard, self.length_unit);
@@ -539,12 +665,19 @@ impl CaseSetupWizard {
         egui::Grid::new("case_setup_patch_roles").show(ui, |ui| {
             ui.label("Patch");
             ui.label("Role");
+            // PHY-14: the condition type per field, from the types valid for that field.
+            for field in BoundaryField::ALL {
+                ui.label(field.label());
+            }
             ui.end_row();
             for (index, (name, constraint)) in rows.iter().enumerate() {
                 let location = ErrorLocation::Patch(name.clone());
                 let name_label = ui.label(name);
                 if let Some(constraint) = constraint {
                     ui.label(format!("{constraint} (set by the mesh)"));
+                    for _ in BoundaryField::ALL {
+                        ui.label(constraint.as_str());
+                    }
                 } else {
                     let assignment = &mut self.wizard.patch_roles[index];
                     let mut selected = false;
@@ -567,6 +700,18 @@ impl CaseSetupWizard {
                     ids.push((name.clone(), response.id));
                     if self.take_focus(&errors, &location) {
                         response.request_focus();
+                    }
+                    let family = self
+                        .wizard
+                        .solver_family
+                        .unwrap_or(SolverFamily::SteadyIncompressibleRans);
+                    for field in BoundaryField::ALL {
+                        self.commit_requested |= render_condition_choice(
+                            ui,
+                            &mut self.wizard.patch_roles[index],
+                            field,
+                            family,
+                        );
                     }
                 }
                 match self.visible_error(&errors, &location, false) {
@@ -594,6 +739,9 @@ impl CaseSetupWizard {
                 "Turbulence length scale (m)",
             ),
             (FieldId::KinematicViscosity, "Kinematic viscosity (m^2/s)"),
+            // PHY-16: the flow direction.
+            (FieldId::AngleOfAttack, "Angle of attack (deg)"),
+            (FieldId::Sideslip, "Sideslip angle (deg)"),
         ];
         for (id, label) in fields {
             let location = ErrorLocation::Field(id);
@@ -617,6 +765,7 @@ impl CaseSetupWizard {
         }
 
         self.render_force_monitoring(ui, &errors);
+        self.render_function_objects(ui, &errors);
 
         let label = ui.label("Turbulence model");
         let model = &mut self.wizard.schemes.turbulence_model;
@@ -637,6 +786,131 @@ impl CaseSetupWizard {
             .response
             .labelled_by(label.id);
         self.commit_requested |= selected;
+
+        // PHY-05: the wall treatment, with its error (k-epsilon cannot resolve the wall).
+        let label = ui.label(WALL_TREATMENT_FIELD);
+        let treatment = &mut self.wizard.wall_treatment;
+        let mut selected = false;
+        let response = egui::ComboBox::from_id_source("case_setup_wall_treatment")
+            .selected_text(treatment.label())
+            .show_ui(ui, |ui| {
+                for candidate in WallTreatment::ALL {
+                    selected |= crate::widgets::selectable::selectable_value(
+                        ui,
+                        treatment,
+                        candidate,
+                        candidate.label(),
+                    )
+                    .changed();
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        self.commit_requested |= selected;
+        let location = ErrorLocation::WallTreatment;
+        if self.take_focus(&errors, &location) {
+            response.request_focus();
+        }
+        if let Some(error) = self
+            .visible_error(&errors, &location, true)
+            .map(str::to_string)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
+    /// PHY-21: the function-object list — forces and force coefficients (switched by "Monitor
+    /// forces and moments" above), then probes (with their points), residuals, field averaging
+    /// and surface sampling, each unchecked until picked.
+    fn render_function_objects(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
+        ui.add_space(4.0);
+        ui.strong(FUNCTION_OBJECTS_HEADING);
+        ui.weak(format!(
+            "Forces and force coefficients: {} (\"{FORCE_MONITORING_LABEL}\" above)",
+            if self.wizard.force_monitoring {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+        let mut changed = false;
+        changed |= ui
+            .checkbox(&mut self.wizard.function_objects.probes, PROBES_LABEL)
+            .changed();
+        if self.wizard.function_objects.probes {
+            let unit = self
+                .length_unit
+                .map(LengthUnit::label)
+                .unwrap_or("no project unit");
+            let id = FieldId::ProbeLocations;
+            let location = ErrorLocation::Field(id);
+            let focus = self.take_focus(errors, &location);
+            let typed = !self.text_of(id).trim().is_empty();
+            let error = self
+                .visible_error(errors, &location, typed)
+                .map(str::to_string);
+            changed |= text_field(
+                ui,
+                &format!("Probe locations ({unit}; separate points with ';')"),
+                self.text_of_mut(id),
+                field_id(id),
+                error.as_deref(),
+                focus,
+            );
+        }
+        changed |= ui
+            .checkbox(&mut self.wizard.function_objects.residuals, RESIDUALS_LABEL)
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut self.wizard.function_objects.field_average,
+                FIELD_AVERAGE_LABEL,
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut self.wizard.function_objects.surface_sampling,
+                SURFACE_SAMPLING_LABEL,
+            )
+            .changed();
+        if let Some(error) = self
+            .visible_error(errors, &ErrorLocation::FunctionObjects, true)
+            .map(str::to_string)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        self.commit_requested |= changed;
+    }
+
+    /// PHY-21: the Review step's function-object line.
+    pub fn function_objects_review_line(&self) -> String {
+        let f = &self.wizard.function_objects;
+        let mut picked = Vec::new();
+        if self.wizard.force_monitoring {
+            picked.push("forces, force coefficients".to_string());
+        }
+        if f.probes {
+            let count = f
+                .probe_locations_text
+                .split(';')
+                .filter(|p| !p.trim().is_empty())
+                .count();
+            picked.push(format!("probes ({count} points)"));
+        }
+        if f.residuals {
+            picked.push("residuals".to_string());
+        }
+        if f.field_average {
+            picked.push("field averaging".to_string());
+        }
+        if f.surface_sampling {
+            picked.push("surface sampling".to_string());
+        }
+        if picked.is_empty() {
+            "Function objects: none".to_string()
+        } else {
+            format!("Function objects: {}", picked.join(", "))
+        }
     }
 
     /// TOR-03-U7VCOFp / TOR-03-N4s1gMg / TOR-03-PgMEjaV: the "Monitor forces and moments"
@@ -684,6 +958,10 @@ impl CaseSetupWizard {
             (
                 FieldId::LiftDirection,
                 "Lift direction (x, y, z)".to_string(),
+            ),
+            (
+                FieldId::ReferencePressure,
+                "Reference pressure (Pa, blank = 0)".to_string(),
             ),
         ];
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -762,6 +1040,39 @@ impl CaseSetupWizard {
             self.wizard.schemes = SchemeDefaults::default();
             self.commit_requested = true;
         }
+
+        // PHY-07: the steady run's iteration count, convergence targets and relaxation.
+        ui.separator();
+        ui.strong("Solver controls");
+        for (id, label) in SOLVER_CONTROL_FIELDS {
+            let location = ErrorLocation::Field(id);
+            let focus = self.take_focus(&errors, &location);
+            let error = self
+                .visible_error(&errors, &location, true)
+                .map(str::to_string);
+            self.commit_requested |= text_field(
+                ui,
+                label,
+                self.text_of_mut(id),
+                field_id(id),
+                error.as_deref(),
+                focus,
+            );
+        }
+        self.commit_requested |= ui
+            .checkbox(
+                &mut self.wizard.controls.simplec,
+                "Use SIMPLEC (consistent) pressure-velocity coupling",
+            )
+            .changed();
+        if ui.button("Reset solver controls to defaults").clicked() {
+            self.wizard.controls = SolverControls {
+                angle_of_attack_text: self.wizard.controls.angle_of_attack_text.clone(),
+                sideslip_text: self.wizard.controls.sideslip_text.clone(),
+                ..SolverControls::default()
+            };
+            self.commit_requested = true;
+        }
     }
 
     /// The hint shown under a field still holding its declared default (TOR-03-IKDRVS2).
@@ -815,6 +1126,8 @@ impl CaseSetupWizard {
                 "m",
             ),
             (FieldId::KinematicViscosity, "Kinematic viscosity", "m^2/s"),
+            (FieldId::AngleOfAttack, "Angle of attack", "deg"),
+            (FieldId::Sideslip, "Sideslip angle", "deg"),
         ] {
             let text = self.text_of(id).trim();
             let text = if text.is_empty() { "—" } else { text };
@@ -826,6 +1139,38 @@ impl CaseSetupWizard {
         ));
         for line in self.force_monitoring_review_lines() {
             ui.label(line);
+        }
+        ui.label(self.function_objects_review_line());
+        for (id, label) in SOLVER_CONTROL_FIELDS {
+            let text = self.text_of(id).trim();
+            ui.label(format!(
+                "{label}: {}",
+                if text.is_empty() { "—" } else { text }
+            ));
+        }
+        ui.label(format!(
+            "SIMPLEC: {}",
+            if self.wizard.controls.simplec {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+
+        ui.separator();
+        use crate::screens::raw_file_editor::RawEditAction;
+        match self.raw_editor.ui(ui, &self.wizard, self.length_unit) {
+            RawEditAction::None => {}
+            RawEditAction::Save { path, text } => {
+                tracing::info!("case setup: saved a raw edit of {path}");
+                self.wizard.raw_overrides.insert(path, text);
+                self.commit_requested = true;
+            }
+            RawEditAction::Revert { path } => {
+                tracing::info!("case setup: reverted the raw edit of {path}");
+                self.wizard.raw_overrides.remove(&path);
+                self.commit_requested = true;
+            }
         }
 
         let errors = self.wizard.all_errors(self.length_unit);
@@ -852,7 +1197,8 @@ impl CaseSetupWizard {
     /// Review step's force and moment lines — "Force and moment monitoring: off", or every value
     /// the force function objects will be written with, with its unit: the moment centre and
     /// reference lengths in the project's unit (as entered), the density, the freestream speed
-    /// (the inlet speed), and the unit drag and lift directions with the derived pitch axis.
+    /// (the inlet speed), the PRJ-09 reference pressure, and the unit drag and lift directions
+    /// with the derived pitch axis.
     pub fn force_monitoring_review_lines(&self) -> Vec<String> {
         if !self.wizard.force_monitoring {
             return vec!["Force and moment monitoring: off".to_string()];
@@ -885,6 +1231,11 @@ impl CaseSetupWizard {
             format!(
                 "Freestream speed: {} m/s (the inlet speed)",
                 shown(&w.inlet_velocity_text)
+            ),
+            format!(
+                "Reference pressure: {} Pa",
+                refs.map(|r| r.p_ref_pa.to_string())
+                    .unwrap_or_else(|| shown(&w.reference_pressure_text))
             ),
             format!("Drag direction: {}", direction(refs.map(|r| r.drag_dir))),
             format!("Lift direction: {}", direction(refs.map(|r| r.lift_dir))),
@@ -964,6 +1315,46 @@ impl CaseSetupWizard {
             self.step_index += 1;
         }
     }
+}
+
+/// PHY-14: the condition-type control for one field of one patch: "Default (<type>)" — the
+/// role's type — then only the types valid for that field. Labelled "<field> for <patch>".
+/// Returns whether the choice changed.
+fn render_condition_choice(
+    ui: &mut egui::Ui,
+    assignment: &mut PatchAssignment,
+    field: BoundaryField,
+    family: SolverFamily,
+) -> bool {
+    let default_text = match assignment.role {
+        Some(role) => format!("Default ({})", field.role_default(role).keyword()),
+        None => "Default (choose a role)".to_string(),
+    };
+    let selected_text = match assignment.chosen_condition(field) {
+        Some(c) => c.keyword().to_string(),
+        None => default_text.clone(),
+    };
+    let label = format!("{} for {}", field.label(), assignment.patch_name);
+    let choice = assignment.chosen_condition_mut(field);
+    let mut changed = false;
+    egui::ComboBox::from_id_source(("patch_condition", field.file(), label.clone()))
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            changed |= crate::widgets::selectable::selectable_value(ui, choice, None, default_text)
+                .changed();
+            for condition in field.valid_conditions(family) {
+                changed |= crate::widgets::selectable::selectable_value(
+                    ui,
+                    choice,
+                    Some(*condition),
+                    condition.keyword(),
+                )
+                .changed();
+            }
+        })
+        .response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &label));
+    changed
 }
 
 #[cfg(test)]
@@ -1330,6 +1721,168 @@ mod tests {
         assert_eq!(h.focused(), Some(inlet_velocity_field_id()));
     }
 
+    // ---- PHY-05 ------------------------------------------------------------------------
+
+    /// PHY-05: the Boundary Conditions step asks for the wall treatment. Picking "Resolve the
+    /// wall" with k-epsilon is refused on Next with the fix next to the control; with
+    /// Spalart-Allmaras (now offered) the step accepts it.
+    #[test]
+    fn test_phy_05_wall_treatment_and_spalart_allmaras_on_the_boundary_conditions_step() {
+        let dir = unique_dir("phy05");
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("inlet", "patch"), ("outlet", "patch")]),
+        );
+        wizard.wizard.patch_roles[0].role = Some(PatchRole::Inlet);
+        wizard.wizard.patch_roles[1].role = Some(PatchRole::Outlet);
+        let mut h = Harness::new(wizard, dir);
+        h.size = egui::vec2(1024.0, 2400.0);
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+        h.type_into(field_id(FieldId::InletVelocity), "20");
+        h.type_into(field_id(FieldId::TurbulenceIntensity), "5");
+        h.type_into(field_id(FieldId::TurbulenceLengthScale), "0.01");
+
+        h.click_text(WallTreatment::WallFunctions.label());
+        h.click_text(WallTreatment::ResolveWall.label());
+        assert_eq!(h.wizard.wizard.wall_treatment, WallTreatment::ResolveWall);
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+        assert!(
+            text_list(&output)
+                .iter()
+                .any(|t| t.starts_with("k-epsilon cannot resolve the wall")),
+            "the refusal is shown next to the control"
+        );
+
+        h.click_text("kEpsilon");
+        h.click_text("SpalartAllmaras");
+        assert_eq!(
+            h.wizard.wizard.schemes.turbulence_model,
+            TurbulenceModel::SpalartAllmaras
+        );
+        h.click_text("Next");
+        assert_ne!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+    }
+
+    // ---- PHY-14 ------------------------------------------------------------------------
+
+    /// PHY-14: each patch row has a Velocity (U) and a Pressure (p) condition control. The
+    /// pressure list offers only pressure types (no noSlip), the velocity list only velocity
+    /// types (no totalPressure); picking one is what the wizard holds.
+    #[test]
+    fn test_phy_14_condition_type_per_field_offers_only_that_fields_types() {
+        let dir = unique_dir("phy14");
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("outlet", "patch")]),
+        );
+        wizard.wizard.patch_roles[0].role = Some(PatchRole::Outlet);
+        let mut h = Harness::new(wizard, dir);
+        let output = h.settle();
+        let shown = text_list(&output);
+        assert!(shown.contains(&"Velocity (U)".to_string()));
+        assert!(shown.contains(&"Pressure (p)".to_string()));
+        assert!(
+            shown.contains(&"Default (zeroGradient)".to_string()),
+            "U on an outlet"
+        );
+        assert!(
+            shown.contains(&"Default (fixedValue)".to_string()),
+            "p on an outlet"
+        );
+
+        // The pressure list.
+        let p_rect = rect_of(&output, "Default (fixedValue)");
+        let listed = text_list(&h.click_at(p_rect.center()));
+        assert!(listed.contains(&"totalPressure".to_string()));
+        assert!(listed.contains(&"freestreamPressure".to_string()));
+        for velocity_only in [
+            "noSlip",
+            "slip",
+            "pressureInletOutletVelocity",
+            "freestreamVelocity",
+        ] {
+            assert!(
+                !listed.contains(&velocity_only.to_string()),
+                "{velocity_only} offered for p"
+            );
+        }
+        h.click_text("totalPressure");
+        assert_eq!(
+            h.wizard.wizard.patch_roles[0].pressure_condition,
+            Some(case_writer::wizard_state::FieldCondition::TotalPressure)
+        );
+
+        // The velocity list.
+        let output = h.settle();
+        let listed = text_list(&h.click_at(rect_of(&output, "Default (zeroGradient)").center()));
+        assert!(listed.contains(&"noSlip".to_string()));
+        for pressure_only in ["totalPressure", "freestreamPressure"] {
+            let count = listed
+                .iter()
+                .filter(|t| t.as_str() == pressure_only)
+                .count();
+            // totalPressure is still the p control's selected text, once; never in the U list.
+            assert!(
+                count <= usize::from(pressure_only == "totalPressure"),
+                "{pressure_only} offered for U"
+            );
+        }
+    }
+
+    // ---- PHY-07 / PHY-16 ---------------------------------------------------------------
+
+    /// PHY-07: the Numerics step shows the solver controls prefilled with their declared
+    /// defaults; an out-of-range relaxation factor blocks Next with its message under the field
+    /// and focus on it; the corrected value is what the wizard holds.
+    #[test]
+    fn test_phy_07_numerics_step_solver_controls_validate_and_focus() {
+        let dir = unique_dir("phy07");
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("domain", "patch")]),
+        );
+        wizard.wizard.patch_roles[0].role = Some(PatchRole::Freestream);
+        fill_valid_values(&mut wizard);
+        let mut h = Harness::new(wizard, dir);
+        h.click_text("Next");
+        // PHY-16: the flow angles sit on the Boundary Conditions step, prefilled with 0.
+        let shown = text_list(&h.settle());
+        assert!(
+            shown.contains(&"Angle of attack (deg)".to_string()),
+            "{shown:?}"
+        );
+        assert!(shown.contains(&"Sideslip angle (deg)".to_string()));
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Numerics);
+        let shown = text_list(&h.settle());
+        for (_, label) in SOLVER_CONTROL_FIELDS {
+            assert!(
+                shown.contains(&label.to_string()),
+                "{label} missing: {shown:?}"
+            );
+        }
+        assert_eq!(h.wizard.wizard.controls.iterations_text, "1000");
+
+        h.wizard.wizard.controls.relaxation_u_text.clear();
+        h.type_into(field_id(FieldId::RelaxationU), "1.5");
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Numerics);
+        let message = "Relaxation factor for U must be at most 1. Enter a value such as 0.7.";
+        assert!(text_list(&output).contains(&message.to_string()));
+        assert_eq!(h.focused(), Some(field_id(FieldId::RelaxationU)));
+
+        h.wizard.wizard.controls.relaxation_u_text.clear();
+        h.type_into(field_id(FieldId::RelaxationU), "0.9");
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Review);
+        assert_eq!(h.wizard.wizard.controls.relaxation_u_text, "0.9");
+    }
+
     // ---- TOR-03-sQ3UyPe -----------------------------------------------------------------
 
     /// TOR-03-sQ3UyPe: Given the wizard has one invalid field on an earlier step (inlet velocity
@@ -1475,6 +2028,89 @@ mod tests {
         let u = std::fs::read_to_string(dir.join("0/U")).unwrap();
         assert!(u.contains("type freestreamVelocity;"));
         assert!(u.contains("freestreamValue uniform (20 0 0);"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PHY-22: on the Review step the user previews each generated file, edits its raw text;
+    /// a syntax error blocks the save and shows its line; a valid edit is saved, recorded in the
+    /// change history, and written by Solve in place of the generated file.
+    #[test]
+    fn test_phy22_preview_raw_edit_syntax_error_blocks_save() {
+        let dir = meshed_case_dir("phy22");
+        let mut h = Harness::new(CaseSetupWizard::default(), dir.clone());
+        h.size = egui::vec2(1024.0, 3200.0);
+        h.geometry = geometry_patches(&["wing"]);
+        h.click_text("Select a solver family");
+        h.click_text("Steady incompressible RANS (simpleFoam)");
+        h.click_text("—");
+        h.click_text("Freestream");
+        h.click_text("Next");
+        h.type_into(inlet_velocity_field_id(), "20");
+        h.type_into(field_id(FieldId::TurbulenceIntensity), "5");
+        h.type_into(field_id(FieldId::TurbulenceLengthScale), "0.01");
+        h.click_text("Next");
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Review);
+        h.wizard.take_all_history();
+
+        h.click_text("Generated files (preview and edit)");
+        let output = h.click_text("system/fvSchemes");
+        assert!(text_list(&output).contains(&"Raw text of system/fvSchemes".to_string()));
+        let generated = h.wizard.raw_editor.text.clone();
+        assert!(generated.contains("ddtSchemes"), "{generated}");
+
+        // A missing ';' (as typed in the editor) blocks the save and names the line.
+        let line = generated
+            .lines()
+            .position(|l| l.contains("steadyState;"))
+            .expect("ddt line")
+            + 1;
+        h.wizard.raw_editor.text = generated.replacen("steadyState;", "steadyState", 1);
+        let output = h.click_text("Save edit");
+        let shown = text_list(&output);
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.starts_with(&format!("Not saved: Line {line}: "))),
+            "{shown:?}"
+        );
+        assert!(h.wizard.wizard.raw_overrides.is_empty());
+
+        // Fixed: saved, and Solve writes it.
+        let edited = generated.replacen("steadyState;", "steadyState; // by hand", 1);
+        h.wizard.raw_editor.text = edited.clone();
+        h.click_text("Save edit");
+        assert_eq!(
+            h.wizard.wizard.raw_overrides.get("system/fvSchemes"),
+            Some(&edited)
+        );
+        h.click_text("Solve");
+        assert!(h.wizard.solved, "{:?}", h.wizard.error_messages);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("system/fvSchemes")).unwrap(),
+            edited
+        );
+        let history = h.wizard.take_all_history();
+        assert!(
+            history
+                .iter()
+                .any(|e| e.field.as_deref() == Some("Raw edit (system/fvSchemes)")),
+            "{history:?}"
+        );
+
+        // Back on the Review step (what reopening the case setup does), Revert goes back to
+        // the generated text and is recorded too.
+        h.wizard.solved = false;
+        h.click_text("Revert to generated");
+        assert!(h.wizard.wizard.raw_overrides.is_empty());
+        h.settle();
+        let history = h.wizard.take_all_history();
+        assert!(
+            history
+                .iter()
+                .any(|e| e.new_value.as_deref() == Some("generated")),
+            "{history:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1816,6 +2452,75 @@ mod tests {
             !control.contains("type            forceCoeffs;"),
             "{control}"
         );
+    }
+
+    /// PHY-21 — Given a millimetre project whose mesh has the Wall patch "wing", When the user
+    /// opens the Boundary Conditions step, Then the function-object list shows every choice
+    /// unchecked; When Probes is checked, Then "Next" with no points names the problem and the
+    /// fix; When a point is typed and residuals, field averaging and surface sampling are
+    /// checked and Solve is clicked, Then each is in controlDict (PHY-21.1) and the Review step
+    /// lists them.
+    #[test]
+    fn test_phy_21_pick_function_objects_from_the_list_and_solve() {
+        let mut h = wing_wizard("phy21", LengthUnit::Millimetre);
+        let output = h.settle();
+        let texts = text_list(&output);
+        for label in [
+            FUNCTION_OBJECTS_HEADING,
+            PROBES_LABEL,
+            RESIDUALS_LABEL,
+            FIELD_AVERAGE_LABEL,
+            SURFACE_SAMPLING_LABEL,
+        ] {
+            assert!(texts.contains(&label.to_string()), "{label}: {texts:?}");
+        }
+        assert_eq!(
+            h.wizard.wizard.function_objects,
+            case_writer::wizard_state::FunctionObjectChoices::default()
+        );
+        h.click_text(PROBES_LABEL);
+        assert!(h.wizard.wizard.function_objects.probes);
+        let output = h.click_text("Next");
+        assert!(
+            text_list(&output)
+                .iter()
+                .any(|t| t.starts_with("Probe locations are required while Probes is selected")),
+            "{:?}",
+            text_list(&output)
+        );
+        h.type_into(
+            field_id(FieldId::ProbeLocations),
+            "(500, 0, 0); (1000, 0, 100)",
+        );
+        h.click_text(RESIDUALS_LABEL);
+        h.click_text(FIELD_AVERAGE_LABEL);
+        h.click_text(SURFACE_SAMPLING_LABEL);
+        h.click_text("Next");
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::Review);
+        assert!(
+            text_list(&output).contains(
+                &"Function objects: probes (2 points), residuals, field averaging, surface \
+                  sampling"
+                    .to_string()
+            ),
+            "{:?}",
+            text_list(&output)
+        );
+        h.click_text("Solve");
+        assert!(h.wizard.solved, "{:?}", h.wizard.error_messages);
+        let control = std::fs::read_to_string(h.case_dir.join("system/controlDict")).unwrap();
+        for line in [
+            "type            probes;",
+            "(0.5 0 0)",
+            "(1 0 0.1)",
+            "type            solverInfo;",
+            "type            fieldAverage;",
+            "type            surfaces;",
+            "patches (wing);",
+        ] {
+            assert!(control.contains(line), "{line} missing: {control}");
+        }
     }
 
     /// TOR-03-N4s1gMg — Given a millimetre project whose mesh has the Wall patch "wing", When

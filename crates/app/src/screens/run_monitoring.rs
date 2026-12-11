@@ -11,6 +11,8 @@ use crate::widgets::skippable::add_enabled_skippable;
 use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
+use run_control::live_parameters::{self, LiveParameter};
+use run_control::restart::{apply_restart, restart_log_line, written_times, RestartPoint};
 use run_control::session::{RunEvent, RunFailure, RunSession, RunStatus};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -39,6 +41,21 @@ pub const STOP_BUTTON: &str = "Stop";
 pub const KILL_NOW_BUTTON: &str = "Kill now";
 /// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
 pub const RESUME_BUTTON: &str = "Resume";
+
+/// RUN-09: the title of the confirmation shown before a restart clears later results.
+pub const CLEAR_RESULTS_DIALOG_TITLE: &str = "Clear later results?";
+
+/// RUN-09: which restart option the Stopped / ended run control has selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestartChoice {
+    /// Continue from the newest written time (the default; a Stop already set it up).
+    #[default]
+    Latest,
+    /// Start from the time chosen in the time list.
+    Selected,
+    /// Start again from the first (initial-conditions) time.
+    Start,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenState {
@@ -107,6 +124,11 @@ pub struct RunMonitoring {
     /// one; the same project core count the Mesh Workspace uses (TOR-02-beIdTso; `gui.rs`
     /// keeps the two in step).
     pub cores: CoreCountField,
+    /// RUN-05: how a parallel run splits the mesh. Kept in the case's own
+    /// `system/decomposeParDict`, read back when the case changes (`load_decomposition_for`).
+    pub decomposition: case_writer::dict_writer::DecompositionMethod,
+    /// The case `decomposition` was last read from.
+    decomposition_case: Option<PathBuf>,
     /// TOR-04-vLvHbD1: the monitored-quantity convergence criterion the user has configured, if
     /// any — applied to the session on `begin_run`.
     pub convergence_criterion: Option<ConvergenceCriterion>,
@@ -132,6 +154,44 @@ pub struct RunMonitoring {
     delete_focus: crate::widgets::modal::ModalFocus,
     /// Issue #98 review: move focus to the restored Run control (`focus_restored_control`).
     focus_after_refusal: bool,
+    /// REL-09: reads the free space on the case's drive (swapped in tests).
+    pub disk_probe: fn(&std::path::Path) -> std::io::Result<u64>,
+    /// REL-09: when the free space was last checked during a run.
+    last_disk_check: Option<std::time::Instant>,
+    /// REL-09: the under-5-GB warning, shown above the plots while it holds.
+    pub disk_warning: Option<String>,
+    /// REL-09: the run was stopped because the disk fell under 1 GB.
+    disk_paused: bool,
+    /// RUN-08: the end time, write interval and time step fields shown while a run runs, in
+    /// `LiveParameter::ALL` order, as typed.
+    pub live_values: [String; 3],
+    /// RUN-08: the last Apply's validation or write error, shown under the fields.
+    pub live_error: Option<String>,
+    /// RUN-08: applied changes still to be written to the change history (`take_pending_history`).
+    pending_history: Vec<change_history::ChangeEntry>,
+    /// MON-03: the residual fields the user cleared from the plot (kept in the app state file,
+    /// so the choice survives a restart). Every other field the solver solves is plotted.
+    pub hidden_residuals: std::collections::BTreeSet<String>,
+    /// MON-09: the residual plot's series, appended to as samples arrive and drawn decimated,
+    /// instead of rebuilt from every sample each frame.
+    residual_series: std::cell::RefCell<crate::screens::plot_series::ResidualSeries>,
+    /// REL-11: the current run's solver process is in the Run History.
+    recorded_process: bool,
+    /// RUN-09: the restart option, the time picked for `Selected`, and whether results written
+    /// after the restart time are cleared.
+    pub restart_choice: RestartChoice,
+    pub restart_time: String,
+    pub clear_later_results: bool,
+    /// RUN-09: the case's written times, read when a run ends (offered for `Selected`).
+    pub restart_times: Vec<String>,
+    /// RUN-09: the restart the next `begin_run` applies (set by the Resume / Run click).
+    pending_restart: Option<(RestartPoint, bool)>,
+    /// RUN-09 + UX Baseline "Destructive actions": the "Clear later results?" confirmation.
+    pub restart_confirm: bool,
+    /// RUN-17: the in-app view of the run's `log.<solver>` file.
+    pub log_view: crate::screens::log_view::LogView,
+    restart_confirm_needs_initial_focus: bool,
+    restart_focus: crate::widgets::modal::ModalFocus,
 }
 
 impl Default for RunMonitoring {
@@ -147,6 +207,8 @@ impl Default for RunMonitoring {
             history_path: std::env::temp_dir().join("stokesfoam.runs.json"),
             deleted_ids: HashSet::new(),
             cores: CoreCountField::detect(),
+            decomposition: Default::default(),
+            decomposition_case: None,
             convergence_criterion: None,
             convergence_quantity: MonitoredQuantity::Cd,
             convergence_tolerance_percent: "0.1".to_string(),
@@ -161,9 +223,36 @@ impl Default for RunMonitoring {
             delete_confirm_needs_initial_focus: true,
             delete_focus: crate::widgets::modal::ModalFocus::default(),
             focus_after_refusal: false,
+            disk_probe: project_store::disk_space::free_bytes,
+            last_disk_check: None,
+            disk_warning: None,
+            disk_paused: false,
+            live_values: Default::default(),
+            live_error: None,
+            pending_history: Vec::new(),
+            hidden_residuals: Default::default(),
+            residual_series: Default::default(),
+            recorded_process: false,
+            restart_choice: RestartChoice::Latest,
+            restart_time: String::new(),
+            clear_later_results: false,
+            restart_times: Vec::new(),
+            pending_restart: None,
+            restart_confirm: false,
+            log_view: Default::default(),
+            restart_confirm_needs_initial_focus: true,
+            restart_focus: crate::widgets::modal::ModalFocus::default(),
         }
     }
 }
+
+/// RUN-08: the id of a live run-parameter field.
+pub fn live_field_id(parameter: LiveParameter) -> egui::Id {
+    egui::Id::new(("live_run_parameter", parameter.keyword()))
+}
+
+/// REL-09: how often a running solve re-checks the free space.
+pub const DISK_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 static RUN_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -173,7 +262,7 @@ fn next_run_id() -> String {
 }
 
 /// TOR-04-g5MAzhl: the banner for a run that could not start at all.
-fn start_failure_banner(error: BackendError) -> ErrorBanner {
+pub fn start_failure_banner(error: BackendError) -> ErrorBanner {
     match error {
         BackendError::Unreachable { distribution } => ErrorBanner::new(
             format!(
@@ -192,7 +281,9 @@ fn start_failure_banner(error: BackendError) -> ErrorBanner {
 
 /// TOR-04-g5MAzhl: the banner for a run that stopped unexpectedly — each cause named as itself.
 /// Only a lost distribution gets the "WSL2 distribution became unreachable" text.
-fn failure_banner(failure: &RunFailure) -> ErrorBanner {
+/// RUN-12: a program's own non-zero exit is explained from `log` (the run's solver log) when it
+/// shows the cause.
+fn failure_banner(failure: &RunFailure, log: &str) -> ErrorBanner {
     match failure {
         RunFailure::Unreachable { .. } => ErrorBanner::solver_stopped_unexpectedly(),
         RunFailure::OpenFoamNotInstalled {
@@ -203,7 +294,20 @@ fn failure_banner(failure: &RunFailure) -> ErrorBanner {
             distribution,
             program,
         } => ErrorBanner::openfoam_program_missing(distribution, program),
-        RunFailure::ProgramExited { program, code } => ErrorBanner::solver_crashed(program, *code),
+        RunFailure::ProgramExited { program, code } => {
+            match run_control::failure_cause::diagnose(log, Some(*code)) {
+                Some(cause) => ErrorBanner::solver_failed_with_cause(program, *code, &cause),
+                None => ErrorBanner::solver_crashed(program, *code),
+            }
+        }
+        RunFailure::EndedUnobserved { program } => ErrorBanner::new(
+            format!(
+                "The solver process stopped unexpectedly: {program} ended while StokesFOAM was \
+                 closed, without finishing its run."
+            ),
+            "Open the run's log from Run History to see why, fix the cause, then click Retry.",
+            "Retry",
+        ),
         RunFailure::StartFailed(message) => ErrorBanner::new(
             format!("The solver process stopped unexpectedly: the next stage could not start ({message})"),
             "Click Retry to run the case again.",
@@ -268,6 +372,9 @@ impl RunMonitoring {
             self.history = loaded;
         }
         self.run_message = None;
+        // RUN-09 / REL-15: the run this one restarts (if the Resume / Run control started it).
+        let restart = self.pending_restart.take();
+        let previous = self.session.take();
         let Some(num_cores) = self.cores.value else {
             self.session = None;
             self.error = Some(ErrorBanner::new(
@@ -279,24 +386,95 @@ impl RunMonitoring {
             return;
         };
 
-        match RunSession::start(installation, case_dir, make_backend(), num_cores) {
+        // REL-09: no run starts on a disk under 1 GB; under 5 GB it starts with a warning.
+        self.disk_paused = false;
+        if let Some(banner) = self.check_disk_space(case_dir) {
+            self.session = None;
+            self.error = Some(banner);
+            self.state = ScreenState::Error;
+            return;
+        }
+        // RUN-05: the chosen method goes into the case; the session's decomposePar keeps it.
+        if num_cores > 1 {
+            if let Err(e) = case_writer::dict_writer::write_decompose_par_dict_with(
+                case_dir,
+                num_cores,
+                self.decomposition,
+            ) {
+                tracing::warn!("could not write the decomposition method: {e}");
+            }
+        }
+        self.decomposition_case = Some(case_dir.to_path_buf());
+        // RUN-09: the chosen restart goes into the case's controlDict (and later results are
+        // cleared, if asked) before the solver starts.
+        let mut restart_line = None;
+        let mut restart_start = None;
+        let mut continues = None;
+        if let Some((point, clear)) = &restart {
+            match apply_restart(case_dir, point, *clear) {
+                Ok(plan) => {
+                    let line = restart_log_line(&plan);
+                    tracing::info!("{line}");
+                    restart_line = Some(line);
+                    restart_start = plan.start_time.parse::<f64>().ok();
+                    // REL-15: a stopped run resumed from its latest time continues the same
+                    // record, plots and log.
+                    continues = previous.filter(|p| {
+                        *point == RestartPoint::Latest
+                            && p.status == RunStatus::Stopped
+                            && p.case_dir() == case_dir
+                    });
+                }
+                Err(e) => {
+                    self.session = None;
+                    self.error = Some(ErrorBanner::new(
+                        format!("Could not restart the solver: {e}"),
+                        "Click Retry once that is fixed.",
+                        "Retry",
+                    ));
+                    self.state = ScreenState::Error;
+                    return;
+                }
+            }
+        }
+        // REL-11: the solver is detached, so it carries on if the app stops.
+        match RunSession::start_with(installation, case_dir, make_backend(), num_cores, true) {
             Ok(mut session) => {
                 session.convergence_criterion = self.convergence_criterion;
-                let id = next_run_id();
-                self.current_run_id = Some(id.clone());
-                self.history.push(RunRecord {
-                    id,
-                    started_at,
-                    status: RunStatusRecord::Running,
-                    source: RunSource::Interactive,
-                    log_path: None,
-                    locked: false,
-                    case_dir: Some(case_dir.to_path_buf()),
-                    final_iteration: None,
-                });
+                if let Some(line) = &restart_line {
+                    session.prepend_log_line(line);
+                }
+                let continued_id = continues
+                    .as_ref()
+                    .and(self.current_run_id.clone())
+                    .filter(|id| self.history.records.iter().any(|r| &r.id == id));
+                if let Some(id) = continued_id {
+                    if let Some(previous) = &continues {
+                        session.continue_from(previous, restart_start);
+                    }
+                    self.history
+                        .update_status(&id, RunStatusRecord::Running, None);
+                } else {
+                    let id = next_run_id();
+                    self.current_run_id = Some(id.clone());
+                    self.history.push(RunRecord {
+                        id,
+                        started_at,
+                        status: RunStatusRecord::Running,
+                        source: RunSource::Interactive,
+                        log_path: None,
+                        locked: false,
+                        case_dir: Some(case_dir.to_path_buf()),
+                        final_iteration: None,
+                        solver_process: None,
+                        summary: Default::default(),
+                    });
+                }
                 self.save_history();
+                self.recorded_process = false;
                 self.session = Some(session);
                 self.error = None;
+                self.load_live_values();
                 self.run_started_at = Some(std::time::Instant::now());
                 self.state = ScreenState::Loading;
             }
@@ -391,10 +569,26 @@ impl RunMonitoring {
     /// Called once per frame (whichever tab is showing) while a run is in flight. Returns the
     /// event the caller must act on.
     pub fn poll(&mut self) -> RunMonitoringEvent {
+        self.poll_disk_space();
         let Some(session) = &mut self.session else {
             return RunMonitoringEvent::None;
         };
         let event = session.poll();
+        // REL-11: once the solver's Linux id is known, the Run History records it, so a later
+        // start of the app can reconnect to it.
+        let process = (!self.recorded_process)
+            .then(|| session.solver_process())
+            .flatten();
+        if let (Some(process), Some(id)) = (process, self.current_run_id.clone()) {
+            let record =
+                run_control::history::SolverProcessRecord::new(&process, session.num_cores());
+            self.history.set_solver_process(&id, Some(record));
+            self.recorded_process = true;
+            self.save_history();
+        }
+        let Some(session) = &mut self.session else {
+            return RunMonitoringEvent::None;
+        };
         match event {
             RunEvent::Progress => {
                 if self.state == ScreenState::Loading && !session.samples().is_empty() {
@@ -414,7 +608,7 @@ impl RunMonitoring {
             }
             RunEvent::Failed(failure) => {
                 tracing::error!("solver run failed: {failure}");
-                self.error = Some(failure_banner(&failure));
+                self.error = Some(failure_banner(&failure, session.log_text()));
                 self.state = ScreenState::Error;
                 self.finish_run(RunStatusRecord::Failed);
                 RunMonitoringEvent::None
@@ -422,7 +616,9 @@ impl RunMonitoring {
             // Issue #101: the stopped solver has really ended — only now is the run Stopped
             // (and Resume offered).
             RunEvent::Stopped => {
-                if let Some(note) = session.stop_note.clone() {
+                // REL-09: a disk-space stop keeps its own message (free space, then Resume).
+                let note = session.stop_note.clone().filter(|_| !self.disk_paused);
+                if let Some(note) = note {
                     self.run_message = Some(ErrorBanner::new(
                         format!("The run was stopped, but not cleanly: {note}"),
                         "Click Resume to continue from the last written time.",
@@ -463,9 +659,255 @@ impl RunMonitoring {
             }
         };
         self.history.update_status(&id, status, log_path);
+        // REL-11: an ended run has no process to reconnect to.
+        self.history.set_solver_process(&id, None);
         let final_iteration = self.samples().last().map(|s| s.iteration);
         self.history.set_final_iteration(&id, final_iteration);
+        // PRJ-05: solver, mesh size, duration and final residuals, as in the log.
+        let started_at = self
+            .history
+            .records
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.started_at.clone())
+            .unwrap_or_default();
+        let mut summary = run_control::history::RunSummary::from_log(
+            &log_text,
+            &self.case_dir,
+            &started_at,
+            &change_history::now_rfc3339(),
+        );
+        if summary.solver.is_none() {
+            summary.solver = self.session.as_ref().map(|s| s.solver_label());
+        }
+        if summary.final_residuals.is_empty() {
+            summary.final_residuals =
+                run_control::history::RunSummary::final_residuals_of(self.samples());
+        }
+        self.history.set_summary(&id, summary);
         self.save_history();
+        self.refresh_restart_times();
+    }
+
+    /// RUN-09: re-reads the case's written times for the restart list; a picked time that is
+    /// no longer on disk falls back to the newest.
+    pub fn refresh_restart_times(&mut self) {
+        self.restart_times = written_times(&self.case_dir);
+        if !self.restart_times.contains(&self.restart_time) {
+            self.restart_time = self.restart_times.last().cloned().unwrap_or_default();
+        }
+    }
+
+    /// RUN-09: the restart the current choice asks for.
+    pub fn chosen_restart(&self) -> RestartPoint {
+        match self.restart_choice {
+            RestartChoice::Latest => RestartPoint::Latest,
+            RestartChoice::Selected => RestartPoint::Time(self.restart_time.clone()),
+            RestartChoice::Start => RestartPoint::Start,
+        }
+    }
+
+    /// RUN-09: the Resume / Run click. Clearing later results is irreversible, so it asks
+    /// first (`render_restart_confirm`); otherwise the restart is queued for `begin_run` and
+    /// `true` says to start now.
+    pub fn request_restart(&mut self) -> bool {
+        if self.clear_later_results {
+            self.restart_confirm = true;
+            self.restart_confirm_needs_initial_focus = true;
+            false
+        } else {
+            self.pending_restart = Some((self.chosen_restart(), false));
+            true
+        }
+    }
+
+    /// RUN-09: the restart options under Resume / Run — latest time, a chosen time, or the
+    /// start — and "Clear results after the restart time".
+    fn render_restart_options(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Restart from:");
+            ui.radio_value(
+                &mut self.restart_choice,
+                RestartChoice::Latest,
+                "Latest time",
+            );
+            ui.radio_value(
+                &mut self.restart_choice,
+                RestartChoice::Selected,
+                "Selected time",
+            );
+            if self.restart_choice == RestartChoice::Selected {
+                egui::ComboBox::from_label("Restart time")
+                    .selected_text(if self.restart_time.is_empty() {
+                        "no written times"
+                    } else {
+                        self.restart_time.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for time in self.restart_times.clone() {
+                            crate::widgets::selectable::selectable_value(
+                                ui,
+                                &mut self.restart_time,
+                                time.clone(),
+                                time,
+                            );
+                        }
+                    });
+            }
+            ui.radio_value(&mut self.restart_choice, RestartChoice::Start, "Start");
+        });
+        ui.checkbox(
+            &mut self.clear_later_results,
+            "Clear results written after the restart time",
+        );
+    }
+
+    /// MON-03: every field the solver has reported a residual for, sorted.
+    pub fn residual_fields(&self) -> std::collections::BTreeSet<String> {
+        let mut series = self.residual_series.borrow_mut();
+        series.sync(self.samples());
+        series.fields()
+    }
+
+    /// MON-03: the residual fields drawn in the plot — all of them except those cleared.
+    pub fn plotted_residual_fields(&self) -> Vec<String> {
+        self.residual_fields()
+            .into_iter()
+            .filter(|f| !self.hidden_residuals.contains(f))
+            .collect()
+    }
+
+    /// RUN-08: fills the live run-parameter fields from the case's controlDict.
+    pub fn load_live_values(&mut self) {
+        for (slot, parameter) in self.live_values.iter_mut().zip(LiveParameter::ALL) {
+            *slot = live_parameters::current_value(&self.case_dir, parameter).unwrap_or_default();
+        }
+        self.live_error = None;
+    }
+
+    /// RUN-08: writes the live fields into the running case's controlDict (the solver re-reads
+    /// it at its next step) and queues each changed value for the change history. On an
+    /// invalid value nothing is written and the error names the field and the fix.
+    pub fn apply_live_parameters(&mut self) {
+        let values: Vec<_> = LiveParameter::ALL
+            .into_iter()
+            .zip(self.live_values.iter().cloned())
+            .collect();
+        match live_parameters::apply(&self.case_dir, &values) {
+            Ok(changes) => {
+                self.live_error = None;
+                for (parameter, old, new) in changes {
+                    tracing::info!(
+                        "run parameter {} changed during the run",
+                        parameter.keyword()
+                    );
+                    self.pending_history
+                        .push(change_history::ChangeEntry::field_edit(
+                            parameter.label(),
+                            old,
+                            new,
+                        ));
+                }
+            }
+            Err(problem) => self.live_error = Some(problem),
+        }
+    }
+
+    /// RUN-08: the applied run-parameter changes not yet in the change history.
+    pub fn take_pending_history(&mut self) -> Vec<change_history::ChangeEntry> {
+        std::mem::take(&mut self.pending_history)
+    }
+
+    /// RUN-08: the end time, write interval and time step of the running case, editable, with
+    /// Apply; shown only while the solver runs.
+    fn render_live_parameters(&mut self, ui: &mut egui::Ui) {
+        if !self.is_running() || self.is_stopping() {
+            return;
+        }
+        ui.collapsing("Change run parameters", |ui| {
+            egui::Grid::new("live_run_parameters").show(ui, |ui| {
+                for (index, parameter) in LiveParameter::ALL.into_iter().enumerate() {
+                    let label = ui.label(parameter.label());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.live_values[index])
+                            .id(live_field_id(parameter))
+                            .desired_width(100.0),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+                }
+            });
+            if let Some(error) = &self.live_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if ui.button("Apply to running solver").clicked() {
+                self.apply_live_parameters();
+            }
+            ui.weak("The solver reads the new values at its next time step.");
+        });
+    }
+
+    /// REL-09: checks the free space on `case_dir`'s drive. Under 1 GB returns the banner that
+    /// refuses to write; under 5 GB sets `disk_warning`; otherwise clears it. A drive that
+    /// cannot be read is not guessed at: the check is skipped (logged).
+    fn check_disk_space(&mut self, case_dir: &std::path::Path) -> Option<ErrorBanner> {
+        use project_store::disk_space::{format_gb, level, DiskLevel};
+        let free = match (self.disk_probe)(case_dir) {
+            Ok(free) => free,
+            Err(e) => {
+                tracing::warn!("could not read the free disk space: {e}");
+                return None;
+            }
+        };
+        match level(free) {
+            DiskLevel::Ok => {
+                self.disk_warning = None;
+                None
+            }
+            DiskLevel::Low => {
+                self.disk_warning = Some(format!(
+                    "Low disk space: {} free on the project's drive. The run stops safely \
+                     below 1 GB. Free some space to keep it running.",
+                    format_gb(free)
+                ));
+                None
+            }
+            DiskLevel::Critical => Some(ErrorBanner::new(
+                format!(
+                    "Stopped writing to protect the project: only {} is free on the \
+                     project's drive (at least 1 GB is needed).",
+                    format_gb(free)
+                ),
+                "Free disk space on that drive, then click Resume (or Retry).",
+                "Dismiss",
+            )),
+        }
+    }
+
+    /// REL-09: during a run, re-checks the free space every `DISK_CHECK_INTERVAL`; under 1 GB
+    /// the run is stopped (resumable from its last written time) before the disk fills.
+    fn poll_disk_space(&mut self) {
+        let running = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.status == RunStatus::Running && !s.is_stopping());
+        if !running {
+            return;
+        }
+        let due = self
+            .last_disk_check
+            .is_none_or(|at| at.elapsed() >= DISK_CHECK_INTERVAL);
+        if !due {
+            return;
+        }
+        self.last_disk_check = Some(std::time::Instant::now());
+        let case_dir = self.case_dir.clone();
+        if let Some(banner) = self.check_disk_space(&case_dir) {
+            tracing::warn!("free disk space under 1 GB: stopping the run safely");
+            self.disk_paused = true;
+            self.stop();
+            self.run_message = Some(banner);
+        }
     }
 
     /// TOR-04-J9U9MFT / issue #101: stops the in-flight run — the solver is asked to stop, and
@@ -613,6 +1055,34 @@ impl RunMonitoring {
         }
     }
 
+    /// RUN-05: when the project's case is a different folder from last time, shows the method
+    /// that case's `decomposeParDict` names (Scotch when it has none).
+    pub fn load_decomposition_for(&mut self, case_dir: &std::path::Path) {
+        if self.decomposition_case.as_deref() == Some(case_dir) {
+            return;
+        }
+        self.decomposition =
+            case_writer::dict_writer::read_decomposition_method(case_dir).unwrap_or_default();
+        self.decomposition_case = Some(case_dir.to_path_buf());
+    }
+
+    /// RUN-05: writes a changed method into the case at once, so it is kept with the project.
+    fn save_decomposition(&self) {
+        let (Some(case_dir), Some(cores)) = (&self.decomposition_case, self.cores.value) else {
+            return;
+        };
+        if !case_dir.join("system").is_dir() {
+            return;
+        }
+        if let Err(e) = case_writer::dict_writer::write_decompose_par_dict_with(
+            case_dir,
+            cores,
+            self.decomposition,
+        ) {
+            tracing::warn!("could not save the decomposition method: {e}");
+        }
+    }
+
     /// TOR-04-RGQuJRC / TOR-04-vLvHbD1: the run settings panel — the core-count field
     /// (defaulting to physical cores minus one) and the monitored-quantity convergence-criterion
     /// editor (quantity, tolerance, window). UX Baseline "Forms": every field is labelled
@@ -622,6 +1092,29 @@ impl RunMonitoring {
         let mut action = RunSettingsAction::default();
         ui.label("Run settings");
         self.cores.ui(ui, "Core count", run_core_count_field_id());
+        // RUN-05: the decomposition method, used whenever the run has more than one core.
+        let before = self.decomposition;
+        ui.horizontal(|ui| {
+            let label = ui.label("Decomposition method");
+            egui::ComboBox::from_id_source("decomposition_method")
+                .selected_text(self.decomposition.label())
+                .show_ui(ui, |ui| {
+                    for method in case_writer::dict_writer::DecompositionMethod::ALL {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut self.decomposition,
+                            method,
+                            method.label(),
+                        );
+                    }
+                })
+                .response
+                .labelled_by(label.id)
+                .on_hover_text("Used when the core count is more than 1.");
+        });
+        if self.decomposition != before {
+            self.save_decomposition();
+        }
 
         ui.checkbox(&mut self.convergence_enabled, "Stop on monitored quantity");
         if self.convergence_enabled {
@@ -691,6 +1184,10 @@ impl RunMonitoring {
     pub fn render_populated_state(&mut self, ui: &mut egui::Ui) -> PopulatedAction {
         let mut action = PopulatedAction::default();
 
+        self.render_live_parameters(ui);
+        if let Some(warning) = &self.disk_warning {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
         if let Some(banner) = self.run_message.clone() {
             if ui
                 .push_id("run_message", |ui| banner.ui(ui))
@@ -698,6 +1195,14 @@ impl RunMonitoring {
                 .clicked()
             {
                 self.run_message = None;
+            }
+        }
+        // MON-01: the live iteration panel — time step, Courant number and clock time from the
+        // log's latest step (the iteration and run state are on the status line below).
+        if let Some(session) = &self.session {
+            let values = run_control::live_panel::LiveValues::from_log(session.log_text());
+            if values != run_control::live_panel::LiveValues::default() {
+                ui.label(values.panel_text());
             }
         }
         ui.horizontal(|ui| {
@@ -738,36 +1243,67 @@ impl RunMonitoring {
                 }
             }
             Some(RunStatus::Stopped) => {
+                self.render_restart_options(ui);
                 if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RESUME_BUTTON))
                     .clicked()
+                    && self.request_restart()
                 {
                     action.run_clicked = true;
                 }
             }
             _ => {
+                self.render_restart_options(ui);
                 if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RUN_BUTTON)).clicked()
+                    && self.request_restart()
                 {
                     action.run_clicked = true;
                 }
             }
         }
 
-        let samples = self.samples();
+        // MON-03: one checkbox per field the solver solves; a cleared field's line is gone
+        // from this same frame on.
+        let fields = self.residual_fields();
+        if !fields.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Show residuals:");
+                for field in &fields {
+                    let mut shown = !self.hidden_residuals.contains(field);
+                    if ui.checkbox(&mut shown, field).changed() {
+                        if shown {
+                            self.hidden_residuals.remove(field);
+                        } else {
+                            self.hidden_residuals.insert(field.clone());
+                        }
+                    }
+                }
+            });
+        }
+        let plotted = self.plotted_residual_fields();
+        let series = self.residual_series.borrow();
+        // MON-02: logarithmic residual axis (log10 drawn, real values labelled).
         egui_plot::Plot::new("residual_plot")
             .height(220.0)
-            .y_axis_label("Residual")
+            .y_axis_label("Residual (log scale)")
             .x_axis_label("Iteration")
+            .y_grid_spacer(|input| {
+                crate::screens::plot_series::log_decade_marks(input.bounds.0, input.bounds.1)
+            })
+            .y_axis_formatter(|mark, _range| {
+                crate::screens::plot_series::log_tick_label(mark.value)
+            })
+            .label_formatter(|name, point| {
+                crate::screens::plot_series::residual_cursor_label(name, point.x, point.y)
+            })
             .show(ui, |plot_ui| {
-                let field_names: std::collections::BTreeSet<&String> =
-                    samples.iter().flat_map(|s| s.fields.keys()).collect();
-                for field in field_names {
-                    let points: egui_plot::PlotPoints = samples
-                        .iter()
-                        .filter_map(|s| s.fields.get(field).map(|r| [s.iteration as f64, *r]))
-                        .collect();
+                for field in &plotted {
+                    let points = egui_plot::PlotPoints::from(
+                        crate::screens::plot_series::to_log10(series.plotted(field)),
+                    );
                     plot_ui.line(egui_plot::Line::new(points).name(field));
                 }
             });
+        drop(series);
 
         let force_coeffs = self.force_coeff_samples();
         ui.label("Force coefficients");
@@ -788,13 +1324,32 @@ impl RunMonitoring {
                     ("Cd", |s| s.cd),
                     ("Cm", |s| s.cm),
                 ] {
-                    let points: egui_plot::PlotPoints = force_coeffs
+                    // MON-09: a long run's coefficients are drawn decimated too.
+                    let all: Vec<[f64; 2]> = force_coeffs
                         .iter()
                         .map(|s| [s.iteration as f64, pick(s)])
                         .collect();
+                    let points =
+                        egui_plot::PlotPoints::from(crate::screens::plot_series::decimate(
+                            &all,
+                            crate::screens::plot_series::MAX_PLOTTED_POINTS,
+                        ));
                     plot_ui.line(egui_plot::Line::new(points).name(label));
                 }
             });
+
+        // RUN-17: the solver log as written in the case folder, with search and filter.
+        ui.separator();
+        ui.label("Solver log");
+        let log_file = self.session.as_ref().map(|s| s.solver_log_file());
+        let earlier = self.session.as_ref().map(|s| s.earlier_log());
+        self.log_view.set_source(log_file, earlier);
+        self.log_view.refresh_if_due(false);
+        if self.is_running() {
+            ui.ctx()
+                .request_repaint_after(crate::screens::log_view::LOG_REFRESH_INTERVAL);
+        }
+        self.log_view.ui(ui);
 
         action
     }
@@ -830,7 +1385,19 @@ impl RunMonitoring {
         egui::Grid::new("run_history_table")
             .striped(false)
             .show(ui, |ui| {
-                for heading in ["Run ID", "Started", "Status", "Source", "", "", ""] {
+                for heading in [
+                    "Run ID",
+                    "Started",
+                    "Status",
+                    "Source",
+                    "Solver",
+                    "Cells",
+                    "Duration",
+                    "Final residual (max)",
+                    "",
+                    "",
+                    "",
+                ] {
                     ui.label(heading);
                 }
                 ui.end_row();
@@ -851,6 +1418,21 @@ impl RunMonitoring {
                             ui.label("Headless")
                                 .on_hover_text(format!("Sweep: {script}"));
                         }
+                    }
+                    // PRJ-05: solver, mesh size, duration and final residuals.
+                    let summary = &record.summary;
+                    ui.label(summary.solver.as_deref().unwrap_or("—"));
+                    ui.label(
+                        summary
+                            .mesh_cells
+                            .map_or_else(|| "—".to_string(), |n| n.to_string()),
+                    );
+                    ui.label(summary.duration_text());
+                    let largest = summary.largest_residual_text();
+                    if largest.is_empty() {
+                        ui.label("—");
+                    } else {
+                        ui.label(largest).on_hover_text(summary.residuals_text());
                     }
                     let lock_label = if record.locked { "Unlock" } else { "Lock" };
                     if ui
@@ -944,6 +1526,72 @@ impl RunMonitoring {
         }
     }
 
+    /// REL-11: reconnects to the solver of this case's newest Running run that recorded one — a
+    /// solve that kept running while the app was closed. The run continues under its own Run
+    /// History row, its residuals rebuilt from the solver's whole log (no gap). Returns whether
+    /// a run was reconnected. If the reconnect itself fails, the row stays Running (a later
+    /// open tries again) and the screen says why.
+    pub fn reattach_run(
+        &mut self,
+        case_dir: &std::path::Path,
+        installation: &OpenFoamInstallation,
+        make_backend: impl FnOnce() -> Box<dyn Backend + Send>,
+    ) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.status == RunStatus::Running)
+        {
+            return false;
+        }
+        let Some(record) = self.history.reattachable(case_dir).cloned() else {
+            return false;
+        };
+        let Some(saved) = record.solver_process.clone() else {
+            return false;
+        };
+        self.case_dir = case_dir.to_path_buf();
+        match RunSession::reattach(
+            installation,
+            case_dir,
+            make_backend(),
+            saved.num_cores,
+            &saved.process(),
+        ) {
+            Ok(mut session) => {
+                tracing::info!(
+                    "reconnected to a solver that kept running while the app was closed"
+                );
+                session.convergence_criterion = self.convergence_criterion;
+                self.current_run_id = Some(record.id.clone());
+                self.recorded_process = true;
+                self.session = Some(session);
+                self.error = None;
+                self.run_message = None;
+                self.load_live_values();
+                self.run_started_at = Some(std::time::Instant::now());
+                self.state = ScreenState::Loading;
+                true
+            }
+            Err(e) => {
+                tracing::error!("could not reconnect to the running solver");
+                self.session = None;
+                self.error = Some(ErrorBanner::new(
+                    format!(
+                        "Could not reconnect to the solver of run {}, which was running when \
+                         StokesFOAM closed: {}.",
+                        record.id,
+                        e.describe()
+                    ),
+                    "Check WSL2 is running, then reopen the project to reconnect.",
+                    "Dismiss",
+                ));
+                self.state = ScreenState::Error;
+                false
+            }
+        }
+    }
+
     /// Loads the project's Run History from `history_path` (a missing file is an empty
     /// history). Every later change is saved back there.
     pub fn load_history(&mut self, history_path: PathBuf) -> Result<(), String> {
@@ -976,14 +1624,64 @@ impl RunMonitoring {
 
     /// Keyboard & focus: the Delete confirmation is modal.
     pub fn modal_open(&self) -> bool {
-        self.delete_confirm.is_some()
+        self.delete_confirm.is_some() || self.restart_confirm
     }
 
     /// Call before the frame runs (`eframe::App::raw_input_hook`).
     pub fn filter_modal_input(&mut self, raw_input: &mut egui::RawInput) {
-        if self.modal_open() {
+        if self.delete_confirm.is_some() {
             self.delete_focus.filter_input(raw_input);
+        } else if self.restart_confirm {
+            self.restart_focus.filter_input(raw_input);
         }
+    }
+
+    /// RUN-09 + UX Baseline "Destructive actions": the modal "Clear later results?"
+    /// confirmation. "Cancel" (the safe option) takes initial focus and Escape triggers it;
+    /// only "Clear and restart" removes the results. Returns `true` when the run should start.
+    pub fn render_restart_confirm(&mut self, ctx: &egui::Context) -> bool {
+        if !self.restart_confirm {
+            return false;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.restart_confirm = false;
+            return false;
+        }
+        let point = self.chosen_restart();
+        let from = match &point {
+            RestartPoint::Latest => "the latest time".to_string(),
+            RestartPoint::Time(t) => format!("time {t}"),
+            RestartPoint::Start => "the start".to_string(),
+        };
+        crate::widgets::modal::backdrop(ctx, "restart_clear_backdrop");
+        let mut cancel = None;
+        let mut clear = None;
+        crate::widgets::modal::dialog_window(CLEAR_RESULTS_DIALOG_TITLE).show(ctx, |ui| {
+            ui.label(format!(
+                "Restart from {from} and delete every result folder written after it? This \
+                 cannot be undone."
+            ));
+            ui.horizontal(|ui| {
+                cancel = Some(ui.button("Cancel"));
+                clear = Some(ui.button("Clear and restart"));
+            });
+        });
+        let (Some(cancel), Some(clear)) = (cancel, clear) else {
+            return false;
+        };
+        if self.restart_confirm_needs_initial_focus {
+            cancel.request_focus();
+            self.restart_confirm_needs_initial_focus = false;
+        }
+        self.restart_focus.cycle(ctx, &[cancel.id, clear.id]);
+        if cancel.clicked() {
+            self.restart_confirm = false;
+        } else if clear.clicked() {
+            self.restart_confirm = false;
+            self.pending_restart = Some((point, true));
+            return true;
+        }
+        false
     }
 
     /// TOR-08-HqCeiax + UX Baseline "Destructive actions": the modal "Delete run?"
@@ -1097,7 +1795,7 @@ mod tests {
                 bashrc: "/usr/lib/openfoam/openfoam2406/etc/bashrc".to_string(),
             }
         );
-        let banner = failure_banner(&not_installed).display_text();
+        let banner = failure_banner(&not_installed, "").display_text();
         assert_eq!(
             banner,
             "Could not start the solver: the chosen OpenFOAM installation is missing from WSL2 \
@@ -1119,7 +1817,7 @@ mod tests {
                 program: "simpleFoam".to_string()
             }
         );
-        let banner = failure_banner(&missing).display_text();
+        let banner = failure_banner(&missing, "").display_text();
         assert!(banner.contains("simpleFoam was not found in the OpenFOAM installation"));
         assert!(
             banner.contains("Reinstall that OpenFOAM installation in full"),
@@ -1136,15 +1834,40 @@ mod tests {
             }
         );
         assert_eq!(own.to_string(), "simpleFoam exited with code 127");
-        assert!(failure_banner(&own)
+        assert!(failure_banner(&own, "")
             .display_text()
             .contains("exited with code 127"));
 
         // TOR-04-WPrADCJ: the two installation failures name the screen that fixes them; the
         // program's own exit does not.
-        assert!(failure_banner(&not_installed).names_openfoam_settings());
-        assert!(failure_banner(&missing).names_openfoam_settings());
-        assert!(!failure_banner(&own).names_openfoam_settings());
+        assert!(failure_banner(&not_installed, "").names_openfoam_settings());
+        assert!(failure_banner(&missing, "").names_openfoam_settings());
+        assert!(!failure_banner(&own, "").names_openfoam_settings());
+    }
+
+    /// RUN-12: a solver exit whose log shows the cause names it in plain words with a fix; one
+    /// whose log shows nothing keeps the plain exit-code banner.
+    #[test]
+    fn test_run_12_failure_banner_names_the_cause_and_fix_from_the_log() {
+        let failure = RunFailure::ProgramExited {
+            program: "simpleFoam".to_string(),
+            code: 136,
+        };
+        let log = "Time = 41\n\nsmoothSolver:  Solving for Ux, Initial residual = nan, \
+                   Final residual = nan, No Iterations 1000\nFloating point exception\n";
+        let banner = failure_banner(&failure, log);
+        let text = banner.display_text();
+        assert!(text.contains("simpleFoam exited with code 136"), "{text}");
+        assert!(text.contains("the solution diverged"), "{text}");
+        assert!(text.contains("at iteration 41"), "{text}");
+        assert!(banner.next_action.contains("relaxation factors"), "{text}");
+
+        let exit_1 = RunFailure::ProgramExited {
+            program: "simpleFoam".to_string(),
+            code: 1,
+        };
+        let plain = failure_banner(&exit_1, "Time = 1\n").display_text();
+        assert!(plain.contains("open its solver log"), "{plain}");
     }
 
     fn lines(text: &str) -> Vec<String> {
@@ -1235,6 +1958,12 @@ GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No 
 
         let reloaded = RunHistory::load(&history_path).unwrap();
         assert_eq!(reloaded.records.len(), 1);
+        // PRJ-05: the solver, duration and final residuals are recorded and saved.
+        let summary = &reloaded.records[0].summary;
+        assert_eq!(summary.solver.as_deref(), Some("simpleFoam"));
+        assert!(summary.duration_s.is_some(), "{summary:?}");
+        assert_eq!(summary.final_residuals["p"], 0.0005);
+        assert_eq!(summary.final_residuals["Ux"], 0.00005);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1564,6 +2293,426 @@ GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- RUN-09 / REL-15 --------------------------------------------------------------------
+
+    fn residual_lines(time: u32, p: f64) -> String {
+        format!(
+            "Time = {time}\nsmoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = {p}, No Iterations 3\n\
+             GAMG:  Solving for p, Initial residual = 0.5, Final residual = {p}, No Iterations 5"
+        )
+    }
+
+    /// REL-15 + RUN-09: a stopped run resumed from the latest time continues the same Run
+    /// History record, its residual plot carries on with no gap in the iteration numbers, and
+    /// the one log continues with the restart line naming the time it starts from.
+    #[test]
+    fn test_rel_15_resume_continues_the_same_record_plot_and_log() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("rel15");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::create_dir_all(dir.join("0")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let history_path = dir.join("test.runs.json");
+        let first = StubBackend::new()
+            .with_output_per_poll(vec![
+                lines(&residual_lines(1, 0.1)),
+                lines(&residual_lines(2, 0.05)),
+                lines(&residual_lines(3, 0.02)),
+            ])
+            .with_keeps_running();
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(first),
+        );
+        for _ in 0..4 {
+            screen.poll();
+        }
+        assert!(!screen.samples().is_empty());
+        screen.stop();
+        for _ in 0..4 {
+            screen.poll();
+        }
+        assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
+        // The stop wrote time 2; Latest restarts from it.
+        std::fs::create_dir_all(dir.join("2")).unwrap();
+        let before: Vec<u32> = screen.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(before, [1, 2]);
+
+        assert!(screen.request_restart(), "no clear: starts at once");
+        let second = StubBackend::new()
+            .with_output_per_poll(vec![
+                lines(&residual_lines(3, 0.01)),
+                lines(&residual_lines(4, 0.005)),
+            ])
+            .with_keeps_running();
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:30:00Z".to_string(),
+            &test_install(),
+            || Box::new(second),
+        );
+        for _ in 0..3 {
+            screen.poll();
+        }
+        assert_eq!(screen.history.records.len(), 1, "the same record continues");
+        assert_eq!(screen.history.records[0].started_at, "2026-12-11T09:00:00Z");
+        let after: Vec<u32> = screen.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(after, [1, 2, 3], "continues with no gap");
+        let log = screen.session.as_ref().unwrap().log_text();
+        assert!(
+            log.contains(
+                "StokesFOAM: restarting from the latest time: time 2 (earlier results kept)"
+            ),
+            "{log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-09: restarting from a chosen time or the start writes that time into controlDict
+    /// and starts a new record; clearing later results asks first, Escape keeps them, and
+    /// "Clear and restart" removes only the later folders.
+    #[test]
+    fn test_run_09_restart_options_and_clear_confirmation() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("run09");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        for t in ["0", "100", "200"] {
+            std::fs::create_dir_all(dir.join(t)).unwrap();
+        }
+        std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
+        let history_path = dir.join("test.runs.json");
+        let done = || StubBackend::new().with_exit_code(0);
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(done()),
+        );
+        screen.poll();
+        assert_eq!(screen.restart_times, ["0", "100", "200"]);
+
+        // A chosen time.
+        screen.restart_choice = RestartChoice::Selected;
+        screen.restart_time = "100".into();
+        assert!(screen.request_restart());
+        screen.begin_run(
+            &dir,
+            history_path.clone(),
+            "2026-12-11T09:10:00Z".to_string(),
+            &test_install(),
+            || Box::new(done()),
+        );
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("startTime       100;"), "{control}");
+        assert_eq!(screen.history.records.len(), 2, "a new record");
+        let log = screen.session.as_ref().unwrap().log_text();
+        assert!(
+            log.starts_with("StokesFOAM: restarting from the selected time: time 100"),
+            "{log}"
+        );
+        screen.poll();
+
+        // The start, clearing later results: asks first; Escape keeps everything.
+        screen.restart_choice = RestartChoice::Start;
+        screen.clear_later_results = true;
+        assert!(!screen.request_restart(), "waits for the confirmation");
+        assert!(screen.restart_confirm && screen.modal_open());
+        let ctx = egui::Context::default();
+        let escape = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let mut start = false;
+        let _ = ctx.run(escape, |ctx| start = screen.render_restart_confirm(ctx));
+        assert!(!start && !screen.restart_confirm);
+        assert!(dir.join("200").exists(), "Escape is the safe option");
+
+        // Confirmed: only the later folders go, and the run starts from 0.
+        screen.request_restart();
+        let mut cancel_focused = false;
+        let _ = ctx.run(Default::default(), |ctx| {
+            screen.render_restart_confirm(ctx);
+        });
+        let _ = ctx.run(Default::default(), |ctx| {
+            screen.render_restart_confirm(ctx);
+            cancel_focused = ctx.memory(|m| m.focused()).is_some();
+        });
+        assert!(cancel_focused, "the safe option takes focus");
+        screen.pending_restart = Some((screen.chosen_restart(), true));
+        screen.restart_confirm = false;
+        screen.begin_run(
+            &dir,
+            history_path,
+            "2026-12-11T09:20:00Z".to_string(),
+            &test_install(),
+            || Box::new(done()),
+        );
+        assert_eq!(written_times(&dir), ["0"]);
+        let log = screen.session.as_ref().unwrap().log_text();
+        assert!(
+            log.starts_with(
+                "StokesFOAM: restarting from the start: time 0 (2 later result folder(s) cleared)"
+            ),
+            "{log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-17: Run & Monitor shows the run's own `log.<solver>` from the case folder, and a
+    /// search filters it to the matching lines.
+    #[test]
+    fn test_run_17_run_screen_shows_the_case_log_with_search() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("run17");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
+        let backend = StubBackend::new()
+            .with_output_per_poll(vec![
+                lines(&residual_lines(1, 0.1)),
+                lines(&residual_lines(2, 0.05)),
+            ])
+            .with_keeps_running();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        for _ in 0..3 {
+            screen.poll();
+        }
+        assert_eq!(screen.state, ScreenState::Populated);
+        std::fs::write(
+            dir.join("log.simpleFoam"),
+            "Time = 1\nGAMG:  Solving for p, Final residual = 0.1\nTime = 2\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut shown = String::new();
+        for query in ["", "solving"] {
+            screen.log_view.query = query.into();
+            screen.log_view.only_matching = true;
+            screen.log_view.refresh_if_due(true);
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    screen.render_populated_state(ui);
+                });
+            });
+            shown = format!("{:?}", output.shapes);
+        }
+        assert!(shown.contains("log.simpleFoam — 3 lines"), "{shown}");
+        assert!(shown.contains("1 matching lines"));
+        assert!(shown.contains("Solving for p"));
+        assert!(!shown.contains("Time = 2"), "filtered out");
+        screen.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- MON-03 ---------------------------------------------------------------------------
+
+    /// MON-03: every field the solver solves can be chosen; a cleared field is not plotted,
+    /// the others still are, and ticking it again brings it back.
+    #[test]
+    fn test_mon_03_cleared_residual_is_not_plotted() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("mon03");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T10:00:00Z".to_string(),
+            &test_install(),
+            || {
+                let mut lines = Vec::new();
+                for t in 1..=3 {
+                    lines.push(format!("Time = {t}"));
+                    for field in ["Ux", "p", "k"] {
+                        lines.push(format!(
+                            "smoothSolver:  Solving for {field}, Initial residual = 0.5, Final residual = 0.01, No Iterations 2"
+                        ));
+                    }
+                }
+                lines.push("Time = 4".to_string());
+                let mut batches = vec![lines];
+                batches.extend(std::iter::repeat_n(Vec::new(), 1000));
+                Box::new(StubBackend::new().with_output_per_poll(batches))
+            },
+        );
+        for _ in 0..200 {
+            if screen.samples().len() > 1 {
+                break;
+            }
+            screen.poll();
+        }
+        let fields = screen.residual_fields();
+        assert!(
+            fields.len() > 1,
+            "the stub solves several fields: {fields:?}"
+        );
+        let first = fields.iter().next().unwrap().clone();
+        screen.hidden_residuals.insert(first.clone());
+        let plotted = screen.plotted_residual_fields();
+        assert!(!plotted.contains(&first));
+        assert_eq!(plotted.len(), fields.len() - 1);
+        screen.hidden_residuals.remove(&first);
+        assert_eq!(screen.plotted_residual_fields().len(), fields.len());
+        screen.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- RUN-08 ---------------------------------------------------------------------------
+
+    /// RUN-08: while a run runs, its end time is prefilled from controlDict; a new value is
+    /// written to controlDict (for the solver's re-read) and queued for the change history with
+    /// its old and new values; an invalid one writes nothing and says why.
+    #[test]
+    fn test_run_08_end_time_changed_mid_run_is_written_and_recorded() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("run08");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "startFrom startTime;\nendTime         1000;\ndeltaT          1;\nwriteControl    timeStep;\nwriteInterval   100;\n",
+        )
+        .unwrap();
+        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T10:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert!(screen.is_running());
+        assert_eq!(screen.live_values, ["1000", "100", "1"].map(String::from));
+
+        screen.live_values[0] = "-1".into();
+        screen.apply_live_parameters();
+        assert!(screen
+            .live_error
+            .as_deref()
+            .unwrap()
+            .contains("greater than 0"));
+        assert!(screen.take_pending_history().is_empty());
+
+        screen.live_values[0] = "2500".into();
+        screen.apply_live_parameters();
+        assert_eq!(screen.live_error, None);
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("endTime         2500;"), "{control}");
+        let history = screen.take_pending_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].field.as_deref(), Some("Run end time"));
+        assert_eq!(history[0].old_value.as_deref(), Some("1000"));
+        assert_eq!(history[0].new_value.as_deref(), Some("2500"));
+        screen.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- REL-09 ---------------------------------------------------------------------------
+
+    static PROBE_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn fake_probe(_: &std::path::Path) -> std::io::Result<u64> {
+        Ok(PROBE_FREE.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// REL-09.2: under 1 GB free no run starts: the banner names the free space and the fix,
+    /// and nothing is written to the case.
+    #[test]
+    fn test_rel_09_run_refused_under_1_gb() {
+        fn half_gb(_: &std::path::Path) -> std::io::Result<u64> {
+            Ok(project_store::disk_space::GB / 2)
+        }
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            disk_probe: half_gb,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("rel09-refused");
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(StubBackend::new()),
+        );
+        assert_eq!(screen.state, ScreenState::Error);
+        let text = screen.error.as_ref().unwrap().display_text();
+        assert!(text.contains("only 0.5 GB is free"), "{text}");
+        assert!(text.contains("Free disk space"), "{text}");
+        assert!(screen.history.records.is_empty());
+        assert!(!dir.exists(), "nothing written");
+    }
+
+    /// REL-09.1 / REL-09.2: a run under 5 GB shows the warning; when the drive falls under
+    /// 1 GB mid-run the run is stopped safely (resumable) with its own message.
+    #[test]
+    fn test_rel_09_warns_under_5_gb_and_stops_safely_under_1_gb() {
+        use project_store::disk_space::GB;
+        use std::sync::atomic::Ordering;
+        PROBE_FREE.store(3 * GB, Ordering::SeqCst);
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            disk_probe: fake_probe,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("rel09-stop");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert_eq!(screen.state, ScreenState::Loading);
+        let warning = screen.disk_warning.clone().expect("low-space warning");
+        assert!(warning.contains("3.0 GB free"), "{warning}");
+
+        PROBE_FREE.store(GB / 4, Ordering::SeqCst);
+        screen.last_disk_check = None;
+        // The stop is asked in this poll; the stub solver ends at once or on the next one.
+        screen.poll();
+        if screen.is_stopping() {
+            screen.poll();
+        }
+        assert_eq!(screen.history.records[0].status, RunStatusRecord::Stopped);
+        let message = screen.run_message.as_ref().unwrap().display_text();
+        assert!(message.contains("only 0.2 GB is free"), "{message}");
+        assert!(message.contains("Resume"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// UX Baseline "Forms": Apply with an invalid window names the problem next to the Window
     /// field (not the Tolerance one) and moves focus there.
     #[test]
@@ -1696,6 +2845,39 @@ GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No 
         }
         assert!(dir.join("1000").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-05: the chosen decomposition method is what the parallel run's decomposeParDict
+    /// names, and a later screen reading the same case shows it again.
+    #[test]
+    fn test_run_05_parallel_run_uses_the_chosen_decomposition_method() {
+        use case_writer::dict_writer::DecompositionMethod;
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(4),
+            decomposition: DecompositionMethod::Hierarchical,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("decomposition-method");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(4, "1000");
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        let text = std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
+        assert!(text.contains("numberOfSubdomains 4;"), "{text}");
+        assert!(text.contains("method          hierarchical;"), "{text}");
+        assert!(text.contains("(2 2 1)"), "{text}");
+
+        let mut reopened = RunMonitoring::default();
+        reopened.load_decomposition_for(&dir);
+        assert_eq!(reopened.decomposition, DecompositionMethod::Hierarchical);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

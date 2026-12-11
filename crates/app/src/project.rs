@@ -9,12 +9,22 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Units {
     Millimeters,
+    /// GEO-04.
+    Centimeters,
     Meters,
     Inches,
+    /// GEO-04.
+    Feet,
 }
 
 impl Units {
-    pub const ALL: [Units; 3] = [Units::Millimeters, Units::Meters, Units::Inches];
+    pub const ALL: [Units; 5] = [
+        Units::Millimeters,
+        Units::Centimeters,
+        Units::Meters,
+        Units::Inches,
+        Units::Feet,
+    ];
 
     /// Converts a length entered in these units to meters. Issue #38 review: the single source
     /// of truth is `meshing::case_writer::LengthUnit::to_metres` — the conversion the meshing
@@ -31,8 +41,10 @@ impl From<Units> for meshing::case_writer::LengthUnit {
     fn from(units: Units) -> Self {
         match units {
             Units::Millimeters => Self::Millimetre,
+            Units::Centimeters => Self::Centimetre,
             Units::Meters => Self::Metre,
             Units::Inches => Self::Inch,
+            Units::Feet => Self::Foot,
         }
     }
 }
@@ -64,8 +76,10 @@ impl std::fmt::Display for Units {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Units::Millimeters => "mm",
+            Units::Centimeters => "cm",
             Units::Meters => "m",
             Units::Inches => "in",
+            Units::Feet => "ft",
         };
         write!(f, "{s}")
     }

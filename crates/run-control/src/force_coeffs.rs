@@ -165,6 +165,8 @@ pub struct ForceCoeffsTail {
     /// `coefficient_0.dat` beside the old file, and a resume writes under `<startTime>/`, so
     /// without this the plot (and a monitored-quantity criterion) would read the old run.
     stale: Vec<(PathBuf, u64)>,
+    /// REL-15: a resumed run reads only a file in a start-time folder at least this late.
+    pub min_start: Option<f64>,
 }
 
 impl ForceCoeffsTail {
@@ -203,12 +205,11 @@ impl ForceCoeffsTail {
                 return TailUpdate::Appended(Vec::new());
             }
             self.polls_since_search = 1;
-            let stale = &self.stale;
-            self.path = newest(
-                force_coeffs_candidates(case_dir)
-                    .into_iter()
-                    .filter(|c| !stale.iter().any(|(p, len)| *p == c.path && *len == c.len)),
-            );
+            let (stale, min_start) = (&self.stale, self.min_start);
+            self.path = newest(force_coeffs_candidates(case_dir).into_iter().filter(|c| {
+                starts_at_least(&c.path, min_start)
+                    && !stale.iter().any(|(p, len)| *p == c.path && *len == c.len)
+            }));
         }
         let Some(path) = self.path.clone() else {
             return TailUpdate::Appended(Vec::new());
@@ -264,7 +265,18 @@ pub enum TailUpdate {
 /// most recently written one is the latest run's (a resume writes a new `<startTime>/` folder,
 /// and `read_dir` order would otherwise pick the old `0/` file).
 pub fn find_force_coeffs_file(case_dir: &Path) -> Option<PathBuf> {
-    newest(force_coeffs_candidates(case_dir).into_iter())
+    find_force_coeffs_file_from(case_dir, None)
+}
+
+/// REL-15: like `find_force_coeffs_file`, but with `min_start` only files in a start-time folder
+/// (`postProcessing/<name>/<startTime>/`) at least that late count (a resumed run must not
+/// re-read the stopped run's file while its own does not exist yet).
+pub fn find_force_coeffs_file_from(case_dir: &Path, min_start: Option<f64>) -> Option<PathBuf> {
+    newest(
+        force_coeffs_candidates(case_dir)
+            .into_iter()
+            .filter(|c| starts_at_least(&c.path, min_start)),
+    )
 }
 
 struct Candidate {
@@ -311,13 +323,36 @@ fn force_coeffs_candidates(case_dir: &Path) -> Vec<Candidate> {
     out
 }
 
-/// The most recently modified candidate; ties (same timestamp) go to the later path name, so
-/// the choice never depends on `read_dir` order.
+/// REL-15: the start time a file's folder names (`postProcessing/<name>/<startTime>/<file>`).
+fn start_of(path: &Path) -> Option<f64> {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// True when there is no `min_start`, or the file's start-time folder is at least that late.
+fn starts_at_least(path: &Path, min_start: Option<f64>) -> bool {
+    match min_start {
+        Some(min) => start_of(path).is_some_and(|t| t >= min),
+        None => true,
+    }
+}
+
+/// The latest run's candidate: the newest start-time folder (REL-15: a resume writes
+/// `<startTime>/` beside `0/`), then the most recently modified file in it (a re-run writes
+/// `coefficient_0.dat` beside the old file), then the later path name, so the choice never
+/// depends on `read_dir` order.
 fn newest(candidates: impl Iterator<Item = Candidate>) -> Option<PathBuf> {
     candidates
         .max_by(|a, b| {
-            a.modified
-                .cmp(&b.modified)
+            let (ta, tb) = (
+                start_of(&a.path).unwrap_or(f64::MIN),
+                start_of(&b.path).unwrap_or(f64::MIN),
+            );
+            ta.total_cmp(&tb)
+                .then_with(|| a.modified.cmp(&b.modified))
                 .then_with(|| a.path.cmp(&b.path))
         })
         .map(|c| c.path)
@@ -351,6 +386,101 @@ impl MonitoredQuantity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MON-21.1 read stress test: a writer standing in for the solver appends 10,000 rows to
+    /// `forceCoeffs.dat` (each in two pieces, so reads often see half a line) and writes a time
+    /// directory every 100 rows (write to a temporary file, then rename over the old one, the
+    /// way a file is replaced on disk), while the tail reads the coefficient file and the field
+    /// files as fast as it can. The writer sees zero errors (the reads hold no lock that blocks
+    /// it — on Windows, std opens files with read, write and delete sharing), and the tail ends
+    /// with all 10,000 samples, in order, none malformed.
+    #[test]
+    fn test_mon_21_1_reading_never_blocks_the_solvers_writes() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        const ROWS: u32 = 10_000;
+        let case =
+            std::env::temp_dir().join(format!("stokesfoam-mon21-stress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&case);
+        let out_dir = case.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let file_path = out_dir.join("forceCoeffs.dat");
+        std::fs::write(&file_path, "# Time Cm Cd Cl Cl(f) Cl(r)\n").unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+        let writer_case = case.clone();
+        let writer = std::thread::spawn(move || -> Vec<String> {
+            let mut errors = Vec::new();
+            let mut file = match std::fs::OpenOptions::new().append(true).open(&file_path) {
+                Ok(f) => f,
+                Err(e) => return vec![format!("open: {e}")],
+            };
+            for i in 1..=ROWS {
+                let row = format!(
+                    "{i}\t0.01\t{}\t0.5\t0.25\t0.25\n",
+                    0.02 + f64::from(i) * 1e-6
+                );
+                let (a, b) = row.split_at(row.len() / 2);
+                for piece in [a, b] {
+                    if let Err(e) = file.write_all(piece.as_bytes()).and_then(|_| file.flush()) {
+                        errors.push(format!("append row {i}: {e}"));
+                    }
+                }
+                if i % 100 == 0 {
+                    let dir = writer_case.join(i.to_string());
+                    let tmp = dir.join("U.tmp");
+                    let result = std::fs::create_dir_all(&dir)
+                        .and_then(|_| {
+                            std::fs::write(&tmp, format!("internalField uniform ({i} 0 0);\n"))
+                        })
+                        .and_then(|_| std::fs::rename(&tmp, dir.join("U")))
+                        .and_then(|_| std::fs::write(writer_case.join("latest"), i.to_string()));
+                    if let Err(e) = result {
+                        errors.push(format!("time {i}: {e}"));
+                    }
+                }
+            }
+            writer_done.store(true, Ordering::SeqCst);
+            errors
+        });
+
+        let mut tail = ForceCoeffsTail::default();
+        let mut samples = Vec::new();
+        let read_field = |case: &Path| {
+            // The app's other reader: the newest written time's field file.
+            if let Ok(latest) = std::fs::read_to_string(case.join("latest")) {
+                let _ = std::fs::read_to_string(case.join(latest.trim()).join("U"));
+            }
+        };
+        loop {
+            let finished = done.load(Ordering::SeqCst);
+            match tail.poll(&case) {
+                TailUpdate::Appended(new) => samples.extend(new),
+                TailUpdate::Reset(all) => samples = all,
+            }
+            read_field(&case);
+            if finished {
+                // One last read after the writer stopped picks up its final rows.
+                if let TailUpdate::Appended(new) = tail.poll(&case) {
+                    samples.extend(new);
+                }
+                break;
+            }
+        }
+        let errors = writer.join().unwrap();
+        assert!(
+            errors.is_empty(),
+            "solver write errors while reading: {errors:?}"
+        );
+        assert_eq!(samples.len(), ROWS as usize);
+        for (k, s) in samples.iter().enumerate() {
+            assert_eq!(s.iteration, k as u32 + 1);
+            assert_eq!((s.cl, s.cm), (0.5, 0.01));
+        }
+        let _ = std::fs::remove_dir_all(&case);
+    }
 
     /// TOR-04-PAzJ5Rl / TOR-03-PgMEjaV (#63): a real OpenFOAM v2406 `coefficient.dat` (header
     /// and first row copied from the wing-box validation run) reads Cd, Cl, and CmPitch from the
@@ -497,6 +627,31 @@ mod tests {
         let found = find_force_coeffs_file(&dir).expect("should find the file");
         assert_eq!(found, nested.join("forceCoeffs.dat"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REL-15: a resumed run's own start-time folder wins over the stopped run's, and with
+    /// `min_start` the stopped run's file is never picked.
+    #[test]
+    fn test_rel_15_find_force_coeffs_file_prefers_the_newest_start_folder() {
+        let dir = std::env::temp_dir().join(format!("stokesfoam-fc-rel15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for t in ["0", "500", "60"] {
+            let sub = dir.join("postProcessing/forceCoeffs").join(t);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("coefficient.dat"), "").unwrap();
+        }
+        let found = find_force_coeffs_file(&dir).unwrap();
+        assert!(
+            found.ends_with("forceCoeffs/500/coefficient.dat"),
+            "{found:?}"
+        );
+        assert_eq!(find_force_coeffs_file_from(&dir, Some(600.0)), None);
+        let found = find_force_coeffs_file_from(&dir, Some(500.0)).unwrap();
+        assert!(
+            found.ends_with("forceCoeffs/500/coefficient.dat"),
+            "{found:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

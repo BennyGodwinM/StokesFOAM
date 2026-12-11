@@ -1879,6 +1879,8 @@ pub(crate) mod tests {
             locked: false,
             case_dir: case.map(Path::to_path_buf),
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         };
         let other = root.join("other");
         let mut runs = RunHistory {

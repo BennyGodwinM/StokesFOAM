@@ -3,6 +3,8 @@ general: object
 general.autosave_seconds: integer
 general.default_unit: string
 general.theme: string
+hidden_residuals: array
+hidden_residuals[]: string
 last_project_dir: string
 last_project_name: string
 layout: string
@@ -16,6 +18,10 @@ openfoam.chosen: object
 openfoam.chosen.distribution: string
 openfoam.chosen.path: string
 openfoam.chosen.version: string
+recent_projects: array
+recent_projects[]: object
+recent_projects[].dir: string
+recent_projects[].name: string
 unrecorded_history: array
 unrecorded_history[]: object
 unrecorded_history[].earlier_session: bool

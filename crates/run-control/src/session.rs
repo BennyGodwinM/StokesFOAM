@@ -16,7 +16,9 @@ use crate::convergence::{self, ConvergenceCriterion};
 use crate::force_coeffs::{ForceCoeffSample, ForceCoeffsTail, TailUpdate};
 use crate::residual::{is_converged, ResidualAccumulator, ResidualSample};
 use std::path::{Path, PathBuf};
-use wsl2_bridge::{Backend, BackendError, OpenFoamInstallation, SolverCommand};
+use wsl2_bridge::{
+    Backend, BackendError, DetachedProcess, OpenFoamInstallation, RunFiles, SolverCommand,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -54,6 +56,9 @@ pub enum RunFailure {
     },
     /// A later stage could not even be started (problem text from the backend).
     StartFailed(String),
+    /// REL-11: the solver this run reconnected to had ended while StokesFOAM was closed, left
+    /// no exit code, and its log does not end with OpenFOAM's `End` line.
+    EndedUnobserved { program: String },
 }
 
 impl std::fmt::Display for RunFailure {
@@ -84,6 +89,11 @@ impl std::fmt::Display for RunFailure {
                 write!(f, "{program} exited with code {code}")
             }
             RunFailure::StartFailed(message) => write!(f, "{message}"),
+            RunFailure::EndedUnobserved { program } => write!(
+                f,
+                "{program} ended while StokesFOAM was closed without finishing its run (its log \
+                 does not end with 'End'); the log shows the cause"
+            ),
         }
     }
 }
@@ -190,6 +200,10 @@ pub struct RunSession {
     case_dir_arg: String,
     num_cores: u32,
     stage: Stage,
+    /// REL-11: this session reconnected to a solver an earlier run of the app started.
+    reattached: bool,
+    /// REL-11: the solver is started detached (`start_with`).
+    detach: bool,
     /// Issue #79: the times the recovery reconstruct must have written at the case root.
     recovering_times: Vec<String>,
     /// Issue #79: set when this run archived an earlier decomposition (`archive_note`), shown on
@@ -199,7 +213,15 @@ pub struct RunSession {
     samples: Vec<ResidualSample>,
     force_coeff_samples: Vec<ForceCoeffSample>,
     force_coeffs_tail: ForceCoeffsTail,
+    /// REL-15: a resumed run's last carried-over force-coefficient iteration; newer samples only.
+    force_coeff_floor: Option<u32>,
+    /// REL-15: a resumed run's last carried-over residual iteration; newer samples only.
+    residual_floor: Option<u32>,
     log_text: String,
+    /// RUN-17: a resumed run's log up to where the stopped run ended (its own joined log), kept
+    /// because the resumed solver writes `log.<solver>` afresh. Empty for a run that was not
+    /// resumed.
+    earlier_log: std::sync::Arc<str>,
     pub status: RunStatus,
     /// TOR-04-g5MAzhl: why the run failed, once it has.
     pub failure: Option<RunFailure>,
@@ -421,7 +443,7 @@ fn latest_time_dir(dir: &Path) -> Option<(f64, String)> {
 
 /// Every time directory (a folder whose name is a finite number) directly under `dir`, with its
 /// name as written.
-fn time_dirs(dir: &Path) -> Vec<(f64, String)> {
+pub(crate) fn time_dirs(dir: &Path) -> Vec<(f64, String)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -575,6 +597,19 @@ fn move_into(dirs: &[PathBuf], target: &Path, id: &str) -> Result<(), String> {
         moved.push((to, dir.clone()));
     }
     Ok(())
+}
+
+/// REL-11: the file in the case folder a detached solver writes its exit code to.
+pub const SOLVER_EXIT_FILE: &str = ".stokesfoam-solver-exit";
+
+/// REL-11: where the solver's output (`log.<solver>`, OpenFOAM's own naming) and exit code go,
+/// as WSL2 paths inside the case folder `case_dir_arg`.
+pub fn solver_run_files(case_dir_arg: &str, solver_program: &str) -> RunFiles {
+    let dir = case_dir_arg.trim_end_matches('/');
+    RunFiles {
+        log: format!("{dir}/log.{solver_program}"),
+        exit_file: format!("{dir}/{SOLVER_EXIT_FILE}"),
+    }
 }
 
 /// The one-line note shown on S-04 (and logged) when a run started after archiving.
@@ -789,8 +824,22 @@ impl RunSession {
     pub fn start(
         installation: &OpenFoamInstallation,
         case_dir: &Path,
+        backend: Box<dyn Backend + Send>,
+        num_cores: u32,
+    ) -> Result<Self, BackendError> {
+        Self::start_with(installation, case_dir, backend, num_cores, false)
+    }
+
+    /// REL-11: `start`, with the solver itself started detached (`Backend::start_detached`)
+    /// when `detach` is set: it keeps running if the app stops, and `solver_process` gives
+    /// what the Run History records to reconnect to it (`reattach`). The GUI detaches; a
+    /// headless sweep, which nothing would reconnect, does not.
+    pub fn start_with(
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
         mut backend: Box<dyn Backend + Send>,
         num_cores: u32,
+        detach: bool,
     ) -> Result<Self, BackendError> {
         // Issue #101 review: a stopped process of this case that could not be confirmed ended
         // may still be writing to it.
@@ -823,6 +872,24 @@ impl RunSession {
         // The solver runs inside WSL2, which sees the case at its `/mnt/<drive>/...` path.
         let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
             .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+
+        // PHY-21: the residuals function object has a different type name in each version
+        // (v2406 `solverInfo`, OpenFOAM 11 `residuals`); set it for the installation that runs.
+        let dialect = match installation.version {
+            wsl2_bridge::OpenFoamVersion::V2406 => {
+                case_writer::function_objects::ResidualsDialect::SolverInfo
+            }
+            wsl2_bridge::OpenFoamVersion::V11 => {
+                case_writer::function_objects::ResidualsDialect::Residuals
+            }
+        };
+        case_writer::function_objects::set_residuals_type(case_dir, dialect).map_err(|e| {
+            BackendError::ProcessError(format!(
+                "the case's system/controlDict could not be updated for {} ({e}). Check that \
+                 the case folder is writable, then start the run again.",
+                installation.version.display_name()
+            ))
+        })?;
 
         // Issue #84: a reconstruct that was stopped or failed may have left its final time
         // half-written at the case root; nothing runs (or resumes) from it.
@@ -886,7 +953,13 @@ impl RunSession {
         } else {
             let mut args = solver.args.clone();
             args.extend(["-case".to_string(), case_dir_arg.clone()]);
-            backend.start(distribution, solver.program, &args)?;
+            // REL-11: detached, so the solve carries on if the app stops.
+            if detach {
+                let files = solver_run_files(&case_dir_arg, solver.program);
+                backend.start_detached(distribution, solver.program, &args, &files)?;
+            } else {
+                backend.start(distribution, solver.program, &args)?;
+            }
             Stage::Solving
         };
 
@@ -898,22 +971,125 @@ impl RunSession {
             ));
         }
 
-        Ok(Self {
+        let mut session = Self::assemble(
             backend,
-            distribution: distribution.to_string(),
+            installation,
+            case_dir,
+            case_dir_arg,
+            num_cores,
+            stage,
+        );
+        session.detach = detach;
+        session.recovering_times = recovering_times;
+        session.archive_note = archive_note;
+        session.log_text = log_text;
+        session.force_coeffs_tail = force_coeffs_tail;
+        Ok(session)
+    }
+
+    /// REL-11: reconnects to the solver of an earlier run of the app that kept running after
+    /// the app stopped (`process`, from the Run History). Its whole log is read again from the
+    /// first line, so every residual sample is rebuilt (the history has no gap), and the run
+    /// carries on as if this session had started it: live residuals, Stop, convergence and,
+    /// for a parallel run, the reconstruct once it ends. A solver that has already ended is
+    /// read to its end and reported Converged/Finished/Failed by its exit code (or log).
+    pub fn reattach(
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
+        mut backend: Box<dyn Backend + Send>,
+        num_cores: u32,
+        process: &DetachedProcess,
+    ) -> Result<Self, BackendError> {
+        let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
+            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+        backend.reattach(&installation.distribution, process)?;
+        let mut session = Self::assemble(
+            backend,
+            installation,
+            case_dir,
+            case_dir_arg,
+            num_cores.max(1),
+            Stage::Solving,
+        );
+        session.reattached = true;
+        session.detach = true;
+        session.log_text = format!(
+            "StokesFOAM: reconnected to {} (Linux process {}), which kept running while \
+             StokesFOAM was closed; its log is read again from the start\n",
+            process.program, process.pid
+        );
+        Ok(session)
+    }
+
+    /// RUN-02 "post only": brings the final time of a parallel run whose results are only in
+    /// its `processor<N>` folders to the case root (`reconstructPar -latestTime -newTimes`),
+    /// with no mesh and no solver, so Post-Processing can open it. The run is `Finished` once
+    /// the reconstruct exits 0 and `Failed` (naming reconstructPar) otherwise; Stop works as in
+    /// any stage, and a stopped or failed reconstruct leaves no half-written root time behind
+    /// (issue #84). A case with no `processor<N>` folder is refused before anything starts.
+    pub fn reconstruct_only(
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
+        backend: Box<dyn Backend + Send>,
+    ) -> Result<Self, BackendError> {
+        if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
+            return Err(BackendError::ProcessError(reason));
+        }
+        let processors = processor_dirs(case_dir).len();
+        if processors == 0 {
+            return Err(BackendError::ProcessError(
+                "Could not reconstruct the results: the case has no processor folders of a \
+                 parallel run. Open the case on Post-Processing as it is, or run it in \
+                 parallel first."
+                    .to_string(),
+            ));
+        }
+        let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
+            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+        let mut session = Self::assemble(
+            backend,
+            installation,
+            case_dir,
+            case_dir_arg,
+            processors as u32,
+            Stage::Reconstructing,
+        );
+        session.log_text =
+            "StokesFOAM: reconstructing the final time of the parallel results (post only)\n"
+                .to_string();
+        session.start_reconstruct();
+        Ok(session)
+    }
+
+    fn assemble(
+        backend: Box<dyn Backend + Send>,
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
+        case_dir_arg: String,
+        num_cores: u32,
+        stage: Stage,
+    ) -> Self {
+        Self {
+            backend,
+            distribution: installation.distribution.clone(),
             installation: installation.clone(),
-            solver,
+            solver: installation.version.solver_command(),
             case_dir: case_dir.to_path_buf(),
             case_dir_arg,
             num_cores,
             stage,
-            recovering_times,
-            archive_note,
+            reattached: false,
+            detach: false,
+            recovering_times: Vec::new(),
+            archive_note: None,
             accumulator: ResidualAccumulator::default(),
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
-            force_coeffs_tail,
-            log_text,
+            force_coeffs_tail: ForceCoeffsTail::default(),
+            force_coeff_floor: None,
+            residual_floor: None,
+            log_text: String::new(),
+            earlier_log: std::sync::Arc::from(""),
             status: RunStatus::Running,
             failure: None,
             convergence_criterion: None,
@@ -929,6 +1105,29 @@ impl RunSession {
             final_write_note: None,
             residual_notice: None,
             original_stop_at: None,
+        }
+    }
+
+    /// REL-11: the solver process this run is waiting on, once the backend knows its Linux id
+    /// — what the Run History records so a later start of the app can reconnect to it. `None`
+    /// before the solve stage, and once it is over.
+    pub fn solver_process(&self) -> Option<DetachedProcess> {
+        if !self.detach
+            || !matches!(self.stage, Stage::Solving | Stage::FinalWrite { .. })
+            || self.status != RunStatus::Running
+        {
+            return None;
+        }
+        let pid = self.backend.process_id()?;
+        let program = if self.num_cores > 1 {
+            "mpirun"
+        } else {
+            self.solver.program
+        };
+        Some(DetachedProcess {
+            pid,
+            program: program.to_string(),
+            files: solver_run_files(&self.case_dir_arg, self.solver.program),
         })
     }
 
@@ -938,12 +1137,25 @@ impl RunSession {
     fn poll_force_coeffs(&mut self) -> bool {
         match self.force_coeffs_tail.poll(&self.case_dir) {
             TailUpdate::Appended(samples) => {
-                let arrived = !samples.is_empty();
-                self.force_coeff_samples.extend(samples);
-                arrived
+                let floor = self.force_coeff_floor;
+                let before = self.force_coeff_samples.len();
+                self.force_coeff_samples.extend(
+                    samples
+                        .into_iter()
+                        .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+                );
+                self.force_coeff_samples.len() > before
             }
             TailUpdate::Reset(samples) => {
-                self.force_coeff_samples = samples;
+                // REL-15: a reset keeps the samples carried over from the stopped run.
+                let floor = self.force_coeff_floor;
+                self.force_coeff_samples
+                    .retain(|s| floor.is_some_and(|f| s.iteration <= f));
+                self.force_coeff_samples.extend(
+                    samples
+                        .into_iter()
+                        .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+                );
                 true
             }
         }
@@ -1005,7 +1217,7 @@ impl RunSession {
         }
         let finished = self.accumulator.feed(&lines);
         self.check_residual_format();
-        self.samples.extend(finished);
+        self.add_samples(finished);
         self.poll_force_coeffs();
         let exited = match self.backend.try_wait() {
             Some(Ok(0)) => true,
@@ -1034,7 +1246,7 @@ impl RunSession {
         };
         if exited {
             if let Some(last) = self.accumulator.finish() {
-                self.samples.push(last);
+                self.add_samples([last]);
             }
         }
         self.after_final_write()
@@ -1246,6 +1458,7 @@ impl RunSession {
         match self.backend.try_wait() {
             Some(Ok(0)) => {
                 let case_dir_arg = self.case_dir_arg.clone();
+                let case_dir_arg_for_files = case_dir_arg.clone();
                 self.log_text.push_str(&format!(
                     "Running {} in parallel on {} processes\n",
                     self.solver.program, self.num_cores
@@ -1257,7 +1470,14 @@ impl RunSession {
                 ];
                 args.extend(self.solver.args.iter().cloned());
                 args.extend(["-parallel".to_string(), "-case".to_string(), case_dir_arg]);
-                let start_result = self.backend.start(&self.distribution, "mpirun", &args);
+                // REL-11: detached, so the solve carries on if the app stops.
+                let start_result = if self.detach {
+                    let files = solver_run_files(&case_dir_arg_for_files, self.solver.program);
+                    self.backend
+                        .start_detached(&self.distribution, "mpirun", &args, &files)
+                } else {
+                    self.backend.start(&self.distribution, "mpirun", &args)
+                };
                 match start_result {
                     Ok(()) => {
                         self.stage = Stage::Solving;
@@ -1319,7 +1539,7 @@ impl RunSession {
         let finished = self.accumulator.feed(&lines);
         self.check_residual_format();
         progressed |= !finished.is_empty();
-        self.samples.extend(finished);
+        self.add_samples(finished);
         progressed |= self.poll_force_coeffs();
 
         if self.check_monitored_convergence() {
@@ -1333,7 +1553,12 @@ impl RunSession {
         match self.backend.try_wait() {
             Some(Ok(code)) => {
                 if let Some(last) = self.accumulator.finish() {
-                    self.samples.push(last);
+                    self.add_samples([last]);
+                }
+                if code == wsl2_bridge::REATTACH_EXIT_UNKNOWN && self.reattached {
+                    return self.fail(RunFailure::EndedUnobserved {
+                        program: self.solver.program.to_string(),
+                    });
                 }
                 if code != 0 {
                     return self.fail(RunFailure::ProgramExited {
@@ -1678,6 +1903,25 @@ impl RunSession {
     }
 
     /// The case directory this run solves.
+    /// PRJ-05: the solver command this run starts, e.g. `foamRun -solver incompressibleFluid`.
+    /// RUN-17: the solver's full log in the case folder (`log.<solver>`, written by a detached
+    /// solve — the GUI's — and read back by the in-app log view).
+    pub fn solver_log_file(&self) -> PathBuf {
+        self.case_dir.join(format!("log.{}", self.solver.program))
+    }
+
+    pub fn solver_label(&self) -> String {
+        std::iter::once(self.solver.program.to_string())
+            .chain(self.solver.args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The number of processes the run solves on (1 for a serial run).
+    pub fn num_cores(&self) -> u32 {
+        self.num_cores
+    }
+
     pub fn case_dir(&self) -> &Path {
         &self.case_dir
     }
@@ -1693,6 +1937,79 @@ impl RunSession {
 
     pub fn log_text(&self) -> &str {
         &self.log_text
+    }
+
+    /// RUN-17: what came before `log.<solver>` in a resumed run (`continue_from`) — empty for
+    /// a run that was not resumed.
+    pub fn earlier_log(&self) -> std::sync::Arc<str> {
+        std::sync::Arc::clone(&self.earlier_log)
+    }
+
+    /// Records finished residual samples; after a resume (REL-15) only those past the
+    /// carried-over ones.
+    fn add_samples(&mut self, samples: impl IntoIterator<Item = ResidualSample>) {
+        let floor = self.residual_floor;
+        self.samples.extend(
+            samples
+                .into_iter()
+                .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+        );
+    }
+
+    /// RUN-09: puts `line` first in the run's log (the restart option and its start time).
+    pub fn prepend_log_line(&mut self, line: &str) {
+        self.log_text.insert_str(0, &format!("{line}\n"));
+    }
+
+    /// REL-15: a resumed run continues `previous` (the same case's stopped run): its residual
+    /// and force-coefficient samples and its log come first, so the plots, the convergence
+    /// check and the saved log carry on from where it stopped instead of starting empty.
+    /// `start_time` is the time the resumed solver starts from: anything the stopped run
+    /// computed after its last write is dropped (the solver computes it again), and the new
+    /// run's samples are added only after it, so no iteration appears twice.
+    pub fn continue_from(&mut self, previous: &RunSession, start_time: Option<f64>) {
+        let keep = |iteration: u32| start_time.is_none_or(|t| f64::from(iteration) <= t);
+        let mut samples: Vec<ResidualSample> = previous
+            .samples
+            .iter()
+            .filter(|s| keep(s.iteration))
+            .cloned()
+            .collect();
+        let floor = samples.last().map(|s| s.iteration);
+        samples.extend(
+            self.samples
+                .drain(..)
+                .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+        );
+        self.samples = samples;
+        self.residual_floor = floor;
+        // The resumed solver writes its coefficients in a new start-time folder.
+        let mut coeffs: Vec<ForceCoeffSample> = previous
+            .force_coeff_samples
+            .iter()
+            .filter(|s| keep(s.iteration))
+            .cloned()
+            .collect();
+        let floor = coeffs.last().map(|s| s.iteration);
+        coeffs.extend(
+            self.force_coeff_samples
+                .drain(..)
+                .filter(|s| floor.is_none_or(|f| s.iteration > f)),
+        );
+        self.force_coeff_samples = coeffs;
+        self.force_coeff_floor = floor;
+        if let Some(t) = start_time.or(floor.map(f64::from)) {
+            self.force_coeffs_tail.min_start = Some(t);
+        }
+        // RUN-17: the resumed solver rewrites `log.<solver>`; the in-app log view shows this
+        // first, so the stopped run's lines are not lost from it.
+        self.earlier_log = std::sync::Arc::from(previous.log_text.as_str());
+        let mut log = previous.log_text.clone();
+        if !log.is_empty() && !log.ends_with('\n') {
+            log.push('\n');
+        }
+        log.push_str(&self.log_text);
+        self.log_text = log;
     }
 }
 
@@ -1740,6 +2057,243 @@ mod tests {
                  '12 CAD'), so convergence on residuals cannot be detected."
             )
         );
+    }
+
+    fn residual_lines(iterations: u32) -> Vec<String> {
+        (1..=iterations)
+            .flat_map(|i| {
+                [
+                    format!("Time = {i}"),
+                    "smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = \
+                     0.1, No Iterations 3"
+                        .to_string(),
+                    "ExecutionTime = 0.1 s  ClockTime = 0 s".to_string(),
+                ]
+            })
+            .collect()
+    }
+
+    /// REL-11: the GUI's start runs the solver detached, with its log and exit code in the
+    /// case folder, and names the process for the Run History until the run is over; a plain
+    /// `start` (a headless sweep) does neither.
+    #[test]
+    fn test_rel_11_a_detached_start_names_its_solver_process() {
+        let dir = unique_dir("rel11-detached");
+        let case = wsl2_bridge::windows_to_wsl_path(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_output(residual_lines(2))
+            .with_delay_polls(2)
+            .with_exit_code(0);
+        let detached = backend.detached_starts();
+        let mut session =
+            RunSession::start_with(&v2406(), &dir, Box::new(backend), 1, true).unwrap();
+        let files = RunFiles {
+            log: format!("{case}/log.simpleFoam"),
+            exit_file: format!("{case}/{SOLVER_EXIT_FILE}"),
+        };
+        assert_eq!(
+            *detached.lock().unwrap(),
+            vec![("simpleFoam".to_string(), files.clone())]
+        );
+        assert_eq!(
+            session.solver_process(),
+            Some(DetachedProcess {
+                pid: stub_backend::STUB_PID,
+                program: "simpleFoam".to_string(),
+                files,
+            })
+        );
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.solver_process(), None);
+
+        let backend = StubBackend::new().with_exit_code(0);
+        let detached = backend.detached_starts();
+        let session = RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap();
+        assert!(detached.lock().unwrap().is_empty());
+        assert_eq!(session.solver_process(), None);
+    }
+
+    /// REL-11: reconnecting to a solver that kept running reads its log again from the first
+    /// line — every residual sample is rebuilt, so the history has no gap — and the run then
+    /// ends by the solver's own exit code.
+    #[test]
+    fn test_rel_11_reattach_rebuilds_the_whole_residual_history() {
+        let dir = unique_dir("rel11-reattach");
+        let process = DetachedProcess {
+            pid: 777,
+            program: "simpleFoam".to_string(),
+            files: solver_run_files("/mnt/c/case", "simpleFoam"),
+        };
+        let backend = StubBackend::new()
+            .with_output(residual_lines(3))
+            .with_delay_polls(1)
+            .with_exit_code(0);
+        let reattached = backend.reattached();
+        let mut session =
+            RunSession::reattach(&v2406(), &dir, Box::new(backend), 1, &process).unwrap();
+        assert_eq!(*reattached.lock().unwrap(), vec![process.clone()]);
+        assert_eq!(session.status, RunStatus::Running);
+        assert!(
+            session.solver_process().is_some(),
+            "Stop and the record still apply"
+        );
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        let iterations: Vec<u32> = session.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(iterations, vec![1, 2, 3]);
+        assert_eq!(session.status, RunStatus::Finished);
+        assert!(session.log_text().contains("reconnected to simpleFoam"));
+    }
+
+    /// RUN-02 "post only": a parallel run's results are reconstructed alone — only
+    /// `reconstructPar -latestTime -newTimes` runs, no mesher and no solver — and the run ends
+    /// Finished; a failing reconstruct fails naming it; a case with no processor folders is
+    /// refused before anything starts.
+    #[test]
+    fn test_run_02_post_only_reconstructs_without_meshing_or_solving() {
+        let dir = unique_dir("run02-post");
+        std::fs::create_dir_all(dir.join("processor0/100")).unwrap();
+        std::fs::create_dir_all(dir.join("processor1/100")).unwrap();
+        let backend = StubBackend::new().with_delay_polls(1).with_exit_code(0);
+        let obs = backend.observations();
+        let mut session = RunSession::reconstruct_only(&v2406(), &dir, Box::new(backend)).unwrap();
+        assert_eq!(session.stage_text(), Some("Reconstructing the final time"));
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished);
+        let launched: Vec<(String, Vec<String>)> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| (o.launched.clone(), o.args.clone()))
+            .collect();
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        assert_eq!(launched[0].0, "reconstructPar");
+        assert_eq!(launched[0].1[..2], ["-latestTime", "-newTimes"]);
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+
+        let failing = StubBackend::new().with_delay_polls(1).with_exit_code(1);
+        let mut session = RunSession::reconstruct_only(&v2406(), &dir, Box::new(failing)).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Failed);
+        assert!(
+            matches!(&session.failure, Some(RunFailure::ProgramExited { program, .. }) if program == "reconstructPar"),
+            "{:?}",
+            session.failure
+        );
+
+        let empty = unique_dir("run02-post-empty");
+        let refused = RunSession::reconstruct_only(&v2406(), &empty, Box::new(StubBackend::new()));
+        match refused {
+            Err(BackendError::ProcessError(why)) => {
+                assert!(why.contains("no processor folders"), "{why}");
+                assert!(why.ends_with("first."), "{why}");
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|s| s.status)),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// REL-13 — Given a run whose GUI crashed mid-solve (the session is lost without any
+    /// cleanup), When the app starts again and reconnects to the solver, Then the residual
+    /// history and the force history both show from iteration 1 with zero missing points: both
+    /// are rebuilt from the files on disk (the solver log, postProcessing/forceCoeffs), not from
+    /// anything the crashed GUI held in memory.
+    #[test]
+    fn test_rel_13_crash_and_restart_shows_every_residual_and_force_point() {
+        let dir = unique_dir("rel13-crash");
+        let post = dir.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&post).unwrap();
+        let force_rows = |n: u32| {
+            let mut text = "# Time Cm Cd Cl\n".to_string();
+            for i in 1..=n {
+                text.push_str(&format!("{i} 0.01 0.0{i} 0.03\n"));
+            }
+            text
+        };
+        std::fs::write(post.join("forceCoeffs.dat"), force_rows(3)).unwrap();
+
+        // The first run of the app sees three iterations, then crashes: nothing it held in
+        // memory survives, and its Drop never runs.
+        let mut batches = vec![residual_lines(3)];
+        batches.extend(std::iter::repeat_n(Vec::new(), 50));
+        let backend = StubBackend::new()
+            .with_output_per_poll(batches)
+            .with_exit_code(0);
+        let mut first = RunSession::start_with(&v2406(), &dir, Box::new(backend), 1, true).unwrap();
+        for _ in 0..10 {
+            first.poll();
+        }
+        assert_eq!(first.samples().len(), 3, "the first run saw iterations 1-3");
+        assert_eq!(first.force_coeff_samples().len(), 3);
+        std::mem::forget(first);
+
+        // The solver carries on to iteration 6 while the app is down.
+        std::fs::write(post.join("forceCoeffs.dat"), force_rows(6)).unwrap();
+        let process = DetachedProcess {
+            pid: 4242,
+            program: "simpleFoam".to_string(),
+            files: solver_run_files("/mnt/c/case", "simpleFoam"),
+        };
+        let backend = StubBackend::new()
+            .with_output(residual_lines(6))
+            .with_delay_polls(1)
+            .with_exit_code(0);
+        let mut session =
+            RunSession::reattach(&v2406(), &dir, Box::new(backend), 1, &process).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        let residual_points: Vec<u32> = session.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(residual_points, (1..=6).collect::<Vec<_>>());
+        let force_points: Vec<u32> = session
+            .force_coeff_samples()
+            .iter()
+            .map(|s| s.iteration)
+            .collect();
+        assert_eq!(force_points, (1..=6).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REL-11: a solver that ended unobserved, with no exit code and no `End` line, fails under
+    /// its own name; the same code from a solver this session started is just its exit code.
+    #[test]
+    fn test_rel_11_an_unobserved_end_is_named() {
+        let dir = unique_dir("rel11-unknown");
+        let process = DetachedProcess {
+            pid: 777,
+            program: "simpleFoam".to_string(),
+            files: solver_run_files("/mnt/c/case", "simpleFoam"),
+        };
+        let backend = StubBackend::new().with_exit_code(wsl2_bridge::REATTACH_EXIT_UNKNOWN);
+        let mut session =
+            RunSession::reattach(&v2406(), &dir, Box::new(backend), 1, &process).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(
+            session.failure,
+            Some(RunFailure::EndedUnobserved {
+                program: "simpleFoam".to_string()
+            })
+        );
+
+        let backend = StubBackend::new().with_exit_code(wsl2_bridge::REATTACH_EXIT_UNKNOWN);
+        let mut session = RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert!(matches!(
+            session.failure,
+            Some(RunFailure::ProgramExited { code: 122, .. })
+        ));
     }
 
     /// (launched program, args) of every start the stub saw.
@@ -2264,6 +2818,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// PHY-21: starting a run sets the residuals function object StokesFOAM wrote to the
+    /// starting installation's type name — `residuals` for OpenFOAM 11, `solverInfo` for v2406.
+    /// (Starting refuses a non-Windows path on Linux, so this is confirmed by Windows CI.)
+    #[test]
+    fn test_phy_21_start_sets_the_residuals_type_for_the_version() {
+        use case_writer::function_objects::{apply_function_objects, FunctionObjectsConfig};
+        let dir = unique_dir("residuals-type");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        let config = FunctionObjectsConfig {
+            residual_fields: Some(vec!["p".into(), "U".into()]),
+            ..FunctionObjectsConfig::default()
+        };
+        std::fs::write(
+            dir.join("system/controlDict"),
+            apply_function_objects("application simpleFoam;\n", &config),
+        )
+        .unwrap();
+        let control = || std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        let backend = StubBackend::new().with_keeps_running();
+        drop(RunSession::start(&v11(), &dir, Box::new(backend), 1).unwrap());
+        assert!(
+            control().contains("type            residuals;"),
+            "{}",
+            control()
+        );
+        assert!(!control().contains("solverInfo"), "{}", control());
+        let backend = StubBackend::new().with_keeps_running();
+        drop(RunSession::start(&v2406(), &dir, Box::new(backend), 1).unwrap());
+        assert!(
+            control().contains("type            solverInfo;"),
+            "{}",
+            control()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TOR-04-g5MAzhl: losing the distribution mid-run is reported as `Unreachable`, while a
     /// solver that ran and exited non-zero is reported as its own named crash.
     #[test]
@@ -2345,6 +2935,65 @@ GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No 
         assert!(
             result.is_err(),
             "a path with a shell metacharacter must be rejected"
+        );
+    }
+
+    /// REL-15: a resumed run starts with the stopped run's residual samples, coefficients and
+    /// log, so the plots and log continue with no gap and nothing is counted twice.
+    #[test]
+    fn test_rel_15_continue_from_carries_samples_and_log() {
+        let dir = unique_dir("rel15-continue");
+        let sample = |iteration: u32| ResidualSample {
+            iteration,
+            fields: [("p".to_string(), 1.0 / f64::from(iteration))].into(),
+        };
+        let coeff = |iteration: u32| ForceCoeffSample {
+            iteration,
+            cl: 0.1,
+            cd: 0.2,
+            cm: 0.0,
+        };
+        let mut previous = RunSession::assemble(
+            Box::new(StubBackend::new()),
+            &v2406(),
+            &dir,
+            "/c".into(),
+            1,
+            Stage::Solving,
+        );
+        previous.samples = (1..=3).map(sample).collect();
+        previous.force_coeff_samples = (1..=3).map(coeff).collect();
+        previous.log_text = "Time = 1\nTime = 2\nTime = 3\n".into();
+        let mut resumed = RunSession::assemble(
+            Box::new(StubBackend::new()),
+            &v2406(),
+            &dir,
+            "/c".into(),
+            1,
+            Stage::Solving,
+        );
+        resumed.samples = vec![sample(4)];
+        // A coefficient row the resumed solver repeats (time 3) is not added twice.
+        resumed.force_coeff_samples = vec![coeff(3), coeff(4)];
+        resumed.log_text = "Time = 4\n".into();
+        // The restart line opens the resumed part of the one continuing log.
+        resumed.prepend_log_line("StokesFOAM: restarting from the latest time: time 3");
+        assert!(resumed.earlier_log().is_empty(), "not resumed yet");
+        resumed.continue_from(&previous, None);
+        // RUN-17: the stopped run's log is kept for the log view (the file is rewritten).
+        assert_eq!(&*resumed.earlier_log(), "Time = 1\nTime = 2\nTime = 3\n");
+        let iterations: Vec<u32> = resumed.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(iterations, [1, 2, 3, 4], "no gap in the iteration numbers");
+        let coeffs: Vec<u32> = resumed
+            .force_coeff_samples()
+            .iter()
+            .map(|s| s.iteration)
+            .collect();
+        assert_eq!(coeffs, [1, 2, 3, 4]);
+        assert_eq!(
+            resumed.log_text(),
+            "Time = 1\nTime = 2\nTime = 3\nStokesFOAM: restarting from the latest time: time 3\n\
+             Time = 4\n"
         );
     }
 

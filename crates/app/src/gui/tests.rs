@@ -2,7 +2,9 @@
 //! (the body of `update()`) with synthetic egui input.
 
 use super::*;
-use crate::screens::geometry_workspace::{RECOVER_DIALOG_BODY, RECOVER_DIALOG_TITLE};
+use crate::screens::geometry_workspace::{
+    RECOVER_COMPARE_HEADING, RECOVER_COMPARE_SAME, RECOVER_DIALOG_BODY, RECOVER_DIALOG_TITLE,
+};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -108,6 +110,8 @@ fn test_restores_size_position_clamped() {
         layout: None,
         general: GeneralSettings::default(),
         unrecorded_history: Vec::new(),
+        recent_projects: RecentProjects::default(),
+        hidden_residuals: Vec::new(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -816,7 +820,8 @@ fn test_tor_08_9psr1ek_recover_dialog_traps_focus_and_escape_recovers() {
     let focused = |ctx: &egui::Context| ctx.memory(|m| m.focused());
     assert_eq!(focused(&ctx), Some(recover_id));
 
-    for expected in [discard_id, recover_id, discard_id] {
+    let compare_id = app.geometry.recover_compare_id.unwrap();
+    for expected in [discard_id, compare_id, recover_id, discard_id] {
         frame(
             &ctx,
             &mut app,
@@ -826,7 +831,7 @@ fn test_tor_08_9psr1ek_recover_dialog_traps_focus_and_escape_recovers() {
         assert_eq!(
             focused(&ctx),
             Some(expected),
-            "Tab must cycle Discard <-> Recover"
+            "Tab must cycle Discard -> Compare -> Recover"
         );
     }
     frame(
@@ -849,6 +854,76 @@ fn test_tor_08_9psr1ek_recover_dialog_traps_focus_and_escape_recovers() {
         "Escape recovers"
     );
     assert_eq!(app.geometry.domain.downstream_chords, 25.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// REL-05 — Given the application was force-stopped with edits newer than the project's last
+/// save, When it is relaunched and the user picks Compare on the Recover Project? prompt, Then
+/// the prompt stays open and lists the changed setting with its saved and recovered values,
+/// and Recover then restores the newer state.
+#[test]
+fn test_rel_05_recover_prompt_compare_lists_changes_against_the_last_save() {
+    let dir = unique_dir("recover-compare");
+    let name = "Crash Study";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    let start = Instant::now();
+    app.last_autosave = start;
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 25.0);
+    app.writer.flush();
+    // The project's last save: the file the app wrote with downstream chords at 25.
+    let last_save = std::fs::read(project_path(&dir, name)).unwrap();
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 40.0);
+    app.maybe_autosave_at(start + Duration::from_secs(60));
+    let persisted = force_stop(app);
+    std::fs::write(project_path(&dir, name), &last_save).unwrap();
+
+    let mut app = relaunch(persisted);
+    let ctx = egui::Context::default();
+    let shown = frames_until_visible(&ctx, &mut app, &[RECOVER_DIALOG_TITLE, "Compare"]);
+    // Wireframe order plus Compare: Discard, Compare, Recover.
+    assert!(rect_of(&shown, "Discard").min.x < rect_of(&shown, "Compare").min.x);
+    assert!(rect_of(&shown, "Compare").min.x < rect_of(&shown, "Recover").min.x);
+    click(&ctx, &mut app, &shown, "Compare");
+    frames_until_visible(&ctx, &mut app, &[RECOVER_COMPARE_HEADING]);
+    assert!(
+        app.geometry.recover_dialog_open,
+        "Compare keeps the prompt open"
+    );
+    let painted = text_list(&frame(&ctx, &mut app, vec![]));
+    assert!(
+        painted
+            .iter()
+            .any(|t| t.contains("downstream chords") && t.contains("25.0 → 40.0")),
+        "the changed setting is listed with both values: {painted:?}"
+    );
+    assert!(
+        !painted
+            .iter()
+            .any(|t| t.contains(&dir.display().to_string())),
+        "no machine path in the list"
+    );
+
+    let shown = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &shown, "Recover");
+    assert!(!app.geometry.recover_dialog_open);
+    assert_eq!(app.geometry.domain.downstream_chords, 40.0);
+    assert!(app.geometry.recover_comparison.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// REL-05: with nothing newer than the last save, Compare says the two match.
+#[test]
+fn test_rel_05_compare_says_when_the_recovered_state_matches_the_last_save() {
+    let dir = unique_dir("recover-compare-same");
+    let name = "Crash Study";
+    let persisted = force_stopped_mid_edit(&dir, name, 0);
+    let mut app = relaunch(persisted);
+    let ctx = egui::Context::default();
+    let shown = frames_until_visible(&ctx, &mut app, &[RECOVER_DIALOG_TITLE, "Compare"]);
+    click(&ctx, &mut app, &shown, "Compare");
+    frames_until_visible(&ctx, &mut app, &[RECOVER_COMPARE_SAME]);
+    assert!(app.geometry.recover_dialog_open);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1213,6 +1288,8 @@ fn run_screen_with_one_run(
         locked: false,
         case_dir: None,
         final_iteration: None,
+        solver_process: None,
+        summary: Default::default(),
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -2512,6 +2589,24 @@ fn record_opened_logs(app: &mut StokesFoamApp) -> Arc<Mutex<Vec<PathBuf>>> {
 /// Given a validated case ready to solve: a project whose Case Setup is solved (the Run &
 /// Monitor tab is enabled), its case written (`system/controlDict` present), single-core, with
 /// Run & Monitoring (S-04) showing.
+/// PHY-23: the initial fields and schemes a case needs to pass the pre-run check (no mesh
+/// patches, so no boundary conditions are needed).
+fn write_runnable_case_files(case_dir: &std::path::Path) {
+    std::fs::create_dir_all(case_dir.join("0")).unwrap();
+    for field in ["U", "p"] {
+        std::fs::write(
+            case_dir.join("0").join(field),
+            "internalField uniform 0;\nboundaryField\n{\n}\n",
+        )
+        .unwrap();
+    }
+    let schemes: String = case_writer::preflight::SCHEME_SECTIONS
+        .iter()
+        .map(|s| format!("{s} {{ default Gauss linear; }}\n"))
+        .collect();
+    std::fs::write(case_dir.join("system/fvSchemes"), schemes).unwrap();
+}
+
 fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui::Context) {
     let dir = unique_dir(label);
     let name = "Run Study";
@@ -2523,6 +2618,7 @@ fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui:
          endTime         1000;\nwriteControl    timeStep;\nwriteInterval   1;\n",
     )
     .unwrap();
+    write_runnable_case_files(&case_dir);
     let mut app = test_app();
     open_test_project(&mut app, &dir, name);
     app.case_setup.solved = true;
@@ -2683,8 +2779,16 @@ fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
     for i in 1..=500 {
         output_500.extend(iteration_lines(i, 0.01, 0.02));
     }
+    // A real solver writes every field at each write time (PHY-23 checks them on Resume).
     let time_dirs: Vec<(String, String)> = (1..=5)
-        .map(|k| (format!("{}/U", k * 100), "time directory data".to_string()))
+        .flat_map(|k| {
+            ["U", "p"].map(|f| {
+                (
+                    format!("{}/{f}", k * 100),
+                    "internalField uniform 0;\nboundaryField\n{\n}\n".to_string(),
+                )
+            })
+        })
         .collect();
     let solver = StubBackend::new()
         .with_output_per_poll(vec![output_500])
@@ -2744,11 +2848,17 @@ fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
         run_control::history::RunStatusRecord::Stopped
     );
 
-    // Resume starts the solver again on the same case.
+    // Resume starts the solver again on the same case; REL-15: it continues the same Run
+    // History record instead of starting a new one.
     press_and_release(&ctx, &mut app, &output, RESUME_BUTTON);
     assert_eq!(taken.load(Ordering::SeqCst), 2);
     assert!(app.run_monitoring.is_running());
-    assert_eq!(saved_runs(&dir, name).records.len(), 2);
+    let runs = saved_runs(&dir, name);
+    assert_eq!(runs.records.len(), 1);
+    assert_eq!(
+        runs.records[0].status,
+        run_control::history::RunStatusRecord::Running
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2982,6 +3092,7 @@ fn headless_sweep_into_project(dir: &Path, name: &str, cases: usize) {
         "startFrom latestTime;\nendTime 1000;\n",
     )
     .unwrap();
+    write_runnable_case_files(&base);
     let mut text = format!(
         "project = \"{name}.stokesfoam.json\"\nbase_case = \"base-case\"\nconcurrency = 2\n"
     );
@@ -3118,6 +3229,8 @@ fn test_run_history_refuses_a_log_outside_the_records_case_folder() {
         locked: false,
         case_dir: Some(case_dir),
         final_iteration: None,
+        solver_process: None,
+        summary: Default::default(),
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -3253,6 +3366,8 @@ fn record_run(
             locked: false,
             case_dir: Some(case_dir.to_path_buf()),
             final_iteration,
+            solver_process: None,
+            summary: Default::default(),
         });
 }
 
@@ -3620,7 +3735,7 @@ fn test_tor_05_qgkx7gx_empty_state_until_a_run_converges_links_to_run_monitor() 
     // A run in progress (fields already on disk) or one that ended without converging.
     write_reference_case(&case_dir);
     for status in [
-        RunStatusRecord::Running,
+        run_control::history::RunStatusRecord::Running,
         RunStatusRecord::Failed,
         RunStatusRecord::Stopped,
     ] {
@@ -4015,6 +4130,53 @@ fn test_tor_01_puc1mpt_wrap_surface_2mm_watertight_and_both_deviations_match_ind
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// GEO-17: a repair is one undoable change — the confirmation says Edit > Undo restores the
+/// unrepaired surface, and Undo does restore it, with its open-edge loop count.
+#[test]
+fn test_geo_17_repair_is_undone_by_edit_undo() {
+    let dir = unique_dir("s01-repair-undo");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Repair Undo",
+        crate::project::Units::Millimeters,
+    );
+    let stl = dir.join("gaps.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.with_undo_snapshot(|app| app.geometry.import_from_path(&stl));
+    let original = app.geometry.imported_mesh.clone().unwrap();
+    let loops = app.geometry.watertight_loop_count;
+    assert!(loops > 0);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Repair"]);
+    click(&ctx, &mut app, &output, "Repair");
+    let output = frames_until_visible(
+        &ctx,
+        &mut app,
+        &[crate::screens::geometry_workspace::REPAIR_CONFIRM_TEXT],
+    );
+    assert!(app.geometry.repair_confirm_open, "{:?}", text_list(&output));
+    // The dialog's own Repair button (as gui.rs's confirm does).
+    app.geometry.repair_confirm_open = false;
+    app.geometry.begin_repair();
+    frames_until(&ctx, &mut app, "the repair finishing", |app| {
+        app.geometry.pending_repair.is_none()
+    });
+    assert_ne!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert!(app.geometry.watertight_loop_count < loops);
+
+    app.do_undo();
+    assert_eq!(app.geometry.imported_mesh.clone().unwrap(), original);
+    assert_eq!(app.geometry.watertight_loop_count, loops);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A wrap through the real S-01 panel clears the patches named on the old surface (their face
 /// indices refer to triangles that no longer exist), shows what happened and the next step, and
 /// Undo brings back the unwrapped surface together with its patches as one step.
@@ -4340,6 +4502,22 @@ fn test_tor_02_u3uohxx_layer_coverage_rows_equal_the_snappy_log() {
         );
     }
     assert!(!painted(&output, LAYER_COVERAGE_EMPTY_TEXT));
+    // MSH-14: the share of all wall faces that got layers, exactly as the log's last
+    // `Extruding N out of M faces (P%)` line gave it.
+    let extruding = stub_backend::fixtures::SNAPPY_PARALLEL_LAYERS
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("Extruding "))
+        .expect("the log's extrusion line");
+    let (_, after) = extruding.split_once('(').unwrap();
+    let (percent, _) = after.split_once("%)").unwrap();
+    assert!(
+        painted(
+            &output,
+            &format!("Wall faces with layers: {percent}% (7384 of 7384 faces)")
+        ),
+        "the summary equals the log's {percent}%"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5331,6 +5509,7 @@ fn test_s05_force_breakdown_empty_and_error_states_are_explicit() {
         drag_dir: [1.0, 0.0, 0.0],
         lift_dir: [0.0, 0.0, 1.0],
         pitch_axis: [0.0, 1.0, 0.0],
+        p_ref_pa: 0.0,
     };
     case_writer::forces_function_object::write_forces_function_objects(
         &case_dir,
@@ -5943,6 +6122,79 @@ fn test_tor_04_wjjeuwt_choice_survives_a_relaunch() {
     ));
     force_stop_launch(app);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// BAS-16 — Given a machine with WSL2 but no OpenFOAM, When the application starts, Then the
+/// first-start check opens the "Set up OpenFOAM" guide naming what to install, with "Not now"
+/// focused; And once OpenFOAM is installed, "Check again" finds it, the guide closes and the
+/// installation is chosen.
+#[test]
+fn test_bas_16_first_start_check_guides_the_install_then_finds_it() {
+    use crate::screens::setup_guide::{CHECK_AGAIN_LABEL, NOT_NOW_LABEL, SETUP_GUIDE_TITLE};
+    let mut app = StokesFoamApp::from_persisted(PersistedState::default(), Mode::Dark, false, None);
+    let probe = Arc::new(FixtureProbe::new().with_distribution("Ubuntu"));
+    app.openfoam.set_probe(probe.clone());
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &[SETUP_GUIDE_TITLE, CHECK_AGAIN_LABEL]);
+    assert!(app.any_modal_open(), "the guide is modal");
+    let shown = text_list(&output);
+    assert!(
+        shown
+            .iter()
+            .any(|t| t.starts_with("WSL2 is installed, but no OpenFOAM")),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(|t| t.contains("openfoam2406-default")));
+    frame(&ctx, &mut app, vec![]);
+    let not_now = app.setup_guide.button_ids[2];
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(not_now),
+        "the safe option has focus"
+    );
+
+    // The user installs OpenFOAM v2406, then checks again.
+    probe.install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    let shown = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &shown, CHECK_AGAIN_LABEL);
+    frames_until(&ctx, &mut app, "the check again finishing", |app| {
+        !app.setup_guide.open
+    });
+    assert_eq!(
+        app.openfoam.choice.chosen,
+        Some(v2406()),
+        "the single one is chosen"
+    );
+    let shown = text_list(&frame(&ctx, &mut app, vec![]));
+    assert!(!shown
+        .iter()
+        .any(|t| t == SETUP_GUIDE_TITLE || t == NOT_NOW_LABEL));
+    force_stop_launch(app);
+}
+
+/// BAS-16: with OpenFOAM found at startup, the first-start check shows nothing.
+#[test]
+fn test_bas_16_no_guide_when_openfoam_is_found() {
+    let mut app = StokesFoamApp::from_persisted(PersistedState::default(), Mode::Dark, false, None);
+    app.openfoam
+        .set_probe(Arc::new(FixtureProbe::new().with_install(
+            "Ubuntu",
+            "/usr/lib/openfoam/openfoam2406",
+            "v2406",
+        )));
+    let ctx = egui::Context::default();
+    frames_until(&ctx, &mut app, "startup detection", |app| {
+        matches!(
+            app.openfoam.detection,
+            crate::screens::openfoam_settings::DetectionState::Done(_)
+        )
+    });
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(!app.setup_guide.open);
+    assert!(!app.any_modal_open());
+    force_stop_launch(app);
 }
 
 /// TOR-04-wjEjkTu — Given 11 at /opt/openfoam11 was chosen and has since been removed while
@@ -7704,6 +7956,14 @@ fn mesh_then_solve(
         )
     });
     app.mesh.override_recorded = true; // the Case Setup tab is unlocked whatever the checks say
+                                       // MSH-36: the solver start holds the same gate, and the golden snappy log's patch names
+                                       // fail "Named patches", which no override lifts. These tests are about Undo, not the gate,
+                                       // so the first mesh is taken as passing it.
+    if let Some(outcome) = app.mesh.last_outcome.as_mut() {
+        for check in &mut outcome.checks {
+            check.passed = true;
+        }
+    }
     app.with_undo_snapshot(|app| {
         app.case_setup.start(
             SolverFamily::SteadyIncompressibleRans,
@@ -9223,6 +9483,8 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         });
     app.case_setup.commit_edits();
     app.writer.flush();
@@ -12986,6 +13248,12 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             total_edits: 7,
             earlier_session: true,
         }],
+        recent_projects: {
+            let mut recent = RecentProjects::default();
+            recent.record(std::path::Path::new("C:/projects/wing"), "Wing Study");
+            recent
+        },
+        hidden_residuals: vec!["k".to_string()],
     };
     serde_json::to_value(&state).unwrap()
 }
@@ -13404,7 +13672,9 @@ fn test_issue_177_a_modal_keeps_tab_inside_it_and_gives_the_screen_back_on_close
             step_with(&mut app, &ctx, modifiers, vec![]);
             let focused = ctx.memory(|m| m.focused());
             assert!(
-                focused == Some(discard) || focused == Some(recover),
+                focused == Some(discard)
+                    || focused == Some(recover)
+                    || focused == app.geometry.recover_compare_id,
                 "{modifiers:?} press {press}: focus left the prompt ({focused:?})"
             );
         }
@@ -13725,4 +13995,616 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
         "Tab moved on from {landed:?} to {next:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- BAS-04 / MON-03 --------------------------------------------------------------------------
+
+/// BAS-04 / MON-03: the recent-projects list and the residual fields cleared from the plot are
+/// in the app state file, so a relaunch has both as they were.
+#[test]
+fn test_bas_04_mon_03_recent_projects_and_hidden_residuals_survive_a_relaunch() {
+    let mut app = test_app();
+    app.recent_projects
+        .record(Path::new("C:/projects"), "Wing Study");
+    app.run_monitoring.hidden_residuals.insert("k".to_string());
+    let persisted = app.persisted_state();
+    drop(app);
+    let json = serde_json::to_string(&persisted).unwrap();
+    let relaunched = relaunch(serde_json::from_str(&json).unwrap());
+    assert_eq!(relaunched.recent_projects.entries().len(), 1);
+    assert_eq!(relaunched.recent_projects.entries()[0].name, "Wing Study");
+    assert!(relaunched.run_monitoring.hidden_residuals.contains("k"));
+}
+
+/// PRJ-07: File > Export Case… writes a clean copy of the project's case into the folder the
+/// user picks (its default name is the project's), and the outcome is shown above every tab.
+#[test]
+fn test_prj07_export_case_command_writes_a_clean_copy_and_says_so() {
+    let (dir, case_dir, mut app, ctx) = s05_app("prj07-export");
+    write_reference_case(&case_dir);
+    std::fs::create_dir_all(case_dir.join("processor0")).unwrap();
+    std::fs::write(case_dir.join("log.rhoSimpleFoam"), "Time = 1\n").unwrap();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&asked);
+    let dest = dir.join("exported");
+    let target = dest.clone();
+    app.case_export_dialog = Box::new(move |name| {
+        sink.lock().unwrap().push(name.to_string());
+        Some(target.clone())
+    });
+    app.export_case_command();
+    assert_eq!(*asked.lock().unwrap(), vec!["Post Study-case".to_string()]);
+    assert!(dest.join("system/controlDict").is_file());
+    assert!(dest.join("constant/polyMesh").is_dir());
+    assert!(dest.join("Allrun").is_file());
+    assert!(!dest.join("processor0").exists());
+    assert!(!dest.join("log.rhoSimpleFoam").exists());
+    let note = app.export_note.clone().expect("outcome shown");
+    assert!(
+        note.ends_with("to 'exported'. Run it from a WSL terminal with ./Allrun."),
+        "{note}"
+    );
+    settled_with(&ctx, &mut app, TALL_WINDOW, &[note.as_str()]);
+
+    // Exporting again into the same, now non-empty, folder is refused with the fix.
+    app.export_note = None;
+    app.export_case_command();
+    let banner = app.project_banner.clone().expect("refusal shown");
+    assert_eq!(
+        banner.problem,
+        "Could not export the case: the chosen folder is not empty."
+    );
+    assert_eq!(
+        banner.next_action,
+        "Choose an empty folder or a new folder name."
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// RUN-10: on Run & Monitoring the user queues case folders ("Add case folder…"; a folder that
+/// is not a case is refused with the fix), sets a priority, and "Run queue" runs them one at a
+/// time in the shown order; a case cancelled before its turn never starts.
+#[test]
+fn test_run10_queue_cases_from_run_monitoring_and_run_them_in_order() {
+    use run_control::queue::{Priority, QueueState};
+    let dir = unique_dir("run10-queue");
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, "Queue Study");
+    app.case_setup.solved = true;
+    app.active_tab = 3;
+    let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../meshing/tests/golden/issue-112/sheared-asc-v2406/constant/polyMesh");
+    let mut folders = Vec::new();
+    for name in ["alpha", "beta", "gamma"] {
+        let case = dir.join(name);
+        std::fs::create_dir_all(case.join("system")).unwrap();
+        std::fs::write(case.join("system/controlDict"), "application simpleFoam;\n").unwrap();
+        std::fs::create_dir_all(case.join("constant/polyMesh")).unwrap();
+        for entry in std::fs::read_dir(&mesh).unwrap().flatten() {
+            if entry.path().is_file() {
+                std::fs::copy(
+                    entry.path(),
+                    case.join("constant/polyMesh").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+        }
+        folders.push(case);
+    }
+    folders.insert(1, dir.join("not-a-case"));
+    let picks = Arc::new(Mutex::new(folders.into_iter()));
+    let source = Arc::clone(&picks);
+    app.queue_folder_dialog = Box::new(move || source.lock().unwrap().next());
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&made);
+    app.queue_backend = Arc::new(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::new(stub_backend::StubBackend::new().with_exit_code(0))
+    });
+
+    let ctx = egui::Context::default();
+    let add = crate::screens::run_queue::ADD_CASE_LABEL;
+    let output = frames_until_visible(&ctx, &mut app, &[add]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    let refusal = "That folder is not an OpenFOAM case: it has no system/controlDict. Choose a \
+                   case folder.";
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[refusal]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &["1. alpha", "2. beta", "3. gamma"],
+    );
+    let ids: Vec<u64> = app.run_queue.queue.entries().iter().map(|e| e.id).collect();
+    // gamma first (High), beta cancelled.
+    app.run_queue.queue.set_priority(ids[2], Priority::High);
+    app.run_queue.queue.cancel(ids[1]);
+    let output = settled_with(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &["1. gamma", "Cancelled (not run)"],
+    );
+    click_text_at(
+        &ctx,
+        &mut app,
+        TALL_WINDOW,
+        &output,
+        crate::screens::run_queue::START_LABEL,
+    );
+    assert_eq!(app.run_queue.problem, None);
+    assert!(app
+        .run_queue
+        .queue
+        .wait_idle(std::time::Duration::from_secs(30)));
+    assert_eq!(app.run_queue.queue.started_order(), vec![ids[2], ids[0]]);
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let beta = app
+        .run_queue
+        .queue
+        .entries()
+        .into_iter()
+        .find(|e| e.id == ids[1])
+        .unwrap();
+    assert_eq!(beta.state, QueueState::Cancelled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PRJ-08: the Model Tree shows every object of the project — geometry with its patches and
+/// refinement boxes, mesh, setup, each run, results — and every enabled right-click menu entry,
+/// chosen through the real tree widget, does what it says.
+#[test]
+fn test_prj08_project_tree_items_and_every_menu_entry_work() {
+    use crate::screens::project_tree::{tests::choose, TreeCommand};
+    let (dir, case_dir, mut app, _ctx) = s05_app("prj08-tree");
+    write_reference_case(&case_dir);
+    let stl = dir.join("two_parts.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.geometry.import_from_path(&stl);
+    assert!(app.geometry.watertight_loop_count > 0);
+    app.geometry.select_face(0, false);
+    app.geometry.select_face(1, true);
+    app.geometry.name_selected_as_patch("wing");
+    app.geometry.add_refinement_box();
+    let log = case_dir.join("run-0.log");
+    std::fs::write(&log, "Time = 1\n").unwrap();
+    record_run(
+        &mut app,
+        &case_dir,
+        run_control::history::RunStatusRecord::Converged,
+        Some(10),
+    );
+    app.run_monitoring.history.records[0].log_path = Some(log.clone());
+    let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let sink = Arc::clone(&opened);
+    app.log_opener = Box::new(move |path| {
+        sink.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    });
+    let export_to = dir.join("exported");
+    let target = export_to.clone();
+    app.case_export_dialog = Box::new(move |_| Some(target.clone()));
+
+    let tree = app.project_tree();
+    let labels: Vec<String> = tree.walk().iter().map(|n| n.label.clone()).collect();
+    for wanted in [
+        "Project 'Post Study'",
+        "Geometry: two_parts.stl (",
+        "Patch 'wing' (2 faces)",
+        "Refinement box 1",
+        "Mesh: ",
+        "Setup: ",
+        "Runs (1)",
+        "run-0 · Converged",
+        "Results: ",
+    ] {
+        assert!(
+            labels.iter().any(|l| l.starts_with(wanted)),
+            "{wanted:?} not in {labels:?}"
+        );
+    }
+
+    // Every enabled entry, chosen by right-click → click in the real widget, then carried out.
+    let mut used = 0;
+    for node in tree.walk() {
+        for entry in node.menu.iter().filter(|e| e.enabled) {
+            let command = choose(&tree, &node.label, &entry.label)
+                .unwrap_or_else(|| panic!("{} → {} chose nothing", node.label, entry.label));
+            assert_eq!(command, entry.command);
+            app.active_tab = 1;
+            app.run_tree_command(command.clone());
+            match &command {
+                TreeCommand::OpenTab(tab) => assert_eq!(app.active_tab, *tab, "{}", entry.label),
+                TreeCommand::RepairGeometry => {
+                    assert!(app.geometry.repair_confirm_open);
+                    assert_eq!(app.active_tab, 0);
+                    app.geometry.repair_confirm_open = false;
+                }
+                TreeCommand::SelectPatch(name) => {
+                    assert_eq!(name, "wing");
+                    assert_eq!(app.geometry.selected_faces, vec![0, 1]);
+                }
+                TreeCommand::AddRefinementBox => {
+                    assert_eq!(app.geometry.refinement_boxes.len(), 2)
+                }
+                TreeCommand::OpenRunLog(0) => {
+                    assert_eq!(opened.lock().unwrap().last(), Some(&log))
+                }
+                TreeCommand::ExportCase => {
+                    assert!(
+                        export_to.join("Allrun").is_file(),
+                        "{:?}",
+                        app.project_banner
+                    )
+                }
+                other => panic!("unexpected enabled entry {other:?}"),
+            }
+            used += 1;
+        }
+    }
+    assert!(used >= 10, "only {used} entries exercised");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// REL-11: Given a solve running when StokesFOAM closes, the solver is left running (the Run
+/// History records its process); When the app starts again and the project opens, Then it
+/// reconnects at once, Run & Monitor shows the run, every residual sample is rebuilt from the
+/// solver's log (no gap) and the same Run History row carries on to the run's end.
+#[test]
+fn test_rel_11_a_solve_left_running_is_reconnected_when_the_project_reopens() {
+    let (dir, name, case_dir, mut app, _ctx) = s04_app("rel11-reattach");
+    let first = StubBackend::new()
+        .with_output(iteration_lines(1, 0.5, 0.5))
+        .with_keeps_running();
+    let detached = first.detached_starts();
+    queue_stub_backends(&mut app, vec![first]);
+    app.start_solver_run();
+    for _ in 0..5 {
+        app.run_monitoring.poll();
+    }
+    assert_eq!(
+        detached.lock().unwrap().len(),
+        1,
+        "the solve starts detached"
+    );
+    let record = app.run_monitoring.history.records[0].clone();
+    assert_eq!(
+        record.status,
+        run_control::history::RunStatusRecord::Running
+    );
+    let saved = record
+        .solver_process
+        .clone()
+        .expect("the solver process is recorded");
+    assert_eq!(saved.pid, stub_backend::STUB_PID);
+    assert_eq!(saved.program, "simpleFoam");
+    assert!(saved.log.ends_with("/log.simpleFoam"));
+
+    // The app closes; nothing stops the solver.
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let history_path = dir.join(run_history_file_name(name));
+    let on_disk = run_control::history::RunHistory::load(&history_path).unwrap();
+    assert_eq!(on_disk.records[0].solver_process.as_ref(), Some(&saved));
+
+    // The next start: the solver's log so far plus what it writes from now on.
+    let mut app = test_app();
+    let log: Vec<String> = (1..=3).flat_map(|i| iteration_lines(i, 0.5, 0.5)).collect();
+    let second = StubBackend::new()
+        .with_output(log)
+        .with_delay_polls(1)
+        .with_exit_code(0);
+    let reattached = second.reattached();
+    queue_stub_backends(&mut app, vec![second]);
+    // The case folder is the app's own, not the project's (the same folder each launch).
+    app.mesh.case_dir = case_dir.clone();
+    let began = std::time::Instant::now();
+    app.load_project(&dir, name).unwrap();
+    assert_eq!(*reattached.lock().unwrap(), vec![saved.process()]);
+    assert!(app.run_monitoring.is_running());
+    assert_eq!(app.active_tab, 3, "Run & Monitor shows the reconnected run");
+    while app.run_monitoring.samples().is_empty() {
+        app.run_monitoring.poll();
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "live residuals continue within 5 s"
+    );
+    while app.run_monitoring.is_running() {
+        app.run_monitoring.poll();
+    }
+    let iterations: Vec<u32> = app
+        .run_monitoring
+        .samples()
+        .iter()
+        .map(|s| s.iteration)
+        .collect();
+    assert_eq!(iterations, vec![1, 2, 3], "the history has no gap");
+    let records = &app.run_monitoring.history.records;
+    assert_eq!(records.len(), 1, "the same run carries on");
+    assert_eq!(records[0].id, record.id);
+    assert_eq!(
+        records[0].status,
+        run_control::history::RunStatusRecord::Finished
+    );
+    assert_eq!(
+        records[0].solver_process, None,
+        "an ended run has nothing to reconnect to"
+    );
+}
+
+/// REL-11: a Running row whose solver cannot be reached (WSL2 down) is not lost: the screen
+/// names the problem and the next action, and the row stays Running for the next open.
+#[test]
+fn test_rel_11_a_failed_reconnect_says_so_and_keeps_the_run() {
+    let (dir, name, case_dir, mut app, _ctx) = s04_app("rel11-unreachable");
+    queue_stub_backends(&mut app, vec![StubBackend::new().with_keeps_running()]);
+    app.start_solver_run();
+    for _ in 0..3 {
+        app.run_monitoring.poll();
+    }
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+
+    let mut app = test_app();
+    queue_stub_backends(&mut app, vec![StubBackend::forced_unreachable("Ubuntu")]);
+    app.mesh.case_dir = case_dir.clone();
+    app.load_project(&dir, name).unwrap();
+    assert!(!app.run_monitoring.is_running());
+    let banner = app
+        .run_monitoring
+        .error
+        .clone()
+        .expect("the failure is shown");
+    assert!(banner.problem.contains("Could not reconnect to the solver"));
+    assert!(banner.problem.contains("'Ubuntu' could not be reached"));
+    assert_eq!(
+        app.run_monitoring.history.records[0].status,
+        run_control::history::RunStatusRecord::Running
+    );
+}
+
+/// MSH-36: Given a re-mesh that failed a mandatory quality check, When Run is pressed, Then no
+/// solver starts and the banner names the failed check; once an override is recorded, the same
+/// Run is no longer blocked by the gate.
+#[test]
+fn test_msh_36_failed_mesh_check_blocks_the_solver_start_until_overridden() {
+    let (_dir, _name, _case_dir, mut app, _ctx) = s04_app("msh36-gate");
+    app.mesh.last_outcome = Some(meshing::runner::MeshRunOutcome {
+        checks: vec![meshing::quality_parser::QualityCheck {
+            name: "Max skewness".to_string(),
+            value: 9.0,
+            value_text: "9".to_string(),
+            limit: "max 4".to_string(),
+            passed: false,
+            failed_cells: vec![],
+            failed_cells_problem: None,
+            advisory: None,
+            overridable_blocked: false,
+            problem: None,
+        }],
+        ..Default::default()
+    });
+    let backend = StubBackend::new().with_output(iteration_lines(1, 0.5, 0.5));
+    let starts = backend.detached_starts();
+    queue_stub_backends(&mut app, vec![backend]);
+    app.start_solver_run();
+    let banner = app
+        .run_monitoring
+        .error
+        .as_ref()
+        .expect("the start is refused")
+        .display_text();
+    assert!(banner.contains("failed Max skewness"), "{banner}");
+    assert!(starts.lock().unwrap().is_empty(), "no solver started");
+    assert!(!app.run_monitoring.is_running());
+
+    app.mesh.override_recorded = true;
+    app.mesh.override_justification = "coarse first look".to_string();
+    app.start_solver_run();
+    let after = app
+        .run_monitoring
+        .error
+        .as_ref()
+        .map(|b| b.display_text())
+        .unwrap_or_default();
+    assert!(!after.contains("failed Max skewness"), "{after}");
+}
+
+/// PHY-23: Given a case whose outlet has no condition for p, When Run is pressed, Then no
+/// solver starts and the banner gives the patch and the field; once the condition is back,
+/// the same Run starts the solver.
+#[test]
+fn test_phy_23_missing_boundary_condition_blocks_the_solver_start() {
+    let (_dir, _name, case_dir, mut app, _ctx) = s04_app("phy23-gate");
+    std::fs::create_dir_all(case_dir.join("constant/polyMesh")).unwrap();
+    std::fs::write(
+        case_dir.join("constant/polyMesh/boundary"),
+        "1\n(\n    outlet\n    {\n        type patch;\n    }\n)\n",
+    )
+    .unwrap();
+    let with_outlet =
+        "internalField uniform 0;\nboundaryField\n{\n    outlet { type zeroGradient; }\n}\n";
+    std::fs::write(case_dir.join("0/U"), with_outlet).unwrap();
+    let backend = StubBackend::new().with_output(iteration_lines(1, 0.5, 0.5));
+    let starts = backend.detached_starts();
+    queue_stub_backends(&mut app, vec![backend]);
+    app.start_solver_run();
+    let banner = app
+        .run_monitoring
+        .error
+        .as_ref()
+        .expect("the start is refused")
+        .display_text();
+    assert!(
+        banner.contains("Patch 'outlet' has no boundary condition for field 'p'"),
+        "{banner}"
+    );
+    assert!(starts.lock().unwrap().is_empty(), "no solver started");
+
+    std::fs::write(case_dir.join("0/p"), with_outlet).unwrap();
+    app.start_solver_run();
+    assert!(
+        app.run_monitoring.is_running(),
+        "{:?}",
+        app.run_monitoring.error
+    );
+}
+
+/// UX Baseline "Destructive actions": Given a solved case whose 0/U was then edited in a text
+/// editor, When Solve is clicked again, Then "Overwrite edited case files?" names 0/U and
+/// nothing is written; Escape (the safe option) keeps the edit; "Overwrite" replaces it.
+#[test]
+fn test_destructive_solve_asks_before_overwriting_hand_edited_case_files() {
+    use crate::screens::case_setup_wizard::OVERWRITE_DIALOG_TITLE;
+    use case_writer::wizard_state::PatchRole;
+    let dir = unique_dir("s03-overwrite");
+    let case_dir = dir.join("case");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Overwrite Study",
+        crate::project::Units::Meters,
+    );
+    meshing::case_writer::write_case(
+        &case_dir,
+        &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+        meshing::case_writer::LengthUnit::Metre,
+        &geometry::domain::DomainBox {
+            upstream_chords: 2.0,
+            downstream_chords: 4.0,
+        },
+        &[],
+        &geometry::patch::PatchSet::default(),
+        [-1.0, 0.5, 0.5],
+        &meshing::resolution_defaults::default_settings(
+            &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+            &geometry::patch::PatchSet::default(),
+        ),
+    )
+    .unwrap();
+    app.mesh.case_dir = case_dir.clone();
+    app.mesh.override_recorded = true;
+    let set_up = |app: &mut StokesFoamApp| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[
+                MeshPatch {
+                    name: "wing".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "domain".to_string(),
+                    patch_type: Some("patch".to_string()),
+                },
+            ],
+        );
+        let w = &mut app.case_setup.wizard;
+        w.patch_roles[0].role = Some(PatchRole::Wall);
+        w.patch_roles[1].role = Some(PatchRole::Freestream);
+        w.inlet_velocity_text = "25".to_string();
+        w.turbulence_intensity_text = "5".to_string();
+        w.turbulence_length_scale_text = "0.01".to_string();
+        app.case_setup.step_index = 3;
+    };
+    app.with_undo_snapshot(set_up);
+    app.active_tab = 2;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert!(
+        app.case_setup.overwrite_confirm.is_none(),
+        "a first Solve asks nothing"
+    );
+    frame(&ctx, &mut app, vec![]);
+
+    // Case Setup is open on its Review step again; meanwhile 0/U is edited in a text editor,
+    // then Solve is clicked.
+    app.case_setup.solved = false;
+    app.with_undo_snapshot(set_up);
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    let edited = "// edited by hand\ninternalField uniform (1 2 3);\n";
+    std::fs::write(case_dir.join("0/U"), edited).unwrap();
+    click(&ctx, &mut app, &output, "Solve");
+    let output = frames_until_visible(&ctx, &mut app, &[OVERWRITE_DIALOG_TITLE]);
+    assert_eq!(app.case_setup.overwrite_confirm, Some(vec!["0/U"]));
+    assert!(text_list(&output)
+        .iter()
+        .any(|t| t.contains("0/U changed outside StokesFOAM")));
+    assert!(!app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+
+    // Escape is Cancel: the edit stays.
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.case_setup.overwrite_confirm.is_none());
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+
+    // Solve again, then Overwrite: the case is written from the wizard.
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    let output = frames_until_visible(&ctx, &mut app, &["Overwrite"]);
+    click(&ctx, &mut app, &output, "Overwrite");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert_ne!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ARC-06.2: the test backend replaces WSL2 through the `--backend stub` setting alone: the
+/// same GUI code detects an installation, starts the run and follows it to convergence, and no
+/// process is started.
+#[test]
+fn test_arc_06_stub_backend_by_setting_runs_the_case() {
+    use crate::cli::Cli;
+    use clap::Parser;
+    let cli = Cli::try_parse_from(["stokesfoam", "--backend", "stub"]).unwrap();
+    assert_eq!(cli.backend, ExecutionBackend::Stub);
+    let cli = Cli::try_parse_from(["stokesfoam"]).unwrap();
+    assert_eq!(cli.backend, ExecutionBackend::Wsl2, "WSL2 by default");
+
+    let (_dir, _name, _case_dir, mut app, ctx) = s04_app("arc06-stub");
+    // Every backend the GUI could reach now is the stub (WSL2 ones would fail on this host).
+    app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.use_execution_backend(ExecutionBackend::Stub);
+    settle_detection(&mut app);
+    app.openfoam.choice.chosen = Some(v2406());
+    assert!(app.openfoam.usable().is_ok());
+    app.start_solver_run();
+    assert!(
+        app.run_monitoring.error.is_none(),
+        "{:?}",
+        app.run_monitoring.error
+    );
+    for _ in 0..40 {
+        frame(&ctx, &mut app, vec![]);
+        if !app.run_monitoring.is_running() {
+            break;
+        }
+    }
+    assert_eq!(
+        app.run_monitoring.history.records.last().map(|r| r.status),
+        Some(run_control::history::RunStatusRecord::Converged)
+    );
 }

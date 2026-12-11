@@ -89,6 +89,7 @@ fn sweep_folder(label: &str, cases: usize, concurrency: usize) -> (PathBuf, Path
         "application     simpleFoam;\nstartFrom       latestTime;\nendTime         1000;\n",
     )
     .unwrap();
+    stub_backend::fixtures::write_runnable_case_files(&base_case).unwrap();
     std::fs::create_dir_all(folder.join("project")).unwrap();
     let sweep_path = folder.join("sweep.toml");
     let mut file = std::fs::File::create(&sweep_path).unwrap();
@@ -764,4 +765,89 @@ fn test_issue_146_app_data_with_headless_exits_2() {
         .code(2)
         .stderr(predicate::str::contains("--app-data"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A case with a real (OpenFOAM v2406-written) mesh, after a parallel run.
+fn export_fixture_case(label: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "stokesfoam-cli-export-{label}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let case = root.join("wing.case");
+    copy_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../meshing/tests/golden/issue-112/sheared-asc-v2406/constant/polyMesh"),
+        &case.join("constant/polyMesh"),
+    );
+    std::fs::create_dir_all(case.join("system")).unwrap();
+    std::fs::write(
+        case.join("system/controlDict"),
+        "application simpleFoam;\nsolver incompressibleFluid;\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(case.join("0")).unwrap();
+    std::fs::write(case.join("0/U"), "internalField uniform (1 0 0);\n").unwrap();
+    std::fs::create_dir_all(case.join("processor0")).unwrap();
+    std::fs::write(case.join("log.simpleFoam"), "Time = 1\n").unwrap();
+    case
+}
+
+/// PRJ-07: `stokesfoam export-case <CASE> <DEST>` writes a clean copy with an Allrun, prints the
+/// outcome on stdout, and exits 0.
+#[test]
+fn test_prj07_export_case_writes_a_clean_copy() {
+    let case = export_fixture_case("ok");
+    let dest = case.parent().unwrap().join("portable");
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .arg("export-case")
+        .arg(&case)
+        .arg(&dest)
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains(
+            "to 'portable'. Run it from a WSL terminal with ./Allrun.",
+        ));
+    assert!(dest.join("Allrun").is_file());
+    assert!(dest.join("constant/polyMesh/faces").is_file());
+    assert!(dest.join("0/U").is_file());
+    assert!(!dest.join("processor0").exists());
+    assert!(!dest.join("log.simpleFoam").exists());
+    let _ = std::fs::remove_dir_all(case.parent().unwrap());
+}
+
+/// PRJ-07: a destination that is not empty is refused (exit 1, the fix on stderr), untouched.
+#[test]
+fn test_prj07_export_case_refuses_a_folder_that_is_not_empty() {
+    let case = export_fixture_case("busy");
+    let dest = case.parent().unwrap().join("busy");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("mine.txt"), "keep").unwrap();
+    Command::cargo_bin("stokesfoam")
+        .unwrap()
+        .arg("export-case")
+        .arg(&case)
+        .arg(&dest)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("Error: Could not export the case: the chosen folder is not empty. Choose an empty folder"));
+    assert_eq!(
+        std::fs::read_to_string(dest.join("mine.txt")).unwrap(),
+        "keep"
+    );
+    let _ = std::fs::remove_dir_all(case.parent().unwrap());
 }

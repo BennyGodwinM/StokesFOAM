@@ -36,7 +36,7 @@ const POINTS_SAMPLE_BYTES: u64 = 4096;
 
 /// Every file Case Setup's Solve writes (`case_writer::dict_writer::write_case`), including the
 /// `controlDict` it completes.
-pub const SETUP_FILES: [&str; 13] = [
+pub const SETUP_FILES: [&str; 14] = [
     "system/controlDict",
     "system/fvSchemes",
     "system/fvSolution",
@@ -50,6 +50,7 @@ pub const SETUP_FILES: [&str; 13] = [
     "0/nut",
     "0/epsilon",
     "0/omega",
+    "0/nuTilda",
 ];
 
 struct Fnv(u64);
