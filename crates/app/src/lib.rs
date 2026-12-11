@@ -4,6 +4,7 @@ pub mod gui;
 pub mod logging;
 pub mod project;
 pub mod project_state;
+pub mod save_as;
 pub mod screens;
 pub mod single_instance;
 pub mod state_file;
