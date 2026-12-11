@@ -460,7 +460,7 @@ mod shots {
             name: "Wing".into(),
             units: crate::project::Units::Millimeters,
         });
-        app.geometry.imported_mesh = Some(mesh);
+        app.geometry.imported_mesh = Some(std::sync::Arc::new(mesh));
         app.geometry.patches = patches;
         app.geometry.domain = domain;
         app.geometry.mesh_revision += 1;

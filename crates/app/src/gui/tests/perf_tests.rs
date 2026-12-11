@@ -219,12 +219,43 @@ fn test_repaired_mesh_arrives_with_its_shared_snapshot() {
     while !app.geometry.poll_repair() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let cached = app.geometry.shared_mesh_cache.borrow().clone();
-    let (revision, shared) = cached.expect("the repair thread's shared copy");
-    assert_eq!(revision, app.geometry.mesh_revision);
+    let on_screen = app
+        .geometry
+        .imported_mesh
+        .clone()
+        .expect("the repaired surface");
     let snapshot = app.geometry.shared_mesh().unwrap();
-    assert!(std::sync::Arc::ptr_eq(&snapshot, &shared), "no new copy");
-    assert_eq!(&*snapshot, app.geometry.imported_mesh.as_ref().unwrap());
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &on_screen), "no new copy");
+    assert!(std::sync::Arc::ptr_eq(
+        &app.geometry.shared_mesh().unwrap(),
+        &snapshot
+    ));
+}
+
+/// Undo and redo put a snapshot's surface back by sharing it: the surface on screen is the very
+/// `Arc` the undo entry held, so a 1 M triangle surface is not copied on the UI thread.
+#[test]
+fn test_undo_and_redo_share_the_surface_instead_of_copying_it() {
+    let mut app = big_project_app(10);
+    let original = app.geometry.shared_mesh().unwrap();
+    let replacement = std::sync::Arc::new(big_mesh(12));
+    app.with_undo_snapshot(|app| app.geometry.set_shared_mesh(Some(replacement.clone())));
+    app.do_undo();
+    let on_screen = app.geometry.imported_mesh.clone().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&on_screen, &original), "undo shares");
+    app.do_redo();
+    let on_screen = app.geometry.imported_mesh.clone().unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&on_screen, &replacement),
+        "redo shares"
+    );
+    // An edit elsewhere keeps the same surface through undo and redo.
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 33.0);
+    app.do_undo();
+    assert!(std::sync::Arc::ptr_eq(
+        app.geometry.imported_mesh.as_ref().unwrap(),
+        &replacement
+    ));
 }
 
 fn median_ms(mut samples: Vec<f64>) -> f64 {

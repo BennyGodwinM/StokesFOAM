@@ -28,7 +28,7 @@ pub fn mesh_presets(ui: &mut egui::Ui, mesh: &mut MeshWorkspace, geometry: &Geom
         .map(|u| u.label().to_string())
         .unwrap_or_default();
     let defaults = mesh.geometry_defaults(
-        geometry.imported_mesh.as_ref(),
+        geometry.imported_mesh.as_deref(),
         geometry.mesh_revision,
         &geometry.patches,
     );

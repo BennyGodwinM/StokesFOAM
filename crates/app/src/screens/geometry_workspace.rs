@@ -115,17 +115,8 @@ pub const RETRY_LABEL: &str = "Retry";
 /// What a background import thread hands back to the UI thread.
 pub struct ImportOutcome {
     pub file_name: Option<String>,
-    pub result: Result<(TriangleMesh, usize), StlError>,
-    /// The imported mesh's shared snapshot (`shared_mesh`), copied on the import thread so
-    /// the first undo snapshot after the import does not copy a large mesh on the UI thread.
-    pub shared: Option<Arc<TriangleMesh>>,
-}
-
-/// Copies `mesh` into the shared snapshot `GeometryWorkspace::shared_mesh` hands out. Called on
-/// the worker thread that produced the mesh (import, repair, wrap), so the UI thread never
-/// copies a large mesh (performance audit: autosave/undo snapshot path).
-fn share(mesh: &TriangleMesh) -> Arc<TriangleMesh> {
-    Arc::new(mesh.clone())
+    /// The imported mesh, shared (`GeometryWorkspace::imported_mesh`), and its open-edge loops.
+    pub result: Result<(Arc<TriangleMesh>, usize), StlError>,
 }
 
 /// Formats a count with thousands separators: 1000000 -> "1,000,000".
@@ -289,7 +280,12 @@ pub struct GeometryWorkspace {
     pub project: Option<project::Project>,
 
     /// The imported geometry, once a `.stl` file has been read.
-    pub imported_mesh: Option<TriangleMesh>,
+    /// The surface on screen, shared: every undo entry, autosave and project save holds the same
+    /// `Arc` (`shared_mesh`), and undo, redo and project load put a snapshot's surface back by
+    /// handing its `Arc` over, so no surface is copied on the UI thread. A surface is never
+    /// edited in place while shared: a change makes a new one (`Arc::make_mut`) and bumps
+    /// `mesh_revision`.
+    pub imported_mesh: Option<Arc<TriangleMesh>>,
     pub imported_file_name: Option<String>,
     /// TOR-01-aTvQGp0: the number of open-edge loops the watertight check last found.
     pub watertight_loop_count: usize,
@@ -310,7 +306,7 @@ pub struct GeometryWorkspace {
     pub repair_confirm_needs_initial_focus: bool,
     /// The in-flight background repair, polled each frame while `Some` — repair runs on a
     /// background thread like import does, so a large mesh doesn't freeze the UI.
-    pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, Arc<TriangleMesh>, RepairReport)>>,
+    pub pending_repair: Option<mpsc::Receiver<(Arc<TriangleMesh>, RepairReport)>>,
     pub repair_started_at: Option<std::time::Instant>,
 
     /// TOR-01-38BVSPM / TOR-01-HVR247g: the current face selection (click = one face,
@@ -372,8 +368,6 @@ pub struct GeometryWorkspace {
     pub recover_focus: ModalFocus,
     /// The "Recover Project?" dialog's (Discard, Recover) button ids, as last rendered.
     pub recover_button_ids: Option<(egui::Id, egui::Id)>,
-    /// `shared_mesh`'s cache: the mesh revision it was copied at, and the copy.
-    pub shared_mesh_cache: std::cell::RefCell<Option<(u64, Arc<TriangleMesh>)>>,
     /// `mesh_bounds`' cache: the mesh revision (and buffer identity) the box was computed for.
     pub bounds_cache: std::cell::Cell<Option<BoundsCacheEntry>>,
 }
@@ -443,7 +437,6 @@ impl Default for GeometryWorkspace {
             mesh_revision: 0,
             recover_focus: ModalFocus::default(),
             recover_button_ids: None,
-            shared_mesh_cache: std::cell::RefCell::new(None),
             bounds_cache: std::cell::Cell::new(None),
         }
     }
@@ -465,9 +458,8 @@ pub fn recover_button_id() -> egui::Id {
 
 /// TOR-01-puC1MPt: a wrap running on a background thread — its result channel, the shared
 /// progress/cancel control, and the project unit its resolution was converted with.
-/// A finished wrap: the wrapped mesh, its shared snapshot (copied on the wrap thread), and the
-/// report.
-pub type WrapResult = Result<(TriangleMesh, Arc<TriangleMesh>, WrapReport), WrapError>;
+/// A finished wrap: the wrapped mesh (shared) and the report.
+pub type WrapResult = Result<(Arc<TriangleMesh>, WrapReport), WrapError>;
 
 pub struct PendingWrap {
     pub rx: mpsc::Receiver<WrapResult>,
@@ -577,16 +569,11 @@ impl GeometryWorkspace {
         std::thread::spawn(move || {
             let result = geometry::stl::parse_cancelable(&path, &cancelled).map(|mesh| {
                 let loops = geometry::watertight::open_edge_loops(&mesh).len();
-                (mesh, loops)
+                (Arc::new(mesh), loops)
             });
             let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-            let shared = result.as_ref().ok().map(|(mesh, _)| share(mesh));
             // The receiver is gone if the user cancelled; nothing to report then.
-            let _ = tx.send(ImportOutcome {
-                file_name,
-                result,
-                shared,
-            });
+            let _ = tx.send(ImportOutcome { file_name, result });
         });
         self.pending_import = Some(rx);
         self.import_started_at = Some(std::time::Instant::now());
@@ -656,7 +643,7 @@ impl GeometryWorkspace {
                     open_edge_loops_text(loops)
                 );
                 self.watertight_loop_count = loops;
-                self.adopt_mesh(mesh, outcome.shared);
+                self.adopt_mesh(mesh);
                 self.imported_file_name = outcome.file_name;
                 self.repair_report = None;
                 self.patches = PatchSet::default();
@@ -683,7 +670,7 @@ impl GeometryWorkspace {
     /// headless/test use that wants the result immediately; the interactive UI goes through
     /// `begin_repair`/`poll_repair` instead, so a large mesh doesn't freeze the frame.
     pub fn repair(&mut self) -> Option<RepairReport> {
-        let mesh = self.imported_mesh.as_mut()?;
+        let mesh = Arc::make_mut(self.imported_mesh.as_mut()?);
         let report = geometry::repair::repair(mesh);
         self.mesh_revision += 1;
         self.watertight_loop_count = report.remaining_open_loops;
@@ -707,8 +694,7 @@ impl GeometryWorkspace {
         std::thread::spawn(move || {
             let mut mesh = TriangleMesh::clone(&mesh);
             let report = geometry::repair::repair(&mut mesh);
-            let shared = share(&mesh);
-            let _ = tx.send((mesh, shared, report));
+            let _ = tx.send((Arc::new(mesh), report));
         });
         self.pending_repair = Some(rx);
         self.repair_started_at = Some(std::time::Instant::now());
@@ -721,14 +707,14 @@ impl GeometryWorkspace {
             return true;
         };
         match rx.try_recv() {
-            Ok((mesh, shared, report)) => {
+            Ok((mesh, report)) => {
                 tracing::info!(
                     "geometry: repaired {}; {} remain; volume change {:.2}%",
                     count_of(report.loops_fixed, "loop", "loops"),
                     open_edge_loops_text(report.remaining_open_loops),
                     report.volume_change_percent()
                 );
-                self.adopt_mesh(mesh, Some(shared));
+                self.adopt_mesh(mesh);
                 self.watertight_loop_count = report.remaining_open_loops;
                 self.repair_report = Some(report);
                 self.pending_repair = None;
@@ -795,12 +781,8 @@ impl GeometryWorkspace {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result =
-                geometry::wrap::wrap_surface_with_control(&mesh, resolution, &thread_control).map(
-                    |(wrapped, report)| {
-                        let shared = share(&wrapped);
-                        (wrapped, shared, report)
-                    },
-                );
+                geometry::wrap::wrap_surface_with_control(&mesh, resolution, &thread_control)
+                    .map(|(wrapped, report)| (Arc::new(wrapped), report));
             let _ = tx.send(result);
         });
         self.wrap_problem = None;
@@ -860,7 +842,7 @@ impl GeometryWorkspace {
 
     fn finish_wrap(&mut self, result: WrapResult, units: Units) {
         match result {
-            Ok((wrapped, shared, report)) => {
+            Ok((wrapped, report)) => {
                 tracing::info!(
                     "geometry: wrapped surface: {} triangles, {}",
                     format_count(wrapped.triangles.len()),
@@ -868,7 +850,7 @@ impl GeometryWorkspace {
                 );
                 self.watertight_loop_count = report.remaining_open_loops;
                 self.wrap_report = Some((report, units));
-                self.adopt_mesh(wrapped, Some(shared));
+                self.adopt_mesh(wrapped);
                 self.wrap_dialog_open = false;
                 self.selected_faces.clear();
                 // The new triangles share no indices with the old ones: patch face lists are
@@ -1671,38 +1653,30 @@ impl GeometryWorkspace {
         }
     }
 
-    /// The imported mesh as a shared snapshot for `ProjectState` — copied once per mesh
-    /// revision, then shared by every undo entry and save until the mesh changes again.
+    /// The imported mesh as a shared snapshot for `ProjectState`: the surface on screen itself,
+    /// shared by every undo entry and save until the mesh changes again. Copies nothing.
     pub fn shared_mesh(&self) -> Option<Arc<TriangleMesh>> {
-        let mesh = self.imported_mesh.as_ref()?;
-        let mut cache = self.shared_mesh_cache.borrow_mut();
-        if let Some((revision, shared)) = cache.as_ref() {
-            if *revision == self.mesh_revision {
-                return Some(shared.clone());
-            }
-        }
-        let shared = Arc::new(mesh.clone());
-        *cache = Some((self.mesh_revision, shared.clone()));
-        Some(shared)
+        self.imported_mesh.clone()
     }
 
-    /// Puts a mesh a worker thread produced on screen, bumping its revision, with the shared
-    /// snapshot that thread already copied (so `shared_mesh` copies nothing on the UI thread).
-    fn adopt_mesh(&mut self, mesh: TriangleMesh, shared: Option<Arc<TriangleMesh>>) {
+    /// Puts a mesh a worker thread produced (import, repair, wrap) on screen, bumping its
+    /// revision.
+    fn adopt_mesh(&mut self, mesh: Arc<TriangleMesh>) {
         self.imported_mesh = Some(mesh);
         self.mesh_revision += 1;
-        *self.shared_mesh_cache.get_mut() = shared.map(|m| (self.mesh_revision, m));
     }
 
-    /// Replaces the imported mesh (project load, recovery, undo/redo), bumping its revision.
+    /// Replaces the imported mesh (project load, recovery, undo/redo), bumping its revision. The
+    /// snapshot's surface is shared, not copied (performance audit: 17 to 39 ms per undo of a
+    /// 1 M triangle surface when it was copied).
     pub fn set_shared_mesh(&mut self, mesh: Option<Arc<TriangleMesh>>) {
         // Issue #53: the wrap notice describes the surface on screen. When undo/redo or a load
         // puts another surface there, it no longer applies. Issue #125: surfaces are compared by
         // identity — snapshots share one `Arc` per surface (`shared_mesh`), so the same surface
         // is the same `Arc`, and no vertex is compared. (The wrap *report* is part of the
         // restored state itself — `GeometryState::wrap_report` — so redo brings it back.)
-        let same_surface = match (self.shared_mesh(), &mesh) {
-            (Some(current), Some(new)) => Arc::ptr_eq(&current, new),
+        let same_surface = match (&self.imported_mesh, &mesh) {
+            (Some(current), Some(new)) => Arc::ptr_eq(current, new),
             (None, None) => true,
             _ => false,
         };
@@ -1710,8 +1684,7 @@ impl GeometryWorkspace {
             self.wrap_problem = None;
         }
         self.mesh_revision += 1;
-        self.imported_mesh = mesh.as_deref().cloned();
-        *self.shared_mesh_cache.get_mut() = mesh.map(|m| (self.mesh_revision, m));
+        self.imported_mesh = mesh;
     }
 
     /// The default directory a new project file is written to when the user hasn't chosen one
