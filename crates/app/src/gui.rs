@@ -3243,7 +3243,7 @@ impl StokesFoamApp {
                     .map(|t| self.now().saturating_duration_since(t))
                     .unwrap_or_default();
                 if RunMonitoring::render_loading_state(ui, elapsed) {
-                    self.run_monitoring.stop();
+                    self.run_monitoring.stop_now();
                 }
             }
             RunScreenState::Error => {

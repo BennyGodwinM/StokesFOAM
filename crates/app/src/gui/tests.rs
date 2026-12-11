@@ -2689,7 +2689,9 @@ fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
     let solver = StubBackend::new()
         .with_output_per_poll(vec![output_500])
         .with_program_files("simpleFoam", time_dirs)
-        .with_keeps_running();
+        .with_keeps_running()
+        // RUN-07: Stop asks for a final write first.
+        .with_write_now_final_time("501");
     let solver_alive = solver.running_flag();
     let resumed = StubBackend::new().with_keeps_running();
     let taken = queue_stub_backends(&mut app, vec![solver, resumed]);
@@ -2948,7 +2950,9 @@ fn test_f5_runs_and_shift_f5_stops_with_run_menu_accelerators() {
     drop(native);
     drop(menu_lock);
     let (dir, _, _, mut app, ctx) = s04_app("s04-f5");
-    let backend = StubBackend::new().with_keeps_running();
+    let backend = StubBackend::new()
+        .with_keeps_running()
+        .with_write_now_final_time("1");
     let alive = backend.running_flag();
     let taken = queue_stub_backends(&mut app, vec![backend]);
     app.active_tab = 0;

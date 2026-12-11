@@ -243,6 +243,9 @@ pub struct RunSession {
     /// The `controlDict` `stopAt` line as it was before `stopAt writeNow;` replaced it (`None`
     /// when there was none), restored once the solver has stopped.
     original_stop_at: Option<Option<String>>,
+    /// RUN-07: the `Stage::FinalWrite` in progress was asked for by the user's Stop (not by a
+    /// converged monitor), so once the solver has written its time the run ends `Stopped`.
+    user_final_write: bool,
 }
 
 /// TOR-04-J9U9MFT: makes `case_dir/system/controlDict` restart from the last written time
@@ -291,9 +294,11 @@ pub fn ensure_resumable(case_dir: &Path) -> Result<(), String> {
 /// next time step, so this covers one slow iteration plus writing every field.
 pub const FINAL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Issue #101: how long a process asked to stop (Stop, or a final write that timed out) gets to end
-/// by itself — finishing its time step, `mpirun` ending its ranks — before it is killed.
-pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Issue #101 / RUN-07: how long a process asked to stop at once (SIGTERM: `cancel`, or a final
+/// write that timed out) gets to end by itself — `mpirun` ending its ranks — before it is
+/// killed. RUN-07 asks an immediate stop to end every solver process in under 3 s; the clean way
+/// to stop is the final write (`stop_with_final_write`), so this is short.
+pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// Issue #101: how long after the kill the run waits for the process to be reported ended,
 /// before it stops waiting and says the process may still be running.
@@ -918,6 +923,7 @@ impl RunSession {
             final_write_note: None,
             residual_notice: None,
             original_stop_at: None,
+            user_final_write: false,
         })
     }
 
@@ -1009,6 +1015,17 @@ impl RunSession {
                 self.restore_stop_at();
                 return self.unreachable();
             }
+            None if requested_at.elapsed() >= self.final_write_timeout && self.user_final_write => {
+                self.restore_stop_at();
+                self.user_final_write = false;
+                self.stop_note = Some(format!(
+                    "The solver did not finish its final write within {} s, so it was stopped \
+                     at once; it resumes from its last written time directory.",
+                    self.final_write_timeout.as_secs()
+                ));
+                let _ = self.begin_stopping(AfterStop::Stopped);
+                return RunEvent::Progress;
+            }
             None if requested_at.elapsed() >= self.final_write_timeout => {
                 self.final_write_note = Some(format!(
                     "The solver did not finish its final write within {} s, so it was stopped; \
@@ -1036,6 +1053,12 @@ impl RunSession {
         self.restore_stop_at();
         if let Err(e) = ensure_resumable(&self.case_dir) {
             self.final_write_note = Some(e);
+        }
+        if std::mem::take(&mut self.user_final_write) {
+            // RUN-07: the user's Stop — the time just written is where Resume starts. A parallel
+            // run's processor folders are reconstructed by the next run (`RecoveringResults`).
+            self.status = RunStatus::Stopped;
+            return RunEvent::Stopped;
         }
         if self.num_cores > 1 {
             self.start_reconstruct()
@@ -1358,6 +1381,42 @@ impl RunSession {
         }
     }
 
+    /// RUN-07: Stop with a final write — asks the solver itself to write the current time and
+    /// end (`stopAt writeNow;`; OpenFOAM re-reads a modified controlDict at its next time step),
+    /// so the case restarts from the time it had reached. The run stays `Running` and
+    /// `is_stopping` until the solver has written and ended (then `RunEvent::Stopped`); "Stop
+    /// now" (`kill_now`) cuts the wait short, and past `final_write_timeout` the solver is
+    /// stopped at once. Outside the solver stage (decomposing, reconstructing) there is nothing
+    /// to write, so this stops at once (`cancel`).
+    pub fn stop_with_final_write(&mut self) -> Result<(), String> {
+        if self.status != RunStatus::Running || self.is_stopping() {
+            return Ok(());
+        }
+        if self.stage == Stage::Solving && self.original_stop_at.is_none() {
+            match set_stop_at(&self.case_dir, Some("writeNow")) {
+                Ok(original) => {
+                    self.original_stop_at = Some(original);
+                    self.user_final_write = true;
+                    self.log_text.push_str(
+                        "StokesFOAM: Stop requested; asked the solver for a final write \
+                         (stopAt writeNow)\n",
+                    );
+                    self.stage = Stage::FinalWrite {
+                        requested_at: std::time::Instant::now(),
+                    };
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.stop_note = Some(format!(
+                        "The final write could not be requested ({e}), so the solver was \
+                         stopped at once; it resumes from its last written time directory."
+                    ));
+                }
+            }
+        }
+        self.cancel()
+    }
+
     /// TOR-04-J9U9MFT / issue #101: asks the running process to stop (on the real backend,
     /// SIGTERM to the Linux process inside the distribution — see `Wsl2Bridge::cancel`) and
     /// returns at once. The run stays `Running` in its Stopping stage (`is_stopping`,
@@ -1391,20 +1450,21 @@ impl RunSession {
     /// run on the case (Resume, Re-solve, a re-mesh) until it has.
     pub fn is_stopping(&self) -> bool {
         self.status == RunStatus::Running
-            && matches!(self.stage, Stage::Stopping { .. } | Stage::Cleaning { .. })
+            && (matches!(self.stage, Stage::Stopping { .. } | Stage::Cleaning { .. })
+                || self.user_final_write && matches!(self.stage, Stage::FinalWrite { .. }))
     }
 
     /// Issue #101 review (UX Baseline: anything over 10 s can be cancelled): whether "Kill now"
     /// is on offer — the run is waiting for a stopped process that has not been killed yet.
     pub fn can_kill_now(&self) -> bool {
         self.status == RunStatus::Running
-            && matches!(
+            && (matches!(
                 self.stage,
                 Stage::Stopping {
                     forced_at: None,
                     ..
                 }
-            )
+            ) || self.user_final_write && matches!(self.stage, Stage::FinalWrite { .. }))
     }
 
     /// Issue #101 review: the user has ended the unconfirmed process themselves (`wsl
@@ -1459,6 +1519,15 @@ impl RunSession {
     /// then waits until the process tree is confirmed gone. Does nothing unless `can_kill_now`,
     /// or when the process has already ended.
     pub fn kill_now(&mut self) {
+        if self.status == RunStatus::Running
+            && self.user_final_write
+            && matches!(self.stage, Stage::FinalWrite { .. })
+        {
+            // RUN-07: stop immediately instead of waiting for the final write.
+            self.restore_stop_at();
+            self.user_final_write = false;
+            let _ = self.begin_stopping(AfterStop::Stopped);
+        }
         let Stage::Stopping {
             since,
             forced_at: None,
@@ -1651,6 +1720,8 @@ impl RunSession {
             Stage::Reconstructing => Some("Reconstructing the final time"),
             Stage::Stopping { .. } => Some("Stopping the solver"),
             Stage::Cleaning { .. } => Some("Removing the stopped run's incomplete time"),
+            // RUN-07: the user's Stop is waiting for the solver's final write.
+            Stage::FinalWrite { .. } if self.user_final_write => Some("Stopping the solver"),
             Stage::Solving | Stage::FinalWrite { .. } => None,
         }
     }
@@ -3172,6 +3243,86 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(!control.contains("writeNow"));
         assert!(control.contains("startFrom       latestTime;\n"));
         assert_eq!(session.final_write_note, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-07: Stop asks the solver for a final write instead of killing it: the solver writes
+    /// the time it reached and ends, controlDict gets its `stopAt` back plus `startFrom
+    /// latestTime;`, and the run is Stopped, resumable from that time.
+    #[test]
+    fn test_run_07_stop_writes_the_current_time_before_ending() {
+        let dir = converging_case("run-07-stop-final-write");
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_write_now_final_time("57");
+        let running = backend.running_flag();
+        let mut session =
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
+        let _ = session.poll();
+
+        assert_eq!(session.stop_with_final_write(), Ok(()));
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("stopAt          writeNow;\n"), "{control}");
+        assert!(session.is_stopping(), "Stop is not offered twice");
+        assert!(session.can_kill_now(), "an immediate stop is on offer");
+        assert!(
+            running.load(std::sync::atomic::Ordering::SeqCst),
+            "not killed"
+        );
+
+        assert_eq!(session.poll(), RunEvent::Stopped);
+        assert_eq!(session.status, RunStatus::Stopped);
+        assert!(dir.join("57/U").is_file(), "the reached time was written");
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("stopAt          endTime;\n"), "{control}");
+        assert!(
+            control.contains("startFrom       latestTime;\n"),
+            "{control}"
+        );
+        assert_eq!(session.stop_note, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-07: while the final write is pending, "Stop now" ends the solver immediately (well
+    /// under 3 s) and the case is left resumable with controlDict restored.
+    #[test]
+    fn test_run_07_stop_now_ends_the_solver_without_waiting_for_the_final_write() {
+        let dir = converging_case("run-07-stop-now");
+        let backend = StubBackend::new().with_keeps_running();
+        let running = backend.running_flag();
+        let mut session =
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
+        let _ = session.poll();
+        assert_eq!(session.stop_with_final_write(), Ok(()));
+        assert_eq!(
+            session.poll(),
+            RunEvent::NoChange,
+            "waiting for the final write"
+        );
+
+        let began = std::time::Instant::now();
+        session.kill_now();
+        let mut event = RunEvent::NoChange;
+        while began.elapsed() < std::time::Duration::from_secs(3) {
+            event = session.poll();
+            if event != RunEvent::NoChange && event != RunEvent::Progress {
+                break;
+            }
+        }
+        assert_eq!(event, RunEvent::Stopped);
+        assert!(began.elapsed() < std::time::Duration::from_secs(3));
+        assert!(
+            !running.load(std::sync::atomic::Ordering::SeqCst),
+            "solver ended"
+        );
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(!control.contains("writeNow"), "{control}");
+        assert!(
+            control.contains("startFrom       latestTime;\n"),
+            "{control}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

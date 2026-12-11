@@ -36,7 +36,7 @@ pub const STOP_BUTTON: &str = "Stop";
 /// Issue #101 review (UX Baseline "Progress feedback": over 10 s can be cancelled): offered
 /// while the run is stopping and the solver has not been killed yet — ends it at once instead of
 /// waiting out the stop timeout.
-pub const KILL_NOW_BUTTON: &str = "Kill now";
+pub const KILL_NOW_BUTTON: &str = "Stop now";
 /// TOR-04-J9U9MFT: the button a stopped run offers to continue from its last time directory.
 pub const RESUME_BUTTON: &str = "Resume";
 
@@ -61,7 +61,7 @@ pub enum RunMonitoringEvent {
 #[derive(Clone, Debug, Default)]
 pub struct PopulatedAction {
     pub stop_clicked: bool,
-    /// Issue #101 review: "Kill now" while the run is stopping.
+    /// Issue #101 review: "Stop now" while the run is stopping.
     pub kill_now_clicked: bool,
     /// TOR-04-J9U9MFT: Resume (after Stop) or Run (after a finished run) — start the solver
     /// again from the case's latest time directory.
@@ -475,13 +475,30 @@ impl RunMonitoring {
     /// latest one (`startFrom latestTime;`), and Resume appears. Anything that kept the stop
     /// from being clean is shown with its next action.
     pub fn stop(&mut self) {
+        // RUN-07: Stop writes the current time first, so the case restarts from where it was;
+        // "Stop now" stays on offer to stop immediately instead.
+        self.stop_with(true);
+    }
+
+    /// RUN-07: stops at once, with no final write — the Cancel of a solver that has not
+    /// produced its first iteration yet (there is nothing to write).
+    pub fn stop_now(&mut self) {
+        self.stop_with(false);
+    }
+
+    fn stop_with(&mut self, final_write: bool) {
         let Some(session) = &mut self.session else {
             return;
         };
         if session.status != RunStatus::Running || session.is_stopping() {
             return;
         }
-        if let Err(problem) = session.cancel() {
+        let result = if final_write {
+            session.stop_with_final_write()
+        } else {
+            session.cancel()
+        };
+        if let Err(problem) = result {
             tracing::error!("run could not be stopped cleanly");
             self.run_message = Some(ErrorBanner::new(
                 format!("The run is stopping, but {problem}"),
@@ -511,12 +528,12 @@ impl RunMonitoring {
         }
     }
 
-    /// Issue #101 review: whether "Kill now" is on offer (the run is stopping, not yet killed).
+    /// Issue #101 review: whether "Stop now" is on offer (the run is stopping, not yet killed).
     pub fn can_kill_now(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.can_kill_now())
     }
 
-    /// Issue #101 review: "Kill now" — ends the stopping solver and everything it started at
+    /// Issue #101 review: "Stop now" — ends the stopping solver and everything it started at
     /// once; the screen keeps showing "Stopping the solver…" until the process is really gone.
     pub fn kill_now(&mut self) {
         if let Some(session) = &mut self.session {
@@ -726,11 +743,12 @@ impl RunMonitoring {
                 if stop.clicked() {
                     action.stop_clicked = true;
                 }
-                // Issue #101 review: a stop can take up to 40 s; it can be cut short.
+                // Issue #101 review / RUN-07: Stop waits for the solver's final write; it can be
+                // cut short with an immediate stop.
                 if self.can_kill_now() {
                     let kill_now = ui.button(KILL_NOW_BUTTON);
                     // #169 review (#177 rule): Stop disables itself once pressed; a keyboard
-                    // user's focus moves on to Kill now instead of being lost.
+                    // user's focus moves on to Stop now instead of being lost.
                     crate::widgets::skippable::hand_focus_to(&stop, &kill_now);
                     if kill_now.clicked() {
                         action.kill_now_clicked = true;
@@ -1240,7 +1258,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
     }
 
     /// #169 review (WCAG 2.4.3, the #177 rule): Stop pressed from the keyboard disables itself;
-    /// focus moves on to "Kill now" instead of being dropped (which would send the next Tab back
+    /// focus moves on to "Stop now" instead of being dropped (which would send the next Tab back
     /// to the menu bar).
     #[test]
     fn test_issue_101_stop_pressed_by_keyboard_hands_focus_to_kill_now() {
@@ -1312,13 +1330,13 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             "focus is not dropped when Stop disables itself"
         );
         assert_ne!(now, stop_id, "focus moved off the disabled Stop");
-        // The focused control is Kill now: Enter on it asks to kill.
+        // The focused control is Stop now: Enter on it asks to kill.
         let (_, action) = frame(&mut screen, vec![key(egui::Key::Enter)]);
-        assert!(action.kill_now_clicked, "focus landed on Kill now");
+        assert!(action.kill_now_clicked, "focus landed on Stop now");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #101 review (BAS-08): while the solver is stopping, "Kill now" is on offer; using
+    /// Issue #101 review (BAS-08): while the solver is stopping, "Stop now" is on offer; using
     /// it ends the solver at once (without waiting for the stop timeout) and the screen goes
     /// Stopped. It is not on offer before Stop, or after it has been used.
     #[test]
@@ -1376,7 +1394,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             screen.poll();
             std::thread::sleep(std::time::Duration::from_millis(1));
             polls += 1;
-            assert!(polls < 2000, "Kill now did not end the run");
+            assert!(polls < 2000, "Stop now did not end the run");
         }
         assert_eq!(screen.run_status(), Some(RunStatus::Stopped));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1525,7 +1543,7 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TOR-04-J9U9MFT: stopping marks the run Stopped and never deletes the case directory's
+    /// TOR-04-J9U9MFT / RUN-07: stopping writes the reached time, marks the run Stopped, and never deletes the case directory's
     /// contents.
     #[test]
     fn test_stop_marks_run_stopped_and_preserves_case_directory() {
@@ -1540,7 +1558,9 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         std::fs::write(dir.join("500/U"), b"time directory data").unwrap();
         let history_path = dir.join("test.runs.json");
 
-        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_write_now_final_time("501");
         screen.begin_run(
             &dir,
             history_path,
@@ -1559,6 +1579,10 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert_eq!(screen.state, ScreenState::Populated);
         assert!(screen.run_message.is_none());
         assert!(dir.join("500/U").exists());
+        assert!(
+            dir.join("501/U").exists(),
+            "RUN-07: the reached time was written"
+        );
         assert_eq!(screen.status_text(), "Status: Stopped (resumable)");
 
         let _ = std::fs::remove_dir_all(&dir);
