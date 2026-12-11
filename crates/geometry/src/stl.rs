@@ -180,6 +180,14 @@ fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, St
             .collect::<Result<Vec<_>, _>>()
     })?;
 
+    merge_chunks(chunks, cancelled)
+}
+
+/// Joins welded runs in file order. A vertex first seen in run k is numbered after every vertex
+/// first seen in an earlier run, in its own run's first-seen order: exactly the first-appearance
+/// numbering one pass over the whole file gives. Only the runs' distinct vertices go through the
+/// merge table; the triangles are renumbered on the worker threads.
+fn merge_chunks(chunks: Vec<ChunkWeld>, cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
     let total_local: usize = chunks.iter().map(|c| c.vertices.len()).sum();
     let mut table = WeldTable::with_capacity(total_local);
     let mut vertices: Vec<[f32; 3]> = Vec::with_capacity(total_local);
@@ -198,10 +206,19 @@ fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, St
     }
     vertices.shrink_to_fit();
 
+    let triangle_count = chunks.iter().map(|c| c.triangles.len()).sum();
     let mut triangles: Vec<[u32; 3]> = vec![[0; 3]; triangle_count];
+    // Each run's own slice of the output (runs may differ in length).
+    let mut outputs: Vec<&mut [[u32; 3]]> = Vec::with_capacity(chunks.len());
+    let mut rest = triangles.as_mut_slice();
+    for chunk in &chunks {
+        let (out, tail) = rest.split_at_mut(chunk.triangles.len());
+        outputs.push(out);
+        rest = tail;
+    }
     parallel::install(|| {
-        triangles
-            .par_chunks_mut(chunk_triangles)
+        outputs
+            .into_par_iter()
             .zip(chunks.par_iter().zip(remaps.par_iter()))
             .for_each(|(out, (chunk, remap))| {
                 for (slot, local) in out.iter_mut().zip(&chunk.triangles) {
@@ -215,7 +232,146 @@ fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, St
     })
 }
 
+/// Bytes per worker run when an ASCII file is parsed in parallel (never fewer).
+const MIN_ASCII_CHUNK_BYTES: usize = 1 << 20;
+
+/// Whether a line (without its `\n`) closes a facet, as the line reader sees it.
+fn is_endfacet_line(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|l| l.trim().starts_with("endfacet"))
+}
+
+/// The end of the first `endfacet` line that starts at or after `from` (just past its `\n`), or
+/// the end of the file. A run that starts there starts between facets, with no vertex pending —
+/// what the line-by-line parser has at that point too.
+fn facet_boundary_after(bytes: &[u8], from: usize) -> usize {
+    // Move to the start of a line first.
+    let mut start = if from == 0 || bytes[from - 1] == b'\n' {
+        from
+    } else {
+        match bytes[from..].iter().position(|&b| b == b'\n') {
+            Some(nl) => from + nl + 1,
+            None => return bytes.len(),
+        }
+    };
+    while start < bytes.len() {
+        let end = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |nl| start + nl);
+        if is_endfacet_line(&bytes[start..end]) {
+            return (end + 1).min(bytes.len());
+        }
+        start = end + 1;
+    }
+    bytes.len()
+}
+
+/// Why a run could not be parsed. Anything but `Cancelled` sends the whole file back through
+/// the line-by-line parser, which names the first problem in the file exactly as it always has.
+enum RunError {
+    Cancelled,
+    Invalid,
+}
+
+/// Parses and welds one run of ASCII lines that starts between facets (see `parse_ascii_lines`
+/// for the rules each line follows).
+fn weld_ascii_run(run: &[u8], cancelled: &AtomicBool) -> Result<ChunkWeld, RunError> {
+    let mut vertices: Vec<[f32; 3]> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(run.len() / 256 + 1);
+    let mut table = WeldTable::with_capacity(run.len() / 512 + 8);
+    let mut current = [0u32; 3];
+    let mut pending = 0usize;
+    for (line_no, line) in run.split(|&b| b == b'\n').enumerate() {
+        if line_no.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
+            return Err(RunError::Cancelled);
+        }
+        let line = std::str::from_utf8(line).map_err(|_| RunError::Invalid)?;
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("vertex") {
+            let mut coords = [0f32; 3];
+            let mut n = 0;
+            for s in rest.split_whitespace() {
+                let value = s.parse::<f32>().map_err(|_| RunError::Invalid)?;
+                if n == 3 {
+                    return Err(RunError::Invalid);
+                }
+                coords[n] = value;
+                n += 1;
+            }
+            if n != 3 || pending == 3 {
+                // A fourth vertex in one facet is an error at its `endfacet`.
+                return Err(RunError::Invalid);
+            }
+            current[pending] = table.index_of(&mut vertices, coords);
+            pending += 1;
+        } else if trimmed.starts_with("endfacet") {
+            if pending != 3 {
+                return Err(RunError::Invalid);
+            }
+            triangles.push(current);
+            pending = 0;
+        }
+    }
+    Ok(ChunkWeld {
+        vertices,
+        triangles,
+    })
+}
+
+/// ASCII STL: split into runs at facet ends, each parsed and welded on a worker thread, then
+/// merged in file order — the same mesh, vertex numbering included, as one pass over the lines.
+/// A small file is one run. On any problem the line-by-line parser re-reads the file, so the
+/// error is the one it always reported.
 fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
+    let mut bounds = vec![0usize];
+    if parallel::worth_parallel_over(bytes.len(), 2 * MIN_ASCII_CHUNK_BYTES) {
+        let target = parallel::balanced_chunk_len(bytes.len(), MIN_ASCII_CHUNK_BYTES);
+        let mut next = target;
+        while next < bytes.len() {
+            let at = facet_boundary_after(bytes, next.max(*bounds.last().unwrap()));
+            if at >= bytes.len() {
+                break;
+            }
+            bounds.push(at);
+            next = at + target;
+        }
+    }
+    bounds.push(bytes.len());
+    let runs: Vec<&[u8]> = bounds.windows(2).map(|w| &bytes[w[0]..w[1]]).collect();
+    let welded: Result<Vec<ChunkWeld>, RunError> = if runs.len() > 1 {
+        parallel::install(|| {
+            runs.par_iter()
+                .map(|run| weld_ascii_run(run, cancelled))
+                .collect()
+        })
+    } else {
+        runs.iter()
+            .map(|run| weld_ascii_run(run, cancelled))
+            .collect()
+    };
+    let chunks = match welded {
+        Ok(chunks) => chunks,
+        Err(RunError::Cancelled) => return Err(StlError::Cancelled),
+        Err(RunError::Invalid) => return parse_ascii_lines(bytes, cancelled),
+    };
+    if chunks.iter().all(|c| c.triangles.is_empty()) {
+        return Err(StlError::Malformed(
+            "no triangles found in ASCII STL".to_string(),
+        ));
+    }
+    if chunks.len() == 1 {
+        let whole = chunks.into_iter().next().unwrap();
+        return Ok(TriangleMesh {
+            vertices: whole.vertices,
+            triangles: whole.triangles,
+        });
+    }
+    merge_chunks(chunks, cancelled)
+}
+
+/// The line-by-line ASCII parser: the reference `parse_ascii` matches, and the one that reports
+/// a malformed file's first problem.
+fn parse_ascii_lines(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
     let reader = BufReader::new(bytes);
     let mut vertices: Vec<[f32; 3]> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
@@ -601,6 +757,68 @@ endsolid bad
             parse_bytes_cancelable(&bytes, &cancelled),
             Err(StlError::Cancelled)
         ));
+    }
+
+    fn ascii_text(mesh: &TriangleMesh) -> String {
+        let mut text = String::from("solid big\n");
+        for tri in &mesh.triangles {
+            let [a, b, c] = tri.map(|i| mesh.vertices[i as usize]);
+            text.push_str(&format!(
+                "  facet normal 0 0 1\n    outer loop\n      vertex {} {} {}\r\n      vertex {} {} {}\n      vertex {} {} {}\n    endloop\n  endfacet\n",
+                a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+            ));
+        }
+        text.push_str("endsolid big");
+        text
+    }
+
+    /// The run-split ASCII parser gives exactly the line-by-line parser's mesh (vertex
+    /// numbering included) for one worker and for several, and the same error when a facet
+    /// deep inside the file is broken.
+    #[test]
+    fn test_parallel_ascii_parse_matches_the_line_parser_for_1_and_4_threads() {
+        let text = ascii_text(&crate::fixtures::uv_sphere(80, 160));
+        assert!(text.len() > 4 * MIN_ASCII_CHUNK_BYTES);
+        let never = AtomicBool::new(false);
+        let expected = parse_ascii_lines(text.as_bytes(), &never).unwrap();
+        let bits = |m: &TriangleMesh| -> Vec<[u32; 3]> {
+            m.vertices.iter().map(|v| v.map(f32::to_bits)).collect()
+        };
+        for threads in [1, 4] {
+            let parsed =
+                parallel::install_with_threads(threads, || parse_bytes(text.as_bytes())).unwrap();
+            assert_eq!(parsed.triangles, expected.triangles, "{threads} threads");
+            assert_eq!(bits(&parsed), bits(&expected), "{threads} threads");
+        }
+
+        let broken_at = text.len() * 3 / 4;
+        let vertex = broken_at + text[broken_at..].find("vertex ").unwrap();
+        for (label, broken) in [
+            (
+                "bad coordinate",
+                format!("{}vertex 1 x 2{}", &text[..vertex], &text[vertex + 7..]),
+            ),
+            (
+                "missing vertex",
+                text.replacen("      vertex", "      junk", 1),
+            ),
+        ] {
+            let want = parse_ascii_lines(broken.as_bytes(), &never);
+            assert!(matches!(want, Err(StlError::Malformed(_))), "{label}");
+            for threads in [1, 4] {
+                let got =
+                    parallel::install_with_threads(threads, || parse_bytes(broken.as_bytes()));
+                assert_eq!(got, want, "{label}, {threads} threads");
+            }
+        }
+        let mut invalid = text.clone().into_bytes();
+        invalid[broken_at] = 0xFF;
+        let ascii_invalid =
+            |threads| parallel::install_with_threads(threads, || parse_ascii(&invalid, &never));
+        let want = Err(StlError::Io("stream did not contain valid UTF-8".into()));
+        assert_eq!(parse_ascii_lines(&invalid, &never), want);
+        assert_eq!(ascii_invalid(1), want);
+        assert_eq!(ascii_invalid(4), want);
     }
 
     /// The buffered, parallel-formatted writer produces the same text a line-per-write
