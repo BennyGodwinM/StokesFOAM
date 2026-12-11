@@ -208,6 +208,8 @@ struct ViewCache {
     field_choices: Vec<(String, String)>,
     summary_lines: Vec<String>,
     legend: Option<String>,
+    /// The colour bar's two ends: the low and high value, each with its unit.
+    legend_range: Option<(String, String)>,
     point_readout: Option<String>,
     selected_value_text: Option<String>,
 }
@@ -496,6 +498,7 @@ impl PostProcessing {
                 .collect(),
             summary_lines: self.field_summary_lines(),
             legend: self.color_legend(),
+            legend_range: self.color_legend_range(),
             point_readout: self.point_readout(),
             selected_value_text: self.selected_field_value_text(),
         };
@@ -833,6 +836,17 @@ impl PostProcessing {
                 format_number(max)
             ),
             &self.unit_of(&self.color_field),
+        ))
+    }
+
+    /// The colour bar's ends: the colouring field's low and high value, with its unit.
+    fn color_legend_range(&self) -> Option<(String, String)> {
+        let values = self.cell_magnitudes(&self.color_field)?;
+        let (min, max) = post_processing::field_stats::min_max(&values);
+        let unit = self.unit_of(&self.color_field);
+        Some((
+            with_unit(format_number(min), &unit),
+            with_unit(format_number(max), &unit),
         ))
     }
 
@@ -1263,7 +1277,9 @@ impl PostProcessing {
     /// TOR-05-QgkX7gX: the Empty state's exact text and link. Returns whether the link was
     /// clicked (the caller switches to Run & Monitor).
     pub fn render_empty_state(ui: &mut egui::Ui) -> bool {
-        ui.label(EMPTY_TEXT);
+        crate::widgets::kit::field_tag(ui, "Results");
+        ui.label(theme::font::semibold(ui.ctx(), EMPTY_TEXT).size(theme::type_scale::SUBHEAD));
+        ui.add_space(theme::space::XS);
         ui.link(GO_TO_RUN_LINK).clicked()
     }
 
@@ -1273,11 +1289,16 @@ impl PostProcessing {
     pub fn render_loading_state(&self, ui: &mut egui::Ui, now: Instant) -> bool {
         let elapsed = self.loading_elapsed(now).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(LOADING_TEXT);
+            crate::widgets::kit::spinner(ui, 18.0);
+            ui.label(theme::font::semibold(ui.ctx(), LOADING_TEXT));
         });
-        ui.label(format!("Elapsed: {} s", elapsed.as_secs()));
-        elapsed >= CANCEL_AFTER && ui.button(CANCEL_LABEL).clicked()
+        ui.add_space(theme::space::XS);
+        crate::widgets::kit::progress_bar(ui, None, LOADING_TEXT);
+        ui.label(theme::font::mono(format!(
+            "Elapsed: {} s",
+            elapsed.as_secs()
+        )));
+        elapsed >= CANCEL_AFTER && crate::widgets::kit::secondary_button(ui, CANCEL_LABEL).clicked()
     }
 
     /// Returns whether the error banner's action ("Retry") was clicked.
@@ -1330,33 +1351,54 @@ impl PostProcessing {
         viewport: &mut MeshViewport,
         render_state: Option<&egui_wgpu::RenderState>,
     ) -> PopulatedAction {
+        use crate::widgets::kit::{self, ButtonKind};
         let mut action = PopulatedAction::default();
+        let tk = theme::tokens_for(ui.visuals());
+        // One primary action (the report); the view tools are tertiary.
         ui.horizontal(|ui| {
-            if ui.button(ADD_CUT_PLANE_LABEL).clicked() {
-                self.add_cut_plane();
-            }
-            if ui
-                .button(EXPORT_REPORT_LABEL)
-                .on_hover_text("Ctrl+E")
-                .clicked()
+            if kit::button(
+                ui,
+                ButtonKind::Tertiary,
+                Some(crate::icons::Icon::Plus),
+                ADD_CUT_PLANE_LABEL,
+                true,
+            )
+            .clicked()
             {
-                action.export_report = true;
+                self.add_cut_plane();
             }
             // Always enabled: a disabled button would break Tab traversal in egui 0.28
             // (see the workflow bar); without a cut plane it says what to do instead.
-            if ui.button(PICK_CENTRE_LABEL).clicked() {
+            if kit::tertiary_button(ui, PICK_CENTRE_LABEL).clicked() {
                 self.pick_plane_centre();
             }
-            if ui.button(RELOAD_LABEL).clicked() {
+            if kit::tertiary_button(ui, RELOAD_LABEL).clicked() {
                 action.reload = true;
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::button(
+                    ui,
+                    ButtonKind::Primary,
+                    Some(crate::icons::Icon::Export),
+                    EXPORT_REPORT_LABEL,
+                    true,
+                )
+                .on_hover_text("Ctrl+E")
+                .clicked()
+                {
+                    action.export_report = true;
+                }
+            });
         });
-        ui.label(self.run_line());
+        ui.add_space(theme::space::XS);
+        ui.label(egui::RichText::new(self.run_line()).color(theme::color32(tk.mid)));
         if let Some(time) = &self.unchecked_time {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "Time {time} may be incomplete: a stopped reconstruct was writing it and its \n                     processor folders are gone, so it could not be checked. Re-run, or \n                     reconstruct it by hand, before trusting these results."
+                    "Time {time} may be incomplete: a stopped reconstruct was writing it and its \
+                     processor folders are gone, so it could not be checked. Re-run, or \
+                     reconstruct it by hand, before trusting these results."
                 ),
             );
         }
@@ -1372,6 +1414,7 @@ impl PostProcessing {
                 self.report_banner = None;
             }
         }
+        ui.add_space(theme::space::S);
 
         let mut color_field = self.color_field.clone();
         let selected_text = self
@@ -1381,25 +1424,45 @@ impl PostProcessing {
             .find(|(n, _)| *n == color_field)
             .map(|(_, shown)| shown.clone())
             .unwrap_or_else(|| color_field.clone());
-        egui::ComboBox::from_label("Colour by")
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                for (name, shown) in &self.view.field_choices {
-                    crate::widgets::selectable::selectable_value(
-                        ui,
-                        &mut color_field,
-                        name.clone(),
-                        shown,
-                    );
-                }
-            });
+        // The view's caption row: what it shows, the colouring field, and its colour bar.
+        ui.horizontal(|ui| {
+            kit::field_tag(ui, "3D view");
+            ui.add_space(theme::space::S);
+            egui::ComboBox::from_label("Colour by")
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    for (name, shown) in &self.view.field_choices {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut color_field,
+                            name.clone(),
+                            shown,
+                        );
+                    }
+                });
+            if let (Some(legend), Some((low, high))) = (&self.view.legend, &self.view.legend_range)
+            {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    kit::color_bar(ui, 240.0, low, high, legend);
+                });
+            }
+        });
         if color_field != self.color_field {
             self.color_field = color_field;
             self.mesh_dirty = true;
             self.refresh_view();
         }
+        ui.add_space(theme::space::XS);
 
-        let response = viewport.ui_with_response(ui, render_state);
+        // The view is always dark (a render surface, like a monitor); on the light theme it
+        // sits in a framed well so it reads as a panel, not a hole in the page.
+        let framed = egui::Frame::none()
+            .fill(theme::color32(tk.fill))
+            .stroke(egui::Stroke::new(1.0_f32, theme::color32(tk.line)))
+            .rounding(egui::Rounding::same(theme::radius::LG))
+            .inner_margin(egui::Margin::same(theme::space::XS))
+            .show(ui, |ui| viewport.ui_with_response(ui, render_state));
+        let response = framed.inner;
         let rect = response.rect;
         self.viewport_rect = Some(rect);
         if response.clicked() && self.cut_plane.is_some() {
@@ -1414,7 +1477,7 @@ impl PostProcessing {
         }
         self.draw_viewport_overlay(ui, viewport, rect);
         if let Some(legend) = &self.view.legend {
-            ui.label(legend);
+            ui.label(egui::RichText::new(legend).color(theme::color32(tk.mid)));
         }
         if let Some(text) = self.cut_plane_text() {
             ui.label(format!("Cut plane: {text}"));
@@ -1429,27 +1492,35 @@ impl PostProcessing {
             ui.label(SAMPLING_NOTE);
         }
 
-        ui.separator();
-        ui.label(
-            egui::RichText::new(format!(
-                "Fields at time {} (final time directory)",
-                self.time_name
-            ))
-            .strong(),
-        );
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
+        kit::field_tag(ui, "Field summary");
+        ui.label(theme::font::semibold(
+            ui.ctx(),
+            format!("Fields at time {} (final time directory)", self.time_name),
+        ));
         for line in &self.view.summary_lines {
-            ui.label(line);
+            ui.label(theme::font::mono(line.as_str()));
         }
 
-        ui.separator();
-        ui.label(egui::RichText::new("Report Preview").strong());
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
+        kit::field_tag(ui, "Report");
+        ui.label(theme::font::semibold(ui.ctx(), "Report Preview"));
         for line in self.report_preview_lines() {
             ui.label(line);
         }
 
-        ui.separator();
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
+        kit::field_tag(ui, "Derived fields");
         self.render_field_selector(ui);
-        ui.separator();
+        ui.add_space(theme::space::M);
+        kit::hairline(ui);
+        ui.add_space(theme::space::S);
         if self.render_force_breakdown(ui) {
             action.reload = true;
         }
