@@ -378,6 +378,7 @@ impl RunMonitoring {
                     case_dir: Some(case_dir.to_path_buf()),
                     final_iteration: None,
                     solver_process: None,
+                    summary: Default::default(),
                 });
                 self.save_history();
                 self.recorded_process = false;
@@ -572,6 +573,28 @@ impl RunMonitoring {
         self.history.set_solver_process(&id, None);
         let final_iteration = self.samples().last().map(|s| s.iteration);
         self.history.set_final_iteration(&id, final_iteration);
+        // PRJ-05: solver, mesh size, duration and final residuals, as in the log.
+        let started_at = self
+            .history
+            .records
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.started_at.clone())
+            .unwrap_or_default();
+        let mut summary = run_control::history::RunSummary::from_log(
+            &log_text,
+            &self.case_dir,
+            &started_at,
+            &change_history::now_rfc3339(),
+        );
+        if summary.solver.is_none() {
+            summary.solver = self.session.as_ref().map(|s| s.solver_label());
+        }
+        if summary.final_residuals.is_empty() {
+            summary.final_residuals =
+                run_control::history::RunSummary::final_residuals_of(self.samples());
+        }
+        self.history.set_summary(&id, summary);
         self.save_history();
     }
 
@@ -1177,7 +1200,19 @@ impl RunMonitoring {
         egui::Grid::new("run_history_table")
             .striped(false)
             .show(ui, |ui| {
-                for heading in ["Run ID", "Started", "Status", "Source", "", "", ""] {
+                for heading in [
+                    "Run ID",
+                    "Started",
+                    "Status",
+                    "Source",
+                    "Solver",
+                    "Cells",
+                    "Duration",
+                    "Final residual (max)",
+                    "",
+                    "",
+                    "",
+                ] {
                     ui.label(heading);
                 }
                 ui.end_row();
@@ -1198,6 +1233,21 @@ impl RunMonitoring {
                             ui.label("Headless")
                                 .on_hover_text(format!("Sweep: {script}"));
                         }
+                    }
+                    // PRJ-05: solver, mesh size, duration and final residuals.
+                    let summary = &record.summary;
+                    ui.label(summary.solver.as_deref().unwrap_or("—"));
+                    ui.label(
+                        summary
+                            .mesh_cells
+                            .map_or_else(|| "—".to_string(), |n| n.to_string()),
+                    );
+                    ui.label(summary.duration_text());
+                    let largest = summary.largest_residual_text();
+                    if largest.is_empty() {
+                        ui.label("—");
+                    } else {
+                        ui.label(largest).on_hover_text(summary.residuals_text());
                     }
                     let lock_label = if record.locked { "Unlock" } else { "Lock" };
                     if ui
@@ -1673,6 +1723,12 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
 
         let reloaded = RunHistory::load(&history_path).unwrap();
         assert_eq!(reloaded.records.len(), 1);
+        // PRJ-05: the solver, duration and final residuals are recorded and saved.
+        let summary = &reloaded.records[0].summary;
+        assert_eq!(summary.solver.as_deref(), Some("simpleFoam"));
+        assert!(summary.duration_s.is_some(), "{summary:?}");
+        assert_eq!(summary.final_residuals["p"], 0.0005);
+        assert_eq!(summary.final_residuals["Ux"], 0.00005);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1216,6 +1216,7 @@ fn run_screen_with_one_run(
         case_dir: None,
         final_iteration: None,
         solver_process: None,
+        summary: Default::default(),
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -3122,6 +3123,7 @@ fn test_run_history_refuses_a_log_outside_the_records_case_folder() {
         case_dir: Some(case_dir),
         final_iteration: None,
         solver_process: None,
+        summary: Default::default(),
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -3258,6 +3260,7 @@ fn record_run(
             case_dir: Some(case_dir.to_path_buf()),
             final_iteration,
             solver_process: None,
+            summary: Default::default(),
         });
 }
 
@@ -9229,6 +9232,7 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
             case_dir: None,
             final_iteration: None,
             solver_process: None,
+            summary: Default::default(),
         });
     app.case_setup.commit_edits();
     app.writer.flush();

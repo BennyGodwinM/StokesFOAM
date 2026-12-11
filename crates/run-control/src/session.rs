@@ -1798,6 +1798,14 @@ impl RunSession {
     }
 
     /// The case directory this run solves.
+    /// PRJ-05: the solver command this run starts, e.g. `foamRun -solver incompressibleFluid`.
+    pub fn solver_label(&self) -> String {
+        std::iter::once(self.solver.program.to_string())
+            .chain(self.solver.args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// The number of processes the run solves on (1 for a serial run).
     pub fn num_cores(&self) -> u32 {
         self.num_cores

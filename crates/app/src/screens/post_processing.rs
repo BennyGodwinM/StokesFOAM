@@ -2065,6 +2065,7 @@ mod tests {
             case_dir: Some(case_dir.to_path_buf()),
             final_iteration: Some(1204),
             solver_process: None,
+            summary: Default::default(),
         });
         history
     }
