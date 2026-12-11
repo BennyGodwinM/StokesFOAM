@@ -4436,6 +4436,8 @@ fn test_remesh_after_case_setup_relocks_run_until_solve_again() {
     // Blocked before writing anything (material point outside the domain): still solvable.
     app.geometry.material_point = [1.0e6, 0.5, 0.5];
     app.start_mesh_run();
+    app.mesh.wait_for_preparation();
+    app.apply_mesh_rewrites();
     assert_eq!(app.mesh.state, MeshState::Error);
     assert!(
         app.case_setup.solved,
@@ -4452,6 +4454,8 @@ fn test_remesh_after_case_setup_relocks_run_until_solve_again() {
     app.mesh_backend = Box::new(move |_| Box::new(backend.lock().unwrap().take().unwrap()));
     app.geometry.material_point = [-2.0, 0.5, 0.5];
     app.start_mesh_run();
+    app.mesh.wait_for_preparation();
+    app.apply_mesh_rewrites();
     assert!(
         !app.case_setup.solved,
         "re-meshing replaced the solver dicts, so Run & Monitor must lock"
@@ -14201,6 +14205,8 @@ fn test_tor_06_emazp5m_a_roll_back_works_after_a_legacy_case_setup_suppression()
     let _ = std::fs::remove_dir_all(&dir);
 }
 mod workspace_tests;
+// Performance audit: per-frame UI-thread work on a large project.
+mod perf_tests;
 
 mod doc_pass_tests;
 

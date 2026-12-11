@@ -419,6 +419,7 @@ fn test_starting_a_mesh_run_records_the_pending_basis() {
     assert_eq!(app.mesh.pending_basis, None);
     app.mesh.state = MeshScreenState::Loading;
     app.record_pending_mesh_basis();
+    app.mesh.resolve_pending_basis();
     let pending = app.mesh.pending_basis.clone().unwrap();
     assert_eq!(Some(pending), app.mesh.built_from);
     let _ = std::fs::remove_dir_all(&dir);

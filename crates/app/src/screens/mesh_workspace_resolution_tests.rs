@@ -405,6 +405,7 @@ fn test_tor_02_nr3jm1m_domain_not_enclosing_patch_blocks_mesh() {
             Box::new(stub_run(faces))
         },
     );
+    ws.wait_for_preparation();
     assert!(!started.load(Ordering::Relaxed));
     assert_eq!(ws.state, ScreenState::Error);
     assert_eq!(

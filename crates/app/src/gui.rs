@@ -620,6 +620,36 @@ fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
 }
 
+/// The Mesh Workspace viewport's inputs by identity: the mesh's revision and buffers, the
+/// selected check, and the highlight's buffers. Meshes and highlights are replaced, never edited
+/// in place (`GeometryWorkspace::mesh_revision` moves with every replacement).
+fn mesh_viewport_key(
+    mesh_revision: u64,
+    mesh: &geometry::mesh::TriangleMesh,
+    highlighted_check: Option<usize>,
+    highlight: Option<&geometry::mesh::TriangleMesh>,
+) -> [usize; 8] {
+    let buffers = |m: &geometry::mesh::TriangleMesh| {
+        [
+            m.vertices.as_ptr() as usize,
+            m.vertices.len(),
+            m.triangles.as_ptr() as usize ^ m.triangles.len().rotate_left(32),
+        ]
+    };
+    let [a, b, c] = buffers(mesh);
+    let [d, e, f] = highlight.map_or([0; 3], buffers);
+    [
+        mesh_revision as usize,
+        a,
+        b,
+        c,
+        highlighted_check.map_or(0, |i| i + 1),
+        d,
+        e,
+        f,
+    ]
+}
+
 /// Epic czhzI0d: what a history action running on its background thread hands back — the
 /// snapshotter it borrowed, and what it did.
 struct HistoryJobDone {
@@ -658,6 +688,12 @@ struct StokesFoamApp {
     /// The workflow tab rendered on the previous frame (detects entering History & Trust).
     previous_tab: Option<usize>,
     viewport: MeshViewport,
+    /// What the Mesh Workspace's viewport was last handed (`mesh_viewport_key`): it is handed
+    /// the mesh and highlight again only when this changes, not every frame.
+    mesh_viewport_key: Option<[usize; 8]>,
+    /// Tests: how many times the Mesh Workspace's viewport was handed a mesh.
+    #[cfg(test)]
+    mesh_viewport_syncs: usize,
     post_viewport: MeshViewport,
     show_about: bool,
     /// The About dialog has had its first frame (it takes focus once, when it opens).
@@ -669,6 +705,17 @@ struct StokesFoamApp {
     /// detection compares fingerprints only, and clones the state only when it changed.
     last_snapshot: ProjectState,
     last_fingerprint: u64,
+    /// Performance audit: the revision counters (`edit_revision_key`) as of the last edit
+    /// check, the frames after an input that are still checked (an action can land a frame
+    /// late), and when the next periodic check is due. A frame with none of these computes no
+    /// fingerprint at all.
+    last_revision_key: [u64; 3],
+    edit_check_frames: u8,
+    next_edit_check: Instant,
+    /// Bumped by changes to the project state that arrive without input on the frame they
+    /// land: undo/redo and loads (`apply_state`), history actions, native menu commands, mesh
+    /// currency marks, core-count detection.
+    state_revision: u64,
     reduced_motion: bool,
     /// Issue #146: whether the "first frame drawn" log line has been written.
     first_frame_logged: bool,
@@ -1174,12 +1221,19 @@ impl StokesFoamApp {
             history_trust_opened: false,
             previous_tab: None,
             viewport: MeshViewport::new(),
+            mesh_viewport_key: None,
+            #[cfg(test)]
+            mesh_viewport_syncs: 0,
             post_viewport: MeshViewport::new(),
             show_about: false,
             about_focused: false,
             undo: project_store::undo::UndoStack::new(),
             last_snapshot,
             last_fingerprint: 0,
+            last_revision_key: [0; 3],
+            edit_check_frames: 0,
+            next_edit_check: Instant::now(),
+            state_revision: 0,
             reduced_motion,
             first_frame_logged: false,
             open_project_dir: None,
@@ -1439,6 +1493,7 @@ impl StokesFoamApp {
     }
 
     fn apply_state(&mut self, state: &ProjectState) {
+        self.state_revision += 1;
         state.apply(ScreensMut {
             geometry: &mut self.geometry,
             mesh: &mut self.mesh,
@@ -1513,6 +1568,54 @@ impl StokesFoamApp {
     fn with_undo_snapshot(&mut self, render: impl FnOnce(&mut Self)) {
         render(self);
         self.sync_project_core_count();
+        self.detect_edit();
+    }
+
+    /// `with_undo_snapshot` as each frame runs it (performance audit): the edit check runs only
+    /// when the frame had input (and for the two frames after it), when a revision counter
+    /// moved (a background result landed: `edit_revision_key`), or once a second as a backstop
+    /// for anything else — so an idle frame, or a frame of a solver run being watched, neither
+    /// serialises nor hashes the project. Whatever a skipped frame changed is caught by the
+    /// next check, against the same last snapshot.
+    fn with_frame_undo_snapshot(&mut self, had_input: bool, render: impl FnOnce(&mut Self)) {
+        render(self);
+        self.sync_project_core_count();
+        if self.edit_check_due(had_input) {
+            self.detect_edit();
+        }
+    }
+
+    /// The frames after an input that are still checked for an edit.
+    const EDIT_CHECK_SETTLE_FRAMES: u8 = 3;
+    /// The backstop: the longest a change can go undetected on a window with no input.
+    const EDIT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn edit_revision_key(&self) -> [u64; 3] {
+        let [geometry, mesh] = crate::project_state::revision_key(self.screens());
+        [geometry, mesh, self.state_revision]
+    }
+
+    fn edit_check_due(&mut self, had_input: bool) -> bool {
+        if had_input {
+            self.edit_check_frames = Self::EDIT_CHECK_SETTLE_FRAMES;
+        }
+        let key = self.edit_revision_key();
+        let now = self.now();
+        if self.edit_check_frames == 0
+            && key == self.last_revision_key
+            && now < self.next_edit_check
+        {
+            return false;
+        }
+        self.edit_check_frames = self.edit_check_frames.saturating_sub(1);
+        self.last_revision_key = key;
+        self.next_edit_check = now + Self::EDIT_CHECK_INTERVAL;
+        true
+    }
+
+    /// Compares the state's fingerprint with the last detected edit's; on a change, records the
+    /// edit (see `with_undo_snapshot`).
+    fn detect_edit(&mut self) {
         let fingerprint = self.fingerprint();
         if fingerprint == self.last_fingerprint {
             return;
@@ -2436,6 +2539,7 @@ impl StokesFoamApp {
     /// Epic czhzI0d: a roll-back or suppression has finished on its thread: the new case goes on
     /// every screen, without counting as an edit, and the screen is told what happened.
     fn finish_history_job(&mut self, job: HistoryJob) {
+        self.state_revision += 1;
         let done = match job.handle.join() {
             Ok(done) => done,
             Err(_) => {
@@ -3336,7 +3440,18 @@ impl StokesFoamApp {
             self.flush_case_history();
         }
         self.help.show(ctx, modal_open);
-        self.with_undo_snapshot(|app| {
+        // The mesh run's thread checks and writes the case off the UI thread; apply its report
+        // whichever screen is showing, so a rewritten case locks Run & Monitor straight away.
+        if self.mesh.is_preparing() {
+            self.mesh.poll_mesh();
+        }
+        self.apply_mesh_rewrites();
+        let had_input = ctx.input(|i| {
+            !i.raw.events.is_empty()
+                || !i.raw.dropped_files.is_empty()
+                || !i.raw.hovered_files.is_empty()
+        });
+        self.with_frame_undo_snapshot(had_input, |app| {
             egui::CentralPanel::default()
                 .frame(chrome::page_frame(ctx))
                 .show(ctx, |ui| {
@@ -4130,9 +4245,23 @@ impl StokesFoamApp {
         let mut action = self.mesh.render_header(ui, Instant::now());
         if self.mesh.state == MeshScreenState::Populated {
             if let Some(mesh) = &self.geometry.imported_mesh {
-                self.viewport.set_mesh(mesh);
-                self.viewport
-                    .set_highlight_overlay(mesh, self.mesh.highlight.as_ref().map(|h| &h.mesh));
+                // Performance audit: handed over only when the mesh or the highlight changed.
+                let highlight = self.mesh.highlight.as_ref().map(|h| &h.mesh);
+                let key = mesh_viewport_key(
+                    self.geometry.mesh_revision,
+                    mesh,
+                    self.mesh.highlighted_check,
+                    highlight,
+                );
+                if self.mesh_viewport_key != Some(key) {
+                    self.mesh_viewport_key = Some(key);
+                    #[cfg(test)]
+                    {
+                        self.mesh_viewport_syncs += 1;
+                    }
+                    self.viewport.set_mesh(mesh);
+                    self.viewport.set_highlight_overlay(mesh, highlight);
+                }
             }
             ui.add_space(crate::theme::space::S);
             self.viewport.ui(ui, render_state);
@@ -4147,6 +4276,7 @@ impl StokesFoamApp {
         action.start_mesh |= body.start_mesh;
         action.view_log |= body.view_log;
         action.browse_zone = action.browse_zone.or(body.browse_zone);
+        self.apply_mesh_rewrites();
         if action.start_mesh {
             self.start_mesh_run();
         }
@@ -4576,7 +4706,8 @@ impl StokesFoamApp {
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
     /// project's imported geometry, domain, refinement boxes, and patches.
     fn start_mesh_run(&mut self) {
-        let Some(mesh) = self.geometry.imported_mesh.clone() else {
+        // Shared, not copied: the surface's snapshot copy is made once per mesh revision.
+        let Some(mesh) = self.geometry.shared_mesh() else {
             return;
         };
         // TOR-04-b66ezBU / TOR-04-oIYjuop / TOR-04-GAvLFt0: no mesher starts without a usable
@@ -4616,8 +4747,9 @@ impl StokesFoamApp {
             return;
         }
         let backend = (self.mesh_backend)(&installation);
-        let case_rewritten = self.mesh.begin_mesh(
-            &mesh,
+        self.mesh.begin_mesh_shared(
+            mesh,
+            Some(self.geometry.mesh_revision),
             &domain,
             &refinement_boxes,
             &patches,
@@ -4625,12 +4757,6 @@ impl StokesFoamApp {
             project,
             move || backend,
         );
-        // Re-meshing replaces Case Setup's controlDict/fvSchemes/fvSolution with the meshing
-        // versions, so the case is no longer solvable as written: Run & Monitor stays disabled
-        // until the user runs Case Setup's "Solve" again (PR #56 review).
-        if case_rewritten {
-            self.case_setup.solved = false;
-        }
         // Epic czhzI0d: the case this run meshes is the mesh's basis if the run succeeds.
         self.record_pending_mesh_basis();
         // Issue #83 review: Mesh was refused for an invalid S-01 domain or refinement-box
@@ -4639,6 +4765,16 @@ impl StokesFoamApp {
         if let Some(field) = self.mesh.s01_focus.take() {
             self.geometry.focus_request = Some(field);
             self.active_tab = 0;
+        }
+    }
+
+    /// Re-meshing replaces Case Setup's controlDict/fvSchemes/fvSolution with the meshing
+    /// versions, so the case is no longer solvable as written: Run & Monitor stays disabled
+    /// until the user runs Case Setup's "Solve" again (PR #56 review). The run's thread writes
+    /// the case and reports it through `poll_mesh`, so this follows each poll.
+    fn apply_mesh_rewrites(&mut self) {
+        if self.mesh.take_case_rewritten() {
+            self.case_setup.solved = false;
         }
     }
 
@@ -4658,6 +4794,7 @@ impl StokesFoamApp {
     /// default (physical − 1, or no value with the reason) — the same path the screens' own
     /// defaults take (`CoreCountField::from_detection`); tests inject a machine's count here.
     pub fn set_detected_physical_cores(&mut self, detected: Result<u32, String>) {
+        self.state_revision += 1;
         let field = crate::widgets::core_count::CoreCountField::from_detection(detected);
         self.mesh.cores = field.clone();
         self.run_monitoring.cores = field.clone();
@@ -5116,6 +5253,7 @@ impl StokesFoamApp {
     /// Handles one click on a custom native-menu item that `MenuRouter` queued (Quit never is:
     /// the router closes the window itself). While a modal dialog is open, only About acts.
     fn handle_menu_event(&mut self, id: &muda::MenuId, modal_open: bool) {
+        self.state_revision += 1;
         if *id == self.native_menu.about_id {
             self.show_about = true;
         } else if *id == self.native_menu.help_topics_id && !modal_open {
