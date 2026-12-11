@@ -165,6 +165,14 @@ pub struct MeshWorkspace {
     /// Issue #57: the stamp of the mesh files when `last_outcome` was made
     /// (`case_files::mesh_stamp`), saved with the project state.
     pub disk_stamp: Option<u64>,
+    /// Epic czhzI0d (TOR-06-7j3FtMm / TOR-06-EA4pCRv): what the current mesh was built from, and
+    /// the mark that a suppression or roll-back changed it (see `crate::mesh_currency`). Saved
+    /// with the project state.
+    pub built_from: Option<crate::mesh_currency::MeshBasis>,
+    pub out_of_date: Option<crate::mesh_currency::OutOfDate>,
+    /// The basis of the run in flight (`gui.rs` takes it when the run starts); it becomes
+    /// `built_from` only if that run succeeds, and then clears `out_of_date`.
+    pub pending_basis: Option<crate::mesh_currency::MeshBasis>,
     /// Issue #98: the state an OpenFOAM-installation refusal replaced — restored as soon as a
     /// usable installation is chosen (`clear_refusal`), so Mesh/Re-mesh is offered again.
     refused_from: Option<ScreenState>,
@@ -238,6 +246,9 @@ impl Default for MeshWorkspace {
             pending_modal_tabs: Vec::new(),
             log_problem: None,
             disk_stamp: None,
+            built_from: None,
+            out_of_date: None,
+            pending_basis: None,
             refused_from: None,
             focus_after_refusal: false,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
@@ -588,6 +599,10 @@ impl MeshWorkspace {
             outcome.checks.len()
         );
         self.last_outcome = Some(outcome);
+        // Epic czhzI0d (TOR-06-7j3FtMm): a fresh mesh is the mesh of the case it was built from,
+        // so it takes that case as its basis and is no longer out of date.
+        self.built_from = self.pending_basis.take();
+        self.out_of_date = None;
         self.error = None;
         self.state = ScreenState::Populated;
         self.suggested_fix = self.compute_suggested_fix();
