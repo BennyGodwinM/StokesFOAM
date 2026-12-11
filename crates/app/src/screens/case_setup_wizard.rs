@@ -176,10 +176,14 @@ pub fn mesh_patches(case_dir: &Path, geometry: &PatchSet) -> Result<Vec<MeshPatc
                     patch_type: Some("wall".to_string()),
                 })
                 .collect();
-            patches.push(MeshPatch {
-                name: meshing::case_writer::DOMAIN_PATCH_NAME.to_string(),
-                patch_type: Some("patch".to_string()),
-            });
+            patches.extend(
+                meshing::case_writer::DOMAIN_FACES
+                    .iter()
+                    .map(|f| MeshPatch {
+                        name: f.name.to_string(),
+                        patch_type: Some("patch".to_string()),
+                    }),
+            );
             Ok(patches)
         }
         Err(e) => Err(format!(
@@ -335,6 +339,20 @@ impl CaseSetupWizard {
     pub fn start(&mut self, family: SolverFamily, patches: &[MeshPatch]) {
         self.wizard.solver_family = Some(family);
         self.wizard.seed_patch_roles(patches);
+        // GEO-08: the domain box's own faces start with the role their position implies (inlet
+        // upstream, outlet downstream, freestream on the sides); the user can change each.
+        for row in &mut self.wizard.patch_roles {
+            if let Some(face) = meshing::case_writer::DOMAIN_FACES
+                .iter()
+                .find(|f| f.name == row.patch_name)
+            {
+                row.role = Some(match face.kind {
+                    meshing::case_writer::DomainFaceKind::Inlet => PatchRole::Inlet,
+                    meshing::case_writer::DomainFaceKind::Outlet => PatchRole::Outlet,
+                    meshing::case_writer::DomainFaceKind::Side => PatchRole::Freestream,
+                });
+            }
+        }
         // TOR-03-IKDRVS2: declared, visible defaults (never inlet velocity/intensity).
         self.wizard.prefill_declared_defaults(self.chord_m);
         self.step_index = 0;
@@ -1289,7 +1307,34 @@ mod tests {
             .iter()
             .map(|p| p.patch_name.as_str())
             .collect();
-        assert_eq!(rows, vec!["wing", "domain"]);
+        assert_eq!(
+            rows,
+            vec![
+                "wing",
+                "domainInlet",
+                "domainOutlet",
+                "domainYMin",
+                "domainYMax",
+                "domainZMin",
+                "domainZMax"
+            ]
+        );
+        // GEO-08: the domain faces start with the role their position implies; the geometry's
+        // own patch is left for the user.
+        let roles: Vec<Option<PatchRole>> =
+            h.wizard.wizard.patch_roles.iter().map(|p| p.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                None,
+                Some(PatchRole::Inlet),
+                Some(PatchRole::Outlet),
+                Some(PatchRole::Freestream),
+                Some(PatchRole::Freestream),
+                Some(PatchRole::Freestream),
+                Some(PatchRole::Freestream)
+            ]
+        );
     }
 
     // ---- TOR-03-tJKl1WO -----------------------------------------------------------------
