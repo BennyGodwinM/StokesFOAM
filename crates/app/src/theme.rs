@@ -1072,17 +1072,24 @@ mod tests {
                 ("mono", egui::FontFamily::Monospace),
                 ("semibold", font::semibold_name()),
             ];
+            // Every missing character is listed at once, so one run names all of them.
+            let mut missing = Vec::new();
             for (name, family) in families {
                 let id = egui::FontId::new(14.0, family);
                 for (ch, at) in &chars {
-                    assert!(
-                        ctx.fonts(|f| f.has_glyph(&id, *ch)),
-                        "{ch:?} (U+{:04X}, first at {at}) has no glyph in the {name} font; use an \
-                         ASCII form or an icon from `icons`",
-                        *ch as u32
-                    );
+                    if !ctx.fonts(|f| f.has_glyph(&id, *ch)) {
+                        missing.push(format!(
+                            "{ch:?} (U+{:04X}, first at {at}) has no glyph in the {name} font",
+                            *ch as u32
+                        ));
+                    }
                 }
             }
+            assert!(
+                missing.is_empty(),
+                "{}\nUse an ASCII form or an icon from `icons`.",
+                missing.join("\n")
+            );
         });
     }
 

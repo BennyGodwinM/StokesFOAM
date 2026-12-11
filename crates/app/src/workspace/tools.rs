@@ -130,7 +130,7 @@ pub const TOOLS: [ToolSpec; 12] = [
     spec(
         MESH_QUALITY,
         ToolKind::Optional,
-        "▦",
+        "⊞",
         Edge::Right,
         (RAIL_SIZE, 120.0),
         (380.0, 300.0),
@@ -146,7 +146,7 @@ pub const TOOLS: [ToolSpec; 12] = [
     spec(
         "Mesh",
         ToolKind::Screen(1),
-        "▦",
+        "⊞",
         Edge::Centre,
         (320.0, 200.0),
         (960.0, 640.0),

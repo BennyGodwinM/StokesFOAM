@@ -9,15 +9,15 @@ use egui_dock::{DockState, NodeIndex};
 
 /// UIX-29: the Geometry stage's default layout — the model tree on the left, the 3D view in the
 /// centre, properties on the right, the log below the 3D view. The fractions give the 3D view
-/// more than half of a 1920 x 1080 window (its panel ~1330 x 800 points of the dock's ~1915 x
-/// 1000), and every side panel stays readable at the 1024 x 768 floor.
+/// more than half of a 1920 x 1080 window even below the page header and status bar, and
+/// every side panel stays readable at the 1024 x 768 floor.
 pub fn geometry_default() -> DockState<String> {
     let mut state = new_dock(vec![tools::VIEWPORT.to_string()]);
     let surface = state.main_surface_mut();
     let [viewport, _props] =
-        surface.split_right(NodeIndex::root(), 0.84, vec![tools::PROPERTIES.to_string()]);
-    let [viewport, _tree] = surface.split_left(viewport, 0.17, vec![tools::MODEL_TREE.to_string()]);
-    let [_viewport, _log] = surface.split_below(viewport, 0.82, vec![tools::LOG.to_string()]);
+        surface.split_right(NodeIndex::root(), 0.86, vec![tools::PROPERTIES.to_string()]);
+    let [viewport, _tree] = surface.split_left(viewport, 0.15, vec![tools::MODEL_TREE.to_string()]);
+    let [_viewport, _log] = surface.split_below(viewport, 0.86, vec![tools::LOG.to_string()]);
     state
 }
 

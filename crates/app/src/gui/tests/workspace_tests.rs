@@ -170,8 +170,10 @@ fn test_closing_a_detached_window_docks_the_tool_back() {
     });
     settle_frames(&ctx, &mut app, 1);
     let output = frames_until_visible(&ctx, &mut app, &["StokesFOAM — Model Tree"]);
-    // egui's window close button: right end of the title bar.
+    // egui's window close button: right end of the title bar, inside the window margin (the
+    // theme's, not egui's default), as wide as the title bar is tall.
     let title = rect_of(&output, "StokesFOAM — Model Tree");
+    let inset = ctx.style().spacing.window_margin.right + title.height() / 2.0;
     let window = ctx
         .memory(|m| {
             m.area_rect(egui::Id::new((
@@ -180,7 +182,7 @@ fn test_closing_a_detached_window_docks_the_tool_back() {
             )))
         })
         .expect("the window is laid out");
-    let close = egui::pos2(window.max.x - 12.0, title.center().y);
+    let close = egui::pos2(window.max.x - inset, title.center().y);
     press_and_release_at(&ctx, &mut app, close);
     settle_frames(&ctx, &mut app, 2);
     assert!(!app.workspace.is_detached(tools::MODEL_TREE));

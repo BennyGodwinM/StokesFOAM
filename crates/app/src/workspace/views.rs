@@ -119,7 +119,7 @@ fn shown_value(check: &meshing::quality_parser::QualityCheck) -> String {
 /// it again. Returns whether it was clicked (or activated by keyboard).
 pub fn rail(ui: &mut egui::Ui, tool: &str) -> bool {
     let spec = tools::spec_of(tool);
-    let icon = spec.map_or("▸", |s| s.icon);
+    let icon = spec.map_or("›", |s| s.icon);
     let vertical = !matches!(spec.map(|s| s.edge), Some(tools::Edge::Bottom));
     let label = if vertical {
         // One character per line: a narrow rail still names the panel.

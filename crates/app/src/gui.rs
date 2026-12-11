@@ -5504,10 +5504,10 @@ struct Shortcuts {
 
 impl Shortcuts {
     fn read(i: &egui::InputState) -> Self {
-        let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
         Self {
-            undo: z && !i.modifiers.shift,
-            redo: z && i.modifiers.shift,
+            undo: undo_shortcut_pressed(i),
+            // Issue #199: Ctrl+Y and Ctrl+Shift+Z both redo.
+            redo: redo_shortcut_pressed(i),
             open: open_project_shortcut_pressed(i),
             export: export_report_shortcut_pressed(i),
             run: run_shortcut_pressed(i),
