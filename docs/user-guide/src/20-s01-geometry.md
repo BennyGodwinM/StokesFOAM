@@ -32,14 +32,14 @@ The Geometry tab is built from four docking panels (@fig:s01-populated). Almost 
 
 | Region | What it holds |
 |---|---|
-| **3D Viewport** panel | In the empty state: `No geometry imported yet.` and **Import Geometry…**. In the populated state: the summary lines, **Repair** (only when needed), the **Wrap Surface** panel, the top-view preview, the face list, **Name selection as patch…**, the patch list, **Domain & Refinement**, and **Material point (checked before meshing)**. At the bottom of the panel: **New Project** and **Open Project…**. |
+| **3D Viewport** panel | In the empty state: `No geometry imported yet.` and **Import Geometry…**. In the populated state: the summary lines, **Repair** (only when needed), the **Wrap Surface** panel, the 3D view of the surface, the face list (under the label `Patches`), **Name selection as patch…**, the patch list, **Domain & Refinement**, and **Material point (checked before meshing)**. At the bottom of the panel: **New Project** and **Open Project…**. |
 | **Model Tree** panel | A text outline of the geometry: file name and triangle count, the watertight check, one line per patch, one line per refinement box. |
 | **Properties** panel | `No selection.` In this version it holds nothing else. |
 | **Log** panel | The application log, newest line last. |
 
 : Anatomy. {#tbl:20-1-anatomy}
 
-The panels can be rearranged and resized. **View > Reset Layout** restores the default arrangement (see Chapter 4).
+The panels can be rearranged, resized and detached into their own windows. **View > Workspace > Geometry** and **View > Reset Layout** restore the default arrangement (@sec:tour-workspace).
 
 ## The four states
 
@@ -182,18 +182,33 @@ A patch is a named set of triangles. You name patches by selecting faces and cli
 
 ### Selecting faces
 
-There are three ways to select faces.
+The 3D view of the surface is the 3D viewer described in Chapter 4 (@sec:tour-viewer). Patches are coloured; faces in no patch stay neutral. Above the view the hint reads `Drag to box-select faces, click to pick one (Ctrl adds); right-click to name them. Right-drag orbits, Shift-drag pans, the wheel zooms.`
 
-- **Box select in the preview.** The preview is a top view of the surface (X to the right, Y up). Drag a rectangle on it. Every triangle whose centre, seen from above, falls inside the rectangle is selected, including triangles on the underside. The selected triangles are drawn in the selection colour.
-- **Click a face in the list.** The list below the preview has one row per triangle (`face 0`, `face 1`, and so on). Click a row to select that face alone. Ctrl-click a row to add it to the selection.
-- **Right-click.** Right-click on the preview or on a face row and choose **Name as patch…**.
+On this screen a left drag selects instead of rotating:
 
-The line `N face(s) selected` shows the count. For a very large surface (above the preview's limit), the preview draws a point per triangle rather than the edges.
+| Input | Action |
+|---|---|
+| Drag a rectangle | Selects every face whose centre falls inside the rectangle, at all depths, including faces on the far side. Faces of hidden patches and faces cut away by a clip are left out. |
+| Click a face | Selects that face alone. With **Select > PICK MODE > Patch**, selects the whole patch. |
+| Ctrl-click | Adds the face to the selection, or removes it if it is already selected. |
+| Drag with **Lasso region** | Selects every face whose centre falls inside the drawn outline. |
+| Right drag | Rotates. |
+| Shift+drag / Ctrl+drag | Pans / zooms. |
+| Enter or Space with the view focused | Picks the face at the centre of the view. Turn the view with the arrow keys first. This is the keyboard route. |
+| Escape | Clears the selection. |
+
+: Face selection on Geometry. {#tbl:s01-selection}
+
+Clear **Select > Drag selects a box** to make a left drag rotate, as on the other screens. **Select > Select all** selects every face.
+
+The face list under the view has one row per triangle (`face 0`, `face 1`, and so on). Click a row to select that face alone; Ctrl-click a row to add it. The view and the list show the same selection.
+
+The line `N face(s) selected` under the view shows the count.
 
 ### Procedure: name a patch
 
 1. Select faces.
-2. Click **Name selection as patch…** (greyed out until something is selected), or right-click and choose **Name as patch…**.
+2. Click **Name selection as patch…** (greyed out until something is selected), or right-click the view or a face row and choose **Name as patch…** (the first item of the view's context menu).
 3. In the **Name as patch** dialog, type a **Patch name**. The dialog repeats the face count.
 4. Click **Create** (or **Cancel**; Escape also cancels).
 
