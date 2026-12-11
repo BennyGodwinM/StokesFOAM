@@ -34,6 +34,7 @@ use crate::screens::credibility_record::CredibilityPanel;
 use crate::theme;
 use crate::widgets::error_banner::ErrorBanner;
 use crate::widgets::modal::{self, ModalFocus};
+use crate::widgets::skippable::add_enabled_skippable;
 use change_history::{
     category, ChangeEntry, ChangeLog, DependencyConflict, SuppressOutcome, Suppressibility,
     PROJECT_EDIT_KIND,
@@ -143,6 +144,9 @@ struct RowView {
     suppress_offered: bool,
     /// `Ok` enables "Roll back to here"; `Err` is the reason shown in text.
     roll_back: Result<(), String>,
+    /// On a suppressed row: the suppressed change that must be restored first, because this
+    /// one uses a patch only that change creates.
+    restore_blocked_by: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -227,6 +231,11 @@ fn compute_row_view(log: &ChangeLog, running: Option<&str>, id: u64) -> RowView 
         suppress_text: verdict.text(),
         suppress_offered,
         roll_back: log.can_roll_back_to(id, running),
+        restore_blocked_by: if suppressed {
+            log.restore_blocker(id)
+        } else {
+            None
+        },
     }
 }
 
@@ -444,13 +453,9 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
                                    hover: String| {
                         // A disabled control is drawn with a hover-only sense, so Tab steps
                         // over it instead of ending the walk through the table (WCAG 2.1.1).
-                        let response = crate::widgets::skippable::add_enabled_skippable(
-                            ui,
-                            enabled,
-                            egui::Button::new(label),
-                        )
-                        .on_hover_text(hover.clone())
-                        .on_disabled_hover_text(hover);
+                        let response = add_enabled_skippable(ui, enabled, egui::Button::new(label))
+                            .on_hover_text(hover.clone())
+                            .on_disabled_hover_text(hover);
                         responses.push((control, response));
                     };
                     // TOR-06-9hxOvqI: a rolled-back change is kept for audit only — no control
@@ -461,8 +466,13 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
                                 ui,
                                 RowControl::Restore,
                                 RESTORE_BUTTON,
-                                enabled_by_job,
-                                format!("Bring change #{id} back into the case"),
+                                enabled_by_job && view.restore_blocked_by.is_none(),
+                                match view.restore_blocked_by {
+                                    Some(creator) => {
+                                        crate::history_actions::restore_blocked_text(id, creator)
+                                    }
+                                    None => format!("Bring change #{id} back into the case"),
+                                },
                             );
                         } else if view.suppress_offered {
                             add(

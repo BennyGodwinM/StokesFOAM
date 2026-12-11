@@ -718,14 +718,35 @@ impl ChangeLog {
         outcome(id, before, &self.rebuild_full())
     }
 
+    /// The suppressed change that must come back before change `id` can be restored: with `id`
+    /// back, that change would have it as a direct dependent (a patch it created, the geometry
+    /// it imported, a box it made), so restoring `id` alone would leave a dangling dependency.
+    /// The mirror of [`ChangeLog::suppress`]'s check. `None` when nothing blocks it.
+    pub fn restore_blocker(&self, id: u64) -> Option<u64> {
+        if !self.is_suppressed(id) {
+            return None;
+        }
+        let mut trial = self.clone();
+        trial.push_restoration(id);
+        (1..=trial.entries.len() as u64)
+            .rev()
+            .filter(|&c| c != id && trial.is_suppressed(c) && !trial.is_rolled_back(c))
+            .find(|&c| trial.direct_dependents(c).contains(&id))
+    }
+
     /// Brings a suppressed change back (the undo of a suppression): appends a `"restoration"`
     /// entry naming it and returns the diff of the rebuilt case. `None` when `id` is not
     /// currently suppressed — nothing is appended then.
     pub fn restore(&mut self, id: u64) -> Option<SuppressOutcome> {
-        if !self.is_suppressed(id) {
+        if !self.is_suppressed(id) || self.restore_blocker(id).is_some() {
             return None;
         }
         let before = self.rebuild_full();
+        self.push_restoration(id);
+        Some(outcome(id, &before, &self.rebuild_full()))
+    }
+
+    fn push_restoration(&mut self, id: u64) {
         let original_field = self
             .entry(id)
             .and_then(|e| e.field.clone())
@@ -740,7 +761,6 @@ impl ChangeLog {
             new_value: Some("restored".to_string()),
             ..Default::default()
         });
-        Some(outcome(id, &before, &self.rebuild_full()))
     }
 
     /// Appends every entry from index `start` onward to disk all-or-nothing (see
@@ -1121,6 +1141,26 @@ mod tests {
         let outcome = log.suppress(3).unwrap();
         assert_eq!(outcome.changed_fields, vec!["U".to_string()]);
         assert_eq!(log.rebuild_full().get("U").map(String::as_str), Some("10"));
+    }
+
+    /// Code-health finding: suppressing dependent #41, then its creator #37 (allowed, #41 is
+    /// already out), must not let #41 come back on its own and refer to a patch nothing creates.
+    #[test]
+    fn test_restore_is_refused_while_the_patch_creator_is_suppressed() {
+        let mut log = fifty_with_dependency_37_41();
+        log.suppress(41).expect("nothing depends on #41");
+        log.suppress(37)
+            .expect("#41 is suppressed, so nothing live depends on #37");
+        assert_eq!(log.restore_blocker(41), Some(37));
+        let len = log.len();
+        assert_eq!(log.restore(41), None, "restoring #41 alone would dangle");
+        assert_eq!(log.len(), len, "a refused restore appends nothing");
+        assert!(log.is_suppressed(41));
+
+        log.restore(37).expect("#37 has no blocker");
+        assert_eq!(log.restore_blocker(41), None);
+        log.restore(41).expect("#37 is back, so #41 can follow");
+        assert!(log.is_live(37) && log.is_live(41));
     }
 
     /// Restoring a suppressed change is itself an appended entry and brings the value back;

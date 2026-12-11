@@ -600,6 +600,36 @@ fn test_tor_06_kfpl0jn_a_geometry_import_with_dependents_names_them_and_changes_
     assert!(!p.log.suppressibility(3, None).is_suppressible());
 }
 
+/// Code-health finding: a patch suppressed together with the geometry it was named on cannot
+/// come back on its own; the refusal names the geometry change to restore first, and nothing
+/// is written. Restoring the geometry first lets the patch follow.
+#[test]
+fn test_restoring_a_patch_whose_geometry_is_suppressed_is_refused_and_names_it() {
+    let mut p = geometry_patch_condition();
+    p.state = p
+        .run(HistoryRequest::SuppressWithDependents { id: 3 })
+        .unwrap()
+        .state;
+    assert_eq!(p.log.restore_blocker(5), Some(3));
+    let log_before = p.log.clone();
+    let project_before = p.project_on_disk();
+
+    let err = p.run(HistoryRequest::Restore { id: 5 }).unwrap_err();
+    assert!(
+        err.problem.contains("restore change #3 first"),
+        "{}",
+        err.problem
+    );
+    assert_eq!(p.log, log_before);
+    assert_eq!(p.project_on_disk(), project_before);
+    assert!(!p.journal_present());
+
+    p.state = p.run(HistoryRequest::Restore { id: 3 }).unwrap().state;
+    p.run(HistoryRequest::Restore { id: 5 }).unwrap();
+    let on_disk = p.history_on_disk();
+    assert!(on_disk.is_live(3) && on_disk.is_live(5));
+}
+
 #[test]
 fn test_tor_06_kfpl0jn_suppressing_with_dependents_names_every_other_change_it_altered() {
     let mut p = geometry_patch_condition();
