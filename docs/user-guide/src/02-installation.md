@@ -22,6 +22,8 @@ Version 0.1.0 does not ship with an installer, and it is not code-signed. A sign
 | Disk space | A few gigabytes for OpenFOAM, and room for cases. Meshes of tens of millions of cells need many gigabytes per run. |
 | Network | Needed only to download Windows features, the distribution and OpenFOAM. StokesFOAM itself never uses the network. |
 
+: What you need. {#tbl:02-1-what-you-need}
+
 ::: warning
 This guide has not been checked on every Windows build. The Windows-side steps below follow Microsoft's standard WSL procedure and the OpenFOAM packages follow the OpenFOAM projects' instructions as of this writing. If a vendor page differs from this chapter, follow the vendor page.
 :::
@@ -96,6 +98,8 @@ The first run of the program is the moment to confirm the prerequisites. StokesF
 
 ![The OpenFOAM check on first run, showing the installations that were found.](img/screens/first-run-check-dark.png){#fig:first-run-check width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 To run the check:
 
 1. Choose **File > Settings…**.
@@ -109,6 +113,8 @@ To run the check:
 | `No WSL2 distribution was found. Install a WSL2 distribution such as Ubuntu and OpenFOAM in it, then choose Refresh.` | WSL has no distribution. | Do Step 1, then click **Refresh**. |
 | `No OpenFOAM installation was found in WSL2 distribution '<d>'. Install OpenFOAM v2406 or OpenFOAM 11 in it, then choose Refresh.` | The distribution exists but has no OpenFOAM in a standard place. | Do Step 2, or use **Browse…**, then click **Refresh**. |
 | `WSL is not installed on this computer, so no OpenFOAM installation can be found...` | `wsl.exe` is missing. | Install WSL (Step 1). |
+
+: Step 4: The first-run check. {#tbl:02-2-step-4-the-first-run-check}
 
 If you try to mesh or run before an installation is chosen, the screen shows a banner with an **Open Settings** button instead. The four banners are:
 
@@ -132,7 +138,7 @@ If both OpenFOAM v2406 and OpenFOAM 11 are installed, both appear in the list. E
 - the mesh-convergence study,
 - headless runs (unless you override it with `--openfoam`).
 
-The two releases are driven differently. The reconstruct step after meshing is `reconstructParMesh -constant` on v2406 and `reconstructPar -constant` on OpenFOAM 11. The case files are written in each release's own layout (for example `transportProperties` for v2406 and `physicalProperties` for OpenFOAM 11). You do not have to know this, but it explains why a case written for one release does not simply run on the other. Re-run **Solve** after changing the chosen installation.
+The two releases are driven differently. The reconstruct step after meshing is `reconstructParMesh -constant` on v2406 and `reconstructPar -constant` on OpenFOAM 11. The case files are written in each release's own layout (for example `transportProperties` for v2406 and `physicalProperties` for OpenFOAM 11). You do not have to know this, but it explains why a case written for one release does not run unchanged on the other. Re-run **Solve** after changing the chosen installation.
 
 ## Working offline
 

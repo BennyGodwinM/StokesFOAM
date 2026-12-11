@@ -27,6 +27,8 @@ StokesFOAM writes an OpenFOAM case from your geometry and settings, then runs fi
 | 4 | reconstruct | Merges the per-processor mesh back into one mesh: `reconstructParMesh -constant` on OpenFOAM v2406, `reconstructPar -constant` on OpenFOAM 11. Skipped for a core count of 1. |
 | 5 | `checkMesh` | Measures the quality (`-allGeometry`). |
 
+: What happens when you click Mesh. {#tbl:21-1-what-happens-when-you-click-me}
+
 A core count of 1 meshes serially: `blockMesh`, `snappyHexMesh`, `checkMesh`.
 
 ::: warning
@@ -40,6 +42,8 @@ In version 0.1.0 the case is written to the fixed folder `%TEMP%\stokesfoam-case
 ## Anatomy
 
 ![The Mesh screen in the populated state: viewport, Mesh Check table and the settings below.](img/screens/s02-mesh-populated-dark.png){#fig:s02-populated width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 From top to bottom, the screen contains:
 
@@ -62,15 +66,25 @@ The settings in items 4 to 7 stay visible and editable in every state except Loa
 | **Error** | A banner such as `Mesh generation failed: snappyHexMesh exited with an error.` / `See the log for the failing stage.` with **View log**, plus a **Re-mesh** button. | Read the log, fix the cause, click **Re-mesh**. |
 | **Populated** | The viewport, the Mesh Check table, Layer Coverage and the gate. A **Re-mesh** button sits above the settings. | Read the table. Pass, override or re-mesh. |
 
+: The four states (and the gate state). {#tbl:21-2-the-four-states-and-the-gate-s}
+
 ![Mesh generation is running.](img/screens/s02-mesh-loading-dark.png){#fig:s02-loading width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 ![A failed mesh run with the View log and Re-mesh actions.](img/screens/s02-mesh-error-dark.png){#fig:s02-error width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 The screenshot @fig:s02-empty shows the Empty state, and @fig:s02-gate shows the Populated state when a check fails.
 
 ![The Empty state, before the first mesh.](img/screens/s02-mesh-empty-dark.png){#fig:s02-empty width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 ![A mesh that failed the quality gate and offers Override….](img/screens/s02-mesh-gate-failed-dark.png){#fig:s02-gate width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 ## Procedure: generate a mesh
 
@@ -107,6 +121,8 @@ Before any program starts, StokesFOAM checks the input. Each refusal is shown as
 | `Cannot mesh: the refinement shells would make about N cells, above this case's limit of 50000000 cells. Use fewer or thinner shells, or a coarser base cell size.` | The shell settings would generate too many cells. | Reduce shells or enlarge the base cell. |
 | A field message under a setting (see the tables below) | A value is invalid. | Correct it. |
 
+: Why Mesh refuses to start. {#tbl:21-3-why-mesh-refuses-to-start}
+
 ## The Mesh Check table
 
 After checkMesh, the table lists one row per check with four columns: **Check**, **Value**, **Limit**, **Status**. The value is shown exactly as checkMesh printed it.
@@ -121,6 +137,8 @@ After checkMesh, the table lists one row per check with four columns: **Check**,
 | **Other checkMesh checks** | 0 failed | The count of the other `checkMesh` failures (for example topological problems). |
 | **Named patches** | every named patch has faces | StokesFOAM's own check: each patch you named on the Geometry screen has at least one face in the mesh. |
 
+: The Mesh Check table. {#tbl:21-4-the-mesh-check-table}
+
 Four more rows appear when `checkMesh -allGeometry` reports them. They are advisory:
 
 | Advisory row | Threshold | Status text |
@@ -129,6 +147,8 @@ Four more rows appear when `checkMesh -allGeometry` reports them. They are advis
 | **Cell determinant** | min 0.001 | same |
 | **Concave cells** | none | same |
 | **Interpolation weight** | min 0.05 | same |
+
+: The Mesh Check table. {#tbl:21-5-the-mesh-check-table}
 
 A note under the table explains: `Advisory rows (Face tets, Cell determinant, Concave cells, Interpolation weight) come from checkMesh -allGeometry checks that plain checkMesh does not run. They never fail the mesh; snappyHexMesh's refinement transitions always show concave cells. A low cell determinant or bad face tets can still slow or destabilise the solver.`
 
@@ -154,6 +174,8 @@ Below the checks, **Layer Coverage** shows what `snappyHexMesh` reported for the
 | **Faces** | Number of boundary faces on that patch. |
 | **Average layers** | The average number of layers actually added. |
 | **Layer thickness (% of requested)** | The share of the requested layer thickness that was achieved, exactly as the log prints it. |
+
+: Layer Coverage. {#tbl:21-6-layer-coverage}
 
 If the log has no layer summary, the section reads `No layer-addition summary in the snappyHexMesh log — no boundary layers were reported.` A line `snappyHexMesh log: nProcs N` shows how many processes the run used.
 
@@ -190,6 +212,8 @@ When the gate fails and an override is allowed, the button **Override…** appea
 | `Could not record the override in the change history: <reason>.` / `Check the project folder is writable, then click Override and Solve again.` | The history file could not be written. | Fix the folder, then try again. |
 | `A named patch has 0 faces, so this mesh cannot be overridden. Re-mesh with a finer resolution.` | An override was attempted on an unresolved patch. | Re-mesh at a finer resolution. |
 
+: Procedure: override the gate. {#tbl:21-7-procedure-override-the-gate}
+
 ::: warning
 An override does not improve the mesh. It records that you chose to continue. Results on a mesh that failed non-orthogonality, skewness or volume checks can be wrong or the solver can diverge.
 :::
@@ -199,6 +223,8 @@ An override does not improve the mesh. It records that you chose to continue. Re
 | Field | Default | Range |
 |---|---|---|
 | **Parallel core count** | your machine's physical cores minus one (at least 1) | whole numbers from 1 to 256 |
+
+: Parallel core count. {#tbl:21-8-parallel-core-count}
 
 The count is shared by meshing and by the solver (it is the project's core count). If the machine's core count cannot be detected, the field is empty and shows `Could not detect this computer's physical core count (<error>). Enter a core count from 1 to 256.` A typed value that is not a whole number from 1 to 256 shows `Enter a whole number of cores from 1 to 256.` Mesh and Run are refused until the field holds a valid count.
 
@@ -210,11 +236,15 @@ The count is shared by meshing and by the solver (it is the project's core count
 |---|---|---|---|
 | **Base cell size (<unit>)** | the largest extent of the geometry's bounding box divided by 2 | greater than 0 | The edge of a background cell. Smaller means more cells everywhere. |
 
+: Base cell size. {#tbl:21-9-base-cell-size}
+
 The line `Achieved background cell size: X <unit> along X, Y <unit> along Y, Z <unit> along Z` shows the actual cell size. The number of background cells on each axis is the domain length divided by the base size, rounded up, so the achieved size is a little different on each axis. A base cell size so small that one axis needs more than 5000 cells is refused.
 
 | Message | Cause | Fix |
 |---|---|---|
 | `Base cell size must be greater than 0. Enter a positive size.` | Empty, zero, negative or not a number. | Enter a positive size. |
+
+: Base cell size. {#tbl:21-10-base-cell-size}
 
 ### Surface refinement
 
@@ -226,6 +256,8 @@ The defaults aim for surface cells of about one tenth of the smallest extent of 
 |---|---|---|
 | `Refinement level for '<patch>' must be from 0 to 10. Enter a level from 0 to 10.` | The level is out of range. | Use 0 to 10. |
 | `Min level for '<patch>' is above its Max level. Set a Min level of at most <max>.` | Min is greater than Max. | Lower Min or raise Max. |
+
+: Surface refinement. {#tbl:21-11-surface-refinement}
 
 Each level multiplies the number of surface cells by four and the volume cells near the surface by up to eight, so raise levels in steps.
 
@@ -242,6 +274,8 @@ Shells are optional layers of graded refinement around the surface.
 | **Growth ratio** | none | greater than 1 | Ratio between successive shell distances. |
 | **Shell count** | none | 1 to 5 | Number of shells. Each shell is one refinement level lower than the one inside it. |
 
+: Refinement shells. {#tbl:21-12-refinement-shells}
+
 A line per shell reads like `Shell 1: within 100 mm (0.1 chord), level 4`. The chord shown is the geometry's X extent.
 
 | Message | Cause |
@@ -252,6 +286,8 @@ A line per shell reads like `Shell 1: within 100 mm (0.1 chord), level 4`. The c
 | `Shell count is empty. Enter a count from 1 to 5.` and `Shell count must be from 1 to 5. Enter a count from 1 to 5.` | Missing, or out of range. |
 | `Shell count N needs '<patch>' at a Max level of at least N, because each shell is one level lower. ...` | Not enough surface levels for that many shells. Lower the count or raise the Max level. |
 | `Cannot mesh: the refinement shells would make about N cells, above this case's limit of 50000000 cells...` | Too many cells (limit 50,000,000). |
+
+: Refinement shells. {#tbl:21-13-refinement-shells}
 
 ### Refinement zones
 
@@ -271,6 +307,8 @@ The empty list shows `No refinement zones. Click Add Zone to refine a box, spher
 | `Sphere radius must be greater than 0. Enter a positive radius.` and the same for the cylinder | Bad radius. |
 | `Could not read the refinement zone surface: <error>. Choose a readable STL file.` | The closed-surface file is not readable. |
 
+: Refinement zones. {#tbl:21-14-refinement-zones}
+
 ## Boundary layers
 
 The section **Boundary layers (every wall patch)** applies to every wall patch.
@@ -281,6 +319,8 @@ The section **Boundary layers (every wall patch)** applies to every wall patch.
 | **Expansion ratio** | 1.2 | 1 to 3 | Growth of each layer relative to the one below. |
 | **Final layer thickness (relative to cell)** | 0.3 | 0.01 to 1 | Thickness of the outermost layer as a fraction of the adjacent cell. |
 | **Minimum thickness (relative to cell)** | 0.1 | 0.001 up to the final thickness | The smallest layer snappyHexMesh may keep. |
+
+: Boundary layers. {#tbl:21-15-boundary-layers}
 
 The note under the fields says `Default: 3 layers, expansion 1.2, final layer 0.3, minimum 0.1 (OpenFOAM motorBike tutorial values).` The fields are drag values and limit their range as you type.
 
@@ -297,6 +337,8 @@ The **y-plus calculator** estimates the first-layer thickness for a target y-plu
 | **Density (kg/m^3)** | kg/m^3 |
 | **Kinematic viscosity (m^2/s)** | m^2/s |
 | **Target y-plus** | dimensionless |
+
+: y-plus calculator. {#tbl:21-16-y-plus-calculator}
 
 Click **Calculate**. The result is `First-layer thickness: X m`. The statement under the button gives the method: `Uses the flat-plate skin-friction estimate Cf = 0.026 Re^(-1/7).` For example, 50 m/s, 1 m, density 1.225, viscosity 1.5e-5 and a target of 1 give 7.693e-6 m. An invalid field shows an error next to it, naming the field and unit, and takes focus.
 

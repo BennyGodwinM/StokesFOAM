@@ -28,12 +28,16 @@ The Geometry tab is built from four docking panels (@fig:s01-populated). Almost 
 
 ![The Geometry screen with an imported and named surface.](img/screens/s01-geometry-populated-dark.png){#fig:s01-populated width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 | Region | What it holds |
 |---|---|
 | **3D Viewport** panel | In the empty state: `No geometry imported yet.` and **Import Geometry…**. In the populated state: the summary lines, **Repair** (only when needed), the **Wrap Surface** panel, the top-view preview, the face list, **Name selection as patch…**, the patch list, **Domain & Refinement**, and **Material point (checked before meshing)**. At the bottom of the panel: **New Project** and **Open Project…**. |
 | **Model Tree** panel | A text outline of the geometry: file name and triangle count, the watertight check, one line per patch, one line per refinement box. |
 | **Properties** panel | `No selection.` In this version it holds nothing else. |
 | **Log** panel | The application log, newest line last. |
+
+: Anatomy. {#tbl:20-1-anatomy}
 
 The panels can be rearranged and resized. **View > Reset Layout** restores the default arrangement (see Chapter 4).
 
@@ -47,6 +51,8 @@ The 3D Viewport panel shows one of four states.
 | **Loading** | `Importing geometry…`. A spinner appears after one second and a **Cancel** button after ten seconds. | After you pick a file. |
 | **Error** | A banner with a problem line, a fix line and the button **Retry**. **Retry** reopens the file dialog. | A failed import or repair. |
 | **Populated** | The summary and all the controls described below. | A successful import. |
+
+: The four states. {#tbl:20-2-the-four-states}
 
 ::: warning
 **Import Geometry…** appears only in the Empty state. Once a surface is imported, there is no button to import a different one into the same project. To work on another surface, create a new project with **New Project** (it switches to the new project), or open a different project.
@@ -72,6 +78,8 @@ If a project was already open, StokesFOAM switches to the new one the same way i
 | `A project named '<n>' already exists. Choose a different name, or open it with Open Project….` | A project file of that name exists in the folder. Nothing is overwritten. | Choose another name or open the existing project. |
 | `Could not create the project file (<error>). Choose a different name.` | Windows refused to create the file (for example a read-only Documents folder). | Check the folder is writable. |
 | The dialog also shows a **Clear leftovers…** button | Companion files of an earlier project with the same name remain (recovery copies, histories, studies, credibility record). | Click it only if you want to delete them. See the warning below. |
+
+: Project name rules. {#tbl:20-3-project-name-rules}
 
 ::: warning
 **Clear leftovers…** opens a **Clear leftover files?** dialog that lists the files. Confirming with **Clear leftovers** deletes them for good: recovery copies, change history, run history, convergence studies and the credibility record belonging to that name. **Cancel** is the default button. If you might want any of those files, choose another project name instead.
@@ -107,6 +115,8 @@ STEP support is not built (see Chapter 54).
 | `Could not import this file: the STL data is unreadable (<detail>).` / `Choose a valid STL file.` | The file is truncated, corrupt, or not STL inside. The detail is for example `I/O error: ...` or `malformed STL: ...`. | Re-export the file; open it in another viewer to check it. |
 | `Could not import this file: the import stopped unexpectedly.` / `Try the import again.` | The background import ended without a result. | Click **Retry**. If it repeats, check available memory. |
 | Loading state lasts a long time | A very large file. | Click **Cancel** (shown after 10 seconds). |
+
+: Import messages. {#tbl:20-4-import-messages}
 
 ## The watertight check and Repair
 
@@ -160,6 +170,8 @@ StokesFOAM does not block meshing when the watertight check reports open-edge lo
 | `Wrap cancelled — the geometry is unchanged. Click Wrap Surface to try again.` | You clicked **Cancel wrap**. | Nothing. |
 | `Wrapping replaced the surface, so its patch names were cleared. Name the patches again before meshing (Edit > Undo restores the unwrapped surface and its patches).` | The wrapped surface has new triangles, so old patch names no longer apply. | Name the patches again, or press Ctrl+Z to restore the old surface and its patches. |
 
+: Wrap messages. {#tbl:20-5-wrap-messages}
+
 ::: warning
 A wrap deletes your patch names on that surface. Wrap first, name patches afterwards.
 :::
@@ -209,6 +221,8 @@ The section **Domain & Refinement** defines the box of air around the body.
 | **Upstream (chords)** | 10 | How far the domain extends in front of the body, and on all other sides: below, above, and to both lateral sides. |
 | **Downstream (chords)** | 20 | How far the domain extends behind the body (in +X). |
 
+: The domain. {#tbl:20-6-the-domain}
+
 The chord is the X extent of the surface's bounding box. The line below the fields gives the result in the project unit, for example `Domain: 10000.00 mm upstream · 20000.00 mm downstream`. Hover the line for a reminder that STL has no unit.
 
 The domain box therefore runs, in X, from the body's minimum X minus the upstream distance to its maximum X plus the downstream distance, and in Y and Z from the body's bounds minus and plus the upstream distance. Both fields must be numbers of 0 or more; otherwise you see:
@@ -230,6 +244,8 @@ Each box has editable **Box N centre X/Y/Z** and **Box N half-size X/Y/Z** field
 | `Box N extends outside the domain; the part outside refines nothing. Move it or shrink its half-size to keep it inside.` | A yellow warning: you moved the box partly out of the domain. | Adjust centre or half-size. |
 | A half-size that is zero or negative, or a non-finite value | The box would be empty or inverted. | Enter a positive half-size. Values are not clamped. |
 
+: Refinement boxes. {#tbl:20-7-refinement-boxes}
+
 The refinement level of each box is set on the Mesh screen (**Refinement zones**, row `Geometry box N (Box)`), where its default is 2. There is no way to delete a refinement box in this version.
 
 ### The material point
@@ -243,6 +259,8 @@ Rules the Mesh screen enforces before starting any program:
 | `Cannot mesh: the material point is inside the geometry, so the wrong region would be meshed.` / `Move the material point into the fluid region on the Geometry Workspace (S-01).` | The point is in the solid body. | Move it into the air. |
 | `Cannot mesh: the material point is outside the domain.` / `Move the material point inside the domain box on the Geometry Workspace (S-01).` | The point is beyond the domain. | Move it inside. |
 
+: The material point. {#tbl:20-8-the-material-point}
+
 A good choice is a point upstream of the body, on the mid-height line, well inside the domain: for a body spanning 0 to 1000 mm in X, a point at X = -5000 mm works for the default domain.
 
 ## Messages and what to do
@@ -254,6 +272,8 @@ A good choice is a point upstream of the body, on the mid-height line, well insi
 | Mesh screen | `Cannot mesh: <field problem>` / `Correct it under Domain & Refinement on the Geometry Workspace (S-01); the field is selected there. Then click Mesh.` | Fix the highlighted field, then mesh. The banner clears itself once every Geometry value is valid again. |
 | Mesh screen | `Cannot mesh: patch '<p>' lies on or outside the domain boundary...` | The domain does not enclose the patch. Enlarge **Upstream** or **Downstream** (chords). |
 | Mesh screen | `Cannot mesh: the project has no folder...` or `...no length unit...` | Create or open a project. |
+
+: Messages and what to do. {#tbl:20-9-messages-and-what-to-do}
 
 ## Tips
 
@@ -288,3 +308,5 @@ Every edit on this screen is saved to the project file at once. Changes to the g
 | Box N centre X/Y/Z | number | from the body | any finite | Centre of the box |
 | Box N half-size X/Y/Z | number | from the body | greater than 0 | Half-width on each axis |
 | Material point X/Y/Z | number | 0, 0, 0 | inside the domain, outside the body | The fluid region to keep |
+
+: Reference: all fields on this screen. {#tbl:20-10-reference-all-fields-on-this-s}

@@ -24,6 +24,8 @@ The screen is built from the actual patches found in `constant/polyMesh/boundary
 
 ![Step 2 of the Case Setup wizard, Boundary Conditions.](img/screens/s03-case-setup-step2-dark.png){#fig:s03-step2 width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 Every step has the same layout.
 
 1. A heading line: `Step N of 4 · <step name> · Steady incompressible RANS (simpleFoam)`.
@@ -41,6 +43,8 @@ The four steps are **Patch Roles**, **Boundary Conditions**, **Numerics** and **
 | **Populated, solved** | Only the line `Case written — no manual dictionary edit required.` | See "After Solve". |
 | **Error** | `Could not set up the case.`, one or more messages, and **Retry**. | Fix the cause and click **Retry**. |
 
+: The states. {#tbl:22-1-the-states}
+
 Choosing the family reads the patch list from the mesh and starts the wizard on step 1 with one row per patch, every role unassigned. Nothing is chosen for you. The wizard prefills only two values that have a declared default: the kinematic viscosity and the turbulence length scale. It never prefills the inlet velocity or the turbulence intensity.
 
 ### The Error state
@@ -53,6 +57,8 @@ If **Solve** fails while writing files, the Error state lists the first problem.
 
 ![Step 1, Patch Roles.](img/screens/s03-case-setup-step1-dark.png){#fig:s03-step1 width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 The step shows a table with columns **Patch** and **Role**, one row per patch of the mesh.
 
 | Role | What it means | Typical patch |
@@ -61,6 +67,8 @@ The step shows a table with columns **Patch** and **Role**, one row per patch of
 | **Outlet** | Fixed pressure of 0, zero-gradient velocity. | A far-field face the flow leaves |
 | **Wall** | No-slip wall with wall functions. | The body |
 | **Freestream** | A far-field boundary that switches between inflow and outflow. | The single `domain` patch that the mesh step creates around the whole domain |
+
+: Step 1: Patch Roles. {#tbl:22-2-step-1-patch-roles}
 
 For the wing-box meshes StokesFOAM makes, there are two patches: `domain` (the whole outer box, type `patch`) and your named surface (type `wall`). Assign **Freestream** to `domain` and **Wall** to your surface.
 
@@ -72,6 +80,8 @@ Patches that the mesh itself constrains (`empty`, `symmetry`, `symmetryPlane`, `
 | `Patch '<p>' is a '<t>' patch in the mesh, so it cannot use the Wall role (wall functions need a wall patch). Choose Inlet, Outlet, or Freestream.` | You gave Wall to a patch whose mesh type is not `wall`, for example the far-field `domain` patch. | Choose another role. |
 | `Patch '<p>' is not a valid OpenFOAM name. Rename it on the Geometry Workspace using letters, digits, and underscores.` | The patch name contains other characters. | Use Ctrl+Z on the Geometry screen to remove the name and name the faces again, then re-mesh. |
 
+: Step 1: Patch Roles. {#tbl:22-3-step-1-patch-roles}
+
 The role cell is also the patch's boundary-condition field. When the roles are written, the case gets these boundary conditions.
 
 | Role | Velocity `U` | Pressure `p` | `k`, `epsilon` or `omega` | `nut` |
@@ -80,6 +90,8 @@ The role cell is also the patch's boundary-condition field. When the roles are w
 | **Outlet** | `zeroGradient` | `fixedValue 0` | `inletOutlet` | `calculated` |
 | **Wall** | `noSlip` | `zeroGradient` | wall function (`kqRWallFunction`, `epsilonWallFunction` or `omegaWallFunction`) | `nutkWallFunction` |
 | **Freestream** | `freestreamVelocity` | `freestreamPressure` (value 0) | `inletOutlet` | `calculated` |
+
+: Step 1: Patch Roles. {#tbl:22-4-step-1-patch-roles}
 
 The inflow is always along +X.
 
@@ -96,6 +108,8 @@ This step has the physical inputs, the optional force monitoring and the turbule
 | **Turbulence length scale (m)** | m | `0.07 × chord` (shown as `Default: 0.07 × chord (X m)` while unchanged) | greater than 0 | Sets the inflow dissipation. |
 | **Kinematic viscosity (m^2/s)** | m^2/s | `1.5e-5` (shown as `Default: air at 20 °C` while unchanged) | greater than 0 | The fluid's viscosity ν. |
 
+: Flow inputs. {#tbl:22-5-flow-inputs}
+
 The chord is the X extent of the geometry, converted to metres through the project's unit.
 
 The inflow turbulence values are computed from the inputs: with inlet speed $U$, intensity $I$ (a fraction) and length scale $L$,
@@ -111,6 +125,8 @@ $$k = \tfrac{3}{2}\,(U I)^2,\qquad \varepsilon = C_\mu^{3/4}\,\frac{k^{3/2}}{L},
 | `<name> must be greater than 0. Enter a positive value in <unit>, e.g. <example>.` | Zero or negative. |
 | `Turbulence intensity must be at most 100 %. Enter a value between 0 and 100, e.g. 5.` | Over 100. |
 
+: Messages for the flow inputs. {#tbl:22-6-messages-for-the-flow-inputs}
+
 Errors for fields that you left empty show only after a blocked **Next**. Errors for text you typed show at once.
 
 ### Monitor forces and moments
@@ -125,6 +141,8 @@ The checkbox **Monitor forces and moments** is off by default. When on, it write
 | **Reference area (<unit>^2)** | project unit squared | greater than 0 | Area for the force coefficients. |
 | **Drag direction (x, y, z)** | none | three numbers, not zero | Direction in which drag acts. Scaled to unit length. |
 | **Lift direction (x, y, z)** | none | three numbers, not zero, perpendicular to drag | Direction in which lift acts. |
+
+: Monitor forces and moments. {#tbl:22-7-monitor-forces-and-moments}
 
 A read-only line `Pitch axis (lift x drag): (x, y, z)` shows the axis about which the moment coefficient is taken. It shows a dash until both directions are valid.
 
@@ -142,6 +160,8 @@ Vectors can be typed as `1 0 0`, `1, 0, 0` or `(1, 0, 0)`.
 | `Lift direction must be perpendicular to the drag direction. Enter a direction at 90 degrees to it.` | Not at 90 degrees. |
 | `The project has no length unit, so the moment centre and reference lengths cannot be converted to metres. Create a project ...` | No project is open. |
 
+: Monitor forces and moments. {#tbl:22-8-monitor-forces-and-moments}
+
 For the flow along +X, use drag `1 0 0`. Choose the lift direction from your body's own geometry: `0 0 1` or `0 1 0` are the usual choices.
 
 ### Turbulence model
@@ -152,11 +172,15 @@ The list **Turbulence model** offers `kEpsilon` (the default) and `kOmegaSST`. T
 
 ![Step 3, Numerics.](img/screens/s03-case-setup-step3-dark.png){#fig:s03-step3 width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 | Field | Default | Effect |
 |---|---|---|
 | **Divergence scheme** | `Gauss upwind` | Used for the convection of momentum and the turbulence fields. Written as `bounded Gauss upwind` (steady-state form). A leading `bounded` you type is not doubled. |
 | **Gradient scheme** | `Gauss linear` | The default gradient scheme. |
 | **Laplacian scheme** | `Gauss linear corrected` | The default Laplacian scheme. |
+
+: Step 3: Numerics. {#tbl:22-9-step-3-numerics}
 
 The button **Reset to defaults** restores the three schemes and the turbulence model to their defaults.
 
@@ -165,6 +189,8 @@ The button **Reset to defaults** restores the three schemes and the turbulence m
 | `<name> is required. Enter a scheme such as '<example>'.` | Empty. |
 | `<name> contains characters OpenFOAM cannot read. Use letters, digits, spaces, and . _ - ( ) , only, e.g. '<example>'.` | Disallowed characters such as `;`, braces or quotes. |
 
+: Step 3: Numerics. {#tbl:22-10-step-3-numerics}
+
 ::: note
 `Gauss upwind` is robust but first-order accurate. For production accuracy consider a second-order convection scheme such as `Gauss linearUpwind grad(U)`. StokesFOAM accepts any text with the allowed characters and does not check that OpenFOAM knows the scheme; a mistake appears as a solver error in the run log.
 :::
@@ -172,6 +198,8 @@ The button **Reset to defaults** restores the three schemes and the turbulence m
 ## Step 4: Review
 
 ![Step 4, Review, with the Solve button.](img/screens/s03-case-setup-step4-dark.png){#fig:s03-step4 width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 The Review step lists, for checking:
 
@@ -201,6 +229,8 @@ Solve writes into the case folder (Chapter 26). The same case runs under both Op
 | `constant/transportProperties` and `constant/physicalProperties` | `nu` (v2406 and OpenFOAM 11 respectively). |
 | `constant/turbulenceProperties` and `constant/momentumTransport` | The RAS model. |
 | function objects in `controlDict` | `forces` and `forceCoeffs`, when monitoring is on. |
+
+: What Solve writes. {#tbl:22-11-what-solve-writes}
 
 ## After Solve
 
@@ -253,3 +283,5 @@ Every completed edit to a Case Setup field is recorded in the change history as 
 | 3 | Divergence scheme | Gauss upwind | allowed characters only |
 | 3 | Gradient scheme | Gauss linear | allowed characters only |
 | 3 | Laplacian scheme | Gauss linear corrected | allowed characters only |
+
+: Reference: all fields. {#tbl:22-12-reference-all-fields}

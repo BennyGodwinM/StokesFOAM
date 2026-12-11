@@ -8,6 +8,8 @@ This chapter describes the parts of the StokesFOAM window that are the same on e
 
 ![The main window on the Geometry tab, with the workflow bar at the top and the four docking panels below it.](img/screens/main-window-dark.png){#fig:main-window-tour width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 ## Anatomy of the window
 
 From top to bottom, a StokesFOAM window has these regions.
@@ -37,6 +39,8 @@ StokesFOAM remembers the window position and size, whether it was maximised, and
 | **Run** | **Stop** | Shift+F5 | Stops the running solver. |
 | **Window** | **Minimize** | none | Minimises the window. |
 | **Help** | **About StokesFOAM** | none | Opens the About dialog. |
+
+: The menu bar. {#tbl:04-1-the-menu-bar}
 
 ::: note
 **Undo and Redo through the keyboard.** Two shortcuts are wired inside the application itself: Ctrl+Z for undo and Ctrl+Shift+Z for redo. The **Edit > Undo** and **Edit > Redo** menu items are standard Windows items, and Windows may display a different key beside **Redo** (commonly Ctrl+Y). Use Ctrl+Shift+Z. The program's own messages also say "press Ctrl+Z" and "Ctrl+Shift+Z".
@@ -94,6 +98,8 @@ The Geometry screen has four panels.
 | **Properties** | Shows `No selection.` in this version. |
 | **Log** | The application's own log lines, newest at the bottom. Shows `StokesFOAM log output appears here.` until a line exists. It keeps the last 500 lines. |
 
+: The Geometry screen's docking panels. {#tbl:04-2-the-geometry-screen-s-docking-}
+
 The default arrangement places the Model Tree at the left (22 % of the width), the Properties panel at the right (25 %) and the Log below the 3D Viewport (25 % of the height).
 
 Drag a panel's tab to rearrange the panels, and drag the separators to resize them. The arrangement is saved in the application state file and restored at the next start. **View > Reset Layout** puts all four panels back in the default places.
@@ -130,6 +136,8 @@ The **Theme** setting in **Settings > General** takes one of three values.
 | **Dark** | Always the dark colours. |
 | **Light** | Always the light colours. |
 | **Follow system** (default) | Uses whatever Windows is set to, and changes while the program runs when you change Windows' own setting. |
+
+: Themes. {#tbl:04-3-themes}
 
 The change applies at once; you do not need to restart. All colours come from one set of design tokens, so every screen follows the theme, including plots and dialogs. The screenshots in this guide use the dark theme.
 

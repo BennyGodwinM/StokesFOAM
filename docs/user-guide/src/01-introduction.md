@@ -60,11 +60,15 @@ The workflow bar at the top of the window has six tabs. They are meant to be use
 | Post-Processing | S-05 | Inspect fields on cut planes, probe values, read force breakdowns, export a report. |
 | History & Trust | S-06 | Review every recorded change, suppress case-setup edits, run a mesh-convergence study, view the credibility record. |
 
+: The six screens. {#tbl:01-1-the-six-screens}
+
 The "S-nn" numbers come from the product's screen inventory and are used in some on-screen messages. They are not shown on the tabs themselves.
 
 ## One-page workflow map
 
 ![The main window with the workflow bar. The six tabs run left to right.](img/screens/main-window-dark.png){#fig:main-window width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 @fig:main-window shows the workflow bar. The numbered path below is the shortest route from nothing to a result. Chapter 3 walks through it click by click.
 

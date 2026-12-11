@@ -24,6 +24,8 @@ If no OpenFOAM installation is chosen, **Run** is refused with a banner that has
 
 ![The Run & Monitor screen with a running solver.](img/screens/s04-run-running-dark.png){#fig:s04-running width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 | Region | Content |
 |---|---|
 | Banners | A refusal or failure banner (with **Retry**, **Open Settings** or **Dismiss**); the unconfirmed-process warning with **Solver is gone**; notes about the residuals or an archived decomposition. |
@@ -34,6 +36,8 @@ If no OpenFOAM installation is chosen, **Run** is refused with a banner that has
 | **Run settings** (Empty and Error states) | **Core count**, **Stop on monitored quantity** and its fields. |
 | **Run History** | The table of all runs of this project. |
 
+: Anatomy. {#tbl:23-1-anatomy}
+
 ## The four states
 
 | State | What you see | How you get there |
@@ -43,11 +47,19 @@ If no OpenFOAM installation is chosen, **Run** is refused with a banner that has
 | **Populated** | Status line, controls, the two plots, the Run History. | While a run is going, and after it ends. |
 | **Error** | A banner describing the failure, with **Retry** or **Open Settings**; then Run settings and Run History. | A run that cannot start or ends abnormally. |
 
+: The four states. {#tbl:23-2-the-four-states}
+
 ![A run that has converged.](img/screens/s04-run-converged-dark.png){#fig:s04-converged width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 ![A run that failed.](img/screens/s04-run-failed-dark.png){#fig:s04-failed width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 ![The Empty state with Run settings and an empty history.](img/screens/s04-run-idle-dark.png){#fig:s04-idle width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 ## Procedure: start a run
 
@@ -66,6 +78,8 @@ If no OpenFOAM installation is chosen, **Run** is refused with a banner that has
 |---|---|
 | 1 | The solver alone: `simpleFoam` (v2406) or `foamRun -solver incompressibleFluid` (OpenFOAM 11). |
 | 2 to 256 | `decomposePar`, then `mpirun` with the solver in parallel, then the reconstruct step for the final time. The status line names the stage: `Decomposing the case`, `Reconstructing the final time`. |
+
+: What runs. {#tbl:23-3-what-runs}
 
 For a parallel run, StokesFOAM writes `system/decomposeParDict` for you. If the case folder already has `processor<N>` folders from an earlier run or from meshing, they are moved to a folder `.stokesfoam-decompositions` inside the case, and the screen shows `Earlier parallel results kept in .stokesfoam-decompositions/<id>; reconstruct them from there if needed. Archives are never deleted automatically and take disk space: remove old ones yourself when they are no longer needed.`
 
@@ -88,6 +102,8 @@ The case always starts from the latest time directory it finds (`startFrom lates
 | `Iteration N · Status: Stopped (resumable)` | You stopped it; the written times are kept. |
 | `Status: Failed` | The solver or a stage ended abnormally. |
 
+: Status lines. {#tbl:23-4-status-lines}
+
 ## Convergence: two rules
 
 **Residual convergence.** When the solver ends normally (exit code 0), the run is `Converged` if the last residual sample met these limits: the final residuals of `Ux`, `Uy` and `Uz` are each below 1e-4 and that of `p` is below 1e-3. Otherwise it is `Finished (not converged)`. The written case also tells OpenFOAM to stop on its own at tighter limits (`p` 1e-4, `U` 1e-5, `k` and `epsilon` or `omega` 1e-5, in `residualControl`), or at 1000 iterations, whichever comes first. If the residuals cannot be read from the solver's output, convergence on residuals cannot be detected, and the screen says so: `Residuals could not be read from this solver's output (unrecognised time format '<value>'), so convergence on residuals cannot be detected.`
@@ -101,6 +117,8 @@ The case always starts from the latest time directory it finds (`startFrom lates
 | **Window (iterations)** | 100 | whole number greater than 0 | How many of the latest samples to look at. |
 | **Apply** | | | Validates and stores the rule. |
 
+: Convergence: two rules. {#tbl:23-5-convergence-two-rules}
+
 The run counts as converged when, over the last `Window` samples,
 
 $$\frac{\max - \min}{\max(|\text{mean}|,\; 10^{-6})} \times 100 < \text{Tolerance}.$$
@@ -113,6 +131,8 @@ The floor of $10^{-6}$ on the denominator lets a quantity that oscillates around
 | `Enter a tolerance percentage greater than 0.` | Zero or negative. |
 | `Enter a valid iteration window (a whole number such as 100).` | Not a whole number. |
 | `Enter an iteration window greater than 0.` | Zero. |
+
+: Convergence: two rules. {#tbl:23-6-convergence-two-rules}
 
 When any run converges, StokesFOAM switches to the **Post-Processing** tab by itself and loads the fields.
 
@@ -167,6 +187,8 @@ The **Force coefficients** plot shows Cl, Cd and Cm as the solver writes them. B
 | `The run history could not be saved: <error>.` | The `<name>.runs.json` file is not writable. | Check the project folder. |
 | `The Run History could not be read: <problem>.` | The file is damaged. | Close other programs using the project folder, open the tab again. |
 
+: Messages and what to do. {#tbl:23-7-messages-and-what-to-do}
+
 Clicking **Retry** clears the banner and starts the case again. On refusals that offer **Open Settings** nothing starts.
 
 ## Run History
@@ -182,6 +204,8 @@ At the bottom of the screen the **Run History** table lists every run of the pro
 | (button) | **Lock** or **Unlock**. |
 | (button) | **Re-run**. |
 | (button) | **Delete**. |
+
+: Run History. {#tbl:23-8-run-history}
 
 With no runs the table reads `No runs recorded yet.`
 

@@ -9,7 +9,7 @@ This chapter walks through one complete run, click by click. At the end you will
 Plan on about 15 minutes of your time, plus the time the mesher and solver take. The settings below are deliberately coarse so the whole run stays short. The result is a learning exercise, not an engineering answer.
 
 ::: note
-StokesFOAM 0.1.0 includes no sample project or tutorial geometry. This chapter has you create a tiny STL file yourself. It is a box 1000 mm long (in the flow direction), 100 mm high and 200 mm wide. This is the same box the project's own validation runs use.
+StokesFOAM 0.1.0 includes no sample project or tutorial geometry. This chapter has you create a tiny STL file yourself. It is a box 1000 mm (39.4 in) long in the flow direction, 100 mm (3.9 in) high and 200 mm (7.9 in) wide. This is the same box the project's own validation runs use.
 :::
 
 ## Before you start
@@ -201,7 +201,7 @@ Do not override a quality check on a mesh you intend to publish or rely on. The 
 1. Click the **Case Setup** tab. Choose **Steady incompressible RANS (simpleFoam)** in the **Solver family** list if it is not already selected.
 2. **Step 1 of 4: Patch Roles.** Set `domain` to **Freestream** and `wing` to **Wall**. Click **Next**.
 3. **Step 2 of 4: Boundary Conditions.** Fill in:
-   - **Inlet velocity (m/s)**: `20`
+   - **Inlet velocity (m/s)**: `20` (44.7 mph)
    - **Turbulence intensity (%)**: `1`
    - **Turbulence length scale (m)**: leave the default, `Default: 0.07 × chord (0.07 m)`
    - **Kinematic viscosity (m^2/s)**: leave the default, `Default: air at 20 °C`
@@ -262,6 +262,8 @@ Click **History & Trust**. The table lists every change you made on **Case Setup
 | The OpenFOAM case | `%TEMP%\stokesfoam-case`, in the Windows temporary folder (see below) |
 | Run logs | In the case folder, one `<run-id>.log` per run, and `mesh-run.log` for meshing |
 | The exported report | The folder you chose in the dialog |
+
+: What you did and where it is. {#tbl:03-1-what-you-did-and-where-it-is}
 
 ::: warning
 In version 0.1.0 the OpenFOAM case folder is always `%TEMP%\stokesfoam-case`, not a folder beside your project. Windows disk-cleanup tools may delete the temporary folder, and starting a different project reuses the same folder. Copy the case folder elsewhere if you need to keep it, and finish one project before starting another. The project file, history and run records are kept in your Documents folder.
