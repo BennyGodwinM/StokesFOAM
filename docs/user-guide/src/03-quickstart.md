@@ -148,14 +148,14 @@ If you see `Could not import this file: unsupported format.` the file does not e
 
 The mesher refines and treats as a wall only a surface that has a patch name. Give the whole box one name.
 
-1. In the preview, drag a rectangle that completely encloses the box outline. The text below the preview reads `12 face(s) selected`.
+1. In the 3D view, drag a rectangle that completely encloses the box. The text below the view reads `12 face(s) selected`.
 2. Click **Name selection as patch…**.
 3. In the **Name as patch** dialog, type `wing` in **Patch name** and click **Create**.
 
 **Expected result.** The Model Tree shows `Patch wing — 12 faces`.
 
 ::: tip
-If the selection count is not 12, repeat the drag, starting outside one corner of the outline and ending outside the opposite corner. The preview is a top view, so every face whose centre falls in the rectangle is selected, including the faces on the far side.
+If the selection count is not 12, repeat the drag, starting outside one corner of the outline and ending outside the opposite corner. Every face whose centre falls in the rectangle is selected, at all depths, including the faces on the far side. Press F to fit the model in the view first.
 :::
 
 ## Step 5: Check the domain and the material point

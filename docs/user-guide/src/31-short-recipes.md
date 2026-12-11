@@ -412,25 +412,25 @@ stokesfoam run-script sweep.toml --headless --openfoam Ubuntu:v2406
 
 ## History and trust
 
-### Recipe 22: Suppress a change `AVAILABLE` for Case Setup edits
+### Recipe 22: Suppress a change `AVAILABLE`
 
 **Goal.** Remove the effect of one earlier edit.
 
-**Steps.** On History & Trust, click **Suppress this change** on the row; confirm "Suppress change #N?" (Cancel is the default). If a dialog names a dependency, read it, then **Resolve and Suppress** or **Cancel**. To undo, click **Restore this change**.
+**Steps.** On History & Trust, click **Suppress this change** on the row; confirm "Suppress change #N?" (Cancel is the default). If a dialog names dependent changes, read it, then **Suppress them all** (or, for a Case Setup edit, **Resolve and Suppress**) or **Cancel**. To undo, click **Restore this change**.
 
-**Check.** The region "Change #N suppressed — case rebuilt" lists "Fields changed as a result:" as Field and Before → After. It should account for every change.
+**Check.** The report above the table ("Change #N suppressed — case rebuilt" or "Suppressed change #N.") lists "Fields changed as a result:" as Field and Before → After. It should account for every change.
 
-**Why it works.** The case is rebuilt by replaying every recorded change except #N. The suppression is a new row; nothing is deleted. Rows for geometry, patch, domain and mesh edits read "Not suppressible yet" (all kinds are `PLANNED`; Example 5).
+**Why it works.** The case is rebuilt by replaying every recorded change except #N. The suppression is a new row; nothing is deleted. Rows that cannot be suppressed say why in the Status column. Suppressing a geometry, patch, domain or mesh-setting edit marks the mesh out of date.
 
-### Recipe 23: Roll back to change #N and undo `PLANNED`
+### Recipe 23: Roll back to change #N and undo `AVAILABLE`
 
 **Goal.** Return the whole case to the state after an earlier change.
 
-**Steps (as specified).** Click **Roll back to here** on change #N and confirm. The later changes stay listed, marked "Rolled back", and a new row reads "Rolled back to change #N". Click **Undo rollback** to return to the state before the rollback.
+**Steps.** Click **Roll back to here** on change #N and confirm with **Roll back** (Cancel is the default). The later changes stay listed, marked "Rolled back", and a new row reads "Rolled back to change #N". Click **Undo rollback** on that row to return to the state before the rollback; it is offered until you make the next edit.
 
 **Check.** A state comparison finds 0 differences from the target state (TOR-06-emazp5M, TOR-06-q2GCtyK).
 
-**Why it works.** A snapshot of the case is kept after each recorded change. Until the screen controls land, the workaround is to edit the values back, which adds rows rather than removing them. The mesh is marked out of date if the rollback changes anything it was built from, and the solver refuses to run until you click **Mesh** (TOR-06-CGM1u0g).
+**Why it works.** A snapshot of the case is kept after each recorded change, and the roll-back restores it. The mesh is marked out of date if the rollback changes anything it was built from, and the solver refuses to run until you click **Mesh** (TOR-06-CGM1u0g).
 
 ### Recipe 24: Attach the credibility record to a report `AVAILABLE`
 

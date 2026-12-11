@@ -308,7 +308,7 @@ A good choice is a point upstream of the body, on the mid-height line, well insi
 
 ## What is saved and what is recorded
 
-Every edit on this screen is saved to the project file at once. Changes to the geometry, patches, domain, refinement boxes, material point and mesh settings are recorded in the change history as project edits (Chapter 25). They are listed there, but in this version they cannot be suppressed. Undo and redo (Ctrl+Z, Ctrl+Shift+Z) cover this screen.
+Every edit on this screen is saved to the project file at once. Changes to the geometry, patches, domain, refinement boxes, material point and mesh settings are recorded in the change history as project edits (Chapter 25). They can be suppressed or rolled back there; either marks the mesh out of date. Undo and redo (Ctrl+Z, Ctrl+Y) cover this screen.
 
 ## Reference: all fields on this screen
 

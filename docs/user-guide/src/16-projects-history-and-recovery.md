@@ -178,11 +178,11 @@ Snapshots contain no absolute paths, so a project folder that moves to another d
 
 ### The blob store
 
-A geometry or mesh file can be large, and most changes do not alter it. Storing a copy with every snapshot would be wasteful. The application stores each large file **once**, in the `blobs/` folder, under a name derived from the SHA-256 hash of its content (`<hash>.bin`). A snapshot refers to the blob by its hash. A hundred snapshots of the same geometry share one blob. The mesh blob is stored in a compact binary format whose first bytes read `SFMESH01`.
+A geometry or mesh file can be large, and most changes do not alter it. Storing a copy with every snapshot would be wasteful. The application stores each large file **once**, in the `objects/` folder, under a name that is the SHA-256 hash of its content. A snapshot refers to the blob by its hash. A hundred snapshots of the same geometry share one blob. The mesh blob is stored in a compact binary format whose first bytes read `SFMESH01`.
 
 ![A project's snapshot folder: one JSON snapshot per change, shared blobs named by hash, and a journal that exists only during a rollback.[^c16sn]](img/figures/snapshot-store.svg){#fig:snapshot-store width=80%}
 
-[^c16sn]: Layout as written by the project-store crate: `snapshots/<id>.json`, `blobs/<sha256>.bin`, `journal.json`.
+[^c16sn]: The figure is schematic. The project-store crate writes `<name>.snapshots/entries/<n>.json`, `<name>.snapshots/deltas/<n>.json` and `<name>.snapshots/objects/<sha256>`; the journal is `<name>.rollback-journal.json` beside the project file (Chapter 53).
 
 The History & Trust screen shows the **number of snapshots** and the **size of the store** in megabytes (1 MB = $10^6$ bytes), so that you can see when the store is growing.
 
