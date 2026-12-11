@@ -39,3 +39,9 @@ See `docs/implementation-plan.md` §1 for build-order principles and
 ## Development
 
 See [CLAUDE.md](CLAUDE.md) for the project's development workflow conventions.
+
+## License
+
+StokesFOAM is released under the [MIT License](LICENSE). OpenFOAM is a separate program under
+the GPL; StokesFOAM drives it as an external process and does not link it (see the About window
+for its notice).

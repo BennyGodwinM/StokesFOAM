@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// The `format` of a snapshot file.
@@ -36,33 +35,23 @@ pub struct Op {
     pub new: Value,
 }
 
-/// A snapshot as stored: the case inputs right after a change, and the writes that change made.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A snapshot as read back: the case inputs right after change `n` (the store's `entries/<n>`)
+/// and the writes that change made (its `deltas/<n>`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotFile {
-    pub format: u32,
     pub state: Value,
-    #[serde(default)]
     pub ops: Vec<Op>,
+}
+
+/// The snapshot number an entry names (`ChangeEntry::snapshot`): the store's entry number.
+pub fn snapshot_number(snapshot: &str) -> Option<u64> {
+    snapshot.parse().ok()
 }
 
 /// A part of the case that two states hold differently — what the diff on screen lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Difference {
     pub path: String,
-}
-
-/// The snapshot id counter, so two snapshots made in one nanosecond still differ.
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-
-fn unique_id() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "{nanos:020}-{:04x}",
-        SEQUENCE.fetch_add(1, Ordering::Relaxed) & 0xffff
-    )
 }
 
 fn bad(message: impl Into<String>) -> io::Error {
@@ -306,11 +295,11 @@ pub struct Snapshotter {
 }
 
 impl Snapshotter {
-    pub fn new(project_dir: &Path, project_name: &str) -> Self {
-        Self {
-            store: SnapshotStore::new(project_dir, project_name),
+    pub fn open(project_dir: &Path, project_name: &str) -> io::Result<Self> {
+        Ok(Self {
+            store: SnapshotStore::open(project_dir, project_name)?,
             mesh_cache: None,
-        }
+        })
     }
 
     pub fn store(&self) -> &SnapshotStore {
@@ -328,12 +317,12 @@ impl Snapshotter {
                 let cached = self
                     .mesh_cache
                     .as_ref()
-                    .filter(|(k, hash)| *k == key && self.store.has_blob(hash))
+                    .filter(|(k, hash)| *k == key && self.store.has_object(hash))
                     .map(|(_, hash)| hash.clone());
                 let hash = match cached {
                     Some(hash) => hash,
                     None => {
-                        let hash = self.store.put_blob(&encode_mesh(mesh))?;
+                        let hash = self.store.put_object(&encode_mesh(mesh))?;
                         self.mesh_cache = Some((key, hash.clone()));
                         hash
                     }
@@ -382,7 +371,7 @@ impl Snapshotter {
                     .get("blob")
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad("a snapshot names no geometry file"))?;
-                Some(Arc::new(decode_mesh(&self.store.get_blob(hash)?)?))
+                Some(Arc::new(decode_mesh(&self.store.get_object(hash)?)?))
             }
         };
         state.geometry.imported_file_name = part(&field("imported_file_name"), "file name")?;
@@ -413,35 +402,41 @@ impl Snapshotter {
         Ok(state)
     }
 
-    fn write(&self, state: &Value, ops: Vec<Op>) -> io::Result<String> {
-        let id = unique_id();
-        let file = SnapshotFile {
-            format: FORMAT,
-            state: state.clone(),
-            ops,
-        };
-        let text = serde_json::to_string_pretty(&file).map_err(|e| bad(e.to_string()))?;
-        self.store.put_snapshot(&id, &text)?;
-        Ok(id)
+    /// Writes snapshot `n`: the case inputs after change `n` and the writes it made.
+    fn write(&self, n: u64, state: &Value, ops: &[Op]) -> io::Result<()> {
+        self.store
+            .write_entry(n, &json!({ "format": FORMAT, "state": state }))?;
+        self.store
+            .write_delta(n, &json!({ "format": FORMAT, "ops": ops }))
     }
 
-    /// Writes a snapshot of `state` as it is now (with no writes of its own) and returns its id.
-    pub fn snapshot_of(&mut self, state: &ProjectState) -> io::Result<String> {
+    /// Writes snapshot `n` of `state` as it is now (with no writes of its own).
+    pub fn snapshot_of(&mut self, n: u64, state: &ProjectState) -> io::Result<()> {
         let inputs = self.inputs(state)?;
-        self.write(&inputs, Vec::new())
+        self.write(n, &inputs, &[])
     }
 
-    pub fn load(&self, id: &str) -> io::Result<SnapshotFile> {
-        let text = self
-            .store
-            .get_snapshot(id)?
-            .ok_or_else(|| bad("a snapshot the change history names is missing"))?;
-        let file: SnapshotFile = serde_json::from_str(&text)
-            .map_err(|e| bad(format!("a snapshot could not be read ({e})")))?;
-        if file.format != FORMAT {
+    /// The snapshot the case inputs of entry `n` were stored as.
+    pub fn state_of(&self, n: u64) -> io::Result<Value> {
+        let entry = self.store.read_entry(n)?;
+        if entry.get("format").and_then(Value::as_u64) != Some(u64::from(FORMAT)) {
             return Err(bad("a snapshot was written by another version"));
         }
-        Ok(file)
+        entry
+            .get("state")
+            .cloned()
+            .ok_or_else(|| bad("a snapshot holds no case"))
+    }
+
+    pub fn load(&self, n: u64) -> io::Result<SnapshotFile> {
+        let state = self.state_of(n)?;
+        let ops = match self.store.read_delta(n) {
+            Ok(delta) => serde_json::from_value(delta.get("ops").cloned().unwrap_or(json!([])))
+                .map_err(|e| bad(format!("a snapshot's writes could not be read ({e})")))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(SnapshotFile { state, ops })
     }
 
     /// Epic czhzI0d (TOR-06-xNpQNiR): gives each entry of one edit its category, the parts of the
@@ -451,6 +446,7 @@ impl Snapshotter {
     /// holds `after` exactly. Writes no entry claims go with the first entry.
     pub fn assign_project_edits(
         &mut self,
+        first_number: u64,
         before: &ProjectState,
         after: &ProjectState,
         entries: &mut [ChangeEntry],
@@ -498,7 +494,9 @@ impl Snapshotter {
                 }
             }
             entry.touches = per_entry[i].iter().map(|op| op.path.clone()).collect();
-            entry.snapshot = Some(self.write(&running, per_entry[i].clone())?);
+            let n = first_number + i as u64;
+            self.write(n, &running, &per_entry[i])?;
+            entry.snapshot = Some(n.to_string());
         }
         Ok(())
     }
@@ -507,6 +505,7 @@ impl Snapshotter {
     /// Case Setup screen and carry no writes of their own here).
     pub fn assign_current(
         &mut self,
+        first_number: u64,
         state: &ProjectState,
         entries: &mut [ChangeEntry],
     ) -> io::Result<()> {
@@ -514,8 +513,10 @@ impl Snapshotter {
             return Ok(());
         }
         let inputs = self.inputs(state)?;
-        for entry in entries {
-            entry.snapshot = Some(self.write(&inputs, Vec::new())?);
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let n = first_number + i as u64;
+            self.write(n, &inputs, &[])?;
+            entry.snapshot = Some(n.to_string());
         }
         Ok(())
     }
@@ -535,10 +536,10 @@ impl Snapshotter {
     pub fn differences_from_snapshot(
         &mut self,
         state: &ProjectState,
-        id: &str,
+        number: u64,
     ) -> io::Result<Vec<Difference>> {
         let ours = self.inputs(state)?;
-        Ok(value_differences(&ours, &self.load(id)?.state))
+        Ok(value_differences(&ours, &self.state_of(number)?))
     }
 
     /// The case with change `id` left out, as if it had never been made (TOR-06-sbcGu8z and its
@@ -554,11 +555,12 @@ impl Snapshotter {
         let entry = log
             .entry(id)
             .ok_or_else(|| format!("there is no change #{id}"))?;
-        let snapshot_id = entry
+        let number = entry
             .snapshot
             .as_deref()
+            .and_then(snapshot_number)
             .ok_or("no snapshot of the case was kept after this change")?;
-        let file = self.load(snapshot_id).map_err(|e| e.to_string())?;
+        let file = self.load(number).map_err(|e| e.to_string())?;
         if file.ops.is_empty() {
             return Err(format!(
                 "change #{id} wrote nothing of its own: it was made in one step with a neighbouring change"
