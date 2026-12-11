@@ -16,6 +16,90 @@ use meshing::case_writer::LengthUnit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
+/// S-01's project actions: "New Project" (its response carries `new_project_id`'s scope, the
+/// control focus returns to when the dialog closes) and `open_label` (Open Project…). While
+/// nothing is imported (`empty`) they sit centred under the Import call to action as secondary
+/// actions; otherwise they are a quiet row under a hairline at the foot of the screen.
+/// Returns (the New Project button's response, whether Open Project… was clicked).
+pub fn project_actions_row(
+    ui: &mut egui::Ui,
+    empty: bool,
+    new_project_id: egui::Id,
+    open_label: &str,
+) -> (egui::Response, bool) {
+    use crate::widgets::kit::{self, ButtonKind};
+    let tk = crate::theme::tokens_for(ui.visuals());
+    let kind = if empty {
+        ButtonKind::Secondary
+    } else {
+        ButtonKind::Tertiary
+    };
+    let row = |ui: &mut egui::Ui| {
+        let new_project = ui
+            .push_id(new_project_id, |ui| {
+                kit::button(
+                    ui,
+                    kind,
+                    Some(crate::icons::Icon::Plus),
+                    "New Project",
+                    true,
+                )
+            })
+            .inner;
+        let open = kit::button(ui, kind, Some(crate::icons::Icon::Folder), open_label, true);
+        (new_project, open.clicked())
+    };
+    if empty {
+        ui.vertical_centered(|ui| {
+            ui.label(crate::theme::font::label_tag(
+                "or work with a project",
+                crate::theme::color32(tk.mid),
+            ));
+            ui.add_space(crate::theme::space::XS);
+            // Both buttons' widths (text, icon and padding), so the row can be centred.
+            let font = egui::FontId::new(
+                crate::theme::type_scale::BODY,
+                crate::theme::font::semibold_family(ui.ctx()),
+            );
+            let width: f32 = ["New Project", open_label]
+                .iter()
+                .map(|t| {
+                    ui.painter()
+                        .layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x
+                        + crate::theme::icon_size::SM
+                        + 2.0 * crate::theme::space::M
+                        + crate::theme::space::XS
+                        + 6.0
+                })
+                .sum::<f32>()
+                + crate::theme::space::S;
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = crate::theme::space::S;
+                    row(ui)
+                },
+            )
+            .inner
+        })
+        .inner
+    } else {
+        ui.add_space(crate::theme::space::L);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(crate::theme::font::label_tag(
+                "Project",
+                crate::theme::color32(tk.mid),
+            ));
+            row(ui)
+        })
+        .inner
+    }
+}
+
 /// TOR-08-9pSr1Ek: the crash-relaunch dialog's title and body, verbatim from the S-01
 /// wireframe.
 pub const RECOVER_DIALOG_TITLE: &str = "Recover Project?";
@@ -921,11 +1005,160 @@ impl GeometryWorkspace {
             .collect()
     }
 
-    pub fn render_geometry_tree(&self, ui: &mut egui::Ui) {
-        ui.label("Geometry tree");
-        for line in self.geometry_tree_lines() {
-            ui.label(line);
+    /// The Model Tree panel: the body (file, triangle count and watertight check), the named
+    /// patches as a table (a row selects that patch's faces in the view) and the refinement
+    /// boxes, each in a collapsible group. The same facts as [`Self::geometry_tree_lines`].
+    pub fn render_geometry_tree(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
+        let tk = crate::theme::tokens_for(ui.visuals());
+        ui.label(crate::theme::font::label_tag(
+            "Model",
+            crate::theme::color32(tk.accent),
+        ));
+        ui.label(crate::theme::font::semibold(ui.ctx(), "Geometry tree"));
+        let Some(mesh) = &self.imported_mesh else {
+            ui.add_space(crate::theme::space::S);
+            kit::note(ui, Self::empty_state_text());
+            kit::note(
+                ui,
+                "Import an STL in the 3D Viewport to see its parts here.",
+            );
+            return;
+        };
+        let triangles = mesh.triangles.len();
+        let file_name = self
+            .imported_file_name
+            .clone()
+            .unwrap_or_else(|| "geometry".to_string());
+        // The tree panel is narrow (a fifth of the window at the floor): short section titles,
+        // and every line wraps.
+        kit::section(
+            ui,
+            "geometry_tree_body",
+            "Surface",
+            true,
+            |_| {},
+            |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&file_name).monospace()).wrap());
+                kit::unit_label(ui, &format!("{} triangles", format_count(triangles)));
+                let status = if self.watertight_loop_count == 0 {
+                    crate::theme::Status::Ok
+                } else {
+                    crate::theme::Status::Warn
+                };
+                kit::field_message(
+                    ui,
+                    status,
+                    &open_edge_loops_text(self.watertight_loop_count),
+                    ui.available_width(),
+                );
+                ui.add_space(crate::theme::space::XS);
+            },
+        );
+        let patch_count = self.patches.patches.len();
+        let mut pick: Option<usize> = None;
+        kit::section(
+            ui,
+            "geometry_tree_patches",
+            &format!("Patches ({patch_count})"),
+            true,
+            |_| {},
+            |ui| {
+                if patch_count == 0 {
+                    kit::note(
+                        ui,
+                        "No patches named yet. Select faces in the view and name them.",
+                    );
+                    return;
+                }
+                // Face counts get a column when the panel has room for one; a narrow panel
+                // shows them on hover.
+                let wide = ui.available_width() >= 180.0;
+                let all_columns = [
+                    kit::Column {
+                        header: "Patch",
+                        numeric: false,
+                        width: 0.0,
+                    },
+                    kit::Column {
+                        header: "Faces",
+                        numeric: true,
+                        width: 64.0,
+                    },
+                ];
+                let columns = if wide {
+                    &all_columns[..]
+                } else {
+                    &all_columns[..1]
+                };
+                let patches = &self.patches.patches;
+                let selected = &self.selected_faces;
+                let click = kit::data_table(
+                    ui,
+                    "geometry_tree_patch_table",
+                    columns,
+                    patch_count,
+                    28.0 * 8.0,
+                    |row| {
+                        !selected.is_empty()
+                            && patches[row].face_indices.len() == selected.len()
+                            && patches[row]
+                                .face_indices
+                                .iter()
+                                .all(|f| selected.contains(f))
+                    },
+                    |ui, row, col| {
+                        let p = &patches[row];
+                        if col == 0 {
+                            ui.label(&p.name);
+                        } else {
+                            kit::unit_label(ui, &format_count(p.face_indices.len()));
+                        }
+                    },
+                    |row, r| {
+                        let p = &patches[row];
+                        r.clone().on_hover_text(format!(
+                            "{} · {} faces. Click to select them.",
+                            p.name,
+                            format_count(p.face_indices.len())
+                        ));
+                    },
+                );
+                pick = click.row;
+            },
+        );
+        if let Some(row) = pick {
+            self.selected_faces = self.patches.patches[row].face_indices.clone();
         }
+        let boxes = self.refinement_box_labels();
+        kit::section(
+            ui,
+            "geometry_tree_boxes",
+            &format!("Boxes ({})", boxes.len()),
+            true,
+            |_| {},
+            |ui| {
+                if boxes.is_empty() {
+                    kit::note(ui, "None. Add one under Domain & refinement.");
+                }
+                for (i, label) in boxes.iter().enumerate() {
+                    ui.label(label.as_str());
+                    if let Some(bounds) = self.refinement_box_bounds_text(i) {
+                        let tk = crate::theme::tokens_for(ui.visuals());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(bounds)
+                                    .font(egui::FontId::monospace(
+                                        crate::theme::type_scale::CAPTION,
+                                    ))
+                                    .color(crate::theme::color32(tk.mid)),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            },
+        );
     }
 
     /// TOR-01-uyJdbzz: adds one refinement box around the imported body. Issue #83: the box is
@@ -1037,8 +1270,12 @@ impl GeometryWorkspace {
             .as_ref()
             .map(|m| (self.mesh_bounds(m).extent(0) as f64 * 0.01).max(1e-6))
             .unwrap_or(0.01);
-        let error = ui.visuals().error_fg_color;
-        let warn = ui.visuals().warn_fg_color;
+        use crate::widgets::kit;
+        let tk = crate::theme::tokens_for(ui.visuals());
+        let unit = self
+            .length_units()
+            .map(|u| u.to_string())
+            .unwrap_or_default();
         for i in 0..self.refinement_boxes.len() {
             let number = i + 1;
             let bounds = self.refinement_box_bounds_text(i).unwrap_or_default();
@@ -1046,50 +1283,73 @@ impl GeometryWorkspace {
                 self.refinement_boxes[i].problem(number).is_none()
                     && self.refinement_boxes[i].leaves_domain(m, &self.domain)
             });
-            ui.label(format!("Refinement box {number}"));
-            for half_size in [false, true] {
-                let title = if half_size { "half-size" } else { "centre" };
-                ui.horizontal(|ui| {
-                    for (axis, name) in geometry::domain::AXES.iter().enumerate() {
-                        let rb = &mut self.refinement_boxes[i];
-                        let value = if half_size {
-                            &mut rb.half_extents[axis]
-                        } else {
-                            &mut rb.center[axis]
-                        };
-                        let label = ui.label(format!("Box {number} {title} {name}"));
-                        let response = ui
-                            .add(egui::DragValue::new(value).speed(speed))
-                            .labelled_by(label.id);
-                        let field = if half_size {
-                            S01Field::BoxHalfSize { index: i, axis }
-                        } else {
-                            S01Field::BoxCentre { index: i, axis }
-                        };
-                        // Issue #125: kept while a modal disables the screen, so the focus is
-                        // given once it can be used, not lost.
-                        if self.focus_request == Some(field) && self.can_take_focus(ui) {
-                            response.request_focus();
-                            self.focus_request = None;
+            ui.add_space(crate::theme::space::S);
+            ui.horizontal(|ui| {
+                ui.label(crate::theme::font::semibold(
+                    ui.ctx(),
+                    format!("Refinement box {number}"),
+                ));
+                kit::unit_label(ui, &bounds);
+            });
+            let message_width = (ui.available_width() - 360.0).max(160.0);
+            egui::Grid::new(("refinement_box_grid", i))
+                .num_columns(4)
+                .spacing([crate::theme::space::M, crate::theme::space::XS])
+                .show(ui, |ui| {
+                    for half_size in [false, true] {
+                        let title = if half_size { "half-size" } else { "centre" };
+                        for (axis, name) in geometry::domain::AXES.iter().enumerate() {
+                            let rb = &mut self.refinement_boxes[i];
+                            let value = if half_size {
+                                &mut rb.half_extents[axis]
+                            } else {
+                                &mut rb.center[axis]
+                            };
+                            let label = ui.label(
+                                egui::RichText::new(format!("Box {number} {title} {name}"))
+                                    .color(crate::theme::color32(tk.mid)),
+                            );
+                            let response = ui
+                                .add(egui::DragValue::new(value).speed(speed))
+                                .labelled_by(label.id);
+                            kit::unit_label(ui, &unit);
+                            let field = if half_size {
+                                S01Field::BoxHalfSize { index: i, axis }
+                            } else {
+                                S01Field::BoxCentre { index: i, axis }
+                            };
+                            // Issue #125: kept while a modal disables the screen, so the focus
+                            // is given once it can be used, not lost.
+                            if self.focus_request == Some(field) && self.can_take_focus(ui) {
+                                response.request_focus();
+                                self.focus_request = None;
+                            }
+                            let rb = self.refinement_boxes[i];
+                            let problem = if half_size {
+                                rb.half_size_problem(number, axis)
+                            } else {
+                                rb.centre_problem(number, axis)
+                            };
+                            match problem {
+                                Some(problem) => {
+                                    kit::field_error(ui, &problem, message_width);
+                                }
+                                None => {
+                                    ui.label("");
+                                }
+                            }
+                            ui.end_row();
                         }
                     }
                 });
-                let rb = self.refinement_boxes[i];
-                for axis in 0..3 {
-                    let problem = if half_size {
-                        rb.half_size_problem(number, axis)
-                    } else {
-                        rb.centre_problem(number, axis)
-                    };
-                    if let Some(problem) = problem {
-                        ui.colored_label(error, problem);
-                    }
-                }
-                if !half_size && leaves {
-                    ui.colored_label(warn, Self::box_leaves_domain_warning(number));
-                }
+            if leaves {
+                kit::field_message(
+                    ui,
+                    crate::theme::Status::Warn,
+                    &Self::box_leaves_domain_warning(number),
+                    ui.available_width(),
+                );
             }
-            ui.label(bounds);
         }
         // Issue #125: a request naming a box that is gone can never be met — dropped, rather
         // than left pending to take focus the next time a box has that number.
@@ -1132,17 +1392,27 @@ impl GeometryWorkspace {
         ui: &mut egui::Ui,
         elapsed: std::time::Duration,
     ) -> (bool, Option<egui::Response>) {
-        ui.label("Importing geometry…");
+        use crate::widgets::kit;
         let (show_indicator, show_cancel) = Self::progress_visibility(elapsed);
-        if show_indicator {
-            ui.spinner();
-        }
-        if show_cancel {
-            let response = ui.button("Cancel");
-            (response.clicked(), Some(response))
-        } else {
-            (false, None)
-        }
+        ui.vertical_centered(|ui| {
+            ui.add_space(crate::theme::space::XXL);
+            ui.label(
+                crate::theme::font::semibold(ui.ctx(), "Importing geometry…")
+                    .size(crate::theme::type_scale::SUBHEAD),
+            );
+            ui.add_space(crate::theme::space::S);
+            if show_indicator {
+                kit::progress_bar(ui, None, "Reading the surface and checking its edges");
+            }
+            if show_cancel {
+                ui.add_space(crate::theme::space::S);
+                let response = kit::secondary_button(ui, "Cancel");
+                (response.clicked(), Some(response))
+            } else {
+                (false, None)
+            }
+        })
+        .inner
     }
 
     /// TOR-01-5d8QhcF: renders the Empty state's visible text and its "Import Geometry…"
@@ -1150,9 +1420,69 @@ impl GeometryWorkspace {
     /// that calls this function and inspects the returned `Response`s is exercising the real
     /// rendering path, not a duplicate. Returns (label response, button response).
     pub fn render_empty_state(ui: &mut egui::Ui) -> (egui::Response, egui::Response) {
-        let label = ui.label(Self::empty_state_text());
-        let button = ui.button(Self::empty_state_button_label());
-        (label, button)
+        use crate::theme::{color32, font, radius, space, type_scale};
+        let tk = crate::theme::tokens_for(ui.visuals());
+        ui.vertical_centered(|ui| {
+            ui.add_space(space::XXL);
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(56.0), egui::Sense::hover());
+            ui.painter().rect_stroke(
+                rect,
+                egui::Rounding::same(radius::LG),
+                egui::Stroke::new(1.0_f32, color32(tk.hairline)),
+            );
+            crate::icons::paint(
+                ui.painter(),
+                crate::icons::Icon::Geometry,
+                egui::Rect::from_center_size(
+                    rect.center(),
+                    egui::Vec2::splat(crate::theme::icon_size::LG),
+                ),
+                color32(tk.accent),
+            );
+            ui.add_space(space::M);
+            ui.label(font::label_tag("Step 1 · Geometry", color32(tk.mid)));
+            let label = ui.label(
+                font::semibold(ui.ctx(), Self::empty_state_text()).size(type_scale::SECTION),
+            );
+            ui.add_space(space::XS);
+            let width = ui.available_width().min(460.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 60.0),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Import a closed STL surface of the body to mesh. StokesFOAM checks it \
+                         for holes, lets you name its patches and sizes the flow domain around it.",
+                    )
+                    .color(color32(tk.mid)),
+                )
+                .wrap(),
+            );
+                },
+            );
+            ui.add_space(space::L);
+            let button = crate::widgets::kit::button(
+                ui,
+                crate::widgets::kit::ButtonKind::Primary,
+                Some(crate::icons::Icon::Folder),
+                Self::empty_state_button_label(),
+                true,
+            );
+            ui.add_space(space::XS);
+            ui.label(
+                egui::RichText::new("STL, ASCII or binary")
+                    .font(egui::FontId::new(
+                        type_scale::CAPTION,
+                        egui::FontFamily::Monospace,
+                    ))
+                    .color(color32(tk.mid)),
+            );
+            ui.add_space(space::L);
+            (label, button)
+        })
+        .inner
     }
 
     /// TOR-01-21o2j3S / TOR-01-KWk35x0: renders the New Project dialog's body (name field,
@@ -1414,101 +1744,446 @@ impl GeometryWorkspace {
 
     /// TOR-01-puC1MPt / TOR-01-15Ha9W0: the "Wrap Surface" panel — a labelled wrap-resolution
     /// field, inline validation error (naming the problem and the fix, moving focus to the
-    /// field on a failed confirmation), and the deviation report once a wrap has run.
+    /// field on a failed confirmation), and the deviation report once a wrap has run. The
+    /// "Wrap Surface" button that opens it sits in the summary strip; this draws the running
+    /// wrap's progress, the open form and the report, in one collapsible group.
     pub fn render_wrap_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
         if self.imported_mesh.is_none() {
             return;
         }
-        if self.pending_wrap.is_some() && !self.poll_wrap() {
-            // UX Baseline "Progress feedback": visible progress at once, Cancel always offered.
-            if let Some(pending) = &self.pending_wrap {
-                ui.label(format!(
-                    "Wrapping surface… {}%",
-                    pending.control.progress_percent()
+        let running = self.pending_wrap.is_some() && !self.poll_wrap();
+        let has_report = self.wrap_problem.is_some() || self.wrap_report_text().is_some();
+        if !running && !self.wrap_dialog_open && !has_report {
+            return;
+        }
+        kit::tagged_section(
+            ui,
+            "s01_wrap_section",
+            "Surface",
+            "Wrap surface",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("geometry.wrap_resolution"));
+            },
+            |ui| {
+                if running {
+                    // UX Baseline "Progress feedback": visible progress at once, Cancel always
+                    // offered.
+                    if let Some(pending) = &self.pending_wrap {
+                        let percent = pending.control.progress_percent();
+                        ui.label(format!("Wrapping surface… {percent}%"));
+                        kit::progress_bar(ui, Some(percent as f32 / 100.0), "Wrap progress");
+                    }
+                    ui.add_space(crate::theme::space::XS);
+                    if kit::secondary_button(ui, "Cancel wrap").clicked() {
+                        self.cancel_wrap();
+                    }
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                } else if self.wrap_dialog_open {
+                    let message_width = ui.available_width().min(520.0);
+                    egui::Grid::new("s01_wrap_grid")
+                        .num_columns(3)
+                        .spacing([crate::theme::space::M, crate::theme::space::XS])
+                        .show(ui, |ui| {
+                            let label = ui.label("Wrap resolution (mm)");
+                            let field = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.wrap_resolution_mm)
+                                        .id(wrap_resolution_field_id())
+                                        .desired_width(96.0),
+                                )
+                                .labelled_by(label.id);
+                            if self.wrap_focus_resolution_field {
+                                field.request_focus();
+                                self.wrap_focus_resolution_field = false;
+                            }
+                            kit::unit_label(ui, "mm");
+                            ui.end_row();
+                        });
+                    // The problem and its fix, directly beneath the field.
+                    if let Some(err) = &self.wrap_resolution_error {
+                        kit::field_error(ui, err, message_width);
+                    }
+                    ui.add_space(crate::theme::space::XS);
+                    ui.horizontal(|ui| {
+                        if kit::primary_button(ui, "Confirm").clicked() {
+                            self.submit_wrap();
+                        }
+                        if kit::secondary_button(ui, "Cancel").clicked() {
+                            self.wrap_dialog_open = false;
+                            self.wrap_resolution_error = None;
+                        }
+                    });
+                }
+                if let Some(problem) = &self.wrap_problem {
+                    kit::field_error(ui, problem, ui.available_width());
+                }
+                if let Some(text) = self.wrap_report_text() {
+                    ui.add(egui::Label::new(text).wrap());
+                }
+                if let Some(text) = self.wrap_report_original_text() {
+                    kit::note(ui, &text);
+                }
+            },
+        );
+    }
+
+    /// The summary strip at the top of the populated screen: the file, its triangle count (the
+    /// screen's one key number), the patches and the selection, the watertight check as a chip
+    /// and the surface actions (Repair when there are holes, Wrap Surface).
+    fn render_summary_strip(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::Status;
+        use crate::widgets::kit;
+        let triangles = self
+            .imported_mesh
+            .as_ref()
+            .map(|m| m.triangles.len())
+            .unwrap_or(0);
+        let file_name = self
+            .imported_file_name
+            .clone()
+            .unwrap_or_else(|| "geometry".to_string());
+        let loops = self.watertight_loop_count;
+        let mut repair_clicked = false;
+        let mut wrap_clicked = false;
+        kit::summary_strip(ui, |ui| {
+            kit::metric(ui, "File", &file_name, false, "The imported STL surface");
+            kit::strip_rule(ui);
+            kit::metric(
+                ui,
+                "Triangles",
+                &format_count(triangles),
+                true,
+                "Triangles in the surface: the faces you select and name as patches",
+            );
+            kit::strip_rule(ui);
+            kit::metric(
+                ui,
+                "Patches",
+                &format_count(self.patches.patches.len()),
+                false,
+                "Named patches (faces left unnamed form one patch called 'geometry')",
+            );
+            kit::metric(
+                ui,
+                "Selected",
+                &format_count(self.selected_faces.len()),
+                false,
+                "Faces selected in the view or the face list",
+            );
+            kit::strip_rule(ui);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = crate::theme::space::XS;
+                ui.label(crate::theme::font::label_tag(
+                    "Watertight",
+                    crate::theme::color32(crate::theme::tokens_for(ui.visuals()).mid),
                 ));
-                ui.spinner();
-            }
-            if ui.button("Cancel wrap").clicked() {
-                self.cancel_wrap();
-            }
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
-        } else if !self.wrap_dialog_open {
-            if ui.button("Wrap Surface").clicked() {
-                self.wrap_dialog_open = true;
-                self.wrap_resolution_error = None;
-            }
-        } else {
-            let label = ui.label("Wrap resolution (mm)");
-            let field = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.wrap_resolution_mm)
-                        .id(wrap_resolution_field_id()),
-                )
-                .labelled_by(label.id);
-            if self.wrap_focus_resolution_field {
-                field.request_focus();
-                self.wrap_focus_resolution_field = false;
-            }
-            if let Some(err) = &self.wrap_resolution_error {
-                ui.colored_label(ui.visuals().error_fg_color, err);
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    self.wrap_dialog_open = false;
-                    self.wrap_resolution_error = None;
-                }
-                if ui.button("Confirm").clicked() {
-                    self.submit_wrap();
-                }
+                ui.horizontal(|ui| {
+                    let status = if loops == 0 { Status::Ok } else { Status::Warn };
+                    kit::status_chip(ui, status, &open_edge_loops_text(loops));
+                    crate::help::info(ui, crate::hid!("geometry.watertight"));
+                });
             });
+            if self.pending_repair.is_some() {
+                if !self.poll_repair() {
+                    let elapsed = self
+                        .repair_started_at
+                        .map(|t| t.elapsed())
+                        .unwrap_or_default();
+                    let (show_indicator, _) = Self::progress_visibility(elapsed);
+                    ui.horizontal(|ui| {
+                        if show_indicator {
+                            kit::spinner(ui, crate::theme::icon_size::SM);
+                        }
+                        ui.label("Repairing geometry…");
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            } else if loops > 0 {
+                repair_clicked = kit::primary_button(ui, "Repair").clicked();
+            }
+            if self.pending_wrap.is_none() && !self.wrap_dialog_open {
+                wrap_clicked = kit::secondary_button(ui, "Wrap Surface").clicked();
+            }
+        });
+        if repair_clicked {
+            self.repair_confirm_open = true;
+            self.repair_confirm_needs_initial_focus = true;
         }
-        if let Some(problem) = &self.wrap_problem {
-            ui.colored_label(ui.visuals().error_fg_color, problem);
-        }
-        if let Some(text) = self.wrap_report_text() {
-            ui.label(text);
-        }
-        if let Some(text) = self.wrap_report_original_text() {
-            ui.label(text);
+        if wrap_clicked {
+            self.wrap_dialog_open = true;
+            self.wrap_resolution_error = None;
         }
     }
 
-    /// Renders the Populated state: the mesh summary and watertight/repair status, the
-    /// face-selection list with its "Name as patch…" context menu, and the domain/refinement
-    /// form — called by `gui.rs` and by this crate's tests, so a test exercising this function
-    /// is exercising the real rendering path. Replaces this epic's predecessor's demo stub.
-    pub fn render_populated_state(&mut self, ui: &mut egui::Ui) {
-        let mut lines = self.geometry_tree_lines().into_iter();
-        if let Some(summary) = lines.next() {
-            ui.label(summary);
-        }
-        if let Some(report) = &self.repair_report {
-            ui.label(format!(
-                "Repaired: {} closed · volume change {:.2}%",
-                count_of(report.loops_fixed, "loop", "loops"),
-                report.volume_change_percent()
-            ));
-        }
-        ui.label(open_edge_loops_text(self.watertight_loop_count));
-
-        if self.pending_repair.is_some() {
-            if !self.poll_repair() {
-                let elapsed = self
-                    .repair_started_at
-                    .map(|t| t.elapsed())
-                    .unwrap_or_default();
-                let (show_indicator, _) = Self::progress_visibility(elapsed);
-                ui.label("Repairing geometry…");
-                if show_indicator {
-                    ui.spinner();
-                }
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
+    /// The face list: one row per triangle with the patch it belongs to; the selected rows are
+    /// tinted with a bar that glides to them; a click picks a face (Ctrl adds) and a right-click
+    /// offers "Name as patch…". Above it, the named patches (a row selects that patch's faces).
+    fn render_faces_and_patches(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
+        let triangle_count = self
+            .imported_mesh
+            .as_ref()
+            .map(|m| m.triangles.len())
+            .unwrap_or(0);
+        let patch_columns = [
+            kit::Column {
+                header: "Patch",
+                numeric: false,
+                width: 0.0,
+            },
+            kit::Column {
+                header: "Faces",
+                numeric: true,
+                width: 96.0,
+            },
+        ];
+        if self.patches.patches.is_empty() {
+            kit::note(
+                ui,
+                "No patches yet. Select faces in the view or the list below, then name them.",
+            );
+        } else {
+            let patches = &self.patches.patches;
+            let selected = &self.selected_faces;
+            let click = kit::data_table(
+                ui,
+                "s01_patch_table",
+                &patch_columns,
+                patches.len(),
+                28.0 * 4.0,
+                |row| {
+                    !selected.is_empty()
+                        && patches[row].face_indices.len() == selected.len()
+                        && patches[row]
+                            .face_indices
+                            .iter()
+                            .all(|f| selected.contains(f))
+                },
+                |ui, row, col| {
+                    let p = &patches[row];
+                    if col == 0 {
+                        ui.label(&p.name);
+                    } else {
+                        kit::unit_label(ui, &format_count(p.face_indices.len()));
+                    }
+                },
+                |_, _| {},
+            );
+            if let Some(row) = click.row {
+                self.selected_faces = self.patches.patches[row].face_indices.clone();
             }
-        } else if self.watertight_loop_count > 0 && ui.button("Repair").clicked() {
-            self.repair_confirm_open = true;
-            self.repair_confirm_needs_initial_focus = true;
+        }
+        ui.add_space(crate::theme::space::S);
+        let face_columns = [
+            kit::Column {
+                header: "Face",
+                numeric: false,
+                width: 160.0,
+            },
+            kit::Column {
+                header: "Patch",
+                numeric: false,
+                width: 0.0,
+            },
+        ];
+        let mut open_naming = false;
+        let mut pick: Option<(u32, bool)> = None;
+        let mut context_pick: Option<u32> = None;
+        {
+            let patches = &self.patches.patches;
+            let selected = &self.selected_faces;
+            let tk = crate::theme::tokens_for(ui.visuals());
+            let click = kit::data_table(
+                ui,
+                "geometry_face_list",
+                &face_columns,
+                triangle_count,
+                28.0 * 6.0,
+                |row| selected.contains(&(row as u32)),
+                |ui, row, col| {
+                    if col == 0 {
+                        ui.label(egui::RichText::new(format!("face {row}")).font(
+                            egui::FontId::new(
+                                crate::theme::type_scale::MONO,
+                                egui::FontFamily::Monospace,
+                            ),
+                        ));
+                    } else {
+                        let patch = patches
+                            .iter()
+                            .find(|p| p.face_indices.contains(&(row as u32)))
+                            .map(|p| p.name.as_str());
+                        match patch {
+                            Some(name) => {
+                                ui.label(name);
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("unnamed")
+                                        .color(crate::theme::color32(tk.mid)),
+                                );
+                            }
+                        }
+                    }
+                },
+                |row, response| {
+                    let face = row as u32;
+                    response.context_menu(|ui| {
+                        context_pick = Some(face);
+                        if ui.button("Name as patch…").clicked() {
+                            open_naming = true;
+                            ui.close_menu();
+                        }
+                    });
+                },
+            );
+            if let Some(row) = click.row {
+                pick = Some((row as u32, click.modifiers.command));
+            }
+        }
+        if let Some((face, add)) = pick {
+            self.select_face(face, add);
+        }
+        // A right-click on a face outside the selection selects just that face first.
+        if let Some(face) = context_pick {
+            if !self.selected_faces.contains(&face) {
+                self.select_face(face, false);
+            }
+        }
+        if open_naming {
+            self.patch_naming_dialog_open = true;
+        }
+    }
+
+    /// The domain and refinement form: the upstream and downstream distances (in chords, with
+    /// any problem beside the field), the resulting domain size, and the refinement boxes.
+    fn render_domain_and_refinement(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
+        let message_width = (ui.available_width() - 380.0).max(180.0);
+        // Issue #83 review: a chord value that is not greater than 0 shows its problem and fix
+        // next to the field (and write_case refuses to mesh with it).
+        egui::Grid::new("s01_domain_grid")
+            .num_columns(4)
+            .spacing([crate::theme::space::M, crate::theme::space::XS])
+            .show(ui, |ui| {
+                for upstream in [true, false] {
+                    let (text, topic) = if upstream {
+                        ("Upstream (chords)", crate::hid!("geometry.domain_upstream"))
+                    } else {
+                        (
+                            "Downstream (chords)",
+                            crate::hid!("geometry.domain_downstream"),
+                        )
+                    };
+                    let label = crate::help::label_with_info(ui, text, topic);
+                    let value = if upstream {
+                        &mut self.domain.upstream_chords
+                    } else {
+                        &mut self.domain.downstream_chords
+                    };
+                    let response = ui
+                        .add(egui::DragValue::new(value).speed(0.1))
+                        .labelled_by(label.id);
+                    kit::unit_label(ui, "chords");
+                    let field = if upstream {
+                        S01Field::Upstream
+                    } else {
+                        S01Field::Downstream
+                    };
+                    if self.focus_request == Some(field) && self.can_take_focus(ui) {
+                        response.request_focus();
+                        self.focus_request = None;
+                    }
+                    let problem = if upstream {
+                        self.domain.upstream_problem()
+                    } else {
+                        self.domain.downstream_problem()
+                    };
+                    match problem {
+                        Some(problem) => {
+                            kit::field_error(ui, &problem, message_width);
+                        }
+                        None => {
+                            ui.label("");
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        match (self.domain_dimensions(), self.length_units()) {
+            (Some((upstream, downstream)), Some(units)) => {
+                kit::unit_label(
+                    ui,
+                    &format!(
+                        "Domain: {upstream:.2} {units} upstream · {downstream:.2} {units} downstream"
+                    ),
+                )
+                .on_hover_text(
+                    "STL files carry no unit of their own — these numbers are the file's raw \
+                     coordinates, assumed to already be in the project's unit. If the file was \
+                     authored in a different unit, these lengths are wrong by that scale \
+                     factor.",
+                );
+            }
+            (Some(_), None) => {
+                kit::field_message(
+                    ui,
+                    crate::theme::Status::Info,
+                    "Create a project to set the length unit for the domain.",
+                    ui.available_width(),
+                );
+            }
+            _ => {}
+        }
+        ui.add_space(crate::theme::space::M);
+        let add_box = ui
+            .horizontal(|ui| {
+                let clicked = kit::button(
+                    ui,
+                    kit::ButtonKind::Secondary,
+                    Some(crate::icons::Icon::Plus),
+                    "Add Refinement Box",
+                    true,
+                )
+                .clicked();
+                crate::help::field_help(ui, crate::hid!("geometry.refinement_box"));
+                clicked
+            })
+            .inner;
+        if add_box {
+            self.add_refinement_box();
+        }
+        if let Some(problem) = &self.add_box_problem {
+            kit::field_error(ui, problem, ui.available_width());
+        }
+        kit::note(ui, &Self::refinement_box_sizing_note(&self.domain));
+        self.render_refinement_boxes(ui);
+    }
+
+    /// Renders the Populated state: the summary strip (file, triangles, patches, selection,
+    /// watertight check, Repair and Wrap Surface), the 3D view with the selection row under it,
+    /// and the collapsible groups — faces and patches, domain and refinement, material point —
+    /// called by `gui.rs` and by this crate's tests, so a test exercising this function is
+    /// exercising the real rendering path.
+    pub fn render_populated_state(&mut self, ui: &mut egui::Ui) {
+        use crate::widgets::kit;
+        self.render_summary_strip(ui);
+        if let Some(report) = &self.repair_report {
+            ui.add_space(crate::theme::space::XS);
+            kit::field_message(
+                ui,
+                crate::theme::Status::Ok,
+                &format!(
+                    "Repaired: {} closed · volume change {:.2}%",
+                    count_of(report.loops_fixed, "loop", "loops"),
+                    report.volume_change_percent()
+                ),
+                ui.available_width(),
+            );
         }
 
         if self.repair_confirm_open {
@@ -1519,13 +2194,18 @@ impl GeometryWorkspace {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        "Repair closes every open-edge loop by filling it with new triangles. \
-                         This changes the mesh in place and can't be undone — re-import the \
-                         file to get the original geometry back.",
+                    ui.set_max_width(420.0);
+                    ui.add(
+                        egui::Label::new(
+                            "Repair closes every open-edge loop by filling it with new \
+                             triangles. This changes the mesh in place and can't be undone — \
+                             re-import the file to get the original geometry back.",
+                        )
+                        .wrap(),
                     );
+                    ui.add_space(crate::theme::space::S);
                     ui.horizontal(|ui| {
-                        let cancel = ui.button("Cancel");
+                        let cancel = kit::secondary_button(ui, "Cancel");
                         if self.repair_confirm_needs_initial_focus {
                             cancel.request_focus();
                             self.repair_confirm_needs_initial_focus = false;
@@ -1533,7 +2213,7 @@ impl GeometryWorkspace {
                         if cancel.clicked() {
                             self.repair_confirm_open = false;
                         }
-                        if ui.button("Repair").clicked() {
+                        if kit::destructive_button(ui, "Repair").clicked() {
                             self.repair_confirm_open = false;
                             self.begin_repair();
                         }
@@ -1541,65 +2221,50 @@ impl GeometryWorkspace {
                 });
         }
 
-        ui.separator();
         self.render_wrap_panel(ui);
 
-        ui.separator();
-        ui.label(
-            "Drag to box-select faces, click to pick one (Ctrl adds); right-click to name them. \
-             Right-drag orbits, Shift-drag pans, the wheel zooms.",
-        );
+        ui.add_space(crate::theme::space::S);
         self.render_preview(ui);
-        ui.label(format!(
-            "{} face(s) selected",
-            format_count(self.selected_faces.len())
-        ));
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "{} face(s) selected",
+                format_count(self.selected_faces.len())
+            ));
+            if crate::widgets::skippable::add_enabled_skippable(
+                ui,
+                !self.selected_faces.is_empty(),
+                egui::Button::new("Name selection as patch…"),
+            )
+            .clicked()
+            {
+                self.patch_naming_dialog_open = true;
+            }
+        });
+        // The view's controls, under it (never over the canvas).
+        let tk = crate::theme::tokens_for(ui.visuals());
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Drag to box-select faces, click to pick one (Ctrl adds); right-click to \
+                     name them. Right-drag orbits, Shift-drag pans, the wheel zooms.",
+                )
+                .size(crate::theme::type_scale::CAPTION)
+                .color(crate::theme::color32(tk.mid)),
+            )
+            .wrap(),
+        );
 
-        ui.separator();
-        ui.label("Patches");
-        let triangle_count = self
-            .imported_mesh
-            .as_ref()
-            .map(|m| m.triangles.len())
-            .unwrap_or(0);
-        let row_height = ui.spacing().interact_size.y;
-        // Whole rows only (five of them), so the list's bottom edge never cuts a row in half.
-        let row_pitch = row_height + ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical()
-            .max_height(row_pitch * 5.0)
-            .id_source("geometry_face_list")
-            .show_rows(ui, row_height, triangle_count, |ui, rows| {
-                for face in rows.map(|r| r as u32) {
-                    let selected = self.selected_faces.contains(&face);
-                    let response = crate::widgets::selectable::selectable_label(
-                        ui,
-                        selected,
-                        format!("face {face}"),
-                    );
-                    if response.clicked() {
-                        let add = ui.input(|i| i.modifiers.command);
-                        self.select_face(face, add);
-                    }
-                    response.context_menu(|ui| {
-                        if !self.selected_faces.contains(&face) {
-                            self.select_face(face, false);
-                        }
-                        if ui.button("Name as patch…").clicked() {
-                            self.patch_naming_dialog_open = true;
-                            ui.close_menu();
-                        }
-                    });
-                }
-            });
-        if crate::widgets::skippable::add_enabled_skippable(
+        kit::tagged_section(
             ui,
-            !self.selected_faces.is_empty(),
-            egui::Button::new("Name selection as patch…"),
-        )
-        .clicked()
-        {
-            self.patch_naming_dialog_open = true;
-        }
+            "s01_faces_section",
+            "Surfaces",
+            "Faces & patches",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("geometry.patches"));
+            },
+            |ui| self.render_faces_and_patches(ui),
+        );
 
         if self.patch_naming_dialog_open {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1609,117 +2274,74 @@ impl GeometryWorkspace {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!("{} face(s) selected", self.selected_faces.len()));
-                    ui.label("Patch name");
-                    ui.text_edit_singleline(&mut self.new_patch_name);
+                    kit::unit_label(
+                        ui,
+                        &format!("{} face(s) selected", self.selected_faces.len()),
+                    );
+                    let label = crate::help::label_with_info(
+                        ui,
+                        "Patch name",
+                        crate::hid!("geometry.patches"),
+                    );
+                    ui.text_edit_singleline(&mut self.new_patch_name)
+                        .labelled_by(label.id);
+                    ui.add_space(crate::theme::space::S);
                     ui.horizontal(|ui| {
-                        if ui.button("Create").clicked() && !self.new_patch_name.trim().is_empty() {
+                        if kit::primary_button(ui, "Create").clicked()
+                            && !self.new_patch_name.trim().is_empty()
+                        {
                             let name = self.new_patch_name.clone();
                             self.name_selected_as_patch(&name);
                             self.new_patch_name.clear();
                             self.patch_naming_dialog_open = false;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if kit::secondary_button(ui, "Cancel").clicked() {
                             self.patch_naming_dialog_open = false;
                         }
                     });
                 });
         }
 
-        for patch in &self.patches.patches {
-            ui.label(format!(
-                "{} — {} face(s)",
-                patch.name,
-                patch.face_indices.len()
-            ));
-        }
-
-        ui.separator();
-        crate::help::label_with_info(ui, "Domain & Refinement", crate::hid!("screen.geometry"));
-        // Issue #83 review: a chord value that is not greater than 0 shows its problem and fix
-        // next to the field (and write_case refuses to mesh with it).
-        let error = ui.visuals().error_fg_color;
-        ui.horizontal(|ui| {
-            let label = crate::help::label_with_info(
-                ui,
-                "Upstream (chords)",
-                crate::hid!("geometry.domain_upstream"),
-            );
-            let response = ui
-                .add(egui::DragValue::new(&mut self.domain.upstream_chords))
-                .labelled_by(label.id);
-            if self.focus_request == Some(S01Field::Upstream) && self.can_take_focus(ui) {
-                response.request_focus();
-                self.focus_request = None;
-            }
-        });
-        if let Some(problem) = self.domain.upstream_problem() {
-            ui.colored_label(error, problem);
-        }
-        ui.horizontal(|ui| {
-            let label = crate::help::label_with_info(
-                ui,
-                "Downstream (chords)",
-                crate::hid!("geometry.domain_downstream"),
-            );
-            let response = ui
-                .add(egui::DragValue::new(&mut self.domain.downstream_chords))
-                .labelled_by(label.id);
-            if self.focus_request == Some(S01Field::Downstream) && self.can_take_focus(ui) {
-                response.request_focus();
-                self.focus_request = None;
-            }
-        });
-        if let Some(problem) = self.domain.downstream_problem() {
-            ui.colored_label(error, problem);
-        }
-        match (self.domain_dimensions(), self.length_units()) {
-            (Some((upstream, downstream)), Some(units)) => {
-                ui.label(format!(
-                    "Domain: {upstream:.2} {units} upstream · {downstream:.2} {units} downstream"
-                ))
-                .on_hover_text(
-                    "STL files carry no unit of their own — these numbers are the file's raw \
-                     coordinates, assumed to already be in the project's unit. If the file was \
-                     authored in a different unit, these lengths are wrong by that scale \
-                     factor.",
-                );
-            }
-            (Some(_), None) => {
-                ui.label("Create a project to set the length unit for the domain.");
-            }
-            _ => {}
-        }
-        let add_box = ui
-            .horizontal(|ui| {
-                let clicked = ui.button("Add Refinement Box").clicked();
-                crate::help::field_help(ui, crate::hid!("geometry.refinement_box"));
-                clicked
-            })
-            .inner;
-        if add_box {
-            self.add_refinement_box();
-        }
-        if let Some(problem) = &self.add_box_problem {
-            ui.colored_label(error, problem);
-        }
-        ui.label(Self::refinement_box_sizing_note(&self.domain));
-        self.render_refinement_boxes(ui);
-
-        ui.separator();
-        crate::help::label_with_info(
+        kit::tagged_section(
             ui,
-            "Material point (checked before meshing)",
-            crate::hid!("geometry.material_point"),
+            "s01_domain_section",
+            "Domain",
+            "Domain & refinement",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("screen.geometry"));
+            },
+            |ui| self.render_domain_and_refinement(ui),
         );
-        ui.horizontal(|ui| {
-            ui.label("X");
-            ui.add(egui::DragValue::new(&mut self.material_point[0]).speed(0.1));
-            ui.label("Y");
-            ui.add(egui::DragValue::new(&mut self.material_point[1]).speed(0.1));
-            ui.label("Z");
-            ui.add(egui::DragValue::new(&mut self.material_point[2]).speed(0.1));
-        });
+
+        kit::tagged_section(
+            ui,
+            "s01_material_section",
+            "Seed point",
+            "Material point (checked before meshing)",
+            true,
+            |ui| {
+                crate::help::info(ui, crate::hid!("geometry.material_point"));
+            },
+            |ui| {
+                let unit = self
+                    .length_units()
+                    .map(|u| u.to_string())
+                    .unwrap_or_default();
+                egui::Grid::new("s01_material_grid")
+                    .num_columns(3)
+                    .spacing([crate::theme::space::M, crate::theme::space::XS])
+                    .show(ui, |ui| {
+                        for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
+                            let label = ui.label(*name);
+                            ui.add(egui::DragValue::new(&mut self.material_point[axis]).speed(0.1))
+                                .labelled_by(label.id);
+                            kit::unit_label(ui, &unit);
+                            ui.end_row();
+                        }
+                    });
+            },
+        );
     }
 
     /// TOR-01-HVR247g / issue #121: the shaded 3D view of the geometry. Dragging in it
@@ -1774,7 +2396,7 @@ impl GeometryWorkspace {
         }
         let width = ui.available_width();
         // Fill the tab's remaining height (no scrolling the view out of sight), at least 300 pt.
-        let height = (width * 0.62).min(ui.available_height() - 24.0).max(300.0);
+        let height = (width * 0.62).min(ui.available_height() - 72.0).max(300.0);
         let size = egui::vec2(width, height);
         let mut name_clicked = false;
         let has_selection = !self.selected_faces.is_empty();

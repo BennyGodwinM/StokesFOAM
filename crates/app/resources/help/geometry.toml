@@ -71,3 +71,23 @@ effect = "Selects which side of the surface is meshed: the fluid around the body
 risk = "A point inside the body meshes the body's interior; a point on a surface or outside the domain is refused before meshing."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.locationInMesh"
 guide = "20-s01-geometry#the-material-point"
+
+[[topic]]
+id = "geometry.watertight"
+title = "Watertight check (open-edge loops)"
+summary = "Counts the closed loops of edges that belong to only one triangle. Each loop is a hole in the surface; a closed surface has 0."
+unit = "loops (a count)"
+typical = "0 for a clean CAD export; a few for a surface exported with gaps between parts."
+effect = "Repair fills each loop with new triangles in place; Wrap Surface replaces the surface with a closed one that follows it."
+risk = "Meshing is not blocked by open loops, but snappyHexMesh can then leak into the body or fail. Repair or wrap first."
+guide = "20-s01-geometry#the-watertight-check-and-repair"
+
+[[topic]]
+id = "geometry.wrap_resolution"
+title = "Wrap resolution"
+summary = "The size of the cells used to build the wrapped surface: the smallest gap or detail the wrap can still follow."
+unit = "mm"
+typical = "About half the smallest feature to keep: 1–5 mm for a model a metre long."
+effect = "A finer resolution follows the original surface more closely and takes longer; the report shows the largest deviation."
+risk = "Too coarse: thin parts and gaps are closed over and edges are rounded. Too fine: the wrap is slow and follows the gaps you meant to close."
+guide = "20-s01-geometry#wrap-surface"
