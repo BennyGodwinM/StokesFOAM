@@ -582,6 +582,13 @@ struct StokesFoamApp {
     switch_confirm_focus: crate::widgets::modal::ModalFocus,
     /// The refusal banner and action that opened the switch confirmation, restored on Cancel.
     switch_confirm_banner: Option<(ErrorBanner, BannerAction)>,
+    /// BAS-02 / RUN-07: the "Stop the solve and close?" confirmation, opened when the window is
+    /// asked to close while a solve runs (Cancel is the default, Escape cancels).
+    close_confirm_open: bool,
+    close_confirm_needs_focus: bool,
+    close_confirm_focus: crate::widgets::modal::ModalFocus,
+    /// The user chose "Stop and close": the window closes once the solver has stopped.
+    close_after_stop: bool,
     /// Set when the switch confirmation is cancelled: the restored banner's action takes focus.
     refocus_project_banner: bool,
     /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
@@ -905,6 +912,10 @@ impl StokesFoamApp {
             switch_confirm: None,
             switch_confirm_needs_focus: false,
             switch_confirm_focus: crate::widgets::modal::ModalFocus::default(),
+            close_confirm_open: false,
+            close_confirm_needs_focus: false,
+            close_confirm_focus: crate::widgets::modal::ModalFocus::default(),
+            close_after_stop: false,
             switch_confirm_banner: None,
             refocus_project_banner: false,
             undo_refusal: None,
@@ -2235,6 +2246,7 @@ impl StokesFoamApp {
             || self.mesh.modal_open()
             || self.geometry.recover_dialog_open
             || self.switch_confirm.is_some()
+            || self.close_confirm_open
             || self.unrecorded_confirm_open
             || self.run_monitoring.modal_open()
             || self.history_trust.modal_open()
@@ -2505,6 +2517,15 @@ impl StokesFoamApp {
         }
 
         self.render_switch_confirm(ctx);
+        // BAS-02 / RUN-07: closing the window while a solve runs asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && self.close_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        self.render_close_confirm(ctx);
+        if self.close_after_stop && !self.run_monitoring.is_running() {
+            self.close_after_stop = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         // TOR-08-DCa18VD: a single generic hook catches every mutating action on every screen
         // without per-action special-casing — see `with_undo_snapshot`.
@@ -2945,6 +2966,9 @@ impl eframe::App for StokesFoamApp {
         if self.switch_confirm.is_some() {
             self.switch_confirm_focus.filter_input(raw_input);
         }
+        if self.close_confirm_open {
+            self.close_confirm_focus.filter_input(raw_input);
+        }
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
@@ -3028,6 +3052,9 @@ impl UnrecordedHistory {
 /// Issue #149 review: the strip shown while the project save is held.
 const HISTORY_HOLD_TITLE: &str = "Project saves are held (change history unwritable)";
 const SAVE_ANYWAY_LABEL: &str = "Save project anyway";
+/// BAS-02 / RUN-07: the confirmation shown when the window is closed during a solve.
+const CLOSE_CONFIRM_TITLE: &str = "Stop the solve and close?";
+const CLOSE_CONFIRM_STOP: &str = "Stop and close";
 /// Issue #149 review: the strip for edits no history and no marker records.
 const UNRECORDED_TITLE: &str = "Change history is behind the saved project";
 const UNRECORDED_HIDE_LABEL: &str = "Hide for now";
@@ -3869,6 +3896,68 @@ impl StokesFoamApp {
             if let Some(id) = self.unrecorded_confirm_return.take() {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
+        }
+    }
+
+    /// BAS-02 / RUN-07: the window was asked to close. Returns `true` when the close must be
+    /// held: a solve is running, so the "Stop the solve and close?" confirmation opens (or is
+    /// already open, or the chosen stop is still finishing). With no solve running the close
+    /// goes ahead — every edit is already saved (TOR-08-YN7t1Kz).
+    fn close_requested(&mut self) -> bool {
+        if self.close_after_stop {
+            return self.run_monitoring.is_running();
+        }
+        if !self.run_monitoring.is_running() {
+            return false;
+        }
+        if !self.close_confirm_open {
+            self.close_confirm_open = true;
+            self.close_confirm_needs_focus = true;
+        }
+        true
+    }
+
+    /// BAS-02 / RUN-07: "Stop the solve and close?" — Cancel (the default, and Escape) keeps
+    /// the window and the solve; "Stop and close" stops the solver with a final write, so the
+    /// case resumes from where it was, and closes the window once it has stopped.
+    fn render_close_confirm(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm_open {
+            return;
+        }
+        let mut order = Vec::new();
+        let mut confirmed = false;
+        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        crate::widgets::modal::backdrop(ctx, "close_confirm_backdrop");
+        crate::widgets::modal::dialog_window(CLOSE_CONFIRM_TITLE).show(ctx, |ui| {
+            ui.label(
+                "A solve is still running. Closing StokesFOAM stops it: the solver first writes \
+                 the time it has reached, so the case resumes from there. Cancel keeps the \
+                 window open and the solve running.",
+            );
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if self.close_confirm_needs_focus {
+                    cancel.request_focus();
+                    self.close_confirm_needs_focus = false;
+                }
+                if cancel.clicked() {
+                    cancelled = true;
+                }
+                let stop = ui.button(CLOSE_CONFIRM_STOP);
+                order = vec![cancel.id, stop.id];
+                if stop.clicked() {
+                    confirmed = true;
+                }
+            });
+        });
+        self.close_confirm_focus.cycle(ctx, &order);
+        if confirmed {
+            self.close_confirm_open = false;
+            self.close_after_stop = true;
+            self.run_monitoring.stop();
+            self.active_tab = 3;
+        } else if cancelled {
+            self.close_confirm_open = false;
         }
     }
 

@@ -13734,3 +13734,61 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// BAS-02 / RUN-07: closing the window while a solve runs holds the close and asks first.
+/// Cancel (focused by default, and Escape) keeps the window and the solve; "Stop and close"
+/// stops the solver with a final write and lets the window close once it has stopped.
+#[test]
+fn test_close_during_a_solve_asks_first_and_stop_and_close_stops_the_solver() {
+    let (dir, _, case_dir, mut app, ctx) = s04_app("close-during-solve");
+    let backend = StubBackend::new()
+        .with_keeps_running()
+        .with_write_now_final_time("7");
+    let alive = backend.running_flag();
+    queue_stub_backends(&mut app, vec![backend]);
+    let output = frames_until_visible(&ctx, &mut app, &[RUN_BUTTON]);
+    press_and_release(&ctx, &mut app, &output, RUN_BUTTON);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.run_monitoring.is_running());
+
+    // The window is asked to close: the close is held and the confirmation opens.
+    assert!(app.close_requested(), "close held during a solve");
+    frames_until_visible(&ctx, &mut app, &[CLOSE_CONFIRM_STOP]);
+    assert!(app.any_modal_open());
+    // Escape cancels: the window stays and the solve keeps running.
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.close_confirm_open);
+    assert!(
+        alive.load(Ordering::SeqCst),
+        "Cancel kept the solve running"
+    );
+
+    // Asked again, "Stop and close" stops the solver with a final write.
+    assert!(app.close_requested());
+    let output = frames_until_visible(&ctx, &mut app, &[CLOSE_CONFIRM_STOP]);
+    press_and_release(&ctx, &mut app, &output, CLOSE_CONFIRM_STOP);
+    assert!(app.close_after_stop);
+    frames_until(&ctx, &mut app, "the solver stopping", |app| {
+        !app.run_monitoring.is_running()
+    });
+    assert!(!alive.load(Ordering::SeqCst), "the solver ended");
+    assert!(
+        case_dir.join("7/U").is_file(),
+        "the reached time was written"
+    );
+    // Once it has stopped, a close goes ahead.
+    assert!(!app.close_requested());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BAS-02: with no solve running, closing the window is never held.
+#[test]
+fn test_close_with_no_solve_running_goes_ahead() {
+    let mut app = test_app();
+    assert!(!app.close_requested());
+    assert!(!app.close_confirm_open);
+}
