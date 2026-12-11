@@ -107,6 +107,22 @@ impl ChangeLog {
         self.rolled_back = marks;
     }
 
+    /// Sets the snapshot of the case right after change `id` — for an action on the log
+    /// (suppression, restoration), which has its snapshot once the case it produced is known.
+    /// `false` when there is no change `id`.
+    pub fn set_snapshot(&mut self, id: u64, snapshot: String) -> bool {
+        match id
+            .checked_sub(1)
+            .and_then(|i| self.entries.get_mut(i as usize))
+        {
+            Some(entry) => {
+                entry.snapshot = Some(snapshot);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The ordinal of the roll-back that currently marks change `id` "Rolled back".
     pub fn rolled_back_by(&self, id: u64) -> Option<u64> {
         id.checked_sub(1)

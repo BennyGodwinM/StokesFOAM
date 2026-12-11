@@ -13788,5 +13788,168 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Epic czhzI0d — the whole path through the window. Every edit is recorded with the snapshot of
+/// the case after it (numbered like the entry); a roll-back the History & Trust screen asks for is
+/// carried out on its own thread, applied to every screen, saved, recorded as its own entry, and
+/// not counted as an edit; and a roll-back is refused while the mesher runs.
+#[test]
+fn test_tor_06_emazp5m_a_rollback_asked_for_on_the_screen_is_applied_saved_and_recorded() {
+    use crate::history_requests::HistoryRequest;
+    let dir = unique_dir("czhzI0d-rollback");
+    let name = "Rollback Study";
+    let mut app = test_app();
+    project_in(&mut app, &dir, name, crate::project::Units::Meters);
+    app.resync_snapshot();
+    let stl = dir.join("cube.stl");
+    std::fs::write(&stl, closed_cube_stl()).unwrap();
+    let ctx = egui::Context::default();
+    let settle = |ctx: &egui::Context, app: &mut StokesFoamApp| {
+        app.clock_offset += Duration::from_secs(1);
+        frame(ctx, app, vec![]);
+    };
+    frame(&ctx, &mut app, vec![]);
+    app.with_undo_snapshot(|app| app.geometry.import_from_path(&stl));
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| {
+        app.geometry.patches.name_patch(&[0, 1], "wing");
+    });
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 4.0);
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| {
+        app.geometry
+            .refinement_boxes
+            .push(geometry::domain::RefinementBox {
+                center: [0.5, 0.5, 0.5],
+                half_extents: [1.0; 3],
+            })
+    });
+    settle(&ctx, &mut app);
+    app.with_undo_snapshot(|app| app.geometry.material_point = [-2.0, 0.5, 0.5]);
+    settle(&ctx, &mut app);
+
+    // Every entry names the snapshot of the case after it: its own number.
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 5);
+    for (n, entry) in log.entries().iter().enumerate() {
+        assert_eq!(
+            entry.snapshot,
+            Some((n + 1).to_string()),
+            "change #{}",
+            n + 1
+        );
+    }
+    assert_eq!(
+        app.snapshotter
+            .as_ref()
+            .unwrap()
+            .store()
+            .entry_count()
+            .unwrap(),
+        5
+    );
+    let after_three = {
+        let mut state = app.current_project_state();
+        state.geometry.refinement_boxes.clear();
+        state.geometry.material_point = [0.0; 3];
+        state
+    };
+
+    // A solver run refuses it and changes nothing.
+    app.mesh.state = MeshScreenState::Loading;
+    app.history_trust.pending_request = Some(HistoryRequest::RollBack { id: 3 });
+    frame(&ctx, &mut app, vec![]);
+    let banner = app
+        .history_trust
+        .persist_error
+        .take()
+        .expect("refused at once");
+    assert!(
+        banner.problem.contains("The mesh run"),
+        "{}",
+        banner.problem
+    );
+    assert!(
+        banner.next_action.contains("Stop it"),
+        "{}",
+        banner.next_action
+    );
+    assert_eq!(
+        change_history::ChangeLog::load(&dir, name).unwrap().len(),
+        5
+    );
+    app.mesh.state = MeshScreenState::Empty;
+
+    // Roll back to change #3.
+    app.history_trust.pending_request = Some(HistoryRequest::RollBack { id: 3 });
+    for _ in 0..500 {
+        frame(&ctx, &mut app, vec![]);
+        if app.history_trust.last_outcome.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let outcome = app
+        .history_trust
+        .last_outcome
+        .take()
+        .expect("the roll-back finished and was carried out");
+    assert_eq!(outcome.summary, "Rolled back to change #3.");
+    assert_eq!(app.geometry.refinement_boxes.len(), 0);
+    assert_eq!(app.geometry.material_point, [0.0; 3]);
+    assert_eq!(app.geometry.domain.upstream_chords, 4.0);
+    assert!(app.history_job.is_none() && app.snapshotter.is_some());
+    // The saved project holds the rolled-back case.
+    app.writer.flush();
+    let (saved, _) =
+        project_store::autosave::load_stamped::<ProjectState>(&project_file_path(&dir, name))
+            .unwrap();
+    assert_eq!(saved.geometry.refinement_boxes.len(), 0);
+    // Zero differences from the state after change #3, by the state comparison.
+    let live = app.current_project_state();
+    assert!(app
+        .snapshotter
+        .as_mut()
+        .unwrap()
+        .differences(&live, &after_three)
+        .unwrap()
+        .is_empty());
+    // Recorded as its own entry; changes #4 and #5 are marked; nothing else was recorded for the
+    // change of the case (it was not taken for an edit).
+    for _ in 0..3 {
+        settle(&ctx, &mut app);
+    }
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 6);
+    assert_eq!(
+        log.entry(6).unwrap().description,
+        "Rolled back to change #3"
+    );
+    assert!(log.is_rolled_back(4) && log.is_rolled_back(5) && !log.is_rolled_back(3));
+    assert!(app.history_trust.context.snapshot_count.is_none() || app.active_tab == 5);
+
+    // Undo the roll-back: the case before it is back.
+    app.history_trust.pending_request = Some(HistoryRequest::UndoRollback { rollback_id: 6 });
+    for _ in 0..500 {
+        frame(&ctx, &mut app, vec![]);
+        if app.history_trust.last_outcome.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.history_trust
+        .last_outcome
+        .take()
+        .expect("the undo finished and was carried out");
+    assert_eq!(app.geometry.refinement_boxes.len(), 1);
+    assert_eq!(app.geometry.material_point, [-2.0, 0.5, 0.5]);
+    for _ in 0..3 {
+        settle(&ctx, &mut app);
+    }
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 7);
+    assert!((1..=5).all(|id| !log.is_rolled_back(id)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 // Epic czhzI0d: mesh currency (TOR-06-7j3FtMm / TOR-06-CGM1u0g / TOR-06-EA4pCRv).
 mod currency_tests;

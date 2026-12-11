@@ -25,7 +25,6 @@ impl StokesFoamApp {
     /// described as `description`, done the way `how` says) has changed the case. The mesh is
     /// marked out of date if the case no longer equals the state it was built from, and the mark
     /// clears only if a state comparison finds 0 differences from that state.
-    #[allow(dead_code)]
     pub(super) fn note_case_changed(
         &mut self,
         change_id: u64,

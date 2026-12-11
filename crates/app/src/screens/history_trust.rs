@@ -1997,7 +1997,7 @@ mod czhzi0d_tests {
         fn engine_rolls_back(&mut self, target: u64) {
             let mut log = self.on_disk();
             let start = log.len();
-            let outcome = log.roll_back(target, "before-roll-back".into()).unwrap();
+            let outcome = log.roll_back(target).unwrap();
             log.persist_from(&self.dir, NAME, start).unwrap();
             self.screen.finish_request(Ok(HistoryOutcome {
                 summary: format!("Rolled back to change #{target}."),

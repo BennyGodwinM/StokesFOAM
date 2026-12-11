@@ -286,12 +286,26 @@ fn under(path: &str, region: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
+/// A surface of at least this many triangles is hashed and stored on a background thread
+/// ([`Snapshotter::is_ready`]); below it the same work takes a few milliseconds and is done where
+/// it is asked for. (24 bytes of file per triangle: this is about half a megabyte.)
+const BACKGROUND_TRIANGLES: usize = 20_000;
+
+/// A surface being hashed and stored on a background thread.
+struct Warming {
+    /// Held so the surface's address cannot be reused by another while it is the cache key.
+    mesh: Arc<TriangleMesh>,
+    done: std::sync::mpsc::Receiver<io::Result<String>>,
+}
+
 /// Everything that records and applies snapshots for one open project.
 pub struct Snapshotter {
     store: SnapshotStore,
     /// The surface last stored, by the identity of its shared copy — a snapshot of an unchanged
-    /// surface costs a pointer comparison, not a hash of every vertex.
-    mesh_cache: Option<(usize, String)>,
+    /// surface costs a pointer comparison, not a hash of every vertex. The copy is held (not just
+    /// its address) so a freed surface's address can never be mistaken for a new one.
+    mesh_cache: Option<(Arc<TriangleMesh>, String)>,
+    warming: Option<Warming>,
 }
 
 impl Snapshotter {
@@ -299,11 +313,103 @@ impl Snapshotter {
         Ok(Self {
             store: SnapshotStore::open(project_dir, project_name)?,
             mesh_cache: None,
+            warming: None,
         })
     }
 
     pub fn store(&self) -> &SnapshotStore {
         &self.store
+    }
+
+    fn cached_hash(&self, mesh: &Arc<TriangleMesh>) -> Option<String> {
+        self.mesh_cache
+            .as_ref()
+            .filter(|(m, hash)| Arc::ptr_eq(m, mesh) && self.store.has_object(hash))
+            .map(|(_, hash)| hash.clone())
+    }
+
+    /// The hash the surface is stored under, storing it first if it is not there. A surface being
+    /// stored on the background thread is waited for, not stored twice.
+    fn stored_hash(&mut self, mesh: &Arc<TriangleMesh>) -> io::Result<String> {
+        if let Some(hash) = self.cached_hash(mesh) {
+            return Ok(hash);
+        }
+        if let Some(warming) = self.warming.take() {
+            if Arc::ptr_eq(&warming.mesh, mesh) {
+                let hash = warming
+                    .done
+                    .recv()
+                    .map_err(|_| bad("storing the geometry was cut short"))??;
+                self.mesh_cache = Some((mesh.clone(), hash.clone()));
+                return Ok(hash);
+            }
+            // Another surface: its result is not wanted; the thread finishes on its own.
+        }
+        let hash = self.store.put_object(&encode_mesh(mesh))?;
+        self.mesh_cache = Some((mesh.clone(), hash.clone()));
+        Ok(hash)
+    }
+
+    /// Whether `inputs(state)` can be made without hashing and storing a large surface on the
+    /// calling thread (the frame). When it cannot yet, the work is started on a background thread
+    /// and `false` is returned: ask again next frame. A caller that must not wait (the UI) holds
+    /// the change back until this says `true`; a caller that can wait just calls `inputs`.
+    pub fn is_ready(&mut self, state: &ProjectState) -> io::Result<bool> {
+        let Some(mesh) = &state.geometry.imported_mesh else {
+            return Ok(true);
+        };
+        if mesh.triangles.len() < BACKGROUND_TRIANGLES || self.cached_hash(mesh).is_some() {
+            return Ok(true);
+        }
+        let same = self
+            .warming
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(&w.mesh, mesh));
+        if same {
+            let polled = self.warming.as_ref().map(|w| w.done.try_recv());
+            return match polled {
+                Some(Ok(stored)) => {
+                    self.warming = None;
+                    self.mesh_cache = Some((mesh.clone(), stored?));
+                    Ok(true)
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => Ok(false),
+                _ => {
+                    self.warming = None;
+                    Err(bad("storing the geometry was cut short"))
+                }
+            };
+        }
+        let (tx, done) = std::sync::mpsc::channel();
+        let (store, surface) = (self.store.clone(), mesh.clone());
+        std::thread::Builder::new()
+            .name("stokesfoam-snapshot".to_string())
+            .spawn(move || {
+                let _ = tx.send(store.put_object(&encode_mesh(&surface)));
+            })?;
+        self.warming = Some(Warming {
+            mesh: mesh.clone(),
+            done,
+        });
+        Ok(false)
+    }
+
+    /// Remembers that `state`'s surface is the one stored under the hash `inputs` names — so the
+    /// next snapshot of `state` (made from `inputs` by [`apply_inputs`](Self::apply_inputs)) does
+    /// not read the surface again to find out.
+    pub fn note_applied(&mut self, inputs: &Value, state: &ProjectState) {
+        let hash = inputs
+            .pointer("/geometry/imported_mesh/blob")
+            .and_then(Value::as_str);
+        if let (Some(mesh), Some(hash)) = (&state.geometry.imported_mesh, hash) {
+            self.mesh_cache = Some((mesh.clone(), hash.to_string()));
+        }
+    }
+
+    /// The document stored as snapshot entry `n` for the case inputs `state` (what `write`
+    /// stores): for a caller that writes the entry itself, as part of an atomic roll-back.
+    pub fn entry_document(state: &Value) -> Value {
+        json!({ "format": FORMAT, "state": state })
     }
 
     /// The case inputs of `state` as a value, storing the surface in the blob store if it is not
@@ -313,20 +419,7 @@ impl Snapshotter {
         let mesh = match &g.imported_mesh {
             None => Value::Null,
             Some(mesh) => {
-                let key = Arc::as_ptr(mesh) as usize;
-                let cached = self
-                    .mesh_cache
-                    .as_ref()
-                    .filter(|(k, hash)| *k == key && self.store.has_object(hash))
-                    .map(|(_, hash)| hash.clone());
-                let hash = match cached {
-                    Some(hash) => hash,
-                    None => {
-                        let hash = self.store.put_object(&encode_mesh(mesh))?;
-                        self.mesh_cache = Some((key, hash.clone()));
-                        hash
-                    }
-                };
+                let hash = self.stored_hash(mesh)?;
                 json!({ "blob": hash, "triangles": mesh.triangles.len() })
             }
         };
@@ -371,7 +464,23 @@ impl Snapshotter {
                     .get("blob")
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad("a snapshot names no geometry file"))?;
-                Some(Arc::new(decode_mesh(&self.store.get_object(hash)?)?))
+                // The surface the case holds already is the one the snapshot names: it is kept
+                // (shared, not read from the store and decoded again) — rolling back a change
+                // that is not a geometry change never touches the stored file.
+                let held = base
+                    .geometry
+                    .imported_mesh
+                    .as_ref()
+                    .filter(|mesh| {
+                        self.mesh_cache
+                            .as_ref()
+                            .is_some_and(|(m, h)| Arc::ptr_eq(m, mesh) && h == hash)
+                    })
+                    .cloned();
+                Some(match held {
+                    Some(mesh) => mesh,
+                    None => Arc::new(decode_mesh(&self.store.get_object(hash)?)?),
+                })
             }
         };
         state.geometry.imported_file_name = part(&field("imported_file_name"), "file name")?;
@@ -404,8 +513,7 @@ impl Snapshotter {
 
     /// Writes snapshot `n`: the case inputs after change `n` and the writes it made.
     fn write(&self, n: u64, state: &Value, ops: &[Op]) -> io::Result<()> {
-        self.store
-            .write_entry(n, &json!({ "format": FORMAT, "state": state }))?;
+        self.store.write_entry(n, &Self::entry_document(state))?;
         self.store
             .write_delta(n, &json!({ "format": FORMAT, "ops": ops }))
     }
