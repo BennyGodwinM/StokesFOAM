@@ -132,6 +132,14 @@ pub struct RunMonitoring {
     delete_focus: crate::widgets::modal::ModalFocus,
     /// Issue #98 review: move focus to the restored Run control (`focus_restored_control`).
     focus_after_refusal: bool,
+    /// REL-09: reads the free space on the case's drive (swapped in tests).
+    pub disk_probe: fn(&std::path::Path) -> std::io::Result<u64>,
+    /// REL-09: when the free space was last checked during a run.
+    last_disk_check: Option<std::time::Instant>,
+    /// REL-09: the under-5-GB warning, shown above the plots while it holds.
+    pub disk_warning: Option<String>,
+    /// REL-09: the run was stopped because the disk fell under 1 GB.
+    disk_paused: bool,
 }
 
 impl Default for RunMonitoring {
@@ -161,9 +169,16 @@ impl Default for RunMonitoring {
             delete_confirm_needs_initial_focus: true,
             delete_focus: crate::widgets::modal::ModalFocus::default(),
             focus_after_refusal: false,
+            disk_probe: project_store::disk_space::free_bytes,
+            last_disk_check: None,
+            disk_warning: None,
+            disk_paused: false,
         }
     }
 }
+
+/// REL-09: how often a running solve re-checks the free space.
+pub const DISK_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 static RUN_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -286,6 +301,14 @@ impl RunMonitoring {
             return;
         };
 
+        // REL-09: no run starts on a disk under 1 GB; under 5 GB it starts with a warning.
+        self.disk_paused = false;
+        if let Some(banner) = self.check_disk_space(case_dir) {
+            self.session = None;
+            self.error = Some(banner);
+            self.state = ScreenState::Error;
+            return;
+        }
         match RunSession::start(installation, case_dir, make_backend(), num_cores) {
             Ok(mut session) => {
                 session.convergence_criterion = self.convergence_criterion;
@@ -398,6 +421,7 @@ impl RunMonitoring {
     /// Called once per frame (whichever tab is showing) while a run is in flight. Returns the
     /// event the caller must act on.
     pub fn poll(&mut self) -> RunMonitoringEvent {
+        self.poll_disk_space();
         let Some(session) = &mut self.session else {
             return RunMonitoringEvent::None;
         };
@@ -429,7 +453,9 @@ impl RunMonitoring {
             // Issue #101: the stopped solver has really ended — only now is the run Stopped
             // (and Resume offered).
             RunEvent::Stopped => {
-                if let Some(note) = session.stop_note.clone() {
+                // REL-09: a disk-space stop keeps its own message (free space, then Resume).
+                let note = session.stop_note.clone().filter(|_| !self.disk_paused);
+                if let Some(note) = note {
                     self.run_message = Some(ErrorBanner::new(
                         format!("The run was stopped, but not cleanly: {note}"),
                         "Click Resume to continue from the last written time.",
@@ -473,6 +499,69 @@ impl RunMonitoring {
         let final_iteration = self.samples().last().map(|s| s.iteration);
         self.history.set_final_iteration(&id, final_iteration);
         self.save_history();
+    }
+
+    /// REL-09: checks the free space on `case_dir`'s drive. Under 1 GB returns the banner that
+    /// refuses to write; under 5 GB sets `disk_warning`; otherwise clears it. A drive that
+    /// cannot be read is not guessed at: the check is skipped (logged).
+    fn check_disk_space(&mut self, case_dir: &std::path::Path) -> Option<ErrorBanner> {
+        use project_store::disk_space::{format_gb, level, DiskLevel};
+        let free = match (self.disk_probe)(case_dir) {
+            Ok(free) => free,
+            Err(e) => {
+                tracing::warn!("could not read the free disk space: {e}");
+                return None;
+            }
+        };
+        match level(free) {
+            DiskLevel::Ok => {
+                self.disk_warning = None;
+                None
+            }
+            DiskLevel::Low => {
+                self.disk_warning = Some(format!(
+                    "Low disk space: {} free on the project's drive. The run stops safely \
+                     below 1 GB. Free some space to keep it running.",
+                    format_gb(free)
+                ));
+                None
+            }
+            DiskLevel::Critical => Some(ErrorBanner::new(
+                format!(
+                    "Stopped writing to protect the project: only {} is free on the \
+                     project's drive (at least 1 GB is needed).",
+                    format_gb(free)
+                ),
+                "Free disk space on that drive, then click Resume (or Retry).",
+                "Dismiss",
+            )),
+        }
+    }
+
+    /// REL-09: during a run, re-checks the free space every `DISK_CHECK_INTERVAL`; under 1 GB
+    /// the run is stopped (resumable from its last written time) before the disk fills.
+    fn poll_disk_space(&mut self) {
+        let running = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.status == RunStatus::Running && !s.is_stopping());
+        if !running {
+            return;
+        }
+        let due = self
+            .last_disk_check
+            .is_none_or(|at| at.elapsed() >= DISK_CHECK_INTERVAL);
+        if !due {
+            return;
+        }
+        self.last_disk_check = Some(std::time::Instant::now());
+        let case_dir = self.case_dir.clone();
+        if let Some(banner) = self.check_disk_space(&case_dir) {
+            tracing::warn!("free disk space under 1 GB: stopping the run safely");
+            self.disk_paused = true;
+            self.stop();
+            self.run_message = Some(banner);
+        }
     }
 
     /// TOR-04-J9U9MFT / issue #101: stops the in-flight run — the solver is asked to stop, and
@@ -698,6 +787,9 @@ impl RunMonitoring {
     pub fn render_populated_state(&mut self, ui: &mut egui::Ui) -> PopulatedAction {
         let mut action = PopulatedAction::default();
 
+        if let Some(warning) = &self.disk_warning {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
         if let Some(banner) = self.run_message.clone() {
             if ui
                 .push_id("run_message", |ui| banner.ui(ui))
@@ -1593,6 +1685,82 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(dir.join("500/U").exists());
         assert_eq!(screen.status_text(), "Status: Stopped (resumable)");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- REL-09 ---------------------------------------------------------------------------
+
+    static PROBE_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn fake_probe(_: &std::path::Path) -> std::io::Result<u64> {
+        Ok(PROBE_FREE.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// REL-09.2: under 1 GB free no run starts: the banner names the free space and the fix,
+    /// and nothing is written to the case.
+    #[test]
+    fn test_rel_09_run_refused_under_1_gb() {
+        fn half_gb(_: &std::path::Path) -> std::io::Result<u64> {
+            Ok(project_store::disk_space::GB / 2)
+        }
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            disk_probe: half_gb,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("rel09-refused");
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(StubBackend::new()),
+        );
+        assert_eq!(screen.state, ScreenState::Error);
+        let text = screen.error.as_ref().unwrap().display_text();
+        assert!(text.contains("only 0.5 GB is free"), "{text}");
+        assert!(text.contains("Free disk space"), "{text}");
+        assert!(screen.history.records.is_empty());
+        assert!(!dir.exists(), "nothing written");
+    }
+
+    /// REL-09.1 / REL-09.2: a run under 5 GB shows the warning; when the drive falls under
+    /// 1 GB mid-run the run is stopped safely (resumable) with its own message.
+    #[test]
+    fn test_rel_09_warns_under_5_gb_and_stops_safely_under_1_gb() {
+        use project_store::disk_space::GB;
+        use std::sync::atomic::Ordering;
+        PROBE_FREE.store(3 * GB, Ordering::SeqCst);
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            disk_probe: fake_probe,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("rel09-stop");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert_eq!(screen.state, ScreenState::Loading);
+        let warning = screen.disk_warning.clone().expect("low-space warning");
+        assert!(warning.contains("3.0 GB free"), "{warning}");
+
+        PROBE_FREE.store(GB / 4, Ordering::SeqCst);
+        screen.last_disk_check = None;
+        // The stop is asked in this poll; the stub solver ends at once or on the next one.
+        screen.poll();
+        if screen.is_stopping() {
+            screen.poll();
+        }
+        assert_eq!(screen.history.records[0].status, RunStatusRecord::Stopped);
+        let message = screen.run_message.as_ref().unwrap().display_text();
+        assert!(message.contains("only 0.2 GB is free"), "{message}");
+        assert!(message.contains("Resume"), "{message}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
