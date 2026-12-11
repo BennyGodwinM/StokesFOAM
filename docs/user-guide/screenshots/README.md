@@ -71,6 +71,9 @@ hover or focus highlight is left in a picture.
 | `workspace-layouts` (to capture) | View > Layouts…: the Workspace Layouts window with saved layouts |
 | `viewer-menus` (to capture) | The 3D viewer's toolbar with its View menu open |
 | `help-panel` (to capture) | The help panel (F1) open beside the Mesh screen |
+| `paraview-settings` (to capture) | Settings > ParaView with a Windows and a WSL2 ParaView found |
+| `paraview-split-button` (to capture) | Post-Processing: the ParaView bar with the More… menu open |
+| `paraview-catalyst` (to capture) | Run & Monitor with the Catalyst check box on and ParaView connected |
 
 Each exists as `<name>-dark.png` and `<name>-light.png`. Close-ups, also in both themes:
 
