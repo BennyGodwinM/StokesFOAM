@@ -1691,6 +1691,26 @@ impl StokesFoamApp {
         }
     }
 
+    /// Epic czhzI0d: lends the History & Trust screen the snapshot store and the project as it
+    /// stands, for the entries its Case Setup suppress, restore and resolve record (they are
+    /// applied by the screen, so their snapshot is taken there). Not while a roll-back runs.
+    fn lend_legacy_snapshots(&mut self) {
+        if self.history_job.is_some() || self.history_trust.legacy_snapshots.is_some() {
+            return;
+        }
+        if let Some(snapshotter) = self.snapshotter.take() {
+            let base = self.current_project_state();
+            self.history_trust.legacy_snapshots =
+                Some(crate::screens::history_trust::LegacySnapshots { snapshotter, base });
+        }
+    }
+
+    fn take_back_legacy_snapshots(&mut self) {
+        if let Some(lent) = self.history_trust.legacy_snapshots.take() {
+            self.snapshotter = Some(lent.snapshotter);
+        }
+    }
+
     /// Epic czhzI0d: snapshots could not be kept for edits being recorded; the edits are recorded
     /// without them, and cannot be rolled back to or suppressed.
     fn snapshots_not_kept(&mut self, error: &std::io::Error) {
@@ -3011,7 +3031,9 @@ impl StokesFoamApp {
                         // History & Trust owns its own single vertical scroll area
                         // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
                         // vertical `ScrollArea` would nest two and break its layout.
+                        app.lend_legacy_snapshots();
                         app.render_history_trust(ui);
+                        app.take_back_legacy_snapshots();
                         return;
                     }
                     // Layout floor: every other tab's body scrolls instead of clipping at the
@@ -3039,8 +3061,10 @@ impl StokesFoamApp {
             }
             app.run_monitoring.render_delete_confirm(ctx);
             if active_tab == 5 {
+                app.lend_legacy_snapshots();
                 app.history_trust
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
+                app.take_back_legacy_snapshots();
             }
             app.sync_project_core_count();
             // Issue #49 review: read after this frame's widgets ran, for the next edit's save.

@@ -13953,3 +13953,67 @@ fn test_tor_06_emazp5m_a_rollback_asked_for_on_the_screen_is_applied_saved_and_r
 }
 // Epic czhzI0d: mesh currency (TOR-06-7j3FtMm / TOR-06-CGM1u0g / TOR-06-EA4pCRv).
 mod currency_tests;
+
+/// Epic czhzI0d: a Case Setup suppression made through the screen's own rebuild keeps a snapshot
+/// of the case after it, so a roll-back to an earlier change afterwards is not refused.
+#[test]
+fn test_tor_06_emazp5m_a_roll_back_works_after_a_legacy_case_setup_suppression() {
+    use crate::history_requests::HistoryRequest;
+    let (dir, name, mut app) = project_with_case_setup("history-legacy-snapshots");
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let viscosity_after_one = app.case_setup.wizard.kinematic_viscosity_text.clone();
+    committed_edit(&ctx, &mut app, "Inlet velocity (m/s)", "11.5");
+    committed_edit(&ctx, &mut app, "Gradient scheme", "Gauss leastSquares");
+    committed_edit(&ctx, &mut app, "Kinematic viscosity (m^2/s)", "3e-6");
+    committed_edit(&ctx, &mut app, "Inlet velocity (m/s)", "12.5");
+    // Suppress #2 (the gradient scheme) the screen's own way.
+    open_history_tab(&ctx, &mut app, MIN_WINDOW);
+    let output = scroll_to_row(&ctx, &mut app, MIN_WINDOW, 2);
+    let button = row_button(&output, 2, SUPPRESS_BUTTON);
+    click_pos(&ctx, &mut app, MIN_WINDOW, button.center());
+    let dialog = settled_with(
+        &ctx,
+        &mut app,
+        MIN_WINDOW,
+        &["Suppress change #2?", "Suppress"],
+    );
+    click_pos(
+        &ctx,
+        &mut app,
+        MIN_WINDOW,
+        rect_of(&dialog, "Suppress").center(),
+    );
+    assert_eq!(app.case_setup.wizard.schemes.grad_scheme, "Gauss linear");
+    assert!(app.snapshotter.is_some(), "the store is handed back");
+
+    // Every entry, the suppression's included, names a snapshot.
+    let log = change_history::ChangeLog::load(&dir, name).unwrap();
+    assert_eq!(log.len(), 5);
+    for (n, entry) in log.entries().iter().enumerate() {
+        assert_eq!(entry.snapshot, Some((n + 1).to_string()), "entry {}", n + 1);
+    }
+
+    // Rolling back to change #1 is carried out, not refused.
+    app.history_trust.pending_request = Some(HistoryRequest::RollBack { id: 1 });
+    for _ in 0..500 {
+        frame(&ctx, &mut app, vec![]);
+        if app.history_trust.last_outcome.is_some() || app.history_trust.persist_error.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.history_trust.persist_error.is_none(),
+        "{:?}",
+        app.history_trust.persist_error
+    );
+    let outcome = app.history_trust.last_outcome.take().expect("rolled back");
+    assert_eq!(outcome.summary, "Rolled back to change #1.");
+    assert_eq!(app.case_setup.wizard.inlet_velocity_text, "11.5");
+    assert_eq!(
+        app.case_setup.wizard.kinematic_viscosity_text,
+        viscosity_after_one
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
