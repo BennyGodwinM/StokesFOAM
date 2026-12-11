@@ -1,7 +1,7 @@
 """Shared SVG helpers for the User Guide figures.
 
-Colour: shapes and text use currentColor; the one accent is var(--accent), #1E6FA3 on a light
-page and #4FA8D8 (the accent token of crates/app/src/theme.rs, dark theme) on a dark page.
+Colour: shapes and text use currentColor; the one accent is var(--accent), #2F6FEB on a light
+page and #4C8DFF on a dark page; amber marks one highlighted element (docs/design/brand.md).
 A host page may set --sf-ink, --sf-accent and --sf-soft on the element that holds the SVG
 (when it is inlined) to override the prefers-color-scheme switch.
 """
@@ -10,21 +10,24 @@ import os
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "img", "figures")
 
 STYLE = """<style>
-.sf-fig{color:#1B1E21;color:var(--sf-ink,#1B1E21);--accent:var(--sf-accent,#1E6FA3);--soft:var(--sf-soft,#5B6368)}
-@media (prefers-color-scheme:dark){.sf-fig{color:#E6E8EA;color:var(--sf-ink,#E6E8EA);--accent:var(--sf-accent,#4FA8D8);--soft:var(--sf-soft,#9BA3AA)}}
-.sf-fig text{fill:currentColor;font:13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.sf-fig .s{font-size:11px;fill:#5B6368;fill:var(--soft)}
+.sf-fig{color:#0B0C0E;color:var(--sf-ink,#0B0C0E);--accent:var(--sf-accent,#2F6FEB);--soft:var(--sf-soft,#5B6068);--amber:#A85F00}
+@media (prefers-color-scheme:dark){.sf-fig{color:#E8EAED;color:var(--sf-ink,#E8EAED);--accent:var(--sf-accent,#4C8DFF);--soft:var(--sf-soft,#8A9099);--amber:#F5A524}}
+.sf-fig text{fill:currentColor;font:13px "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.sf-fig .s{font-size:11px;fill:#5B6068;fill:var(--soft)}
+.sf-fig .m{font-family:"IBM Plex Mono",ui-monospace,Consolas,monospace}
+.sf-fig .amb{fill:#A85F00;fill:var(--amber)}
+.sf-fig .ambl{fill:none;stroke:#A85F00;stroke:var(--amber);stroke-width:1.6}
 .sf-fig .b{font-weight:600}
-.sf-fig .a{fill:#1E6FA3;fill:var(--accent)}
-.sf-fig .ln{fill:none;stroke:currentColor;stroke-width:1.5}
+.sf-fig .a{fill:#2F6FEB;fill:var(--accent)}
+.sf-fig .ln{fill:none;stroke:currentColor;stroke-width:1.2}
 .sf-fig .thin{fill:none;stroke:currentColor;stroke-width:1;stroke-opacity:.55}
 .sf-fig .grid{fill:none;stroke:currentColor;stroke-width:1;stroke-opacity:.15}
-.sf-fig .acc{fill:none;stroke:#1E6FA3;stroke:var(--accent);stroke-width:2}
-.sf-fig .acc3{stroke-width:3}
-.sf-fig .accf{fill:#1E6FA3;fill:var(--accent);stroke:none}
+.sf-fig .acc{fill:none;stroke:#2F6FEB;stroke:var(--accent);stroke-width:1.6}
+.sf-fig .acc3{stroke-width:2.4}
+.sf-fig .accf{fill:#2F6FEB;fill:var(--accent);stroke:none}
 .sf-fig .dash{stroke-dasharray:6 4}
-.sf-fig .box{fill:none;stroke:currentColor;stroke-width:1.5}
-.sf-fig .tint{fill:#1E6FA3;fill:var(--accent);fill-opacity:.16;stroke:none}
+.sf-fig .box{fill:none;stroke:currentColor;stroke-width:1.2}
+.sf-fig .tint{fill:#2F6FEB;fill:var(--accent);fill-opacity:.16;stroke:none}
 .sf-fig .grey{fill:currentColor;fill-opacity:.08;stroke:none}
 .sf-fig .body{fill:currentColor;fill-opacity:.25;stroke:currentColor;stroke-width:2.5}
 </style>"""

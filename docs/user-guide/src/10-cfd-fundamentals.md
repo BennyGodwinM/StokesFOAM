@@ -22,7 +22,7 @@ A real fluid is a crowd of molecules. CFD does not follow them. It treats the fl
 
 Three properties describe the fluid in the cases this guide covers.
 
-**Density**, $\rho$ [kg/m^3^], is mass per unit volume. Air at 20 °C and sea-level pressure is 1.204 kg/m^3^; the guide's examples use 1.225 kg/m^3^, the standard-atmosphere value at 15 °C. Water is close to 998 kg/m^3^.
+**Density**, $\rho$ [kg/m^3^], is mass per unit volume. Air at 20 °C and sea-level pressure is 1.204 kg/m^3^ (0.0752 lb/ft^3^). The guide's examples use 1.225 kg/m^3^ (0.0765 lb/ft^3^), the standard-atmosphere value at 15 °C. Water is 998 kg/m^3^ (62.3 lb/ft^3^).
 
 **Dynamic viscosity**, $\mu$ [Pa·s], measures how strongly a fluid resists being sheared. For a Newtonian fluid the shear stress is proportional to the velocity gradient:
 
@@ -30,9 +30,9 @@ $$
 \tau = \mu \frac{\partial u}{\partial y}
 $$
 
-Air is about $1.8\times10^{-5}$ Pa·s; water about $1.0\times10^{-3}$ Pa·s. Honey and engine oil are orders of magnitude higher. Viscosity is the reason a fluid sticks to a wall (the no-slip condition) and the reason boundary layers exist at all.
+Air is about $1.8\times10^{-5}$ Pa·s; water about $1.0\times10^{-3}$ Pa·s ($2.1\times10^{-5}$ lbf·s/ft^2^). Honey and engine oil are orders of magnitude higher. Viscosity is the reason a fluid sticks to a wall (the no-slip condition) and the reason boundary layers exist at all.
 
-**Kinematic viscosity**, $\nu = \mu/\rho$ [m^2^/s], is the ratio that actually appears in the equations of an incompressible flow. Air at 20 °C has $\nu \approx 1.5\times10^{-5}$ m^2^/s. That is the default the case wizard offers, taken from the property table in Çengel and Cimbala [@cengel2018]. Water at 20 °C is about $1.0\times10^{-6}$ m^2^/s, fifteen times smaller than air, even though water is 55 times more viscous in the dynamic sense. The difference matters: at the same speed and size, a water flow has a Reynolds number fifteen times larger.
+**Kinematic viscosity**, $\nu = \mu/\rho$ [m^2^/s], is the ratio that actually appears in the equations of an incompressible flow. Air at 20 °C has $\nu \approx 1.5\times10^{-5}$ m^2^/s ($1.6\times10^{-4}$ ft^2^/s). That is the default the case wizard offers, taken from the property table in Çengel and Cimbala [@cengel2018]. Water at 20 °C is about $1.0\times10^{-6}$ m^2^/s, fifteen times smaller than air, even though water is 55 times more viscous in the dynamic sense. The difference matters: at the same speed and size, a water flow has a Reynolds number fifteen times larger.
 
 ::: note
 StokesFOAM asks for kinematic viscosity, not dynamic viscosity. If a datasheet gives you $\mu$, divide by $\rho$ first. The [kinematic viscosity]{.idx} field takes SI units, m^2^/s.
@@ -44,7 +44,9 @@ A fluid is **Newtonian** when $\mu$ does not depend on the rate of shear. Air, w
 
 Every CFD code solves statements of conservation. Pick a fixed region of space, the **control volume** $V$, bounded by a closed surface $S$ (@fig:control-volume). Whatever happens to mass, momentum or energy inside $V$ must be explained by what crosses $S$ and by what acts on the fluid inside.
 
-![A control volume V bounded by surface S. Mass crosses the surface where the velocity has a component along the outward normal n.](img/figures/control-volume.svg){#fig:control-volume width=80%}
+![A control volume V bounded by surface S. Mass crosses the surface where the velocity has a component along the outward normal n.[^cv]](img/figures/control-volume.svg){#fig:control-volume width=80%}
+
+[^cv]: Schematic. Symbols as defined in the equations below: $V$ volume, $S$ surface, $\mathbf{n}$ outward unit normal, $\mathbf{u}$ velocity.
 
 ### Mass
 
@@ -134,14 +136,16 @@ $$
 The algebra is short. Divide $6\pi\mu aU$ by $\tfrac12\rho U^2\pi a^2$ to get $12\mu/(\rho U a)$, which equals $24\nu/(U\,2a)=24/\mathrm{Re}_d$. The formula is accurate to a few percent up to $\mathrm{Re}_d\approx 1$ and then underpredicts drag increasingly.
 
 ::: note
-**What the project's name does and does not mean.** The name honours Stokes, whose equations are the foundation of viscous flow theory. The application itself does not solve the Stokes equations. It solves steady, incompressible, Reynolds-averaged Navier–Stokes cases at Reynolds numbers from tens of thousands to tens of millions, where inertia dominates and the Stokes limit is far away. The Stokes limit is useful to you for another reason: it is a clean analytic check. A solver that cannot reproduce $C_D = 24/\mathrm{Re}$ for a sphere at $\mathrm{Re}=0.1$ has a bug.
+**What the project's name does and does not mean.** The name honours Stokes, whose equations are the foundation of viscous flow theory. The application itself does not solve the Stokes equations. It solves steady, incompressible, Reynolds-averaged Navier–Stokes cases at Reynolds numbers from tens of thousands to tens of millions, where inertia dominates and the Stokes limit is far away. The Stokes limit is useful to you for another reason: it is an analytic check. A solver that cannot reproduce $C_D = 24/\mathrm{Re}$ for a sphere at $\mathrm{Re}=0.1$ has a bug.
 :::
 
 ## Reynolds number and flow regimes
 
 The Reynolds number decides what a flow looks like. As $\mathrm{Re}$ grows, a flow passes through qualitatively different states. Flow past a circular cylinder is the standard illustration (@fig:reynolds-regimes). The boundaries below are approximate and depend on freestream turbulence, surface roughness and end effects [@lienhard1966].
 
-![Regimes of flow past a circular cylinder on a logarithmic Reynolds axis. Steady RANS is used at the turbulent end.](img/figures/reynolds-regimes.svg){#fig:reynolds-regimes width=80%}
+![Regimes of flow past a circular cylinder on a logarithmic Reynolds axis. Steady RANS is used at the turbulent end.[^rr]](img/figures/reynolds-regimes.svg){#fig:reynolds-regimes width=80%}
+
+[^rr]: Boundaries are approximate for a smooth, infinite circular cylinder in a quiet stream [@lienhard1966]. Roughness, freestream turbulence and end effects shift them.
 
 | Reynolds number $\mathrm{Re}_d$ | What the flow does |
 |---|---|
@@ -156,15 +160,20 @@ Three practical consequences follow.
 
 1. **Steady versus unsteady.** A laminar flow past a bluff body above $\mathrm{Re}\approx 40$ is physically unsteady, so a steady solver will not converge to a physical answer. If you set up a low-speed, small-body case and the residuals oscillate forever, the flow may be telling you something.
 2. **Turbulence.** Above the transition Reynolds number the flow is turbulent. On a flat plate, transition begins near $\mathrm{Re}_x\approx 5\times10^5$ with a smooth surface and a quiet freestream [@schlichting2017]. In a pipe it begins near $\mathrm{Re}_D \approx 2300$. The case wizard's two turbulence models both assume a fully turbulent flow.
-3. **Scale.** A wing chord of 0.2 m at 30 m/s in air has
-$$
-\mathrm{Re} = \frac{UL}{\nu} = \frac{30\times 0.2}{1.5\times10^{-5}} = 4.0\times10^{5}
-$$
+3. **Scale.** A wing chord $L=0.2$ m (7.9 in) at $U=30$ m/s (67 mph) in air, $\nu=1.5\times10^{-5}$ m^2^/s:
+
+   Definition:
+   $$\mathrm{Re} = \frac{UL}{\nu}$$
+   Substitute:
+   $$\mathrm{Re} = \frac{30\times 0.2}{1.5\times10^{-5}}$$
+   Evaluate:
+   $$\mathrm{Re} = 4.0\times10^{5}$$
+
 A car at 30 m/s with $L=4$ m has $\mathrm{Re}=8\times10^{6}$. An airliner wing at cruise is above $10^{7}$. These are the numbers that drive the mesh requirements in Chapter 12.
 
 ## Incompressible versus compressible
 
-Density changes in a moving gas are governed by the Mach number, $\mathrm{Ma}=U/c$, where $c$ is the speed of sound (about 343 m/s in air at 20 °C). Pressure changes in a flow scale as $\rho U^2$, and the fractional density change as roughly $\mathrm{Ma}^2/2$ [@anderson2016]. At $\mathrm{Ma}=0.3$ that is 4.5 %; at $\mathrm{Ma}=0.1$ it is 0.5 %. The conventional rule is that a gas flow can be treated as incompressible below $\mathrm{Ma}\approx0.3$, which in air at sea level is about 100 m/s or 360 km/h.
+Density changes in a moving gas are governed by the Mach number, $\mathrm{Ma}=U/c$, where $c$ is the speed of sound (about 343 m/s in air at 20 °C). Pressure changes in a flow scale as $\rho U^2$, and the fractional density change as roughly $\mathrm{Ma}^2/2$ [@anderson2016]. At $\mathrm{Ma}=0.3$ that is 4.5 %; at $\mathrm{Ma}=0.1$ it is 0.5 %. The conventional rule is that a gas flow can be treated as incompressible below $\mathrm{Ma}\approx0.3$, which in air at sea level is about 100 m/s (225 mph).
 
 | Medium | Typical limit for incompressible treatment |
 |---|---|
@@ -172,10 +181,10 @@ Density changes in a moving gas are governed by the Mach number, $\mathrm{Ma}=U/
 | Water (a liquid) | Almost always incompressible unless acoustics or cavitation matter |
 | Low-speed gas in a duct or room | Incompressible unless large temperature differences drive density change |
 
-The application's current solver family is "Steady incompressible RANS (simpleFoam)". There is no compressible option, no energy equation and no heat transfer. If your case exceeds $\mathrm{Ma}\approx 0.3$, the results are not wrong in a way you can see in the residuals: the equations simply leave out physics that matters, such as shock waves and the density change across a boundary layer.
+The application's current solver family is "Steady incompressible RANS (simpleFoam)". There is no compressible option, no energy equation and no heat transfer. If your case exceeds $\mathrm{Ma}\approx 0.3$, the results are not wrong in a way you can see in the residuals: the equations omit physics that matters, such as shock waves and the density change across a boundary layer.
 
 ::: warning
-Check the Mach number before you trust a result. For a body at 80 m/s in air, $\mathrm{Ma}=0.23$ and the incompressible assumption is acceptable. At 150 m/s, $\mathrm{Ma}=0.44$ and it is not.
+Check the Mach number before you trust a result. At 80 m/s (179 mph) in air, $\mathrm{Ma}=0.23$ and the incompressible assumption holds. At 150 m/s (336 mph), $\mathrm{Ma}=0.44$ and it does not.
 :::
 
 ## Boundary conditions
@@ -200,9 +209,11 @@ Why does the pressure outlet need to fix pressure? In an incompressible flow onl
 
 ### What the application writes
 
-The wizard asks you to give each patch a role: Inlet, Outlet, Wall or Freestream. Patches of constraint type (`empty`, `symmetry`, `symmetryPlane`, `wedge`, `cyclic`, `cyclicAMI`) need no role. They are geometric statements, not physical ones. An `empty` patch, for example, marks the direction in which a two-dimensional case has a single cell. The single outer patch that `blockMesh` creates, named `domain`, takes the Freestream role.
+Each patch gets a role: Inlet, Outlet, Wall or Freestream. Patches of constraint type (`empty`, `symmetry`, `symmetryPlane`, `wedge`, `cyclic`, `cyclicAMI`) need no role. They are geometric statements, not physical ones. An `empty` patch, for example, marks the direction in which a two-dimensional case has a single cell. The single outer patch that `blockMesh` creates, named `domain`, takes the Freestream role.
 
-![The four patch roles and the boundary conditions the case writer sets on velocity, pressure and turbulence fields for each.](img/figures/patch-roles.svg){#fig:patch-roles width=80%}
+![The four patch roles and the boundary conditions the case writer sets on velocity, pressure and turbulence fields for each.[^pr]](img/figures/patch-roles.svg){#fig:patch-roles width=80%}
+
+[^pr]: Source: boundary conditions written by the case-writer crate for the steady incompressible solver family. $p$ is kinematic pressure.
 
 | Role | Velocity $\mathbf{U}$ | Pressure $p$ | Turbulence fields ($k$, $\varepsilon$ or $\omega$) | $\nu_t$ |
 |---|---|---|---|---|
@@ -250,14 +261,23 @@ Add roughness, Mach number, or the shape's angle of attack and more groups appea
 Two flows are **dynamically similar** if their geometry is similar and their dimensionless groups match. Then their coefficients are equal, and one can stand in for the other. This is the principle behind wind tunnel and towing tank testing, and behind model-scale CFD validation.
 
 ::: example
-**Scaling a model.** A wing of chord 0.2 m flies at 30 m/s in air ($\nu=1.5\times10^{-5}$ m^2^/s), $\mathrm{Re}=4\times10^5$. A half-scale model has chord 0.1 m. In the same air it needs
-$$
-U_m = \frac{\mathrm{Re}\,\nu}{L_m} = \frac{4\times10^{5}\times1.5\times10^{-5}}{0.1} = 60\ \mathrm{m/s}
-$$
-to match the Reynolds number. That is $\mathrm{Ma}=0.17$, still incompressible. A quarter-scale model would need 120 m/s, $\mathrm{Ma}=0.35$, and matching Reynolds number would then break the incompressible assumption. This is why wind tunnels are sometimes pressurised or cooled: to raise Re without raising Ma.
+**Scaling a model.** A wing of chord 0.2 m flies at 30 m/s in air, $\nu=1.5\times10^{-5}$ m^2^/s, so $\mathrm{Re}=4\times10^5$. A half-scale model has chord $L_m=0.1$ m. Find the model speed $U_m$ that keeps Re.
+
+Set Re equal:
+$$U_m L_m/\nu = 4\times10^{5}$$
+Solve for $U_m$:
+$$U_m = \frac{4\times10^{5}\,\nu}{L_m}$$
+Substitute:
+$$U_m = \frac{4\times10^{5}\times1.5\times10^{-5}}{0.1}$$
+Evaluate:
+$$U_m = 60\ \mathrm{m/s}\ (134\ \mathrm{mph})$$
+Check the Mach number, $c=343$ m/s:
+$$\mathrm{Ma} = 60/343 = 0.17$$
+
+This is incompressible. A quarter-scale model needs 120 m/s, $\mathrm{Ma}=0.35$, which breaks the incompressible assumption. Wind tunnels are pressurised or cooled to raise Re without raising Ma.
 :::
 
-The same logic applies to your CFD cases. A simulation at a smaller scale and a different fluid is valid for the full-size problem if Re, and any other relevant group, match. In practice you will compute at the real conditions, since a computer does not care about the size of the tunnel.
+The same logic applies to your CFD cases. A simulation at a smaller scale and a different fluid is valid for the full-size problem if Re, and any other relevant group, match. In practice, compute at the real conditions: the mesh does not care about the size of the tunnel.
 
 ## Units in StokesFOAM
 
