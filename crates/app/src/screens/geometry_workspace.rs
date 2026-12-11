@@ -1781,9 +1781,12 @@ impl GeometryWorkspace {
         let out = self
             .viewer
             .show(ui, self.render_state.as_ref(), size, &mut |ui, _target| {
-                if ui
-                    .add_enabled(has_selection, egui::Button::new("Name as patch\u{2026}"))
-                    .clicked()
+                if crate::widgets::skippable::add_enabled_skippable(
+                    ui,
+                    has_selection,
+                    egui::Button::new("Name as patch\u{2026}"),
+                )
+                .clicked()
                 {
                     name_clicked = true;
                     ui.close_menu();

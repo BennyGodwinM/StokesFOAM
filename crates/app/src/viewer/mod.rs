@@ -1140,10 +1140,13 @@ impl Viewer {
                     Projection::Perspective => "Persp",
                     Projection::Orthographic => "Ortho",
                 };
-                if ui
-                    .add_enabled(self.mode_2d.is_none(), egui::Button::new(proj))
-                    .on_hover_text("Perspective / orthographic (P)")
-                    .clicked()
+                if crate::widgets::skippable::add_enabled_skippable(
+                    ui,
+                    self.mode_2d.is_none(),
+                    egui::Button::new(proj),
+                )
+                .on_hover_text("Perspective / orthographic (P)")
+                .clicked()
                 {
                     self.toggle_projection();
                 }
@@ -1229,9 +1232,12 @@ impl Viewer {
         let before = self.settings.color_by;
         ui.radio_value(&mut self.settings.color_by, ColorBy::Solid, "Solid colour");
         let has_patches = self.mesh.as_ref().is_some_and(|m| !m.patch.is_empty());
-        ui.add_enabled_ui(has_patches, |ui| {
+        // Disabled controls go through the skippable helpers, so none is a Tab stop (#177).
+        if has_patches {
             ui.radio_value(&mut self.settings.color_by, ColorBy::Patch, "By patch");
-        });
+        } else {
+            crate::widgets::skippable::add_disabled_label(ui, "By patch (no patches yet)");
+        }
         if !self.custom_colors.is_empty() {
             ui.radio_value(
                 &mut self.settings.color_by,
@@ -1275,20 +1281,29 @@ impl Viewer {
             {
                 self.auto_range();
             }
-            ui.add_enabled_ui(!self.settings.auto_range, |ui| {
+            if self.settings.auto_range {
+                crate::widgets::skippable::add_disabled_label(
+                    ui,
+                    format!(
+                        "Min {}  Max {}",
+                        self.settings.mapping.min, self.settings.mapping.max
+                    ),
+                );
+            } else {
                 ui.horizontal(|ui| {
                     ui.label("Min");
                     ui.add(egui::DragValue::new(&mut self.settings.mapping.min).speed(0.01));
                     ui.label("Max");
                     ui.add(egui::DragValue::new(&mut self.settings.mapping.max).speed(0.01));
                 });
-            });
+            }
             let log_ok = self.settings.mapping.log_valid();
-            ui.add_enabled(
-                log_ok,
-                egui::Checkbox::new(&mut self.settings.mapping.log, "Log scale"),
-            )
-            .on_disabled_hover_text("Log scale needs a range above zero.");
+            if log_ok {
+                ui.checkbox(&mut self.settings.mapping.log, "Log scale");
+            } else {
+                crate::widgets::skippable::add_disabled_label(ui, "Log scale")
+                    .on_hover_text("Log scale needs a range above zero.");
+            }
             ui.horizontal(|ui| {
                 ui.label("Bands");
                 ui.add(egui::DragValue::new(&mut self.settings.mapping.bands).range(0..=32))
@@ -1308,12 +1323,16 @@ impl Viewer {
             }
         }
         ui.separator();
-        ui.add_enabled_ui(self.selected_count > 0, |ui| {
-            if ui.button("Clear selection (Esc)").clicked() {
-                self.clear_selection();
-                ui.close_menu();
-            }
-        });
+        if crate::widgets::skippable::add_enabled_skippable(
+            ui,
+            self.selected_count > 0,
+            egui::Button::new("Clear selection (Esc)"),
+        )
+        .clicked()
+        {
+            self.clear_selection();
+            ui.close_menu();
+        }
         if ui.button("Select all").clicked() {
             self.select_where(false, |_| true);
             ui.close_menu();
@@ -1416,12 +1435,12 @@ impl Viewer {
             self.fit_all(now, motion);
             ui.close_menu();
         }
-        if ui
-            .add_enabled(
-                self.selected_count > 0,
-                egui::Button::new("Fit selection (Shift+F)"),
-            )
-            .clicked()
+        if crate::widgets::skippable::add_enabled_skippable(
+            ui,
+            self.selected_count > 0,
+            egui::Button::new("Fit selection (Shift+F)"),
+        )
+        .clicked()
         {
             self.fit_selection(now, motion);
             ui.close_menu();
@@ -1497,7 +1516,11 @@ impl Viewer {
         };
         match self.export_png(ctx, rs, &path, self.export_scale, self.export_transparent) {
             Ok(()) => {
-                self.status = Some(format!("Saved {}", path.display()));
+                let name = path.file_name().map_or_else(
+                    || "the image".to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                self.status = Some(format!("Saved {name}"));
                 self.events.push(ViewerEvent::ImageExported(path));
             }
             Err(e) => {
