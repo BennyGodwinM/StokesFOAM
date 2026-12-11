@@ -60,6 +60,7 @@ parts:
       - 26-projects-files.md
       - 27-settings.md
       - 28-keyboard-shortcuts-accessibility.md
+      - 29-paraview.md
   - title: Worked examples
     chapters:
       - 30-recipes-index.md

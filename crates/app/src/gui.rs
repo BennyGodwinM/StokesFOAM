@@ -97,6 +97,9 @@ struct NativeMenu {
     dock_all_id: muda::MenuId,
     preset_ids: Vec<muda::MenuId>,
     tool_ids: Vec<(muda::MenuId, &'static str)>,
+    /// View > Open in ParaView (Ctrl+Shift+O) and File > ParaView Settings….
+    paraview_open_id: muda::MenuId,
+    paraview_settings_id: muda::MenuId,
 }
 
 /// Issue #53: View > Reset Layout — puts every dock panel back where it starts.
@@ -225,6 +228,9 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = file_menu.append(&export_report_item);
     let settings_item = MenuItem::new(SETTINGS_MENU_TEXT, true, None::<Accelerator>);
     let _ = file_menu.append(&settings_item);
+    let paraview_settings_item =
+        MenuItem::new(paraview::SETTINGS_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&paraview_settings_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
     let _ = file_menu.append(&PredefinedMenuItem::close_window(Some("Close")));
     // Issue #50: not `PredefinedMenuItem::quit` — on Windows that only posts WM_QUIT, which
@@ -309,6 +315,13 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = view_menu.append(&dock_all_item);
     let _ = view_menu.append(&PredefinedMenuItem::separator());
     let _ = view_menu.append(&reset_layout_item);
+    let (modifiers, code) = paraview::OPEN_ACCELERATOR;
+    let paraview_open_item = MenuItem::new(
+        paraview::OPEN_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(modifiers), code)),
+    );
+    let _ = view_menu.append(&paraview_open_item);
 
     let run_menu = Submenu::new("Run", true);
     let run_item = MenuItem::new(
@@ -361,6 +374,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
             .iter()
             .map(|(i, t)| (i.id().clone(), *t))
             .collect(),
+        paraview_open_id: paraview_open_item.id().clone(),
+        paraview_settings_id: paraview_settings_item.id().clone(),
     }
 }
 
@@ -766,6 +781,8 @@ struct StokesFoamApp {
     openfoam: OpenFoamSettings,
     /// Issue #73: Settings > General (S-08) — theme, default unit, autosave interval.
     general: GeneralSettingsScreen,
+    /// Settings > ParaView and "Open in ParaView" (S-02, S-04, S-05).
+    paraview: paraview::ParaViewIntegration,
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: the project core count both screens last agreed on.
     project_cores: crate::widgets::core_count::CoreCountField,
     /// Opens a run's solver log in the OS text viewer (Notepad); tests record the path instead.
@@ -1045,6 +1062,12 @@ impl StokesFoamApp {
         if let Some(dir) = file.as_ref().and_then(|f| f.path().parent()) {
             app.help = crate::help::panel::HelpState::beside(dir);
         }
+        if let Some(f) = &file {
+            app.paraview.settings = crate::screens::paraview_settings::ParaViewSettings::with_file(
+                crate::screens::paraview_settings::default_probe(),
+                Some(crate::screens::paraview_settings::ParaViewSettings::file_beside(f.path())),
+            );
+        }
         app.state_saver = file.and_then(|f| match StateSaver::new(f) {
             Ok(saver) => Some(saver),
             Err(err) => {
@@ -1201,6 +1224,7 @@ impl StokesFoamApp {
                 persisted.openfoam.clone(),
             ),
             general: GeneralSettingsScreen::new(persisted.general),
+            paraview: paraview::ParaViewIntegration::new(Default::default()),
             // The system theme as of startup is the `mode` this is built with (`new` reads
             // Windows); eframe's reports replace it (`note_system_theme`).
             system_seen: mode,
@@ -2934,6 +2958,7 @@ impl StokesFoamApp {
     fn any_modal_open(&self) -> bool {
         self.openfoam.open
             || self.general.open
+            || self.paraview.settings.open
             || self.mesh.modal_open()
             || self.geometry.recover_dialog_open
             || self.switch_confirm.is_some()
@@ -3352,6 +3377,8 @@ impl StokesFoamApp {
         if general_action.open_openfoam {
             self.openfoam.open_screen(general_action.invoker);
         }
+        // Settings > ParaView and the ParaView jobs.
+        self.paraview_frame(ctx);
 
         // The command palette (Ctrl+K) and the toasts sit above everything but never take focus
         // from a dialog's own controls.
@@ -3631,6 +3658,7 @@ impl eframe::App for StokesFoamApp {
         self.history_trust.convergence.filter_modal_input(raw_input);
         self.openfoam.filter_modal_input(raw_input);
         self.general.filter_modal_input(raw_input);
+        self.paraview.settings.filter_modal_input(raw_input);
     }
 
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
@@ -3952,6 +3980,7 @@ impl StokesFoamApp {
         if crate::widgets::unconfirmed_banner::show(ui, &self.mesh.case_dir) {
             self.run_monitoring.acknowledge_process_gone();
         }
+        self.paraview_bar(ui, paraview::Origin::Mesh);
         self.mesh.length_unit = self.geometry.length_units().map(Into::into);
         // Epic czhzI0d (TOR-06-7j3FtMm): the out-of-date-mesh text.
         crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
@@ -4029,6 +4058,7 @@ impl StokesFoamApp {
     /// Empty and Populated states. The tab itself is gated behind `self.case_setup.solved`.
     fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
         let mut history_action = None;
+        self.paraview_bar(ui, paraview::Origin::Run);
         // Epic czhzI0d (TOR-06-7j3FtMm / TOR-06-CGM1u0g): the out-of-date-mesh text.
         self.drop_stale_out_of_date_refusal();
         crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
@@ -4259,6 +4289,7 @@ impl StokesFoamApp {
         self.post_processing
             .sync(&case_dir, &case_name, signal, entered, now);
         self.post_processing.poll();
+        self.paraview_bar(ui, paraview::Origin::Post);
         // Epic czhzI0d (TOR-06-7j3FtMm): the out-of-date-results text, and the flag on a credibility
         // record already attached to the report.
         self.sync_out_of_date_flags();
@@ -4342,6 +4373,8 @@ impl StokesFoamApp {
             self.run_monitoring.show_refusal(banner);
             return;
         }
+        // The Catalyst include, if turned on, is in controlDict when the solver reads it.
+        self.paraview_before_run();
         // Issue #101 review: every entry (Run, Resume, Re-run, F5) refuses while the case has an
         // unconfirmed process — the banner above the buttons has the way back.
         if let Some(reason) = wsl2_bridge::unconfirmed_refusal(&self.mesh.case_dir) {
@@ -4987,6 +5020,10 @@ impl StokesFoamApp {
                     .actions
                     .push(workspace::Action::OpenTool(tool.to_string()));
             }
+        } else if *id == self.native_menu.paraview_open_id && !modal_open {
+            self.paraview_open_command();
+        } else if *id == self.native_menu.paraview_settings_id && !modal_open {
+            self.paraview.settings.open_screen(None);
         }
     }
 }
@@ -5304,6 +5341,9 @@ impl StokesFoamApp {
         if modal_open {
             return;
         }
+        if s.paraview_open {
+            self.paraview_open_command();
+        }
         if s.undo {
             self.do_undo();
         }
@@ -5534,6 +5574,7 @@ struct Shortcuts {
     run: bool,
     stop: bool,
     zoom: Option<scaling::ZoomCommand>,
+    paraview_open: bool,
 }
 
 impl Shortcuts {
@@ -5547,6 +5588,7 @@ impl Shortcuts {
             run: run_shortcut_pressed(i),
             stop: stop_shortcut_pressed(i),
             zoom: scaling::zoom_command(i),
+            paraview_open: paraview::open_shortcut_pressed(i),
         }
     }
 }
@@ -5643,6 +5685,8 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
 }
 
 mod currency;
+mod paraview;
+
 #[cfg(test)]
 mod help_tests;
 #[cfg(test)]

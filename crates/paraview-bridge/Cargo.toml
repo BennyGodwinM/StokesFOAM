@@ -1,0 +1,14 @@
+[package]
+name = "paraview-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Drives the user's own ParaView (BSD-3-Clause, an external program, never bundled or linked): discovery, state and script generation, export and render jobs."
+
+[dependencies]
+wsl2-bridge = { path = "../wsl2-bridge" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+post-processing = { path = "../post-processing" }

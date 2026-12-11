@@ -242,6 +242,8 @@ dependencies = [
  "meshing",
  "muda",
  "numerical-trust",
+ "parallel",
+ "paraview-bridge",
  "png 0.17.16",
  "post-processing",
  "predicates",
@@ -254,6 +256,7 @@ dependencies = [
  "serde_json",
  "single-instance",
  "stub-backend",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "wgpu",
@@ -1951,7 +1954,7 @@ dependencies = [
 name = "geometry"
 version = "0.1.0"
 dependencies = [
- "byteorder",
+ "parallel",
  "serde",
 ]
 
@@ -2829,6 +2832,7 @@ version = "0.1.0"
 dependencies = [
  "case-writer",
  "geometry",
+ "parallel",
  "post-processing",
  "serde",
  "stub-backend",
@@ -3390,6 +3394,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "parallel"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
+name = "paraview-bridge"
+version = "0.1.0"
+dependencies = [
+ "post-processing",
+ "serde",
+ "serde_json",
+ "wsl2-bridge",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3524,6 +3545,9 @@ checksum = "22686f4785f02a4fcc856d3b3bb19bf6c8160d103f7a99cc258bddd0251dc7f2"
 [[package]]
 name = "post-processing"
 version = "0.1.0"
+dependencies = [
+ "parallel",
+]
 
 [[package]]
 name = "potential_utf"

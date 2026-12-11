@@ -272,6 +272,9 @@ pub struct PostProcessing {
     /// "Attach to Report", as report lines. Shown in the Report Preview and written into the
     /// exported report.
     pub attached_credibility: Option<Vec<String>>,
+    /// Images "Render images" wrote with ParaView's pvbatch (file names, in the case's
+    /// `stokesfoam-paraview/images` folder), listed in the report.
+    pub attached_paraview_images: Vec<String>,
 }
 
 impl Default for PostProcessing {
@@ -308,6 +311,7 @@ impl Default for PostProcessing {
             loader: Arc::new(case_loader::load_case),
 
             attached_credibility: None,
+            attached_paraview_images: Vec::new(),
         }
     }
 }
@@ -1020,6 +1024,12 @@ impl PostProcessing {
         if let Some(credibility) = &self.attached_credibility {
             lines.extend(credibility.iter().cloned());
         }
+        if !self.attached_paraview_images.is_empty() {
+            lines.push(format!(
+                "ParaView images attached: {}",
+                self.attached_paraview_images.join(", ")
+            ));
+        }
         lines
     }
 
@@ -1033,10 +1043,26 @@ impl PostProcessing {
             Err(problem) => format!("solver unknown ({problem})"),
         };
         let text = report::generate_report_text(&self.report_content_with_solver(solver));
-        match &self.attached_credibility {
+        let text = match &self.attached_credibility {
             Some(lines) => report::append_credibility_section(&text, lines),
             None => text,
+        };
+        self.with_paraview_images(text)
+    }
+
+    /// The ParaView images section (only when images were rendered).
+    fn with_paraview_images(&self, mut text: String) -> String {
+        if self.attached_paraview_images.is_empty() {
+            return text;
         }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\nParaView images (in the case's stokesfoam-paraview/images folder):\n");
+        for name in &self.attached_paraview_images {
+            text.push_str(&format!("  {name}\n"));
+        }
+        text
     }
 
     /// TOR-05-7Bqk6Wh: writes the report to `path`. The outcome is shown on screen (a success

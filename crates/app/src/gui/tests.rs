@@ -5583,7 +5583,11 @@ fn test_s05_force_breakdown_columns_reachable_at_minimum_window() {
         if !opened {
             if let Some((_, rect)) = all
                 .iter()
-                .find(|(t, r)| t == FORCE_BREAKDOWN_TITLE && on_screen(*r))
+                // Clicked only once clear of the status bar along the bottom edge, which
+                // would otherwise take the click.
+                .find(|(t, r)| {
+                    t == FORCE_BREAKDOWN_TITLE && on_screen(*r) && r.max.y < MIN_WINDOW.y - 48.0
+                })
             {
                 click_pos(&ctx, &mut app, MIN_WINDOW, rect.center());
                 opened = true;
