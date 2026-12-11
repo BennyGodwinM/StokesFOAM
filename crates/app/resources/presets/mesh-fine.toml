@@ -1,0 +1,12 @@
+name = "Fine"
+kind = "mesh"
+description = "Base cells 0.75 x the derived size and surface levels one above; 3 layers."
+
+[mesh]
+base_cell_size_factor = 0.75
+level_offset_min = 1
+level_offset_max = 1
+layers = 3
+expansion_ratio = 1.2
+final_layer_thickness = 0.3
+min_thickness = 0.1

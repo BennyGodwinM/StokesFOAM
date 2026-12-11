@@ -1,0 +1,6 @@
+name = "Low (1%)"
+kind = "inlet"
+description = "Wind tunnel or calm free stream."
+
+[inlet]
+turbulence_intensity_percent = 1.0

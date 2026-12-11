@@ -1676,12 +1676,16 @@ impl GeometryWorkspace {
         }
 
         ui.separator();
-        ui.label("Domain & Refinement");
+        crate::help::label_with_info(ui, "Domain & Refinement", crate::hid!("screen.geometry"));
         // Issue #83 review: a chord value that is not greater than 0 shows its problem and fix
         // next to the field (and write_case refuses to mesh with it).
         let error = ui.visuals().error_fg_color;
         ui.horizontal(|ui| {
-            let label = ui.label("Upstream (chords)");
+            let label = crate::help::label_with_info(
+                ui,
+                "Upstream (chords)",
+                crate::hid!("geometry.domain_upstream"),
+            );
             let response = ui
                 .add(egui::DragValue::new(&mut self.domain.upstream_chords))
                 .labelled_by(label.id);
@@ -1694,7 +1698,11 @@ impl GeometryWorkspace {
             ui.colored_label(error, problem);
         }
         ui.horizontal(|ui| {
-            let label = ui.label("Downstream (chords)");
+            let label = crate::help::label_with_info(
+                ui,
+                "Downstream (chords)",
+                crate::hid!("geometry.domain_downstream"),
+            );
             let response = ui
                 .add(egui::DragValue::new(&mut self.domain.downstream_chords))
                 .labelled_by(label.id);
@@ -1723,7 +1731,14 @@ impl GeometryWorkspace {
             }
             _ => {}
         }
-        if ui.button("Add Refinement Box").clicked() {
+        let add_box = ui
+            .horizontal(|ui| {
+                let clicked = ui.button("Add Refinement Box").clicked();
+                crate::help::field_help(ui, crate::hid!("geometry.refinement_box"));
+                clicked
+            })
+            .inner;
+        if add_box {
             self.add_refinement_box();
         }
         if let Some(problem) = &self.add_box_problem {
@@ -1733,7 +1748,11 @@ impl GeometryWorkspace {
         self.render_refinement_boxes(ui);
 
         ui.separator();
-        ui.label("Material point (checked before meshing)");
+        crate::help::label_with_info(
+            ui,
+            "Material point (checked before meshing)",
+            crate::hid!("geometry.material_point"),
+        );
         ui.horizontal(|ui| {
             ui.label("X");
             ui.add(egui::DragValue::new(&mut self.material_point[0]).speed(0.1));

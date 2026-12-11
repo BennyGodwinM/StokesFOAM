@@ -1,0 +1,296 @@
+# Mesh Workspace (S-02) settings. Every default and limit here is the one in crates/meshing
+# (case_writer.rs, resolution_defaults.rs, refinement_shells.rs, refinement_zone.rs, yplus.rs).
+# Schema: crates/app/src/help/catalog.rs.
+
+[[topic]]
+id = "mesh.base_cell_size"
+title = "Base cell size"
+summary = "The edge length of the background (blockMesh) cells that fill the domain before any refinement. Every refinement level halves it."
+unit = "project length unit"
+typical = "Default: the geometry's largest extent ÷ 2. Typically 1/2 to 1/20 of the body length."
+effect = "Sets the far-field cell size and the reference for every level: level L cells are base ÷ 2^L. Halving it multiplies the background cell count by 8."
+risk = "Too large: refinement needs high levels and the transition is abrupt. Too small: millions of background cells far from the body; above 5000 cells along one axis is refused."
+how_to_choose = "Keep the default unless the far field needs resolving (a wake far downstream). Change surface levels to resolve the body, not the base size."
+values = [["Coarse preset", "1.5 × default"], ["Medium preset", "default (largest extent ÷ 2)"], ["Fine preset", "0.75 × default"]]
+theory = '''
+background cells per axis:  n_i = ceil(L_i / Δ_0)
+cell size at level L:       Δ_L = Δ_0 / 2^L
+'''
+dictionary = "blockMeshDict › blocks › hex (…) (nx ny nz)"
+guide = "21-s02-mesh#base-cell-size"
+
+[[topic]]
+id = "mesh.surface_levels"
+title = "Surface refinement levels (Min, Max)"
+summary = "How many times cells touching a surface region are halved. Min applies over the whole region; Max where the surface turns sharper than the 30° feature angle."
+unit = "level (0–10); cell size = base ÷ 2^level"
+typical = "Default per region: the smallest level whose cell is ≤ the region's smallest extent ÷ 10, with Min = Max. Wing box reference case: 6/6."
+effect = "Resolves the surface: each level halves the surface cell size and multiplies cells near the surface by about 4 (they refine on the surface, not through the volume)."
+risk = "Too low: curvature and thin edges are faceted, forces biased. Too high: cell count explodes (8× per level in a volume). Min above Max is refused."
+how_to_choose = "Raise Max for sharp edges (trailing edges, corners) and Min where the whole surface needs resolving. Check the result with a convergence study."
+values = [["Coarse preset", "default − 1"], ["Medium preset", "default"], ["Fine preset", "default + 1"]]
+theory = '''
+surface cell size:  Δ_s = Δ_0 / 2^Min
+feature cells:      Δ_f = Δ_0 / 2^Max  where the surface angle > resolveFeatureAngle (30°)
+'''
+dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementSurfaces.geometryShape.regions.<patch>.level (Min Max)"
+guide = "21-s02-mesh#surface-refinement"
+
+[[topic]]
+id = "mesh.near_surface"
+title = "Near-surface refinement (automatic)"
+summary = "A distance band around the surface that StokesFOAM adds so snappyHexMesh finds the surface at every level up to the lowest Min level."
+unit = "project length unit"
+typical = "Level k reaches a distance of base ÷ 2^(k−1) from the surface, for k = 1 … lowest Min."
+effect = "Grades cells smoothly from the background to the surface level; shown under Surface refinement and recorded with each run."
+risk = "None to set; it is listed so the written dictionary holds no unseen refinement."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.geometryShape (mode distance)"
+guide = "21-s02-mesh#surface-refinement"
+
+[[topic]]
+id = "mesh.refinement_zone"
+title = "Refinement zone"
+summary = "A box, sphere, cylinder or closed STL surface inside which every cell is refined to the zone's level."
+unit = "project length unit; level 0–10"
+typical = "Level 2–4 over the near wake, a gap, or a region with strong gradients."
+effect = "Cells inside are refined to base ÷ 2^level (snappyHexMesh mode inside)."
+risk = "A large zone at a high level multiplies the cell count by 8 per level. A zone outside the domain or a surface that is not closed is refused."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.zone<N> (mode inside)"
+guide = "21-s02-mesh#refinement-zones"
+
+[[topic]]
+id = "mesh.geometry_box_level"
+title = "Refinement box level"
+summary = "The level of a refinement box drawn on the Geometry Workspace."
+unit = "level (0–10)"
+typical = "Default 2 (cells a quarter of the base size)."
+effect = "Every cell inside the box becomes base ÷ 2^level."
+risk = "Each level above what the wake needs multiplies the box's cells by 8."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.geometryBox<N>"
+guide = "21-s02-mesh#refinement-zones"
+
+[[topic]]
+id = "mesh.shells"
+title = "Refinement shells"
+summary = "Layers of refinement that grow outward from the whole surface, each one level coarser than the one inside it, so cells grade from fine at the body to coarse far away."
+unit = "—"
+typical = "Off by default. When on: 2–4 shells, growth ratio 2."
+effect = "Shell k reaches inner distance × ratio^(k−1) from the surface at level (surface Max − k). Merged with the automatic near-surface band: the higher level wins at each distance."
+risk = "Many shells or a large inner distance can exceed the 50 million cell limit (maxGlobalCells); that is refused before meshing."
+theory = '''
+d_k = d_1 · r^(k−1)      level_k = Max − k      k = 1 … N  (N ≤ 5)
+'''
+related = ["mesh.shell_inner_distance", "mesh.shell_growth_ratio", "mesh.shell_count"]
+dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.geometryShape (mode distance)"
+guide = "21-s02-mesh#refinement-shells"
+
+[[topic]]
+id = "mesh.shell_inner_distance"
+title = "Shell inner distance"
+summary = "Distance from the surface to the outer edge of the first (finest) shell."
+unit = "project length unit"
+typical = "About 0.05–0.2 of the body length."
+effect = "Sets how thick the finest band around the body is; every later shell scales from it."
+risk = "Too large: the finest band holds most of the cells. Must be greater than 0."
+dictionary = "snappyHexMeshDict › refinementRegions.geometryShape.levels ((d_1 level) …)"
+guide = "21-s02-mesh#refinement-shells"
+
+[[topic]]
+id = "mesh.shell_growth_ratio"
+title = "Shell growth ratio"
+summary = "Each shell reaches this many times the distance of the shell inside it."
+unit = "dimensionless (> 1)"
+typical = "1.5–3; 2 matches the halving of cell size between levels."
+effect = "Higher ratio: fewer, thicker coarse shells and faster grading."
+risk = "Close to 1: shells crowd together and the cell size jumps; must be above 1."
+guide = "21-s02-mesh#refinement-shells"
+
+[[topic]]
+id = "mesh.shell_count"
+title = "Number of shells"
+summary = "How many shells to add, from 1 to 5."
+unit = "count"
+typical = "2–4."
+effect = "Each shell adds a band one level coarser than the one inside it."
+risk = "More shells than the surface Max level allows would reach below level 0; more than 5 is refused."
+guide = "21-s02-mesh#refinement-shells"
+
+[[topic]]
+id = "mesh.layers"
+title = "Boundary layers per wall patch"
+summary = "The number of prism layers snappyHexMesh extrudes from every wall patch to resolve the near-wall velocity profile."
+unit = "count (1–50)"
+typical = "Default 3 (motorBike tutorial uses 1). 5–10 for a resolved boundary layer."
+effect = "More layers resolve the wall gradient (skin friction, separation) better and set the first-cell height together with the thickness settings."
+risk = "Too few: wall shear and separation are poorly predicted. Too many: layers collapse at corners (low coverage) and the cell count rises."
+how_to_choose = "Pick the first-cell height from the y+ calculator, then the layer count and expansion ratio that reach about the local cell size."
+values = [["Coarse preset", "2"], ["Medium / Fine presets", "3"], ["Fine + layers preset", "8"]]
+dictionary = "snappyHexMeshDict › addLayersControls.layers.<patch>.nSurfaceLayers"
+guide = "21-s02-mesh#boundary-layers"
+
+[[topic]]
+id = "mesh.expansion_ratio"
+title = "Layer expansion ratio"
+summary = "How much thicker each layer is than the one below it."
+unit = "dimensionless (1–3)"
+typical = "Default 1.2; 1.1–1.3 for a smooth boundary layer."
+effect = "With finalLayerThickness it sets every layer's height: t_i = t_1 · r^(i−1)."
+risk = "Above about 1.3 the jump between layers degrades accuracy; 1.0 needs many layers to reach the cell size."
+theory = '''
+layer i:      t_i = t_1 · r^(i−1)
+total height: T = t_1 (r^N − 1)/(r − 1)
+'''
+dictionary = "snappyHexMeshDict › addLayersControls.expansionRatio"
+guide = "21-s02-mesh#boundary-layers"
+
+[[topic]]
+id = "mesh.final_layer_thickness"
+title = "Final layer thickness"
+summary = "Thickness of the outermost layer, relative to the cell next to it (relativeSizes true)."
+unit = "fraction of the local cell size (0–1]"
+typical = "Default 0.3; 0.3–0.5."
+effect = "Fixes the layer stack from the outside in: with the count and expansion ratio it sets the first-cell height and so the wall y+."
+risk = "Too large: an abrupt jump to the outer cells. Too small: very thin first cells, high aspect ratio."
+dictionary = "snappyHexMeshDict › addLayersControls.finalLayerThickness"
+guide = "21-s02-mesh#boundary-layers"
+
+[[topic]]
+id = "mesh.min_thickness"
+title = "Minimum layer thickness"
+summary = "Overall layer thickness below which a face gets no layers, relative to the local cell size."
+unit = "fraction of the local cell size (> 0, ≤ final layer thickness)"
+typical = "Default 0.1."
+effect = "Lower values keep layers in tight corners; higher values drop layers where they would be squeezed."
+risk = "Too high: layer coverage drops. Too low: collapsed, poor-quality layer cells are kept."
+dictionary = "snappyHexMeshDict › addLayersControls.minThickness"
+guide = "21-s02-mesh#boundary-layers"
+
+[[topic]]
+id = "mesh.layer_coverage"
+title = "Layer coverage"
+summary = "For each wall patch, the share of faces that received the requested layers, as snappyHexMesh reports it."
+unit = "%"
+typical = "Above 90 % on a clean surface."
+effect = "Shows where layers collapsed (corners, thin gaps)."
+risk = "Low coverage on a patch whose forces matter makes its wall shear unreliable."
+guide = "21-s02-mesh#layer-coverage"
+
+[[topic]]
+id = "mesh.stage_castellated"
+title = "Castellate stage"
+summary = "snappyHexMesh refines the background cells near surfaces and inside zones, then removes the cells inside the body (the side without the material point)."
+unit = "—"
+typical = "The longest stage on a fine mesh."
+effect = "Produces a stair-stepped (castellated) mesh at the requested levels."
+risk = "Exceeding maxGlobalCells stops refinement early; a material point inside the body meshes the inside."
+dictionary = "snappyHexMeshDict › castellatedMesh true; castellatedMeshControls"
+guide = "21-s02-mesh#what-happens-when-you-click-mesh"
+
+[[topic]]
+id = "mesh.stage_snap"
+title = "Snap stage"
+summary = "snappyHexMesh moves the castellated boundary points onto the surface and its feature edges, then relaxes the mesh to keep quality."
+unit = "—"
+typical = "Tolerance 2, 30 solve iterations, implicit feature snapping."
+effect = "The mesh boundary follows the true surface; sharp edges are captured by feature snapping."
+risk = "Very fine features below the surface level are smoothed over; poor snapping shows up as high skewness."
+dictionary = "snappyHexMeshDict › snap true; snapControls"
+guide = "21-s02-mesh#what-happens-when-you-click-mesh"
+
+[[topic]]
+id = "mesh.stage_layers"
+title = "Add layers stage"
+summary = "snappyHexMesh shrinks the mesh away from the walls and extrudes prism layers into the gap."
+unit = "—"
+typical = "Layer coverage above 90 %."
+effect = "Gives the near-wall resolution the turbulence model's wall treatment needs."
+risk = "Where quality limits would be broken, layers are removed (lower coverage)."
+dictionary = "snappyHexMeshDict › addLayers true; addLayersControls"
+guide = "21-s02-mesh#boundary-layers"
+
+[[topic]]
+id = "mesh.core_count"
+title = "Parallel core count"
+summary = "How many processes snappyHexMesh (and the solver) runs on. Above 1 the case is split with decomposePar and joined again afterwards."
+unit = "cores (1–256)"
+typical = "Default: physical cores − 1, leaving one for the desktop."
+effect = "Roughly divides the wall-clock time; one project value shared by the Mesh and Run screens."
+risk = "More processes than physical cores slows the run (hyper-threads compete); a very small mesh on many cores spends its time communicating."
+dictionary = "system/decomposeParDict › numberOfSubdomains"
+guide = "21-s02-mesh#parallel-core-count"
+
+[[topic]]
+id = "mesh.yplus_target"
+title = "y+ calculator"
+summary = "Estimates the first-cell height that gives a target y+ on a flat plate of the reference length, from the flat-plate skin friction Cf = 0.026 Re^(−1/7)."
+unit = "m (result); inputs SI"
+typical = "Target y+ 30–300 for the wall functions this case writes (nutkWallFunction); y+ ≈ 1 to resolve the viscous sublayer with kOmegaSST. Avoid 5–30."
+effect = "Gives the first-layer height to aim for with the layer settings."
+risk = "It is a flat-plate estimate: separated or strongly accelerated flow has a different local y+. Check y+ in Post-Processing."
+theory = '''
+Re = U L / ν
+Cf = 0.026 Re^(−1/7)
+τ_w = ½ Cf ρ U²      u_τ = sqrt(τ_w / ρ)
+y_1 = y+ ν / u_τ
+'''
+guide = "21-s02-mesh#y-plus-calculator"
+
+[[topic]]
+id = "mesh.max_global_cells"
+title = "maxGlobalCells"
+summary = "The total cell count above which snappyHexMesh stops refining. StokesFOAM writes 50 000 000 and checks the shells' estimate against it before meshing."
+unit = "cells"
+typical = "50 000 000 (fixed)."
+effect = "A safety limit: refinement stops before memory runs out."
+risk = "A mesh that hits it is under-refined without an error from snappyHexMesh; the shells check refuses such settings up front."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.maxGlobalCells"
+advanced = true
+guide = "21-s02-mesh#refinement-shells"
+
+[[topic]]
+id = "mesh.max_local_cells"
+title = "maxLocalCells"
+summary = "Per-process cell count above which refinement switches to a slower, balanced mode."
+unit = "cells"
+typical = "10 000 000 (fixed)."
+effect = "Keeps one process from running out of memory during refinement."
+risk = "None at this value for desktop meshes."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.maxLocalCells"
+advanced = true
+guide = "21-s02-mesh#mesh-resolution"
+
+[[topic]]
+id = "mesh.n_cells_between_levels"
+title = "nCellsBetweenLevels"
+summary = "The number of cells kept at each level before the next level starts: the buffer between refinement levels."
+unit = "cells"
+typical = "3 (fixed; pinned by the wing box reference case)."
+effect = "Higher values grade the mesh more gently at the cost of more cells."
+risk = "1 gives abrupt size jumps that degrade accuracy."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.nCellsBetweenLevels"
+advanced = true
+guide = "21-s02-mesh#mesh-resolution"
+
+[[topic]]
+id = "mesh.resolve_feature_angle"
+title = "resolveFeatureAngle"
+summary = "Surface cells whose normals differ by more than this angle are refined to the region's Max level."
+unit = "degrees"
+typical = "30 (fixed)."
+effect = "Lower: more of the surface counts as a feature and gets Max level."
+risk = "Too high: sharp edges stay at Min level and are rounded off."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.resolveFeatureAngle"
+advanced = true
+guide = "21-s02-mesh#surface-refinement"
+
+[[topic]]
+id = "mesh.max_non_ortho_snappy"
+title = "meshQualityControls.maxNonOrtho"
+summary = "The non-orthogonality snappyHexMesh will not exceed while snapping and adding layers."
+unit = "degrees"
+typical = "70 (fixed), matching the Mesh Check limit."
+effect = "Points that would push a face above it are not moved; layers that would are removed."
+risk = "None at this value; raising it trades layer coverage for solver robustness."
+dictionary = "snappyHexMeshDict › meshQualityControls.maxNonOrtho"
+advanced = true
+guide = "21-s02-mesh#the-mesh-check-table"

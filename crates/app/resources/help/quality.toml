@@ -1,0 +1,135 @@
+# Mesh Check table rows. Limits are crates/meshing/src/quality_parser.rs's constants (OpenFOAM's
+# own checkMesh thresholds). Schema: crates/app/src/help/catalog.rs.
+
+[[topic]]
+id = "quality.gate"
+title = "Mesh quality gate"
+summary = "Case Setup unlocks when every non-advisory Mesh Check row passes, or when you record a justified override."
+unit = "—"
+typical = "All rows Pass; advisory rows may show 'Advisory, not a failure'."
+effect = "Stops a case being set up on a mesh checkMesh rejects, unless the reason is written into the change history."
+risk = "Overriding a failed non-orthogonality or skewness check often gives a run that diverges or converges to a biased answer. A Named patches failure cannot be overridden."
+guide = "21-s02-mesh#gate-override-and-case-setup"
+
+[[topic]]
+id = "quality.non_orthogonality"
+title = "Non-orthogonality"
+summary = "The largest angle between the line joining two cell centres and the normal of the face between them, over all faces."
+unit = "degrees"
+typical = "Pass at max 70. Below 40 is good; snappyHexMesh meshes usually show 50–65 at refinement transitions."
+effect = "High values reduce the accuracy of the diffusion (Laplacian) terms and need non-orthogonal correctors."
+risk = "Above 70 the pressure equation converges slowly or diverges; above 80–85 runs usually fail."
+theory = '''
+θ_f = arccos( (d · S_f) / (|d| |S_f|) )
+d = C_N − C_P (cell-centre vector),  S_f = face area vector
+'''
+dictionary = "checkMesh › Mesh non-orthogonality Max"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.skewness"
+title = "Skewness"
+summary = "How far the line between two cell centres misses the centre of their shared face, relative to the cell size."
+unit = "dimensionless"
+typical = "Pass at max 4. Below 1 is good."
+effect = "High skewness adds interpolation error to face values (convection and gradients)."
+risk = "Above 4 gradients and fluxes are inaccurate and the run can become unstable."
+dictionary = "checkMesh › Max skewness"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.aspect_ratio"
+title = "Aspect ratio"
+summary = "Ratio of a cell's longest to its shortest dimension, maximum over all cells."
+unit = "dimensionless"
+typical = "Pass at max 1000. Layer cells are deliberately stretched (10–500)."
+effect = "High aspect ratio is fine aligned with the flow (boundary layers) but slows convergence elsewhere."
+risk = "Above 1000 linear solvers converge slowly and errors grow where the flow crosses the long side."
+dictionary = "checkMesh › Max aspect ratio"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.min_volume"
+title = "Min volume"
+summary = "The smallest cell volume in the mesh."
+unit = "m³"
+typical = "Must be greater than 0."
+effect = "A zero or negative volume is a broken (inverted) cell."
+risk = "The solver cannot run on inverted cells: the check always fails the gate."
+dictionary = "checkMesh › Min volume"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.volume_ratio"
+title = "Volume ratio"
+summary = "The smallest ratio of the volumes of two neighbouring cells (checkMesh -allGeometry)."
+unit = "dimensionless"
+typical = "Pass at min 0.01. Refinement transitions give about 0.125 (one level)."
+effect = "Sudden size jumps between neighbours add truncation error."
+risk = "Below 0.01 the jump is large enough to hurt accuracy and stability."
+dictionary = "checkMesh -allGeometry › Face volume ratio : minimum"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.face_tets"
+title = "Face tets (advisory)"
+summary = "Faces whose tetrahedral decomposition has low-quality or negative-volume tets (checkMesh -allGeometry)."
+unit = "faces"
+typical = "0. Advisory: never fails the gate."
+effect = "Used for particle tracking and some interpolation; bad tets can upset the solver."
+risk = "Many bad face tets near a wall can slow convergence."
+dictionary = "checkMesh -allGeometry › Error in face tets"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.cell_determinant"
+title = "Cell determinant (advisory)"
+summary = "A measure of how well a cell's faces span all three directions; near 0 means a nearly flat cell."
+unit = "dimensionless"
+typical = "Advisory threshold: min 0.001."
+effect = "Low values make cell gradients ill-conditioned."
+risk = "Below 0.001 gradients in that cell are unreliable; the solver can destabilise."
+dictionary = "checkMesh -allGeometry › Cell determinant (wellposedness)"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.concave_cells"
+title = "Concave cells (advisory)"
+summary = "Cells with a face that bends inward, by the face-plane test of checkMesh -allGeometry."
+unit = "cells"
+typical = "Always above 0 on snappyHexMesh meshes: split-hex cells at every level transition trigger it. Advisory."
+effect = "Informational on snappyHexMesh meshes."
+risk = "Low on its own; plain checkMesh reports Mesh OK for the same mesh."
+dictionary = "checkMesh -allGeometry › Concave cells"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.interpolation_weight"
+title = "Interpolation weight (advisory)"
+summary = "The smallest linear interpolation weight of a face between its two cells (0.5 is an evenly placed face)."
+unit = "dimensionless"
+typical = "Advisory threshold: min 0.05."
+effect = "Very small weights mean one cell is much larger than its neighbour across the face."
+risk = "Below 0.05 face values are dominated by one cell and interpolation error grows."
+dictionary = "checkMesh -allGeometry › Face interpolation weight"
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.named_patches"
+title = "Named patches"
+summary = "StokesFOAM's own check: each patch named on the Geometry Workspace has at least one face in the mesh."
+unit = "—"
+typical = "Every named patch has faces."
+effect = "A patch with no faces would get a boundary condition on nothing, and its forces would be zero."
+risk = "Cannot be overridden: fix the patch (or the domain) and re-mesh."
+guide = "21-s02-mesh#the-mesh-check-table"
+
+[[topic]]
+id = "quality.other_checks"
+title = "Other checkMesh checks"
+summary = "Failures checkMesh counts that have no row of their own (for example topology problems)."
+unit = "checks"
+typical = "0 failed."
+effect = "Keeps a checkMesh failure from reading as a passing mesh."
+risk = "Read the mesh log to see which check failed."
+guide = "21-s02-mesh#the-mesh-check-table"

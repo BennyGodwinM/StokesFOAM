@@ -89,6 +89,17 @@ impl DerivedField {
         DerivedField::YPlus,
     ];
 
+    /// The help topic that explains this field.
+    pub fn help_topic(&self) -> &'static str {
+        match self {
+            DerivedField::TotalPressure => crate::hid!("post.total_pressure"),
+            DerivedField::Vorticity => crate::hid!("post.vorticity"),
+            DerivedField::QCriterion => crate::hid!("post.q_criterion"),
+            DerivedField::WallShearStress => crate::hid!("post.wall_shear"),
+            DerivedField::YPlus => crate::hid!("post.yplus"),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             DerivedField::TotalPressure => "Total pressure",
@@ -1423,18 +1434,21 @@ impl PostProcessing {
     /// selected one at the picked point (its stored value; see `selected_field_value_text`).
     pub fn render_field_selector(&mut self, ui: &mut egui::Ui) {
         let before = self.selected_field;
-        egui::ComboBox::from_label(FIELD_SELECTOR_LABEL)
-            .selected_text(self.selected_field.label())
-            .show_ui(ui, |ui| {
-                for field in DerivedField::ALL {
-                    crate::widgets::selectable::selectable_value(
-                        ui,
-                        &mut self.selected_field,
-                        field,
-                        field.label(),
-                    );
-                }
-            });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label(FIELD_SELECTOR_LABEL)
+                .selected_text(self.selected_field.label())
+                .show_ui(ui, |ui| {
+                    for field in DerivedField::ALL {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut self.selected_field,
+                            field,
+                            field.label(),
+                        );
+                    }
+                });
+            crate::help::field_help(ui, self.selected_field.help_topic());
+        });
         if self.selected_field != before {
             self.refresh_view();
         }
@@ -1526,7 +1540,11 @@ impl PostProcessing {
             return;
         };
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(AXIS_TABLE_TITLE).strong());
+        crate::help::label_with_info(
+            ui,
+            egui::RichText::new(AXIS_TABLE_TITLE).strong(),
+            crate::hid!("post.cd"),
+        );
         ui.label(format!(
             "Drag direction {}, lift direction {}, pitch axis {} (lift x drag), from Case Setup.",
             crate::screens::case_setup_wizard::vector_display(axes.drag),

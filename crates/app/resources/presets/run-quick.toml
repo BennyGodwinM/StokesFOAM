@@ -1,0 +1,8 @@
+name = "Quick look"
+kind = "run"
+description = "Stop once Cd changes less than 1% over 50 iterations: a trend, not a result."
+
+[run]
+quantity = "Cd"
+tolerance_percent = 1.0
+window = 50

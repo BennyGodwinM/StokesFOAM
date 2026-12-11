@@ -1,0 +1,8 @@
+name = "Converged"
+kind = "run"
+description = "Stop once Cd changes less than 0.1% over 100 iterations; the default rule."
+
+[run]
+quantity = "Cd"
+tolerance_percent = 0.1
+window = 100

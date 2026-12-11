@@ -1,0 +1,12 @@
+name = "Medium"
+kind = "mesh"
+description = "The geometry-derived defaults: base cells at half the largest extent, derived surface levels, 3 layers."
+
+[mesh]
+base_cell_size_factor = 1.0
+level_offset_min = 0
+level_offset_max = 0
+layers = 3
+expansion_ratio = 1.2
+final_layer_thickness = 0.3
+min_thickness = 0.1

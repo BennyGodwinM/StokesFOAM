@@ -629,14 +629,30 @@ impl RunMonitoring {
     pub fn render_run_settings(&mut self, ui: &mut egui::Ui) -> RunSettingsAction {
         let mut action = RunSettingsAction::default();
         ui.label("Run settings");
-        self.cores.ui(ui, "Core count", run_core_count_field_id());
+        ui.horizontal(|ui| {
+            self.cores.ui(ui, "Core count", run_core_count_field_id());
+            crate::help::field_help(ui, crate::hid!("run.cores"));
+        });
 
-        ui.checkbox(&mut self.convergence_enabled, "Stop on monitored quantity");
+        // Presets fill the convergence rule below and apply it with the same Apply.
+        crate::presets::picker(
+            ui,
+            &mut crate::presets::apply::RunTarget { run: self },
+            crate::hid!("presets"),
+        );
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.convergence_enabled, "Stop on monitored quantity");
+            crate::help::field_help(ui, crate::hid!("run.convergence_monitor"));
+        });
         if self.convergence_enabled {
             let focus = self.focus_convergence_field.take();
             let error = self.convergence_error.clone();
             egui::Grid::new("convergence_criterion_grid").show(ui, |ui| {
-                let label = ui.label("Quantity");
+                let label = crate::help::label_with_info(
+                    ui,
+                    "Quantity",
+                    crate::hid!("run.convergence_monitor"),
+                );
                 egui::ComboBox::from_id_source("convergence_quantity")
                     .selected_text(self.convergence_quantity.label())
                     .show_ui(ui, |ui| {
@@ -656,19 +672,21 @@ impl RunMonitoring {
                     .response
                     .labelled_by(label.id);
                 ui.end_row();
-                for (field, text, caption) in [
+                for (field, text, caption, help) in [
                     (
                         ConvergenceField::Tolerance,
                         &mut self.convergence_tolerance_percent,
                         "Tolerance (%)",
+                        crate::hid!("run.convergence_tolerance"),
                     ),
                     (
                         ConvergenceField::Window,
                         &mut self.convergence_window,
                         "Window (iterations)",
+                        crate::hid!("run.convergence_window"),
                     ),
                 ] {
-                    let label = ui.label(caption);
+                    let label = crate::help::label_with_info(ui, caption, help);
                     ui.horizontal(|ui| {
                         let response = ui
                             .add(egui::TextEdit::singleline(text).id(convergence_field_id(field)))

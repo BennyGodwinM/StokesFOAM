@@ -1,0 +1,94 @@
+# Screen topics: what F1 opens on each workflow tab. Each lists the fields it explains under
+# "Related". Schema: see crates/app/src/help/catalog.rs.
+
+[[topic]]
+id = "screen.geometry"
+title = "Geometry Workspace (S-01)"
+summary = "Import a surface (STL), check it is watertight, name the faces that become boundary patches, and size the flow domain around it."
+unit = "—"
+typical = "One closed STL surface in the project's length unit; 10 chords upstream and 20 downstream for an external aerodynamics case."
+effect = "Everything later is built on this surface: the mesh follows its faces, each named patch becomes a boundary in Case Setup, and the domain box sets the far-field distance."
+risk = "An open surface, faces left unnamed, or a domain too close to the body give a mesh that leaks, a boundary condition on the wrong faces, or a far field that blocks the flow."
+how_to_choose = "Work top to bottom: create the project (its unit), import, repair or wrap until the surface is watertight, name patches, then set the domain and refinement boxes and the material point."
+related = ["geometry.patches", "geometry.domain_upstream", "geometry.domain_downstream", "geometry.refinement_box", "geometry.material_point", "geometry.units"]
+guide = "20-s01-geometry#purpose"
+
+[[topic]]
+id = "screen.mesh"
+title = "Mesh Workspace (S-02)"
+summary = "Builds a hex-dominant mesh around the surface with blockMesh (background block) and snappyHexMesh (castellate, snap, add layers), then grades it with checkMesh."
+unit = "—"
+typical = "Start from the geometry-derived resolution (Medium preset), mesh, read the Mesh Check table, then refine."
+effect = "The base cell size and surface levels set the cell count and how well the surface is resolved; the layer settings set the near-wall resolution and so the y+ the solver sees."
+risk = "Too coarse: features and boundary layers are not resolved and forces are wrong. Too fine: the run exhausts memory or takes hours. Poor quality cells (non-orthogonality, skewness) slow or destabilise the solver."
+how_to_choose = "Pick a preset, mesh, check quality and layer coverage, then refine where the result is sensitive. Confirm with a convergence study (History & Trust) before trusting a number."
+values = [["Quick look", "Coarse preset: tens of thousands of cells"], ["Design comparison", "Medium preset (geometry-derived defaults)"], ["Report number", "Fine + layers, then a GCI study"]]
+theory = '''
+cell size at level L:   Δ_L = Δ_0 / 2^L      (Δ_0 = base cell size)
+cells per refined cell: 8 in 3D (2 per axis)
+'''
+related = ["mesh.base_cell_size", "mesh.surface_levels", "mesh.refinement_zone", "mesh.shells", "mesh.layers", "mesh.expansion_ratio", "mesh.final_layer_thickness", "mesh.min_thickness", "mesh.stage_castellated", "mesh.stage_snap", "mesh.stage_layers", "mesh.core_count", "mesh.yplus_target", "quality.gate"]
+guide = "21-s02-mesh#purpose"
+
+[[topic]]
+id = "screen.case_setup"
+title = "Case Setup (S-03)"
+summary = "Turns the mesh into a runnable steady incompressible RANS (simpleFoam) case: patch roles, flow inputs, turbulence model, force monitoring and numerical schemes."
+unit = "—"
+typical = "Inlet and outlet (or one Freestream far field), Wall on the body, 5 % intensity, kOmegaSST, upwind schemes for the first run."
+effect = "Solve writes 0/, constant/ and system/ dictionaries that both OpenFOAM v2406 and OpenFOAM 11 read unedited."
+risk = "A wrong role (an outlet set as inlet), a velocity in the wrong unit, or a reference area that does not match the coefficient's convention gives a case that runs but answers the wrong question."
+how_to_choose = "Step through the four steps; each blocks Next until its fields are valid. Review shows every value before anything is written."
+related = ["case.solver_family", "case.patch_role", "case.inlet_velocity", "case.reynolds_number", "case.mach_number", "case.turbulence_intensity", "case.length_scale", "case.kinematic_viscosity", "case.turbulence_model", "case.force_monitoring", "case.angle_of_attack", "case.div_scheme", "case.grad_scheme", "case.laplacian_scheme"]
+guide = "22-s03-case-setup#purpose"
+
+[[topic]]
+id = "screen.run"
+title = "Run & Monitor (S-04)"
+summary = "Runs simpleFoam (in parallel when the core count is above 1), plots residuals and force coefficients live, and stops when the run converges or you stop it."
+unit = "—"
+typical = "Physical cores − 1; stop on Cd changing less than 0.1 % over 100 iterations."
+effect = "Each run is recorded in the Run History with its settings, status and log."
+risk = "A run judged on residuals alone may stop before the forces settle; a tolerance that is too loose reports a number that is still drifting."
+related = ["run.cores", "run.residual_control", "run.convergence_monitor", "run.convergence_tolerance", "run.convergence_window", "run.end_time", "run.write_interval", "run.relaxation", "run.linear_solvers", "post.residuals"]
+guide = "23-s04-run-monitoring#purpose"
+
+[[topic]]
+id = "screen.post"
+title = "Post-Processing (S-05)"
+summary = "Shows the converged fields on the mesh, cut planes and probes, derived fields (total pressure, vorticity, Q-criterion, wall shear stress, y+) and the force breakdown."
+unit = "—"
+typical = "Check y+ on the walls first, then Cd and Cl against the run's convergence, then the flow pictures."
+effect = "Nothing here changes the case; the report exports what is shown."
+risk = "Reading a picture from a run that has not converged, or forces from a mesh whose y+ does not match the wall treatment, gives a confident wrong answer."
+related = ["post.cd", "post.cl", "post.cm", "post.yplus", "post.wall_shear", "post.total_pressure", "post.vorticity", "post.q_criterion", "post.residuals"]
+guide = "24-s05-post-processing#purpose"
+
+[[topic]]
+id = "screen.history"
+title = "History & Trust (S-06)"
+summary = "The change history of every edit, with suppress and restore; the mesh convergence (GCI) study; and the credibility record that states what was verified."
+unit = "—"
+typical = "Run a three-mesh study at ratio √2 before reporting a number; a GCI under the stated tolerance passes."
+effect = "The study re-meshes and re-runs the case at three resolutions and reports the discretisation uncertainty of Cd, Cl or Cm."
+risk = "A number reported without a study has an unknown mesh error; a study outside the asymptotic range understates it."
+related = ["trust.gci", "trust.refinement_ratio", "trust.observed_order", "trust.extrapolated_value", "trust.asymptotic_range", "trust.tolerance", "trust.credibility_record"]
+guide = "25-s06-history-trust#purpose"
+
+[[topic]]
+id = "presets"
+title = "Presets"
+summary = "A named set of values for one group of fields (mesh resolution, schemes, inflow turbulence, convergence rule). Applying one shows exactly what changes first."
+unit = "—"
+typical = "Mesh: Coarse, Medium, Fine, Fine + layers. Schemes: Robust start, Standard, Accurate. Inflow: 1, 5, 10 %. Convergence: Quick look, Converged, Tight convergence."
+effect = "Apply sets only the fields the preset names; every other field keeps its value. Mesh and Case Setup presets are one Undo step and one change-history entry."
+risk = "A preset is a starting point, not a validated setting for your case: check the mesh quality, y+ and convergence after applying one."
+how_to_choose = "Pick the preset closest to the question you are asking, then tune fields by hand. The picker shows Custom once the fields match no preset; Presets… > Save as my preset keeps your values for later projects. Built-in presets are read-only: duplicate one to edit it. Presets export and import as TOML files."
+values = [["First run on a new geometry", "Coarse mesh, Robust start schemes"], ["Design comparison", "Medium mesh, Standard schemes"], ["Number for a report", "Fine + layers, Accurate schemes, Tight convergence"]]
+theory = '''
+mesh presets scale the geometry-derived defaults:
+  base cell size = factor × (largest extent / 2)
+  surface level  = derived level + offset   (clamped to 0..10)
+'''
+related = ["screen.mesh", "mesh.base_cell_size", "mesh.surface_levels", "mesh.layers", "case.div_scheme", "case.turbulence_intensity", "run.convergence_tolerance"]
+guide = "04-interface-tour#presets"
