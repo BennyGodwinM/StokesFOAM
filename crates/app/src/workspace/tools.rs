@@ -116,7 +116,8 @@ pub const TOOLS: [ToolSpec; 12] = [
         ToolKind::Core,
         "🗐",
         Edge::Bottom,
-        (200.0, 28.0),
+        // Tall enough for a few log lines: a docked log is never squeezed to one row.
+        (200.0, 120.0),
         (600.0, 200.0),
     ),
     spec(

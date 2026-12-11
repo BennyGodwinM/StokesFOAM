@@ -15,9 +15,9 @@ pub fn geometry_default() -> DockState<String> {
     let mut state = new_dock(vec![tools::VIEWPORT.to_string()]);
     let surface = state.main_surface_mut();
     let [viewport, _props] =
-        surface.split_right(NodeIndex::root(), 0.86, vec![tools::PROPERTIES.to_string()]);
-    let [viewport, _tree] = surface.split_left(viewport, 0.15, vec![tools::MODEL_TREE.to_string()]);
-    let [_viewport, _log] = surface.split_below(viewport, 0.86, vec![tools::LOG.to_string()]);
+        surface.split_right(NodeIndex::root(), 0.87, vec![tools::PROPERTIES.to_string()]);
+    let [viewport, _tree] = surface.split_left(viewport, 0.17, vec![tools::MODEL_TREE.to_string()]);
+    let [_viewport, _log] = surface.split_below(viewport, 0.85, vec![tools::LOG.to_string()]);
     state
 }
 
@@ -30,7 +30,7 @@ fn geometry_focus() -> DockState<String> {
         0.82,
         vec![tools::PROPERTIES.to_string(), tools::LOG.to_string()],
     );
-    surface.split_left(viewport, 0.16, vec![tools::MODEL_TREE.to_string()]);
+    surface.split_left(viewport, 0.17, vec![tools::MODEL_TREE.to_string()]);
     state
 }
 

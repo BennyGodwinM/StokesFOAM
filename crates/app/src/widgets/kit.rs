@@ -351,8 +351,9 @@ pub fn page_header<R>(
 ) -> R {
     let tk = tokens(ui);
     let mut result = None;
-    // Short windows (the 1024 x 768 floor) put the tag beside the title instead of above it.
-    let compact = ui.ctx().screen_rect().height() < 960.0;
+    // The tag sits beside the title on one row at every window size, so the page's content
+    // (the 3D view above all, UIX-29) keeps the height.
+    let compact = true;
     ui.vertical(|ui| {
         if !compact {
             ui.label(font::label_tag(label_tag, color32(tk.accent)));
