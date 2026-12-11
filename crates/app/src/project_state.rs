@@ -619,6 +619,7 @@ pub(crate) mod tests {
                         expansion_ratio: 1.1,
                         final_layer_thickness: 0.4,
                         min_thickness: 0.2,
+                        first_layer_thickness_m: Some(2.5e-5),
                     },
                     feature_angle_deg: Some(45.0),
                     stages: meshing::case_writer::SnappyStages {

@@ -373,6 +373,7 @@ fn test_issue_118_the_populated_fixture_reaches_the_nested_structs() {
         "mesh.mesh_settings.zones[].shape.Cylinder.point1",
         "mesh.mesh_settings.zones[].shape.ClosedSurface.source",
         "mesh.mesh_settings.layers.n_surface_layers",
+        "mesh.mesh_settings.layers.first_layer_thickness_m",
         "mesh.mesh_settings.surface_levels[].patch",
         "case_setup.wizard.schemes.div_scheme",
         "case_setup.wizard.patch_roles[].role",

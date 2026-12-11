@@ -52,6 +52,16 @@ pub fn wall_face_coverage_text(c: &meshing::layer_coverage::WallFaceCoverage) ->
     )
 }
 
+/// MSH-13: the y-plus calculator's button that sizes the boundary layers from its result.
+pub const USE_FIRST_LAYER_LABEL: &str = "Use as first layer thickness";
+/// MSH-13: the button that goes back to layers sized relative to the cell.
+pub const RELATIVE_LAYERS_LABEL: &str = "Size layers relative to the cell";
+
+/// MSH-13: the layer settings' line while an absolute first layer is set.
+pub fn first_layer_text(t: f64) -> String {
+    format!("First layer thickness: {t:.3e} m (from the y-plus calculator)")
+}
+
 /// TOR-02-u3UOhXx / UX Baseline "Screen states": the Layer Coverage section when the last
 /// run's snappyHexMesh log has no layer-addition summary.
 pub const LAYER_COVERAGE_EMPTY_TEXT: &str =
@@ -1405,6 +1415,11 @@ impl MeshWorkspace {
             )
             .labelled_by(label.id);
             ui.end_row();
+            // MSH-13: an absolute first layer from the y-plus calculator replaces the relative
+            // final/minimum thicknesses.
+            if layers.first_layer_thickness_m.is_some() {
+                return;
+            }
             let label = ui.label("Final layer thickness (relative to cell)");
             ui.add(
                 egui::DragValue::new(&mut layers.final_layer_thickness)
@@ -1423,6 +1438,12 @@ impl MeshWorkspace {
             .labelled_by(label.id);
             ui.end_row();
         });
+        if let Some(t) = layers.first_layer_thickness_m {
+            ui.label(first_layer_text(t));
+            if ui.button(RELATIVE_LAYERS_LABEL).clicked() {
+                layers.first_layer_thickness_m = None;
+            }
+        }
         ui.weak(format!(
             "Default: {} layers, expansion {}, final layer {}, minimum {} (OpenFOAM motorBike \
              tutorial values).",
@@ -1476,7 +1497,13 @@ impl MeshWorkspace {
         ui.label(yplus::CF_FORMULA_STATEMENT);
         match &self.yplus_result {
             Some(Ok(value)) => {
+                let value = *value;
                 ui.label(format!("First-layer thickness: {value:.3e} m"));
+                // MSH-13: the result feeds the boundary layers.
+                if ui.button(USE_FIRST_LAYER_LABEL).clicked() {
+                    self.mesh_settings.layers.first_layer_thickness_m = Some(value);
+                    self.mesh_settings.stages.add_layers = true;
+                }
             }
             Some(Err(message)) if self.yplus_error.is_none() => {
                 ui.colored_label(ui.visuals().error_fg_color, message);
@@ -2081,6 +2108,98 @@ pub(crate) mod tests {
         let mut reopened = MeshWorkspace::default();
         reopened.restore_settings(&saved);
         assert_eq!(reopened.mesh_settings.feature_angle(), 45.0);
+    }
+
+    /// MSH-13: the y-plus calculator's result is one click from the boundary layers: "Use as
+    /// first layer thickness" sets the layers' absolute first layer (and turns layers on), the
+    /// layer settings then say so, and "Size layers relative to the cell" goes back.
+    #[test]
+    fn test_msh_13_yplus_result_feeds_the_first_layer_thickness() {
+        let mut screen = MeshWorkspace {
+            yplus_freestream_speed: "30".to_string(),
+            yplus_reference_length: "1".to_string(),
+            yplus_density: "1.225".to_string(),
+            yplus_viscosity: "1.8e-5".to_string(),
+            yplus_target_y_plus: "1".to_string(),
+            ..MeshWorkspace::default()
+        };
+        screen.mesh_settings.stages.add_layers = false;
+        screen.calculate_yplus();
+        let value = screen.yplus_result.clone().unwrap().unwrap();
+        let ctx = egui::Context::default();
+        let run = |screen: &mut MeshWorkspace, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 2000.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    screen.render_yplus_calculator(ui);
+                    screen.render_layer_settings(ui);
+                });
+            })
+        };
+        let texts = |output: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+            output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let click = |screen: &mut MeshWorkspace, label: &str| {
+            run(screen, vec![]);
+            let output = run(screen, vec![]);
+            let pos = texts(&output)
+                .into_iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label} on screen"))
+                .1
+                .center();
+            run(screen, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(
+                    screen,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            run(screen, vec![])
+        };
+
+        let output = click(&mut screen, USE_FIRST_LAYER_LABEL);
+        assert_eq!(
+            screen.mesh_settings.layers.first_layer_thickness_m,
+            Some(value)
+        );
+        assert!(screen.mesh_settings.stages.add_layers, "layers turned on");
+        let shown = texts(&output);
+        assert!(
+            shown.iter().any(|(t, _)| *t == first_layer_text(value)),
+            "{shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|(t, _)| t.starts_with("Final layer thickness (relative")),
+            "the relative final thickness is not offered alongside"
+        );
+
+        click(&mut screen, RELATIVE_LAYERS_LABEL);
+        assert_eq!(screen.mesh_settings.layers.first_layer_thickness_m, None);
     }
 
     /// The installation the screen tests mesh with (chosen in Settings > OpenFOAM).

@@ -225,7 +225,15 @@ pub struct LayerSettings {
     pub final_layer_thickness: f64,
     /// `minThickness`: below this (relative) overall thickness a face gets no layers.
     pub min_thickness: f64,
+    /// MSH-13: an absolute first-layer thickness in metres (from the y-plus calculator). When
+    /// set, layers are sized absolutely (`relativeSizes false`, `firstLayerThickness` with
+    /// `expansionRatio`, and `minThickness` one first layer) instead of relative to the cell.
+    #[serde(default)]
+    pub first_layer_thickness_m: Option<f64>,
 }
+
+/// MSH-13: the largest absolute first-layer thickness accepted, metres.
+pub const MAX_FIRST_LAYER_THICKNESS_M: f64 = 1.0;
 
 /// TOR-02-u3UOhXx declared defaults: 3 layers, growth 1.2, final layer 0.3 and minimum 0.1 of
 /// the local cell size — the `expansionRatio`/`finalLayerThickness`/`minThickness` values of
@@ -239,6 +247,7 @@ impl Default for LayerSettings {
             expansion_ratio: 1.2,
             final_layer_thickness: 0.3,
             min_thickness: 0.1,
+            first_layer_thickness_m: None,
         }
     }
 }
@@ -284,6 +293,14 @@ impl LayerSettings {
                  layer thickness ({})",
                 self.min_thickness, self.final_layer_thickness
             ));
+        }
+        if let Some(t) = self.first_layer_thickness_m {
+            if !(t.is_finite() && t > 0.0 && t <= MAX_FIRST_LAYER_THICKNESS_M) {
+                return Err(format!(
+                    "the first layer thickness ({t} m) must be greater than 0 and at most \
+                     {MAX_FIRST_LAYER_THICKNESS_M} m"
+                ));
+            }
         }
         Ok(())
     }
@@ -1019,7 +1036,7 @@ fn snappy_hex_mesh_dict_text(
          geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n        regions\n        {{\n{region_names}        }}\n    }}\n{shapes}}};\n\n\
          castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells {max_global_cells};\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n        {{\n            file \"{FEATURE_EDGE_FILE}\";\n            level {feature_level};\n        }}\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n    nFeatureSnapIter 10;\n    implicitFeatureSnap true;\n    explicitFeatureSnap false;\n    multiRegionFeatureSnap false;\n}};\n\n\
-         addLayersControls\n{{\n    relativeSizes true;\n    layers\n    {{\n{layer_entries}    }}\n    expansionRatio {expansion};\n    finalLayerThickness {final_layer};\n    minThickness {min_thickness};\n    nGrow 0;\n    featureAngle 60;\n    slipFeatureAngle 30;\n    nRelaxIter 3;\n    nSmoothSurfaceNormals 1;\n    nSmoothNormals 3;\n    nSmoothThickness 10;\n    maxFaceThicknessRatio 0.5;\n    maxThicknessToMedialRatio 0.3;\n    minMedialAxisAngle 90;\n    minMedianAxisAngle 90;\n    nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}};\n\n\
+         addLayersControls\n{{\n    relativeSizes {relative_sizes};\n    layers\n    {{\n{layer_entries}    }}\n{thickness_entries}    nGrow 0;\n    featureAngle 60;\n    slipFeatureAngle 30;\n    nRelaxIter 3;\n    nSmoothSurfaceNormals 1;\n    nSmoothNormals 3;\n    nSmoothThickness 10;\n    maxFaceThicknessRatio 0.5;\n    maxThicknessToMedialRatio 0.3;\n    minMedialAxisAngle 90;\n    minMedianAxisAngle 90;\n    nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}};\n\n\
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n    maxConcave 80;\n    minVol 1e-13;\n    minTetQuality 1e-15;\n    minArea -1;\n    minTwist 0.02;\n    minDeterminant 0.001;\n    minFaceWeight 0.05;\n    minVolRatio 0.01;\n    minTriangleTwist -1;\n    nSmoothScale 4;\n    errorReduction 0.75;\n}};\n\n\
          mergeTolerance 1e-6;\n",
         header = foam_file_header("snappyHexMeshDict"),
@@ -1030,10 +1047,27 @@ fn snappy_hex_mesh_dict_text(
         // GEO-10: feature edges are refined to the finest surface level.
         feature_level = region_levels.iter().map(|l| l.max).max().unwrap_or(0),
         resolve_feature_angle = crate::suggested_fix::SHARP_FEATURE_ANGLE_DEG,
-        expansion = layers.expansion_ratio,
-        final_layer = layers.final_layer_thickness,
-        min_thickness = layers.min_thickness,
+        relative_sizes = SnappyStages::flag(layers.first_layer_thickness_m.is_none()),
+        thickness_entries = layer_thickness_entries(&layers),
     )
+}
+
+/// TOR-02-u3UOhXx / MSH-13: the layer thickness entries of `addLayersControls`. Relative
+/// (the default): `expansionRatio`, `finalLayerThickness`, `minThickness`, each relative to the
+/// local cell. Absolute (a y-plus first layer set): `expansionRatio`, `firstLayerThickness` in
+/// metres and `minThickness` of one first layer — the first-and-expansion specification both
+/// OpenFOAM v2406 and OpenFOAM 11 read when `relativeSizes` is false.
+fn layer_thickness_entries(layers: &LayerSettings) -> String {
+    match layers.first_layer_thickness_m {
+        None => format!(
+            "    expansionRatio {};\n    finalLayerThickness {};\n    minThickness {};\n",
+            layers.expansion_ratio, layers.final_layer_thickness, layers.min_thickness
+        ),
+        Some(t) => format!(
+            "    expansionRatio {};\n    firstLayerThickness {t:e};\n    minThickness {t:e};\n",
+            layers.expansion_ratio
+        ),
+    }
 }
 
 /// TOR-07-NFsnsuB: rescales every `hex (v0 … v7) (nx ny nz)` block's cell counts in a
@@ -1778,6 +1812,7 @@ mod tests {
                 expansion_ratio: 1.15,
                 final_layer_thickness: 0.4,
                 min_thickness: 0.05,
+                first_layer_thickness_m: None,
             },
             ..settings_for(&mesh, &patches)
         };
@@ -1830,6 +1865,39 @@ mod tests {
             .collect();
         assert_eq!(solids, vec!["wing", "fuselage", UNNAMED_REGION]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MSH-13: a first-layer thickness from the y-plus calculator switches the layers to
+    /// absolute sizes — `relativeSizes false`, `firstLayerThickness` in metres with the
+    /// expansion ratio, and `minThickness` of one first layer; no relative final thickness.
+    #[test]
+    fn test_msh_13_yplus_first_layer_is_written_as_absolute_layer_sizes() {
+        let layers = LayerSettings {
+            first_layer_thickness_m: Some(2.5e-5),
+            ..Default::default()
+        };
+        assert_eq!(layers.validate(), Ok(()));
+        let text = layer_thickness_entries(&layers);
+        assert_eq!(
+            text,
+            "    expansionRatio 1.2;\n    firstLayerThickness 2.5e-5;\n    minThickness 2.5e-5;\n"
+        );
+        assert!(!text.contains("finalLayerThickness"));
+        for bad in [0.0, -1.0, f64::NAN, 2.0] {
+            let layers = LayerSettings {
+                first_layer_thickness_m: Some(bad),
+                ..Default::default()
+            };
+            assert!(layers
+                .validate()
+                .unwrap_err()
+                .contains("first layer thickness"));
+        }
+        // Unset: the relative entries, exactly as before.
+        assert_eq!(
+            layer_thickness_entries(&LayerSettings::default()),
+            "    expansionRatio 1.2;\n    finalLayerThickness 0.3;\n    minThickness 0.1;\n"
+        );
     }
 
     /// No silent defaults: invalid layer settings or a non-finite material point are refused

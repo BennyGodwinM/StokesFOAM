@@ -152,6 +152,7 @@ mesh.mesh_settings.geometry_box_levels[]: integer
 mesh.mesh_settings.layers: object
 mesh.mesh_settings.layers.expansion_ratio: float
 mesh.mesh_settings.layers.final_layer_thickness: float
+mesh.mesh_settings.layers.first_layer_thickness_m: float
 mesh.mesh_settings.layers.min_thickness: float
 mesh.mesh_settings.layers.n_surface_layers: integer
 mesh.mesh_settings.shells: object

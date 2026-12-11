@@ -191,6 +191,12 @@ fn sections(state: &ProjectState) -> Vec<(String, Section)> {
         number(l.final_layer_thickness),
     ));
     out.push(scalar("Minimum layer thickness", number(l.min_thickness)));
+    // MSH-13: the y-plus first layer (absolute sizes) or relative sizes.
+    out.push(scalar(
+        "First layer thickness",
+        l.first_layer_thickness_m
+            .map_or("relative to the cell".to_string(), |t| format!("{} m", number(t))),
+    ));
     if let Some(cores) = m.num_cores {
         out.push(scalar("Core count", cores.to_string()));
     }
