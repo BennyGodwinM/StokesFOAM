@@ -192,7 +192,9 @@ fn start_failure_banner(error: BackendError) -> ErrorBanner {
 
 /// TOR-04-g5MAzhl: the banner for a run that stopped unexpectedly — each cause named as itself.
 /// Only a lost distribution gets the "WSL2 distribution became unreachable" text.
-fn failure_banner(failure: &RunFailure) -> ErrorBanner {
+/// RUN-12: a program's own non-zero exit is explained from `log` (the run's solver log) when it
+/// shows the cause.
+fn failure_banner(failure: &RunFailure, log: &str) -> ErrorBanner {
     match failure {
         RunFailure::Unreachable { .. } => ErrorBanner::solver_stopped_unexpectedly(),
         RunFailure::OpenFoamNotInstalled {
@@ -203,7 +205,12 @@ fn failure_banner(failure: &RunFailure) -> ErrorBanner {
             distribution,
             program,
         } => ErrorBanner::openfoam_program_missing(distribution, program),
-        RunFailure::ProgramExited { program, code } => ErrorBanner::solver_crashed(program, *code),
+        RunFailure::ProgramExited { program, code } => {
+            match run_control::failure_cause::diagnose(log, Some(*code)) {
+                Some(cause) => ErrorBanner::solver_failed_with_cause(program, *code, &cause),
+                None => ErrorBanner::solver_crashed(program, *code),
+            }
+        }
         RunFailure::StartFailed(message) => ErrorBanner::new(
             format!("The solver process stopped unexpectedly: the next stage could not start ({message})"),
             "Click Retry to run the case again.",
@@ -414,7 +421,7 @@ impl RunMonitoring {
             }
             RunEvent::Failed(failure) => {
                 tracing::error!("solver run failed: {failure}");
-                self.error = Some(failure_banner(&failure));
+                self.error = Some(failure_banner(&failure, session.log_text()));
                 self.state = ScreenState::Error;
                 self.finish_run(RunStatusRecord::Failed);
                 RunMonitoringEvent::None
@@ -1097,7 +1104,7 @@ mod tests {
                 bashrc: "/usr/lib/openfoam/openfoam2406/etc/bashrc".to_string(),
             }
         );
-        let banner = failure_banner(&not_installed).display_text();
+        let banner = failure_banner(&not_installed, "").display_text();
         assert_eq!(
             banner,
             "Could not start the solver: the chosen OpenFOAM installation is missing from WSL2 \
@@ -1119,7 +1126,7 @@ mod tests {
                 program: "simpleFoam".to_string()
             }
         );
-        let banner = failure_banner(&missing).display_text();
+        let banner = failure_banner(&missing, "").display_text();
         assert!(banner.contains("simpleFoam was not found in the OpenFOAM installation"));
         assert!(
             banner.contains("Reinstall that OpenFOAM installation in full"),
@@ -1136,15 +1143,40 @@ mod tests {
             }
         );
         assert_eq!(own.to_string(), "simpleFoam exited with code 127");
-        assert!(failure_banner(&own)
+        assert!(failure_banner(&own, "")
             .display_text()
             .contains("exited with code 127"));
 
         // TOR-04-WPrADCJ: the two installation failures name the screen that fixes them; the
         // program's own exit does not.
-        assert!(failure_banner(&not_installed).names_openfoam_settings());
-        assert!(failure_banner(&missing).names_openfoam_settings());
-        assert!(!failure_banner(&own).names_openfoam_settings());
+        assert!(failure_banner(&not_installed, "").names_openfoam_settings());
+        assert!(failure_banner(&missing, "").names_openfoam_settings());
+        assert!(!failure_banner(&own, "").names_openfoam_settings());
+    }
+
+    /// RUN-12: a solver exit whose log shows the cause names it in plain words with a fix; one
+    /// whose log shows nothing keeps the plain exit-code banner.
+    #[test]
+    fn test_run_12_failure_banner_names_the_cause_and_fix_from_the_log() {
+        let failure = RunFailure::ProgramExited {
+            program: "simpleFoam".to_string(),
+            code: 136,
+        };
+        let log = "Time = 41\n\nsmoothSolver:  Solving for Ux, Initial residual = nan, \
+                   Final residual = nan, No Iterations 1000\nFloating point exception\n";
+        let banner = failure_banner(&failure, log);
+        let text = banner.display_text();
+        assert!(text.contains("simpleFoam exited with code 136"), "{text}");
+        assert!(text.contains("the solution diverged"), "{text}");
+        assert!(text.contains("at iteration 41"), "{text}");
+        assert!(banner.next_action.contains("relaxation factors"), "{text}");
+
+        let exit_1 = RunFailure::ProgramExited {
+            program: "simpleFoam".to_string(),
+            code: 1,
+        };
+        let plain = failure_banner(&exit_1, "Time = 1\n").display_text();
+        assert!(plain.contains("open its solver log"), "{plain}");
     }
 
     fn lines(text: &str) -> Vec<String> {
