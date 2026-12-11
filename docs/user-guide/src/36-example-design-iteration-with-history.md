@@ -224,7 +224,7 @@ $$
 
 ## 7. Operations the application refuses `AVAILABLE`
 
-- **While a job runs** (TOR-06-xudsVCW): during a mesh or solver run, "Roll back to here", "Suppress this change", "Restore this change" and "Undo rollback" are disabled and the case stays unchanged. A notice at the top reads "Suppressing and rolling back are unavailable while a job runs" and "The solver run is running. Stop it on Run & Monitoring (S-04) — or wait for it to finish — then try again." (The tab is named Run & Monitor.)
+- **While a job runs** (TOR-06-xudsVCW): during a mesh or solver run, "Roll back to here", "Suppress this change", "Restore this change" and "Undo rollback" are disabled and the case stays unchanged. A notice at the top reads "Suppressing and rolling back are unavailable while a job runs" and "The solver run is running. Stop it on Run & Monitor (S-04) — or wait for it to finish — then try again."
 - **After a crash during a rollback** (TOR-06-1nZkFiD): on relaunch the case equals the state before the rollback began, with 0 differences, and no change of the interrupted rollback is partly applied. A banner says "The last session stopped in the middle of a roll-back or suppression. …". The rollback is all-or-nothing.
 - **A solve on an out-of-date mesh** (section 5).
 

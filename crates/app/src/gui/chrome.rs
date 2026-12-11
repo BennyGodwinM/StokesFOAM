@@ -325,6 +325,8 @@ pub(super) struct StatusInfo {
     pub openfoam_ready: bool,
     pub run_active: bool,
     pub history_held: bool,
+    /// The UI zoom (BAS-15): shown while it is not 100 %.
+    pub ui_zoom: f32,
 }
 
 pub(super) fn status_bar(ctx: &Context, info: &StatusInfo) {
@@ -363,6 +365,11 @@ pub(super) fn status_bar(ctx: &Context, info: &StatusInfo) {
                 if info.history_held {
                     kit::status_chip(ui, Status::Error, "Saves held");
                 }
+                if (info.ui_zoom - 1.0).abs() > 0.001 {
+                    ui.separator();
+                    ui.label(crate::workspace::zoom_indicator::text(info.ui_zoom))
+                        .on_hover_text("The UI zoom. Ctrl+0 (View > Actual Size) returns to 100%.");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new("Ctrl+K  commands")
@@ -394,6 +401,7 @@ pub(super) enum Command {
     ResetLayout,
     OpenInParaView,
     ParaViewSettings,
+    HelpTopics,
     About,
 }
 

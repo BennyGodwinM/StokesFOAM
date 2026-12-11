@@ -14,7 +14,7 @@ title: "Limitations and roadmap"
 | Projects | A new project is written to Documents without asking. |
 | Solver | One family (steady incompressible). Flow along +X. |
 | History | Mesh runs and gate overrides cannot be suppressed (they are decisions). Project edits recorded before snapshots existed cannot be suppressed or rolled back to. **Undo rollback** is lost after the next edit. |
-| Post-processing | Fixed z-normal cut plane for values; the viewer's **Slice** cuts the drawing only. ASCII, uncompressed, reconstructed results only. **Image…** always writes a PNG at twice the view size with an opaque background. |
+| Post-processing | Fixed z-normal cut plane for values; the viewer's **Slice** cuts the drawing only. ASCII, uncompressed, reconstructed results only. **Image…** writes a PNG at 1×, 2× or 4× the view size only. |
 | Delivery | No installer; code signing is planned. |
 | Accessibility | Screen-reader support not tested. Contrast and reduced-motion behaviour are implemented and unit-tested on tokens and settings, not audited on a running window. Shortcuts cannot be reassigned. |
 | Undo | One in-memory stack. Refused while a job runs, if the mesh on disk is from another run, and after outside edits. |

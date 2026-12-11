@@ -182,7 +182,7 @@ A patch is a named set of triangles. You name patches by selecting faces and cli
 
 ### Selecting faces
 
-The 3D view of the surface is the 3D viewer described in Chapter 4 (@sec:tour-viewer). Patches are coloured; faces in no patch stay neutral. Above the view the hint reads `Drag to box-select faces, click to pick one (Ctrl adds); right-click to name them. Right-drag orbits, Shift-drag pans, the wheel zooms.`
+The 3D view of the surface is the 3D viewer described in Chapter 4 (@sec:tour-viewer). Patches are coloured; faces in no patch stay neutral. Above the view the hint reads `Drag to box-select faces (Ctrl+drag adds, Shift+drag removes), click to pick one (Ctrl+click adds or removes it); right-click to name them. Right-drag orbits, middle-drag pans, the wheel zooms.`
 
 On this screen a left drag selects instead of rotating:
 
@@ -192,8 +192,10 @@ On this screen a left drag selects instead of rotating:
 | Click a face | Selects that face alone. With **Select > PICK MODE > Patch**, selects the whole patch. |
 | Ctrl-click | Adds the face to the selection, or removes it if it is already selected. |
 | Drag with **Lasso region** | Selects every face whose centre falls inside the drawn outline. |
+| Ctrl+drag a rectangle | Adds the faces inside it to the selection. |
+| Shift+drag a rectangle | Removes the faces inside it from the selection. |
 | Right drag | Rotates. |
-| Shift+drag / Ctrl+drag | Pans / zooms. |
+| Middle drag | Pans. |
 | Enter or Space with the view focused | Picks the face at the centre of the view. Turn the view with the arrow keys first. This is the keyboard route. |
 | Escape | Clears the selection. |
 

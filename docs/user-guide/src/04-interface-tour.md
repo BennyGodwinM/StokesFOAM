@@ -50,6 +50,7 @@ StokesFOAM remembers the window position and size, whether it was maximised or f
 | **Run** | **Run** | F5 | Starts the solver for the case on **Run & Monitor**. |
 | **Run** | **Stop** | Shift+F5 | Stops the running solver. |
 | **Window** | **Minimize** | none | Minimises the window. |
+| **Help** | **Help Topics** | F1 | Opens the help panel at the topic of the screen on show. |
 | **Help** | **About StokesFOAM** | none | Opens the About dialog. |
 
 : The menu bar. {#tbl:04-1-the-menu-bar}
@@ -105,11 +106,12 @@ Escape, or a click outside the palette, closes it. Focus then returns to the con
 | **Run** | F5 | Always |
 | **Stop** | Shift+F5 | While a run is in progress |
 | **Undo** | Ctrl+Z | Always |
-| **Redo** | Ctrl+Shift+Z | Always |
+| **Redo** | Ctrl+Y | Always |
 | **Settings…** | none | Always |
 | **Open in ParaView** | Ctrl+Shift+O | On Mesh, Run & Monitor and Post-Processing |
 | **ParaView Settings…** | none | Always |
 | **Reset Layout** | none | Always |
+| **Help Topics** | F1 | Always |
 | **About StokesFOAM** | none | Always |
 
 : Commands in the palette, in the order listed. {#tbl:palette}
@@ -205,7 +207,7 @@ At the 1024 by 768 minimum, every panel keeps a minimum size. A side panel that 
 
 **F11** (or **View > Full Screen**) fills the screen; press it again to return.
 
-The UI zoom scales every control and text, independent of the Windows display scaling. **Ctrl+=** (or Ctrl++) zooms in, **Ctrl+-** zooms out, **Ctrl+0** returns to 100 %. The steps are 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300 %. The zoom works while a dialog is open. The current percentage is not shown on screen.
+The UI zoom scales every control and text, independent of the Windows display scaling. **Ctrl+=** (or Ctrl++) zooms in, **Ctrl+-** zooms out, **Ctrl+0** returns to 100 %. The steps are 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300 %. The zoom works while a dialog is open. Each change shows the new percentage, such as `Zoom 125%`, at the top of the window for about a second and a half; it fades out, or disappears at once when reduced motion is on. While the zoom is not 100 %, the status bar also shows it.
 
 ### What is restored at the next start {#sec:tour-restore}
 
@@ -223,7 +225,7 @@ The same 3D viewer appears on Geometry, Mesh and Post-Processing, and in **3D Vi
 | **Persp** / **Ortho** | Toggles perspective and orthographic projection (P). Disabled in 2D. |
 | **2D** | Orthographic view along the mesh's thin axis, rotation locked; for 2D and axisymmetric cases. A drag then pans. |
 | **Slice** | Cuts the model with a plane. Drag the handle to move it. |
-| **Image…** | Exports a PNG of the view (@sec:tour-viewer-image). |
+| **Image…** | Exports a PNG of the view, at 1×, 2× or 4× and with an optional transparent background (@sec:tour-viewer-image). |
 
 : Toolbar buttons. {#tbl:viewer-buttons}
 
@@ -249,7 +251,7 @@ The same 3D viewer appears on Geometry, Mesh and Post-Processing, and in **3D Vi
 
 : Viewer navigation. {#tbl:viewer-navigation}
 
-The keys act while the pointer is over the view or the view has keyboard focus. Ctrl combinations go to the app, not the view. The **View** menu lists the same keys under **SHORTCUTS**. Where a drag selects faces (Geometry, Chapter 20), the right button rotates instead of panning.
+The keys act while the pointer is over the view or the view has keyboard focus. Ctrl combinations go to the app, not the view. The **View** menu lists the same keys under **SHORTCUTS**. Where a drag selects faces (Geometry, Chapter 20, or **Select > Box region** / **Lasso region**), a left drag selects: Ctrl+drag adds to the selection and Shift+drag removes from it. The right button then rotates and the middle button pans.
 
 ### Menus
 
@@ -264,12 +266,13 @@ Right-click the view for a context menu. Over the model: **Query here**, **Rotat
 ### Export an image {#sec:tour-viewer-image}
 
 1. Set up the view.
-2. Click **Image…**. The Windows dialog **Export view image** opens with the filter **PNG image** and the name `view.png`.
-3. Choose a folder and a name, then click **Save**.
+2. Click **Image…**. A popover **EXPORT IMAGE** opens. Choose the **Scale**, **1×**, **2×** (the default) or **4×** the size of the view on screen; the pixel size is shown below it. Tick **Transparent background** for a PNG with no background.
+3. Click **Save PNG…**. The Windows dialog **Export view image** opens with the filter **PNG image** and the name `view.png`.
+4. Choose a folder and a name, then click **Save**.
 
-**Expected result.** The view's status reads `Saved <name>`. The PNG is twice the size of the view on screen, with an opaque background. If the file cannot be written: `Could not export the image: <reason>. Choose another folder and try again.`
+**Expected result.** The view's status reads `Saved <name>`. The PNG has the chosen scale and background. If the file cannot be written: `Could not export the image: <reason>. Choose another folder and try again.`
 
-Without a GPU renderer the view shows `3D view (no GPU renderer)` and **Image…** reports `Image export needs the GPU renderer.`
+Without a GPU renderer the view shows `3D view (no GPU renderer)` and **Save PNG…** reports `Image export needs the GPU renderer.`
 
 ## Help and Expert mode {#sec:tour-help}
 
@@ -406,7 +409,7 @@ Undo is refused in these cases, and a banner says why:
 - When the earlier state would need a mesh that has since been replaced: `Cannot undo: the mesh on disk is from a different mesh run than the one this step shows, and undo cannot bring a mesh back.` The fix named in the banner is to change the settings on the Mesh Workspace and click **Re-mesh**.
 - When the earlier state needs the case files rewritten, and one of them was changed outside StokesFOAM since it last wrote it, StokesFOAM does not overwrite your edit. The message tells you to leave the case as it is or to click **Solve** on Case Setup.
 
-The same wording applies to redo, with `redo` and `Ctrl+Shift+Z`.
+The same wording applies to redo, with `redo` and `Ctrl+Y`.
 
 ::: warning
 Undo cannot bring back a previous mesh, a previous solver run or a deleted run record. The **Repair** confirmation also states that a repair "can't be undone". Treat it as permanent. (Wrapping a surface is different: its message says **Edit > Undo** restores the unwrapped surface and its patches.) To return to an earlier recorded state across sessions, use **Roll back to here** on History & Trust (Chapter 25).

@@ -10,7 +10,7 @@ typical = "Steady incompressible RANS for low-speed external and internal aerody
 effect = "Selects the dictionaries Solve writes and the solver Run starts."
 risk = "Unsteady flow (vortex shedding behind a bluff body) or Mach above 0.3 is outside this model: a steady run then oscillates or gives biased forces."
 dictionary = "system/controlDict › application simpleFoam; / solver incompressibleFluid;"
-guide = "22-s03-case-setup#purpose"
+guide = "22-s03-case-setup#s03-case-setup-purpose"
 
 [[topic]]
 id = "case.patch_role"
@@ -22,7 +22,7 @@ effect = "Sets the boundary condition of every field (U, p, k, ε or ω, ν_t) o
 risk = "An outlet marked as inlet, or a body face left as Freestream, gives a well-posed but wrong problem. Every non-constraint patch needs a role."
 related = ["case.bc_inlet", "case.bc_outlet", "case.bc_wall", "case.bc_freestream", "case.bc_constraint"]
 dictionary = "0/U, 0/p, 0/k, 0/epsilon or 0/omega, 0/nut › boundaryField.<patch>.type"
-guide = "22-s03-case-setup#step-1-patch-roles"
+guide = "22-s03-case-setup#s03-case-setup-step-1-patch-roles"
 
 [[topic]]
 id = "case.bc_inlet"
@@ -33,7 +33,7 @@ typical = "A duct entry or a far-field face the flow only enters."
 effect = "U fixedValue, p zeroGradient, k/ε/ω fixedValue, ν_t calculated."
 risk = "If flow leaves through it, the fixed velocity forces it back in and the solution is wrong near the patch."
 dictionary = "0/U › type fixedValue;  0/p › type zeroGradient;"
-guide = "22-s03-case-setup#step-1-patch-roles"
+guide = "22-s03-case-setup#s03-case-setup-step-1-patch-roles"
 
 [[topic]]
 id = "case.bc_outlet"
@@ -44,7 +44,7 @@ typical = "The downstream face of a duct or domain, far enough behind the body f
 effect = "Sets the pressure level of the whole case (p is kinematic, p/ρ)."
 risk = "Placed in the wake, reverse flow at the outlet stalls convergence."
 dictionary = "0/p › type fixedValue; value uniform 0;  0/U › type zeroGradient;"
-guide = "22-s03-case-setup#step-1-patch-roles"
+guide = "22-s03-case-setup#s03-case-setup-step-1-patch-roles"
 
 [[topic]]
 id = "case.bc_wall"
@@ -55,7 +55,7 @@ typical = "Every surface of the body."
 effect = "U noSlip; k kqRWallFunction; ε epsilonWallFunction or ω omegaWallFunction; ν_t nutkWallFunction."
 risk = "The wall functions assume a first-cell y+ in the log layer (30–300) or a resolved sublayer (y+ ≈ 1 with kOmegaSST). y+ between 5 and 30 biases wall shear."
 dictionary = "0/U › type noSlip;  0/nut › type nutkWallFunction;"
-guide = "22-s03-case-setup#step-1-patch-roles"
+guide = "22-s03-case-setup#s03-case-setup-step-1-patch-roles"
 
 [[topic]]
 id = "case.bc_freestream"
@@ -66,7 +66,7 @@ typical = "The single 'domain' patch blockMesh writes around the background box.
 effect = "U freestreamVelocity and p freestreamPressure at the inlet speed and 0; turbulence inletOutlet."
 risk = "Too close to the body (small domain), the fixed freestream state distorts the flow; keep about 10 chords."
 dictionary = "0/U › type freestreamVelocity;  0/p › type freestreamPressure;"
-guide = "22-s03-case-setup#step-1-patch-roles"
+guide = "22-s03-case-setup#s03-case-setup-step-1-patch-roles"
 
 [[topic]]
 id = "case.bc_constraint"
@@ -76,7 +76,7 @@ unit = "—"
 typical = "empty for the front and back of a 2D case; symmetryPlane for a half model."
 effect = "No role to choose: the field files copy the mesh type."
 risk = "A symmetry plane where the real flow is not symmetric removes cross-flow and side force."
-guide = "22-s03-case-setup#step-1-patch-roles"
+guide = "22-s03-case-setup#s03-case-setup-step-1-patch-roles"
 
 [[topic]]
 id = "case.inlet_velocity"
@@ -88,7 +88,7 @@ effect = "Sets U on inlet and freestream patches, the inflow k, the Reynolds num
 risk = "A value in km/h or ft/s is 3.6× or 3.28× off. Above about 100 m/s in air (Mach 0.3) compressibility matters and this model is biased."
 related = ["case.reynolds_number", "case.mach_number"]
 dictionary = "0/U › boundaryField.<inlet>.value uniform (U 0 0)"
-guide = "22-s03-case-setup#flow-inputs"
+guide = "22-s03-case-setup#s03-case-setup-flow-inputs"
 
 [[topic]]
 id = "case.reynolds_number"
@@ -102,7 +102,7 @@ theory = '''
 Re = U · L / ν
 air at 20 °C: ν = 1.5e-5 m²/s → Re = 6.7e4 · U[m/s] · L[m]
 '''
-guide = "10-cfd-fundamentals#reynolds-number-and-flow-regimes"
+guide = "10-cfd-fundamentals#cfd-fundamentals-reynolds-number-and-flow-regimes"
 
 [[topic]]
 id = "case.mach_number"
@@ -116,7 +116,7 @@ theory = '''
 Ma = U / a      a = sqrt(γ R T) ≈ 343 m/s (air, 20 °C)
 density change ≈ Ma² / 2
 '''
-guide = "10-cfd-fundamentals#incompressible-versus-compressible"
+guide = "10-cfd-fundamentals#cfd-fundamentals-incompressible-versus-compressible"
 
 [[topic]]
 id = "case.turbulence_intensity"
@@ -131,7 +131,7 @@ theory = '''
 k = 3/2 (U · I)²          (I as a fraction)
 '''
 dictionary = "0/k › boundaryField.<inlet>.value"
-guide = "11-turbulence-and-rans#inlet-turbulence"
+guide = "11-turbulence-and-rans#turbulence-and-rans-inlet-turbulence"
 
 [[topic]]
 id = "case.length_scale"
@@ -147,7 +147,7 @@ theory = '''
 ν_t = C_μ k² / ε = k / ω
 '''
 dictionary = "0/epsilon or 0/omega › boundaryField.<inlet>.value"
-guide = "11-turbulence-and-rans#inlet-turbulence"
+guide = "11-turbulence-and-rans#turbulence-and-rans-inlet-turbulence"
 
 [[topic]]
 id = "case.kinematic_viscosity"
@@ -158,7 +158,7 @@ typical = "Default 1.5e-5 (air at 20 °C, 1 atm). Water at 20 °C: 1.0e-6."
 effect = "Sets the Reynolds number and the viscous stresses."
 risk = "Dynamic viscosity (Pa·s) typed here is off by the density: air 1.8e-5 Pa·s is close by accident, water 1.0e-3 is 1000× too high."
 dictionary = "constant/transportProperties (v2406) and constant/physicalProperties (OpenFOAM 11) › nu"
-guide = "22-s03-case-setup#flow-inputs"
+guide = "22-s03-case-setup#s03-case-setup-flow-inputs"
 
 [[topic]]
 id = "case.turbulence_model"
@@ -170,7 +170,7 @@ effect = "Selects the transported fields (k and ε, or k and ω), their wall fun
 risk = "k-ε over-predicts turbulence at stagnation points and delays separation; SST is more sensitive to the freestream ω and to mesh quality near walls."
 values = [["Wing, car, separated flow", "kOmegaSST"], ["Pipe, duct, jet, mixing", "kEpsilon"]]
 dictionary = "constant/turbulenceProperties › RAS.RASModel (v2406); constant/momentumTransport › RAS.model (OpenFOAM 11)"
-guide = "11-turbulence-and-rans#choosing-between-the-two"
+guide = "11-turbulence-and-rans#turbulence-and-rans-choosing-between-the-two"
 
 [[topic]]
 id = "case.force_monitoring"
@@ -181,7 +181,7 @@ typical = "On for any case whose result is a force or a coefficient."
 effect = "Needs the reference values (length, area, density, moment centre, directions); the Run screen can then stop on a converged coefficient."
 risk = "Off: no coefficients, so no coefficient convergence stop and no GCI study."
 dictionary = "system/controlDict › functions { <patch>_forces, forceCoeffs1 }"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.reference_area"
@@ -195,7 +195,7 @@ theory = '''
 C_D = F_D / (½ ρ U² A_ref)      C_L = F_L / (½ ρ U² A_ref)
 '''
 dictionary = "forceCoeffs1 › Aref"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.reference_length"
@@ -209,7 +209,7 @@ theory = '''
 C_M = M / (½ ρ U² A_ref l_ref)
 '''
 dictionary = "forceCoeffs1 › lRef"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.moment_centre"
@@ -220,7 +220,7 @@ typical = "Wing: quarter chord. Car: the centre of the wheelbase on the ground."
 effect = "Cm is the moment about this point; moving it changes Cm by the force × the moved distance."
 risk = "Comparing Cm taken about different points compares different quantities."
 dictionary = "forces, forceCoeffs1 › CofR"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.freestream_density"
@@ -231,7 +231,7 @@ typical = "Air at sea level, 15 °C: 1.225. Air at 20 °C: 1.204. Water: 998."
 effect = "Forces scale with ρ; coefficients do not (ρ cancels)."
 risk = "Wrong density gives wrong forces in N while the coefficients stay right."
 dictionary = "forces, forceCoeffs1 › rho rhoInf; rhoInf"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.drag_direction"
@@ -242,7 +242,7 @@ typical = "(1, 0, 0): StokesFOAM's inflow is along +x."
 effect = "Cd = force component along this vector ÷ (½ ρ U² A)."
 risk = "A direction not along the freestream mixes lift into drag."
 dictionary = "forceCoeffs1 › dragDir"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.lift_direction"
@@ -253,7 +253,7 @@ typical = "(0, 0, 1) for a wing with z up; (0, 1, 0) when y is up."
 effect = "Cl is the force along it; the pitch axis is lift × drag."
 risk = "Lift not perpendicular to drag is refused; the wrong axis reports side force as lift."
 dictionary = "forceCoeffs1 › liftDir, pitchAxis"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.angle_of_attack"
@@ -269,7 +269,7 @@ wind axes:  C_D, C_L  with dragDir (1 0 0), liftDir (0 0 1)
 body axes:  dragDir (cos α, 0, −sin α), liftDir (sin α, 0, cos α)
             C_A = C_D cos α − C_L sin α,  C_N = C_D sin α + C_L cos α
 '''
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.pitch_axis"
@@ -285,7 +285,7 @@ C_m = M · e_pitch / (½ ρ U² A l)
 '''
 related = ["case.drag_direction", "case.lift_direction", "case.moment_centre"]
 dictionary = "system/controlDict › forceCoeffs1.pitchAxis"
-guide = "22-s03-case-setup#monitor-forces-and-moments"
+guide = "22-s03-case-setup#s03-case-setup-monitor-forces-and-moments"
 
 [[topic]]
 id = "case.scheme_defaults"
@@ -298,7 +298,7 @@ risk = "The defaults are first order for convection: good for reaching a converg
 how_to_choose = "Reset when a run diverges after a scheme change; switch to a second-order preset again once it converges."
 related = ["case.div_scheme", "case.grad_scheme", "case.laplacian_scheme", "presets"]
 dictionary = "system/fvSchemes › divSchemes, gradSchemes, laplacianSchemes"
-guide = "22-s03-case-setup#step-3-numerics"
+guide = "22-s03-case-setup#s03-case-setup-step-3-numerics"
 
 [[topic]]
 id = "case.div_scheme"
@@ -315,7 +315,7 @@ upwind:        φ_f = φ_upwind                         (1st order)
 linearUpwind:  φ_f = φ_upwind + (∇φ)_upwind · (x_f − x_upwind)   (2nd order)
 '''
 dictionary = "system/fvSchemes › divSchemes.div(phi,U)"
-guide = "22-s03-case-setup#step-3-numerics"
+guide = "22-s03-case-setup#s03-case-setup-step-3-numerics"
 
 [[topic]]
 id = "case.grad_scheme"
@@ -327,7 +327,7 @@ effect = "Limiting keeps reconstructed values within neighbouring cell values: m
 risk = "Unlimited gradients on skewed cells can produce overshoots that destabilise the run."
 values = [["Robust / Standard (presets)", "cellLimited Gauss linear 1"], ["Accurate (preset)", "Gauss linear"]]
 dictionary = "system/fvSchemes › gradSchemes.default"
-guide = "22-s03-case-setup#step-3-numerics"
+guide = "22-s03-case-setup#s03-case-setup-step-3-numerics"
 
 [[topic]]
 id = "case.laplacian_scheme"
@@ -339,4 +339,4 @@ effect = "The correction keeps second-order accuracy on non-orthogonal faces; li
 risk = "Full correction on a highly non-orthogonal mesh can diverge; 'uncorrected' loses accuracy."
 values = [["Robust (preset)", "Gauss linear limited corrected 0.33"], ["Standard (preset)", "Gauss linear limited corrected 0.5"], ["Accurate (preset)", "Gauss linear corrected"]]
 dictionary = "system/fvSchemes › laplacianSchemes.default"
-guide = "22-s03-case-setup#step-3-numerics"
+guide = "22-s03-case-setup#s03-case-setup-step-3-numerics"

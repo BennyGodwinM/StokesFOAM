@@ -2738,7 +2738,7 @@ mod czhzi0d_tests {
         let instruction = shot.rect(&stop_instruction("The solver run"));
         assert!(notice.min.y < shot.rect("11 changes recorded").min.y);
         assert!(instruction.min.y < shot.rect("11 changes recorded").min.y);
-        assert!(stop_instruction("The solver run").contains("Stop it on Run & Monitoring (S-04)"));
+        assert!(stop_instruction("The solver run").contains("Stop it on Run & Monitor (S-04)"));
         // Every row's reason names the job, and every action stays put.
         let cells = shot.cells(2);
         assert!(

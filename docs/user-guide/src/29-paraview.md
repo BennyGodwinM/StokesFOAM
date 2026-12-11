@@ -64,7 +64,7 @@ The ParaView bar sits at the top of the Mesh, Run & Monitor and Post-Processing 
 * **More…** (hover `More ParaView commands and options`): the other commands of the screen, then the options.
 * The status chip: the ParaView in use, for example `ParaView 5.11.2 (Windows)` or `ParaView 5.11.2 (WSL2 Ubuntu)`; `ParaView: looking…` while the search runs; `ParaView: not installed` when none was found. Hover: `The ParaView StokesFOAM starts. Click to open Settings > ParaView.`
 
-The same command is **View > Open in ParaView** (**Ctrl+Shift+O**) and the palette entry **Open in ParaView**, which act on the open tab. On any other tab they switch to Post-Processing and show `There is nothing to open in ParaView on this screen.` / `Open the Mesh, Run & Monitor or Post-Processing tab, then choose View > Open in ParaView again.` Every command is reachable with the keyboard, and a disabled command says why in its tooltip.
+The same command is **View > Open in ParaView** (**Ctrl+Shift+O**) and the palette entry **Open in ParaView**, which act on the open tab. On any other tab they stay on that tab and show a banner with `There is nothing to open in ParaView on this screen.` / `Open the Mesh, Run & Monitor or Post-Processing tab, then choose View > Open in ParaView again.` Every command is reachable with the keyboard, and a disabled command says why in its tooltip.
 
 While a ParaView job runs (export, images, opening), a row under the bar shows its progress, **Cancel** (hover `Stop this ParaView job. Files already written are kept.`) and **View log** / **Hide log**.
 

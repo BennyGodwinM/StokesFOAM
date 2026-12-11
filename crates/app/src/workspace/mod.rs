@@ -23,6 +23,7 @@ pub mod runtime;
 pub mod scaling;
 pub mod tools;
 pub mod views;
+pub mod zoom_indicator;
 
 pub use runtime::{Action, Workspace};
 

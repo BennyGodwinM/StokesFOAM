@@ -26,6 +26,10 @@ use paraview_bridge::{catalyst, foam_case, paths, pvsm, python, render, ParaView
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// What Open in ParaView says on a tab with nothing to open.
+pub(super) const NOTHING_TO_OPEN_PROBLEM: &str =
+    "There is nothing to open in ParaView on this screen.";
+
 /// View > Open in ParaView, and its shortcut (shown in the menu, read from egui's input).
 pub(super) const OPEN_MENU_TEXT: &str = "Open in ParaView";
 pub(super) const OPEN_ACCELERATOR: (muda::accelerator::Modifiers, muda::accelerator::Code) = (
@@ -487,13 +491,23 @@ impl StokesFoamApp {
             3 => Origin::Run,
             4 => Origin::Post,
             _ => {
-                self.paraview.banner = Some(ErrorBanner::new(
-                    "There is nothing to open in ParaView on this screen.",
+                // The tab stays as it is: the banner shows above every tab. A banner already
+                // there (a failed save, say) is not replaced; the message goes to a toast then.
+                let banner = ErrorBanner::new(
+                    NOTHING_TO_OPEN_PROBLEM,
                     "Open the Mesh, Run & Monitor or Post-Processing tab, then choose View > \
                      Open in ParaView again.",
                     "Dismiss",
-                ));
-                self.active_tab = 4;
+                );
+                if self.project_banner.is_none() || self.project_banner == self.undo_refusal {
+                    self.undo_refusal = None;
+                    self.project_banner = Some(banner);
+                } else {
+                    super::chrome::queue_toast(
+                        crate::theme::Status::Warn,
+                        format!("{} {}", banner.problem, banner.next_action),
+                    );
+                }
                 return;
             }
         };

@@ -17,7 +17,7 @@ background cells per axis:  n_i = ceil(L_i / Δ_0)
 cell size at level L:       Δ_L = Δ_0 / 2^L
 '''
 dictionary = "blockMeshDict › blocks › hex (…) (nx ny nz)"
-guide = "21-s02-mesh#base-cell-size"
+guide = "21-s02-mesh#s02-mesh-base-cell-size"
 
 [[topic]]
 id = "mesh.surface_levels"
@@ -34,7 +34,7 @@ surface cell size:  Δ_s = Δ_0 / 2^Min
 feature cells:      Δ_f = Δ_0 / 2^Max  where the surface angle > resolveFeatureAngle (30°)
 '''
 dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementSurfaces.geometryShape.regions.<patch>.level (Min Max)"
-guide = "21-s02-mesh#surface-refinement"
+guide = "21-s02-mesh#s02-mesh-surface-refinement"
 
 [[topic]]
 id = "mesh.near_surface"
@@ -45,7 +45,7 @@ typical = "Level k reaches a distance of base ÷ 2^(k−1) from the surface, for
 effect = "Grades cells smoothly from the background to the surface level; shown under Surface refinement and recorded with each run."
 risk = "None to set; it is listed so the written dictionary holds no unseen refinement."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.geometryShape (mode distance)"
-guide = "21-s02-mesh#surface-refinement"
+guide = "21-s02-mesh#s02-mesh-surface-refinement"
 
 [[topic]]
 id = "mesh.refinement_zone"
@@ -56,7 +56,7 @@ typical = "Level 2–4 over the near wake, a gap, or a region with strong gradie
 effect = "Cells inside are refined to base ÷ 2^level (snappyHexMesh mode inside)."
 risk = "A large zone at a high level multiplies the cell count by 8 per level. A zone outside the domain or a surface that is not closed is refused."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.zone<N> (mode inside)"
-guide = "21-s02-mesh#refinement-zones"
+guide = "21-s02-mesh#s02-mesh-refinement-zones"
 
 [[topic]]
 id = "mesh.geometry_box_level"
@@ -67,7 +67,7 @@ typical = "Default 2 (cells a quarter of the base size)."
 effect = "Every cell inside the box becomes base ÷ 2^level."
 risk = "Each level above what the wake needs multiplies the box's cells by 8."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.geometryBox<N>"
-guide = "21-s02-mesh#refinement-zones"
+guide = "21-s02-mesh#s02-mesh-refinement-zones"
 
 [[topic]]
 id = "mesh.shells"
@@ -82,7 +82,7 @@ d_k = d_1 · r^(k−1)      level_k = Max − k      k = 1 … N  (N ≤ 5)
 '''
 related = ["mesh.shell_inner_distance", "mesh.shell_growth_ratio", "mesh.shell_count"]
 dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions.geometryShape (mode distance)"
-guide = "21-s02-mesh#refinement-shells"
+guide = "21-s02-mesh#s02-mesh-refinement-shells"
 
 [[topic]]
 id = "mesh.shell_inner_distance"
@@ -93,7 +93,7 @@ typical = "About 0.05–0.2 of the body length."
 effect = "Sets how thick the finest band around the body is; every later shell scales from it."
 risk = "Too large: the finest band holds most of the cells. Must be greater than 0."
 dictionary = "snappyHexMeshDict › refinementRegions.geometryShape.levels ((d_1 level) …)"
-guide = "21-s02-mesh#refinement-shells"
+guide = "21-s02-mesh#s02-mesh-refinement-shells"
 
 [[topic]]
 id = "mesh.shell_growth_ratio"
@@ -103,7 +103,7 @@ unit = "dimensionless (> 1)"
 typical = "1.5–3; 2 matches the halving of cell size between levels."
 effect = "Higher ratio: fewer, thicker coarse shells and faster grading."
 risk = "Close to 1: shells crowd together and the cell size jumps; must be above 1."
-guide = "21-s02-mesh#refinement-shells"
+guide = "21-s02-mesh#s02-mesh-refinement-shells"
 
 [[topic]]
 id = "mesh.shell_count"
@@ -113,7 +113,7 @@ unit = "count"
 typical = "2–4."
 effect = "Each shell adds a band one level coarser than the one inside it."
 risk = "More shells than the surface Max level allows would reach below level 0; more than 5 is refused."
-guide = "21-s02-mesh#refinement-shells"
+guide = "21-s02-mesh#s02-mesh-refinement-shells"
 
 [[topic]]
 id = "mesh.layers"
@@ -126,7 +126,7 @@ risk = "Too few: wall shear and separation are poorly predicted. Too many: layer
 how_to_choose = "Pick the first-cell height from the y+ calculator, then the layer count and expansion ratio that reach about the local cell size."
 values = [["Coarse preset", "2"], ["Medium / Fine presets", "3"], ["Fine + layers preset", "8"]]
 dictionary = "snappyHexMeshDict › addLayersControls.layers.<patch>.nSurfaceLayers"
-guide = "21-s02-mesh#boundary-layers"
+guide = "21-s02-mesh#s02-mesh-boundary-layers"
 
 [[topic]]
 id = "mesh.expansion_ratio"
@@ -141,7 +141,7 @@ layer i:      t_i = t_1 · r^(i−1)
 total height: T = t_1 (r^N − 1)/(r − 1)
 '''
 dictionary = "snappyHexMeshDict › addLayersControls.expansionRatio"
-guide = "21-s02-mesh#boundary-layers"
+guide = "21-s02-mesh#s02-mesh-boundary-layers"
 
 [[topic]]
 id = "mesh.final_layer_thickness"
@@ -152,7 +152,7 @@ typical = "Default 0.3; 0.3–0.5."
 effect = "Fixes the layer stack from the outside in: with the count and expansion ratio it sets the first-cell height and so the wall y+."
 risk = "Too large: an abrupt jump to the outer cells. Too small: very thin first cells, high aspect ratio."
 dictionary = "snappyHexMeshDict › addLayersControls.finalLayerThickness"
-guide = "21-s02-mesh#boundary-layers"
+guide = "21-s02-mesh#s02-mesh-boundary-layers"
 
 [[topic]]
 id = "mesh.min_thickness"
@@ -163,7 +163,7 @@ typical = "Default 0.1."
 effect = "Lower values keep layers in tight corners; higher values drop layers where they would be squeezed."
 risk = "Too high: layer coverage drops. Too low: collapsed, poor-quality layer cells are kept."
 dictionary = "snappyHexMeshDict › addLayersControls.minThickness"
-guide = "21-s02-mesh#boundary-layers"
+guide = "21-s02-mesh#s02-mesh-boundary-layers"
 
 [[topic]]
 id = "mesh.layer_coverage"
@@ -173,7 +173,7 @@ unit = "%"
 typical = "Above 90 % on a clean surface."
 effect = "Shows where layers collapsed (corners, thin gaps)."
 risk = "Low coverage on a patch whose forces matter makes its wall shear unreliable."
-guide = "21-s02-mesh#layer-coverage"
+guide = "21-s02-mesh#s02-mesh-layer-coverage"
 
 [[topic]]
 id = "mesh.stage_castellated"
@@ -184,7 +184,7 @@ typical = "The longest stage on a fine mesh."
 effect = "Produces a stair-stepped (castellated) mesh at the requested levels."
 risk = "Exceeding maxGlobalCells stops refinement early; a material point inside the body meshes the inside."
 dictionary = "snappyHexMeshDict › castellatedMesh true; castellatedMeshControls"
-guide = "21-s02-mesh#what-happens-when-you-click-mesh"
+guide = "21-s02-mesh#s02-mesh-what-happens-when-you-click-mesh"
 
 [[topic]]
 id = "mesh.stage_snap"
@@ -195,7 +195,7 @@ typical = "Tolerance 2, 30 solve iterations, implicit feature snapping."
 effect = "The mesh boundary follows the true surface; sharp edges are captured by feature snapping."
 risk = "Very fine features below the surface level are smoothed over; poor snapping shows up as high skewness."
 dictionary = "snappyHexMeshDict › snap true; snapControls"
-guide = "21-s02-mesh#what-happens-when-you-click-mesh"
+guide = "21-s02-mesh#s02-mesh-what-happens-when-you-click-mesh"
 
 [[topic]]
 id = "mesh.stage_layers"
@@ -206,7 +206,7 @@ typical = "Layer coverage above 90 %."
 effect = "Gives the near-wall resolution the turbulence model's wall treatment needs."
 risk = "Where quality limits would be broken, layers are removed (lower coverage)."
 dictionary = "snappyHexMeshDict › addLayers true; addLayersControls"
-guide = "21-s02-mesh#boundary-layers"
+guide = "21-s02-mesh#s02-mesh-boundary-layers"
 
 [[topic]]
 id = "mesh.core_count"
@@ -217,7 +217,7 @@ typical = "Default: physical cores − 1, leaving one for the desktop."
 effect = "Roughly divides the wall-clock time; one project value shared by the Mesh and Run screens."
 risk = "More processes than physical cores slows the run (hyper-threads compete); a very small mesh on many cores spends its time communicating."
 dictionary = "system/decomposeParDict › numberOfSubdomains"
-guide = "21-s02-mesh#parallel-core-count"
+guide = "21-s02-mesh#s02-mesh-parallel-core-count"
 
 [[topic]]
 id = "mesh.yplus_target"
@@ -233,7 +233,7 @@ Cf = 0.026 Re^(−1/7)
 τ_w = ½ Cf ρ U²      u_τ = sqrt(τ_w / ρ)
 y_1 = y+ ν / u_τ
 '''
-guide = "21-s02-mesh#y-plus-calculator"
+guide = "21-s02-mesh#s02-mesh-y-plus-calculator"
 
 [[topic]]
 id = "mesh.max_global_cells"
@@ -245,7 +245,7 @@ effect = "A safety limit: refinement stops before memory runs out."
 risk = "A mesh that hits it is under-refined without an error from snappyHexMesh; the shells check refuses such settings up front."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.maxGlobalCells"
 advanced = true
-guide = "21-s02-mesh#refinement-shells"
+guide = "21-s02-mesh#s02-mesh-refinement-shells"
 
 [[topic]]
 id = "mesh.max_local_cells"
@@ -257,7 +257,7 @@ effect = "Keeps one process from running out of memory during refinement."
 risk = "None at this value for desktop meshes."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.maxLocalCells"
 advanced = true
-guide = "21-s02-mesh#mesh-resolution"
+guide = "21-s02-mesh#s02-mesh-mesh-resolution"
 
 [[topic]]
 id = "mesh.n_cells_between_levels"
@@ -269,7 +269,7 @@ effect = "Higher values grade the mesh more gently at the cost of more cells."
 risk = "1 gives abrupt size jumps that degrade accuracy."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.nCellsBetweenLevels"
 advanced = true
-guide = "21-s02-mesh#mesh-resolution"
+guide = "21-s02-mesh#s02-mesh-mesh-resolution"
 
 [[topic]]
 id = "mesh.resolve_feature_angle"
@@ -281,7 +281,7 @@ effect = "Lower: more of the surface counts as a feature and gets Max level."
 risk = "Too high: sharp edges stay at Min level and are rounded off."
 dictionary = "snappyHexMeshDict › castellatedMeshControls.resolveFeatureAngle"
 advanced = true
-guide = "21-s02-mesh#surface-refinement"
+guide = "21-s02-mesh#s02-mesh-surface-refinement"
 
 [[topic]]
 id = "mesh.max_non_ortho_snappy"
@@ -293,4 +293,4 @@ effect = "Points that would push a face above it are not moved; layers that woul
 risk = "None at this value; raising it trades layer coverage for solver robustness."
 dictionary = "snappyHexMeshDict › meshQualityControls.maxNonOrtho"
 advanced = true
-guide = "21-s02-mesh#the-mesh-check-table"
+guide = "21-s02-mesh#s02-mesh-the-mesh-check-table"

@@ -587,7 +587,9 @@ fn test_tor_06_kfpl0jn_a_geometry_import_with_dependents_names_them_and_changes_
         "{}",
         err.problem
     );
-    assert!(err.next_action.contains("Suppress with its dependents"));
+    assert!(err
+        .next_action
+        .contains("Choose \"Suppress them all\" to suppress change"));
     // Nothing was removed or altered.
     assert_eq!(p.log, log_before);
     assert_eq!(
