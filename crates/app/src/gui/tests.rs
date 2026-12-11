@@ -3019,6 +3019,7 @@ fn headless_sweep_into_project(dir: &Path, name: &str, cases: usize) {
         "startFrom latestTime;\nendTime 1000;\n",
     )
     .unwrap();
+    write_runnable_case_files(&base);
     let mut text = format!(
         "project = \"{name}.stokesfoam.json\"\nbase_case = \"base-case\"\nconcurrency = 2\n"
     );
