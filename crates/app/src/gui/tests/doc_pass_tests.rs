@@ -16,3 +16,66 @@ fn test_palette_redo_shows_ctrl_y_like_the_edit_menu() {
         .expect("Redo is in the palette");
     assert_eq!(redo.shortcut, "Ctrl+Y");
 }
+
+/// S-05 hands the case's fields and its volume mesh to the viewer: the viewer's field list,
+/// colour map and range are the ones the legend under the view reports.
+#[test]
+fn test_s05_fields_and_volume_mesh_reach_the_viewer() {
+    let (dir, case_dir, mut app, ctx) = s05_app("s05-viewer-fields");
+    write_reference_case(&case_dir);
+    let output = open_s05(&ctx, &mut app, &[REFERENCE_P_SUMMARY]);
+    let names: Vec<String> = app
+        .post_viewport
+        .viewer
+        .fields()
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(names, ["p", "|U|"]);
+    assert_eq!(
+        app.post_viewport.viewer.settings.color_by,
+        crate::viewer::ColorBy::Field(0)
+    );
+    let mut has_volume = app.post_viewport.viewer.has_volume_mesh();
+    for _ in 0..200 {
+        if has_volume {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+        has_volume = app.post_viewport.viewer.has_volume_mesh();
+    }
+    assert!(has_volume, "the volume mesh reaches the viewer");
+    assert!(painted(
+        &output,
+        "Colour: p from 100.25 (low) to 101.35 (high) Pa"
+    ));
+
+    // Choosing |U| in the viewer moves the S-05 legend with it.
+    app.post_viewport.viewer.select_field(1);
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[]);
+    assert_eq!(app.post_processing.color_field, "U");
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.starts_with("Colour: |U| from")),
+        "{:?}",
+        text_list(&output)
+    );
+
+    // A range set in the view is the range the legend reports.
+    app.post_viewport.viewer.settings.auto_range = false;
+    app.post_viewport.viewer.settings.mapping.min = 1.0;
+    app.post_viewport.viewer.settings.mapping.max = 2.0;
+    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[]);
+    assert!(
+        text_list(&output)
+            .iter()
+            .any(|t| t.starts_with("Colour: |U| from 1 (low) to 2 (high)")
+                && t.ends_with("(range set in the view)")),
+        "{:?}",
+        text_list(&output)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

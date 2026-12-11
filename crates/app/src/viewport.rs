@@ -109,6 +109,23 @@ impl MeshViewport {
         self.viewer.set_triangle_colors(bytes);
     }
 
+    /// S-05: shows the case's boundary surface with its result fields, coloured by field
+    /// `field` through the viewer's colour map (so its range, log, bands, legend and slice
+    /// controls act on real values). The first scene starts on the viridis map S-05 has always
+    /// used; later scenes keep the user's map and settings.
+    pub fn set_post_scene(&mut self, scene: crate::screens::post_scene::PostScene, field: usize) {
+        if self.mesh.is_none() && self.viewer.fields().is_empty() {
+            self.viewer.settings.colormap = crate::viewer::colormap::ColorMap::Viridis;
+        }
+        // The key only marks that a mesh is shown; `set_mesh` with a `TriangleMesh` rebuilds.
+        self.mesh = None;
+        self.overlay = None;
+        self.colors.clear();
+        self.viewer.set_mesh(scene.surface, true);
+        self.viewer.set_fields(scene.fields, false);
+        self.viewer.select_field(field);
+    }
+
     /// TOR-02-Yo3vqyT: draws `highlight` (the faces of exactly the cells that failed the
     /// selected Mesh Check row) on top of the mesh with a glow (MSH-33); `None` clears it.
     pub fn set_highlight_overlay(&mut self, mesh: &TriangleMesh, highlight: Option<&TriangleMesh>) {
@@ -131,6 +148,9 @@ impl MeshViewport {
     pub fn triangle_color(&self, index: usize) -> Option<[f32; 3]> {
         if index >= self.triangle_count() {
             return None;
+        }
+        if let Some([r, g, b]) = self.viewer.field_color(index) {
+            return Some([r, g, b].map(|c| f32::from(c) / 255.0));
         }
         Some(
             self.colors

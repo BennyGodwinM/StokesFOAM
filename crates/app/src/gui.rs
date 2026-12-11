@@ -4412,9 +4412,6 @@ impl StokesFoamApp {
                 }
             }
             PostProcessingScreenState::Populated => {
-                if let Some((mesh, colors)) = self.post_processing.take_mesh_update() {
-                    self.post_viewport.set_colored_mesh(&mesh, &colors);
-                }
                 let action = self.post_processing.render_populated(
                     ui,
                     &mut self.post_viewport,

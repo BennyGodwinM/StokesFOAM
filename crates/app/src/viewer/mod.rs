@@ -631,6 +631,42 @@ impl Viewer {
         self.slice_key = None;
     }
 
+    /// Colours the surface by field `index` (as the Colour menu does); out of range does
+    /// nothing.
+    pub fn select_field(&mut self, index: usize) {
+        if index >= self.fields.len() || self.settings.color_by == ColorBy::Field(index) {
+            return;
+        }
+        self.settings.color_by = ColorBy::Field(index);
+        self.attrs_dirty = true;
+        self.slice_key = None;
+        if self.settings.auto_range {
+            self.auto_range();
+        }
+    }
+
+    /// The fields set by `set_fields`.
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
+    /// The colour field colouring gives source triangle `index` (sRGB), through the current
+    /// colour map and range, log scale and bands: what the GPU draws. `None` when the surface is
+    /// not coloured by a field or the triangle has no value.
+    pub fn field_color(&self, index: usize) -> Option<[u8; 3]> {
+        let v = *self.active_field()?.values.get(index)?;
+        v.is_finite().then(|| {
+            self.settings
+                .colormap
+                .sample(self.settings.mapping.normalize(v))
+        })
+    }
+
+    /// Whether a volume mesh is set (the slice cuts through cells).
+    pub fn has_volume_mesh(&self) -> bool {
+        self.volume.is_some()
+    }
+
     pub fn set_volume_mesh(&mut self, volume: Option<VolumeMesh>) {
         self.volume = volume.map(Arc::new);
         self.slice_key = None;
