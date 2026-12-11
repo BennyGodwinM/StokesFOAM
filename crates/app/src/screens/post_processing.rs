@@ -767,10 +767,11 @@ impl PostProcessing {
         }
         // Faces are fanned and coloured in fixed-size groups on the worker threads, then joined
         // in face order, so the surface is identical to the serial loop's.
-        let fan = |faces: &[post_processing::poly_mesh::BoundaryFace]| {
+        let faces = &mesh.boundary_faces;
+        let fan = |range: std::ops::Range<usize>| {
             let mut triangles = Vec::new();
             let mut colors = Vec::new();
-            for face in faces {
+            for face in range.map(|i| faces.face(i)) {
                 let value = values[face.owner_cell];
                 let t = if span > 0.0 {
                     ((value - min) / span) as f32
@@ -779,21 +780,22 @@ impl PostProcessing {
                 };
                 let color = theme::colormap(t);
                 for k in 1..face.vertices.len().saturating_sub(1) {
-                    triangles.push([
-                        face.vertices[0] as u32,
-                        face.vertices[k] as u32,
-                        face.vertices[k + 1] as u32,
-                    ]);
+                    triangles.push([face.vertices[0], face.vertices[k], face.vertices[k + 1]]);
                     colors.push(color);
                 }
             }
             (triangles, colors)
         };
         let (triangles, colors): (Vec<[u32; 3]>, Vec<[f32; 3]>) =
-            if parallel::worth_parallel_over(mesh.boundary_faces.len(), 4096) {
+            if parallel::worth_parallel_over(faces.len(), 4096) {
                 use parallel::prelude::*;
-                let groups: Vec<_> =
-                    parallel::install(|| mesh.boundary_faces.par_chunks(4096).map(fan).collect());
+                let groups: Vec<_> = parallel::install(|| {
+                    (0..faces.len())
+                        .into_par_iter()
+                        .step_by(4096)
+                        .map(|start| fan(start..(start + 4096).min(faces.len())))
+                        .collect()
+                });
                 let triangle_total = groups.iter().map(|g| g.0.len()).sum();
                 let mut triangles = Vec::with_capacity(triangle_total);
                 let mut colors = Vec::with_capacity(triangle_total);
@@ -803,7 +805,7 @@ impl PostProcessing {
                 }
                 (triangles, colors)
             } else {
-                fan(&mesh.boundary_faces)
+                fan(0..faces.len())
             };
         Some((
             TriangleMesh {

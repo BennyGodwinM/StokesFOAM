@@ -187,6 +187,9 @@ fn to64(v: [f32; 3]) -> V3 {
 
 type Cell = (i64, i64, i64);
 
+/// Triangles per worker run when the index is built in parallel (never fewer).
+const INDEX_RUN: usize = 8 * 1024;
+
 /// A uniform-grid spatial index over a mesh's triangles: each triangle is listed in every grid
 /// cell it touches, so a query only tests the triangles near the query point.
 pub struct TriangleIndex {
@@ -201,44 +204,74 @@ pub struct TriangleIndex {
 
 impl TriangleIndex {
     /// Indexes `mesh` on a grid of `cell`-sized cubes anchored at `origin`.
+    ///
+    /// Runs of triangles are bucketed on the worker threads, then the runs' buckets are joined
+    /// in triangle order, so every bucket lists its triangles in ascending order whatever the
+    /// thread count — the same buckets one pass over the triangles builds.
     pub fn new(mesh: &TriangleMesh, origin: V3, cell: f64) -> Self {
-        let triangles: Vec<[V3; 3]> = mesh
-            .triangles
-            .iter()
-            .map(|t| t.map(|i| to64(mesh.vertices[i as usize])))
-            .collect();
-        let mut buckets: HashMap<Cell, Vec<u32>> = HashMap::new();
+        use parallel::prelude::*;
+        let to_corners = |t: &[u32; 3]| t.map(|i| to64(mesh.vertices[i as usize]));
+        let parallel_build = parallel::worth_parallel_over(mesh.triangles.len(), 2 * INDEX_RUN);
+        let triangles: Vec<[V3; 3]> = if parallel_build {
+            parallel::install(|| mesh.triangles.par_iter().map(to_corners).collect())
+        } else {
+            mesh.triangles.iter().map(to_corners).collect()
+        };
         let half_diagonal = 0.5 * 3f64.sqrt() * cell * (1.0 + 1e-9);
-        for (ti, tri) in triangles.iter().enumerate() {
-            let mut lo = [i64::MAX; 3];
-            let mut hi = [i64::MIN; 3];
-            for v in tri {
-                for axis in 0..3 {
-                    let k = ((v[axis] - origin[axis]) / cell).floor() as i64;
-                    lo[axis] = lo[axis].min(k);
-                    hi[axis] = hi[axis].max(k);
+        let bucket_run = |first: usize, run: &[[V3; 3]]| -> HashMap<Cell, Vec<u32>> {
+            let mut buckets: HashMap<Cell, Vec<u32>> = HashMap::new();
+            for (offset, tri) in run.iter().enumerate() {
+                let ti = (first + offset) as u32;
+                let mut lo = [i64::MAX; 3];
+                let mut hi = [i64::MIN; 3];
+                for v in tri {
+                    for axis in 0..3 {
+                        let k = ((v[axis] - origin[axis]) / cell).floor() as i64;
+                        lo[axis] = lo[axis].min(k);
+                        hi[axis] = hi[axis].max(k);
+                    }
                 }
-            }
-            for i in lo[0]..=hi[0] {
-                for j in lo[1]..=hi[1] {
-                    for k in lo[2]..=hi[2] {
-                        let center = [
-                            origin[0] + (i as f64 + 0.5) * cell,
-                            origin[1] + (j as f64 + 0.5) * cell,
-                            origin[2] + (k as f64 + 0.5) * cell,
-                        ];
-                        // A cell the triangle passes through has its centre within half a cell
-                        // diagonal of the triangle; listing exactly those cells (a superset of
-                        // the touched ones) keeps big triangles from flooding their whole AABB.
-                        if point_to_triangle_distance(center, tri[0], tri[1], tri[2])
-                            <= half_diagonal
-                        {
-                            buckets.entry((i, j, k)).or_default().push(ti as u32);
+                for i in lo[0]..=hi[0] {
+                    for j in lo[1]..=hi[1] {
+                        for k in lo[2]..=hi[2] {
+                            let center = [
+                                origin[0] + (i as f64 + 0.5) * cell,
+                                origin[1] + (j as f64 + 0.5) * cell,
+                                origin[2] + (k as f64 + 0.5) * cell,
+                            ];
+                            // A cell the triangle passes through has its centre within half a
+                            // cell diagonal of the triangle; listing exactly those cells (a
+                            // superset of the touched ones) keeps big triangles from flooding
+                            // their whole AABB.
+                            if point_to_triangle_distance(center, tri[0], tri[1], tri[2])
+                                <= half_diagonal
+                            {
+                                buckets.entry((i, j, k)).or_default().push(ti);
+                            }
                         }
                     }
                 }
             }
-        }
+            buckets
+        };
+        let buckets = if parallel_build {
+            let run = parallel::balanced_chunk_len(triangles.len(), INDEX_RUN);
+            parallel::install(|| {
+                triangles
+                    .par_chunks(run)
+                    .enumerate()
+                    .map(|(r, tris)| bucket_run(r * run, tris))
+                    // `reduce` keeps the order: `earlier` holds lower triangle numbers.
+                    .reduce(HashMap::new, |mut earlier, later| {
+                        for (key, list) in later {
+                            earlier.entry(key).or_default().extend(list);
+                        }
+                        earlier
+                    })
+            })
+        } else {
+            bucket_run(0, &triangles)
+        };
         let mut key_min = [i64::MAX; 3];
         let mut key_max = [i64::MIN; 3];
         for key in buckets.keys() {
@@ -990,6 +1023,32 @@ mod tests {
     }
 
     /// The indexed distance query matches brute force (same primitive, different search).
+    /// The grid is the same for one worker and for several: every bucket holds the same
+    /// triangles in the same (ascending) order, so queries scan them identically.
+    #[test]
+    fn test_triangle_index_buckets_are_identical_for_1_and_4_threads() {
+        let mesh = crate::fixtures::uv_sphere(120, 240);
+        assert!(mesh.triangles.len() > 4 * INDEX_RUN);
+        let build = |threads| {
+            parallel::install_with_threads(threads, || {
+                TriangleIndex::new(&mesh, [-1.2, -1.1, -1.3], 0.05)
+            })
+        };
+        let (one, four) = (build(1), build(4));
+        let sorted = |index: &TriangleIndex| {
+            let mut buckets: Vec<(Cell, Vec<u32>)> =
+                index.buckets.iter().map(|(k, v)| (*k, v.clone())).collect();
+            buckets.sort();
+            buckets
+        };
+        let buckets = sorted(&one);
+        assert!(buckets.iter().all(|(_, list)| list.is_sorted()));
+        assert_eq!(buckets, sorted(&four));
+        assert_eq!((one.key_min, one.key_max), (four.key_min, four.key_max));
+        let p = [0.3, -0.2, 0.9];
+        assert_eq!(one.distance(p).to_bits(), four.distance(p).to_bits());
+    }
+
     #[test]
     fn test_indexed_distance_matches_brute_force() {
         let mesh = two_overlapping_parts_with_gaps();

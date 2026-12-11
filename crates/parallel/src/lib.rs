@@ -60,8 +60,38 @@ fn pool() -> &'static rayon::ThreadPool {
 
 /// Runs `op` on the worker pool (so every `par_iter` inside it uses `thread_count()` threads)
 /// and returns its result. Blocks the caller until `op` is done.
+///
+/// Called from a thread that already belongs to a pool (a nested call, or work started by
+/// `install_with_threads`), `op` runs right there, on that pool: a hop to another pool would
+/// only add a context switch, and it would break `install_with_threads`' promise.
 pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_some() {
+        return op();
+    }
     pool().install(op)
+}
+
+/// Runs `op` on a new pool of exactly `threads` workers (at least 1): every `install`,
+/// `worth_parallel` and `balanced_chunk_len` inside it sees that count instead of
+/// `thread_count()`. For tests that check a result does not depend on the thread count (one
+/// worker against several), and for benchmarks; the application itself uses `install`.
+pub fn install_with_threads<R: Send>(threads: usize, op: impl FnOnce() -> R + Send) -> R {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(|i| format!("stokesfoam-test-par-{i}"))
+        .build()
+        .expect("a worker pool could not be created")
+        .install(op)
+}
+
+/// The worker count the current call should plan for: the size of the pool the calling thread
+/// belongs to (inside `install` or `install_with_threads`), else `thread_count()`.
+pub fn effective_thread_count() -> usize {
+    if rayon::current_thread_index().is_some() {
+        rayon::current_num_threads()
+    } else {
+        thread_count()
+    }
 }
 
 /// Whether a loop over `len` cheap elements should run in parallel.
@@ -71,7 +101,7 @@ pub fn worth_parallel(len: usize) -> bool {
 
 /// Whether a loop over `len` elements should run in parallel, given the loop's own minimum.
 pub fn worth_parallel_over(len: usize, min_elements: usize) -> bool {
-    thread_count() > 1 && len >= min_elements
+    effective_thread_count() > 1 && len >= min_elements
 }
 
 /// A chunk length that gives each worker several chunks (load balancing) but never fewer than
@@ -79,7 +109,7 @@ pub fn worth_parallel_over(len: usize, min_elements: usize) -> bool {
 /// use it only where chunk boundaries cannot change the result (not for floating-point sums —
 /// those use a fixed chunk length so the sum is the same on every machine).
 pub fn balanced_chunk_len(len: usize, min_chunk: usize) -> usize {
-    (len / (thread_count() * 4)).max(min_chunk).max(1)
+    (len / (effective_thread_count() * 4)).max(min_chunk).max(1)
 }
 
 #[cfg(test)]
@@ -117,6 +147,25 @@ mod tests {
             (0..10_000u64).into_par_iter().sum()
         });
         assert_eq!(sum, 49_995_000);
+    }
+
+    #[test]
+    fn test_install_with_threads_sets_the_count_seen_inside() {
+        for threads in [1, 3] {
+            let (seen, effective, nested, worth) = install_with_threads(threads, || {
+                (
+                    rayon::current_num_threads(),
+                    effective_thread_count(),
+                    // A nested `install` stays on the same pool.
+                    install(rayon::current_num_threads),
+                    worth_parallel(1 << 20),
+                )
+            });
+            assert_eq!(seen, threads);
+            assert_eq!(effective, threads);
+            assert_eq!(nested, threads);
+            assert_eq!(worth, threads > 1);
+        }
     }
 
     #[test]

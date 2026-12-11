@@ -4,6 +4,7 @@ pub mod derived_fields;
 pub mod field_reader;
 pub mod field_stats;
 pub mod foam_files;
+mod foam_stream;
 pub mod forces_reader;
 mod list_parse;
 pub mod poly_mesh;

@@ -346,10 +346,19 @@ pub fn read_field_file(path: &Path) -> Result<(FieldData, Option<[f64; 7]>), Pos
     })
 }
 
+/// A field file's `internalField` and its `dimensions` (when it has them).
+type FieldRead = (FieldData, Option<[f64; 7]>);
+
 fn read_field_file_inner(
     path: &Path,
 ) -> Result<(FieldData, Option<[f64; 7]>), PostProcessingError> {
-    let bytes = foam_files::read_bytes(path)?;
+    let source = crate::foam_stream::FoamSource::open(path)?;
+    if source.is_large() {
+        if let Some(read) = stream_field(&source).map_err(|p| p.for_file(path))? {
+            return Ok(read);
+        }
+    }
+    let bytes = source.read_all().map_err(|p| p.for_file(path))?;
     let header = foam_files::parse_header(&bytes).map_err(|p| p.for_file(path))?;
     match header.format {
         Format::Ascii => {
@@ -413,11 +422,28 @@ fn parse_binary_field(
     let data = cursor
         .list(components * scalar_bytes)
         .map_err(|p| p.for_file(path))?;
+    let mut values = Vec::new();
+    decode_field_values_into(data, components, scalar_bytes, big_endian, &mut values);
+    Ok((FieldData::NonUniform(values), dimensions))
+}
+
+/// A block of binary field values (`components` scalars each) appended to `out`, on the worker
+/// threads for a large block.
+fn decode_field_values_into(
+    data: &[u8],
+    components: usize,
+    scalar_bytes: usize,
+    big_endian: bool,
+    out: &mut Vec<FieldValue>,
+) {
     let value = |chunk: &[u8]| foam_files::decode_scalar(chunk, big_endian);
-    let values = data
-        .chunks_exact(components * scalar_bytes)
-        .map(|entry| {
-            if components == 1 {
+    let _ = foam_files::decode_into(
+        data,
+        components * scalar_bytes,
+        FieldValue::Scalar(0.0),
+        out,
+        |entry| {
+            Ok(if components == 1 {
                 FieldValue::Scalar(value(entry))
             } else {
                 FieldValue::Vector([
@@ -425,10 +451,104 @@ fn parse_binary_field(
                     value(&entry[scalar_bytes..2 * scalar_bytes]),
                     value(&entry[2 * scalar_bytes..]),
                 ])
+            })
+        },
+    );
+}
+
+/// PST-16: a large field file read in windows (`foam_stream`), never whole: the `nonuniform`
+/// layout OpenFOAM writes, ascii or binary. `None` for anything else — a `uniform` field, a
+/// comment where the fast reader would not look, `dimensions` that are not in the head of the
+/// file — which is then read whole, so the result or error is the whole-file reader's.
+fn stream_field(
+    src: &crate::foam_stream::FoamSource,
+) -> Result<Option<FieldRead>, foam_files::FileProblem> {
+    use crate::foam_stream::{binary_entries, binary_list_at, head_text};
+    let Some((head, header)) = src.head()? else {
+        return Ok(None);
+    };
+    match header.format {
+        Format::Ascii => {
+            let Some(text) = head_text(src, &head) else {
+                return Ok(None);
+            };
+            // The first `internalField` outside a `//` comment, as `parse_nonuniform_fast`
+            // finds it.
+            let mut offset = 0;
+            let mut found = None;
+            for line in text.split('\n') {
+                let visible = line.find("//").map_or(line, |i| &line[..i]);
+                if let Some(i) = visible.find("internalField") {
+                    found = Some((offset, offset + i + "internalField".len()));
+                    break;
+                }
+                offset += line.len() + 1;
             }
-        })
-        .collect();
-    Ok((FieldData::NonUniform(values), dimensions))
+            let Some((line_start, at)) = found else {
+                return Ok(None);
+            };
+            // Read from the whole lines before `internalField`, `dimensions` is what the whole
+            // file gives whenever it is found there at all.
+            let dimensions = parse_dimensions(&text[..line_start]);
+            if dimensions.is_none() {
+                return Ok(None);
+            }
+            let Some(after) = text[at..].trim_start().strip_prefix("nonuniform") else {
+                return Ok(None);
+            };
+            let list_offset = text.len() - after.len();
+            let values =
+                crate::foam_stream::ascii_line_list(src, &text, list_offset, 8, parse_value_line)?;
+            Ok(values.map(|values| (FieldData::NonUniform(values), dimensions)))
+        }
+        Format::Binary {
+            scalar_bytes,
+            big_endian,
+            ..
+        } => {
+            const KEY: &[u8] = b"internalField";
+            let Some(idx) = foam_files::find(&head[header.end..], KEY).map(|i| header.end + i)
+            else {
+                return Ok(None);
+            };
+            let dimensions = parse_dimensions(&String::from_utf8_lossy(&head[header.end..idx]));
+            let mut cursor = Cursor {
+                bytes: &head,
+                pos: idx + KEY.len(),
+            };
+            cursor.skip_blank();
+            if !head[cursor.pos..].starts_with(b"nonuniform") {
+                return Ok(None);
+            }
+            cursor.pos += b"nonuniform".len();
+            cursor.skip_blank();
+            let Some(word_end) = head[cursor.pos..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace())
+            else {
+                return Ok(None);
+            };
+            let components = match &head[cursor.pos..cursor.pos + word_end] {
+                b"List<scalar>" => 1,
+                b"List<vector>" => 3,
+                _ => return Ok(None),
+            };
+            let entry = components * scalar_bytes;
+            let Some((count, data)) = binary_list_at(src, cursor.pos + word_end, entry)? else {
+                return Ok(None);
+            };
+            let mut values = Vec::with_capacity(count);
+            let end = binary_entries(src, count, data, entry, |block| {
+                decode_field_values_into(block, components, scalar_bytes, big_endian, &mut values);
+                Ok::<(), ()>(())
+            })?;
+            if end.is_none() {
+                return Ok(None);
+            }
+            src.check_unchanged()?;
+            Ok(Some((FieldData::NonUniform(values), dimensions)))
+        }
+    }
 }
 
 /// TOR-05-NdYX1ws: a missing `U` or `p` (`REQUIRED_FIELDS`), or any present field file that
