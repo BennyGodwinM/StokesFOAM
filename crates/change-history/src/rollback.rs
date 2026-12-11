@@ -282,6 +282,9 @@ impl ChangeLog {
                     .into(),
             );
         }
+        if self.latest_snapshot().is_none() {
+            return Err("no snapshot of the case as it is now exists to go back to".into());
+        }
         if let Some(by) = self.rolled_back_by(id) {
             return Err(format!(
                 "it was rolled back by change #{by}; undo that roll-back first"
@@ -293,16 +296,21 @@ impl ChangeLog {
         Ok(())
     }
 
+    /// The snapshot of the case as it stands: that of the latest entry that has one. A roll-back
+    /// records it as the state it left, which "Undo rollback" goes back to.
+    pub fn latest_snapshot(&self) -> Option<String> {
+        self.entries.iter().rev().find_map(|e| e.snapshot.clone())
+    }
+
     /// Records the roll-back of the case to the state after change `target`: a `"rollback"` entry
-    /// reading "Rolled back to change #N" (TOR-06-nwapp4B). `snapshot` is the snapshot of the state
-    /// the case went to (the target's), `before_snapshot` the one of the state it left.
-    pub fn roll_back(
-        &mut self,
-        target: u64,
-        before_snapshot: String,
-    ) -> Result<RollbackOutcome, String> {
+    /// reading "Rolled back to change #N" (TOR-06-nwapp4B). The entry's own snapshot (numbered
+    /// like the entry) is written by the caller with the state the case goes to; `before_snapshot`
+    /// names the snapshot of the state it left.
+    pub fn roll_back(&mut self, target: u64) -> Result<RollbackOutcome, String> {
         self.can_roll_back_to(target, None)?;
-        let snapshot = self.entry(target).and_then(|e| e.snapshot.clone());
+        // The new entry's own snapshot (the state the case goes to) is numbered like the entry.
+        let snapshot = Some((self.entries.len() as u64 + 1).to_string());
+        let before_snapshot = self.latest_snapshot();
         let before = self.rolled_back.clone();
         self.push_entry(ChangeEntry {
             timestamp: now_rfc3339(),
@@ -310,7 +318,7 @@ impl ChangeLog {
             description: format!("Rolled back to change #{target}"),
             rolls_back_to: Some(target),
             snapshot,
-            before_snapshot: Some(before_snapshot),
+            before_snapshot,
             ..Default::default()
         });
         let entry_id = self.entries.len() as u64;
@@ -369,7 +377,9 @@ impl ChangeLog {
                 rollback.rolls_back_to.unwrap_or(0)
             ),
             undoes_rollback: Some(rollback_id),
-            snapshot: rollback.before_snapshot,
+            // Its own snapshot, written by the caller from the roll-back's `before_snapshot`.
+            snapshot: Some((self.entries.len() as u64 + 1).to_string()),
+            before_snapshot: rollback.before_snapshot,
             ..Default::default()
         });
         Ok(self.entries.len() as u64)
@@ -429,7 +439,7 @@ mod tests {
     #[test]
     fn test_tor_06_emazp5m_rolling_back_marks_the_later_changes_and_keeps_them_listed() {
         let mut log = ten();
-        let outcome = log.roll_back(4, "before".into()).unwrap();
+        let outcome = log.roll_back(4).unwrap();
         assert_eq!(outcome.entry_id, 11);
         assert_eq!(outcome.rolled_back, vec![5, 6, 7, 8, 9, 10]);
         assert_eq!(log.len(), 11, "nothing is removed");
@@ -440,14 +450,22 @@ mod tests {
         assert!(log.is_live(4));
         let entry = log.entry(11).unwrap();
         assert_eq!(entry.description, "Rolled back to change #4");
-        assert_eq!(entry.snapshot.as_deref(), Some("s04"));
-        assert_eq!(entry.before_snapshot.as_deref(), Some("before"));
+        assert_eq!(
+            entry.snapshot.as_deref(),
+            Some("11"),
+            "numbered like the entry"
+        );
+        assert_eq!(
+            entry.before_snapshot.as_deref(),
+            Some("s10"),
+            "the state it left"
+        );
     }
 
     #[test]
     fn test_tor_06_9hxovqi_a_new_edit_after_the_rollback_follows_the_rollback_entry() {
         let mut log = ten();
-        log.roll_back(4, "before".into()).unwrap();
+        log.roll_back(4).unwrap();
         let id = log.record(project_edit("Domain upstream x", category::DOMAIN, "s12"));
         assert_eq!(id, 12);
         assert!(log.is_live(12));
@@ -461,14 +479,19 @@ mod tests {
     #[test]
     fn test_tor_06_q2gctyk_undoing_the_rollback_unmarks_the_changes_and_is_recorded() {
         let mut log = ten();
-        log.roll_back(4, "before".into()).unwrap();
+        log.roll_back(4).unwrap();
         assert_eq!(log.undoable_rollback(), Some(11));
         let undo = log.undo_rollback(11).unwrap();
         assert_eq!(undo, 12);
         assert!((5..=10).all(|id| !log.is_rolled_back(id) && log.is_live(id)));
         let entry = log.entry(12).unwrap();
         assert_eq!(entry.kind, "rollback_undo");
-        assert_eq!(entry.snapshot.as_deref(), Some("before"));
+        assert_eq!(entry.snapshot.as_deref(), Some("12"));
+        assert_eq!(
+            entry.before_snapshot.as_deref(),
+            Some("s10"),
+            "restores the state it left"
+        );
         assert_eq!(log.undoable_rollback(), None, "already undone");
         assert!(log.undo_rollback(11).is_err());
     }
@@ -476,7 +499,7 @@ mod tests {
     #[test]
     fn test_a_new_edit_after_a_rollback_ends_the_chance_to_undo_it() {
         let mut log = ten();
-        log.roll_back(4, "before".into()).unwrap();
+        log.roll_back(4).unwrap();
         log.record(project_edit("Domain upstream x", category::DOMAIN, "s12"));
         assert_eq!(log.undoable_rollback(), None);
         assert!(log.undo_rollback(11).is_err());
@@ -488,7 +511,7 @@ mod tests {
         log.record(ChangeEntry::field_edit("Inlet velocity (m/s)", "1", "2"));
         assert!(log.can_roll_back_to(11, None).is_err());
         assert!(log.can_roll_back_to(10, None).is_ok());
-        assert!(log.roll_back(11, "b".into()).is_err());
+        assert!(log.roll_back(11).is_err());
         assert_eq!(log.len(), 11, "a refused rollback records nothing");
         let reason = log.can_roll_back_to(5, Some("the solver run")).unwrap_err();
         assert!(reason.contains("the solver run is running"), "{reason}");
@@ -506,7 +529,7 @@ mod tests {
         log.suppress(2).unwrap();
         log.entries[3].snapshot = Some("s4".into());
         assert!(log.is_suppressed(2));
-        log.roll_back(3, "b".into()).unwrap();
+        log.roll_back(3).unwrap();
         assert!(log.is_rolled_back(4), "the suppression is rolled back");
         assert!(!log.is_suppressed(2), "so change #2 is back in the case");
         assert_eq!(
