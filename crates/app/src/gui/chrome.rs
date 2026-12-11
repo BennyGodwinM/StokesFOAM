@@ -150,7 +150,8 @@ pub(super) fn workflow_bar(
                     p.rect_filled(
                         rect,
                         Rounding::same(radius::MD),
-                        color32(tk.hover).gamma_multiply(wash * 4.0),
+                        // Clamped: a full hover (wash 0.25+) must not push the factor past 1.
+                        color32(tk.hover).gamma_multiply((wash * 4.0).min(1.0)),
                     );
                 }
                 let (fg, opacity) = if tab.locked {

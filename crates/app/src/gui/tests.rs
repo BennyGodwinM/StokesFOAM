@@ -14368,3 +14368,43 @@ fn viewer_gallery() {
         eprintln!("wrote {}", path.display());
     }
 }
+
+/// The screenshot run found this: holding the pointer down on a workflow-bar tab until its
+/// hover and press washes were both full pushed a colour factor past 1, which panics in a debug
+/// build (`Color32::gamma_multiply` asserts 0..=1). Every tab is held down long enough for both
+/// transitions to finish.
+#[test]
+fn test_holding_a_workflow_tab_down_keeps_colour_factors_in_range() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let dir = unique_dir("held-tab");
+    open_test_project(&mut app, &dir, "held-tab");
+    let first = frame(&ctx, &mut app, vec![]);
+    let labels = ["Mesh", "Case Setup", "Run & Monitor", "Post-Processing"];
+    let mut held = 0;
+    for label in labels {
+        let Some((_, rect)) = texts(&first).into_iter().find(|(t, _)| t == label) else {
+            continue;
+        };
+        let pos = rect.center();
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+        frame(&ctx, &mut app, vec![pointer(pos, true)]);
+        for _ in 0..30 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        // Released off the tab, so nothing is activated.
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))],
+        );
+        frame(&ctx, &mut app, vec![pointer(egui::pos2(1.0, 1.0), false)]);
+        held += 1;
+    }
+    assert!(
+        held > 0,
+        "no workflow tab was on screen: {:?}",
+        text_list(&first)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
