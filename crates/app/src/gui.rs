@@ -2276,7 +2276,7 @@ impl StokesFoamApp {
             self.handle_menu_event(&event.id, modal_open);
         }
 
-        apply_reduced_motion(ctx, self.reduced_motion);
+        apply_reduced_motion(ctx, self.reduced_motion || self.general.saved.reduce_motion);
         self.apply_theme(ctx);
 
         // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
@@ -2299,6 +2299,9 @@ impl StokesFoamApp {
             ctx.request_repaint();
         }
 
+        if !modal_open && ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.command) {
+            chrome::open_palette(ctx);
+        }
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {
                 let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
@@ -2356,46 +2359,47 @@ impl StokesFoamApp {
         // between the dialog's own controls.
         let modal_open = self.any_modal_open();
         self.geometry.modal_open = modal_open;
-        egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
-            // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
-            // drop to a second line at the 1024px minimum width instead of clipping.
-            crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
-                    // has exactly one `ui.heading`, rendered in the central panel below.
-                    ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
-                    ui.separator();
-                    for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
-                        let selected = self.active_tab == i;
-                        // Keyboard & focus: a disabled tab is drawn as a plain (disabled)
-                        // label, which takes no keyboard focus — egui 0.28 lets a disabled
-                        // focusable widget take Tab focus and then drops it, which would send
-                        // Tab back to the first tab and make every control after it
-                        // unreachable by keyboard.
-                        if !self.tab_enabled(i) {
-                            crate::widgets::skippable::add_disabled_label(ui, *tab);
-                            continue;
-                        }
-                        let tab_response =
-                            crate::widgets::selectable::selectable_label(ui, selected, *tab);
-                        // Issue #183: the discard confirmation removed the button that opened it, so
-                        // focus goes to the nearest control that remains: the open screen's tab.
-                        if selected && std::mem::take(&mut self.focus_active_tab) {
-                            tab_response.request_focus();
-                        }
-                        if tab_response.clicked() {
-                            self.active_tab = i;
-                        }
-                    }
-                    if ui
-                        .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
-                        .clicked()
-                    {
-                        self.show_about = true;
-                    }
-                })
+        let tab_specs = self.workflow_tab_specs();
+        let mut bar_result = None;
+        egui::TopBottomPanel::top("workflow_bar")
+            .frame(chrome::bar_frame(ctx))
+            .show(ctx, |ui| {
+                // TOR-01-4yTl4vG: the bar wraps (and drops the inactive tabs' icons) at the
+                // 1024px minimum width instead of clipping.
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                    // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the
+                    // page has exactly one `ui.heading`, rendered in the central panel below.
+                    let version = format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION"));
+                    bar_result = Some(chrome::workflow_bar(
+                        ui,
+                        &tab_specs,
+                        self.active_tab,
+                        &version,
+                    ));
+                });
             });
-        });
+        if let Some(bar) = bar_result {
+            for (i, tab_response) in bar.tabs.iter().enumerate() {
+                let Some(tab_response) = tab_response else {
+                    continue;
+                };
+                // Issue #183: the discard confirmation removed the button that opened it, so
+                // focus goes to the nearest control that remains: the open screen's tab.
+                if self.active_tab == i && std::mem::take(&mut self.focus_active_tab) {
+                    tab_response.request_focus();
+                }
+                if tab_response.clicked() {
+                    self.active_tab = i;
+                }
+            }
+            if bar.version_clicked {
+                self.show_about = true;
+            }
+            if bar.palette_clicked && !modal_open {
+                chrome::open_palette(ctx);
+            }
+        }
+        self.render_status_bar(ctx);
 
         // Issue #149 review: the held project save is shown for as long as it is held, drawn
         // from the flag itself — a later message on the banner slot cannot hide it.
@@ -2464,40 +2468,44 @@ impl StokesFoamApp {
 
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
         if self.recovery_banner.is_some() || self.project_banner.is_some() {
-            egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
-                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                    if let Some(banner) = self.recovery_banner.clone() {
-                        if ui
-                            .push_id("recovery_banner", |ui| banner.ui(ui))
-                            .inner
-                            .clicked()
-                        {
-                            self.recovery_banner = None;
-                        }
-                    }
-                    if let Some(banner) = self.project_banner.clone() {
-                        let response = ui.push_id("project_banner", |ui| banner.ui(ui)).inner;
-                        // UX Baseline: a cancelled confirmation returns focus to its invoker.
-                        if std::mem::take(&mut self.refocus_project_banner) {
-                            response.request_focus();
-                        }
-                        if response.clicked() {
-                            let clicked = self.project_banner.take();
-                            // Issue #149: the action belongs to the banner it was made for.
-                            if let (Some(clicked), Some((banner, action))) =
-                                (clicked, self.banner_action.take())
+            // A banner is taller than the 20 px egui gives a panel on its first frame (it clips what
+            // overflows), so give it room to paint whole on the frame it appears.
+            egui::TopBottomPanel::top("project_banners")
+                .default_height(160.0)
+                .show(ctx, |ui| {
+                    crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                        if let Some(banner) = self.recovery_banner.clone() {
+                            if ui
+                                .push_id("recovery_banner", |ui| banner.ui(ui))
+                                .inner
+                                .clicked()
                             {
-                                if clicked == banner {
-                                    // Kept so Cancel in the confirmation can put it back.
-                                    self.switch_confirm_banner =
-                                        Some((banner.clone(), action.clone()));
-                                    self.run_banner_action(action);
+                                self.recovery_banner = None;
+                            }
+                        }
+                        if let Some(banner) = self.project_banner.clone() {
+                            let response = ui.push_id("project_banner", |ui| banner.ui(ui)).inner;
+                            // UX Baseline: a cancelled confirmation returns focus to its invoker.
+                            if std::mem::take(&mut self.refocus_project_banner) {
+                                response.request_focus();
+                            }
+                            if response.clicked() {
+                                let clicked = self.project_banner.take();
+                                // Issue #149: the action belongs to the banner it was made for.
+                                if let (Some(clicked), Some((banner, action))) =
+                                    (clicked, self.banner_action.take())
+                                {
+                                    if clicked == banner {
+                                        // Kept so Cancel in the confirmation can put it back.
+                                        self.switch_confirm_banner =
+                                            Some((banner.clone(), action.clone()));
+                                        self.run_banner_action(action);
+                                    }
                                 }
                             }
                         }
-                    }
+                    });
                 });
-            });
         }
 
         self.render_switch_confirm(ctx);
@@ -2539,53 +2547,62 @@ impl StokesFoamApp {
             self.flush_case_history();
         }
         self.with_undo_snapshot(|app| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                // Keyboard & focus: while a modal dialog is open, nothing behind it can take
-                // focus or clicks.
-                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                    ui.heading(page_heading_for_tab(active_tab));
-                    if active_tab == 0 {
-                        let mut dock_state =
-                            std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
-                        // Issue #123: the separator's grab zone stays inside its gutter (see
-                        // `dock_style`), so a press at a panel's edge goes to the panel.
-                        let dock_style = dock_style(
-                            ui.style().as_ref(),
-                            ui.ctx().pixels_per_point(),
-                            theme::gutter_focus_color(&app.mode.tokens()),
+            egui::CentralPanel::default()
+                .frame(chrome::page_frame(ctx))
+                .show(ctx, |ui| {
+                    // Keyboard & focus: while a modal dialog is open, nothing behind it can take
+                    // focus or clicks.
+                    crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                        // The page header: label tag, the page's one heading, a one-line subtitle.
+                        crate::widgets::kit::page_header(
+                            ui,
+                            &chrome::page_tag(active_tab),
+                            page_heading_for_tab(active_tab),
+                            Some(chrome::page_subtitle(active_tab)),
+                            |_| {},
                         );
-                        DockArea::new(&mut dock_state)
-                            .style(dock_style)
-                            .show_inside(ui, &mut GeometryDockViewer { app });
-                        app.dock_state = dock_state;
-                        return;
-                    }
-                    if active_tab == 5 {
-                        // History & Trust owns its own single vertical scroll area
-                        // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
-                        // vertical `ScrollArea` would nest two and break its layout.
-                        app.render_history_trust(ui);
-                        return;
-                    }
-                    // Layout floor: every other tab's body scrolls instead of clipping at the
-                    // 1024x768 minimum window size.
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if active_tab == 1 {
-                                app.render_mesh_workspace(ui, wgpu_render_state);
-                            } else if active_tab == 2 {
-                                app.render_case_setup_wizard(ui);
-                            } else if active_tab == 3 {
-                                app.render_run_monitoring(ui);
-                            } else if active_tab == 4 {
-                                app.render_post_processing(ui, wgpu_render_state);
-                            } else {
-                                ui.label("This workflow area is built by a later epic.");
-                            }
-                        });
+                        if active_tab == 0 {
+                            let mut dock_state =
+                                std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
+                            // Issue #123: the separator's grab zone stays inside its gutter (see
+                            // `dock_style`), so a press at a panel's edge goes to the panel.
+                            let dock_style = dock_style(
+                                ui.style().as_ref(),
+                                ui.ctx().pixels_per_point(),
+                                theme::gutter_focus_color(&app.mode.tokens()),
+                            );
+                            DockArea::new(&mut dock_state)
+                                .style(dock_style)
+                                .show_inside(ui, &mut GeometryDockViewer { app });
+                            app.dock_state = dock_state;
+                            return;
+                        }
+                        if active_tab == 5 {
+                            // History & Trust owns its own single vertical scroll area
+                            // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
+                            // vertical `ScrollArea` would nest two and break its layout.
+                            app.render_history_trust(ui);
+                            return;
+                        }
+                        // Layout floor: every other tab's body scrolls instead of clipping at the
+                        // 1024x768 minimum window size.
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if active_tab == 1 {
+                                    app.render_mesh_workspace(ui, wgpu_render_state);
+                                } else if active_tab == 2 {
+                                    app.render_case_setup_wizard(ui);
+                                } else if active_tab == 3 {
+                                    app.render_run_monitoring(ui);
+                                } else if active_tab == 4 {
+                                    app.render_post_processing(ui, wgpu_render_state);
+                                } else {
+                                    ui.label("This workflow area is built by a later epic.");
+                                }
+                            });
+                    });
                 });
-            });
             if active_tab == 1 {
                 let (dir, name) = app.project_dir_and_name();
                 app.mesh.render_override_dialog(ctx, &dir, &name);
@@ -2617,15 +2634,22 @@ impl StokesFoamApp {
             egui::Window::new("About StokesFOAM")
                 .collapsible(false)
                 .resizable(false)
+                .fade_in(true)
                 .show(ctx, |ui| {
                     ui.set_max_width(ABOUT_DIALOG_WIDTH);
-                    ui.label(about_dialog_version_text());
+                    // The name wordmark (Instrument Sans) appears only here (brand.md).
+                    let wordmark = crate::theme::font::wordmark(ui.ctx(), "StokesFOAM", 28.0)
+                        .color(ui.visuals().text_color());
+                    ui.label(wordmark);
+                    ui.label(crate::theme::font::mono(about_dialog_version_text()));
                     ui.label(format!("Theme: {}", self.general.saved.theme.label()));
+                    ui.add_space(crate::theme::space::XS);
                     // INT-20 / TOR-01-6mzIe5M: the OpenFOAM licence notice.
                     for line in ABOUT_OPENFOAM_NOTICE {
                         ui.add(egui::Label::new(line).wrap());
                     }
-                    let close = ui.button("Close");
+                    ui.add_space(crate::theme::space::S);
+                    let close = crate::widgets::kit::primary_button(ui, "Close");
                     if first_frame {
                         close.request_focus();
                     }
@@ -2657,6 +2681,19 @@ impl StokesFoamApp {
         if general_action.open_openfoam {
             self.openfoam.open_screen(general_action.invoker);
         }
+
+        // The command palette (Ctrl+K) and the toasts sit above everything but never take focus
+        // from a dialog's own controls.
+        if !modal_open || chrome::palette_open(ctx) {
+            let entries = self.palette_entries();
+            if let Some(command) = chrome::palette(ctx, &entries) {
+                self.run_palette_command(command);
+            }
+        }
+        for (status, text) in chrome::take_queued_toasts() {
+            crate::widgets::kit::toast(ctx, status, text);
+        }
+        crate::widgets::kit::show_toasts(ctx);
 
         // Last, so everything this frame changed (a project opened or recovered, the window
         // moved) is what gets saved.
@@ -2892,42 +2929,14 @@ fn set_interact_radius(
 }
 
 fn apply_reduced_motion(ctx: &egui::Context, reduced_motion: bool) {
-    if reduced_motion {
-        ctx.style_mut(|style| style.animation_time = 0.0);
-    }
+    // The OS setting, the app setting and STOKESFOAM_REDUCE_MOTION are folded together by
+    // `motion::configure`, which also zeroes egui's own animation time.
+    crate::motion::configure(ctx, reduced_motion);
 }
 
-/// TOR-01-xluKxx4: honors the Windows "client area animation" setting. Non-Windows hosts (CI
-/// build matrix, developer machines) default to motion enabled.
+/// TOR-01-xluKxx4: honors the Windows "client area animation" setting (`motion::system_reduced`).
 fn detect_reduced_motion() -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::raw::c_void;
-        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-        let mut enabled: i32 = 1;
-        let ok = unsafe {
-            windows_sys_user32_system_parameters_info(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                &mut enabled as *mut i32 as *mut c_void,
-                0,
-            )
-        };
-        ok && enabled == 0
-    }
-    #[cfg(not(windows))]
-    false
-}
-
-#[cfg(windows)]
-extern "system" {
-    #[link_name = "SystemParametersInfoW"]
-    fn windows_sys_user32_system_parameters_info(
-        ui_action: u32,
-        ui_param: u32,
-        pv_param: *mut std::os::raw::c_void,
-        f_win_ini: u32,
-    ) -> bool;
+    crate::motion::system_reduced()
 }
 
 impl eframe::App for StokesFoamApp {
@@ -2973,6 +2982,9 @@ impl eframe::App for StokesFoamApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Fonts and type/spacing styles (idempotent; the first call requests one repaint so the
+        // bundled fonts are live on the next frame).
+        crate::theme::install_style(ctx);
         self.attach_native_menu_if_needed(ctx, frame);
         self.note_system_theme(frame.info().system_theme);
         let wgpu_render_state = frame.wgpu_render_state().cloned();
@@ -3062,6 +3074,129 @@ fn lock_unreadable_banner(name: &str, error: &std::io::Error) -> ErrorBanner {
 }
 
 impl StokesFoamApp {
+    /// The workflow bar's tabs: label, icon, the gate state of each.
+    fn workflow_tab_specs(&self) -> Vec<chrome::TabSpec> {
+        use crate::icons::Icon;
+        const ICONS: [Icon; 6] = [
+            Icon::Geometry,
+            Icon::Mesh,
+            Icon::CaseSetup,
+            Icon::Run,
+            Icon::PostProcessing,
+            Icon::History,
+        ];
+        const LOCKED: [&str; 6] = [
+            "",
+            "",
+            "Locked until the mesh passes its checks on the Mesh screen.",
+            "Locked until Case Setup is complete.",
+            "",
+            "",
+        ];
+        (0..WORKFLOW_TABS.len())
+            .map(|i| chrome::TabSpec {
+                label: WORKFLOW_TABS[i],
+                icon: ICONS[i],
+                locked: !self.tab_enabled(i),
+                locked_hint: LOCKED[i],
+                busy: i == 3 && self.run_monitoring.is_running(),
+            })
+            .collect()
+    }
+
+    fn render_status_bar(&self, ctx: &egui::Context) {
+        chrome::status_bar(
+            ctx,
+            &chrome::StatusInfo {
+                project: self.open_project_name.clone(),
+                openfoam_ready: self.openfoam.usable().is_ok(),
+                run_active: self.run_monitoring.is_running(),
+                history_held: self.history_hold,
+            },
+        );
+    }
+
+    fn palette_entries(&self) -> Vec<chrome::Entry> {
+        use crate::icons::Icon;
+        use chrome::{Command, Entry};
+        let mut entries: Vec<Entry> = (0..WORKFLOW_TABS.len())
+            .map(|i| Entry {
+                command: Command::GoTab(i),
+                label: format!("Go to {}", WORKFLOW_TABS[i]),
+                shortcut: "",
+                icon: self.workflow_tab_specs()[i].icon,
+                enabled: self.tab_enabled(i),
+            })
+            .collect();
+        let mut add = |command, label: &str, shortcut, icon, enabled| {
+            entries.push(Entry {
+                command,
+                label: label.to_string(),
+                shortcut,
+                icon,
+                enabled,
+            })
+        };
+        add(
+            Command::OpenProject,
+            OPEN_PROJECT_MENU_TEXT,
+            "Ctrl+O",
+            Icon::Folder,
+            true,
+        );
+        add(
+            Command::ExportReport,
+            EXPORT_REPORT_MENU_TEXT,
+            "Ctrl+E",
+            Icon::Export,
+            true,
+        );
+        add(Command::Run, RUN_MENU_TEXT, "F5", Icon::Play, true);
+        add(
+            Command::Stop,
+            STOP_MENU_TEXT,
+            "Shift+F5",
+            Icon::Stop,
+            self.run_monitoring.is_running(),
+        );
+        add(Command::Undo, "Undo", "Ctrl+Z", Icon::Undo, true);
+        add(Command::Redo, "Redo", "Ctrl+Shift+Z", Icon::Redo, true);
+        add(
+            Command::Settings,
+            SETTINGS_MENU_TEXT,
+            "",
+            Icon::Settings,
+            true,
+        );
+        add(
+            Command::ResetLayout,
+            RESET_LAYOUT_MENU_TEXT,
+            "",
+            Icon::Geometry,
+            true,
+        );
+        add(Command::About, "About StokesFOAM", "", Icon::Info, true);
+        entries
+    }
+
+    /// Runs a palette choice through the same methods the menu and the shortcuts use.
+    fn run_palette_command(&mut self, command: chrome::Command) {
+        use chrome::Command;
+        match command {
+            Command::GoTab(i) if self.tab_enabled(i) => self.active_tab = i,
+            Command::GoTab(_) => {}
+            Command::OpenProject => self.open_existing_project(),
+            Command::ExportReport => self.export_report_command(),
+            Command::Settings => self.openfoam.open_screen(None),
+            Command::Run => self.run_command(),
+            Command::Stop => self.stop_command(),
+            Command::Undo => self.do_undo(),
+            Command::Redo => self.do_redo(),
+            Command::ResetLayout => self.dock_state = default_dock_layout(),
+            Command::About => self.show_about = true,
+        }
+    }
+
     fn open_import_dialog(&mut self) {
         let (name, extensions) = geometry_import_filter();
         if let Some(path) = rfd::FileDialog::new()
@@ -3477,7 +3612,9 @@ impl StokesFoamApp {
         let default_name = format!("{}-report.txt", self.post_processing.case_name);
         if let Some(path) = (self.report_save_dialog)(&default_name) {
             // The outcome (success line or failure banner) is kept on the screen itself.
-            let _ = self.post_processing.export_report_to(&path);
+            if self.post_processing.export_report_to(&path).is_ok() {
+                chrome::queue_toast(crate::theme::Status::Ok, "Report exported");
+            }
         }
     }
 
@@ -3998,6 +4135,7 @@ impl StokesFoamApp {
                 match recovered {
                     Some(state) => {
                         tracing::info!("project recovered");
+                        chrome::queue_toast(crate::theme::Status::Ok, "Project recovered");
                         self.apply_state(&state);
                         self.case_setup.rebaseline_history();
                         // Issue #149: edits the history got but the recovered copy never did.
@@ -4169,6 +4307,8 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
 
 #[cfg(test)]
 mod tests;
+
+mod chrome;
 
 /// The schema guard (`project_state::schema_guard_tests`) reads the populated app state from here.
 #[cfg(test)]
