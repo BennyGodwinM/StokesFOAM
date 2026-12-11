@@ -635,6 +635,18 @@ pub fn write_case(
             format!("patch name '{UNNAMED_REGION}' is reserved for faces no patch names"),
         ));
     }
+    // The blockMesh background's outer patch is called `domain`; a surface patch with the same
+    // name would make snappyHexMesh merge the body's faces into the far-field patch (and grow
+    // layers on the outer boundary).
+    if patches.patches.iter().any(|p| p.name == DOMAIN_PATCH_NAME) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "patch name '{DOMAIN_PATCH_NAME}' is reserved for the outer boundary of the \
+                 meshing domain. Rename the patch on the Geometry Workspace."
+            ),
+        ));
+    }
     for patch in &patches.patches {
         if !is_valid_openfoam_word(&patch.name) {
             return Err(std::io::Error::new(
@@ -1411,6 +1423,38 @@ mod tests {
     /// A patch name becomes a bareword in the generated `snappyHexMeshDict` with no quoting —
     /// a name carrying dict-breaking characters (here, one that would close the enclosing block
     /// early and open a new one) must be rejected before anything is written, not interpolated.
+    #[test]
+    fn test_write_case_rejects_the_domain_patch_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-domain-name-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mesh = test_mesh();
+        let domain = DomainBox {
+            upstream_chords: 1.0,
+            downstream_chords: 1.0,
+        };
+        let mut patches = PatchSet::default();
+        patches.name_patch(&[0], DOMAIN_PATCH_NAME);
+        let err = write_case(
+            &dir,
+            &mesh,
+            LengthUnit::Metre,
+            &domain,
+            &[],
+            &patches,
+            [-5.0, 0.5, 0.0],
+            &settings_for(&mesh, &patches),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("reserved for the outer boundary"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_write_case_rejects_patch_name_with_dict_injection_characters() {
         let dir = std::env::temp_dir().join(format!(
