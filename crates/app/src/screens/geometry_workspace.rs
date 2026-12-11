@@ -61,6 +61,18 @@ pub struct GeometryDefects {
     pub self_intersections: usize,
 }
 
+impl GeometryDefects {
+    /// GEO-06: the non-manifold edges and self-intersections of `mesh` (the watertight check's
+    /// other findings), as on import — also run again after a repair or a wrap.
+    pub fn of(mesh: &TriangleMesh) -> Self {
+        let report = geometry::watertight::watertight_report(mesh);
+        Self {
+            non_manifold_edges: report.non_manifold_edges,
+            self_intersections: report.self_intersections,
+        }
+    }
+}
+
 /// GEO-06: the report line for non-manifold edges and self-intersections.
 pub fn geometry_defects_text(d: GeometryDefects) -> String {
     format!(
@@ -304,7 +316,7 @@ pub struct GeometryWorkspace {
     pub repair_confirm_needs_initial_focus: bool,
     /// The in-flight background repair, polled each frame while `Some` — repair runs on a
     /// background thread like import does, so a large mesh doesn't freeze the UI.
-    pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, RepairReport)>>,
+    pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, RepairReport, GeometryDefects)>>,
     pub repair_started_at: Option<std::time::Instant>,
 
     /// TOR-01-38BVSPM / TOR-01-HVR247g: the current face selection (click = one face,
@@ -453,8 +465,11 @@ pub fn recover_button_id() -> egui::Id {
 
 /// TOR-01-puC1MPt: a wrap running on a background thread — its result channel, the shared
 /// progress/cancel control, and the project unit its resolution was converted with.
+/// A finished wrap: the wrapped surface, its report and (GEO-06) its re-checked defects.
+pub type WrapOutcome = Result<(TriangleMesh, WrapReport, GeometryDefects), WrapError>;
+
 pub struct PendingWrap {
-    pub rx: mpsc::Receiver<Result<(TriangleMesh, WrapReport), WrapError>>,
+    pub rx: mpsc::Receiver<WrapOutcome>,
     pub control: Arc<WrapControl>,
     pub started_at: std::time::Instant,
     pub units: Units,
@@ -742,9 +757,11 @@ impl GeometryWorkspace {
     pub fn repair(&mut self) -> Option<RepairReport> {
         let mesh = self.imported_mesh.as_mut()?;
         let report = geometry::repair::repair(mesh);
+        // GEO-06: the repaired surface is checked again, not just cleared.
+        let defects = GeometryDefects::of(mesh);
         self.mesh_revision += 1;
         self.watertight_loop_count = report.remaining_open_loops;
-        self.geometry_defects = None;
+        self.geometry_defects = Some(defects);
         self.repair_report = Some(report);
         Some(report)
     }
@@ -764,7 +781,8 @@ impl GeometryWorkspace {
         std::thread::spawn(move || {
             let mut mesh = mesh;
             let report = geometry::repair::repair(&mut mesh);
-            let _ = tx.send((mesh, report));
+            let defects = GeometryDefects::of(&mesh);
+            let _ = tx.send((mesh, report, defects));
         });
         self.pending_repair = Some(rx);
         self.repair_started_at = Some(std::time::Instant::now());
@@ -777,7 +795,7 @@ impl GeometryWorkspace {
             return true;
         };
         match rx.try_recv() {
-            Ok((mesh, report)) => {
+            Ok((mesh, report, defects)) => {
                 tracing::info!(
                     "geometry: repaired {}; {} remain; volume change {:.2}%",
                     count_of(report.loops_fixed, "loop", "loops"),
@@ -787,7 +805,7 @@ impl GeometryWorkspace {
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
                 self.watertight_loop_count = report.remaining_open_loops;
-                self.geometry_defects = None;
+                self.geometry_defects = Some(defects);
                 self.repair_report = Some(report);
                 self.pending_repair = None;
                 self.repair_started_at = None;
@@ -887,7 +905,12 @@ impl GeometryWorkspace {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result =
-                geometry::wrap::wrap_surface_with_control(&mesh, resolution, &thread_control);
+                geometry::wrap::wrap_surface_with_control(&mesh, resolution, &thread_control).map(
+                    |(wrapped, report)| {
+                        let defects = GeometryDefects::of(&wrapped);
+                        (wrapped, report, defects)
+                    },
+                );
             let _ = tx.send(result);
         });
         self.wrap_problem = None;
@@ -945,16 +968,17 @@ impl GeometryWorkspace {
         "Wrapping replaced the surface, so its patch names were cleared. Name the patches again \
          before meshing (Edit > Undo restores the unwrapped surface and its patches).";
 
-    fn finish_wrap(&mut self, result: Result<(TriangleMesh, WrapReport), WrapError>, units: Units) {
+    fn finish_wrap(&mut self, result: WrapOutcome, units: Units) {
         match result {
-            Ok((wrapped, report)) => {
+            Ok((wrapped, report, defects)) => {
                 tracing::info!(
                     "geometry: wrapped surface: {} triangles, {}",
                     format_count(wrapped.triangles.len()),
                     open_edge_loops_text(report.remaining_open_loops)
                 );
                 self.watertight_loop_count = report.remaining_open_loops;
-                self.geometry_defects = None;
+                // GEO-06: the wrapped surface is checked again, not just cleared.
+                self.geometry_defects = Some(defects);
                 self.wrap_report = Some((report, units));
                 self.imported_mesh = Some(wrapped);
                 self.mesh_revision += 1;
@@ -2301,6 +2325,41 @@ endsolid cube
         let line = geometry_defects_text(defects);
         assert!(line.starts_with("0 non-manifold edges · "), "{line}");
         assert!(line.contains("self-intersecting triangle pair"), "{line}");
+
+        // A repair (synchronous or in the background) checks the surface again rather than
+        // clearing the counts: the repair closes holes, not the intersection.
+        let mut again = GeometryWorkspace {
+            imported_mesh: screen.imported_mesh.clone(),
+            ..GeometryWorkspace::default()
+        };
+        again.repair();
+        assert_eq!(again.geometry_defects, Some(defects));
+        screen.begin_repair();
+        while !screen.poll_repair() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(screen.geometry_defects, Some(defects));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// GEO-06: a wrap checks the wrapped surface again — a wrapped pair of interpenetrating
+    /// cubes is one closed surface with no non-manifold edges or self-intersections.
+    #[test]
+    fn test_geo_06_wrap_rechecks_the_defects() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = with_project(Units::Millimeters);
+        screen.import_from_path(&path);
+        screen.geometry_defects = Some(GeometryDefects {
+            non_manifold_edges: 7,
+            self_intersections: 7,
+        });
+        screen.wrap_dialog_open = true;
+        screen.wrap_resolution_mm = "2".to_string();
+        assert!(screen.submit_wrap());
+        screen.wait_for_wrap();
+        let wrapped = screen.imported_mesh.as_ref().unwrap();
+        assert_eq!(screen.geometry_defects, Some(GeometryDefects::of(wrapped)));
+        assert_eq!(screen.geometry_defects.unwrap().non_manifold_edges, 0);
         let _ = std::fs::remove_file(&path);
     }
 
