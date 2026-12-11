@@ -33,8 +33,10 @@ pub const ADVISORY_NOTE: &str = "Advisory rows (Face tets, Cell determinant, Con
      Interpolation weight) come from checkMesh -allGeometry checks that plain checkMesh does not \
      run. They never fail the mesh; snappyHexMesh's refinement transitions always show concave \
      cells. A low cell determinant or bad face tets can still slow or destabilise the solver.";
-/// TOR-02-eWkXWt8: Cancel is offered once a run has been going this long.
-pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
+/// BAS-07 (and TOR-02-eWkXWt8 / TOR-01-1Dpr8YH, which it tightens): Cancel is offered with
+/// the progress indicator, once an operation has been going 1 s — so every operation over
+/// 1 s, and therefore every one over 10 s, can be cancelled. The one value every screen uses.
+pub const CANCEL_AFTER: Duration = Duration::from_secs(1);
 
 /// The justification field's stable id (focus target on a rejected submit).
 pub fn override_justification_field_id() -> egui::Id {
@@ -2151,12 +2153,14 @@ pub(crate) mod tests {
             &ctx,
             &mut ws,
             vec![],
-            started + Duration::from_millis(9_900),
+            started + Duration::from_millis(900),
             &dir,
         );
         assert!(text_list(&before).contains(&"Generating mesh…".to_string()));
         assert!(!text_list(&before).contains(&"Cancel".to_string()));
 
+        // BAS-07: Cancel is offered from 1 s on (so certainly past 10 s).
+        assert_eq!(CANCEL_AFTER, Duration::from_secs(1));
         let at_10s = started + CANCEL_AFTER;
         let (shown, _) = screen_frame(&ctx, &mut ws, vec![], at_10s, &dir);
         assert!(text_list(&shown).contains(&"Cancel".to_string()));

@@ -1258,7 +1258,8 @@ impl GeometryWorkspace {
     ) -> (bool /* indicator */, bool /* cancel */) {
         (
             elapsed >= std::time::Duration::from_secs(1),
-            elapsed >= std::time::Duration::from_secs(10),
+            // BAS-07: Cancel comes with the indicator.
+            elapsed >= crate::screens::mesh_workspace::CANCEL_AFTER,
         )
     }
 
@@ -1987,7 +1988,8 @@ mod tests {
         assert!(!screen.new_project_dialog_open);
     }
 
-    /// TOR-01-1Dpr8YH: progress indicator within 1s, cancel control once past 10s.
+    /// TOR-01-1Dpr8YH / BAS-07: progress indicator within 1 s, and the cancel control with it
+    /// (so also every operation past 10 s).
     #[test]
     fn test_progress_indicator_and_cancel() {
         use std::time::Duration;
@@ -1996,8 +1998,12 @@ mod tests {
             (false, false)
         );
         assert_eq!(
+            GeometryWorkspace::progress_visibility(Duration::from_secs(1)),
+            (true, true)
+        );
+        assert_eq!(
             GeometryWorkspace::progress_visibility(Duration::from_secs(2)),
-            (true, false)
+            (true, true)
         );
         assert_eq!(
             GeometryWorkspace::progress_visibility(Duration::from_secs(11)),
