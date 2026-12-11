@@ -19,9 +19,8 @@
 //! `read_all_patch_forces` turns that into a named message identifying which patch and layout
 //! was expected, for the Force Breakdown table to show instead of silently disappearing.
 
-use crate::field_reader::find_latest_time_dir;
 use crate::PostProcessingError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ForceMomentComponents {
@@ -126,17 +125,20 @@ fn line_time(line: &str) -> Option<f64> {
     line.split_whitespace().next()?.parse().ok()
 }
 
-fn read_nested_forces(time_dir: &Path) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
-    let text = std::fs::read_to_string(time_dir.join("forces.dat")).ok()?;
+fn read_nested_forces(path: &Path) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
+    let text = std::fs::read_to_string(path).ok()?;
     let line = complete_data_lines(&text).next_back()?;
     parse_nested_forces_line(line)
 }
 
 /// v2406 writes force and moment to two files; their rows are paired by time — the latest time
 /// both files have completely written — never by each file's own last line.
-fn read_flat_forces(time_dir: &Path) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
-    let force_text = std::fs::read_to_string(time_dir.join("force.dat")).ok()?;
-    let moment_text = std::fs::read_to_string(time_dir.join("moment.dat")).ok()?;
+fn read_flat_forces(
+    force_path: &Path,
+    moment_path: &Path,
+) -> Option<(ForceMomentComponents, ForceMomentComponents)> {
+    let force_text = std::fs::read_to_string(force_path).ok()?;
+    let moment_text = std::fs::read_to_string(moment_path).ok()?;
     let moments: Vec<(f64, &str)> = complete_data_lines(&moment_text)
         .filter_map(|l| Some((line_time(l)?, l)))
         .collect();
@@ -153,18 +155,86 @@ fn read_flat_forces(time_dir: &Path) -> Option<(ForceMomentComponents, ForceMome
     paired
 }
 
-/// Reads one patch's latest-time forces/moments from
-/// `<case_dir>/postProcessing/<patch>_forces/<time>/`, trying OpenFOAM 11's combined
-/// `forces.dat` first, then ESI v2406's separate `force.dat`/`moment.dat`.
+/// The part of a function-object file name after `base` when it is `<base>.dat` or
+/// `<base>_<suffix>.dat` (OpenFOAM adds `_0`, `_1`, … when a re-run finds the file already
+/// there), e.g. `Some("_1")` for `force_1.dat`; `None` for any other name.
+fn output_suffix<'a>(name: &'a str, base: &str) -> Option<&'a str> {
+    let rest = name.strip_suffix(".dat")?.strip_prefix(base)?;
+    (rest.is_empty() || rest.starts_with('_')).then_some(rest)
+}
+
+/// One run's forces output: OpenFOAM 11's combined file, or v2406's force file and the moment
+/// file with the same suffix beside it.
+enum ForcesOutput {
+    Nested(PathBuf),
+    Flat { force: PathBuf, moment: PathBuf },
+}
+
+/// The newest forces output for one patch, by the same rule as
+/// `run_control::force_coeffs::find_force_coeffs_file`: every time directory under `post_dir`
+/// is searched (a resume writes under `<startTime>/`, a re-run from 0 writes back under `0/`),
+/// suffixed names count (`forces_0.dat` beside the earlier run's `forces.dat`), and the most
+/// recently modified file wins, ties going to the later path. Reading only `forces.dat` in the
+/// highest time directory showed the earlier run's numbers after a re-run.
+fn newest_forces_output(post_dir: &Path) -> Option<ForcesOutput> {
+    let mut best: Option<(Option<std::time::SystemTime>, PathBuf, ForcesOutput)> = None;
+    for time_dir in std::fs::read_dir(post_dir).ok()?.flatten() {
+        let time_path = time_dir.path();
+        let is_time_dir = time_path.is_dir()
+            && time_dir
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.parse::<f64>().is_ok());
+        if !is_time_dir {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&time_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let path = file.path();
+            let output = if output_suffix(name, "forces").is_some() {
+                ForcesOutput::Nested(path.clone())
+            } else if let Some(suffix) = output_suffix(name, "force") {
+                ForcesOutput::Flat {
+                    force: path.clone(),
+                    moment: time_path.join(format!("moment{suffix}.dat")),
+                }
+            } else {
+                continue;
+            };
+            let modified = file.metadata().ok().and_then(|m| m.modified().ok());
+            let newer = best.as_ref().is_none_or(|(best_modified, best_path, _)| {
+                modified
+                    .cmp(best_modified)
+                    .then_with(|| path.cmp(best_path))
+                    .is_gt()
+            });
+            if newer {
+                best = Some((modified, path, output));
+            }
+        }
+    }
+    best.map(|(_, _, output)| output)
+}
+
+/// Reads one patch's latest forces/moments from the newest output under
+/// `<case_dir>/postProcessing/<patch>_forces/<time>/`: OpenFOAM 11's combined `forces.dat` or
+/// ESI v2406's separate `force.dat`/`moment.dat` (either possibly suffixed `_<n>`).
 pub fn read_patch_forces(case_dir: &Path, patch: &str) -> Result<PatchForces, PostProcessingError> {
     let post_dir = case_dir
         .join("postProcessing")
         .join(format!("{patch}_forces"));
-    let time_dir = find_latest_time_dir(&post_dir).ok_or(PostProcessingError::Incomplete)?;
-
-    let (force, moment) = read_nested_forces(&time_dir)
-        .or_else(|| read_flat_forces(&time_dir))
-        .ok_or(PostProcessingError::Incomplete)?;
+    let (force, moment) = match newest_forces_output(&post_dir) {
+        Some(ForcesOutput::Nested(path)) => read_nested_forces(&path),
+        Some(ForcesOutput::Flat { force, moment }) => read_flat_forces(&force, &moment),
+        None => None,
+    }
+    .ok_or(PostProcessingError::Incomplete)?;
     Ok(PatchForces {
         patch: patch.to_string(),
         force,
@@ -761,6 +831,68 @@ mod tests {
         assert_eq!(f.force.pressure, [2.0, 2.0, 2.0], "force at time 2, not 3");
         assert_eq!(f.moment.pressure, [20.0, 20.0, 20.0]);
         let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    fn set_age(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// A re-run in the same time directory writes `forces_0.dat` beside the earlier run's
+    /// `forces.dat`; the newer file is read, not the earlier run's.
+    #[test]
+    fn test_rerun_suffixed_nested_file_is_read_over_the_earlier_one() {
+        let case_dir = unique_dir("rerun-nested");
+        let dir = case_dir.join("postProcessing/wing_forces/0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |v: f64| format!("1 (({v} 0 0) (0 0 0)) ((0 0 0) (0 0 0))\n");
+        std::fs::write(dir.join("forces.dat"), line(1.0)).unwrap();
+        std::fs::write(dir.join("forces_0.dat"), line(2.0)).unwrap();
+        set_age(&dir.join("forces.dat"), 3600);
+        let f = read_patch_forces(&case_dir, "wing").unwrap();
+        assert_eq!(f.force.pressure, [2.0, 0.0, 0.0]);
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// v2406: a re-run's `force_1.dat` pairs with `moment_1.dat`, never with the earlier
+    /// `moment.dat`; and a re-run from 0 beats an earlier run's higher time directory.
+    #[test]
+    fn test_rerun_suffixed_flat_files_pair_by_suffix_across_time_dirs() {
+        let case_dir = unique_dir("rerun-flat");
+        let post = case_dir.join("postProcessing/wing_forces");
+        let row = |v: f64| format!("1 0 0 0 {v} {v} {v} 0 0 0\n");
+        for (time, suffix, v, age) in [
+            ("500", "", 5.0, 7200),
+            ("0", "", 1.0, 3600),
+            ("0", "_1", 9.0, 0),
+        ] {
+            let dir = post.join(time);
+            std::fs::create_dir_all(&dir).unwrap();
+            for base in ["force", "moment"] {
+                let path = dir.join(format!("{base}{suffix}.dat"));
+                let value = if base == "moment" { v * 10.0 } else { v };
+                std::fs::write(&path, row(value)).unwrap();
+                set_age(&path, age);
+            }
+        }
+        let f = read_patch_forces(&case_dir, "wing").unwrap();
+        assert_eq!(f.force.pressure, [9.0; 3]);
+        assert_eq!(f.moment.pressure, [90.0; 3]);
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Only `<base>.dat` and `<base>_<suffix>.dat` are outputs; `forcesSummary.dat` is not.
+    #[test]
+    fn test_output_suffix_accepts_only_plain_and_underscore_names() {
+        assert_eq!(output_suffix("forces.dat", "forces"), Some(""));
+        assert_eq!(output_suffix("forces_0.dat", "forces"), Some("_0"));
+        assert_eq!(output_suffix("forcesSummary.dat", "forces"), None);
+        assert_eq!(output_suffix("forces.dat", "force"), None);
+        assert_eq!(output_suffix("force_2.dat", "force"), Some("_2"));
     }
 
     /// TOR-05-vVxfHwY: the exact `forces.dat` a real OpenFOAM 11 run with no porous zones writes
