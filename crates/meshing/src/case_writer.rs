@@ -142,6 +142,12 @@ pub struct MeshSettings {
     /// which is also what a project saved before shells existed loads as.
     #[serde(default)]
     pub shells: Option<crate::refinement_shells::ShellSettings>,
+    /// GEO-10: the feature-edge angle, degrees — an edge whose two faces' normals differ by
+    /// more is written to `constant/triSurface/geometry.eMesh` for snappyHexMesh to snap to.
+    /// `None` is the declared default (`geometry::features::DEFAULT_FEATURE_ANGLE_DEG`, shown
+    /// labelled on the Mesh Workspace), which is also what an older project loads as.
+    #[serde(default)]
+    pub feature_angle_deg: Option<f64>,
     /// Project files written before issue #55 held one level pair for every surface. Read so
     /// the Mesh Workspace can carry those user-set levels over to each patch
     /// (`MeshSettings::legacy_levels`); never written again.
@@ -324,6 +330,12 @@ impl MeshSettings {
     }
 
     /// The levels written for surface region `patch`, if the settings hold any.
+    /// GEO-10: the feature-edge angle in use, degrees.
+    pub fn feature_angle(&self) -> f64 {
+        self.feature_angle_deg
+            .unwrap_or(geometry::features::DEFAULT_FEATURE_ANGLE_DEG)
+    }
+
     pub fn levels_for(&self, patch: &str) -> Option<&PatchLevels> {
         self.surface_levels.iter().find(|l| l.patch == patch)
     }
@@ -650,6 +662,14 @@ pub fn write_case(
 
     let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
 
+    let feature_angle = settings.feature_angle();
+    if !(feature_angle > 0.0 && feature_angle < 180.0) {
+        return Err(invalid(format!(
+            "the feature edge angle ({feature_angle}°) must be between 0 and 180 degrees. Set \
+             it on the Mesh Workspace (S-02)."
+        )));
+    }
+
     // Issue #55: no silent defaults — every surface region needs its own levels.
     let regions = surface_regions(mesh, patches);
     let mut region_levels = Vec::with_capacity(regions.len());
@@ -712,6 +732,13 @@ pub fn write_case(
         unit,
         &case_dir.join("constant/triSurface/geometry.stl"),
     )?;
+    // GEO-10: the feature edges snappyHexMesh snaps to, in metres.
+    std::fs::write(
+        case_dir
+            .join("constant/triSurface/")
+            .join(FEATURE_EDGE_FILE),
+        feature_edge_mesh_text(mesh, feature_angle, unit),
+    )?;
     // A closed-surface zone's STL is re-written from the parsed triangles, in metres, under a
     // generated name — never the user's file name or path.
     for (i, surface) in zone_surfaces.iter().enumerate() {
@@ -729,6 +756,37 @@ pub fn write_case(
     }
 
     Ok(())
+}
+
+/// GEO-10: the feature-edge file `snappyHexMeshDict` names, in `constant/triSurface`.
+pub const FEATURE_EDGE_FILE: &str = "geometry.eMesh";
+
+/// GEO-10: `mesh`'s feature edges at `angle_deg` as an OpenFOAM `featureEdgeMesh` (the format
+/// `surfaceFeatureExtract` / `surfaceFeatures` write; both OpenFOAM v2406 and 11 read it): the
+/// used points (in metres) and the edges between them. Written directly, so neither version's
+/// own extraction utility (they differ in name and dictionary) is needed.
+pub fn feature_edge_mesh_text(mesh: &TriangleMesh, angle_deg: f64, unit: LengthUnit) -> String {
+    let edges = geometry::features::feature_edges(mesh, angle_deg);
+    let mut index_of = std::collections::BTreeMap::new();
+    let mut points = String::new();
+    let mut edge_text = String::new();
+    for edge in &edges {
+        let [a, b] = edge.map(|v| {
+            let next = index_of.len();
+            *index_of.entry(v).or_insert_with(|| {
+                let [x, y, z] = mesh.vertices[v as usize].map(|c| unit.to_written_metres(c as f64));
+                points.push_str(&format!("({x} {y} {z})\n"));
+                next
+            })
+        });
+        edge_text.push_str(&format!("({a} {b})\n"));
+    }
+    format!(
+        "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       featureEdgeMesh;\n    object      {FEATURE_EDGE_FILE};\n}}\n\n\
+         // points:\n{}\n(\n{points})\n\n// edges:\n{}\n(\n{edge_text})\n",
+        index_of.len(),
+        edges.len(),
+    )
 }
 
 fn foam_file_header(object: &str) -> String {
@@ -905,13 +963,15 @@ fn snappy_hex_mesh_dict_text(
     format!(
         "{header}castellatedMesh true;\nsnap            true;\naddLayers       true;\n\n\
          geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n        regions\n        {{\n{region_names}        }}\n    }}\n{shapes}}};\n\n\
-         castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells {max_global_cells};\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
+         castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells {max_global_cells};\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n        {{\n            file \"{FEATURE_EDGE_FILE}\";\n            level {feature_level};\n        }}\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n    nFeatureSnapIter 10;\n    implicitFeatureSnap true;\n    explicitFeatureSnap false;\n    multiRegionFeatureSnap false;\n}};\n\n\
          addLayersControls\n{{\n    relativeSizes true;\n    layers\n    {{\n{layer_entries}    }}\n    expansionRatio {expansion};\n    finalLayerThickness {final_layer};\n    minThickness {min_thickness};\n    nGrow 0;\n    featureAngle 60;\n    slipFeatureAngle 30;\n    nRelaxIter 3;\n    nSmoothSurfaceNormals 1;\n    nSmoothNormals 3;\n    nSmoothThickness 10;\n    maxFaceThicknessRatio 0.5;\n    maxThicknessToMedialRatio 0.3;\n    minMedialAxisAngle 90;\n    minMedianAxisAngle 90;\n    nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}};\n\n\
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n    maxConcave 80;\n    minVol 1e-13;\n    minTetQuality 1e-15;\n    minArea -1;\n    minTwist 0.02;\n    minDeterminant 0.001;\n    minFaceWeight 0.05;\n    minVolRatio 0.01;\n    minTriangleTwist -1;\n    nSmoothScale 4;\n    errorReduction 0.75;\n}};\n\n\
          mergeTolerance 1e-6;\n",
         header = foam_file_header("snappyHexMeshDict"),
         between = N_CELLS_BETWEEN_LEVELS,
+        // GEO-10: feature edges are refined to the finest surface level.
+        feature_level = region_levels.iter().map(|l| l.max).max().unwrap_or(0),
         resolve_feature_angle = crate::suggested_fix::SHARP_FEATURE_ANGLE_DEG,
         expansion = layers.expansion_ratio,
         final_layer = layers.final_layer_thickness,
@@ -1495,6 +1555,88 @@ mod tests {
         patches.name_patch(&[0, 1], "wing");
         patches.name_patch(&[2, 3], "fuselage");
         (mesh, patches)
+    }
+
+    /// GEO-10: the case carries the geometry's feature edges at the user's angle as an
+    /// `.eMesh` (points in metres) that snappyHexMeshDict's `features` names; a cube in
+    /// millimetres gives exactly 12 edges at 30 degrees, and a bad angle writes nothing.
+    #[test]
+    fn test_geo_10_feature_edges_written_and_named_in_snappy_dict() {
+        let cube = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [100.0, 100.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [0.0, 0.0, 100.0],
+                [100.0, 0.0, 100.0],
+                [100.0, 100.0, 100.0],
+                [0.0, 100.0, 100.0],
+            ],
+            triangles: [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 1, 5, 4],
+                [1, 2, 6, 5],
+                [2, 3, 7, 6],
+                [3, 0, 4, 7],
+            ]
+            .iter()
+            .flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]])
+            .collect(),
+        };
+        let text = feature_edge_mesh_text(&cube, 30.0, LengthUnit::Millimetre);
+        assert!(text.contains("class       featureEdgeMesh;"));
+        assert!(text.contains("// points:\n8\n("), "{text}");
+        assert!(text.contains("// edges:\n12\n("), "{text}");
+        assert!(text.contains("(0.1 0 0)"), "points in metres: {text}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-features-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mesh, patches) = wing_fuselage();
+        let settings = MeshSettings {
+            feature_angle_deg: Some(45.0),
+            ..settings_for(&mesh, &patches)
+        };
+        let domain = DomainBox {
+            upstream_chords: 5.0,
+            downstream_chords: 10.0,
+        };
+        let write = |settings: &MeshSettings| {
+            write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Metre,
+                &domain,
+                &[],
+                &patches,
+                [-2.5, 0.25, 0.75],
+                settings,
+            )
+        };
+        write(&settings).unwrap();
+        let emesh =
+            std::fs::read_to_string(dir.join("constant/triSurface/geometry.eMesh")).unwrap();
+        assert_eq!(
+            emesh,
+            feature_edge_mesh_text(&mesh, 45.0, LengthUnit::Metre)
+        );
+        let snappy = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
+        assert!(snappy.contains("file \"geometry.eMesh\";"), "{snappy}");
+        let max_level = settings.surface_levels.iter().map(|l| l.max).max().unwrap();
+        assert!(snappy.contains(&format!("level {max_level};")), "{snappy}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let bad = MeshSettings {
+            feature_angle_deg: Some(180.0),
+            ..settings_for(&mesh, &patches)
+        };
+        let err = write(&bad).unwrap_err();
+        assert!(err.to_string().contains("feature edge angle"), "{err}");
+        assert!(!dir.join("system/snappyHexMeshDict").exists());
     }
 
     /// HIGH (code review) / TOR-02-LHT4CV6 / TOR-02-u3UOhXx: the written `snappyHexMeshDict`
