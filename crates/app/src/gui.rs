@@ -771,6 +771,13 @@ struct StokesFoamApp {
     history_behind: bool,
     /// Issue #149 review: why the history cannot be written (shown on the hold strip).
     history_hold_reason: String,
+    /// The number of entries in the open project's history, kept as it grows, so numbering a
+    /// batch of edits does not read the whole file on the UI thread.
+    history_lines: change_history::HistoryLineCount,
+    /// Issue #149: a flush of the change history to disk failed on the background writer
+    /// (`WriteTarget::History`), so it holds project saves back. Each save queues a new flush
+    /// first until one passes.
+    history_sync_failed: bool,
     /// Issue #149 review: the marker on disk also holds edits of an earlier session that could
     /// not be added to the history when the project was opened.
     marker_from_earlier_session: bool,
@@ -1258,6 +1265,8 @@ impl StokesFoamApp {
             history_hold: false,
             history_behind: false,
             history_hold_reason: String::new(),
+            history_lines: change_history::HistoryLineCount::default(),
+            history_sync_failed: false,
             marker_from_earlier_session: false,
             unrecorded_history: Vec::new(),
             unrecorded_collapsed: false,
@@ -1653,12 +1662,40 @@ impl StokesFoamApp {
             return;
         }
         if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
+            // Issue #149: while the last flush of the history to disk failed, the writer holds
+            // saves back; a new flush ahead of this save lets it through once the disk is back.
+            if self.history_sync_failed {
+                self.queue_history_sync(dir.clone(), name.clone());
+            }
             self.writer.save(
                 WriteTarget::ProjectFile,
                 project_file_path(dir, name),
                 state,
             );
         }
+    }
+
+    /// Issue #149: queues the flush of `name`'s change history to disk on the background writer,
+    /// ahead of the project save that follows its entries; the writer holds that save back if the
+    /// flush fails. The entries themselves were written on the UI thread (a failure to write them
+    /// is known at once), without waiting for the disk (`append_entries_unsynced`).
+    fn queue_history_sync(&self, dir: PathBuf, name: String) {
+        self.writer
+            .sync_before_saves(move || change_history::sync_history(&dir, &name));
+    }
+
+    /// Appends `entries` to the open project's change history from the UI thread: written at
+    /// once (all or nothing, so a failure is known on this frame), flushed to disk on the
+    /// background writer ahead of the project save that follows.
+    fn append_history(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        entries: &[change_history::ChangeEntry],
+    ) -> std::io::Result<()> {
+        change_history::append_entries_unsynced(dir, name, entries)?;
+        self.queue_history_sync(dir.to_path_buf(), name.to_string());
+        Ok(())
     }
 
     fn do_undo(&mut self) {
@@ -2002,7 +2039,7 @@ impl StokesFoamApp {
                 self.snapshots_not_kept(&e);
             }
         }
-        match change_history::append_entries(&dir, &name, &entries) {
+        match self.append_history(&dir, &name, &entries) {
             Ok(()) => {
                 tracing::info!("change history: {} edit(s) recorded", entries.len());
                 self.clear_pending_state_snapshots();
@@ -2055,7 +2092,7 @@ impl StokesFoamApp {
         }
         // A history that cannot even be counted cannot be appended to either: that failure is
         // reported by the append, not as a snapshot problem.
-        let Ok(lines) = change_history::history_line_count(dir, name) else {
+        let Ok(lines) = self.history_lines.count(dir, name) else {
             return Ok(true);
         };
         snapshotter.assign_project_edits(lines as u64 + 1, before, after, entries)?;
@@ -2074,7 +2111,7 @@ impl StokesFoamApp {
             return Ok(());
         }
         let state = self.current_project_state();
-        let Ok(lines) = change_history::history_line_count(dir, name) else {
+        let Ok(lines) = self.history_lines.count(dir, name) else {
             return Ok(());
         };
         match self.snapshotter.as_mut() {
@@ -2123,6 +2160,30 @@ impl StokesFoamApp {
     fn hold_project_save(&mut self, error: &std::io::Error) {
         self.history_hold = true;
         self.history_hold_reason = error.to_string();
+    }
+
+    /// Issue #149: the background writer could not flush the change history to disk, so it held
+    /// back the project saves queued after the flush. The hold is shown as for a failed write,
+    /// and the project as it now stands waits to be saved: the next save (the next edit, the
+    /// exit) queues a new flush ahead of it (`save_project_file`).
+    fn history_sync_failed_with(&mut self, error: &str) {
+        tracing::error!("change history: could not be flushed to disk: {error}");
+        self.history_sync_failed = true;
+        self.hold_project_save(&std::io::Error::other(error.to_string()));
+        if self.deferred_save.is_none() {
+            self.deferred_save = Some(self.current_project_state());
+        }
+    }
+
+    /// A flush of the change history to disk passed: after a failed one, the writer lets saves
+    /// through again, and the hold lifts unless edits are still waiting to be written.
+    fn history_synced(&mut self) {
+        if !std::mem::take(&mut self.history_sync_failed) {
+            return;
+        }
+        if self.unwritten_history().is_empty() {
+            self.history_caught_up();
+        }
     }
 
     /// Issue #149: the change history was written: lifts the hold, and — when the project had
@@ -2195,6 +2256,9 @@ impl StokesFoamApp {
         self.writer.flush();
         let earlier = self.writer.drain_reports();
         self.show_write_reports(earlier);
+        // Saved ahead of the history on purpose: past a failed flush of it too.
+        self.writer.release_saves();
+        self.history_sync_failed = false;
         self.save_project_file(state.clone());
         self.writer.flush();
         let reports = self.writer.drain_reports();
@@ -2312,7 +2376,7 @@ impl StokesFoamApp {
             entries = original.clone();
             self.snapshots_not_kept(&e);
         }
-        match change_history::append_entries(&dir, &name, &entries) {
+        match self.append_history(&dir, &name, &entries) {
             Ok(()) => {
                 tracing::info!("change history: {} field edit(s) recorded", entries.len());
                 self.history_caught_up();
@@ -2643,7 +2707,27 @@ impl StokesFoamApp {
         if let Some(state) = self.deferred_save.take() {
             self.save_project_file(state);
         }
-        Ok(())
+        // Issue #149: the project is being left: its history's flush to disk (queued on the
+        // writer by earlier edits) must have passed, or this is refused as a failed write is.
+        match self.finish_queued_writes() {
+            Some(e) => Err(std::io::Error::other(e)),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits for every queued background write and shows what failed. Returns why the history
+    /// could not be flushed to disk, if the last flush failed (the writer then held the project
+    /// saves after it back; `history_sync_failed_with` has set the hold).
+    fn finish_queued_writes(&mut self) -> Option<String> {
+        self.writer.flush();
+        let reports = self.writer.drain_reports();
+        let sync_error = reports
+            .iter()
+            .rev()
+            .find(|r| r.target == WriteTarget::History)
+            .and_then(|r| r.error.clone());
+        self.show_write_reports(reports);
+        sync_error
     }
 
     /// Issue #149: a project was opened or recovered from a copy saved at `saved_at_unix_ns`; the
@@ -3040,12 +3124,19 @@ impl StokesFoamApp {
     /// Names each failed background write on the project banner.
     fn show_write_reports(&mut self, reports: Vec<project_store::autosave::WriteReport>) {
         for report in reports {
+            if report.target == WriteTarget::History && report.error.is_none() {
+                self.history_synced();
+            }
             let Some(error) = report.error else {
                 continue;
             };
             let what = match report.target {
                 WriteTarget::ProjectFile => "The project could not be saved",
                 WriteTarget::RecoverySegment => "The autosave could not be written",
+                WriteTarget::History => {
+                    self.history_sync_failed_with(&error);
+                    continue;
+                }
             };
             tracing::error!("{what}: {error}");
             self.project_banner = Some(ErrorBanner::new(
@@ -3877,6 +3968,8 @@ impl eframe::App for StokesFoamApp {
             let _ = job.handle.join();
         }
         self.flush_state_history();
+        // The history's flush to disk runs on the writer: its outcome decides the hold below.
+        let _ = self.finish_queued_writes();
         // Issue #149: a history that still cannot be written never costs the project's edits:
         // the project is saved as it is, and a marker names what its history is missing.
         if self.history_hold {

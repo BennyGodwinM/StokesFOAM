@@ -407,6 +407,27 @@ pub fn append_entries(
     project_name: &str,
     entries: &[ChangeEntry],
 ) -> io::Result<()> {
+    append(project_dir, project_name, entries, true)
+}
+
+/// `append_entries` without the flush to disk at the end: the batch is written to the file
+/// all-or-nothing (a failed write is rolled back and returned), but making it durable is left
+/// to a later [`sync_history`], which the app runs on its background writer ahead of the
+/// project save that follows the entries. A frame then never waits on the disk flush.
+pub fn append_entries_unsynced(
+    project_dir: &Path,
+    project_name: &str,
+    entries: &[ChangeEntry],
+) -> io::Result<()> {
+    append(project_dir, project_name, entries, false)
+}
+
+fn append(
+    project_dir: &Path,
+    project_name: &str,
+    entries: &[ChangeEntry],
+    sync: bool,
+) -> io::Result<()> {
     use std::io::{Seek, SeekFrom};
     if entries.is_empty() {
         return Ok(());
@@ -424,9 +445,9 @@ pub fn append_entries(
         .truncate(false)
         .open(history_path(project_dir, project_name))?;
     let original_len = file.seek(SeekFrom::End(0))?;
-    let written = file
-        .write_all(buffer.as_bytes())
-        .and_then(|()| file.sync_data());
+    let written =
+        file.write_all(buffer.as_bytes())
+            .and_then(|()| if sync { file.sync_data() } else { Ok(()) });
     if let Err(e) = written {
         // Roll back whatever part of the batch reached the file. The original write failure is
         // what the caller reports either way.
@@ -436,15 +457,132 @@ pub fn append_entries(
     Ok(())
 }
 
+/// Flushes the history file of `project_name` to disk (what `append_entries` does after its
+/// write; see [`append_entries_unsynced`]). A missing file has nothing to flush.
+pub fn sync_history(project_dir: &Path, project_name: &str) -> io::Result<()> {
+    // Write access: Windows flushes a file's buffers only through a handle that may write.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .open(history_path(project_dir, project_name))
+    {
+        Ok(file) => file.sync_data(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Epic czhzI0d: how many entries the history file of `project_name` holds (a missing file holds
 /// none) — the number the next appended entry follows, which is also the number of its snapshot.
 /// Counts lines without parsing them.
 pub fn history_line_count(project_dir: &Path, project_name: &str) -> io::Result<usize> {
     match std::fs::read_to_string(history_path(project_dir, project_name)) {
-        Ok(text) => Ok(text.lines().filter(|l| !l.trim().is_empty()).count()),
+        Ok(text) => Ok(nonblank_lines(&text)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e),
     }
+}
+
+/// [`history_line_count`] kept up to date as the file grows, so numbering each batch of
+/// appended entries does not read the whole history again (a history of tens of thousands of
+/// entries is megabytes). It remembers the count, the file's length and creation time, and its
+/// last bytes. When the file has only grown since (same creation time, those bytes unchanged,
+/// ending a line), only what was added is read and counted; anything else (another file, a
+/// shorter one, a rewrite such as a roll-back's) is counted whole again. The answer is always
+/// what `history_line_count` gives.
+#[derive(Clone, Debug, Default)]
+pub struct HistoryLineCount {
+    known: Option<KnownCount>,
+}
+
+#[derive(Clone, Debug)]
+struct KnownCount {
+    path: std::path::PathBuf,
+    created: Option<std::time::SystemTime>,
+    len: u64,
+    /// The file's last bytes (up to `TAIL`), ending at `len`.
+    tail: Vec<u8>,
+    lines: usize,
+}
+
+impl HistoryLineCount {
+    /// How many bytes at the end of the counted file are compared before counting only what was
+    /// added after them.
+    const TAIL: u64 = 64;
+
+    /// The number of entries in the history of `project_name` (see [`history_line_count`]).
+    pub fn count(&mut self, project_dir: &Path, project_name: &str) -> io::Result<usize> {
+        let path = history_path(project_dir, project_name);
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.known = None;
+                return Ok(0);
+            }
+            Err(e) => {
+                self.known = None;
+                return Err(e);
+            }
+        };
+        let created = meta.created().ok();
+        let len = meta.len();
+        if let Some(known) = self.known.as_mut() {
+            if known.path == path && known.created == created && len >= known.len {
+                if let Some(added) = Self::lines_added(&path, known, len)? {
+                    known.lines += added.0;
+                    known.len = len;
+                    known.tail = added.1;
+                    return Ok(known.lines);
+                }
+            }
+        }
+        self.known = None;
+        let bytes = std::fs::read(&path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let lines = nonblank_lines(text);
+        let tail_start = bytes.len().saturating_sub(Self::TAIL as usize);
+        self.known = Some(KnownCount {
+            path,
+            created,
+            len: bytes.len() as u64,
+            tail: bytes[tail_start..].to_vec(),
+            lines,
+        });
+        Ok(lines)
+    }
+
+    /// The lines added to `path` since `known` was counted and the file's new last bytes, or
+    /// `None` when the file did not only grow by whole lines (it must be counted again).
+    fn lines_added(
+        path: &Path,
+        known: &KnownCount,
+        len: u64,
+    ) -> io::Result<Option<(usize, Vec<u8>)>> {
+        use std::io::{Read, Seek, SeekFrom};
+        if !(known.len == 0 || known.tail.last() == Some(&b'\n')) {
+            return Ok(None);
+        }
+        let from = known.len - known.tail.len() as u64;
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::with_capacity((len - from) as usize);
+        file.read_to_end(&mut bytes)?;
+        // A file that changed between the length read above and this read is counted again.
+        if bytes.len() < known.tail.len()
+            || bytes[..known.tail.len()] != known.tail[..]
+            || from + bytes.len() as u64 != len
+        {
+            return Ok(None);
+        }
+        let added = std::str::from_utf8(&bytes[known.tail.len()..])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tail_start = bytes.len().saturating_sub(Self::TAIL as usize);
+        Ok(Some((nonblank_lines(added), bytes[tail_start..].to_vec())))
+    }
+}
+
+fn nonblank_lines(text: &str) -> usize {
+    text.lines().filter(|l| !l.trim().is_empty()).count()
 }
 
 mod rollback;
@@ -1466,6 +1604,90 @@ mod tests {
             std::fs::read_to_string(aside_of(".unreadable.2")).unwrap(),
             "garbage two"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The running count always equals a whole-file count: as the file grows by single and
+    /// multi-entry appends (blank lines included), is rewritten shorter or longer, is removed
+    /// and comes back.
+    #[test]
+    fn test_running_line_count_matches_the_whole_file_count() {
+        let dir =
+            std::env::temp_dir().join(format!("stokesfoam-history-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "demo";
+        let path = history_path(&dir, name);
+        let mut running = HistoryLineCount::default();
+        let mut check = |what: &str| {
+            let want = history_line_count(&dir, name).unwrap();
+            assert_eq!(running.count(&dir, name).unwrap(), want, "{what}");
+            // Asked again with nothing changed.
+            assert_eq!(running.count(&dir, name).unwrap(), want, "{what}, again");
+        };
+        check("no file");
+        let entry = |n: u64| ChangeEntry {
+            description: format!("edit {n} {}", "x".repeat(n as usize % 97)),
+            ..ChangeEntry::default()
+        };
+        for n in 0..40 {
+            append_entries_unsynced(&dir, name, &[entry(n)]).unwrap();
+            check("one entry appended");
+        }
+        let batch: Vec<ChangeEntry> = (0..5).map(entry).collect();
+        append_entries(&dir, name, &batch).unwrap();
+        check("a batch appended");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"\n   \n").unwrap();
+        drop(file);
+        check("blank lines appended");
+        append_entry(&dir, name, &entry(7)).unwrap();
+        check("an entry after blank lines");
+
+        // A roll-back rewrites the file with fewer lines (atomically: a new file).
+        let text = std::fs::read_to_string(&path).unwrap();
+        let kept: Vec<&str> = text.lines().take(10).collect();
+        let tmp = dir.join("rewrite.tmp");
+        std::fs::write(&tmp, format!("{}\n", kept.join("\n"))).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        check("rewritten shorter");
+        append_entry(&dir, name, &entry(8)).unwrap();
+        check("appended after the rewrite");
+        // Rewritten in place, longer, with different last bytes.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.insert_str(0, "{\"inserted\":true}\n{\"inserted\":true}\n");
+        text.push_str("{\"tail\":1}\n");
+        std::fs::write(&path, text).unwrap();
+        check("rewritten longer");
+        // A last line without its newline, then completed.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"partial\":1}").unwrap();
+        drop(file);
+        check("a partial last line");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"}\n{\"next\":2}\n").unwrap();
+        drop(file);
+        check("the partial line completed");
+
+        std::fs::remove_file(&path).unwrap();
+        check("removed");
+        append_entry(&dir, name, &entry(9)).unwrap();
+        check("created again");
+        assert_eq!(running.count(&dir, name).unwrap(), 1);
+        // A different project's history is its own count.
+        assert_eq!(running.count(&dir, "other").unwrap(), 0);
+        assert_eq!(running.count(&dir, name).unwrap(), 1);
+        sync_history(&dir, name).unwrap();
+        sync_history(&dir, "missing").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

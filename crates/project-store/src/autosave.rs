@@ -102,6 +102,10 @@ pub fn format_time_of_day_utc(unix_ns: u64) -> String {
 pub enum WriteTarget {
     ProjectFile,
     RecoverySegment,
+    /// A change-history flush queued with [`BackgroundWriter::sync_before_saves`]. While the last
+    /// one failed, project-file writes are held back (not written); the failure's report is
+    /// the only report they get.
+    History,
 }
 
 /// The outcome of one background write. `error` never contains a file path (only the OS's
@@ -117,6 +121,10 @@ enum Job {
         target: WriteTarget,
         write: Box<dyn FnOnce(u64) -> io::Result<()> + Send>,
     },
+    /// A check the project-file writes queued after it wait for (`sync_before_saves`).
+    Gate(Box<dyn FnOnce() -> io::Result<()> + Send>),
+    /// Lets project-file writes through again whatever the last gate gave (`release_saves`).
+    Release,
     Flush(mpsc::Sender<()>),
     Hold(mpsc::Receiver<()>),
     OnFailure(Box<dyn Fn() + Send>),
@@ -141,8 +149,32 @@ impl BackgroundWriter {
             .spawn(move || {
                 let mut last_stamp = 0u64;
                 let mut on_failure: Option<Box<dyn Fn() + Send>> = None;
+                // Whether the last gate failed: project-file writes are held back until one
+                // passes (or `Release`).
+                let mut held = false;
                 for job in rx {
                     match job {
+                        Job::Write {
+                            target: WriteTarget::ProjectFile,
+                            ..
+                        } if held => {
+                            // Never written ahead of the history it follows. The UI keeps the
+                            // state and saves it again once the history is on disk.
+                        }
+                        Job::Gate(check) => {
+                            let error = check().err().map(|e| e.to_string());
+                            held = error.is_some();
+                            let _ = report_tx.send(WriteReport {
+                                target: WriteTarget::History,
+                                error,
+                            });
+                            if held {
+                                if let Some(wake) = &on_failure {
+                                    wake();
+                                }
+                            }
+                        }
+                        Job::Release => held = false,
                         Job::Write { target, write } => {
                             // Strictly increasing, so recovery can always order two writes.
                             let stamp = unix_ns(SystemTime::now()).max(last_stamp + 1);
@@ -207,6 +239,22 @@ impl BackgroundWriter {
             segment_path(dir, name, generation),
             state,
         );
+    }
+
+    /// Queues `check` (the app passes a flush of the change history to disk) ahead of the
+    /// writes queued after it: if it fails, project-file writes are held back — not written —
+    /// until a later check passes or `release_saves` is queued, so a project is never saved
+    /// ahead of the history its edits were recorded in (issue #149). Recovery segments are still
+    /// written. The check's outcome is reported (`WriteTarget::History`), and a failure runs the
+    /// `on_failure` callback.
+    pub fn sync_before_saves(&self, check: impl FnOnce() -> io::Result<()> + Send + 'static) {
+        self.submit(Job::Gate(Box::new(check)));
+    }
+
+    /// Lets the project-file writes queued after this through, whatever the last
+    /// `sync_before_saves` check gave (the user chose to save ahead of the history).
+    pub fn release_saves(&self) {
+        self.submit(Job::Release);
     }
 
     /// Blocks until every write queued so far has finished.
@@ -352,6 +400,95 @@ mod tests {
         assert!(!should_autosave(last, last + Duration::from_secs(29)));
         assert!(should_autosave(last, last + Duration::from_secs(30)));
         assert!(should_autosave(last, last + Duration::from_secs(31)));
+    }
+
+    /// Issue #149 on the writer: a project save queued after a failed history flush is not
+    /// written (recovery segments still are) until a later flush passes or the saves are
+    /// released; the check runs before the save, in queue order, and its outcome is reported.
+    #[test]
+    fn test_project_saves_wait_for_the_history_check_before_them() {
+        let dir = unique_dir("gate");
+        let project = dir.join("demo.stokesfoam.json");
+        let saved = || {
+            load_stamped::<DemoState>(&project)
+                .map(|(s, _)| s.edit_count)
+                .ok()
+        };
+        let writer = BackgroundWriter::new().unwrap();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = order.clone();
+        writer.sync_before_saves(move || {
+            log.lock().unwrap().push("check");
+            Ok(())
+        });
+        writer.save(
+            WriteTarget::ProjectFile,
+            project.clone(),
+            DemoState { edit_count: 1 },
+        );
+        writer.flush();
+        assert_eq!(saved(), Some(1));
+        assert_eq!(*order.lock().unwrap(), ["check"]);
+        let reports = writer.drain_reports();
+        assert_eq!(
+            reports,
+            [
+                WriteReport {
+                    target: WriteTarget::History,
+                    error: None
+                },
+                WriteReport {
+                    target: WriteTarget::ProjectFile,
+                    error: None
+                },
+            ]
+        );
+
+        writer.sync_before_saves(|| Err(io::Error::other("disk gone")));
+        writer.save(
+            WriteTarget::ProjectFile,
+            project.clone(),
+            DemoState { edit_count: 2 },
+        );
+        writer.write_recovery_segment(&dir, "demo", DemoState { edit_count: 2 }, Generation::A);
+        writer.flush();
+        assert_eq!(saved(), Some(1), "held behind the failed history flush");
+        assert!(segment_path(&dir, "demo", Generation::A).exists());
+        let reports = writer.drain_reports();
+        assert_eq!(
+            reports,
+            [
+                WriteReport {
+                    target: WriteTarget::History,
+                    error: Some("disk gone".to_string())
+                },
+                WriteReport {
+                    target: WriteTarget::RecoverySegment,
+                    error: None
+                },
+            ],
+            "the held save gets no report of its own"
+        );
+
+        writer.sync_before_saves(|| Ok(()));
+        writer.save(
+            WriteTarget::ProjectFile,
+            project.clone(),
+            DemoState { edit_count: 3 },
+        );
+        writer.flush();
+        assert_eq!(saved(), Some(3), "a passing flush lets saves through again");
+
+        writer.sync_before_saves(|| Err(io::Error::other("disk gone")));
+        writer.release_saves();
+        writer.save(
+            WriteTarget::ProjectFile,
+            project.clone(),
+            DemoState { edit_count: 4 },
+        );
+        writer.flush();
+        assert_eq!(saved(), Some(4), "released: saved ahead of the history");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The writer returns before the disk write happens (a held worker has written nothing),
