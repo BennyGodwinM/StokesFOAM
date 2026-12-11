@@ -45,6 +45,9 @@ pub struct GeometryState {
     /// TOR-02-LHT4CV6: the material point set on S-01.
     #[serde(default)]
     pub material_point: [f32; 3],
+    /// GEO-05: the transforms applied since import, in order. Files saved before GEO-05 have none.
+    #[serde(default)]
+    pub transforms: Vec<geometry::transform::GeometryTransform>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -299,6 +302,7 @@ impl ProjectState {
                 domain: geometry.domain,
                 refinement_boxes: geometry.refinement_boxes.clone(),
                 material_point: geometry.material_point,
+                transforms: geometry.transforms.clone(),
             },
             mesh: MeshState {
                 last_outcome: mesh.last_outcome.clone(),
@@ -346,6 +350,7 @@ impl ProjectState {
         geometry.domain = self.geometry.domain;
         geometry.refinement_boxes = self.geometry.refinement_boxes.clone();
         geometry.material_point = self.geometry.material_point;
+        geometry.transforms = self.geometry.transforms.clone();
         geometry.selected_faces.clear();
         if geometry.state != GeometryScreenState::Loading {
             geometry.error = None;
@@ -417,6 +422,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         domain: &'a DomainBox,
         refinement_boxes: &'a [RefinementBox],
         material_point: [f32; 3],
+        transforms: &'a [geometry::transform::GeometryTransform],
         last_outcome: &'a Option<MeshRunOutcome>,
         override_recorded: bool,
         mesh_settings: MeshSettings,
@@ -464,6 +470,7 @@ pub fn fingerprint(screens: Screens<'_>) -> u64 {
         domain: &geometry.domain,
         refinement_boxes: &geometry.refinement_boxes,
         material_point: geometry.material_point,
+        transforms: &geometry.transforms,
         last_outcome: &mesh.last_outcome,
         override_recorded: mesh.override_recorded,
         mesh_settings: mesh.settings_for_save(),
@@ -558,6 +565,24 @@ pub(crate) mod tests {
                     half_extents: [0.5, 0.5, 0.1],
                 }],
                 material_point: [0.25, 0.5, 0.0],
+                transforms: vec![
+                    geometry::transform::GeometryTransform::Rotate {
+                        axis: geometry::transform::Axis::Z,
+                        degrees: 90.0,
+                        center: [0.0; 3],
+                    },
+                    geometry::transform::GeometryTransform::Scale {
+                        factors: [0.001; 3],
+                        center: [0.0; 3],
+                    },
+                    geometry::transform::GeometryTransform::Translate {
+                        offset: [1.0, 0.0, 0.0],
+                    },
+                    geometry::transform::GeometryTransform::Mirror {
+                        axis: geometry::transform::Axis::Y,
+                        offset: 0.0,
+                    },
+                ],
             },
             mesh: MeshState {
                 last_outcome: Some(MeshRunOutcome {

@@ -313,6 +313,11 @@ pub struct GeometryWorkspace {
     pub recover_button_ids: Option<(egui::Id, egui::Id)>,
     /// `shared_mesh`'s cache: the mesh revision it was copied at, and the copy.
     pub shared_mesh_cache: std::cell::RefCell<Option<(u64, Arc<TriangleMesh>)>>,
+    /// GEO-05: the transforms applied to the imported geometry since it was imported, in order
+    /// (saved with the project; the change history names each one).
+    pub transforms: Vec<geometry::transform::GeometryTransform>,
+    /// GEO-05: the "Transform geometry" panel's typed values.
+    pub transform_panel: crate::screens::geometry_transform::TransformPanel,
 }
 
 impl Default for GeometryWorkspace {
@@ -373,6 +378,8 @@ impl Default for GeometryWorkspace {
             recover_focus: ModalFocus::default(),
             recover_button_ids: None,
             shared_mesh_cache: std::cell::RefCell::new(None),
+            transforms: Vec::new(),
+            transform_panel: Default::default(),
         }
     }
 }
@@ -576,6 +583,7 @@ impl GeometryWorkspace {
                 self.watertight_loop_count = loops;
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
+                self.transforms.clear();
                 self.imported_file_name = outcome.file_name;
                 self.repair_report = None;
                 self.patches = PatchSet::default();
@@ -666,6 +674,41 @@ impl GeometryWorkspace {
                 true
             }
         }
+    }
+
+    /// GEO-05: scales, moves, rotates or mirrors the imported geometry (a no-op returning
+    /// `false` when nothing is imported or the numbers are invalid). The material point and the
+    /// refinement boxes move with the geometry (a box stays axis-aligned: after a rotation it is
+    /// the box that bounds the rotated one); the domain follows by itself, being sized from the
+    /// geometry. Patches keep their faces.
+    pub fn apply_transform(&mut self, transform: geometry::transform::GeometryTransform) -> bool {
+        let Some(mesh) = self.imported_mesh.as_mut() else {
+            return false;
+        };
+        if let Err(e) = transform.apply(mesh) {
+            self.transform_panel.error = Some((
+                crate::screens::geometry_transform::TransformField::Single,
+                e.to_string(),
+            ));
+            return false;
+        }
+        let a = transform.affine();
+        let to_f32 = |p: [f64; 3]| p.map(|v| v as f32);
+        let to_f64 = |p: [f32; 3]| p.map(|v| v as f64);
+        self.material_point = to_f32(a.apply(to_f64(self.material_point)));
+        for b in &mut self.refinement_boxes {
+            let h = to_f64(b.half_extents);
+            let mut half = [0.0_f64; 3];
+            for (r, out) in half.iter_mut().enumerate() {
+                *out = (0..3).map(|c| a.m[r][c].abs() * h[c]).sum();
+            }
+            b.center = to_f32(a.apply(to_f64(b.center)));
+            b.half_extents = to_f32(half);
+        }
+        tracing::info!("geometry: {}", transform.label());
+        self.transforms.push(transform);
+        self.mesh_revision += 1;
+        true
     }
 
     /// TOR-01-15Ha9W0: the exact validation error text shown next to the wrap-resolution field.
@@ -1556,6 +1599,16 @@ impl GeometryWorkspace {
 
         ui.separator();
         self.render_wrap_panel(ui);
+
+        ui.separator();
+        if self.pending_repair.is_none() && self.pending_wrap.is_none() {
+            if let Some(transform) = self.transform_panel.ui(ui) {
+                self.apply_transform(transform);
+            }
+            for (i, t) in self.transforms.iter().enumerate() {
+                ui.label(format!("{}. {}", i + 1, t.label()));
+            }
+        }
 
         ui.separator();
         ui.label("Drag a rectangle to box-select faces (top view); right-click to name them.");
@@ -2634,5 +2687,106 @@ endsolid cube
         assert!(dir.join("Wing Study.stokesfoam.json").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GEO-05: typing a 90° rotation about Z and pressing Apply on the real panel rotates the
+    /// imported geometry (and the material point with it); applying the inverse restores every
+    /// vertex within 1e-9; the change history names the transform.
+    #[test]
+    fn test_geo05_rotate_through_the_panel_and_back() {
+        use geometry::transform::{Axis, GeometryTransform};
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        let original = screen.imported_mesh.clone().unwrap();
+        screen.material_point = [2.0, 0.0, 0.0];
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 2400.0));
+        let frame = |screen: &mut GeometryWorkspace, events: Vec<egui::Event>| {
+            ctx.begin_frame(egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events,
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| screen.render_populated_state(ui));
+            ctx.end_frame()
+        };
+        let click = |screen: &mut GeometryWorkspace, name: &str| {
+            let out = frame(screen, vec![]);
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("accesskit tree");
+            let node = &update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.name() == Some(name))
+                .unwrap_or_else(|| panic!("no {name:?} control"))
+                .1;
+            let b = node.bounds().expect("bounds");
+            let pos = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(screen, vec![egui::Event::PointerMoved(pos)]);
+            frame(screen, vec![button(true)]);
+            frame(screen, vec![button(false)]);
+        };
+        click(&mut screen, "Rotate");
+        assert_eq!(screen.transform_panel.single, "90");
+        click(&mut screen, "Apply Rotate");
+        let rotate = GeometryTransform::Rotate {
+            axis: Axis::Z,
+            degrees: 90.0,
+            center: [0.0; 3],
+        };
+        assert_eq!(screen.transforms, vec![rotate]);
+        assert_eq!(screen.material_point, [0.0, 2.0, 0.0]);
+        let rotated = screen.imported_mesh.clone().unwrap();
+        assert_ne!(rotated.vertices, original.vertices);
+
+        screen.transform_panel.single = "-90".to_string();
+        click(&mut screen, "Apply Rotate");
+        let back = screen.imported_mesh.clone().unwrap();
+        for (p, q) in back.vertices.iter().zip(&original.vertices) {
+            for i in 0..3 {
+                assert!((p[i] as f64 - q[i] as f64).abs() <= 1e-9);
+            }
+        }
+        assert_eq!(screen.transforms.len(), 2);
+
+        // The change history names the transform in plain words.
+        let mut before = crate::project_state::ProjectState::default();
+        before.geometry.imported_mesh = Some(Arc::new(original));
+        let mut after = before.clone();
+        after.geometry.imported_mesh = Some(Arc::new(rotated));
+        after.geometry.transforms = vec![rotate];
+        let entries = crate::state_history::changes(&before, &after, "2026-12-11T00:00:00Z");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.new_value.as_deref() == Some("Rotate 90° about Z through (0, 0, 0)")),
+            "{entries:?}"
+        );
+    }
+
+    /// GEO-05: an invalid typed number is refused next to the field and changes nothing.
+    #[test]
+    fn test_geo05_invalid_number_changes_nothing() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        let original = screen.imported_mesh.clone();
+        screen.transform_panel.vector[0] = "0".to_string();
+        assert!(screen.transform_panel.parse().is_err());
+        assert_eq!(screen.imported_mesh, original);
+        assert!(screen.transforms.is_empty());
     }
 }

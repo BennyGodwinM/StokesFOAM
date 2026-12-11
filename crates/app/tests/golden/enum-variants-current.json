@@ -1,4 +1,15 @@
 {
+  "Axis": [
+    "X",
+    "Y",
+    "Z"
+  ],
+  "GeometryTransform": [
+    "Mirror",
+    "Rotate",
+    "Scale",
+    "Translate"
+  ],
   "OpenFoamVersion": [
     "11",
     "v2406"

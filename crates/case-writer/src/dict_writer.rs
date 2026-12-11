@@ -91,45 +91,13 @@ pub fn write_case(
         return Err(errors);
     }
 
-    let model = state.schemes.turbulence_model;
-    let turbulence = inflow_turbulence(&inputs);
-
-    let mut files: Vec<(&str, String)> = vec![
-        ("system/fvSchemes", fv_schemes_text(state)),
-        ("system/fvSolution", fv_solution_text(model, &settings)),
-        (
-            "constant/transportProperties",
-            transport_properties_text(&inputs),
-        ),
-        (
-            "constant/physicalProperties",
-            physical_properties_text(&inputs),
-        ),
-        (
-            "constant/turbulenceProperties",
-            turbulence_properties_text(model),
-        ),
-        ("constant/momentumTransport", momentum_transport_text(model)),
-        ("0/U", velocity_field_text(state, &inputs, &settings)),
-        ("0/p", pressure_field_text(state)),
-        ("0/k", turbulence_field_text(state, "k", turbulence.k)),
-        ("0/nut", nut_field_text(state)),
-    ];
-    files.push(match model {
-        TurbulenceModel::KEpsilon => (
-            "0/epsilon",
-            turbulence_field_text(state, "epsilon", turbulence.epsilon),
-        ),
-        TurbulenceModel::KOmegaSst => (
-            "0/omega",
-            turbulence_field_text(state, "omega", turbulence.omega),
-        ),
-    });
-
+    let files = files_text(state, &inputs, &settings);
     for dir in ["system", "constant", "0"] {
         std::fs::create_dir_all(case_dir.join(dir)).map_err(|e| io_error(dir, e))?;
     }
     for (relative, text) in &files {
+        // PHY-22: a raw edit the user saved replaces the generated text.
+        let text = state.raw_overrides.get(*relative).unwrap_or(text);
         std::fs::write(case_dir.join(relative), text).map_err(|e| io_error(relative, e))?;
     }
 
@@ -174,6 +142,67 @@ pub fn write_case(
     }
 
     Ok(())
+}
+
+/// PHY-22: the files `write_case` writes from the wizard alone (every file but `controlDict`,
+/// which it edits in place), as `(case-relative path, generated text)` — what the raw-editor
+/// preview shows. Raw edits (`WizardState::raw_overrides`) are not applied here. `Err` with the
+/// wizard's errors when it does not validate yet.
+pub fn generated_files(
+    state: &WizardState,
+    unit: Option<LengthUnit>,
+) -> Result<Vec<(&'static str, String)>, Vec<FieldError>> {
+    let errors = state.all_errors(unit);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let (Ok(inputs), Ok(settings)) = (state.physical_inputs(), state.solver_settings()) else {
+        return Err(state.all_errors(unit));
+    };
+    Ok(files_text(state, &inputs, &settings))
+}
+
+fn files_text(
+    state: &WizardState,
+    inputs: &PhysicalInputs,
+    settings: &SolverSettings,
+) -> Vec<(&'static str, String)> {
+    let model = state.schemes.turbulence_model;
+    let turbulence = inflow_turbulence(inputs);
+
+    let mut files: Vec<(&str, String)> = vec![
+        ("system/fvSchemes", fv_schemes_text(state)),
+        ("system/fvSolution", fv_solution_text(model, settings)),
+        (
+            "constant/transportProperties",
+            transport_properties_text(inputs),
+        ),
+        (
+            "constant/physicalProperties",
+            physical_properties_text(inputs),
+        ),
+        (
+            "constant/turbulenceProperties",
+            turbulence_properties_text(model),
+        ),
+        ("constant/momentumTransport", momentum_transport_text(model)),
+        ("0/U", velocity_field_text(state, inputs, settings)),
+        ("0/p", pressure_field_text(state)),
+        ("0/k", turbulence_field_text(state, "k", turbulence.k)),
+        ("0/nut", nut_field_text(state)),
+    ];
+    files.push(match model {
+        TurbulenceModel::KEpsilon => (
+            "0/epsilon",
+            turbulence_field_text(state, "epsilon", turbulence.epsilon),
+        ),
+        TurbulenceModel::KOmegaSst => (
+            "0/omega",
+            turbulence_field_text(state, "omega", turbulence.omega),
+        ),
+    });
+
+    files
 }
 
 /// The Wall-role patches — the patches the force function objects integrate over.
@@ -1184,6 +1213,54 @@ mod tests {
             "epsilon",
         );
         assert_close(t.epsilon, C_MU * t.k * t.omega, "epsilon = C_mu k omega");
+    }
+
+    /// PHY-22: every file Solve writes — the previewed ones and the edited controlDict, with
+    /// force monitoring on and off, for each turbulence model — passes the raw editor's syntax
+    /// check, so an unedited preview can always be saved.
+    #[test]
+    fn test_phy22_every_written_file_passes_the_syntax_check() {
+        for model in TurbulenceModel::ALL {
+            for forces in [false, true] {
+                let dir = meshed_case_dir(&format!("phy22-{}-{forces}", model.name()));
+                let mut state = valid_state();
+                state.schemes.turbulence_model = model;
+                if !forces {
+                    state.force_monitoring = false;
+                }
+                let generated = generated_files(&state, M).expect("valid");
+                write_case(&dir, &state, M).expect("valid");
+                for (path, text) in &generated {
+                    assert_eq!(&read(&dir, path), text, "{path} preview = written");
+                }
+                for path in generated
+                    .iter()
+                    .map(|(p, _)| *p)
+                    .chain(["system/controlDict"])
+                {
+                    if let Err(e) = crate::dict_syntax::check(&read(&dir, path)) {
+                        panic!("{path} ({}, forces {forces}): {e}", model.name());
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// PHY-22: a saved raw edit replaces the generated file when the case is written; the
+    /// other files stay generated.
+    #[test]
+    fn test_phy22_raw_edit_replaces_the_generated_file() {
+        let dir = meshed_case_dir("phy22-override");
+        let mut state = valid_state();
+        let edited = "FoamFile\n{\n    object fvSchemes;\n}\nddtSchemes\n{\n    default steadyState;\n}\n// my edit\n";
+        state
+            .raw_overrides
+            .insert("system/fvSchemes".to_string(), edited.to_string());
+        write_case(&dir, &state, M).expect("valid");
+        assert_eq!(read(&dir, "system/fvSchemes"), edited);
+        assert!(read(&dir, "system/fvSolution").contains("SIMPLE"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TOR-03-IKDRVS2: solving without changing the scheme defaults writes exactly the declared

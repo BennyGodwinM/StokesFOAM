@@ -135,6 +135,10 @@ fn sections(state: &ProjectState) -> Vec<(String, Section)> {
         ),
     ));
     out.push(scalar("Material point", point(g.material_point)));
+    out.push((
+        "Geometry transform".to_string(),
+        Section::List(g.transforms.iter().map(|t| t.label()).collect()),
+    ));
 
     let s = &m.mesh_settings;
     if let Some(base) = s.base_cell_size {

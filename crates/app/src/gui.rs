@@ -60,6 +60,8 @@ const QUIT_MENU_TEXT: &str = "Quit";
 /// TOR-04-tELvvgt: File > Settings… — no accelerator (Windows has no standard one for
 /// Settings).
 const SETTINGS_MENU_TEXT: &str = "Settings…";
+/// PRJ-07: File > Export Case… writes a clean, portable copy of the project's case.
+const EXPORT_CASE_MENU_TEXT: &str = "Export Case…";
 
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
 /// `MenuRouter` routes.
@@ -70,6 +72,7 @@ struct NativeMenu {
     open_project_id: muda::MenuId,
     export_report_id: muda::MenuId,
     settings_id: muda::MenuId,
+    export_case_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
     quit_id: muda::MenuId,
@@ -189,6 +192,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
         Some(Accelerator::new(Some(modifiers), code)),
     );
     let _ = file_menu.append(&export_report_item);
+    let export_case_item = MenuItem::new(EXPORT_CASE_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&export_case_item);
     let settings_item = MenuItem::new(SETTINGS_MENU_TEXT, true, None::<Accelerator>);
     let _ = file_menu.append(&settings_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
@@ -246,6 +251,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         open_project_id: open_project_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
         settings_id: settings_item.id().clone(),
+        export_case_id: export_case_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
@@ -653,7 +659,25 @@ struct StokesFoamApp {
     /// Asks where to save the Post-Processing report (a native Save dialog in the app; tests
     /// return a path directly). Gets the suggested file name.
     report_save_dialog: ReportPathPicker,
+    /// PRJ-07: asks where to export the case — given the default folder name, returns the new
+    /// folder to create (a native folder picker; tests substitute a scratch folder).
+    case_export_dialog: ReportPathPicker,
+    /// PRJ-07: the last case export's outcome, shown above every tab until dismissed.
+    export_note: Option<String>,
+    /// RUN-10: the user's run queue (Run & Monitoring).
+    run_queue: crate::screens::run_queue::RunQueuePanel,
+    /// RUN-10: asks for a case folder to queue (a native folder picker; tests substitute one).
+    queue_folder_dialog: Box<dyn FnMut() -> Option<PathBuf>>,
+    /// RUN-10: makes each queued case's backend (on the queue's worker thread).
+    queue_backend: QueueBackendFactory,
 }
+
+/// RUN-10: makes a backend for a queued case, on the queue's own worker thread.
+type QueueBackendFactory = std::sync::Arc<
+    dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn wsl2_bridge::Backend + Send>
+        + Send
+        + Sync,
+>;
 
 /// Makes a backend for the chosen OpenFOAM installation (Epic 5VCJdAl).
 type SolverBackendFactory =
@@ -682,6 +706,23 @@ fn open_in_notepad(path: &Path) -> std::io::Result<()> {
 
 /// TOR-05-7Bqk6Wh / Desktop conventions: the native Save dialog for the report, filtered to
 /// text files.
+/// PRJ-07: a native folder picker for where the exported case goes; the export is a new
+/// folder named `default_name` inside the chosen one.
+fn export_case_dialog(default_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export case to folder")
+        .pick_folder()
+        .map(|parent| {
+            let mut dest = parent.join(default_name);
+            let mut n = 2;
+            while dest.exists() {
+                dest = parent.join(format!("{default_name}-{n}"));
+                n += 1;
+            }
+            dest
+        })
+}
+
 fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_file_name(default_name)
@@ -743,7 +784,17 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab.as_str() {
             "3D Viewport" => self.app.render_geometry_workspace(ui),
-            "Model Tree" => self.app.geometry.render_geometry_tree(ui),
+            "Model Tree" => {
+                // PRJ-08: the whole project, each item with a right-click menu.
+                let tree = self.app.project_tree();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(command) = crate::screens::project_tree::ui(ui, &tree) {
+                            self.app.run_tree_command(command);
+                        }
+                    });
+            }
             "Properties" => {
                 ui.label("No selection.");
             }
@@ -954,6 +1005,17 @@ impl StokesFoamApp {
             clock_offset: std::time::Duration::ZERO,
             post_processing_entered: false,
             report_save_dialog: Box::new(save_report_dialog),
+            case_export_dialog: Box::new(export_case_dialog),
+            export_note: None,
+            run_queue: Default::default(),
+            queue_folder_dialog: Box::new(|| {
+                rfd::FileDialog::new()
+                    .set_title("Choose a case folder to queue")
+                    .pick_folder()
+            }),
+            queue_backend: std::sync::Arc::new(|installation| {
+                Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
+            }),
             new_project_state: ProjectState::default(),
         };
         // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
@@ -2487,9 +2549,22 @@ impl StokesFoamApp {
         self.render_unrecorded_confirm(ctx);
 
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
-        if self.recovery_banner.is_some() || self.project_banner.is_some() {
+        if self.recovery_banner.is_some()
+            || self.project_banner.is_some()
+            || self.export_note.is_some()
+        {
             egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
                 crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                    if let Some(note) = &self.export_note {
+                        let mut dismiss = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(note);
+                            dismiss = ui.button("Dismiss").clicked();
+                        });
+                        if dismiss {
+                            self.export_note = None;
+                        }
+                    }
                     if let Some(banner) = self.recovery_banner.clone() {
                         if ui
                             .push_id("recovery_banner", |ui| banner.ui(ui))
@@ -3305,6 +3380,8 @@ impl StokesFoamApp {
                 history_action = Some(self.run_monitoring.render_run_history(ui));
             }
         }
+        ui.separator();
+        self.render_run_queue(ui);
         if let Some(action) = history_action {
             if let Some(index) = action.open_log {
                 self.open_run_log(index);
@@ -3321,6 +3398,215 @@ impl StokesFoamApp {
                     self.start_solver_run();
                 }
             }
+        }
+    }
+
+    /// PRJ-08: the project tree: the geometry (patches, refinement boxes), the mesh, the case
+    /// setup, the runs and the results, each with its right-click menu.
+    fn project_tree(&self) -> crate::screens::project_tree::TreeNode {
+        use crate::screens::project_tree::{MenuEntry as E, TreeCommand as C, TreeNode as N};
+        let open = |label: &str, tab: usize| E::new(label, C::OpenTab(tab), self.tab_enabled(tab));
+        let g = &self.geometry;
+        let (_, name) = self.project_dir_and_name();
+        let geometry_label = match &g.imported_mesh {
+            Some(mesh) => format!(
+                "Geometry: {} ({})",
+                g.imported_file_name.as_deref().unwrap_or("geometry"),
+                crate::screens::geometry_workspace::count_of(
+                    mesh.triangles.len(),
+                    "triangle",
+                    "triangles"
+                )
+            ),
+            None => "Geometry: none imported".to_string(),
+        };
+        let imported = g.imported_mesh.is_some();
+        let mut geometry_children: Vec<N> = g
+            .patches
+            .patches
+            .iter()
+            .map(|p| {
+                N::new(
+                    format!("Patch '{}' ({} faces)", p.name, p.face_indices.len()),
+                    vec![E::new(
+                        "Select its faces",
+                        C::SelectPatch(p.name.clone()),
+                        true,
+                    )],
+                )
+            })
+            .collect();
+        geometry_children.extend(g.refinement_boxes.iter().enumerate().map(|(i, _)| {
+            N::new(
+                format!("Refinement box {}", i + 1),
+                vec![open("Open Geometry Workspace", 0)],
+            )
+        }));
+        let geometry = N::new(
+            geometry_label,
+            vec![
+                open("Open Geometry Workspace", 0),
+                E::new(
+                    "Repair open edges…",
+                    C::RepairGeometry,
+                    imported && g.watertight_loop_count > 0 && g.pending_repair.is_none(),
+                ),
+                E::new("Add refinement box", C::AddRefinementBox, imported),
+            ],
+        )
+        .with_children(geometry_children);
+        let mesh_label = match &self.mesh.last_outcome {
+            Some(o) if o.stage_failed.is_none() && !o.checks.is_empty() => "Mesh: generated",
+            Some(_) => "Mesh: last attempt failed",
+            None => "Mesh: not generated",
+        };
+        let mesh = N::new(
+            mesh_label,
+            vec![
+                open("Open Mesh Workspace", 1),
+                E::new(
+                    "Open mesh log",
+                    C::OpenMeshLog,
+                    self.mesh.last_outcome.is_some(),
+                ),
+            ],
+        );
+        let setup_label = match (self.case_setup.wizard.solver_family, self.case_setup.solved) {
+            (Some(family), true) => format!("Setup: {} (case written)", family.label()),
+            (Some(family), false) => format!("Setup: {} (not written yet)", family.label()),
+            (None, _) => "Setup: not started".to_string(),
+        };
+        let case_written = self.mesh.case_dir.join("system/controlDict").is_file();
+        let setup = N::new(
+            setup_label,
+            vec![
+                open("Open Case Setup", 2),
+                E::new("Export case…", C::ExportCase, case_written),
+            ],
+        );
+        let records = &self.run_monitoring.history.records;
+        let runs = N::new(
+            format!(
+                "Runs ({})",
+                crate::screens::geometry_workspace::format_count(records.len())
+            ),
+            vec![open("Open Run & Monitor", 3)],
+        )
+        .with_children(
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    N::new(
+                        format!("{} · {:?}", r.id, r.status),
+                        vec![E::new(
+                            "Open solver log",
+                            C::OpenRunLog(i),
+                            r.log_path.is_some(),
+                        )],
+                    )
+                })
+                .collect(),
+        );
+        let results_open =
+            self.post_processing.state == crate::screens::post_processing::ScreenState::Populated;
+        let results = N::new(
+            if results_open {
+                "Results: open in Post-Processing"
+            } else {
+                "Results: none open"
+            },
+            vec![
+                open("Open Post-Processing", 4),
+                E::new("Export report…", C::ExportReport, results_open),
+            ],
+        );
+        N::new(
+            format!("Project '{name}'"),
+            vec![open("Open History & Trust", 5)],
+        )
+        .with_children(vec![geometry, mesh, setup, runs, results])
+    }
+
+    /// PRJ-08: carries out a project-tree menu entry.
+    fn run_tree_command(&mut self, command: crate::screens::project_tree::TreeCommand) {
+        use crate::screens::project_tree::TreeCommand as C;
+        match command {
+            C::OpenTab(tab) => {
+                if self.tab_enabled(tab) {
+                    self.active_tab = tab;
+                }
+            }
+            C::RepairGeometry => {
+                self.active_tab = 0;
+                self.geometry.repair_confirm_open = true;
+                self.geometry.repair_confirm_needs_initial_focus = true;
+            }
+            C::SelectPatch(name) => {
+                self.active_tab = 0;
+                if let Some(patch) = self
+                    .geometry
+                    .patches
+                    .patches
+                    .iter()
+                    .find(|p| p.name == name)
+                {
+                    self.geometry.selected_faces = patch.face_indices.clone();
+                }
+            }
+            C::AddRefinementBox => {
+                self.active_tab = 0;
+                self.with_undo_snapshot(|app| app.geometry.add_refinement_box());
+            }
+            C::OpenMeshLog => self.open_mesh_log(),
+            C::ExportCase => self.export_case_command(),
+            C::OpenRunLog(index) => self.open_run_log(index),
+            C::ExportReport => self.export_report_command(),
+        }
+    }
+
+    /// RUN-10: the run queue panel and its two actions: queue a case folder, run the queue.
+    fn render_run_queue(&mut self, ui: &mut egui::Ui) {
+        let action = self.run_queue.ui(ui);
+        if action.add_case {
+            if let Some(dir) = (self.queue_folder_dialog)() {
+                if dir.join("system/controlDict").is_file() {
+                    self.run_queue.problem = None;
+                    self.run_queue.queue.add(dir);
+                } else {
+                    self.run_queue.problem = Some(
+                        "That folder is not an OpenFOAM case: it has no system/controlDict. \
+                         Choose a case folder."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if action.start {
+            let installation = match self.openfoam.usable() {
+                Ok(installation) => installation,
+                Err(refusal) => {
+                    let banner = refusal.banner();
+                    self.run_queue.problem =
+                        Some(format!("{} {}", banner.problem, banner.next_action));
+                    return;
+                }
+            };
+            self.run_queue.problem = None;
+            let factory = std::sync::Arc::clone(&self.queue_backend);
+            let backend_installation = installation.clone();
+            let ctx = ui.ctx().clone();
+            // Queued cases run one at a time, so one case meshes with all the default cores.
+            let pre_solve: run_control::sweep::PreSolve =
+                std::sync::Arc::new(|case_dir, installation, backend, stop| {
+                    crate::cli::headless_mesh(case_dir, installation, backend, 1, stop)
+                });
+            self.run_queue.queue.start(
+                installation,
+                std::sync::Arc::new(move || factory(&backend_installation)),
+                pre_solve,
+                std::sync::Arc::new(move || ctx.request_repaint()),
+            );
         }
     }
 
@@ -3484,6 +3770,40 @@ impl StokesFoamApp {
                 if action.reload {
                     self.post_processing.retry(now);
                 }
+            }
+        }
+    }
+
+    /// PRJ-07: File > Export Case… — asks for a folder and writes a clean, portable copy of the
+    /// project's case there (inputs and mesh, no run results, an Allrun); the outcome is shown
+    /// above every tab.
+    fn export_case_command(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        if !case_dir.join("system/controlDict").is_file() {
+            self.project_banner = Some(ErrorBanner::new(
+                "Nothing to export yet: this project has no case.",
+                "Generate the mesh on the Mesh Workspace, then choose File > Export Case… again.",
+                "Dismiss",
+            ));
+            return;
+        }
+        let (_, name) = self.project_dir_and_name();
+        let Some(dest) = (self.case_export_dialog)(&format!("{name}-case")) else {
+            return;
+        };
+        let wsl = wsl2_bridge::windows_to_wsl_path(&case_dir).ok();
+        match crate::case_export::export_case(&case_dir, &dest, wsl.as_deref()) {
+            Ok(report) => {
+                let folder = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()) // path-ok: the folder name only
+                    .unwrap_or_default();
+                tracing::info!("export case: exported {} files", report.files_copied);
+                self.export_note = Some(report.summary(&folder));
+            }
+            Err(e) => {
+                tracing::error!("export case: {e}");
+                self.project_banner = Some(ErrorBanner::new(e.problem, e.next_action, "Dismiss"));
             }
         }
     }
@@ -4096,6 +4416,8 @@ impl StokesFoamApp {
             self.open_existing_project();
         } else if *id == self.native_menu.export_report_id && !modal_open {
             self.export_report_command();
+        } else if *id == self.native_menu.export_case_id && !modal_open {
+            self.export_case_command();
         } else if *id == self.native_menu.settings_id && !modal_open {
             // TOR-04-tELvvgt: File > Settings… opens Settings > OpenFOAM (S-07).
             self.openfoam.open_screen(None);

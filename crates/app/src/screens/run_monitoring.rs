@@ -151,6 +151,9 @@ pub struct RunMonitoring {
     /// MON-03: the residual fields the user cleared from the plot (kept in the app state file,
     /// so the choice survives a restart). Every other field the solver solves is plotted.
     pub hidden_residuals: std::collections::BTreeSet<String>,
+    /// MON-09: the residual plot's series, appended to as samples arrive and drawn decimated,
+    /// instead of rebuilt from every sample each frame.
+    residual_series: std::cell::RefCell<crate::screens::plot_series::ResidualSeries>,
 }
 
 impl Default for RunMonitoring {
@@ -188,6 +191,7 @@ impl Default for RunMonitoring {
             live_error: None,
             pending_history: Vec::new(),
             hidden_residuals: Default::default(),
+            residual_series: Default::default(),
         }
     }
 }
@@ -524,10 +528,9 @@ impl RunMonitoring {
 
     /// MON-03: every field the solver has reported a residual for, sorted.
     pub fn residual_fields(&self) -> std::collections::BTreeSet<String> {
-        self.samples()
-            .iter()
-            .flat_map(|s| s.fields.keys().cloned())
-            .collect()
+        let mut series = self.residual_series.borrow_mut();
+        series.sync(self.samples());
+        series.fields()
     }
 
     /// MON-03: the residual fields drawn in the plot — all of them except those cleared.
@@ -978,20 +981,18 @@ impl RunMonitoring {
             });
         }
         let plotted = self.plotted_residual_fields();
-        let samples = self.samples();
+        let series = self.residual_series.borrow();
         egui_plot::Plot::new("residual_plot")
             .height(220.0)
             .y_axis_label("Residual")
             .x_axis_label("Iteration")
             .show(ui, |plot_ui| {
                 for field in &plotted {
-                    let points: egui_plot::PlotPoints = samples
-                        .iter()
-                        .filter_map(|s| s.fields.get(field).map(|r| [s.iteration as f64, *r]))
-                        .collect();
+                    let points = egui_plot::PlotPoints::from(series.plotted(field).to_vec());
                     plot_ui.line(egui_plot::Line::new(points).name(field));
                 }
             });
+        drop(series);
 
         let force_coeffs = self.force_coeff_samples();
         ui.label("Force coefficients");
@@ -1012,10 +1013,16 @@ impl RunMonitoring {
                     ("Cd", |s| s.cd),
                     ("Cm", |s| s.cm),
                 ] {
-                    let points: egui_plot::PlotPoints = force_coeffs
+                    // MON-09: a long run's coefficients are drawn decimated too.
+                    let all: Vec<[f64; 2]> = force_coeffs
                         .iter()
                         .map(|s| [s.iteration as f64, pick(s)])
                         .collect();
+                    let points =
+                        egui_plot::PlotPoints::from(crate::screens::plot_series::decimate(
+                            &all,
+                            crate::screens::plot_series::MAX_PLOTTED_POINTS,
+                        ));
                     plot_ui.line(egui_plot::Line::new(points).name(label));
                 }
             });

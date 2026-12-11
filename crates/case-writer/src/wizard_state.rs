@@ -239,6 +239,22 @@ pub const AIR_20C_KINEMATIC_VISCOSITY_M2PS: f64 = 1.5e-5;
 pub const LENGTH_SCALE_CHORD_FRACTION: f64 = 0.07;
 
 /// The text a declared default is prefilled as: 5 significant digits, then shortest form.
+/// PHY-22: the change-history field a raw edit of `path` is recorded under.
+pub fn raw_edit_field(path: &str) -> String {
+    format!("{RAW_EDIT_FIELD_PREFIX}{path})")
+}
+
+/// The start of every raw-edit history field name.
+pub const RAW_EDIT_FIELD_PREFIX: &str = "Raw edit (";
+
+/// The value a raw-edit history entry records: not the file itself, which can be long.
+pub fn raw_edit_summary(text: &str) -> String {
+    format!("edited by hand ({} lines)", text.lines().count())
+}
+
+/// What a raw-edit history entry records once the edit is reverted.
+pub const RAW_EDIT_REVERTED: &str = "generated";
+
 pub fn default_text(value: f64) -> String {
     let rounded: f64 = format!("{value:.4e}").parse().unwrap_or(value);
     rounded.to_string()
@@ -293,6 +309,11 @@ pub struct WizardState {
     /// hard-code, so an older project writes the same case it always did.
     #[serde(default)]
     pub controls: SolverControls,
+    /// PHY-22: the generated files the user edited by hand in the raw editor, keyed by their
+    /// case-relative path (`system/fvSchemes`); each replaces the generated text when the case
+    /// is written. Saved only after the syntax check passed.
+    #[serde(default)]
+    pub raw_overrides: std::collections::BTreeMap<String, String>,
 }
 
 /// PHY-07 / PHY-16: the flow angles and the steady pressure-velocity controls, as typed. Each is
@@ -1266,6 +1287,9 @@ impl WizardState {
             }
             .to_string(),
         ));
+        for (path, text) in &self.raw_overrides {
+            values.push((raw_edit_field(path), raw_edit_summary(text)));
+        }
         values
     }
 
