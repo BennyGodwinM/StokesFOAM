@@ -310,30 +310,24 @@ fn header(
     info: Option<&egui::ViewportInfo>,
     main: Option<(PxRect, f32, f32)>,
 ) {
+    // No hover tooltips here: in a zoomed immediate viewport egui (0.28) can lay a tooltip
+    // over the very control it explains for a frame, swallowing a quick click on it.
     ui.horizontal_wrapped(|ui| {
         let icon = tools::spec_of(d.tool()).map_or("", |s| s.icon);
-        let grip = ui
-            .add(
-                egui::Label::new(egui::RichText::new(format!("⠿ {icon} {}", d.tool())).strong())
-                    .sense(egui::Sense::drag()),
-            )
-            .on_hover_text("Drag onto the main window to dock it there");
+        let dots = grip_dots(ui);
+        let label = ui.add(
+            egui::Label::new(egui::RichText::new(format!("{icon} {}", d.tool())).strong())
+                .sense(egui::Sense::drag()),
+        );
+        let grip = dots | label;
         if let (Some(info), Some((main_px, native, zoom))) = (info, main) {
             drag_grip(ui.ctx(), d, outcome, &grip, info, main_px, native, zoom);
         }
         let mut on_top = d.window.always_on_top;
-        if ui
-            .checkbox(&mut on_top, "Always on top")
-            .on_hover_text("Keep this window above the main window and other applications")
-            .changed()
-        {
+        if ui.checkbox(&mut on_top, "Always on top").changed() {
             d.window.always_on_top = on_top;
         }
-        if ui
-            .button("Dock Back")
-            .on_hover_text("Put this panel back into the main window")
-            .clicked()
-        {
+        if ui.button("Dock Back").clicked() {
             outcome.dock_back = true;
         }
     });
@@ -379,6 +373,25 @@ fn drag_grip(
             outcome.dock_back = true;
         }
     }
+}
+
+/// The grip's six dots, painted (no font has to carry a grip glyph), sensing drags.
+fn grip_dots(ui: &mut egui::Ui) -> egui::Response {
+    let height = ui.text_style_height(&egui::TextStyle::Body);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(8.0, height), egui::Sense::drag());
+    if ui.is_rect_visible(rect) {
+        let color = ui.visuals().widgets.noninteractive.fg_stroke.color;
+        for col in 0..2 {
+            for row in 0..3 {
+                let at = rect.center() + egui::vec2(col as f32 * 4.0 - 2.0, row as f32 * 4.0 - 4.0);
+                ui.painter().circle_filled(at, 1.1, color);
+            }
+        }
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    response
 }
 
 #[cfg(test)]

@@ -790,11 +790,63 @@ struct WorkspaceTabViewer<'a> {
     render_state: Option<&'a egui_wgpu::RenderState>,
 }
 
+/// The smallest size (points) a torn-off tool's window opens at.
+const TORN_OFF_MIN: egui::Vec2 = egui::vec2(420.0, 300.0);
+
+/// Where a tool torn off at `pointer` (main-window points, possibly outside it) opens: its
+/// preferred size, with the pointer just inside its top-left corner, in physical pixels.
+fn tear_off_placement(
+    ctx: &egui::Context,
+    tool: &str,
+    pointer: egui::Pos2,
+) -> workspace::WindowPlacementPx {
+    let (origin, native) = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            v.inner_rect.map_or(egui::Pos2::ZERO, |r| r.min),
+            v.native_pixels_per_point.unwrap_or(1.0),
+        )
+    });
+    let zoom = ctx.zoom_factor();
+    // egui-winit reports the viewport's rectangles in the same (zoomed) points as the pointer.
+    let corner_px = |origin: f32, pointer: f32, grab: f32| {
+        scaling::points_to_px(origin + pointer - grab, native, zoom)
+    };
+    // At least wide enough for the window's header on one line.
+    let size = tools::spec_of(tool)
+        .map_or(egui::vec2(480.0, 360.0), |t| t.preferred)
+        .max(TORN_OFF_MIN);
+    workspace::WindowPlacementPx {
+        outer_pos: [
+            corner_px(origin.x, pointer.x, 24.0),
+            corner_px(origin.y, pointer.y, 12.0),
+        ],
+        inner_size: [
+            scaling::points_to_px(size.x, native, zoom),
+            scaling::points_to_px(size.y, native, zoom),
+        ],
+        scale: native,
+        maximized: false,
+    }
+}
+
 impl<'a> TabViewer for WorkspaceTabViewer<'a> {
     type Tab = String;
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         tab.clone().into()
+    }
+
+    /// A detachable tab pressed (a drag may follow): followed so a release outside the main window tears it
+    /// off (`tear_off_dropped_windows`).
+    fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
+        // The press on the tab: egui_dock swaps in another response once the drag is decided.
+        if response.is_pointer_button_down_on()
+            && self.app.workspace.tab_drag.is_none()
+            && tools::detachable(tab)
+        {
+            self.app.workspace.tab_drag = Some((self.stage, tab.clone(), None));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
@@ -4374,9 +4426,12 @@ impl StokesFoamApp {
         *slot = dock_state;
     }
 
-    /// A tab dragged out of the dock and dropped *outside the main window* becomes a native
-    /// window of its own where it was dropped (egui_dock made it a floating window; dropped
-    /// inside the main window, it stays one).
+    /// A tab dragged out of the dock and released *outside the main window* becomes a native
+    /// window of its own where it was released. egui_dock has no drop target there (it ends
+    /// the drag without a change), so the drag is followed here: `on_tab_button` records the
+    /// tab whose drag starts, and a release outside the window detaches it. A tab egui_dock floated and the
+    /// pointer is outside the window (a drop it did take) is torn off the same way; one
+    /// dropped inside stays a floating panel.
     fn tear_off_dropped_windows(
         &mut self,
         ctx: &egui::Context,
@@ -4384,25 +4439,36 @@ impl StokesFoamApp {
         stage: usize,
         before: &[egui_dock::SurfaceIndex],
     ) {
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        let outside = pointer.filter(|p| !ctx.screen_rect().contains(*p));
+        if let Some((from, _, last)) = &mut self.workspace.tab_drag {
+            if *from == stage && pointer.is_some() {
+                // Where it is outside the window, or `None` back inside (the release frame may
+                // have no pointer position: the last one seen counts).
+                *last = outside;
+            }
+        }
+        if ctx.input(|i| i.pointer.primary_released()) {
+            if let Some((from, tool, Some(last))) = self.workspace.tab_drag.take() {
+                if from == stage && wdock::contains(dock_state, &tool) {
+                    let at = tear_off_placement(ctx, &tool, last);
+                    self.workspace.actions.push(workspace::Action::Detach {
+                        stage,
+                        tool,
+                        at: Some(at),
+                    });
+                }
+            }
+        } else if !ctx.input(|i| i.pointer.primary_down()) {
+            self.workspace.tab_drag = None;
+        }
         let new: Vec<_> = wdock::window_surfaces(dock_state)
             .into_iter()
             .filter(|s| !before.contains(s))
             .collect();
-        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else {
+        let Some(pointer) = outside else {
             return;
         };
-        if new.is_empty() || ctx.screen_rect().contains(pointer) {
-            return;
-        }
-        let (origin, native) = ctx.input(|i| {
-            let v = i.viewport();
-            (
-                v.inner_rect.map_or(egui::Pos2::ZERO, |r| r.min),
-                v.native_pixels_per_point.unwrap_or(1.0),
-            )
-        });
-        let zoom = ctx.zoom_factor();
-        let px = |v: f32| scaling::points_to_px(v, native, zoom);
         for surface in new {
             let tabs: Vec<String> = dock_state
                 .get_surface(surface)
@@ -4411,14 +4477,7 @@ impl StokesFoamApp {
                 .unwrap_or_default();
             dock_state.remove_surface(surface);
             for tool in tabs {
-                let size = tools::spec_of(&tool).map_or(egui::vec2(480.0, 360.0), |t| t.preferred);
-                let corner = origin + pointer.to_vec2() - egui::vec2(24.0, 12.0);
-                let at = workspace::WindowPlacementPx {
-                    outer_pos: [px(corner.x), px(corner.y)],
-                    inner_size: [px(size.x), px(size.y)],
-                    scale: native,
-                    maximized: false,
-                };
+                let at = tear_off_placement(ctx, &tool, pointer);
                 self.workspace.actions.push(workspace::Action::Detach {
                     stage,
                     tool,

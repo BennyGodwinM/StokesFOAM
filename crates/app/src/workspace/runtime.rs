@@ -85,6 +85,9 @@ pub struct Workspace {
     pub drop_hint: Option<String>,
     /// The first frame has run (full screen is restored on it).
     pub started: bool,
+    /// The dock tab being dragged: (stage, tool, the pointer's last position outside the main
+    /// window, if it is outside). Released outside, it is torn off into a window of its own.
+    pub tab_drag: Option<(usize, String, Option<egui::Pos2>)>,
 }
 
 impl Default for Workspace {
@@ -131,6 +134,7 @@ impl Workspace {
             transition: None,
             drop_hint: None,
             started: false,
+            tab_drag: None,
         };
         // A detached tool is in no dock.
         for tool in workspace.detached_tools() {

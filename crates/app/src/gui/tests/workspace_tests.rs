@@ -233,6 +233,36 @@ fn test_a_tab_dropped_outside_the_main_window_is_torn_off() {
     assert!(placement.outer_pos[0] > SCREEN.x as i32, "{placement:?}");
 }
 
+/// A tab dragged out of the dock and released outside the main window — where egui_dock has no
+/// drop target — opens in a native window of its own where it was released; a click on a tab
+/// (no drag) tears nothing off.
+#[test]
+fn test_a_tab_dragged_and_released_outside_the_window_is_torn_off() {
+    let (mut app, ctx) = geometry_app();
+    let output = frame(&ctx, &mut app, vec![]);
+    let tab = rect_of(&output, tools::LOG).center();
+    click(&ctx, &mut app, &output, tools::LOG);
+    settle_frames(&ctx, &mut app, 2);
+    assert!(app.workspace.detached.is_empty(), "a click is not a tear-off");
+
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(tab)]);
+    frame(&ctx, &mut app, vec![pointer(tab, true)]);
+    let outside = egui::pos2(SCREEN.x + 200.0, 300.0);
+    for i in 1..=10 {
+        let at = tab + (outside - tab) * (i as f32 / 10.0);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+    }
+    frame(&ctx, &mut app, vec![pointer(outside, false)]);
+    settle_frames(&ctx, &mut app, 2);
+    assert!(app.workspace.is_detached(tools::LOG));
+    assert!(app.dock_state.find_tab(&tools::LOG.to_string()).is_none());
+    let placement = app.workspace.detached[0].window.placement.expect("placed");
+    assert!(
+        (placement.outer_pos[0] - (outside.x - 24.0) as i32).abs() <= 1,
+        "{placement:?}"
+    );
+}
+
 /// UIX-26 / BAS-14 — after scripted moves, a detached window and a relaunch, every docked panel
 /// is within 1 pixel of where it was, the detached window has the same placement, and a hidden
 /// panel stays hidden; all from the real state file.
