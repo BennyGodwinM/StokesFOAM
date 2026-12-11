@@ -3876,6 +3876,23 @@ impl StokesFoamApp {
             ));
             return;
         }
+        // MSH-36: the mesh-quality gate also holds at the solver start (not only on the Case
+        // Setup tab), so a re-mesh that fails a mandatory check blocks Run, Resume and F5 until
+        // the mesh is fixed or an override (recorded in the change history) is given.
+        if let Some(reason) = self.mesh.solver_start_block() {
+            self.run_monitoring.show_refusal(ErrorBanner::new(
+                reason,
+                "Open the Mesh tab to fix the mesh or record an override.",
+                "Dismiss",
+            ));
+            return;
+        }
+        if self.mesh.override_recorded {
+            tracing::warn!(
+                "solver started on a mesh that failed the quality gate; override reason: {}",
+                self.mesh.override_justification.trim()
+            );
+        }
         // TOR-04-Dlcn7iN / TOR-04-RwbAli4 / TOR-04-GAvLFt0: no solver starts without a usable
         // installation; the screen says why and offers "Open Settings".
         let installation = match self.openfoam.usable() {
