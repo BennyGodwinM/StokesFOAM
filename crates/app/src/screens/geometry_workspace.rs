@@ -1904,55 +1904,56 @@ mod tests {
     // A complete unit cube (12 triangles, 2 per face) minus the bottom face's second
     // triangle — this leaves exactly one clean triangular hole (one isolated 3-edge boundary
     // loop, sharing no vertex with any other face) rather than ambiguous multi-face gaps.
+    // Every triangle is wound outward (counter-clockwise seen from outside), as a real STL is.
     const ASCII_CUBE_WITH_HOLE: &str = "\
 solid cube
 facet normal 0 0 -1
 outer loop
 vertex 0 0 0
-vertex 1 0 0
 vertex 1 1 0
+vertex 1 0 0
+endloop
+endfacet
+facet normal 0 0 1
+outer loop
+vertex 0 0 1
+vertex 1 0 1
+vertex 1 1 1
 endloop
 endfacet
 facet normal 0 0 1
 outer loop
 vertex 0 0 1
 vertex 1 1 1
-vertex 1 0 1
-endloop
-endfacet
-facet normal 0 0 1
-outer loop
-vertex 0 0 1
 vertex 0 1 1
-vertex 1 1 1
 endloop
 endfacet
 facet normal 0 -1 0
 outer loop
 vertex 0 0 0
-vertex 1 0 1
 vertex 1 0 0
+vertex 1 0 1
 endloop
 endfacet
 facet normal 0 -1 0
 outer loop
 vertex 0 0 0
-vertex 0 0 1
 vertex 1 0 1
+vertex 0 0 1
 endloop
 endfacet
 facet normal 0 1 0
 outer loop
 vertex 0 1 0
+vertex 1 1 1
 vertex 1 1 0
-vertex 1 1 1
 endloop
 endfacet
 facet normal 0 1 0
 outer loop
 vertex 0 1 0
-vertex 1 1 1
 vertex 0 1 1
+vertex 1 1 1
 endloop
 endfacet
 facet normal -1 0 0
@@ -2091,8 +2092,10 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
-    /// TOR-01-aTvQGp0 / TOR-01-Qok6h54: the real import-then-repair path finds the known hole
-    /// and closes it with a small volume change.
+    /// TOR-01-aTvQGp0 / TOR-01-Qok6h54: the real import-then-repair path finds the known hole,
+    /// closes it, and the repaired volume is the unit cube's. Since #122 the volume is measured
+    /// from the centroid, so the change is not near zero (a missing triangle is a twelfth of the
+    /// cube), and the fixture must be wound consistently for the closed volume to come out as 1.
     #[test]
     fn test_repair_after_real_import_closes_hole() {
         let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
@@ -2107,7 +2110,12 @@ endsolid cube
         assert_eq!(report.loops_fixed, 1);
         assert_eq!(report.remaining_open_loops, 0);
         assert_eq!(screen.watertight_loop_count, 0);
-        assert!(report.volume_change_percent() < 1.0);
+        assert!(
+            (report.volume_after - 1.0).abs() < 1e-9,
+            "closed cube volume should be 1, got {}",
+            report.volume_after
+        );
+        assert!(report.volume_change_percent().is_finite());
 
         let _ = std::fs::remove_file(&path);
     }

@@ -34,6 +34,7 @@ use crate::screens::credibility_record::CredibilityPanel;
 use crate::theme;
 use crate::widgets::error_banner::ErrorBanner;
 use crate::widgets::modal::{self, ModalFocus};
+use crate::widgets::skippable::add_enabled_skippable;
 use change_history::{
     category, ChangeEntry, ChangeLog, DependencyConflict, SuppressOutcome, Suppressibility,
     PROJECT_EDIT_KIND,
@@ -442,16 +443,9 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
                                    label: &str,
                                    enabled: bool,
                                    hover: String| {
-                        // egui 0.28 hands a Tab press to a disabled button and then takes the
-                        // focus back, ending the walk through the table: a disabled control is
-                        // drawn with a hover-only sense, so Tab steps over it (WCAG 2.1.1).
-                        let button = if enabled {
-                            egui::Button::new(label)
-                        } else {
-                            egui::Button::new(label).sense(egui::Sense::hover())
-                        };
-                        let response = ui
-                            .add_enabled(enabled, button)
+                        // A disabled control is drawn with a hover-only sense, so Tab steps
+                        // over it (WCAG 2.1.1; #177).
+                        let response = add_enabled_skippable(ui, enabled, egui::Button::new(label))
                             .on_hover_text(hover.clone())
                             .on_disabled_hover_text(hover);
                         responses.push((control, response));

@@ -680,7 +680,7 @@ impl Snapshotter {
                 log.is_live(later)
                     && log
                         .entry(later)
-                        .is_some_and(|e| e.touches.iter().any(|t| *t == op.path))
+                        .is_some_and(|e| e.touches.contains(&op.path))
             });
             if !overridden {
                 set_path(&mut inputs, &op.path, op.old.clone())?;
