@@ -103,10 +103,10 @@ pub fn acquire_lock(project_path: &Path) -> Result<ProjectLock, LockError> {
             return Ok(lock);
         }
     }
-    Err(LockError::Io(io::Error::other(format!(
-        "the lock file {} kept disappearing while it was being taken",
-        path.display()
-    ))))
+    Err(LockError::Io(io::Error::other(
+        "the project's lock file kept disappearing while it was being taken; another \
+         StokesFOAM window may be opening or closing this project, so try again in a moment",
+    )))
 }
 
 fn try_acquire_at(project_path: &Path, path: &Path) -> Result<ProjectLock, LockError> {
