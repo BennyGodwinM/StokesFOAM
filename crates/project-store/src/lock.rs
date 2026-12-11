@@ -71,11 +71,13 @@ impl ProjectLock {
         resolve(&self.project) == resolve(path)
     }
 
-    /// A clean exit or a switch to another project: unlocks and removes the lock file.
+    /// A clean exit or a switch to another project: removes the lock file, then unlocks it.
+    /// In that order, so no other process can take the lock in between and then lose its lock
+    /// file to this removal (leaving a third free to create a new one and also "hold" it).
     pub fn release(self) {
+        let _ = std::fs::remove_file(&self.path);
         let _ = self.file.unlock();
         drop(self.file);
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -92,13 +94,29 @@ fn read_holder(file: &mut File) -> Option<u32> {
 /// process holds it.
 pub fn acquire_lock(project_path: &Path) -> Result<ProjectLock, LockError> {
     let path = lock_path(project_path);
+    // A lock file opened just before its holder released it (or `clear_stale_lock` removed it)
+    // can be locked after it is gone from the folder; such a lock guards nothing, so try again
+    // on the file now at the path.
+    for _ in 0..3 {
+        let lock = try_acquire_at(project_path, &path)?;
+        if path.exists() {
+            return Ok(lock);
+        }
+    }
+    Err(LockError::Io(io::Error::other(
+        "the project's lock file kept disappearing while it was being taken; another \
+         StokesFOAM window may be opening or closing this project, so try again in a moment",
+    )))
+}
+
+fn try_acquire_at(project_path: &Path, path: &Path) -> Result<ProjectLock, LockError> {
     // Opened without truncating: a live holder's id must not be wiped before we know we hold it.
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&path)
+        .open(path)
         .map_err(LockError::Io)?;
     match file.try_lock() {
         Ok(()) => {}
@@ -115,7 +133,7 @@ pub fn acquire_lock(project_path: &Path) -> Result<ProjectLock, LockError> {
     let _ = file.flush();
     Ok(ProjectLock {
         file,
-        path,
+        path: path.to_path_buf(),
         project: project_path.to_path_buf(),
     })
 }
@@ -170,10 +188,23 @@ pub fn is_held(project_path: &Path) -> io::Result<bool> {
 /// Removes a stale lock file (one no live process holds), e.g. after a recovery decision. A
 /// lock a live process holds is left alone.
 pub fn clear_stale_lock(project_path: &Path) -> io::Result<()> {
-    if was_unclean_shutdown(project_path)? {
-        std::fs::remove_file(lock_path(project_path))?;
+    let path = lock_path(project_path);
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // Removed while this call holds the lock, so a process that starts holding it between a
+    // "stale?" check and the removal can never lose its live lock file.
+    match file.try_lock() {
+        Ok(()) => {
+            let removed = std::fs::remove_file(&path);
+            let _ = file.unlock();
+            removed
+        }
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Err(TryLockError::Error(e)) => Err(e),
     }
-    Ok(())
 }
 
 #[cfg(test)]

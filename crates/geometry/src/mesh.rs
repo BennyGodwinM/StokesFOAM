@@ -66,19 +66,32 @@ impl TriangleMesh {
     /// because the tetrahedron sum's sign (which would indicate winding/orientation) is
     /// discarded below — callers must not rely on this ever being negative.
     pub fn volume_magnitude(&self) -> f64 {
+        self.volume_magnitude_about([0.0; 3])
+    }
+
+    /// Like [`Self::volume_magnitude`], but sums the tetrahedra from `apex` instead of the
+    /// origin. For a closed mesh the apex makes no difference; for an open mesh the result
+    /// depends on it, and an apex on the plane of a hole gives the volume the mesh would have
+    /// with that hole capped flat.
+    pub fn volume_magnitude_about(&self, apex: [f64; 3]) -> f64 {
         let mut volume = 0.0_f64;
         for tri in &self.triangles {
-            let a = self.vertices[tri[0] as usize];
-            let b = self.vertices[tri[1] as usize];
-            let c = self.vertices[tri[2] as usize];
+            let p = |i: u32| {
+                let v = self.vertices[i as usize];
+                [
+                    v[0] as f64 - apex[0],
+                    v[1] as f64 - apex[1],
+                    v[2] as f64 - apex[2],
+                ]
+            };
+            let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
             // Scalar triple product a . (b x c), divided by 6.
             let cross = [
-                b[1] as f64 * c[2] as f64 - b[2] as f64 * c[1] as f64,
-                b[2] as f64 * c[0] as f64 - b[0] as f64 * c[2] as f64,
-                b[0] as f64 * c[1] as f64 - b[1] as f64 * c[0] as f64,
+                b[1] * c[2] - b[2] * c[1],
+                b[2] * c[0] - b[0] * c[2],
+                b[0] * c[1] - b[1] * c[0],
             ];
-            let dot = a[0] as f64 * cross[0] + a[1] as f64 * cross[1] + a[2] as f64 * cross[2];
-            volume += dot / 6.0;
+            volume += (a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2]) / 6.0;
         }
         volume.abs()
     }

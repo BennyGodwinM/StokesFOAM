@@ -50,8 +50,29 @@ pub fn atomic_write_with_cut(
         return Err(power_cut());
     }
     let tmp_path = tmp_path_for(path);
+    let result = write_temp_then_rename(path, &tmp_path, contents, cut);
+    // A real failure (disk full, access denied) removes its own temp file; a simulated power
+    // cut leaves it, exactly as a lost process would.
+    if result
+        .as_ref()
+        .is_err_and(|e| e.kind() != io::ErrorKind::Interrupted || cut.is_none())
     {
-        let mut file = std::fs::File::create(&tmp_path)?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn write_temp_then_rename(
+    path: &Path,
+    tmp_path: &Path,
+    contents: &[u8],
+    cut: Option<CutPoint>,
+) -> io::Result<()> {
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)?;
         if let Some(CutPoint::MidTempWrite(n)) = cut {
             file.write_all(&contents[..n.min(contents.len())])?;
             return Err(power_cut());
@@ -65,7 +86,7 @@ pub fn atomic_write_with_cut(
     if cut == Some(CutPoint::BeforeRename) {
         return Err(power_cut());
     }
-    std::fs::rename(&tmp_path, path)?;
+    std::fs::rename(tmp_path, path)?;
     sync_parent_dir(path);
     if cut == Some(CutPoint::AfterRename) {
         return Err(power_cut());
@@ -86,12 +107,50 @@ fn sync_parent_dir(path: &Path) {
 #[cfg(not(unix))]
 fn sync_parent_dir(_path: &Path) {}
 
-/// The temp-file path `atomic_write` writes to before renaming over `path` — exposed so tests
-/// (and the fault-injection suite) can inspect what a cut save left behind.
+/// A fresh temp-file path for one save of `path`: `<file>.<pid>-<n>.tmp` beside it. Unique per
+/// process and per call, so two saves of the same file at once (the GUI and a headless sweep
+/// both saving `runs.json`) never write into one temp file and rename a mix of the two.
 pub fn tmp_path_for(path: &Path) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.as_os_str().to_owned();
-    name.push(".tmp");
+    name.push(format!(".{}-{n}.tmp", std::process::id()));
     std::path::PathBuf::from(name)
+}
+
+/// Every temp file a save of `path` has left beside it (`<file>.<pid>-<n>.tmp`) — what a cut
+/// save leaves behind, for tests and the fault-injection suite to inspect and clean up.
+pub fn leftover_tmp_files(path: &Path) -> Vec<std::path::PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(name))
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .and_then(|id| id.split_once('-'))
+                .is_some_and(|(pid, n)| {
+                    !pid.is_empty()
+                        && !n.is_empty()
+                        && pid.bytes().chain(n.bytes()).all(|b| b.is_ascii_digit())
+                })
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// Serializes `value` to JSON and writes it atomically.
@@ -195,7 +254,9 @@ mod tests {
             "every cut point must be exercised many times: {cuts_by_kind:?}"
         );
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(tmp_path_for(&path));
+        for tmp in leftover_tmp_files(&path) {
+            let _ = std::fs::remove_file(tmp);
+        }
     }
 
     /// A save that is not cut leaves no temp file behind and replaces the destination whole.
@@ -205,8 +266,40 @@ mod tests {
         atomic_write(&path, b"old").unwrap();
         atomic_write(&path, b"new contents").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new contents");
-        assert!(!tmp_path_for(&path).exists());
+        assert!(leftover_tmp_files(&path).is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Two saves of one file never share a temp file, and a cut save's temp file is found.
+    #[test]
+    fn test_each_save_gets_its_own_temp_file() {
+        let path = unique_path("unique-temp");
+        assert_ne!(tmp_path_for(&path), tmp_path_for(&path));
+        let _ = atomic_write_with_cut(&path, b"a", Some(CutPoint::BeforeRename));
+        let _ = atomic_write_with_cut(&path, b"b", Some(CutPoint::BeforeRename));
+        let left = leftover_tmp_files(&path);
+        assert_eq!(left.len(), 2, "{left:?}");
+        atomic_write(&path, b"c").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"c");
+        assert_eq!(
+            leftover_tmp_files(&path),
+            left,
+            "a complete save leaves none of its own"
+        );
+        for tmp in left {
+            std::fs::remove_file(tmp).unwrap();
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A save that fails for a real reason removes its temp file.
+    #[test]
+    fn test_failed_save_removes_its_temp_file() {
+        let path = unique_path("failed-save");
+        std::fs::create_dir_all(&path).unwrap(); // renaming a file over a directory fails
+        assert!(atomic_write(&path, b"x").is_err());
+        assert!(leftover_tmp_files(&path).is_empty());
+        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
