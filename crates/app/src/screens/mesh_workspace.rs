@@ -1144,26 +1144,26 @@ impl MeshWorkspace {
         }
     }
 
-    /// MSH-03: one switch per snappyHexMesh stage. The layer fields below apply only while
+    /// MSH-03: one switch per snappyHexMesh stage. The layer fields below are shown only while
     /// layer addition is on.
     pub fn render_stage_settings(&mut self, ui: &mut egui::Ui) {
+        let before = self.mesh_settings.stages;
         let stages = &mut self.mesh_settings.stages;
         ui.label("snappyHexMesh stages");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut stages.castellated, "Castellated mesh");
-            ui.add_enabled(
-                stages.castellated,
-                egui::Checkbox::new(&mut stages.snap, "Snap to surface"),
-            );
-            ui.add_enabled(
-                stages.castellated,
-                egui::Checkbox::new(&mut stages.add_layers, "Add boundary layers"),
-            );
+            ui.checkbox(&mut stages.snap, "Snap to surface");
+            ui.checkbox(&mut stages.add_layers, "Add boundary layers");
         });
-        if !stages.castellated {
-            // Snapping and layers act on the castellated mesh; with it off they cannot run.
+        // Snapping and layers act on the castellated mesh: turning castellation off turns them
+        // off, and turning either on turns castellation back on.
+        if before.castellated && !stages.castellated {
             stages.snap = false;
             stages.add_layers = false;
+        } else if !stages.castellated && (stages.snap || stages.add_layers) {
+            stages.castellated = true;
+        }
+        if !stages.castellated {
             ui.weak("Only the blockMesh background mesh is made.");
         }
     }

@@ -929,29 +929,25 @@ impl RunMonitoring {
         ui.label("Run settings");
         self.cores.ui(ui, "Core count", run_core_count_field_id());
         // RUN-05: the decomposition method, used whenever the run has more than one core.
-        let parallel = self.cores.value.is_some_and(|n| n > 1);
         let before = self.decomposition;
-        ui.add_enabled_ui(parallel, |ui| {
-            ui.horizontal(|ui| {
-                let label = ui.label("Decomposition method");
-                egui::ComboBox::from_id_source("decomposition_method")
-                    .selected_text(self.decomposition.label())
-                    .show_ui(ui, |ui| {
-                        for method in case_writer::dict_writer::DecompositionMethod::ALL {
-                            crate::widgets::selectable::selectable_value(
-                                ui,
-                                &mut self.decomposition,
-                                method,
-                                method.label(),
-                            );
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
-            });
-        })
-        .response
-        .on_disabled_hover_text("Used when the core count is more than 1.");
+        ui.horizontal(|ui| {
+            let label = ui.label("Decomposition method");
+            egui::ComboBox::from_id_source("decomposition_method")
+                .selected_text(self.decomposition.label())
+                .show_ui(ui, |ui| {
+                    for method in case_writer::dict_writer::DecompositionMethod::ALL {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut self.decomposition,
+                            method,
+                            method.label(),
+                        );
+                    }
+                })
+                .response
+                .labelled_by(label.id)
+                .on_hover_text("Used when the core count is more than 1.");
+        });
         if self.decomposition != before {
             self.save_decomposition();
         }

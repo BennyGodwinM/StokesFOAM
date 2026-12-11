@@ -7712,6 +7712,14 @@ fn mesh_then_solve(
         )
     });
     app.mesh.override_recorded = true; // the Case Setup tab is unlocked whatever the checks say
+                                       // MSH-36: the solver start holds the same gate, and the golden snappy log's patch names
+                                       // fail "Named patches", which no override lifts. These tests are about Undo, not the gate,
+                                       // so the first mesh is taken as passing it.
+    if let Some(outcome) = app.mesh.last_outcome.as_mut() {
+        for check in &mut outcome.checks {
+            check.passed = true;
+        }
+    }
     app.with_undo_snapshot(|app| {
         app.case_setup.start(
             SolverFamily::SteadyIncompressibleRans,
