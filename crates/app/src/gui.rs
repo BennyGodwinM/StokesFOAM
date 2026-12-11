@@ -1748,12 +1748,15 @@ impl StokesFoamApp {
         Ok(())
     }
 
-    /// TOR-06-euXu5ZG: appends the Case Setup's committed field edits to the project's change
-    /// history (one all-or-nothing append). A failed write is logged and shown with the next
+    /// TOR-06-euXu5ZG / RUN-08: appends the Case Setup's committed field edits and the run
+    /// parameters changed mid-run to the project's change history (one all-or-nothing append). A failed write is logged and shown with the next
     /// action; the edits stay queued and are written ahead of the next committed edit, never
     /// dropped.
     fn flush_case_history(&mut self) {
-        let entries = self.case_setup.take_pending_history();
+        let mut entries = self.case_setup.take_pending_history();
+        // RUN-08: run parameters changed during a run are recorded the same way (and, on a
+        // failed write, requeued with the Case Setup edits).
+        entries.extend(self.run_monitoring.take_pending_history());
         if entries.is_empty() {
             return;
         }

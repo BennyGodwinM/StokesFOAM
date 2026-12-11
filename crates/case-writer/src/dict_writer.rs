@@ -141,6 +141,9 @@ pub fn write_case(
     let control_dict =
         set_top_level_entry(control_dict, "endTime", &settings.iterations.to_string());
     let control_dict = set_top_level_entry(control_dict, "deltaT", "1");
+    // RUN-08: the solver re-reads controlDict mid-run, so end time, write interval and time
+    // step can be changed while it runs.
+    let control_dict = set_top_level_entry(control_dict, "runTimeModifiable", "true");
     std::fs::write(&control_dict_path, &control_dict)
         .map_err(|e| io_error("system/controlDict", e))?;
 
@@ -561,7 +564,7 @@ fn set_top_level_entry(text: String, key: &str, value: &str) -> String {
             } else {
                 ""
             };
-            out.push_str(&format!("{key:<16}{value};{newline}"));
+            out.push_str(&format!("{key:<15} {value};{newline}"));
         } else {
             out.push_str(line);
         }
@@ -579,7 +582,7 @@ fn ensure_top_level_entry(mut text: String, key: &str, value: &str) -> String {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&format!("{key:<16}{value};\n"));
+        text.push_str(&format!("{key:<15} {value};\n"));
     }
     text
 }
@@ -2036,6 +2039,7 @@ mod tests {
             1
         );
         assert!(control.contains("deltaT          1;"));
+        assert!(control.contains("runTimeModifiable true;"), "{control}");
 
         state.controls.simplec = false;
         write_case(&dir, &state, M).unwrap();

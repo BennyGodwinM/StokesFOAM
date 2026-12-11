@@ -11,6 +11,7 @@ use crate::widgets::skippable::add_enabled_skippable;
 use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
+use run_control::live_parameters::{self, LiveParameter};
 use run_control::session::{RunEvent, RunFailure, RunSession, RunStatus};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -140,6 +141,13 @@ pub struct RunMonitoring {
     pub disk_warning: Option<String>,
     /// REL-09: the run was stopped because the disk fell under 1 GB.
     disk_paused: bool,
+    /// RUN-08: the end time, write interval and time step fields shown while a run runs, in
+    /// `LiveParameter::ALL` order, as typed.
+    pub live_values: [String; 3],
+    /// RUN-08: the last Apply's validation or write error, shown under the fields.
+    pub live_error: Option<String>,
+    /// RUN-08: applied changes still to be written to the change history (`take_pending_history`).
+    pending_history: Vec<change_history::ChangeEntry>,
 }
 
 impl Default for RunMonitoring {
@@ -173,8 +181,16 @@ impl Default for RunMonitoring {
             last_disk_check: None,
             disk_warning: None,
             disk_paused: false,
+            live_values: Default::default(),
+            live_error: None,
+            pending_history: Vec::new(),
         }
     }
+}
+
+/// RUN-08: the id of a live run-parameter field.
+pub fn live_field_id(parameter: LiveParameter) -> egui::Id {
+    egui::Id::new(("live_run_parameter", parameter.keyword()))
 }
 
 /// REL-09: how often a running solve re-checks the free space.
@@ -327,6 +343,7 @@ impl RunMonitoring {
                 self.save_history();
                 self.session = Some(session);
                 self.error = None;
+                self.load_live_values();
                 self.run_started_at = Some(std::time::Instant::now());
                 self.state = ScreenState::Loading;
             }
@@ -499,6 +516,76 @@ impl RunMonitoring {
         let final_iteration = self.samples().last().map(|s| s.iteration);
         self.history.set_final_iteration(&id, final_iteration);
         self.save_history();
+    }
+
+    /// RUN-08: fills the live run-parameter fields from the case's controlDict.
+    pub fn load_live_values(&mut self) {
+        for (slot, parameter) in self.live_values.iter_mut().zip(LiveParameter::ALL) {
+            *slot = live_parameters::current_value(&self.case_dir, parameter).unwrap_or_default();
+        }
+        self.live_error = None;
+    }
+
+    /// RUN-08: writes the live fields into the running case's controlDict (the solver re-reads
+    /// it at its next step) and queues each changed value for the change history. On an
+    /// invalid value nothing is written and the error names the field and the fix.
+    pub fn apply_live_parameters(&mut self) {
+        let values: Vec<_> = LiveParameter::ALL
+            .into_iter()
+            .zip(self.live_values.iter().cloned())
+            .collect();
+        match live_parameters::apply(&self.case_dir, &values) {
+            Ok(changes) => {
+                self.live_error = None;
+                for (parameter, old, new) in changes {
+                    tracing::info!(
+                        "run parameter {} changed during the run",
+                        parameter.keyword()
+                    );
+                    self.pending_history
+                        .push(change_history::ChangeEntry::field_edit(
+                            parameter.label(),
+                            old,
+                            new,
+                        ));
+                }
+            }
+            Err(problem) => self.live_error = Some(problem),
+        }
+    }
+
+    /// RUN-08: the applied run-parameter changes not yet in the change history.
+    pub fn take_pending_history(&mut self) -> Vec<change_history::ChangeEntry> {
+        std::mem::take(&mut self.pending_history)
+    }
+
+    /// RUN-08: the end time, write interval and time step of the running case, editable, with
+    /// Apply; shown only while the solver runs.
+    fn render_live_parameters(&mut self, ui: &mut egui::Ui) {
+        if !self.is_running() || self.is_stopping() {
+            return;
+        }
+        ui.collapsing("Change run parameters", |ui| {
+            egui::Grid::new("live_run_parameters").show(ui, |ui| {
+                for (index, parameter) in LiveParameter::ALL.into_iter().enumerate() {
+                    let label = ui.label(parameter.label());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.live_values[index])
+                            .id(live_field_id(parameter))
+                            .desired_width(100.0),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+                }
+            });
+            if let Some(error) = &self.live_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if ui.button("Apply to running solver").clicked() {
+                self.apply_live_parameters();
+            }
+            ui.weak("The solver reads the new values at its next time step.");
+        });
     }
 
     /// REL-09: checks the free space on `case_dir`'s drive. Under 1 GB returns the banner that
@@ -787,6 +874,7 @@ impl RunMonitoring {
     pub fn render_populated_state(&mut self, ui: &mut egui::Ui) -> PopulatedAction {
         let mut action = PopulatedAction::default();
 
+        self.render_live_parameters(ui);
         if let Some(warning) = &self.disk_warning {
             ui.colored_label(ui.visuals().warn_fg_color, warning);
         }
@@ -1685,6 +1773,58 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(dir.join("500/U").exists());
         assert_eq!(screen.status_text(), "Status: Stopped (resumable)");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- RUN-08 ---------------------------------------------------------------------------
+
+    /// RUN-08: while a run runs, its end time is prefilled from controlDict; a new value is
+    /// written to controlDict (for the solver's re-read) and queued for the change history with
+    /// its old and new values; an invalid one writes nothing and says why.
+    #[test]
+    fn test_run_08_end_time_changed_mid_run_is_written_and_recorded() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("run08");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(
+            dir.join("system/controlDict"),
+            "startFrom startTime;\nendTime         1000;\ndeltaT          1;\nwriteControl    timeStep;\nwriteInterval   100;\n",
+        )
+        .unwrap();
+        let backend = StubBackend::new().with_delay_polls(1_000_000);
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T10:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        assert!(screen.is_running());
+        assert_eq!(screen.live_values, ["1000", "100", "1"].map(String::from));
+
+        screen.live_values[0] = "-1".into();
+        screen.apply_live_parameters();
+        assert!(screen
+            .live_error
+            .as_deref()
+            .unwrap()
+            .contains("greater than 0"));
+        assert!(screen.take_pending_history().is_empty());
+
+        screen.live_values[0] = "2500".into();
+        screen.apply_live_parameters();
+        assert_eq!(screen.live_error, None);
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(control.contains("endTime         2500;"), "{control}");
+        let history = screen.take_pending_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].field.as_deref(), Some("Run end time"));
+        assert_eq!(history[0].old_value.as_deref(), Some("1000"));
+        assert_eq!(history[0].new_value.as_deref(), Some("2500"));
+        screen.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
