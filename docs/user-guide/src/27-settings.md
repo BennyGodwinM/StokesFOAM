@@ -4,7 +4,7 @@ title: "Settings"
 
 # Settings {#sec:settings}
 
-Settings are two modal pages, **Settings > OpenFOAM** and **Settings > General**. Open them with **File > Settings…**, or with the **Open Settings** action on a banner. Each page links to the other with the buttons **General settings…** and **OpenFOAM settings…**. Escape closes the page, Tab stays inside it, and focus returns to the control that opened it. Settings are stored in `%APPDATA%\StokesFOAM\app-state.json`, together with a backup copy `app-state.json.bak` (Chapter 53).
+Settings are two modal pages, **Settings > OpenFOAM** and **Settings > General**. A third page, **Settings > ParaView**, is opened with **File > ParaView Settings…** and is described in Chapter 29 (@sec:paraview-settings). Open them with **File > Settings…**, or with the **Open Settings** action on a banner. Each page links to the other with the buttons **General settings…** and **OpenFOAM settings…**. Escape closes the page, Tab stays inside it, and focus returns to the control that opened it. Settings are stored in `%APPDATA%\StokesFOAM\app-state.json`, together with a backup copy `app-state.json.bak` (Chapter 53).
 
 The application also provides **Help > About StokesFOAM**, described at the end of this chapter.
 
@@ -74,6 +74,7 @@ This page holds three application-wide settings. Changes take effect when you cl
 |---|---|---|---|
 | **Theme** | Dark, Light, Follow system | Follow system | Colour theme of the window. |
 | **Default unit for new projects** | mm, m, in | mm | Length unit offered when you create a project. Existing projects keep their unit. |
+| **Reduce motion** | On, off | Off | Makes every animation instant (@sec:keys-motion). Reduced motion is also on when Windows animations are off. |
 | **Autosave interval (seconds)** | Whole number from 1 to 60 | 30 | How often the project is autosaved. |
 
 : General settings. {#tbl:general-settings}
@@ -108,7 +109,7 @@ The interval bounds the work a crash can lose. A crash costs at most that many s
 
 ## About
 
-**Help > About StokesFOAM** opens a small dialog. It shows `StokesFOAM v0.1.0`, the current theme, and the OpenFOAM notice. The notice states that OpenFOAM is licensed under GPL-3.0-or-later, that it runs as a separate program and is not linked into StokesFOAM, that StokesFOAM is not approved or endorsed by OpenCFD Ltd or the OpenFOAM Foundation, and that OpenFOAM is a registered trademark of OpenCFD Ltd. Click **Close** or press Escape.
+**Help > About StokesFOAM** opens a small dialog. It shows `StokesFOAM v0.1.0`, the current theme, the OpenFOAM notice and the ParaView notice. The notice states that OpenFOAM is licensed under GPL-3.0-or-later, that it runs as a separate program and is not linked into StokesFOAM, that StokesFOAM is not approved or endorsed by OpenCFD Ltd or the OpenFOAM Foundation, and that OpenFOAM is a registered trademark of OpenCFD Ltd. The ParaView notice reads: `Open in ParaView starts your own ParaView installation as a separate program; ParaView is licensed under the BSD 3-Clause License and is not part of StokesFOAM.` and `StokesFOAM is not approved or endorsed by Kitware, Inc. ParaView is a trademark of Kitware, Inc.` Click **Close** or press Escape.
 
 ![The About dialog.](img/screens/about-dark.png){#fig:about width=60%}
 
@@ -116,12 +117,20 @@ The interval bounds the work a crash can lose. A crash costs at most that many s
 
 ## What is stored where
 
+All files are in `%APPDATA%\StokesFOAM\`.
+
 | Item | Stored in |
 |---|---|
-| Theme, default unit, autosave interval | `app-state.json`, key `general` |
+| Theme, default unit, reduce motion, autosave interval | `app-state.json`, key `general` |
 | OpenFOAM choice and added installations | `app-state.json`, key `openfoam` |
 | Window position, size, maximised state | `app-state.json`, key `window` |
-| Dock layout | `app-state.json`, key `layout` |
+| Dock layout of the Geometry stage | `app-state.json`, key `layout` |
+| Dock layouts of the other stages, detached windows, hidden panels, UI zoom, full screen, saved layouts | `app-state.json`, key `workspace` |
+| Last tab shown | `app-state.json`, key `active_tab` |
+| Edits that could not be written to a project's history | `app-state.json`, key `unrecorded_history` |
+| ParaView choice and added installations | `paraview-settings.json` (and `.bak`), Chapter 29 |
+| Expert mode on or off | `help-prefs.json` |
+| Your own presets | the folder `presets\` (Chapter 4, @sec:tour-presets-values) |
 | Last project | `app-state.json`, keys `last_project_dir` and `last_project_name` |
 
 : Application state. {#tbl:app-state}
