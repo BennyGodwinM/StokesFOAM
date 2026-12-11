@@ -24,6 +24,9 @@ run-control = { path = "../run-control" }
 change-history = { path = "../change-history" }
 post-processing = { path = "../post-processing" }
 numerical-trust = { path = "../numerical-trust" }
+# ParaView (BSD-3-Clause) is the user's own install, started as a separate program; this crate
+# only writes its files and argument lists.
+paraview-bridge = { path = "../paraview-bridge" }
 clap = { version = "4", features = ["derive"] }
 # Issue #92: Ctrl+C stops a headless sweep cleanly (its running OpenFOAM processes too).
 ctrlc = "3"

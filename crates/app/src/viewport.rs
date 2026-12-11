@@ -297,6 +297,11 @@ impl MeshViewport {
         }
     }
 
+    /// The orbit camera as the user left it (Open in ParaView reproduces it).
+    pub fn camera(&self) -> &OrbitCamera {
+        &self.camera
+    }
+
     /// Points the orbit camera at the centre of `mesh` from a distance that frames it.
     fn fit_camera(&mut self, mesh: &TriangleMesh) {
         let bbox = mesh.bounding_box();

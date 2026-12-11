@@ -242,6 +242,7 @@ dependencies = [
  "meshing",
  "muda",
  "numerical-trust",
+ "paraview-bridge",
  "post-processing",
  "predicates",
  "project-store",
