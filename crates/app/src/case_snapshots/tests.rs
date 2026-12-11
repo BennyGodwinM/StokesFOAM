@@ -13,6 +13,10 @@ fn dir(label: &str) -> std::path::PathBuf {
     d
 }
 
+fn case_snapshots_number(log: &ChangeLog, id: u64) -> u64 {
+    snapshot_number(log.entry(id).unwrap().snapshot.as_deref().unwrap()).unwrap()
+}
+
 fn mesh(n: usize) -> Arc<TriangleMesh> {
     Arc::new(TriangleMesh {
         vertices: (0..n * 3).map(|i| [i as f32, 0.5, 0.25]).collect(),
@@ -33,7 +37,8 @@ fn record(
     edit(state);
     let mut entries = crate::state_history::changes(&before, state, "2026-01-01T00:00:00Z");
     assert_eq!(entries.len(), 1, "{entries:?}");
-    snap.assign_project_edits(&before, state, &mut entries)
+    let first = log.len() as u64 + 1;
+    snap.assign_project_edits(first, &before, state, &mut entries)
         .unwrap();
     log.record(entries.remove(0))
 }
@@ -70,7 +75,7 @@ fn test_diff_ops_name_parts_and_replace_lists_of_another_length_whole() {
 #[test]
 fn test_tor_06_xnpqnir_every_change_has_a_plain_text_snapshot_with_no_absolute_path() {
     let project = dir("plain");
-    let mut snap = Snapshotter::new(&project, "wing");
+    let mut snap = Snapshotter::open(&project, "wing").unwrap();
     let mut log = ChangeLog::new();
     let mut state = ProjectState::default();
     for n in 1..=10 {
@@ -78,10 +83,14 @@ fn test_tor_06_xnpqnir_every_change_has_a_plain_text_snapshot_with_no_absolute_p
             s.geometry.domain.upstream_chords = 5.0 + f64::from(n)
         });
     }
-    let ids = snap.store().snapshot_ids().unwrap();
-    assert_eq!(ids.len(), 10);
-    for id in ids {
-        let text = snap.store().get_snapshot(&id).unwrap().unwrap();
+    assert_eq!(snap.store().entry_count().unwrap(), 10);
+    for n in 1..=10u64 {
+        let path = snap
+            .store()
+            .root()
+            .join("entries")
+            .join(format!("{n}.json"));
+        let text = std::fs::read_to_string(path).unwrap();
         assert!(
             serde_json::from_str::<Value>(&text).is_ok(),
             "plain JSON text"
@@ -98,7 +107,7 @@ fn test_tor_06_xnpqnir_every_change_has_a_plain_text_snapshot_with_no_absolute_p
 #[test]
 fn test_tor_06_rqstdkm_the_surface_is_stored_once_for_ten_snapshots() {
     let project = dir("once");
-    let mut snap = Snapshotter::new(&project, "wing");
+    let mut snap = Snapshotter::open(&project, "wing").unwrap();
     let mut log = ChangeLog::new();
     let mut state = ProjectState::default();
     state.geometry.imported_mesh = Some(mesh(20_000));
@@ -108,11 +117,13 @@ fn test_tor_06_rqstdkm_the_surface_is_stored_once_for_ten_snapshots() {
         record(&mut snap, &mut log, &mut state, |s| {
             s.geometry.domain.upstream_chords = 5.0 + f64::from(n)
         });
-        sizes.push(snap.store().stats().unwrap().total_bytes);
+        sizes.push(snap.store().size_bytes().unwrap());
     }
-    let stats = snap.store().stats().unwrap();
-    assert_eq!(stats.blob_count, 1);
-    assert_eq!(stats.snapshot_count, 10);
+    let objects = std::fs::read_dir(snap.store().root().join("objects"))
+        .unwrap()
+        .count();
+    assert_eq!(objects, 1, "one copy of the surface, named by its hash");
+    assert_eq!(snap.store().entry_count().unwrap(), 10);
     assert!(sizes[0] > 600_000, "the surface itself is stored");
     for pair in sizes.windows(2) {
         assert!(pair[1] - pair[0] < 1_000_000);
@@ -122,7 +133,7 @@ fn test_tor_06_rqstdkm_the_surface_is_stored_once_for_ten_snapshots() {
 #[test]
 fn test_tor_06_emazp5m_a_snapshot_applies_and_the_comparison_finds_no_difference() {
     let project = dir("apply");
-    let mut snap = Snapshotter::new(&project, "wing");
+    let mut snap = Snapshotter::open(&project, "wing").unwrap();
     let mut log = ChangeLog::new();
     let mut state = ProjectState::default();
     state.geometry.imported_mesh = Some(mesh(30));
@@ -134,17 +145,17 @@ fn test_tor_06_emazp5m_a_snapshot_applies_and_the_comparison_finds_no_difference
         });
         after.push(state.clone());
     }
-    let sid = log.entry(4).unwrap().snapshot.clone().unwrap();
+    let sid = case_snapshots_number(&log, 4);
     // A fresh process reads the store from disk.
-    let mut reopened = Snapshotter::new(&project, "wing");
-    let inputs = reopened.load(&sid).unwrap().state;
+    let mut reopened = Snapshotter::open(&project, "wing").unwrap();
+    let inputs = reopened.load(sid).unwrap().state;
     let rolled = reopened.apply_inputs(&inputs, &state).unwrap();
     assert!(reopened.differences(&rolled, &after[3]).unwrap().is_empty());
     assert_eq!(rolled.geometry.domain.upstream_chords, 9.0);
     assert_eq!(rolled.geometry.imported_mesh, state.geometry.imported_mesh);
     assert!(!reopened.differences(&rolled, &after[9]).unwrap().is_empty());
     assert!(reopened
-        .differences_from_snapshot(&rolled, &sid)
+        .differences_from_snapshot(&rolled, sid)
         .unwrap()
         .is_empty());
 }
@@ -155,7 +166,7 @@ fn suppress_equals_hand_built(
     third: impl Fn(&mut ProjectState),
 ) {
     let project = dir("suppress");
-    let mut snap = Snapshotter::new(&project, "wing");
+    let mut snap = Snapshotter::open(&project, "wing").unwrap();
     let mut log = ChangeLog::new();
     let mut state = ProjectState::default();
     state.geometry.imported_mesh = Some(mesh(30));
@@ -224,7 +235,7 @@ fn test_tor_06_tmerj3f_suppressing_a_patch_creation_equals_the_case_built_withou
 #[test]
 fn test_a_later_write_of_the_same_part_stands_when_an_earlier_change_is_suppressed() {
     let project = dir("override");
-    let mut snap = Snapshotter::new(&project, "wing");
+    let mut snap = Snapshotter::open(&project, "wing").unwrap();
     let mut log = ChangeLog::new();
     let mut state = ProjectState::default();
     record(&mut snap, &mut log, &mut state, |s| {
@@ -240,7 +251,7 @@ fn test_a_later_write_of_the_same_part_stands_when_an_earlier_change_is_suppress
 #[test]
 fn test_the_entries_name_the_parts_they_wrote_and_the_patch_they_made() {
     let project = dir("touches");
-    let mut snap = Snapshotter::new(&project, "wing");
+    let mut snap = Snapshotter::open(&project, "wing").unwrap();
     let mut log = ChangeLog::new();
     let mut state = ProjectState::default();
     state.geometry.imported_mesh = Some(mesh(30));
@@ -262,11 +273,15 @@ fn test_the_entries_name_the_parts_they_wrote_and_the_patch_they_made() {
 #[test]
 fn test_a_damaged_snapshot_is_refused_not_applied() {
     let project = dir("damaged");
-    let mut snap = Snapshotter::new(&project, "wing");
+    let mut snap = Snapshotter::open(&project, "wing").unwrap();
     let state = ProjectState::default();
-    let id = snap.snapshot_of(&state).unwrap();
-    snap.store().put_snapshot(&id, "{ not json").unwrap();
-    assert!(snap.load(&id).is_err());
+    snap.snapshot_of(1, &state).unwrap();
+    std::fs::write(
+        snap.store().root().join("entries").join("1.json"),
+        "{ not json",
+    )
+    .unwrap();
+    assert!(snap.load(1).is_err());
     let mut inputs = snap.inputs(&state).unwrap();
     inputs["geometry"]["domain"] = json!("garbage");
     assert!(snap.apply_inputs(&inputs, &state).is_err());
