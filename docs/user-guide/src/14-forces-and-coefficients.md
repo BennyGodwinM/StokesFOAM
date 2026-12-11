@@ -168,11 +168,11 @@ Both OpenFOAM versions the application supports write the results to different f
 | OpenFOAM v2406 | `coefficient.dat`, with columns read by header name (`Cd`, `Cl`, `CmPitch`) | `force.dat` and `moment.dat`, flat columns |
 | OpenFOAM 11 | `forceCoeffs.dat`, with columns `Cm`, `Cd`, `Cl` | `forces.dat`, with the vectors in nested parentheses |
 
-: Result files by version. {#tbl:files}
+: Result files by version. {#tbl:force-result-files}
 
 ## Reading the results
 
-The Post-Processing workspace shows a force breakdown, and the case writes the coefficient history to the files in Table @tbl:files.
+The Post-Processing workspace shows a force breakdown, and the case writes the coefficient history to the files in Table @tbl:force-result-files.
 
 **Final value.** The mesh study of Chapter 15 takes each coefficient from the last row of the coefficient file. For a steady case it is the converged value. For an oscillating case the last row is a sample from the oscillation and not its mean. If the plot shows a regular wiggle, take the mean over a whole number of cycles from the file.
 
