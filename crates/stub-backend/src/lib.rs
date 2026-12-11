@@ -360,11 +360,45 @@ impl StubBackend {
         };
         for root in roots {
             let dir = root.join(time);
+            // Like a real solver's writeNow, every field of the latest written time is written
+            // again at the final time (PHY-23 checks them all on Resume); with none, just `U`.
+            let fields = latest_time_dir(&root, time)
+                .and_then(|latest| std::fs::read_dir(latest).ok())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| e.path().is_file())
+                        .map(|e| e.path())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("U"), "// final write\n");
+            if fields.is_empty() {
+                let _ = std::fs::write(dir.join("U"), "// final write\n");
+            }
+            for field in fields {
+                if let Some(name) = field.file_name() {
+                    let _ = std::fs::copy(&field, dir.join(name));
+                }
+            }
         }
         true
     }
+}
+
+/// The case root's numerically latest time folder other than `except` (`0`, `100`, ...).
+fn latest_time_dir(root: &std::path::Path, except: &str) -> Option<PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let t: f64 = name.parse().ok()?;
+            (name != except && t.is_finite()).then_some((t, e.path()))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, path)| path)
 }
 
 /// Whether `program` is a solver that iterates until its controlDict says stop: a classic

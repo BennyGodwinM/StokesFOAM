@@ -15,7 +15,7 @@
 use crate::refinement_zone::{RefinementZone, ZoneShape, DEFAULT_BOX_ZONE_LEVEL};
 use geometry::domain::{DomainBox, RefinementBox};
 use geometry::mesh::TriangleMesh;
-use geometry::patch::PatchSet;
+use geometry::patch::{PatchKind, PatchSet};
 use std::path::Path;
 
 /// `nCellsBetweenLevels` in `snappyHexMeshDict` — the transition buffer (in cells of each
@@ -23,11 +23,69 @@ use std::path::Path;
 /// (`docs/requirements/fixtures/wing-box.md`, TOR-02-MJCfHfs).
 pub const N_CELLS_BETWEEN_LEVELS: u32 = 3;
 
-/// The single outer patch `blockMeshDict` writes for all six faces of the background domain box
-/// (`type patch`). Every boundary-condition field file needs an entry for it (Case Setup Wizard,
-/// TOR-03-2PuprqL), so the wizard seeds it as a role row whenever no
-/// `constant/polyMesh/boundary` exists yet to read the real patch list from.
-pub const DOMAIN_PATCH_NAME: &str = "domain";
+/// PRJ/GEO-08, MSH-06: the six faces of the background domain box, each written by
+/// `blockMeshDict` as its own patch, so each can get its own boundary condition (an inlet
+/// upstream, an outlet downstream, freestream or symmetry on the sides, `empty` front and back
+/// for a 2D case). The flow runs along +X (the wake side, `DomainBox`), so the −X face is the
+/// inlet and the +X face the outlet. Names carry a `domain` prefix so they never clash with a
+/// patch named on the geometry. Each entry: name, the vertex quad (outward), and the role the
+/// Case Setup Wizard pre-selects for it (`DomainFace::default_role`).
+pub const DOMAIN_FACES: [DomainFace; 6] = [
+    DomainFace {
+        name: "domainInlet",
+        quad: [3, 0, 4, 7],
+        kind: DomainFaceKind::Inlet,
+    },
+    DomainFace {
+        name: "domainOutlet",
+        quad: [1, 2, 6, 5],
+        kind: DomainFaceKind::Outlet,
+    },
+    DomainFace {
+        name: "domainYMin",
+        quad: [0, 1, 5, 4],
+        kind: DomainFaceKind::Side,
+    },
+    DomainFace {
+        name: "domainYMax",
+        quad: [2, 3, 7, 6],
+        kind: DomainFaceKind::Side,
+    },
+    DomainFace {
+        name: "domainZMin",
+        quad: [0, 3, 2, 1],
+        kind: DomainFaceKind::Side,
+    },
+    DomainFace {
+        name: "domainZMax",
+        quad: [4, 5, 6, 7],
+        kind: DomainFaceKind::Side,
+    },
+];
+
+/// One face of the background domain box (`DOMAIN_FACES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainFace {
+    pub name: &'static str,
+    pub quad: [u8; 4],
+    pub kind: DomainFaceKind,
+}
+
+/// Where a domain face sits relative to the flow, which decides the role pre-selected for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainFaceKind {
+    /// Upstream (−X).
+    Inlet,
+    /// Downstream (+X).
+    Outlet,
+    /// Parallel to the flow (±Y, ±Z).
+    Side,
+}
+
+/// Whether `name` is one of the domain box's own patches.
+pub fn is_domain_patch(name: &str) -> bool {
+    DOMAIN_FACES.iter().any(|f| f.name == name)
+}
 
 /// Issue #38: the project's length unit; every length this writer emits is converted to metres
 /// with it. Defined in `case_writer::units` (Epic KkBQccl: the Case Setup Wizard needs the same
@@ -718,15 +776,16 @@ pub fn write_case(
             format!("patch name '{UNNAMED_REGION}' is reserved for faces no patch names"),
         ));
     }
-    // The blockMesh background's outer patch is called `domain`; a surface patch with the same
-    // name would make snappyHexMesh merge the body's faces into the far-field patch (and grow
-    // layers on the outer boundary).
-    if patches.patches.iter().any(|p| p.name == DOMAIN_PATCH_NAME) {
+    // The blockMesh background's six outer patches are `DOMAIN_FACES`; a surface patch with one
+    // of those names would make snappyHexMesh merge the body's faces into a far-field patch (and
+    // grow layers on the outer boundary).
+    if let Some(p) = patches.patches.iter().find(|p| is_domain_patch(&p.name)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "patch name '{DOMAIN_PATCH_NAME}' is reserved for the outer boundary of the \
-                 meshing domain. Rename the patch on the Geometry Workspace."
+                "patch name '{}' is reserved for the outer boundary of the meshing domain. \
+                 Rename the patch on the Geometry Workspace.",
+                p.name
             ),
         ));
     }
@@ -765,6 +824,17 @@ pub fn write_case(
         })?;
         region_levels.push(levels.clone());
     }
+    // GEO-08: each region's patch type, as the user set it (faces no patch names are a wall).
+    let region_kinds: Vec<PatchKind> = regions
+        .iter()
+        .map(|region| {
+            patches
+                .patches
+                .iter()
+                .find(|p| p.name.trim() == region.as_str())
+                .map_or(PatchKind::Wall, |p| p.kind)
+        })
+        .collect();
 
     let (dmin, dmax) = domain_bounds(mesh, domain);
     let base = settings
@@ -803,6 +873,7 @@ pub fn write_case(
             &box_levels,
             &settings.zones,
             &region_levels,
+            &region_kinds,
             material_point,
             settings,
             unit,
@@ -929,11 +1000,27 @@ fn block_mesh_dict_text(
          vertices\n(\n    ({x_min} {y_min} {z_min})\n    ({x_max} {y_min} {z_min})\n    ({x_max} {y_max} {z_min})\n    ({x_min} {y_max} {z_min})\n    ({x_min} {y_min} {z_max})\n    ({x_max} {y_min} {z_max})\n    ({x_max} {y_max} {z_max})\n    ({x_min} {y_max} {z_max})\n);\n\n\
          blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({nx} {ny} {nz}) simpleGrading (1 1 1)\n);\n\n\
          edges\n(\n);\n\n\
-         boundary\n(\n    {domain}\n    {{\n        type patch;\n        faces\n        (\n            (0 1 2 3)\n            (4 5 6 7)\n            (0 1 5 4)\n            (1 2 6 5)\n            (2 3 7 6)\n            (3 0 4 7)\n        );\n    }}\n);\n",
+         boundary\n(\n{boundary});\n",
         header = foam_file_header("blockMeshDict"),
         marker = SI_LENGTHS_MARKER,
-        domain = DOMAIN_PATCH_NAME,
+        boundary = domain_boundary_text(),
     )
+}
+
+/// The `boundary` entries of `blockMeshDict`: one `type patch` per domain face
+/// (`DOMAIN_FACES`). The Case Setup Wizard sets each one's boundary condition.
+fn domain_boundary_text() -> String {
+    DOMAIN_FACES
+        .iter()
+        .map(|f| {
+            let [a, b, c, d] = f.quad;
+            format!(
+                "    {}\n    {{\n        type patch;\n        faces\n        (\n            \
+                 ({a} {b} {c} {d})\n        );\n    }}\n",
+                f.name
+            )
+        })
+        .collect()
 }
 
 /// The `snappyHexMeshDict` text. `wall_patches` are the named patches that own faces (each a
@@ -948,6 +1035,7 @@ fn snappy_hex_mesh_dict_text(
     box_levels: &[u32],
     zones: &[RefinementZone],
     region_levels: &[PatchLevels],
+    region_kinds: &[PatchKind],
     material_point: [f32; 3],
     settings: &MeshSettings,
     unit: LengthUnit,
@@ -1028,17 +1116,23 @@ fn snappy_hex_mesh_dict_text(
     let mut region_names = String::new();
     let mut region_level_text = String::new();
     let mut layer_entries = String::new();
-    for levels in region_levels {
+    for (i, levels) in region_levels.iter().enumerate() {
         let wall = &levels.patch;
+        // GEO-08: the patch type the user gave it; only walls get boundary layers.
+        let kind = region_kinds.get(i).copied().unwrap_or_default();
         region_names.push_str(&format!("            {wall} {{ name {wall}; }}\n"));
         region_level_text.push_str(&format!(
-            "                {wall}\n                {{\n                    level ({} {});\n                    patchInfo {{ type wall; }}\n                }}\n",
-            levels.min, levels.max
+            "                {wall}\n                {{\n                    level ({} {});\n                    patchInfo {{ type {}; }}\n                }}\n",
+            levels.min,
+            levels.max,
+            kind.openfoam_type()
         ));
-        layer_entries.push_str(&format!(
-            "        {wall}\n        {{\n            nSurfaceLayers {};\n        }}\n",
-            settings.layers.n_surface_layers
-        ));
+        if kind.has_layers() {
+            layer_entries.push_str(&format!(
+                "        {wall}\n        {{\n            nSurfaceLayers {};\n        }}\n",
+                settings.layers.n_surface_layers
+            ));
+        }
     }
     let layers = settings.layers;
     let [px, py, pz] = material_point.map(|p| m(p as f64));
@@ -1589,7 +1683,7 @@ mod tests {
             downstream_chords: 1.0,
         };
         let mut patches = PatchSet::default();
-        patches.name_patch(&[0], DOMAIN_PATCH_NAME);
+        patches.name_patch(&[0], DOMAIN_FACES[0].name);
         let err = write_case(
             &dir,
             &mesh,
@@ -1653,6 +1747,7 @@ mod tests {
             &[],
             &[],
             &levels,
+            &[],
             [0.0, 0.0, 0.0],
             &MeshSettings::default(),
             LengthUnit::Metre,
@@ -1661,6 +1756,50 @@ mod tests {
         assert!(text.contains("                    level (0 1);\n"));
         assert!(text.contains("    nCellsBetweenLevels 3;\n"));
         assert!(text.contains("    resolveFeatureAngle 30;\n"));
+    }
+
+    /// TOR-01-g7DEJr1 (GEO-08): each region's `patchInfo` type is the type the user gave its
+    /// patch, and only walls get boundary layers.
+    #[test]
+    fn test_tor_01_g7dejr1_region_patch_types_follow_the_users_types() {
+        let levels: Vec<PatchLevels> = ["wing", "inflow", "outflow", "mirror"]
+            .iter()
+            .map(|p| PatchLevels {
+                patch: p.to_string(),
+                min: 1,
+                max: 2,
+                derived: false,
+            })
+            .collect();
+        let text = snappy_hex_mesh_dict_text(
+            &[],
+            &[],
+            &[],
+            &levels,
+            &PatchKind::ALL,
+            [0.0, 0.0, 0.0],
+            &MeshSettings::default(),
+            LengthUnit::Metre,
+        );
+        for (name, kind) in [
+            ("wing", "wall"),
+            ("inflow", "patch"),
+            ("outflow", "patch"),
+            ("mirror", "symmetry"),
+        ] {
+            let block = format!(
+                "                {name}\n                {{\n                    level (1 2);\n                    patchInfo {{ type {kind}; }}"
+            );
+            assert!(text.contains(&block), "{name}: {text}");
+        }
+        let layers = &text[text.find("addLayersControls").unwrap()..];
+        assert!(layers.contains("        wing\n"), "the wall gets layers");
+        for name in ["inflow", "outflow", "mirror"] {
+            assert!(
+                !layers.contains(&format!("        {name}\n")),
+                "{name}: no layers"
+            );
+        }
     }
 
     /// The value of the top-level-or-nested `key value;` line inside `block` of a dict text.
@@ -2063,6 +2202,46 @@ mod tests {
         assert!(!is_valid_openfoam_word("inlet;patch"));
         assert!(!is_valid_openfoam_word("inlet}"));
         assert!(!is_valid_openfoam_word(""));
+    }
+
+    /// GEO-08 / MSH-06: the domain box's six faces are six patches, one face each, every one
+    /// a distinct, valid name that is not a geometry patch name, with faces pointing outward.
+    #[test]
+    fn test_domain_box_faces_are_six_separate_patches() {
+        let text = block_mesh_dict_text([0.0; 3], [1.0, 2.0, 3.0], [1, 1, 1], LengthUnit::Metre);
+        for face in DOMAIN_FACES {
+            let [a, b, c, d] = face.quad;
+            let entry = format!(
+                "    {}\n    {{\n        type patch;\n        faces\n        (\n            ({a} {b} {c} {d})\n        );",
+                face.name
+            );
+            assert!(text.contains(&entry), "{}: {text}", face.name);
+            assert!(is_domain_patch(face.name));
+        }
+        assert_eq!(text.matches("type patch;").count(), 6);
+        assert!(!is_domain_patch("domain"));
+        // Outward normals: (b - a) x (c - b) points away from the box centre.
+        let v = |i: u8| -> [f64; 3] {
+            let i = i as usize;
+            [
+                [0, 1, 1, 0, 0, 1, 1, 0][i] as f64,
+                [0, 0, 1, 1, 0, 0, 1, 1][i] as f64,
+                [0, 0, 0, 0, 1, 1, 1, 1][i] as f64,
+            ]
+        };
+        for face in DOMAIN_FACES {
+            let [a, b, c, _] = face.quad.map(v);
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let out = [a[0] - 0.5, a[1] - 0.5, a[2] - 0.5];
+            let dot: f64 = (0..3).map(|k| n[k] * out[k]).sum();
+            assert!(dot > 0.0, "{} points inward", face.name);
+        }
     }
 
     /// TOR-07-NFsnsuB: a √2 refinement of the fixed 20³ background block gives 28³ (20·√2 =

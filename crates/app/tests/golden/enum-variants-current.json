@@ -24,6 +24,12 @@
     "11",
     "v2406"
   ],
+  "PatchKind": [
+    "Inlet",
+    "Outlet",
+    "Symmetry",
+    "Wall"
+  ],
   "ThemeChoice": [
     "Dark",
     "FollowSystem",

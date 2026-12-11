@@ -69,6 +69,7 @@ geometry.patches.patches: array
 geometry.patches.patches[]: object
 geometry.patches.patches[].face_indices: array
 geometry.patches.patches[].face_indices[]: integer
+geometry.patches.patches[].kind: string
 geometry.patches.patches[].name: string
 geometry.refinement_boxes: array
 geometry.refinement_boxes[]: object

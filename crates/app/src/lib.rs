@@ -7,6 +7,7 @@ pub mod project;
 pub mod project_state;
 pub mod recent_projects;
 pub mod recover_compare;
+pub mod save_as;
 pub mod screens;
 pub mod single_instance;
 pub mod state_file;

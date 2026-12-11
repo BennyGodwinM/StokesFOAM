@@ -1160,9 +1160,10 @@ impl GeometryWorkspace {
         ];
         for patch in &self.patches.patches {
             lines.push(format!(
-                "Patch {} — {} faces",
+                "Patch {} — {} faces · {}",
                 patch.name,
-                format_count(patch.face_indices.len())
+                format_count(patch.face_indices.len()),
+                patch.kind.label()
             ));
         }
         lines.extend(self.refinement_box_labels());
@@ -1931,12 +1932,31 @@ impl GeometryWorkspace {
                 });
         }
 
-        for patch in &self.patches.patches {
-            ui.label(format!(
-                "{} — {} face(s)",
-                patch.name,
-                patch.face_indices.len()
-            ));
+        // GEO-08: each named patch has a type (wall, inlet, outlet or symmetry), written into
+        // snappyHexMeshDict and used as its starting role in Case Setup.
+        for (index, patch) in self.patches.patches.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let label = ui.label(format!(
+                    "{} — {} face(s)",
+                    patch.name,
+                    patch.face_indices.len()
+                ));
+                egui::ComboBox::from_id_source(("geometry_patch_kind", index))
+                    .selected_text(patch.kind.label())
+                    .show_ui(ui, |ui| {
+                        for kind in geometry::patch::PatchKind::ALL {
+                            crate::widgets::selectable::selectable_value(
+                                ui,
+                                &mut patch.kind,
+                                kind,
+                                kind.label(),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text("Patch type")
+                    .labelled_by(label.id);
+            });
         }
 
         ui.separator();

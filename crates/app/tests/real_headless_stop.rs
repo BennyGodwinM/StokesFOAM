@@ -305,6 +305,7 @@ fn wing_folder(installation: &OpenFoamInstallation) -> PathBuf {
         patches: vec![Patch {
             name: "wing".to_string(),
             face_indices: (0..12).collect(),
+            kind: Default::default(),
         }],
     };
     let domain = DomainBox {

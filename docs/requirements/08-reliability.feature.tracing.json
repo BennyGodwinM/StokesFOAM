@@ -23,6 +23,25 @@
       }
     },
     {
+      "id": "TOR-08-fGp7jsF",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Autosave protects unsaved setup work without ever replacing what the engineer chose to save (REL-01, REL-02)."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S2",
+            "step": 1,
+            "paraphrase": "While the engineer edits, background copies of the unsaved work are kept so a crash costs at most a minute."
+          }
+        ],
+        "claude_md": []
+      }
+    },
+    {
       "id": "TOR-08-9pSr1Ek",
       "traces_to": {
         "vision": [
@@ -96,6 +115,48 @@
           }
         ],
         "claude_md": []
+      }
+    },
+    {
+      "id": "TOR-08-gt80cPn",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Project management includes knowing when work is unsaved and never losing it by closing or switching (BAS-02)."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S2",
+            "step": 1,
+            "paraphrase": "Before leaving a project with unsaved edits the engineer is asked whether to save them."
+          }
+        ],
+        "claude_md": [
+          "UX Baseline — Destructive actions: Cancel is the default and Escape cancels"
+        ]
+      }
+    },
+    {
+      "id": "TOR-08-iKPL4lA",
+      "traces_to": {
+        "vision": [
+          {
+            "section": "§6 — MVP Scope Summary",
+            "paraphrase": "Project management includes New, Open, Save, Save As and Close (BAS-01)."
+          }
+        ],
+        "conops": [
+          {
+            "scenario": "S2",
+            "step": 1,
+            "paraphrase": "The engineer branches a study by saving the project under a new name and carries on in the copy."
+          }
+        ],
+        "claude_md": [
+          "UX Baseline — Progress feedback: over 1 s shows progress, over 10 s can be cancelled"
+        ]
       }
     },
     {

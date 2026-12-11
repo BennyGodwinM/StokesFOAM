@@ -193,13 +193,18 @@ pub fn mesh_patches(case_dir: &Path, geometry: &PatchSet) -> Result<Vec<MeshPatc
                 .iter()
                 .map(|p| MeshPatch {
                     name: p.name.clone(),
-                    patch_type: Some("wall".to_string()),
+                    // GEO-08: the type snappyHexMesh is told to give it.
+                    patch_type: Some(p.kind.openfoam_type().to_string()),
                 })
                 .collect();
-            patches.push(MeshPatch {
-                name: meshing::case_writer::DOMAIN_PATCH_NAME.to_string(),
-                patch_type: Some("patch".to_string()),
-            });
+            patches.extend(
+                meshing::case_writer::DOMAIN_FACES
+                    .iter()
+                    .map(|f| MeshPatch {
+                        name: f.name.to_string(),
+                        patch_type: Some("patch".to_string()),
+                    }),
+            );
             Ok(patches)
         }
         Err(e) => Err(format!(
@@ -279,7 +284,7 @@ impl CaseSetupWizard {
                     match mesh_patches(case_dir, geometry) {
                         Ok(patches) => {
                             self.chord_m = chord_m;
-                            self.start(family, &patches);
+                            self.start_with_geometry(family, &patches, geometry);
                         }
                         Err(message) => {
                             tracing::error!("case setup: {message}");
@@ -442,6 +447,20 @@ impl CaseSetupWizard {
     pub fn start(&mut self, family: SolverFamily, patches: &[MeshPatch]) {
         self.wizard.solver_family = Some(family);
         self.wizard.seed_patch_roles(patches);
+        // GEO-08: the domain box's own faces start with the role their position implies (inlet
+        // upstream, outlet downstream, freestream on the sides); the user can change each.
+        for row in &mut self.wizard.patch_roles {
+            if let Some(face) = meshing::case_writer::DOMAIN_FACES
+                .iter()
+                .find(|f| f.name == row.patch_name)
+            {
+                row.role = Some(match face.kind {
+                    meshing::case_writer::DomainFaceKind::Inlet => PatchRole::Inlet,
+                    meshing::case_writer::DomainFaceKind::Outlet => PatchRole::Outlet,
+                    meshing::case_writer::DomainFaceKind::Side => PatchRole::Freestream,
+                });
+            }
+        }
         // TOR-03-IKDRVS2: declared, visible defaults (never inlet velocity/intensity).
         self.wizard.prefill_declared_defaults(self.chord_m);
         self.step_index = 0;
@@ -450,6 +469,34 @@ impl CaseSetupWizard {
         self.solved = false;
         self.state = ScreenState::Populated;
         // The seeded roles and declared defaults are the starting point, not user edits.
+        self.rebaseline_history();
+    }
+
+    /// GEO-08: `start`, then each geometry patch begins with the role its type on the Geometry
+    /// Workspace implies (a symmetry patch is a constraint patch and takes no role). The user
+    /// can change each; the seeded roles are the starting point, not edits.
+    pub fn start_with_geometry(
+        &mut self,
+        family: SolverFamily,
+        patches: &[MeshPatch],
+        geometry: &PatchSet,
+    ) {
+        self.start(family, patches);
+        for row in &mut self.wizard.patch_roles {
+            let Some(patch) = geometry
+                .patches
+                .iter()
+                .find(|p| p.name.trim() == row.patch_name)
+            else {
+                continue;
+            };
+            row.role = match patch.kind {
+                geometry::patch::PatchKind::Wall => Some(PatchRole::Wall),
+                geometry::patch::PatchKind::Inlet => Some(PatchRole::Inlet),
+                geometry::patch::PatchKind::Outlet => Some(PatchRole::Outlet),
+                geometry::patch::PatchKind::Symmetry => row.role,
+            };
+        }
         self.rebaseline_history();
     }
 
@@ -1434,6 +1481,7 @@ mod tests {
                 .map(|n| Patch {
                     name: n.to_string(),
                     face_indices: vec![0],
+                    kind: Default::default(),
                 })
                 .collect(),
         }
@@ -1680,7 +1728,34 @@ mod tests {
             .iter()
             .map(|p| p.patch_name.as_str())
             .collect();
-        assert_eq!(rows, vec!["wing", "domain"]);
+        assert_eq!(
+            rows,
+            vec![
+                "wing",
+                "domainInlet",
+                "domainOutlet",
+                "domainYMin",
+                "domainYMax",
+                "domainZMin",
+                "domainZMax"
+            ]
+        );
+        // GEO-08: the domain faces start with the role their position implies; the geometry's
+        // own patch starts with the role of its type on the Geometry Workspace (a wall).
+        let roles: Vec<Option<PatchRole>> =
+            h.wizard.wizard.patch_roles.iter().map(|p| p.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Some(PatchRole::Wall),
+                Some(PatchRole::Inlet),
+                Some(PatchRole::Outlet),
+                Some(PatchRole::Freestream),
+                Some(PatchRole::Freestream),
+                Some(PatchRole::Freestream),
+                Some(PatchRole::Freestream)
+            ]
+        );
     }
 
     // ---- TOR-03-tJKl1WO -----------------------------------------------------------------
@@ -2738,5 +2813,51 @@ mod tests {
         ] {
             assert!(coeffs.contains(line), "{line}: {coeffs}");
         }
+    }
+
+    /// TOR-01-g7DEJr1 (GEO-08): Case Setup starts each geometry patch with the role its type
+    /// implies — wall, inlet, outlet — and leaves a symmetry patch to the mesh's constraint type;
+    /// the seeded roles are not recorded as edits.
+    #[test]
+    fn test_tor_01_g7dejr1_geometry_patch_types_seed_the_roles() {
+        use geometry::patch::PatchKind;
+        let mut geometry = PatchSet::default();
+        for (name, kind) in [
+            ("wing", PatchKind::Wall),
+            ("inflow", PatchKind::Inlet),
+            ("outflow", PatchKind::Outlet),
+            ("mirror", PatchKind::Symmetry),
+        ] {
+            geometry.name_patch(&[0], name);
+            geometry.patches.last_mut().unwrap().kind = kind;
+        }
+        let patches: Vec<MeshPatch> = geometry
+            .patches
+            .iter()
+            .map(|p| MeshPatch {
+                name: p.name.clone(),
+                patch_type: Some(p.kind.openfoam_type().to_string()),
+            })
+            .collect();
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start_with_geometry(SolverFamily::SteadyIncompressibleRans, &patches, &geometry);
+        let roles: Vec<_> = wizard.wizard.patch_roles.iter().map(|p| p.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Some(PatchRole::Wall),
+                Some(PatchRole::Inlet),
+                Some(PatchRole::Outlet),
+                None
+            ]
+        );
+        assert_eq!(
+            wizard.wizard.patch_roles[3].constraint_type(),
+            Some("symmetry")
+        );
+        assert!(
+            wizard.take_pending_history().is_empty(),
+            "seeded, not edited"
+        );
     }
 }

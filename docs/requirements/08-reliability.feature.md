@@ -8,11 +8,20 @@ Feature: 8.0 Reliability: Autosave, Crash Recovery, and Project Integrity
 # Autosave and Crash Recovery
 # --------------------------------------------------------------------------------------------------
 
-Scenario: [TOR-08-EV9wIAO] The application shall autosave the project silently roughly every 30 seconds with no interruption to the user
+Scenario: [TOR-08-EV9wIAO] The application shall autosave the project silently at the set interval (60 seconds by default, REL-01) with no interruption to the user
     Given the user is actively editing a case
-    When 30 seconds elapse
+    When 60 seconds elapse with the default interval
     Then an autosave should be written to disk
     And no modal, dialog, or UI freeze should occur as a result
+
+Scenario: [TOR-08-fGp7jsF] The application shall autosave only unsaved changes, and only to recovery copies, never over the saved project
+    Given an open project with no unsaved changes
+    When the autosave interval elapses
+    Then no recovery copy should be written
+    Given the user has made an edit and not saved it
+    When the autosave interval elapses
+    Then a recovery copy should hold the edit
+    And the project file should be unchanged
 
 Scenario: [TOR-08-9pSr1Ek] The application shall detect an unclean shutdown and show a Recover Project? prompt within 3 seconds of relaunch
     Given the application was force-stopped mid-edit
@@ -38,6 +47,26 @@ Scenario: [TOR-08-YN7t1Kz] The application shall save and reopen a project with 
     Given a project with a non-trivial case, change history, and run history
     When the user saves it, closes the application, and reopens the project
     Then a state comparison between before and after should find zero differences
+
+Scenario: [TOR-08-gt80cPn] The application shall show an unsaved-changes marker in the title bar and ask Save, Discard, or Cancel before closing or leaving a project with unsaved changes
+    Given an open project
+    When the user makes an edit
+    Then the window title should begin with "*" and the project file should be unchanged
+    When the user presses Ctrl+S
+    Then the project file should hold the edit and the "*" should be gone
+    Given a project with unsaved changes
+    When the user closes the window, opens another project, or starts a new project
+    Then a prompt should offer exactly Save, Discard, and Cancel, with Cancel focused and Escape cancelling
+    And Save should save the project before going on, Discard should go on with the project file unchanged, and Cancel should keep the project open with its edits
+
+Scenario: [TOR-08-iKPL4lA] The application shall save a copy of the open project under a new name with File > Save As and switch to it
+    Given an open project with unsaved edits, a case folder, a change history, and a run history
+    When the user chooses File > Save As and enters a new name
+    Then a project of the new name should hold the state on screen, a copy of the case folder, the change history, and the run history
+    And it should be the open project with no unsaved changes
+    And the original project should keep its last saved state
+    When the user enters a name already used in that folder
+    Then Save As should be refused with a message naming the fix
 
 Scenario: [TOR-08-DCa18VD] The application shall return to the exact matching state after undoing and redoing a sequence of edits
     Given 100 scripted edits have been made

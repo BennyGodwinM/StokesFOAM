@@ -2,9 +2,10 @@
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
 //!
 //! Reliability (Epic l44GpCB): every edit is detected once per frame from a cheap fingerprint
-//! of the project state, pushed onto the undo stack, and saved; a 30-second autosave writes
-//! rotating recovery segments. Both kinds of save are handed to one background writer thread,
-//! so the UI thread never serializes or writes a project file. An unclean shutdown is detected
+//! of the project state and pushed onto the undo stack; it stays unsaved (the title bar shows a
+//! `*`) until File > Save (BAS-01/02). While there are unsaved changes, a 60-second (default)
+//! autosave writes rotating recovery segments, never the project file (REL-01/02). Both kinds of
+//! write go through one background writer thread. An unclean shutdown is detected
 //! on relaunch and offered for recovery in a modal dialog drawn over whichever tab is active.
 
 use crate::project_state::{run_history_file_name, ProjectState, Screens, ScreensMut};
@@ -42,6 +43,18 @@ use std::time::Instant;
 const OPEN_PROJECT_MENU_TEXT: &str = "Open Project…";
 const OPEN_PROJECT_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyO);
 
+/// BAS-01 / BAS-02: File > Save (Ctrl+S) and File > Save As… (Ctrl+Shift+S), the standard
+/// Windows commands. Edits stay unsaved until Save.
+const SAVE_MENU_TEXT: &str = "Save";
+const SAVE_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyS);
+const SAVE_AS_MENU_TEXT: &str = "Save As…";
+/// The Geometry workspace's buttons for the same two commands (named for the project, so they
+/// are not confused with a dialog's own Save).
+const SAVE_PROJECT_BUTTON: &str = "Save Project";
+const SAVE_PROJECT_AS_BUTTON: &str = "Save Project As…";
+const SAVE_AS_ACCELERATOR: (Modifiers, Code) =
+    (Modifiers::CONTROL.union(Modifiers::SHIFT), Code::KeyS);
+
 /// Desktop conventions / TOR-05-7Bqk6Wh: File > Export Report… (Ctrl+E) — the same action as
 /// Post-Processing's "Export Report…" button.
 const EXPORT_REPORT_MENU_TEXT: &str = "Export Report…";
@@ -70,6 +83,8 @@ struct NativeMenu {
     menu: std::mem::ManuallyDrop<Menu>,
     about_id: muda::MenuId,
     open_project_id: muda::MenuId,
+    save_id: muda::MenuId,
+    save_as_id: muda::MenuId,
     export_report_id: muda::MenuId,
     settings_id: muda::MenuId,
     export_case_id: muda::MenuId,
@@ -185,6 +200,20 @@ fn build_native_menu_unlocked() -> NativeMenu {
         Some(Accelerator::new(Some(modifiers), code)),
     );
     let _ = file_menu.append(&open_project_item);
+    let (modifiers, code) = SAVE_ACCELERATOR;
+    let save_item = MenuItem::new(
+        SAVE_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(modifiers), code)),
+    );
+    let _ = file_menu.append(&save_item);
+    let (modifiers, code) = SAVE_AS_ACCELERATOR;
+    let save_as_item = MenuItem::new(
+        SAVE_AS_MENU_TEXT,
+        true,
+        Some(Accelerator::new(Some(modifiers), code)),
+    );
+    let _ = file_menu.append(&save_as_item);
     let (modifiers, code) = EXPORT_REPORT_ACCELERATOR;
     let export_report_item = MenuItem::new(
         EXPORT_REPORT_MENU_TEXT,
@@ -249,6 +278,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
         menu: std::mem::ManuallyDrop::new(menu),
         about_id: about_item.id().clone(),
         open_project_id: open_project_item.id().clone(),
+        save_id: save_item.id().clone(),
+        save_as_id: save_as_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
         settings_id: settings_item.id().clone(),
         export_case_id: export_case_item.id().clone(),
@@ -264,6 +295,13 @@ fn build_native_menu_unlocked() -> NativeMenu {
 /// egui's input, the same way Ctrl+Z is.
 fn open_project_shortcut_pressed(input: &egui::InputState) -> bool {
     input.key_pressed(egui::Key::O) && input.modifiers.command && !input.modifiers.shift
+}
+
+/// BAS-01: Ctrl+S saves the project; Ctrl+Shift+S is Save As…. Read from egui's input like
+/// Ctrl+O. Returns (save, save as).
+fn save_shortcuts_pressed(input: &egui::InputState) -> (bool, bool) {
+    let s = input.key_pressed(egui::Key::S) && input.modifiers.command;
+    (s && !input.modifiers.shift, s && input.modifiers.shift)
 }
 
 /// Desktop conventions: Ctrl+E exports the Post-Processing report (File > Export Report…),
@@ -293,6 +331,29 @@ struct CaseActivity {
     solved: bool,
     running: bool,
     run_state: String,
+}
+
+/// BAS-02: what the "Save changes?" prompt holds back until the user saves or discards.
+#[derive(Clone, Debug, PartialEq)]
+enum LeaveAction {
+    Close,
+    Open(PathBuf),
+    NewProject,
+}
+
+#[derive(Clone, Copy)]
+enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Now, in nanoseconds since the Unix epoch (a save stamp).
+fn unix_now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 /// Issue #57: which way an undo-stack step goes — names the action and its shortcut in a
@@ -620,6 +681,35 @@ struct StokesFoamApp {
     switch_confirm_focus: crate::widgets::modal::ModalFocus,
     /// The refusal banner and action that opened the switch confirmation, restored on Cancel.
     switch_confirm_banner: Option<(ErrorBanner, BannerAction)>,
+    /// BAS-02 / RUN-07: the "Stop the solve and close?" confirmation, opened when the window is
+    /// asked to close while a solve runs (Cancel is the default, Escape cancels).
+    close_confirm_open: bool,
+    close_confirm_needs_focus: bool,
+    close_confirm_focus: crate::widgets::modal::ModalFocus,
+    /// The user chose "Stop and close": the window closes once the solver has stopped.
+    close_after_stop: bool,
+    /// BAS-02: the fingerprint of the project state as last saved to (or opened from) the
+    /// project file. The project has unsaved changes while the current state differs from it;
+    /// `None` with no project open, or when the state on screen was never saved (a recovery).
+    saved_fingerprint: Option<u64>,
+    /// REL-01: the fingerprint of the state last written to a recovery segment — an unchanged
+    /// state is not written again.
+    autosaved_fingerprint: Option<u64>,
+    /// BAS-02: the open "Save changes?" prompt (Save / Discard / Cancel; Cancel is the default
+    /// and Escape cancels), and what goes ahead once the user has saved or discarded.
+    unsaved_confirm: Option<LeaveAction>,
+    unsaved_confirm_needs_focus: bool,
+    unsaved_confirm_focus: crate::widgets::modal::ModalFocus,
+    /// BAS-02: the user answered Save or Discard to closing the window: the close goes ahead.
+    close_unsaved_resolved: bool,
+    /// BAS-02: the user chose Discard for leaving the project: its unsaved edits are not saved
+    /// on the way out, even if its change history cannot be written. Cleared by the next edit.
+    discard_on_leave: bool,
+    /// BAS-01: asks where to save a copy of the project (File > Save As…, a native Save dialog;
+    /// tests return a path directly). Gets the suggested file name.
+    save_as_dialog: ReportPathPicker,
+    /// BAS-01: the Save As copy running in the background, shown with its progress.
+    save_as_job: Option<crate::save_as::CopyJob>,
     /// Set when the switch confirmation is cancelled: the restored banner's action takes focus.
     refocus_project_banner: bool,
     /// Issue #57: the last Undo/Redo refusal put in `project_banner`, so the next successful
@@ -758,8 +848,16 @@ fn open_in_notepad(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// TOR-05-7Bqk6Wh / Desktop conventions: the native Save dialog for the report, filtered to
-/// text files.
+/// BAS-01: the native Save As dialog for a copy of the project, in the project's file type.
+fn save_as_dialog(default_name: &str) -> Option<PathBuf> {
+    let (filter_name, extensions) = project_open_filter();
+    rfd::FileDialog::new()
+        .set_title("Save Project As")
+        .add_filter(filter_name, extensions)
+        .set_file_name(default_name)
+        .save_file()
+}
+
 /// PRJ-07: a native folder picker for where the exported case goes; the export is a new
 /// folder named `default_name` inside the chosen one.
 fn export_case_dialog(default_name: &str) -> Option<PathBuf> {
@@ -777,6 +875,8 @@ fn export_case_dialog(default_name: &str) -> Option<PathBuf> {
         })
 }
 
+/// TOR-05-7Bqk6Wh / Desktop conventions: the native Save dialog for the report, filtered to
+/// text files.
 fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_file_name(default_name)
@@ -1021,6 +1121,19 @@ impl StokesFoamApp {
             switch_confirm: None,
             switch_confirm_needs_focus: false,
             switch_confirm_focus: crate::widgets::modal::ModalFocus::default(),
+            close_confirm_open: false,
+            close_confirm_needs_focus: false,
+            close_confirm_focus: crate::widgets::modal::ModalFocus::default(),
+            close_after_stop: false,
+            saved_fingerprint: None,
+            autosaved_fingerprint: None,
+            unsaved_confirm: None,
+            unsaved_confirm_needs_focus: false,
+            unsaved_confirm_focus: crate::widgets::modal::ModalFocus::default(),
+            close_unsaved_resolved: false,
+            discard_on_leave: false,
+            save_as_dialog: Box::new(save_as_dialog),
+            save_as_job: None,
             switch_confirm_banner: None,
             refocus_project_banner: false,
             undo_refusal: None,
@@ -1338,24 +1451,83 @@ impl StokesFoamApp {
         // Issue #49 / TOR-06-euXu5ZG: the edit's fields, old and new, for the change history.
         self.record_state_edits(&before, &after);
         self.undo.push(before);
-        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick. While a drag
-        // or a typed value is still going on, the save waits for the edit's history entry (one
-        // per edit, written when it ends) so the saved project and its history agree after a
-        // crash (issue #49 review); anything else is saved at once, after earlier entries.
-        if self.interaction_active && !self.pending_state_edits.is_empty() {
-            self.deferred_save = Some(after);
-        } else {
-            self.deferred_save = None;
+        // BAS-02: a new edit after "Discard" is not part of what the user agreed to lose.
+        self.discard_on_leave = false;
+        // BAS-02 / TOR-08-YN7t1Kz: an edit is not saved — it stays unsaved (the title bar shows
+        // the marker) until File > Save. Its change-history entry is written now; while a drag
+        // or a typed value is still going on, it waits for the edit to end (one entry per edit,
+        // issue #49 review). A failed write is reported by the next frame's flush, not mid-edit.
+        if !(self.interaction_active && !self.pending_state_edits.is_empty()) {
             self.last_state_edit_at = None;
-            // A failed write is reported by the next frame's flush, not mid-edit. Issue #149:
-            // history first, and the save only once it is written — the saved project is never
-            // ahead of its change history. A failed write holds the save for the retry.
-            if self.append_pending_state_history(false) {
-                self.save_project_file(after);
-            } else {
-                self.deferred_save = Some(after);
+            let _ = self.append_pending_state_history(false);
+        }
+    }
+
+    /// BAS-02: the open project has edits that are not in its project file.
+    fn has_unsaved_changes(&self) -> bool {
+        self.open_project_name.is_some()
+            && self.pending_recovery.is_none()
+            && self.saved_fingerprint != Some(self.last_fingerprint)
+    }
+
+    /// BAS-02: the state on screen is what the project file now holds.
+    /// The edit detection (`with_undo_snapshot`) catches up with the same state at the end of
+    /// the frame, so a save made inside a screen's frame needs nothing more.
+    fn mark_saved(&mut self) {
+        self.sync_project_core_count();
+        self.saved_fingerprint = Some(self.fingerprint());
+        self.discard_on_leave = false;
+    }
+
+    /// BAS-01 / BAS-02: File > Save (Ctrl+S). Writes the change-history entries still queued,
+    /// then the project state to the project file (atomically, TOR-08-4IgNFBl), and waits for
+    /// the write so the unsaved marker only goes once the file holds the state. If the change
+    /// history cannot be written, the project is saved anyway and what its history is missing
+    /// is kept in a marker file beside it (issue #149) — an explicit Save never loses work to
+    /// the history. With no project open, Save is Save As…. Returns whether the project file
+    /// now holds the state on screen; a failure is shown on the project banner.
+    fn save_project(&mut self) -> bool {
+        if self.open_project_name.is_none() {
+            self.start_save_as();
+            return false;
+        }
+        if self.pending_recovery.is_some() || self.save_as_job.is_some() {
+            return false;
+        }
+        self.sync_project_core_count();
+        let state = self.current_project_state();
+        match self.settle_queued_history() {
+            Ok(()) if !self.history_hold => {
+                // Anything the writer still holds from before — and any failure it already
+                // reported — is shown for what it is and set apart, so only this save counts.
+                self.writer.flush();
+                let earlier = self.writer.drain_reports();
+                self.show_write_reports(earlier);
+                self.save_project_file(state);
+                self.writer.flush();
+                let reports = self.writer.drain_reports();
+                let failed = reports
+                    .iter()
+                    .any(|r| r.target == WriteTarget::ProjectFile && r.error.is_some());
+                self.show_write_reports(reports);
+                if failed {
+                    return false;
+                }
+            }
+            result => {
+                if let Err(e) = &result {
+                    self.hold_project_save(e);
+                }
+                self.deferred_save = Some(state);
+                let _ = self.save_project_anyway();
+                if self.deferred_save.is_some() {
+                    return false;
+                }
             }
         }
+        self.mark_saved();
+        tracing::info!("project saved");
+        true
     }
 
     /// Queues an atomic save of `state` to the open project's file on the background writer.
@@ -1437,8 +1609,8 @@ impl StokesFoamApp {
                 self.flush_state_history();
                 self.record_state_edits(&before, &target);
                 self.flush_state_history();
+                // BAS-02: an undone or redone step is an edit like any other: unsaved until Save.
                 self.resync_snapshot();
-                self.save_project_file(target);
                 Ok(())
             }
             Err(banner) => {
@@ -1915,6 +2087,15 @@ impl StokesFoamApp {
     /// the switch: nothing is lost, and nothing can be appended to the next project's log.
     fn settle_open_project_history(&mut self) -> std::io::Result<()> {
         match self.settle_queued_history() {
+            // BAS-02: the user discarded the edits: nothing of them is saved on the way out.
+            Err(e) if self.discard_on_leave => {
+                tracing::warn!("leaving a discarded project with its history behind: {e}");
+                let _ = self.pending_state_edits.take();
+                let _ = self.case_setup.take_all_history();
+                self.last_state_edit_at = None;
+                self.history_hold = false;
+                Ok(())
+            }
             Err(e) if self.force_switch => {
                 tracing::warn!("leaving the open project ahead of its change history: {e}");
                 self.leave_ahead_of_history()
@@ -2121,10 +2302,18 @@ impl StokesFoamApp {
                 "Dismiss",
             ));
         }
+        // PRJ-01 / ARC-07: each project meshes and solves in its own case folder, inside the
+        // project folder. Work already in flight keeps the folder it started in (the mesher and
+        // the solver session hold their own copy of the path).
+        self.mesh.case_dir = crate::project::case_dir(&dir, &name);
         // BAS-04: every project opened or created goes to the top of the recent list.
         self.recent_projects.record(&dir, &name);
         self.open_project_dir = Some(dir);
         self.open_project_name = Some(name);
+        // BAS-02: nothing of the new project is known to be saved until its caller says so.
+        self.saved_fingerprint = None;
+        self.autosaved_fingerprint = None;
+        self.discard_on_leave = false;
         self.last_autosave = Instant::now();
         self.recovery_generation = project_store::autosave::Generation::A;
         // A new/switched project has its own history file — re-open it next time the tab shows.
@@ -2222,12 +2411,35 @@ impl StokesFoamApp {
         self.open_project(dir.to_path_buf(), name.to_string());
         self.undo = project_store::undo::UndoStack::new();
         self.resync_snapshot();
+        // BAS-02: what was opened is what the project file holds.
+        self.mark_saved();
+        // REL-02: a project opened cleanly was closed cleanly, so recovery copies of it are of
+        // edits the user saved or discarded then. Removed, so a later crash never offers them.
+        self.remove_recovery_segments(dir, name);
         // Issue #149: edits the history got but the project never did (a crash between the two).
         self.note_unsaved_history(dir, name, saved_at);
         self.reconcile_history_marker(dir, name);
         tracing::info!("project opened");
         self.reattach_running_solver();
         Ok(())
+    }
+
+    /// REL-02: removes the open project's recovery segments (both generations); a failure is
+    /// only logged — a stale segment is older than the next one written.
+    fn remove_recovery_segments(&mut self, dir: &Path, name: &str) {
+        use project_store::autosave::{segment_path, Generation};
+        // A segment still queued on the writer would otherwise land after the removal.
+        self.writer.flush();
+        let _ = self.writer.drain_reports();
+        for generation in [Generation::A, Generation::B] {
+            let path = segment_path(dir, name, generation);
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("an old recovery copy could not be removed: {e}");
+                }
+            }
+        }
+        self.autosaved_fingerprint = None;
     }
 
     /// REL-11: a solve of this project's case that kept running while the app was closed is
@@ -2277,8 +2489,10 @@ impl StokesFoamApp {
         self.project_banner = result.err();
     }
 
-    /// TOR-08-EV9wIAO: hands the current state to the background writer for one of the two
-    /// rotating recovery segments once 30 seconds have elapsed since the last autosave —
+    /// TOR-08-EV9wIAO / REL-01 / REL-02: hands the current state to the background writer for one
+    /// of the two rotating recovery segments — never the project file, which only File > Save
+    /// writes — once the autosave interval has elapsed and only while there are unsaved changes
+    /// not already in a segment —
     /// called once a frame with the frame's clock; a no-op with no project open, before the
     /// interval elapses, or while the "Recover Project?" dialog is deciding what the project's
     /// state even is (TOR-08-jXiRL4l: autosaving then would overwrite the recoverable state
@@ -2293,7 +2507,7 @@ impl StokesFoamApp {
         // Issue #149: not while the history cannot be written at all — recovery copies must keep
         // being written then (a crash would otherwise lose everything since the last project
         // save); the note a recovery adds names the edits the history never got.
-        if self.deferred_save.is_some() && !self.history_hold {
+        if !self.pending_state_edits.is_empty() && !self.history_hold {
             return;
         }
         let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) else {
@@ -2306,6 +2520,11 @@ impl StokesFoamApp {
             return;
         }
         self.last_autosave = now;
+        // REL-01: an unchanged state is already in a segment.
+        if self.autosaved_fingerprint == Some(self.last_fingerprint) {
+            return;
+        }
+        self.autosaved_fingerprint = Some(self.last_fingerprint);
         let state = self.current_project_state();
         // Writes only the current generation, then flips — the other generation keeps last
         // tick's state, the older-but-valid fallback TOR-08-LkkHBWw's recovery needs if this
@@ -2319,7 +2538,9 @@ impl StokesFoamApp {
     /// and no Recover Project? decision is pending. Were the two to differ, a frame could be
     /// scheduled for an autosave that never runs — and, overdue forever, repaint nonstop.
     fn autosave_active(&self) -> bool {
-        self.open_project_dir.is_some()
+        // REL-01: only a project with unsaved changes is autosaved.
+        self.has_unsaved_changes()
+            && self.open_project_dir.is_some()
             && self.open_project_name.is_some()
             && self.pending_recovery.is_none()
             && !self.geometry.recover_dialog_open
@@ -2399,6 +2620,9 @@ impl StokesFoamApp {
             || self.mesh.modal_open()
             || self.geometry.recover_dialog_open
             || self.switch_confirm.is_some()
+            || self.close_confirm_open
+            || self.unsaved_confirm.is_some()
+            || self.save_as_job.is_some()
             || self.unrecorded_confirm_open
             || self.setup_guide.open
             || self.run_monitoring.modal_open()
@@ -2407,8 +2631,15 @@ impl StokesFoamApp {
             || self.history_trust.convergence.modal_open()
     }
 
+    /// TOR-01-x9cOO3y / BAS-02: the page title, with the Windows unsaved marker (a leading `*`)
+    /// while the open project has unsaved changes.
     fn window_title(&self) -> String {
-        window_title_for_tab(self.active_tab)
+        let title = window_title_for_tab(self.active_tab);
+        if self.has_unsaved_changes() {
+            format!("{UNSAVED_MARKER}{title}")
+        } else {
+            title
+        }
     }
 
     /// TOR-02-hE7TqDN: the Case Setup tab (index 2) stays disabled until the Mesh Workspace's
@@ -2470,7 +2701,7 @@ impl StokesFoamApp {
         }
 
         if !modal_open {
-            let (undo, redo, open, export, run, stop) = ctx.input(|i| {
+            let (undo, redo, open, export, run, stop, (save, save_as)) = ctx.input(|i| {
                 let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
                 (
                     z && !i.modifiers.shift,
@@ -2479,8 +2710,15 @@ impl StokesFoamApp {
                     export_report_shortcut_pressed(i),
                     run_shortcut_pressed(i),
                     stop_shortcut_pressed(i),
+                    save_shortcuts_pressed(i),
                 )
             });
+            if save {
+                self.save_project();
+            }
+            if save_as {
+                self.start_save_as();
+            }
             if undo {
                 self.do_undo();
             }
@@ -2577,12 +2815,12 @@ impl StokesFoamApp {
                     ui.colored_label(ui.visuals().error_fg_color, HISTORY_HOLD_TITLE);
                     ui.label(format!(
                         "The change history cannot be written ({}). Your edits are kept in \
-                         memory and recovery copies are still written; the project file is not \
-                         updated until the history can be, so it never gets ahead of it.",
+                         memory and recovery copies are still written. Saving the project now \
+                         keeps the edits its history is missing in a file beside it.",
                         self.history_hold_reason
                     ));
                     if ui.button(SAVE_ANYWAY_LABEL).clicked() {
-                        let _ = self.save_project_anyway();
+                        self.save_project();
                     }
                 });
             });
@@ -2686,6 +2924,18 @@ impl StokesFoamApp {
         }
 
         self.render_switch_confirm(ctx);
+        // BAS-02 / RUN-07: closing the window while a solve runs asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && self.close_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        self.render_close_confirm(ctx);
+        self.render_unsaved_confirm(ctx);
+        self.poll_save_as();
+        self.render_save_as_progress(ctx);
+        if self.close_after_stop && !self.run_monitoring.is_running() {
+            self.close_after_stop = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         // TOR-08-DCa18VD: a single generic hook catches every mutating action on every screen
         // without per-action special-casing — see `with_undo_snapshot`.
@@ -3146,6 +3396,12 @@ impl eframe::App for StokesFoamApp {
         if self.switch_confirm.is_some() {
             self.switch_confirm_focus.filter_input(raw_input);
         }
+        if self.close_confirm_open {
+            self.close_confirm_focus.filter_input(raw_input);
+        }
+        if self.unsaved_confirm.is_some() {
+            self.unsaved_confirm_focus.filter_input(raw_input);
+        }
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
@@ -3162,12 +3418,11 @@ impl eframe::App for StokesFoamApp {
     /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         self.flush_state_history();
-        // Issue #149: a history that still cannot be written never costs the project's edits:
-        // the project is saved as it is, and a marker names what its history is missing.
-        if self.history_hold {
-            if let Err(e) = self.save_project_anyway() {
-                tracing::error!("exiting with the change history behind and no marker: {e}");
-            }
+        // BAS-02: the project file is not written here — the user already chose Save or Discard
+        // for any unsaved changes when the window was asked to close.
+        if let Some(job) = self.save_as_job.take() {
+            job.cancel();
+            let _ = job.wait();
         }
         self.writer.flush();
         self.save_state_if_changed();
@@ -3229,8 +3484,19 @@ impl UnrecordedHistory {
 }
 
 /// Issue #149 review: the strip shown while the project save is held.
-const HISTORY_HOLD_TITLE: &str = "Project saves are held (change history unwritable)";
+const HISTORY_HOLD_TITLE: &str = "The change history cannot be written";
 const SAVE_ANYWAY_LABEL: &str = "Save project anyway";
+/// BAS-02: the title-bar marker of unsaved changes (the Windows convention, as in Notepad).
+const UNSAVED_MARKER: &str = "*";
+/// BAS-02: the prompt shown before unsaved changes would be lost, and its three choices.
+const UNSAVED_CONFIRM_TITLE: &str = "Save changes?";
+const UNSAVED_SAVE: &str = "Save";
+const UNSAVED_DISCARD: &str = "Discard";
+/// BAS-01: the Save As progress dialog.
+const SAVE_AS_PROGRESS_TITLE: &str = "Saving a copy of the project";
+/// BAS-02 / RUN-07: the confirmation shown when the window is closed during a solve.
+const CLOSE_CONFIRM_TITLE: &str = "Stop the solve and close?";
+const CLOSE_CONFIRM_STOP: &str = "Stop and close";
 /// Issue #149 review: the strip for edits no history and no marker records.
 const UNRECORDED_TITLE: &str = "Change history is behind the saved project";
 const UNRECORDED_HIDE_LABEL: &str = "Hide for now";
@@ -3464,7 +3730,7 @@ impl StokesFoamApp {
                     .map(|t| self.now().saturating_duration_since(t))
                     .unwrap_or_default();
                 if RunMonitoring::render_loading_state(ui, elapsed) {
-                    self.run_monitoring.stop();
+                    self.run_monitoring.stop_now();
                 }
             }
             RunScreenState::Error => {
@@ -4251,11 +4517,26 @@ impl StokesFoamApp {
             .inner;
         let new_project_button_id = new_project_button.id;
         if new_project_button.clicked() {
-            self.open_new_project_dialog();
+            self.new_project_command();
         }
         // TOR-08-YN7t1Kz: the same action as File > Open Project… (Ctrl+O).
         if ui.button(OPEN_PROJECT_MENU_TEXT).clicked() {
             self.open_existing_project();
+        }
+        // BAS-01: the same actions as File > Save (Ctrl+S) and File > Save As… (Ctrl+Shift+S).
+        if ui
+            .button(SAVE_PROJECT_BUTTON)
+            .on_hover_text("Save the project (Ctrl+S)")
+            .clicked()
+        {
+            self.save_project();
+        }
+        if ui
+            .button(SAVE_PROJECT_AS_BUTTON)
+            .on_hover_text("Save a copy of the project under a new name (Ctrl+Shift+S)")
+            .clicked()
+        {
+            self.start_save_as();
         }
 
         let project_before = self.geometry.project.clone();
@@ -4282,6 +4563,7 @@ impl StokesFoamApp {
                 // `ProjectState` from the moment of creation onward.
                 let state = self.current_project_state();
                 self.save_project_file(state);
+                self.mark_saved();
             }
         } else if created {
             // Issue #138: a project was already open — switch to the new one as Open does.
@@ -4362,6 +4644,7 @@ impl StokesFoamApp {
         // `ProjectState` at once, as for a first project.
         let state = self.current_project_state();
         self.save_project_file(state);
+        self.mark_saved();
         tracing::info!("switched to a new project");
     }
 
@@ -4438,6 +4721,76 @@ impl StokesFoamApp {
             if let Some(id) = self.unrecorded_confirm_return.take() {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
+        }
+    }
+
+    /// BAS-02 / RUN-07: the window was asked to close. Returns `true` when the close must be
+    /// held: a solve is running, so the "Stop the solve and close?" confirmation opens (or is
+    /// already open, or the chosen stop is still finishing); or the project has unsaved
+    /// changes, so "Save changes?" opens (Save / Discard / Cancel). Once the solve has stopped,
+    /// the window asks to close again, and unsaved changes are asked about then.
+    fn close_requested(&mut self) -> bool {
+        if self.close_after_stop {
+            return self.run_monitoring.is_running();
+        }
+        if self.save_as_job.is_some() {
+            return true;
+        }
+        if !self.run_monitoring.is_running() {
+            if self.close_unsaved_resolved || !self.has_unsaved_changes() {
+                return false;
+            }
+            self.ask_about_unsaved(LeaveAction::Close);
+            return true;
+        }
+        if !self.close_confirm_open {
+            self.close_confirm_open = true;
+            self.close_confirm_needs_focus = true;
+        }
+        true
+    }
+
+    /// BAS-02 / RUN-07: "Stop the solve and close?" — Cancel (the default, and Escape) keeps
+    /// the window and the solve; "Stop and close" stops the solver with a final write, so the
+    /// case resumes from where it was, and closes the window once it has stopped.
+    fn render_close_confirm(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm_open {
+            return;
+        }
+        let mut order = Vec::new();
+        let mut confirmed = false;
+        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        crate::widgets::modal::backdrop(ctx, "close_confirm_backdrop");
+        crate::widgets::modal::dialog_window(CLOSE_CONFIRM_TITLE).show(ctx, |ui| {
+            ui.label(
+                "A solve is still running. Closing StokesFOAM stops it: the solver first writes \
+                 the time it has reached, so the case resumes from there. Cancel keeps the \
+                 window open and the solve running.",
+            );
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if self.close_confirm_needs_focus {
+                    cancel.request_focus();
+                    self.close_confirm_needs_focus = false;
+                }
+                if cancel.clicked() {
+                    cancelled = true;
+                }
+                let stop = ui.button(CLOSE_CONFIRM_STOP);
+                order = vec![cancel.id, stop.id];
+                if stop.clicked() {
+                    confirmed = true;
+                }
+            });
+        });
+        self.close_confirm_focus.cycle(ctx, &order);
+        if confirmed {
+            self.close_confirm_open = false;
+            self.close_after_stop = true;
+            self.run_monitoring.stop();
+            self.active_tab = 3;
+        } else if cancelled {
+            self.close_confirm_open = false;
         }
     }
 
@@ -4569,7 +4922,7 @@ impl StokesFoamApp {
 
     /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: carries out the "Recover Project?"
     /// choice. Recover restores the newest readable save (either autosave segment, or the
-    /// project file saved after every edit), reopens the project, and names on a banner
+    /// project file as last saved), reopens the project, and names on a banner
     /// anything that could not be recovered. Discard leaves the project closed and its files
     /// untouched (File > Open Project… still opens its last save).
     fn handle_recover_result(&mut self, choice: RecoverChoice) {
@@ -4618,7 +4971,10 @@ impl StokesFoamApp {
                         self.open_project(dir, name);
                         self.undo = project_store::undo::UndoStack::new();
                         self.resync_snapshot();
-                        self.save_project_file(state);
+                        // REL-02: the recovered state is not written over the saved project: it
+                        // is unsaved (the title bar shows the marker) until the user saves it,
+                        // and the recovery copies it came from stay until then.
+                        self.saved_fingerprint = None;
                         if let Some(problem) = unrecoverable {
                             tracing::warn!("recovery incomplete: {problem}");
                             self.recovery_banner = Some(ErrorBanner::new(
@@ -4664,7 +5020,302 @@ impl StokesFoamApp {
         else {
             return;
         };
-        self.open_project_file(&path);
+        self.open_picked_project(path);
+    }
+
+    /// BAS-02: opens a picked project file — after "Save changes?" when the open project has
+    /// unsaved changes (Save or Discard goes on to open it; Cancel keeps the open project).
+    fn open_picked_project(&mut self, path: PathBuf) {
+        if self.has_unsaved_changes() {
+            self.ask_about_unsaved(LeaveAction::Open(path));
+        } else {
+            self.open_project_file(&path);
+        }
+    }
+
+    /// BAS-02: New Project — after "Save changes?" when the open project has unsaved changes.
+    fn new_project_command(&mut self) {
+        if self.has_unsaved_changes() {
+            self.ask_about_unsaved(LeaveAction::NewProject);
+        } else {
+            self.open_new_project_dialog();
+        }
+    }
+
+    /// BAS-02: opens the "Save changes?" prompt for `action`.
+    fn ask_about_unsaved(&mut self, action: LeaveAction) {
+        if self.unsaved_confirm.is_none() {
+            self.unsaved_confirm = Some(action);
+            self.unsaved_confirm_needs_focus = true;
+        }
+    }
+
+    /// BAS-02: carries out what the "Save changes?" prompt held back, once the user chose Save
+    /// (and it saved) or Discard.
+    fn continue_after_unsaved(&mut self, ctx: &egui::Context, action: LeaveAction) {
+        match action {
+            LeaveAction::Close => {
+                self.close_unsaved_resolved = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            LeaveAction::Open(path) => self.open_project_file(&path),
+            LeaveAction::NewProject => self.open_new_project_dialog(),
+        }
+    }
+
+    /// BAS-02: "Save changes?" — Save, Discard, or Cancel. Cancel is the default (it takes
+    /// focus) and Escape cancels; Save that fails keeps the project open with its banner shown.
+    fn render_unsaved_confirm(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.unsaved_confirm.clone() else {
+            return;
+        };
+        let name = self.open_project_name.clone().unwrap_or_default();
+        let leaving = match &action {
+            LeaveAction::Close => "Closing StokesFOAM",
+            LeaveAction::Open(_) => "Opening another project",
+            LeaveAction::NewProject => "Starting a new project",
+        };
+        let mut order = Vec::new();
+        let mut choice = None;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            choice = Some(UnsavedChoice::Cancel);
+        }
+        crate::widgets::modal::backdrop(ctx, "unsaved_confirm_backdrop");
+        crate::widgets::modal::dialog_window(UNSAVED_CONFIRM_TITLE).show(ctx, |ui| {
+            ui.label(format!(
+                "'{name}' has unsaved changes. {leaving} loses them unless you save them first. \
+                 Save writes them to the project; Discard leaves the project as it was last \
+                 saved; Cancel keeps it open with the changes."
+            ));
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if self.unsaved_confirm_needs_focus {
+                    cancel.request_focus();
+                    self.unsaved_confirm_needs_focus = false;
+                }
+                if cancel.clicked() {
+                    choice = Some(UnsavedChoice::Cancel);
+                }
+                let save = ui.button(UNSAVED_SAVE);
+                if save.clicked() {
+                    choice = Some(UnsavedChoice::Save);
+                }
+                let discard = ui.button(UNSAVED_DISCARD);
+                if discard.clicked() {
+                    choice = Some(UnsavedChoice::Discard);
+                }
+                order = vec![cancel.id, save.id, discard.id];
+            });
+        });
+        self.unsaved_confirm_focus.cycle(ctx, &order);
+        match choice {
+            None => {}
+            Some(UnsavedChoice::Cancel) => self.unsaved_confirm = None,
+            Some(UnsavedChoice::Save) => {
+                self.unsaved_confirm = None;
+                if self.save_project() {
+                    self.continue_after_unsaved(ctx, action);
+                }
+            }
+            Some(UnsavedChoice::Discard) => {
+                self.unsaved_confirm = None;
+                tracing::info!("unsaved changes discarded");
+                self.discard_on_leave = true;
+                self.continue_after_unsaved(ctx, action);
+            }
+        }
+    }
+
+    /// BAS-01: File > Save As… (Ctrl+Shift+S). Asks for a new project name in a native Save
+    /// dialog, refuses a name already used there, and copies the project — its records and its
+    /// case folder — to it in the background (progress shown, Cancel available); once the copy
+    /// is done the state on screen is saved as the new project, which is then the open one.
+    /// The project it was copied from keeps its last saved state.
+    fn start_save_as(&mut self) {
+        if self.save_as_job.is_some() || self.pending_recovery.is_some() {
+            return;
+        }
+        if self.run_monitoring.is_running() || self.mesh.state == MeshScreenState::Loading {
+            self.project_banner = Some(ErrorBanner::new(
+                "Could not save a copy of the project: the case folder is in use by a run.",
+                "Wait for the run to finish, or stop it, then choose File > Save As… again.",
+                "Dismiss",
+            ));
+            return;
+        }
+        let current = self
+            .open_project_name
+            .clone()
+            .unwrap_or_else(|| "Untitled".to_string());
+        let Some(path) = (self.save_as_dialog)(&crate::save_as::suggested_file_name(&current))
+        else {
+            return;
+        };
+        let Some((dir, name)) = crate::save_as::name_from_picked_path(&path) else {
+            return;
+        };
+        if let Some(problem) = crate::save_as::destination_problem(&dir, &name) {
+            tracing::warn!("save as refused: {problem}");
+            self.project_banner = Some(ErrorBanner::new(
+                format!("Could not save the project as '{}'.", name.trim()),
+                problem,
+                "Dismiss",
+            ));
+            return;
+        }
+        // The copy carries the change history: what is still queued for it goes in first.
+        if let Err(e) = self.settle_queued_history() {
+            self.project_banner = Some(ErrorBanner::new(
+                format!("Could not save a copy of the project: its change history could not be written ({e})."),
+                "Check the project folder is writable and the disk is not full, then choose \
+                 File > Save As… again. Nothing was changed.",
+                "Dismiss",
+            ));
+            return;
+        }
+        let name = name.trim().to_string();
+        let mut items = vec![crate::save_as::CopyItem {
+            from: self.mesh.case_dir.clone(),
+            to: crate::project::case_dir(&dir, &name),
+        }];
+        if let (Some(from_dir), Some(from_name)) = (&self.open_project_dir, &self.open_project_name)
+        {
+            let from = crate::project::record_files(from_dir, from_name);
+            let to = crate::project::record_files(&dir, &name);
+            // The run history is written from memory once the copy is done (its paths follow
+            // the case folder); the other records are copied as they are.
+            let run_history = run_control::history::history_file_for_project(from_dir, from_name);
+            items.extend(
+                from.into_iter()
+                    .zip(to)
+                    .filter(|(from, _)| *from != run_history)
+                    .map(|(from, to)| crate::save_as::CopyItem { from, to }),
+            );
+        }
+        let wake = self.wake_ctx.clone();
+        tracing::info!("save as: copying the project");
+        self.save_as_job = Some(crate::save_as::CopyJob::start(
+            dir,
+            name,
+            items,
+            move || {
+                if let Some(ctx) = &wake {
+                    ctx.request_repaint();
+                }
+            },
+        ));
+    }
+
+    /// BAS-01: finishes a Save As whose copy has ended: saves the state on screen as the new
+    /// project and opens it. A failed or cancelled copy has removed what it made.
+    fn poll_save_as(&mut self) {
+        let Some(outcome) = self.save_as_job.as_ref().and_then(|job| job.poll()) else {
+            return;
+        };
+        let job = self.save_as_job.take().expect("polled above");
+        let (dir, name) = (job.dir.clone(), job.name.clone());
+        match outcome {
+            crate::save_as::CopyOutcome::Cancelled => {
+                tracing::info!("save as cancelled");
+            }
+            crate::save_as::CopyOutcome::Failed(problem) => {
+                tracing::error!("save as failed: {problem}");
+                self.project_banner = Some(ErrorBanner::new(
+                    format!(
+                        "Could not save the project as '{name}': {problem} could not be copied."
+                    ),
+                    "Check the folder is writable and the disk has room, then choose File > \
+                     Save As… again. Nothing was changed.",
+                    "Dismiss",
+                ));
+            }
+            crate::save_as::CopyOutcome::Done => self.finish_save_as(dir, name),
+        }
+    }
+
+    fn finish_save_as(&mut self, dir: PathBuf, name: String) {
+        let new_case = crate::project::case_dir(&dir, &name);
+        let mut history = self.run_monitoring.history.clone();
+        crate::save_as::rebase_run_history(&mut history, &self.mesh.case_dir, &new_case);
+        let history_path = run_control::history::history_file_for_project(&dir, &name);
+        let units = self
+            .geometry
+            .project
+            .as_ref()
+            .map(|p| p.units)
+            .unwrap_or(self.general.saved.default_unit);
+        let project = crate::project::Project {
+            name: name.clone(),
+            units,
+        };
+        self.sync_project_core_count();
+        let mut state = self.current_project_state();
+        state.project = Some(project.clone());
+        let project_path = project_file_path(&dir, &name);
+        let written = history.save(&history_path).and_then(|()| {
+            project_store::autosave::save_stamped(&project_path, &state, unix_now_ns())
+        });
+        if let Err(e) = written {
+            tracing::error!("save as: the new project could not be written: {e}");
+            for made in crate::project::record_files(&dir, &name)
+                .into_iter()
+                .chain([project_path.clone()])
+            {
+                let _ = std::fs::remove_file(made);
+            }
+            let _ = std::fs::remove_dir_all(&new_case);
+            self.project_banner = Some(ErrorBanner::new(
+                format!("Could not save the project as '{name}': its project file could not be written ({e})."),
+                "Check the folder is writable and the disk has room, then choose File > Save As… \
+                 again. Nothing was changed.",
+                "Dismiss",
+            ));
+            return;
+        }
+        // The copy is the open project from here on: its lock, its case folder, its records.
+        self.geometry.project = Some(project);
+        self.geometry.project_dir = dir.clone();
+        self.open_project(dir, name);
+        self.undo = project_store::undo::UndoStack::new();
+        self.resync_snapshot();
+        self.mark_saved();
+        tracing::info!("project saved under a new name");
+    }
+
+    /// BAS-01 / progress feedback: the Save As copy's progress, with Cancel (the default, and
+    /// Escape), shown while the copy runs.
+    fn render_save_as_progress(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.save_as_job else {
+            return;
+        };
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let (copied, total) = job.bytes();
+        let progress = job.progress();
+        let name = job.name.clone();
+        crate::widgets::modal::backdrop(ctx, "save_as_backdrop");
+        crate::widgets::modal::dialog_window(SAVE_AS_PROGRESS_TITLE).show(ctx, |ui| {
+            ui.label(format!(
+                "Copying the project and its case folder to '{name}'…"
+            ));
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .show_percentage()
+                    .text(format!(
+                        "{:.1} of {:.1} MB",
+                        copied as f64 / 1e6,
+                        total as f64 / 1e6
+                    )),
+            );
+            let button = ui.button("Cancel");
+            button.request_focus();
+            if button.clicked() {
+                cancel = true;
+            }
+        });
+        if cancel {
+            job.cancel();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
     /// Handles one click on a custom native-menu item that `MenuRouter` queued (Quit never is:
@@ -4674,6 +5325,10 @@ impl StokesFoamApp {
             self.show_about = true;
         } else if *id == self.native_menu.open_project_id && !modal_open {
             self.open_existing_project();
+        } else if *id == self.native_menu.save_id && !modal_open {
+            self.save_project();
+        } else if *id == self.native_menu.save_as_id && !modal_open {
+            self.start_save_as();
         } else if *id == self.native_menu.export_report_id && !modal_open {
             self.export_report_command();
         } else if *id == self.native_menu.export_case_id && !modal_open {
