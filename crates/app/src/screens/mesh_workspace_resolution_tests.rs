@@ -547,15 +547,28 @@ fn test_tor_02_ucwakpo_near_surface_refinement_is_shown() {
     let mut ws = wing_workspace("shell", 120);
     sync(&mut ws);
     let texts = show(&ctx, &mut ws);
+    // The explanation, then a small table: one row per level with its distance.
     assert!(
         texts.contains(
-            &"Near-surface refinement (added automatically so the surface levels are reached): \
-              level 6 within 15.625 mm, level 5 within 31.25 mm, level 4 within 62.5 mm, level 3 \
-              within 125 mm, level 2 within 250 mm, level 1 within 500 mm"
+            &"Near-surface refinement (added automatically so the surface levels are reached)"
                 .to_string()
         ),
         "{texts:?}"
     );
+    for (level, distance) in [
+        ("level 6", "within 15.625 mm"),
+        ("level 5", "within 31.25 mm"),
+        ("level 4", "within 62.5 mm"),
+        ("level 3", "within 125 mm"),
+        ("level 2", "within 250 mm"),
+        ("level 1", "within 500 mm"),
+    ] {
+        let row = texts.iter().position(|t| t == level);
+        assert!(
+            row.is_some_and(|i| texts.get(i + 1).map(String::as_str) == Some(distance)),
+            "{level} {distance}: {texts:?}"
+        );
+    }
     assert!(texts.contains(&"Min level (wing)".to_string()), "{texts:?}");
     assert!(texts.contains(
         &"No refinement zones. Click Add Zone to refine a box, sphere, cylinder, or closed surface."

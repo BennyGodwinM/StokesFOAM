@@ -4006,17 +4006,28 @@ impl StokesFoamApp {
                 &self.geometry.refinement_boxes,
             );
         }
+        // The summary strip with the primary action on top, the viewport (Populated), then
+        // the presets, the checks and the settings.
+        let mut action = self.mesh.render_header(ui, Instant::now());
         if self.mesh.state == MeshScreenState::Populated {
             if let Some(mesh) = &self.geometry.imported_mesh {
                 self.viewport.set_mesh(mesh);
                 self.viewport
                     .set_highlight_overlay(mesh, self.mesh.highlight.as_ref().map(|h| &h.mesh));
             }
+            ui.add_space(crate::theme::space::S);
             self.viewport.ui(ui, render_state);
-            ui.label("Click a failed check below to highlight its cells above.");
+            crate::widgets::kit::note(
+                ui,
+                "Click a failed check below to highlight its cells above.",
+            );
         }
+        ui.add_space(crate::theme::space::S);
         crate::help::hooks::mesh_presets(ui, &mut self.mesh, &self.geometry);
-        let action = self.mesh.render_screen(ui, Instant::now());
+        let body = self.mesh.render_body(ui);
+        action.start_mesh |= body.start_mesh;
+        action.view_log |= body.view_log;
+        action.browse_zone = action.browse_zone.or(body.browse_zone);
         if action.start_mesh {
             self.start_mesh_run();
         }
@@ -4586,15 +4597,22 @@ impl StokesFoamApp {
         // TOR-01-21o2j3S: the "New Project" button carries the stable id focus returns to when
         // the dialog it opens is closed — captured once here, used by the dialog closure below
         // in the same frame.
-        let new_project_button = ui
-            .push_id(new_project_open_button_id(), |ui| ui.button("New Project"))
-            .inner;
+        // The project actions sit under the Import call to action (centred, quiet) while
+        // nothing is imported, and as a quiet row under a hairline at the foot of the screen
+        // once a geometry is.
+        let (new_project_button, open_clicked) =
+            crate::screens::geometry_workspace::project_actions_row(
+                ui,
+                self.geometry.state == ScreenState::Empty,
+                new_project_open_button_id(),
+                OPEN_PROJECT_MENU_TEXT,
+            );
         let new_project_button_id = new_project_button.id;
         if new_project_button.clicked() {
             self.open_new_project_dialog();
         }
         // TOR-08-YN7t1Kz: the same action as File > Open Project… (Ctrl+O).
-        if ui.button(OPEN_PROJECT_MENU_TEXT).clicked() {
+        if open_clicked {
             self.open_existing_project();
         }
 

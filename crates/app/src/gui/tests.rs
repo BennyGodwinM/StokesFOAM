@@ -4493,8 +4493,9 @@ fn test_tor_02_u3uohxx_layer_coverage_rows_equal_the_snappy_log() {
             .map(|t| t.iter().map(|s| s.to_string()).collect())
             .expect("the patch's summary row")
     };
-    assert!(painted(&output, "Average layers"));
-    assert!(painted(&output, "Layer thickness (% of requested)"));
+    // The table's header is set in uppercase mono.
+    assert!(painted(&output, "AVERAGE LAYERS"));
+    assert!(painted(&output, "LAYER THICKNESS (% OF REQUESTED)"));
     for patch in ["wing", "fuselage"] {
         let log = log_row(patch);
         let row = texts_right_of(&output, patch);
