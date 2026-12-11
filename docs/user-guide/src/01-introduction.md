@@ -104,7 +104,6 @@ A warning marks an action that can lose data or produce a misleading result.
 
 - Figures are screenshots in the dark theme. The application also has a light theme (**Settings > General**). Screens look the same apart from colour.
 - A feature labelled **Planned** is described in the project's plans but is not part of version 0.1.0.
-- A feature labelled **New in this release (engine only)** exists in the program's underlying libraries but has no on-screen control yet. @sec:s06 explains the one case where this applies.
 
 ## How this guide is organised
 

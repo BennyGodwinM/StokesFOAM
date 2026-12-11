@@ -8,13 +8,8 @@ title: "Example 5: Design Iteration with Change History, Suppression and Rollbac
 
 Design work is a sequence of edits, most of which turn out to be wrong, and the cost of a wrong edit is the time it takes to find and undo it. History & Trust records every edit in order and lets you remove one, or return the whole case to the state after any earlier one. This chapter follows one iteration session on a small case and shows each operation as it is used.
 
-::: warning
-**Read the status tags.** The change-history engine for rollback and for suppression of every kind of change is merged (epic czhzI0d, contract in `crates/app/src/history_requests.rs`, `crates/change-history/src/rollback.rs`, `crates/project-store`). The History & Trust screen is not yet wired to all of it. Each step below carries one of two tags:
-
-- `AVAILABLE`: works in the application as built on this branch.
-- `PLANNED`: specified by the requirement named in the tag (the `TOR-06-…` scenario ids in `docs/requirements/06-change-history.feature.md`), engine in place, screen wiring pending. The labels and messages quoted for these steps are the ones the requirement text gives; they may change when the screen lands.
-
-Today the screen can suppress only **Case Setup** edits. Every other row shows "Not suppressible yet" and the legend "Rolling back geometry and mesh-setting edits is not available yet." There are no "Roll back to here" or "Undo rollback" controls yet.
+::: note
+**Status tags.** `AVAILABLE` marks a step that works in the application as built (epic czhzI0d added roll-back and the suppression of every kind of change to History & Trust). The `TOR-06-…` ids name the requirement scenarios in `docs/requirements/06-change-history.feature.md` that each step meets.
 :::
 
 ::: note
@@ -37,7 +32,7 @@ Today the screen can suppress only **Case Setup** edits. Every other row shows "
 
 ## 1. How the record works
 
-Every edit that changes the case adds a row. A row has a number, the field, the old and new value, and the time in UTC (columns `#`, `Field`, `Old → New`, `Time (UTC)`, and `Actions`). The numbering never changes and nothing is deleted: the record is append-only. An operation that removes the effect of an edit, such as a suppression, is itself recorded as a new row.
+Every edit that changes the case adds a row. A row has a number, the field, the old and new value, and the time in UTC (columns `#`, `Field`, `Old → New`, `Time (UTC)`, `Status` and `Actions`). The numbering never changes and nothing is deleted: the record is append-only. An operation that removes the effect of an edit, such as a suppression, is itself recorded as a new row.
 
 The case on disk is a function of the record. To suppress change #N the application rebuilds the case by replaying every change except #N, then shows what differs (TOR-06-iTPXv3J). So suppression is not editing a file: it is replaying a smaller history.
 
@@ -116,9 +111,7 @@ Open **History & Trust**. The Change History table lists the rows of the ledger.
 
 With a case that has no recorded edits, the table reads "No changes recorded yet for this case." `AVAILABLE`.
 
-Read the Actions column of @fig:hist-main. On a Case Setup row (#5 to #8, #10 to #12) it holds **Suppress this change**. On other rows it holds "—" or "Not suppressible yet" (`AVAILABLE`). The legend under the table says why: only Case Setup values can be suppressed because the case is rebuilt from them.
-
-**PLANNED** (TOR-06-cBTXGNl): every row states in visible text whether it can be suppressed, and when it cannot, why: for example "Can be suppressed" on a mesh-setting row, and "Cannot be suppressed: …" with a reason where a later change depends on it.
+Read the Status column of @fig:hist-main `AVAILABLE` (TOR-06-cBTXGNl). Every row states in text whether it can be suppressed: "Can be suppressed", or "Cannot be suppressed: <reason>", for example "Cannot be suppressed: change #7 depends on it" or "Cannot be suppressed: it records a decision, not a value that can be rebuilt" on a mesh-run row. The Actions column holds **Suppress this change** and **Roll back to here**.
 
 ## 3. Suppress an edit
 
@@ -166,29 +159,27 @@ Check: after Resolve and Suppress, read the "Fields changed as a result:" table.
 
 A velocity on a patch means nothing if the patch has no role. Replaying the log without #5 would produce a case in which #7 refers to a role that does not exist. The application refuses to do this silently (TOR-06-XJQfbcf) and applies the suppression only once you resolve the named conflict (TOR-06-yOALijI).
 
-## 5. Suppress a geometry, domain or mesh edit `PLANNED`
+## 5. Suppress a geometry, domain or mesh edit `AVAILABLE`
 
 **Situation.** Change #9 raised the surface level on `wing` from 5 to 6, and the mesh is now far larger than you can afford. You want the case as it was before #9, without throwing away #10, #11 and #12.
 
-Today this row shows "Not suppressible yet". With the epic's screen wiring:
-
-1. The row for #9 states "Can be suppressed" (TOR-06-cBTXGNl). Click **Suppress this change** and confirm.
-2. The case is rebuilt without #9 (TOR-06-feyOd4Z): Max level (wing) returns to 5.
-3. **The mesh is marked out of date.** The Mesh Workspace (S-02), Run & Monitor (S-04) and Post-Processing (S-05) each show visible text that the mesh is out of date and name change #9 (TOR-06-7j3FtMm). The credibility record marks results as built on an out-of-date mesh.
-4. Click **Run** on Run & Monitor: nothing starts. The message names change #9 and gives the next action: click "Mesh" on the Mesh Workspace (S-02) (TOR-06-CGM1u0g).
-5. Click **Mesh**, wait for the new mesh. The mark clears. It clears only if a state comparison finds the case equal to the state the mesh was built from (TOR-06-EA4pCRv), not because you re-meshed on some other setting.
+1. The row for #9 states "Can be suppressed" (TOR-06-cBTXGNl). Click **Suppress this change** and confirm "Suppress change #9?".
+2. The case is rebuilt without #9 (TOR-06-feyOd4Z). The report reads "Suppressed change #9." and lists Max level (wing), 6 → 5.
+3. **The mesh is marked out of date.** The Mesh Workspace (S-02), Run & Monitor (S-04) and Post-Processing (S-05) each show "Mesh out of date" and "The mesh is out of date: change #9 (…) was suppressed. Next: click "Mesh" on the Mesh Workspace (S-02)." (TOR-06-7j3FtMm). The credibility record carries "Built on an out-of-date mesh: …".
+4. Click **Run** on Run & Monitor: nothing starts. The message reads "Cannot run the solver: the mesh is out of date, because change #9 (…) was suppressed." and "Next: click "Mesh" on the Mesh Workspace (S-02), then click Run again." (TOR-06-CGM1u0g).
+5. Click **Mesh** and wait for the new mesh. The mark clears. Without a re-mesh it clears only when a state comparison finds the case equal to the state the mesh was built from (TOR-06-EA4pCRv), for example after you restore #9.
 
 The same pattern covers geometry import or replacement (TOR-06-sbcGu8z), patch creation, rename or deletion (TOR-06-tMERj3f), and domain, refinement box and material point changes (TOR-06-iTokSQT).
 
-### 5.1 Dependencies of geometry and boxes `PLANNED`
+### 5.1 Dependencies of geometry and boxes `AVAILABLE`
 
-Suppressing change #1 (the geometry import) would name every later change that depends on it before anything is dropped (TOR-06-kfpL0JN): in the ledger, #2 (the patch is made from the geometry's faces) and all that follow from the patch. Suppressing a refinement box names every mesh-setting change that depends on it (TOR-06-saEGFwr). The rule is the same as in section 4: a change that would be dropped is named first, and nothing is dropped without a message.
+Suppressing change #1 (the geometry import) names every later change that depends on it before anything is dropped (TOR-06-kfpL0JN): in the ledger, #2 (the patch is made from the geometry's faces) and all that follow from the patch. The dialog is titled, for example, "Changes #2 and #9 depend on change #1" and offers **Suppress them all** or **Cancel**. Suppressing a refinement box names every mesh-setting change that depends on it (TOR-06-saEGFwr). The rule is the same as in section 4: a change that would be dropped is named first, and nothing is dropped without a message.
 
 ### 5.2 Why the mesh is marked
 
 A mesh is a product of the geometry, the patches, the domain, the refinement boxes, the material point and the mesh settings. Changing any of them without re-meshing leaves a mesh that does not match the case, and a solve on it would give an answer to a question nobody asked. The refusal prevents that.
 
-## 6. Roll back to change #N `PLANNED`
+## 6. Roll back to change #N `AVAILABLE`
 
 Suppression removes one change. A rollback returns the whole case to the state right after change #N (TOR-06-emazp5M).
 
@@ -196,8 +187,8 @@ Suppression removes one change. A rollback returns the whole case to the state r
 
 ### 6.1 Steps
 
-1. On the row for change #4 click **Roll back to here**. A confirmation dialog names the change and what will be marked.
-2. Confirm. The case equals the state it had after change #4; the requirement is that a state comparison finds 0 differences.
+1. On the row for change #4 click **Roll back to here**. The dialog "Roll back to change #4?" names the change and says "Changes #5 to #12 stay listed, marked "Rolled back" and not applied."
+2. Click **Roll back**. The case equals the state it had after change #4; the requirement is that a state comparison finds 0 differences.
 3. Changes #5 to #12 stay in the table, each marked "Rolled back" and not applied. A new row reads "Rolled back to change #4" with the time (TOR-06-nwapp4B).
 4. Make a new edit, for example set Inlet velocity to 25. It is recorded after the rollback row (TOR-06-9hxOvqI). The "Rolled back" rows stay for audit, and none of them offers a control to apply it by itself.
 
@@ -207,7 +198,7 @@ Change #10 (velocity 20 → 35) depends on #7 (velocity 20). After a rollback to
 
 ### 6.3 Undo rollback
 
-Click **Undo rollback**. The case returns to the exact state from before the rollback, a state comparison again finding 0 differences. Changes #5 to #12 are no longer marked "Rolled back", and a new row records the undo (TOR-06-q2GCtyK).
+Click **Undo rollback** on the row "Rolled back to change #4". It is offered only until the next edit, so do this before step 4 of section 6.1. The case returns to the exact state from before the rollback, a state comparison again finding 0 differences. Changes #5 to #12 are no longer marked "Rolled back", and a new row records the undo (TOR-06-q2GCtyK).
 
 ### 6.4 How the application can promise exact state
 
@@ -231,10 +222,10 @@ $$
 *Assumption: the sizes are invented; read the application's figure. Without single storage of the geometry the store would be $12\times50 = 600$ MB.*
 :::
 
-## 7. Operations the application refuses `PLANNED`
+## 7. Operations the application refuses `AVAILABLE`
 
-- **While a job runs** (TOR-06-xudsVCW): clicking "Roll back to here" or "Suppress this change" during a mesh or solver run is refused and the case stays unchanged. The message names the job and says how to stop it: "{job} is running. Stop it on Run & Monitoring (S-04) — or wait for it to finish — then try again."
-- **After a crash during a rollback** (TOR-06-1nZkFiD): on relaunch the case equals the state before the rollback began, with 0 differences, and no change of the interrupted rollback is partly applied. The rollback is all-or-nothing.
+- **While a job runs** (TOR-06-xudsVCW): during a mesh or solver run, "Roll back to here", "Suppress this change", "Restore this change" and "Undo rollback" are disabled and the case stays unchanged. A notice at the top reads "Suppressing and rolling back are unavailable while a job runs" and "The solver run is running. Stop it on Run & Monitoring (S-04) — or wait for it to finish — then try again." (The tab is named Run & Monitor.)
+- **After a crash during a rollback** (TOR-06-1nZkFiD): on relaunch the case equals the state before the rollback began, with 0 differences, and no change of the interrupted rollback is partly applied. A banner says "The last session stopped in the middle of a roll-back or suppression. …". The rollback is all-or-nothing.
 - **A solve on an out-of-date mesh** (section 5).
 
 ## 8. Credibility record at the end of the session `AVAILABLE`
@@ -254,14 +245,14 @@ After the session you have a case, a run, and a history. Open **View Credibility
 
 The record is for the reader of the report, who was not at your desk. It states what you have shown and, with equal weight, what you have not. The reference library offers entries with stated tolerances (for example the Roache grid convergence data set, tolerance 1 % on the GCI and the observed order); choosing one is a claim, and the tolerance is displayed beside it.
 
-Click **Attach to Report**. The toast "Credibility record attached to the report." appears, and the record shows in the Report Preview of Post-Processing. In the epic, a record for results built before a suppression or a rollback marks them as built on an out-of-date mesh (TOR-06-7j3FtMm).
+Click **Attach to Report**. The toast "Credibility record attached to the report." appears, and the record shows in the Report Preview of Post-Processing. A record for results built before a suppression or a rollback that changed the mesh inputs marks them as built on an out-of-date mesh (TOR-06-7j3FtMm).
 
 ## 9. What if it goes wrong
 
 ::: warning
-**"Not suppressible yet" on a row you need to remove.** The row is a geometry, patch, domain or mesh-setting edit; the screen supports Case Setup rows only. Until the screen wiring lands, undo such an edit by editing the value back: the edit is recorded as a new row, and the record keeps both.
+**"Cannot be suppressed: …" on a row you need to remove.** Read the reason. A mesh run or gate override is a decision and cannot be suppressed; a project edit recorded before snapshots existed cannot be rebuilt. Edit the value back instead: the edit is recorded as a new row, and the record keeps both.
 
-**A dependency dialog on a change you thought was independent.** Read the named dependents. If you proceed with Resolve and Suppress, the diff lists every value that was cleared. If the list is longer than you expected, Cancel and take the dependents out in the order the dialog shows.
+**A dependency dialog on a change you thought was independent.** Read the named dependents. If you proceed with **Suppress them all** or **Resolve and Suppress**, the report lists every value that changed. If the list is longer than you expected, Cancel and take the dependents out in the order the dialog shows.
 
 **The case after a suppression differs from the case you expected.** The diff region is the evidence. If a field you did not expect changed, restore the change with **Restore this change** and look for the dependency.
 
@@ -283,6 +274,7 @@ Click **Attach to Report**. The toast "Credibility record attached to the report
 ## Summary
 
 - Every edit is a numbered row with old and new value and time; nothing is deleted; suppression and restoration are rows of their own.
-- Suppression replays the history without one change and shows a diff; a named dependency must be resolved first. Available now for Case Setup edits.
-- Rollback to change #N, undo rollback, all-kinds suppression, out-of-date mesh text and the solver refusal, snapshot size and crash recovery are specified (TOR-06 scenarios), engine-complete and Planned for the screen.
+- Suppression rebuilds the case without one change and shows a diff; named dependents are suppressed with it or resolved first. It works for Case Setup and project edits.
+- Rollback to change #N keeps later changes for audit; Undo rollback reverses it until the next edit.
+- A suppression or rollback that changes mesh inputs marks the mesh out of date, and the solver refuses to run until you re-mesh.
 - A credibility record that says "Not Done" is the honest output; the work that turns it to "Done" is mesh convergence, a verification basis and a validation basis.

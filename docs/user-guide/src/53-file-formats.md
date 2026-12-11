@@ -107,11 +107,11 @@ Optional fields are omitted when empty (`snapshot`, `before_snapshot`, `category
 |---|---|---|
 | `field_edit` | A Case Setup field changes. | Yes, when it has a `field` and a `new_value` |
 | `case_setup` | Legacy entry of older projects. | No |
-| `project_edit` | A project edit; `category` names the part. | Not yet |
+| `project_edit` | A project edit; `category` names the part. | Yes, when it has a `category` and a `snapshot` |
 | `mesh_quality_override` | The mesh gate is overridden. | No |
 | `recovery_note` | A recovery action. | No |
 | `suppression`, `dependency_resolution`, `restoration` | The matching S-06 action. | No |
-| `rollback`, `rollback_undo` | Engine only. Not written by the screens in 0.1.0. | No |
+| `rollback`, `rollback_undo` | **Roll back to here** and **Undo rollback** on S-06. | No |
 
 : Entry kinds. {#tbl:hist-kinds}
 
@@ -154,9 +154,9 @@ The GUI and a headless sweep that name the same project share this file.
 
 `{ "runs": { "<run-id>": { "code_verification": "<reference key or null>", "validation": "<text or null>" } } }`. The credibility record itself is computed from this file, the studies and the run history.
 
-## Snapshot store: <name>.snapshots/ (engine only)
+## Snapshot store: <name>.snapshots/
 
-Used by the rollback engine. The 0.1.0 screens do not create it.
+Written after every recorded change; used by roll-back and by the suppression of project edits.
 
 ```text
 <name>.snapshots/
@@ -169,7 +169,7 @@ Every write is atomic. A read of an object verifies the hash.
 
 ### Rollback journal: <name>.rollback-journal.json
 
-Written before an all-or-nothing rollback and removed last. It holds `prior_project_object` (the object with the project file's earlier bytes), `history_lines` (the history length before) and `entries_before` (the highest snapshot entry before). If it exists at open, the program restores all three. The five steps are: journal written, snapshot entry and delta written, history entry appended, project file replaced, journal removed.
+Written before an all-or-nothing roll-back or suppression and removed last. It holds `prior_project_object` (the object with the project file's earlier bytes), `history_lines` (the history length before) and `entries_before` (the highest snapshot entry before). If it exists at open, the program restores all three. The five steps are: journal written, snapshot entry and delta written, history entry appended, project file replaced, journal removed.
 
 ## Undo
 

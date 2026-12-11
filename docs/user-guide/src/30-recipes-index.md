@@ -37,8 +37,8 @@ Part IV has two kinds of chapter. The **recipes** (chapter 31) are short: one ta
 | 19 | Export a case and run it from a WSL terminal | files | workaround; no Export command |
 | 20 | Run a headless sweep | command line | `AVAILABLE` (four parameters) |
 | 21 | Sweep over angle of attack | command line | workaround; `PLANNED` |
-| 22 | Suppress a change | History & Trust | `AVAILABLE` for Case Setup edits; other kinds `PLANNED` |
-| 23 | Roll back to change #N and undo | History & Trust | `PLANNED` (epic czhzI0d) |
+| 22 | Suppress a change | History & Trust | `AVAILABLE` |
+| 23 | Roll back to change #N and undo | History & Trust | `AVAILABLE` |
 | 24 | Attach the credibility record to a report | History & Trust, Post-Processing | `AVAILABLE` |
 | 25 | Recover after a crash | startup | `AVAILABLE` |
 
@@ -72,4 +72,3 @@ Some tasks readers expect are not in the application. The recipes say so and giv
 - sweeps vary only `end_time`, `delta_t`, `write_interval` and `kinematic_viscosity`;
 - no on-screen cell-count estimate before meshing;
 - no Export Case command; the case folder is `%TEMP%\stokesfoam-case`;
-- rollback and suppression of geometry, patch, domain and mesh edits are specified and not yet on the screen.

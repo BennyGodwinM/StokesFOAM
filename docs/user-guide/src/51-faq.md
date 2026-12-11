@@ -102,25 +102,21 @@ The tab opens only for a `Converged` run, or for results on disk with no run rec
 
 **Can I move the cut plane?**
 
-No. The plane is fixed, normal to Z, at the middle of the mesh. Use ParaView on the case folder for other slices.
+No. The plane is fixed, normal to Z, at the middle of the mesh. The viewer's **Slice** shows the mesh cut anywhere but reads no values. For other slices with values, use **View > Open in ParaView** (Ctrl+Shift+O, Chapter 29).
 
 ## History, undo and trust
 
 **How do I undo?**
 
-Press Ctrl+Z. Redo is Ctrl+Shift+Z. Undo is refused while meshing or the solver runs, if the mesh on disk is from a different run, and if the case files were edited outside the program.
-
-**Does Ctrl+Y redo?**
-
-No code in the program handles Ctrl+Y. Use Ctrl+Shift+Z.
+Press Ctrl+Z or choose **Edit > Undo**. Redo is Ctrl+Y, Ctrl+Shift+Z or **Edit > Redo**. Undo is refused while meshing or the solver runs, if the mesh on disk is from a different run, and if the case files were edited outside the program.
 
 **What can I suppress in History & Trust?**
 
-Case Setup field edits only. Other rows read `—` or `Not suppressible yet`.
+Case Setup field edits and project edits (geometry, patches, domain, refinement boxes, material point, mesh settings, core count). Mesh runs, gate overrides and actions on the history cannot be. The **Status** column of each row says `Can be suppressed` or `Cannot be suppressed: <reason>` (Chapter 25).
 
 **Can I roll the whole project back to an earlier change?**
 
-Not in 0.1.0. The engine exists, but the screen has no controls for it. It is labelled Planned (Chapter 25).
+Yes. Click **Roll back to here** on the row of the change. Later changes stay listed, marked `Rolled back`. **Undo rollback** reverses it until you make the next edit (Chapter 25).
 
 **What is the GCI study?**
 
@@ -138,7 +134,7 @@ No. The program saves after edits and every autosave interval (default 30 s, 1 t
 
 **Where are the settings stored?**
 
-In `%APPDATA%\StokesFOAM\app-state.json` (Chapter 53).
+In `%APPDATA%\StokesFOAM\app-state.json`, with ParaView's choice in `paraview-settings.json`, Expert mode in `help-prefs.json` and your presets in the `presets` folder beside them (Chapter 27).
 
 **Can I run cases without the window?**
 
@@ -158,7 +154,7 @@ No. It appears in a developer note but is not built.
 
 **Which shortcuts exist?**
 
-Ctrl+O, Ctrl+E, Ctrl+Z, Ctrl+Shift+Z, F5 and Shift+F5 (Chapter 28).
+Ctrl+O, Ctrl+E, Ctrl+Z, Ctrl+Y (or Ctrl+Shift+Z), Ctrl+K, Ctrl+Shift+O, F1, F5, Shift+F5, F11, and Ctrl+=, Ctrl+- and Ctrl+0 for the interface size, plus the 3D viewer's keys. Chapter 28 lists them all.
 
 **Can I use the program with a screen reader?**
 

@@ -66,10 +66,11 @@ The reader errors in "Messages" name the file and the fix.
 
 From top to bottom:
 
+1. The ParaView bar (**Open in ParaView** and **More…**, Chapter 29) and, when the mesh is out of date, the notice `Mesh out of date` (Chapter 25).
 1. Buttons **Add Cut Plane**, **Export Report…** (hover text `Ctrl+E`), **Pick at Plane Centre**, **Reload Results**.
 2. The run line, for example `Run 1 · Converged at iteration 312`, then any warning or report status.
 3. The list **Colour by**.
-4. The viewport with the coloured mesh, and below it the colour legend, the cut plane line `Cut plane: z = <value> m`, and the hint `Click a point in the viewport to read a field value there.`
+4. The 3D viewer with the coloured mesh (@sec:tour-viewer), and below it the colour legend, the cut plane line `Cut plane: z = <value> m`, and the hint `Click a point in the viewport to read a field value there.`
 5. The point readout, when a point is picked, with the sampling note.
 6. `Fields at time <t> (final time directory)` with one summary line per field.
 7. **Report Preview**.
@@ -87,6 +88,22 @@ From top to bottom:
 **Expected result.** A readout line with the picked point and the value, followed by `Point values are reconstructed linearly at the point from the cell whose centre is nearest it: the cell value plus its gradient times the offset.`
 
 Without a cut plane, **Pick at Plane Centre** says to add one first.
+
+### The 3D viewer on this screen
+
+The view is the 3D viewer of Chapter 4, with its toolbar and menus. The field chosen in **Colour by** appears in the viewer's **Colour** menu as **Result colours**. Choose **Solid colour** or **By patch** there to see the plain surface; choose **Result colours** to return. The viewer's legend, scale bar, view cube and axis triad are under **Display**.
+
+The viewer's **Slice** button and **Tools > CLIP** cut the drawing only. They do not move the cut plane of **Add Cut Plane**, and a click reads values on the cut plane, not on the viewer's slice.
+
+Enter or Space on the focused viewer picks at the centre of the view; on this screen that reads the value at the centre of the cut plane, as **Pick at Plane Centre** does.
+
+### Procedure: save a picture of the view
+
+1. Set up the view: field, orientation, zoom.
+2. Click **Image…** in the viewer's toolbar.
+3. In the dialog **Export view image**, choose a folder and a name (default `view.png`) and click **Save**.
+
+**Expected result.** The viewer's status reads `Saved <name>`. The PNG is twice the on-screen size of the view, with an opaque background (@sec:tour-viewer-image). For publication pictures with a chosen size, use **Render images** in ParaView (Chapter 29).
 
 ## Derived fields
 
@@ -176,7 +193,7 @@ Entering the tab starts a load on a background thread, so the window stays respo
 
 ## Keyboard operation
 
-All controls are reachable with Tab and Shift+Tab, and Space or Enter presses a button. Clicking a point in the viewport needs a pointer. **Pick at Plane Centre** is the keyboard alternative: it reads the field at the centre of the cut plane. Ctrl+E exports the report from any tab (Chapter 28).
+All controls are reachable with Tab and Shift+Tab, and Space or Enter presses a button. **Pick at Plane Centre**, or Enter on the focused viewer, is the keyboard alternative to clicking a point: it reads the field at the centre of the cut plane. The viewer keys of @tbl:viewer-keys turn and fit the view. Ctrl+E exports the report from any tab (Chapter 28).
 
 ## Worked example: checking a drag value
 
@@ -232,7 +249,7 @@ If they disagree, the usual causes are a different reference area, force monitor
 
 - Use **Colour by** velocity or pressure first to confirm that the flow is plausible: stagnation at the nose, acceleration over the body, a wake behind.
 - Compare the Total drag in **Force Breakdown** with the Cd plot of Run & Monitor.
-- The cut plane cannot be moved. For other slices, use ParaView on the case folder.
+- The cut plane cannot be moved. The viewer's **Slice** shows the mesh cut at any position, but reads no values. For slices with values, use **Open in ParaView** (Ctrl+Shift+O).
 - The case folder is a normal OpenFOAM case. Open it in ParaView for anything this screen cannot do.
 
 ## Common mistakes

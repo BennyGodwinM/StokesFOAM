@@ -4,24 +4,21 @@ title: "S-06 History & Trust"
 
 # S-06 History & Trust {#sec:s06}
 
-The **History & Trust** tab (page heading `History & Trust`) is the audit trail of the project. It lists every recorded change, lets you suppress a Case Setup change and rebuild the case without it, runs a mesh-convergence study, and shows a credibility record for each run.
+The **History & Trust** tab (page heading `History & Trust`) is the audit trail of the project. It lists every recorded change, lets you suppress a change or roll the case back to an earlier change, runs a mesh-convergence study, and shows a credibility record for each run.
 
 It has three regions, top to bottom: the change history, the **Mesh Convergence / GCI Study** and the **Credibility Record**.
-
-::: note
-**Rollback is engine-only in this release.** The libraries behind "Roll back to here" and "Undo rollback" exist (@sec:s06-rollback), but the screen has no such buttons. This chapter describes what you can do today. Rollback appears only in a section marked Planned and never in a procedure.
-:::
 
 ## Purpose
 
 - Show what changed, from what, to what and when.
-- Remove the effect of an earlier Case Setup edit without undoing later ones.
+- Remove the effect of one earlier change without undoing later ones (suppress).
+- Return the whole case to the state after an earlier change (roll back), and undo that.
 - Quantify discretisation error with a three-mesh study.
 - Record how far a run can be trusted, and attach that record to the report.
 
 ## The change history
 
-The tab re-reads the history file every time you open it. The history is stored in `<project>.history.jsonl` (Chapter 53).
+The tab re-reads the history file every time you open it. The history is stored in `<project>.history.jsonl`. After every recorded change the program keeps a snapshot of the case in `<project>.snapshots/` (Chapter 53). Roll-back and the suppression of project edits rebuild the case from these snapshots.
 
 ### States
 
@@ -30,7 +27,7 @@ The tab re-reads the history file every time you open it. The history is stored 
 | **Loading** | `Loading change history…`. It resolves within the same frame. |
 | **Empty** | `No changes recorded yet for this case.` |
 | **Error** | `Could not load the change history: the history log could not be read (<detail>).` / `Open the project folder to check for a lock file.` with **Retry**. |
-| **Populated** | `N changes recorded` and the table. |
+| **Populated** | `N changes recorded`, the snapshot count and size (for example `10 snapshots · 1.25 MB`), and the table. |
 
 : States. {#tbl:25-1-states}
 
@@ -46,31 +43,50 @@ The tab re-reads the history file every time you open it. The history is stored 
 
 | Column | Content |
 |---|---|
-| **#** | The ordinal of the entry, from 1. Suppression and restoration entries take ordinals too. |
-| **Field** | What changed, for example `Inlet velocity (m/s)` or `Patch role (wing)`. |
-| **Old → New** | The value before and after. A missing value shows a dash. |
-| **Time (UTC)** | When it was recorded. Hover shows the full timestamp. |
-| **Actions** | **Suppress this change** or **Restore this change**; the label `Suppressed`; `—` or `Not suppressible yet`. |
+| **#** | The ordinal of the entry, from 1. Suppression, restoration and roll-back entries take ordinals too. |
+| **Field** | What changed, for example `Inlet velocity (m/s)`. Project edits show a category under the text: `Geometry`, `Patch`, `Domain`, `Refinement box`, `Material point`, `Mesh setting`, `Core count` or `Project`. Entries that record an action show its description, for example `Rolled back to change #4`. |
+| **Old → New** | The value before and after. A missing value shows `—`; an empty value `(empty)`. |
+| **Time (UTC)** | `YYYY-MM-DD HH:MM:SS`. Hover shows the full timestamp. |
+| **Status** | `Rolled back` or `Suppressed` when it applies, then `Can be suppressed` or `Cannot be suppressed: <reason>`. |
+| **Actions** | **Suppress this change** or **Restore this change**, and **Roll back to here**. A disabled **Roll back to here** has its reason under it: `Cannot roll back to here: <reason>`. The latest roll-back also has **Undo rollback**. |
 
 : The table. {#tbl:25-2-the-table}
 
-The history records these kinds of event:
+A row marked `Rolled back` has no buttons. It is kept for audit only.
 
-| Source | Example |
+Entries are never rewritten or deleted. Every suppression, restoration, roll-back and undo adds a new entry.
+
+### What the history records
+
+| Source | Field text | Suppressible |
+|---|---|---|
+| Case Setup | `Patch role (<patch>)`, `Inlet velocity (m/s)`, `Turbulence model`, `Monitor forces and moments` and the other wizard fields (Chapter 22) | Yes |
+| Project edits | A description of the edit, with the category Geometry, Patch, Domain, Refinement box, Material point, Mesh setting, Core count or Project | Yes, if a snapshot was kept after it |
+| A mesh run | The resolution the run used (Chapter 21) | No: a decision |
+| A gate override | `Mesh quality gate overridden`, with your justification | No: a decision |
+| Suppression, restoration, roll-back | `Suppression of change #N`, `Restoration of change #N`, `Rolled back to change #N`, `Undid the roll-back to change #N` | No: an action on the history |
+
+: What the history records. {#tbl:s06-sources}
+
+*Source: StokesFOAM 0.1.0 change-history kinds (Chapter 53).*
+
+### Why a change cannot be suppressed
+
+The **Status** column gives the reason in the form `Cannot be suppressed: <reason>`:
+
+| Reason | What to do |
 |---|---|
-| Case Setup field edits | `Inlet velocity (m/s)`, `Patch role (wing)`, `Turbulence model` (Chapter 22). |
-| Project edits | Geometry, patch, domain, refinement box, material point, mesh setting and core-count edits. |
-| Mesh runs | The resolution the run used (Chapter 21). |
-| Gate overrides | `Mesh quality gate overridden`, with your justification. |
-| Suppression and restoration records | Created by the actions below. |
+| `it records an action on the history, not an edit to the case` | Nothing. Suppression, restoration and roll-back entries are not edits. |
+| `it records a decision, not a value that can be rebuilt` | Nothing. Mesh runs and gate overrides are decisions. |
+| `it was rolled back (change #R) and is kept for audit only` | Undo roll-back #R first, if you want the change back. |
+| `it is already suppressed; restore it instead` | Click **Restore this change**. |
+| `it was recorded before the project kept a snapshot of the case after each change, so the case cannot be rebuilt without it` | Nothing. The edit predates snapshots. |
+| `<job> is running; stop it, then try again` | Stop the mesh run or the solver run, or wait for it to end. |
+| `change #5 depends on it` / `changes #5 and #8 depend on it` | Click **Suppress this change** anyway: a dialog offers to suppress them all (below). |
 
-: The table. {#tbl:25-3-the-table}
+: Suppressibility reasons. {#tbl:s06-suppress-reasons}
 
-Entries are never rewritten or deleted. A suppression adds a new entry.
-
-### What can be suppressed
-
-Only Case Setup field edits can be suppressed in this release. Other rows show `—` (mesh runs, overrides, and records) or `Not suppressible yet` (geometry, patch, domain, refinement-box, material-point, mesh-setting and core-count edits). A line under the table says: `Entries marked "—" or "Not suppressible yet" cannot be suppressed: only Case Setup values can be, because the case is rebuilt from them. Rolling back geometry and mesh-setting edits is not available yet.`
+A change depends on an earlier one when it refers to something the earlier one created. For example, an inlet-velocity edit depends on the change that gave a patch the Inlet or Freestream role, and an edit to a refinement box depends on the change that added the box.
 
 ### Procedure: suppress a change
 
@@ -79,9 +95,9 @@ Only Case Setup field edits can be suppressed in this release. Other rows show `
 3. In the dialog **Suppress change #N?** read: `This rebuilds the case as if change #N (<field: old → new>) had never been made. The suppression is recorded as a new change-history entry; "Restore this change" on its row brings it back.`
 4. Click **Suppress**. **Cancel** has focus when the dialog opens, and Escape cancels. Focus returns to the row's button on close.
 
-**Expected result.** A report appears above the table, titled `Change #N suppressed — case rebuilt`. It lists `Fields changed as a result:` in a two-column table (**Field**, **Before → After**), or `No field changed as a result.` The row now shows `Suppressed` and the button **Restore this change**. A new row records the suppression.
+**Expected result.** A report appears above the table. The row now shows `Suppressed` and the button **Restore this change**. A new row records the suppression.
 
-The report then says what happened to the case:
+For a Case Setup edit the report is titled `Change #N suppressed — case rebuilt`. It lists `Fields changed as a result:` in a two-column table (**Field**, **Before → After**), or `No field changed as a result.` It then says what happened to the case:
 
 | Text | Meaning |
 |---|---|
@@ -90,20 +106,74 @@ The report then says what happened to the case:
 | `The rebuilt case is not valid yet: <problem>` / `Open Case Setup to fix it, then click Solve to write the case.` | The values no longer validate, for example because a role is now missing. |
 | `Could not suppress change #N: the case cannot take the rebuilt values (<problem>).` | The suppression was not applied. |
 
-: Procedure: suppress a change. {#tbl:25-4-procedure-suppress-a-change}
+: Case Setup suppression report. {#tbl:25-4-procedure-suppress-a-change}
 
-### Dependencies
+For a project edit the report is titled `Suppressed change #N.` and lists the changed fields in the same way. The case is rebuilt from the snapshots. If the edit changed the geometry or a mesh setting, the mesh is marked out of date (below).
 
-A value change can depend on an earlier change. An inlet-velocity edit depends on the change that gave a patch the Inlet or Freestream role. If you try to suppress the role change, the dialog is titled `Change #X depends on change #N` and says that change #X applies to patch "<p>", whose role was set by change #N. The dialog lists each dependent change and ends: `"Resolve and Suppress" clears that dependency on change #N, then suppresses it. Resolve this before suppressing.` Click **Resolve and Suppress**, or **Cancel**. When several changes depend on it, the title reads `Changes #X, #Y depend on change #N`. The report afterwards says `Change #X no longer depends on change #N.` for each one.
+### Suppressing a change that others depend on
+
+**Project edits.** When later changes depend on the change, **Suppress this change** opens a dialog titled after them, for example `Changes #5 and #8 depend on change #3` (with more than six: `N changes depend on change #3`). The body reads: `Change #3 (<description>) cannot be suppressed on its own: the changes below depend on it. "Suppress them all" suppresses change #3 and each of them, rebuilding the case as if none had been made; each is recorded as its own history entry and can be restored. Nothing is suppressed until you choose.` A list names each dependent change. Click **Suppress them all**, or **Cancel**.
+
+The report reads `Suppressed change #3 together with changes #5 and #8.`, with a line for each dependent: `Change #5 (<description>) was suppressed with it, because it depends on change #3.`
+
+**Case Setup edits.** The dialog is titled `Change #X depends on change #N` (or `Changes #X, #Y depend on change #N`) and says that change #X applies to patch "<p>", whose role was set by change #N. It ends: `"Resolve and Suppress" clears that dependency on change #N, then suppresses it. Resolve this before suppressing.` Click **Resolve and Suppress**, or **Cancel**. The report then says `Change #X no longer depends on change #N.` for each one. Dependent Case Setup edits are kept, not suppressed.
+
+![The dependency dialog.](img/screens/s06-history-dependency-dialog-dark.png){#fig:s06-dependency width=70% fig-alt="History & Trust dependency dialog naming the dependent changes, with Cancel and the confirm button."}
+
+*Source: StokesFOAM 0.1.0, dark theme.*
 
 ### Procedure: restore a change
 
 1. In the row marked `Suppressed`, click **Restore this change**. No confirmation is asked: a restore is itself the undo of a suppression, and suppressing again undoes it.
 
-**Expected result.** The case is rebuilt with the change in place, a restoration entry is added, and the report reads `Change #N restored — case rebuilt`.
+**Expected result.** The case is rebuilt with the change in place and a restoration entry is added. The report reads `Change #N restored — case rebuilt` for a Case Setup edit, or `Restored change #N.` for a project edit.
+
+### Procedure: roll back to a change {#sec:s06-rollback}
+
+A roll-back returns the case to the state right after an earlier change. Later changes stay in the list, marked `Rolled back`, and are no longer applied.
+
+1. In the row of the change, click **Roll back to here**.
+2. Read the dialog **Roll back to change #N?**: `This returns the case to the state right after change #N (<description>). Changes #a to #b stay listed, marked "Rolled back" and not applied. The roll-back is recorded as a new change-history entry, and "Undo rollback" returns the case to how it is now.`
+3. Click **Roll back**. **Cancel** has focus when the dialog opens, and Escape cancels.
+
+**Expected result.** The report reads `Rolled back to change #N.`, lists `Fields changed as a result:`, and says which changes are now marked `Rolled back`: `kept in the list for audit, not applied.` A new row `Rolled back to change #N` is added.
+
+![The roll-back confirmation.](img/screens/s06-history-rollback-dialog-dark.png){#fig:s06-rollback width=70% fig-alt="Roll back to change #N? dialog with Cancel focused and the Roll back button."}
+
+*Source: StokesFOAM 0.1.0, dark theme.*
+
+**Roll back to here** is disabled, with `Cannot roll back to here: <reason>` under it, when:
+
+| Reason | Meaning |
+|---|---|
+| `the case is already in the state after this change` | It is the newest change. |
+| `it was rolled back by change #B; undo that roll-back first` | The change was rolled back. |
+| `no snapshot of the case was kept after this change, so the case cannot be returned to it` | The change predates snapshots. |
+| `no snapshot of the case as it is now exists to go back to` | No snapshot exists to return to afterwards. |
+| `<job> is running; stop it, then try again` | A mesh or solver run is in progress. |
+
+: Roll-back refusals. {#tbl:s06-rollback-reasons}
+
+### Procedure: undo a roll-back
+
+**Undo rollback** is on the row of the latest roll-back, as long as no edit has been made after it. Hover text: `Return the case to how it was before roll-back #N`.
+
+1. Click **Undo rollback**. No confirmation is asked.
+
+**Expected result.** The report reads `Undid the roll-back to change #N.`, and the changes it marked are `no longer marked "Rolled back"`. A new row records the undo.
+
+### The mesh after a suppression or roll-back
+
+A suppression or roll-back that changes the geometry, patches, domain, refinement boxes, material point or mesh settings makes the existing mesh out of date. Mesh, Run & Monitor and Post-Processing then show the heading `Mesh out of date` and `The mesh is out of date: change #4 (<description>) was suppressed. Next: click "Mesh" on the Mesh Workspace (S-02).` **Run** is refused with `Cannot run the solver: the mesh is out of date, because change #4 (…) was suppressed.` / `Next: click "Mesh" on the Mesh Workspace (S-02), then click Run again.` The credibility record of results built on that mesh carries `Built on an out-of-date mesh: …`.
+
+The mark clears after a new mesh run, or when the mesh inputs again match those the mesh was built from exactly (for example after you restore the change).
+
+### While a job runs
+
+While a mesh run or the solver runs, a notice at the top reads `Suppressing and rolling back are unavailable while a job runs` and `<job> is running. Stop it on Run & Monitoring (S-04) — or wait for it to finish — then try again.` **Suppress this change**, **Restore this change**, **Roll back to here** and **Undo rollback** are disabled. The tab is **Run & Monitor**.
 
 ::: warning
-A suppression rewrites Case Setup values and, if the case had been solved, the case dictionaries. Results of runs already made do not change, and they no longer match the case. Run again after a suppression.
+A suppression or roll-back rewrites the case. Results of runs already made do not change, and they no longer match the case. Run again afterwards.
 :::
 
 ## Mesh Convergence / GCI Study
@@ -173,25 +243,6 @@ A completed record states what was done. It does not certify that the solution i
 :::
 
 
-## What the history records
-
-Every row comes from one of these sources. Case Setup rows carry the field names below, which is what you read in the **Field** column.
-
-| Source | Field text | Suppressible |
-|---|---|---|
-| Case Setup | `Patch role (<patch>)`, `Inlet velocity (m/s)`, `Turbulence intensity (%)`, `Turbulence length scale (m)`, `Kinematic viscosity (m^2/s)`, `Turbulence model`, `Monitor forces and moments` and the other wizard fields | Yes |
-| Geometry, patches, domain, refinement box, material point | A description of the edit, for example a patch name | `Not suppressible yet` |
-| Mesh settings and core count | A description of the edit | `Not suppressible yet` |
-| A mesh run | The resolution the run used | `—` |
-| A gate override | `Mesh quality gate overridden`, with your justification | `—` |
-| A suppression or restoration | A description naming the change | `—` |
-
-: What the history records. {#tbl:s06-sources}
-
-*Source: StokesFOAM 0.1.0 change-history kinds (Chapter 53).*
-
-A field edit that gives a patch a role also records that the patch was created by the change. Later edits that name the patch record that they refer to it. This is how a dependency is found: change #X depends on change #N when #X refers to a patch that #N created.
-
 ## Worked example: suppress an inlet velocity edit
 
 You set the inlet velocity to 20 m/s (44.7 mph), solved, ran, then changed the velocity to 30 m/s (67.1 mph) and want to see the case without the second edit.
@@ -211,7 +262,10 @@ Take the drag coefficient on three meshes with $N_1 = 8.0$, $N_2 = 2.83$ and $N_
 
 1. Representative sizes: $h_i = N_i^{-1/3}$. Here $r_{21} = r_{32} = (8.0/2.83)^{1/3} = 1.41$, which is $\sqrt{2}$.
 2. Differences: $\epsilon_{21} = \phi_2 - \phi_1 = 0.0050$ and $\epsilon_{32} = \phi_3 - \phi_2 = 0.0112$.
-3. Apparent order for a constant ratio and monotone convergence: $p = \ln(\epsilon_{32}/\epsilon_{21}) / \ln r = \ln(2.24)/\ln(1.41) = 2.33$.
+3. Apparent order for a constant ratio and monotone convergence:
+
+   $$p = \frac{\ln(\epsilon_{32}/\epsilon_{21})}{\ln r} = \frac{\ln(2.24)}{\ln(1.41)} = 2.33$$
+
 4. Relative error: $e_{a,21} = |(\phi_1 - \phi_2)/\phi_1| = 0.0179$.
 5. $\mathrm{GCI}_{21} = 1.25 \times 0.0179 / (1.41^{2.33} - 1) = 0.0223 / 1.243 = 1.8\,\%$.
 
@@ -247,31 +301,21 @@ Code verification and validation bases are chosen per run and stored in `<projec
 
 ## Keyboard use
 
-- Tab moves through the row buttons, the study button, the credibility button and the toggle controls.
-- In both history dialogs, Tab stays inside the dialog and Escape picks **Cancel**.
+- Tab moves through the row buttons, the study button, the credibility button and the toggle controls. Disabled row buttons are skipped.
+- In every history dialog, Tab stays inside the dialog and Escape picks **Cancel**.
 - After a dialog closes, focus returns to the button that opened it.
 
 ## Frequently needed answers
 
 | Question | Answer |
 |---|---|
-| Can I delete an entry? | No. The log is append-only. Suppress the Case Setup edit instead. |
-| Does a suppression change my geometry? | No. Only Case Setup values are rebuilt. |
-| Does Edit > Undo write to the history? | Undoing an edit re-records it (Chapter 22). Undo and suppression are separate mechanisms. |
-| Why is my row `Not suppressible yet`? | It records a geometry, patch, domain, refinement-box, material-point, mesh-setting or core-count edit. |
+| Can I delete an entry? | No. The log is append-only. Suppress the change, or roll back past it. |
+| Suppress or roll back? | Suppress removes one change and keeps the later ones. Roll back removes every change after the chosen one. |
+| Does a suppression change my geometry? | It can. Suppressing a geometry, patch, domain or mesh-setting edit rebuilds those, and the mesh is then out of date. |
+| Does Edit > Undo write to the history? | Undoing an edit re-records it (Chapter 22). Undo works on the edit stack of the session; suppression and roll-back work on the recorded history. |
+| Why can my row not be suppressed? | The **Status** column says why (@tbl:s06-suppress-reasons). |
 
 : Quick answers. {#tbl:s06-qa}
-
-## Planned: rollback and snapshots {#sec:s06-rollback}
-
-**New in this release (engine only).** Epic czhzI0d added the engine for rolling the whole project back to any recorded change. Its pieces are present in the libraries:
-
-- a snapshot of the project state after every recorded change, kept in `<project>.snapshots/` with large files stored once by content hash;
-- a rollback that appends a `rollback` entry (intended text `Rolled back to change #N`) and a `rollback_undo` entry to undo it, without rewriting older entries;
-- per-row text `Can be suppressed` or `Cannot be suppressed: <reason>`, and dependencies between changes of every kind;
-- a rule that a suppression or rollback is refused while a mesh or solver job runs, with `<job> is running. Stop it on Run & Monitoring (S-04) — or wait for it to finish — then try again.`
-
-**Not available.** The History & Trust screen of this release does not call this engine. There are no buttons **Roll back to here** or **Undo rollback**, no `Rolled back` label and no snapshot counter, and the application takes no snapshots. Do not look for them. Chapter 53 documents the file layout, and Chapter 54 the status.
 
 ## Messages
 
@@ -281,17 +325,24 @@ Code verification and validation bases are chosen per run and stored in `<projec
 | `Project saves are held (change history unwritable)` | The history file cannot be written. | Fix the folder, or click **Save project anyway** (Chapter 26). |
 | `Change history is behind the saved project` | Edits exist in the project that the history lacks. | Review, then **Hide for now** or **Discard the record…**. |
 | `Could not record the override in the change history: <reason>.` | History not writable at override time. | Fix the folder, retry. |
+| `Could not <action>: <job> is running, and the case must not change under it. The case was left unchanged.` | A job started between the click and the action. | Stop the job, or wait, then try again. |
+| `Could not <action>: <reason>. The case and its change history were left unchanged.` / `Choose another change in History & Trust (S-06), or reopen the screen so the list is read again.` | The change cannot be suppressed or rolled back to, for the reason named. | Choose another change. |
+| `Could not <action>: <reason>. The case and its change history were left unchanged.` / `Check the project folder is writable and the disk is not full, then try again. …` | Writing the case, the history or a snapshot failed. | Fix the folder or free disk space; if it keeps failing, reopen the project. |
+| `The change was recorded, but a snapshot of the case could not be kept (<detail>), so the newest change cannot be rolled back to or suppressed.` | The snapshot folder is not writable or the disk is full. | Fix the folder; later changes keep their snapshots once it is. |
+| `The last session stopped in the middle of a roll-back or suppression. …` / `Open History & Trust (S-06) and do it again if you still want it.` | The program stopped during an action. On opening, the project, history and snapshots were put back to how they were before it began. | Repeat the action if you still want it. |
 
 : Messages. {#tbl:25-6-messages}
 
 ## Tips
 
 - Suppress to ask "what if this edit had not been made", then run again to see the effect.
+- Roll back to try a different direction from an earlier state. **Undo rollback** brings the later changes back as long as you have not edited since.
 - Use the mesh-convergence study on the final configuration, not on a first guess.
 - Attach the credibility record to every report you share.
 
 ## Common mistakes
 
-- Expecting a suppression to change an earlier run.
+- Expecting a suppression or roll-back to change an earlier run.
+- Running the solver on an out-of-date mesh. The program refuses; mesh again first.
 - Reading a Pass verdict as proof. It states the discretisation error estimate only.
 - Running a study with a mesh so coarse that the three meshes are not in the asymptotic range.

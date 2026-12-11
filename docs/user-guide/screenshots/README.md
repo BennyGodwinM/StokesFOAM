@@ -66,6 +66,14 @@ hover or focus highlight is left in a picture.
 | `s04-run-{idle,running,converged,failed}` | Run & Monitor |
 | `s05-post-{empty,populated}` | Post-Processing |
 | `s06-history-{empty,populated,rollback-dialog,dependency-dialog}` | History & Trust |
+| `command-palette` (to capture) | The command palette (Ctrl+K) with a query typed |
+| `detached-window` (to capture) | A tool (Residuals) in a detached window beside the main window |
+| `workspace-layouts` (to capture) | View > Layouts…: the Workspace Layouts window with saved layouts |
+| `viewer-menus` (to capture) | The 3D viewer's toolbar with its View menu open |
+| `help-panel` (to capture) | The help panel (F1) open beside the Mesh screen |
+| `paraview-settings` (to capture) | Settings > ParaView with a Windows and a WSL2 ParaView found |
+| `paraview-split-button` (to capture) | Post-Processing: the ParaView bar with the More… menu open |
+| `paraview-catalyst` (to capture) | Run & Monitor with the Catalyst check box on and ParaView connected |
 
 Each exists as `<name>-dark.png` and `<name>-light.png`. Close-ups, also in both themes:
 
@@ -88,10 +96,9 @@ points of the 1600 x 1000 window); a unit test checks names and that crops fit.
 - **Window chrome.** The captured window has no title bar, and on Linux the native (Win32) menu
   bar is not attached, so File / Edit / View / Help are not in the pictures. Show them from a real
   Windows session if the guide needs them.
-- **`s06-history-rollback-dialog` is missing** until the "Roll back to here" action (epic
-  czhzI0d) is in the History & Trust table. The shot looks for that button and reports `MISSING`
-  without it; rerun the script after the merge and the picture appears. `s06-history-dependency-dialog`
-  (the suppress conflict dialog) exists today.
+- **`s06-history-rollback-dialog` (to capture).** The "Roll back to here" action (epic czhzI0d)
+  is now in the History & Trust table, but the picture has not been captured yet. Chapter 25
+  references it; rerun the script to produce it. `s06-history-dependency-dialog` exists.
 - **Viewport depth.** The wgpu viewport has no depth buffer (issue #121), so triangles overwrite
   in drawing order and hidden faces can show through. The demo wing's triangles are pre-sorted
   far-to-near for the default camera so the picture is shaded correctly either way; it will not

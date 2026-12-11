@@ -20,8 +20,8 @@ For a project named `wing`, the project folder holds the files in @tbl:projects-
 | `wing.runs.json` | The Run History table of Run & Monitor. |
 | `wing.convergence.json` | Mesh-convergence study results. |
 | `wing.credibility.json` | The credibility bases chosen per run. |
-| `wing.snapshots/` | The snapshot store of the rollback engine (engine only; Chapter 53). |
-| `wing.rollback-journal.json` | Present only during a rollback that has not finished (engine only). |
+| `wing.snapshots/` | A snapshot of the case after each recorded change, for roll-back and suppression (Chapter 53). |
+| `wing.rollback-journal.json` | Present only during a roll-back or suppression that has not finished. |
 
 : Files of a project. {#tbl:projects-files}
 

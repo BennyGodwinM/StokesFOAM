@@ -230,9 +230,9 @@ Each entry gives the symptom, the cause and the fix. Where a message appears on 
 
 ### 37. Wrong faces are named
 
-**Cause.** Box-select uses triangle centroids in the XY top view.
+**Cause.** Box-select takes every face whose centre falls in the rectangle as seen in the view, at all depths, including faces behind the ones you see.
 
-**Fix.** Clear the selection and box again.
+**Fix.** Press Escape to clear the selection. Turn the view (view cube or X, Y, Z) so the faces you want are separated from the others, or hide patches you do not want, then box again. Ctrl-click a face to add or remove it.
 
 ### 38. Patch name is refused
 
@@ -676,11 +676,11 @@ Each entry gives the symptom, the cause and the fix. Where a message appears on 
 
 **Fix.** Open Case Setup, fix, click Solve.
 
-### 110. A row shows `Not suppressible yet` or `—`
+### 110. A row shows `Cannot be suppressed: <reason>`
 
-**Cause.** Only Case Setup field edits can be suppressed.
+**Cause.** The reason names it: the row records an action or a decision, is already suppressed or rolled back, predates snapshots, a job runs, or later changes depend on it.
 
-**Fix.** None; Chapter 25.
+**Fix.** Follow the reason (@tbl:s06-suppress-reasons). For dependents, click **Suppress this change** and choose **Suppress them all**.
 
 ### 111. `Choose at least one output quantity.`
 

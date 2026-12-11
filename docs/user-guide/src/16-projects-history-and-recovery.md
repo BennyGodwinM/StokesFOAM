@@ -14,8 +14,8 @@ title: "Projects, History and Recovery"
 - How [rollback]{.idx} and Undo rollback work, and how an interrupted rollback is recovered.
 - How the application marks a mesh and its results [out of date]{.idx}.
 
-::: warning
-**Status of this chapter.** The rollback and suppression engine, the snapshot store and the history requests are implemented. The screens that expose them, and the out-of-date marking on the Mesh, Run & Monitor and Post-Processing screens, are specified in the requirements for the rollback and suppression epic and are not yet built at the time of writing. The sections on rollback, suppression controls and out-of-date marks therefore describe **intended behaviour**. Where the text says "the History & Trust screen shows", read it as the specified behaviour. The crash [recovery]{.idx}, autosave and change-history recording sections describe what the application does now.
+::: note
+This chapter explains how the mechanisms work. Chapter 25 (@sec:s06) gives the procedures and the exact texts of the History & Trust screen.
 :::
 
 ## The project folder
@@ -116,7 +116,7 @@ Because the history is the project's record, it also stands for what you can cla
 
 **Suppression** removes one change from the case as if it had never been made, and keeps the record of it.
 
-The history is not rewritten. The application derives the suppressed state by **[replay]{.idx}**: it takes the recorded changes in order, leaves out the suppressed ones, and rebuilds the case. This is why the log can stay append-only. A suppression is itself an entry (`suppression`), and a later `restoration` entry reverses it. The History & Trust screen shows the rebuilt case and a **diff** against the current case before you confirm.
+The history is not rewritten. The application derives the suppressed state by **[replay]{.idx}**: it takes the recorded changes in order, leaves out the suppressed ones, and rebuilds the case. This is why the log can stay append-only. A suppression is itself an entry (`suppression`), and a later `restoration` entry reverses it. The History & Trust screen asks you to confirm, then reports the fields that changed as a result, each with its value before and after.
 
 ### Dependencies
 
@@ -140,7 +140,7 @@ The search is **transitive**: dependants of dependants are included. @fig:suppre
 
 [^c16sd]: Example numbering. The rules are those of Table @tbl:deps.
 
-If dependants exist, a dialog lists them. You choose **Resolve and Suppress**, which suppresses the change and its dependants together and records the resolution (`dependency_resolution`), or you cancel. Nothing changes until you confirm.
+If dependants exist, a dialog lists them. For a project edit you choose **Suppress them all**, which suppresses the change and each dependant, each recorded as its own entry, or **Cancel**. For a Case Setup edit you choose **Resolve and Suppress**, which clears the dependants' reference to the change, records the resolution (`dependency_resolution`) and suppresses the change alone, or **Cancel**. Nothing changes until you confirm.
 
 ### Why a change cannot be suppressed
 
@@ -148,14 +148,14 @@ Every row of the History & Trust screen states, in visible text, whether it can 
 
 | Text | Reason |
 |---|---|
-| Can be suppressed | |
-| Cannot be suppressed: records an action on the history | The entry is meta |
-| Cannot be suppressed: rolled back (audit only) | A rolled-back change stays for the record |
-| Cannot be suppressed: already suppressed (restore instead) | Use the restore control |
-| Cannot be suppressed: records a decision, not a value that can be rebuilt | A gate override |
-| Cannot be suppressed: recorded before snapshots | An entry from before the snapshot feature |
-| Cannot be suppressed: &lt;job&gt; is running; stop it, then try again | A solver or mesher is active |
-| Cannot be suppressed: change #5 depends on it | A later change needs it (one or more) |
+| `Can be suppressed` | |
+| `Cannot be suppressed: it records an action on the history, not an edit to the case` | The entry is meta, or a recovery note |
+| `Cannot be suppressed: it was rolled back (change #R) and is kept for audit only` | A rolled-back change stays for the record |
+| `Cannot be suppressed: it is already suppressed; restore it instead` | Use **Restore this change** |
+| `Cannot be suppressed: it records a decision, not a value that can be rebuilt` | A mesh run or a gate override |
+| `Cannot be suppressed: it was recorded before the project kept a snapshot of the case after each change, so the case cannot be rebuilt without it` | A project edit from before snapshots |
+| `Cannot be suppressed: <job> is running; stop it, then try again` | `The mesh run` or `The solver run` is active |
+| `Cannot be suppressed: change #5 depends on it` | A later change needs it (`changes #5 and #8 depend on it` for several) |
 
 : Suppressibility messages. {#tbl:suppressibility}
 
@@ -178,11 +178,11 @@ Snapshots contain no absolute paths, so a project folder that moves to another d
 
 ### The blob store
 
-A geometry or mesh file can be large, and most changes do not alter it. Storing a copy with every snapshot would be wasteful. The application stores each large file **once**, in the `blobs/` folder, under a name derived from the SHA-256 hash of its content (`<hash>.bin`). A snapshot refers to the blob by its hash. A hundred snapshots of the same geometry share one blob. The mesh blob is stored in a compact binary format whose first bytes read `SFMESH01`.
+A geometry or mesh file can be large, and most changes do not alter it. Storing a copy with every snapshot would be wasteful. The application stores each large file **once**, in the `objects/` folder, under a name that is the SHA-256 hash of its content. A snapshot refers to the blob by its hash. A hundred snapshots of the same geometry share one blob. The mesh blob is stored in a compact binary format whose first bytes read `SFMESH01`.
 
 ![A project's snapshot folder: one JSON snapshot per change, shared blobs named by hash, and a journal that exists only during a rollback.[^c16sn]](img/figures/snapshot-store.svg){#fig:snapshot-store width=80%}
 
-[^c16sn]: Layout as written by the project-store crate: `snapshots/<id>.json`, `blobs/<sha256>.bin`, `journal.json`.
+[^c16sn]: The figure is schematic. The project-store crate writes `<name>.snapshots/entries/<n>.json`, `<name>.snapshots/deltas/<n>.json` and `<name>.snapshots/objects/<sha256>`; the journal is `<name>.rollback-journal.json` beside the project file (Chapter 53).
 
 The History & Trust screen shows the **number of snapshots** and the **size of the store** in megabytes (1 MB = $10^6$ bytes), so that you can see when the store is growing.
 
@@ -200,7 +200,7 @@ Snapshots survive a restart and a forced stop. They are written with the same cr
 4. It appends a `rollback` entry, "Rolled back to change #N". The entry's snapshot is the target's. Its `before_snapshot` is the state that you left, which is kept.
 5. It clears the journal.
 
-The changes after the target are not deleted. They are marked **Rolled back**, which means they remain in the log for audit and are not part of the current case. There is no control to re-apply one of them on its own. The reason is that they were made against a state that no longer exists, so applying one alone would not reproduce what you had. To get the later state back, undo the rollback.
+The changes after the target are not deleted. They are marked `Rolled back`, which means they remain in the log for audit and are not part of the current case. There is no control to re-apply one of them on its own. The reason is that they were made against a state that no longer exists, so applying one alone would not reproduce what you had. To get the later state back, undo the rollback.
 
 ![A history of ten edits rolled back to change 4. Changes 5 to 10 are marked rolled back; the rollback is entry 11, and a new edit follows.[^c16ht]](img/figures/history-timeline.svg){#fig:history-timeline width=80%}
 
@@ -215,6 +215,8 @@ A rollback is refused, and the case stays unchanged, when:
 - the target is already rolled back;
 - the target is the latest change, because there is nothing to roll back.
 
+The row then shows **Roll back to here** disabled, with `Cannot roll back to here: <reason>` under it (@tbl:s06-rollback-reasons).
+
 ### Undo rollback
 
 Immediately after a rollback, **Undo rollback** restores the exact state from before it, using the `before_snapshot`. It appends a `rollback_undo` entry, "Undid the roll-back to change #N". The option exists only while nothing but meta entries and recovery notes follow the rollback. A **new edit ends it**: after that the state before the rollback is no longer the parent of your current case.
@@ -227,22 +229,22 @@ Changing the case files for the mesh and the Case Setup uses fingerprints, 64-bi
 
 ## Out-of-date marks
 
-A rollback or suppression can change what an existing mesh and its results were built from. The mesh then no longer matches the inputs. The application is meant to treat this explicitly.
+A rollback or suppression can change what an existing mesh and its results were built from. The mesh then no longer matches the inputs. The application marks this explicitly.
 
 **What triggers it.** A rollback or suppression that alters the geometry, patches, domain, refinement boxes, material point or mesh settings. A change to Case Setup values only does not change the mesh.
 
 **What is marked.** The existing mesh and every result built on it.
 
-**Where it is shown.** The Mesh Workspace (S-02), Run & Monitor (S-04) and Post-Processing (S-05) each show text that says the mesh is out of date and names the change that caused it. The credibility record (Chapter 15) marks the affected results as built on an out-of-date mesh.
+**Where it is shown.** The Mesh Workspace (S-02), Run & Monitor (S-04) and Post-Processing (S-05) each show the heading `Mesh out of date` and the text `The mesh is out of date: change #4 (<description>) was suppressed. Next: click "Mesh" on the Mesh Workspace (S-02).` (`rolled back` for a roll-back). The credibility record (Chapter 15) of the affected results carries the line `Built on an out-of-date mesh: …`.
 
-**What is refused.** Clicking Run does not start a solver. The message names the change, for example change #4, and gives the next action: click **Mesh** on the Mesh Workspace (S-02).
+**What is refused.** Clicking Run does not start a solver: `Cannot run the solver: the mesh is out of date, because change #4 (<description>) was suppressed.` / `Next: click "Mesh" on the Mesh Workspace (S-02), then click Run again.`
 
-**When it clears.** Only when a state comparison finds **0 differences** between the current case and the state the mesh was built from. If the comparison finds even one difference, the mark stays. A second rollback that returns the case to the state the mesh was built from clears it, and the mesh is valid again without re-meshing.
+**When it clears.** After a new mesh run, or when a state comparison finds **0 differences** between the current case and the state the mesh was built from. If the comparison finds even one difference, the mark stays. A second rollback that returns the case to the state the mesh was built from clears it, and the mesh is valid again without re-meshing.
 
 ::: example
 **An example sequence.** Change #3 imports a wing, #4 sets a refinement box to level 5, and you mesh and solve. You then suppress #4.
 
-1. The mesh was built with the box. The case inputs now lack it. The mesh is marked out of date, and the three screens say so and name change #4 (the exact wording may differ).
+1. The mesh was built with the box. The case inputs now lack it. The mesh is marked out of date, and the three screens say so and name change #4.
 2. Run is refused with a message that names change #4 and tells you to click Mesh.
 3. If a later action returns the case to exactly the state the mesh was built from, and the state comparison finds 0 differences, the mark clears and the earlier mesh and results are valid again. With even one difference, the mark stays.
 :::

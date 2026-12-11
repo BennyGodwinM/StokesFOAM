@@ -6,14 +6,14 @@ title: "ParaView"
 
 ParaView is the open-source visualisation application most OpenFOAM users already know. StokesFOAM works with the ParaView you install yourself: it finds it, writes the files ParaView needs, and starts it on your case with the view you were looking at. Use ParaView when you need more than the Post-Processing screen offers: several cut planes, iso-surfaces, streamlines, animations through every written time, or publication images.
 
-ParaView is licensed under the BSD 3-Clause licence. It is a separate program: StokesFOAM does not include it, link to it or download it. With no ParaView installed, every ParaView command is disabled and says why; nothing else in StokesFOAM changes.
+ParaView is licensed under the BSD 3-Clause licence. It is a separate program: StokesFOAM does not include it, link to it or download it. With no ParaView installed, every ParaView command is disabled and says why; nothing else in StokesFOAM changes. **Help > About StokesFOAM** carries the notice: `Open in ParaView starts your own ParaView installation as a separate program; ParaView is licensed under the BSD 3-Clause License and is not part of StokesFOAM.` and `StokesFOAM is not approved or endorsed by Kitware, Inc. ParaView is a trademark of Kitware, Inc.`
 
 ## What you need {#sec:paraview-setup}
 
 * **ParaView 5.10 or later.** The default download from <https://www.paraview.org/download/> includes ParaView's Python (`pvpython`, `pvbatch`), which image rendering and CGNS export need. StokesFOAM was checked with ParaView 5.11.2.
 * Either on **Windows** (the usual installer, under `C:\Program Files\ParaView <version>\`) or **inside a WSL2 distribution** (for example `sudo apt install paraview python3-paraview` on Ubuntu; its window appears through WSLg on Windows 11).
 
-StokesFOAM looks for ParaView when it starts, on a background thread:
+StokesFOAM looks for ParaView on a background thread, not at startup. The search starts the first time the Mesh, Run & Monitor or Post-Processing screen is shown, a ParaView command runs, or Settings > ParaView opens. Until it finishes the status chip reads `ParaView: looking…`. It looks in these places:
 
 | Where | How |
 |---|---|
@@ -29,7 +29,7 @@ The version is read from `pvpython --version` (the folder name is used when ther
 
 ## Settings > ParaView {#sec:paraview-settings}
 
-Open it with **File > ParaView Settings…**, or by clicking the ParaView status chip next to any **Open in ParaView** button. Like the other settings pages it is a modal dialog: Escape closes it, Tab stays inside it, and focus returns to the control that opened it.
+Open it with **File > ParaView Settings…**, the command palette (Ctrl+K, **ParaView Settings…**), or by clicking the ParaView status chip next to any **Open in ParaView** button. Like the other settings pages it is a modal dialog: Escape closes it, Tab stays inside it, and focus returns to the control that opened it.
 
 ![Settings > ParaView with a Windows and a WSL2 ParaView found.](img/screens/paraview-settings-dark.png){#fig:paraview-settings width=90%}
 
@@ -58,7 +58,15 @@ With nothing chosen, StokesFOAM uses the newest Windows ParaView, else the newes
 
 ## Open in ParaView {#sec:paraview-open}
 
-The **Open in ParaView** split button sits at the top of the Mesh, Run & Monitor and Post-Processing screens. The button itself opens the current view; the **More…** menu next to it holds the other commands and options. The same command is **View > Open in ParaView** (**Ctrl+Shift+O**), which acts on the open tab. Every command is reachable with the keyboard, and a disabled command says why in its tooltip.
+The ParaView bar sits at the top of the Mesh, Run & Monitor and Post-Processing screens. It has three parts:
+
+* **Open in ParaView**: opens the current view (**Open current view** below).
+* **More…** (hover `More ParaView commands and options`): the other commands of the screen, then the options.
+* The status chip: the ParaView in use, for example `ParaView 5.11.2 (Windows)` or `ParaView 5.11.2 (WSL2 Ubuntu)`; `ParaView: looking…` while the search runs; `ParaView: not installed` when none was found. Hover: `The ParaView StokesFOAM starts. Click to open Settings > ParaView.`
+
+The same command is **View > Open in ParaView** (**Ctrl+Shift+O**) and the palette entry **Open in ParaView**, which act on the open tab. On any other tab they switch to Post-Processing and show `There is nothing to open in ParaView on this screen.` / `Open the Mesh, Run & Monitor or Post-Processing tab, then choose View > Open in ParaView again.` Every command is reachable with the keyboard, and a disabled command says why in its tooltip.
+
+While a ParaView job runs (export, images, opening), a row under the bar shows its progress, **Cancel** (hover `Stop this ParaView job. Files already written are kept.`) and **View log** / **Hide log**.
 
 ![The Open in ParaView split button and its menu on Post-Processing.](img/screens/paraview-split-button-dark.png){#fig:paraview-split width=80%}
 
@@ -80,9 +88,19 @@ The **Open in ParaView** split button sits at the top of the Mesh, Run & Monitor
 
 Options in the **More…** menu:
 
-* **Colour map**: Viridis (the app's own map, the default), Brand blue, Brand diverging (blue to amber; suggested for a field that changes sign), Cool to warm. The background and text follow the app's theme.
-* **Add contours**, **Add streamlines**, **Add vector arrows**, **Clip at the cut plane** (Post-Processing): extra filters added to the current view. Contours are drawn at 25, 50 and 75 % of the coloured scalar's range; streamlines are seeded on a line across the inlet side; arrows are scaled by the vector's magnitude.
-* **Export every time step** and **Legacy VTK format** for exports; **Image size** and **Transparent background** for rendered images.
+| Option | Screens | What it does |
+|---|---|---|
+| **Colour map** | all three | `Viridis (matches the app)` (the default), `StokesFOAM blue (sequential)`, `StokesFOAM blue–amber (diverging)` (for a field that changes sign) or `Cool to Warm (diverging)`. The background and text follow the app's theme. |
+| **Add contours (iso-surfaces)** | Post-Processing | Three iso-surfaces of the coloured scalar, at 25, 50 and 75 % of its range. |
+| **Add streamlines** | Post-Processing | Streamlines of the coloured vector field, seeded across the inlet side. |
+| **Add vector arrows** | Post-Processing | Arrows of the coloured vector field, scaled by its magnitude. |
+| **Clip at the cut plane** | Post-Processing | Also cuts the case away on one side of the cut plane. |
+| **Image size** | Post-Processing | `1280 × 720`, `1920 × 1080 (Full HD)`, `2560 × 1440` or `3840 × 2160 (4K)` for **Render images**. |
+| **Transparent background** | Post-Processing | Renders images with a transparent background (PNG alpha). |
+| **Export every time step** | Run & Monitor, Post-Processing | VTK and CGNS exports write every time the run wrote, not only the latest. |
+| **Legacy VTK format** | all three | Writes legacy `.vtk` files instead of XML. Shown as `Legacy VTK format (not available)` with OpenFOAM 11, with the reason on hover. |
+
+: Options in the More… menu. {#tbl:paraview-options}
 
 What StokesFOAM writes, all inside the case folder:
 
@@ -117,9 +135,9 @@ A decomposed case (only `processor*` folders have results) is opened as decompos
 There are two ways to watch a run in ParaView:
 
 * **Live reload** (any OpenFOAM, any ParaView 5.10+ with Python): **Open current view** on Run & Monitor starts ParaView with a live-reload script. ParaView checks the case for new time folders and reloads when the solver writes one. You see each *written* time step.
-* **Catalyst** (OpenFOAM v2406 only): the check box **Stream to ParaView while solving (Catalyst)** on Run & Monitor adds OpenFOAM's `catalyst` function object to the case (`system/stokesfoam-catalyst`, `system/stokesfoam-catalyst.py`, and one `#include` line in `controlDict`'s `functions`). Then **Connect ParaView (Catalyst live)** starts ParaView listening on port 22222, and the solver sends every time step as it is computed. Turning the box off removes exactly that line.
+* **Catalyst** (OpenFOAM v2406 only): the check box **Stream to ParaView while solving (Catalyst)**, in a row under the ParaView bar on Run & Monitor, adds OpenFOAM's `catalyst` function object to the case (`system/stokesfoam-catalyst`, `system/stokesfoam-catalyst.py`, and one `#include` line in `controlDict`'s `functions`). Then **Connect ParaView (Catalyst live)** starts ParaView listening on port 22222, and the solver sends every time step as it is computed. Turning the box off removes exactly that line.
 
-Catalyst needs OpenFOAM v2406 built with its Catalyst adaptor (`libcatalystFoam`, from `$WM_PROJECT_DIR/modules/catalyst`) and ParaView 5.10 or later with Catalyst. Choose **Check** to look for the adaptor. OpenFOAM 11 has no Catalyst function object; the box is disabled and says so. For a Windows ParaView, the solver in WSL2 connects to Windows through WSL's mirrored networking, or the Windows host address under NAT networking; allow `paraview.exe` through the Windows firewall if asked.
+Catalyst needs OpenFOAM v2406 built with its Catalyst adaptor (`libcatalystFoam`, from `$WM_PROJECT_DIR/modules/catalyst`) and ParaView 5.10 or later with Catalyst. Choose **Check** to look for the adaptor (`Checking for the Catalyst adaptor…` while it runs). OpenFOAM 11 has no Catalyst function object; the box is disabled and says so. While a run is in progress the box cannot be changed: it shows its state as text (`…: on` or `…: off`), with the hover `Stop the run to change this; the solver reads it when it starts.` For a Windows ParaView, the solver in WSL2 connects to Windows through WSL's mirrored networking, or the Windows host address under NAT networking; allow `paraview.exe` through the Windows firewall if asked.
 
 ![Run & Monitor with Catalyst on and ParaView connected.](img/screens/paraview-catalyst-dark.png){#fig:paraview-catalyst width=90%}
 
