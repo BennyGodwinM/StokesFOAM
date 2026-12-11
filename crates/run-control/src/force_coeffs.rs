@@ -160,6 +160,8 @@ pub struct ForceCoeffsTail {
     polls_since_search: u32,
     /// The columns the file's header line named (read once it has been tailed).
     columns: Option<CoeffColumns>,
+    /// REL-15: a resumed run reads only a file in a start-time folder at least this late.
+    pub min_start: Option<f64>,
 }
 
 impl ForceCoeffsTail {
@@ -175,7 +177,7 @@ impl ForceCoeffsTail {
                 return TailUpdate::Appended(Vec::new());
             }
             self.polls_since_search = 1;
-            self.path = find_force_coeffs_file(case_dir);
+            self.path = find_force_coeffs_file_from(case_dir, self.min_start);
         }
         let Some(path) = self.path.clone() else {
             return TailUpdate::Appended(Vec::new());
@@ -229,24 +231,52 @@ pub enum TailUpdate {
 /// for a file named either `coefficient.dat` (ESI OpenFOAM v2406) or `forceCoeffs.dat`
 /// (OpenFOAM 11).
 pub fn find_force_coeffs_file(case_dir: &Path) -> Option<PathBuf> {
-    fn walk(dir: &Path) -> Option<PathBuf> {
-        let entries = std::fs::read_dir(dir).ok()?;
+    find_force_coeffs_file_from(case_dir, None)
+}
+
+/// REL-15: like `find_force_coeffs_file`, but a run that wrote several start-time folders
+/// (`postProcessing/<name>/0/`, then `.../500/` after a resume) gives the file in the newest
+/// one. With `min_start`, only folders whose time is at least that count (a resumed run must
+/// not re-read the stopped run's file while its own does not exist yet).
+pub fn find_force_coeffs_file_from(case_dir: &Path, min_start: Option<f64>) -> Option<PathBuf> {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                if let Some(found) = walk(&path) {
-                    return Some(found);
-                }
+                walk(&path, found);
             } else if matches!(
                 path.file_name().and_then(|n| n.to_str()),
                 Some("coefficient.dat") | Some("forceCoeffs.dat")
             ) {
-                return Some(path);
+                found.push(path);
             }
         }
-        None
     }
-    walk(&case_dir.join("postProcessing"))
+    let start_of = |path: &PathBuf| {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let mut found = Vec::new();
+    walk(&case_dir.join("postProcessing"), &mut found);
+    found
+        .into_iter()
+        .filter(|p| match min_start {
+            Some(min) => start_of(p).is_some_and(|t| t >= min),
+            None => true,
+        })
+        .max_by(|a, b| {
+            let (ta, tb) = (
+                start_of(a).unwrap_or(f64::MIN),
+                start_of(b).unwrap_or(f64::MIN),
+            );
+            ta.total_cmp(&tb).then_with(|| b.cmp(a))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +453,31 @@ mod tests {
         let found = find_force_coeffs_file(&dir).expect("should find the file");
         assert_eq!(found, nested.join("forceCoeffs.dat"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REL-15: a resumed run's own start-time folder wins over the stopped run's, and with
+    /// `min_start` the stopped run's file is never picked.
+    #[test]
+    fn test_rel_15_find_force_coeffs_file_prefers_the_newest_start_folder() {
+        let dir = std::env::temp_dir().join(format!("stokesfoam-fc-rel15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for t in ["0", "500", "60"] {
+            let sub = dir.join("postProcessing/forceCoeffs").join(t);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("coefficient.dat"), "").unwrap();
+        }
+        let found = find_force_coeffs_file(&dir).unwrap();
+        assert!(
+            found.ends_with("forceCoeffs/500/coefficient.dat"),
+            "{found:?}"
+        );
+        assert_eq!(find_force_coeffs_file_from(&dir, Some(600.0)), None);
+        let found = find_force_coeffs_file_from(&dir, Some(500.0)).unwrap();
+        assert!(
+            found.ends_with("forceCoeffs/500/coefficient.dat"),
+            "{found:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

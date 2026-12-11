@@ -2516,6 +2516,24 @@ fn record_opened_logs(app: &mut StokesFoamApp) -> Arc<Mutex<Vec<PathBuf>>> {
 /// Given a validated case ready to solve: a project whose Case Setup is solved (the Run &
 /// Monitor tab is enabled), its case written (`system/controlDict` present), single-core, with
 /// Run & Monitoring (S-04) showing.
+/// PHY-23: the initial fields and schemes a case needs to pass the pre-run check (no mesh
+/// patches, so no boundary conditions are needed).
+fn write_runnable_case_files(case_dir: &std::path::Path) {
+    std::fs::create_dir_all(case_dir.join("0")).unwrap();
+    for field in ["U", "p"] {
+        std::fs::write(
+            case_dir.join("0").join(field),
+            "internalField uniform 0;\nboundaryField\n{\n}\n",
+        )
+        .unwrap();
+    }
+    let schemes: String = case_writer::preflight::SCHEME_SECTIONS
+        .iter()
+        .map(|s| format!("{s} {{ default Gauss linear; }}\n"))
+        .collect();
+    std::fs::write(case_dir.join("system/fvSchemes"), schemes).unwrap();
+}
+
 fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui::Context) {
     let dir = unique_dir(label);
     let name = "Run Study";
@@ -2527,6 +2545,7 @@ fn s04_app(label: &str) -> (PathBuf, &'static str, PathBuf, StokesFoamApp, egui:
          endTime         1000;\nwriteControl    timeStep;\nwriteInterval   1;\n",
     )
     .unwrap();
+    write_runnable_case_files(&case_dir);
     let mut app = test_app();
     open_test_project(&mut app, &dir, name);
     app.case_setup.solved = true;
@@ -2687,8 +2706,16 @@ fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
     for i in 1..=500 {
         output_500.extend(iteration_lines(i, 0.01, 0.02));
     }
+    // A real solver writes every field at each write time (PHY-23 checks them on Resume).
     let time_dirs: Vec<(String, String)> = (1..=5)
-        .map(|k| (format!("{}/U", k * 100), "time directory data".to_string()))
+        .flat_map(|k| {
+            ["U", "p"].map(|f| {
+                (
+                    format!("{}/{f}", k * 100),
+                    "internalField uniform 0;\nboundaryField\n{\n}\n".to_string(),
+                )
+            })
+        })
         .collect();
     let solver = StubBackend::new()
         .with_output_per_poll(vec![output_500])
@@ -2748,11 +2775,17 @@ fn test_tor_04_j9u9mft_stop_at_iteration_500_ends_process_and_resumes() {
         run_control::history::RunStatusRecord::Stopped
     );
 
-    // Resume starts the solver again on the same case.
+    // Resume starts the solver again on the same case; REL-15: it continues the same Run
+    // History record instead of starting a new one.
     press_and_release(&ctx, &mut app, &output, RESUME_BUTTON);
     assert_eq!(taken.load(Ordering::SeqCst), 2);
     assert!(app.run_monitoring.is_running());
-    assert_eq!(saved_runs(&dir, name).records.len(), 2);
+    let runs = saved_runs(&dir, name);
+    assert_eq!(runs.records.len(), 1);
+    assert_eq!(
+        runs.records[0].status,
+        run_control::history::RunStatusRecord::Running
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -14172,4 +14205,195 @@ fn test_msh_36_failed_mesh_check_blocks_the_solver_start_until_overridden() {
         .map(|b| b.display_text())
         .unwrap_or_default();
     assert!(!after.contains("failed Max skewness"), "{after}");
+}
+
+/// PHY-23: Given a case whose outlet has no condition for p, When Run is pressed, Then no
+/// solver starts and the banner gives the patch and the field; once the condition is back,
+/// the same Run starts the solver.
+#[test]
+fn test_phy_23_missing_boundary_condition_blocks_the_solver_start() {
+    let (_dir, _name, case_dir, mut app, _ctx) = s04_app("phy23-gate");
+    std::fs::create_dir_all(case_dir.join("constant/polyMesh")).unwrap();
+    std::fs::write(
+        case_dir.join("constant/polyMesh/boundary"),
+        "1\n(\n    outlet\n    {\n        type patch;\n    }\n)\n",
+    )
+    .unwrap();
+    let with_outlet =
+        "internalField uniform 0;\nboundaryField\n{\n    outlet { type zeroGradient; }\n}\n";
+    std::fs::write(case_dir.join("0/U"), with_outlet).unwrap();
+    let backend = StubBackend::new().with_output(iteration_lines(1, 0.5, 0.5));
+    let starts = backend.detached_starts();
+    queue_stub_backends(&mut app, vec![backend]);
+    app.start_solver_run();
+    let banner = app
+        .run_monitoring
+        .error
+        .as_ref()
+        .expect("the start is refused")
+        .display_text();
+    assert!(
+        banner.contains("Patch 'outlet' has no boundary condition for field 'p'"),
+        "{banner}"
+    );
+    assert!(starts.lock().unwrap().is_empty(), "no solver started");
+
+    std::fs::write(case_dir.join("0/p"), with_outlet).unwrap();
+    app.start_solver_run();
+    assert!(
+        app.run_monitoring.is_running(),
+        "{:?}",
+        app.run_monitoring.error
+    );
+}
+
+/// UX Baseline "Destructive actions": Given a solved case whose 0/U was then edited in a text
+/// editor, When Solve is clicked again, Then "Overwrite edited case files?" names 0/U and
+/// nothing is written; Escape (the safe option) keeps the edit; "Overwrite" replaces it.
+#[test]
+fn test_destructive_solve_asks_before_overwriting_hand_edited_case_files() {
+    use crate::screens::case_setup_wizard::OVERWRITE_DIALOG_TITLE;
+    use case_writer::wizard_state::PatchRole;
+    let dir = unique_dir("s03-overwrite");
+    let case_dir = dir.join("case");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Overwrite Study",
+        crate::project::Units::Meters,
+    );
+    meshing::case_writer::write_case(
+        &case_dir,
+        &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+        meshing::case_writer::LengthUnit::Metre,
+        &geometry::domain::DomainBox {
+            upstream_chords: 2.0,
+            downstream_chords: 4.0,
+        },
+        &[],
+        &geometry::patch::PatchSet::default(),
+        [-1.0, 0.5, 0.5],
+        &meshing::resolution_defaults::default_settings(
+            &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+            &geometry::patch::PatchSet::default(),
+        ),
+    )
+    .unwrap();
+    app.mesh.case_dir = case_dir.clone();
+    app.mesh.override_recorded = true;
+    let set_up = |app: &mut StokesFoamApp| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[
+                MeshPatch {
+                    name: "wing".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "domain".to_string(),
+                    patch_type: Some("patch".to_string()),
+                },
+            ],
+        );
+        let w = &mut app.case_setup.wizard;
+        w.patch_roles[0].role = Some(PatchRole::Wall);
+        w.patch_roles[1].role = Some(PatchRole::Freestream);
+        w.inlet_velocity_text = "25".to_string();
+        w.turbulence_intensity_text = "5".to_string();
+        w.turbulence_length_scale_text = "0.01".to_string();
+        app.case_setup.step_index = 3;
+    };
+    app.with_undo_snapshot(set_up);
+    app.active_tab = 2;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert!(
+        app.case_setup.overwrite_confirm.is_none(),
+        "a first Solve asks nothing"
+    );
+    frame(&ctx, &mut app, vec![]);
+
+    // Case Setup is open on its Review step again; meanwhile 0/U is edited in a text editor,
+    // then Solve is clicked.
+    app.case_setup.solved = false;
+    app.with_undo_snapshot(set_up);
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    let edited = "// edited by hand\ninternalField uniform (1 2 3);\n";
+    std::fs::write(case_dir.join("0/U"), edited).unwrap();
+    click(&ctx, &mut app, &output, "Solve");
+    let output = frames_until_visible(&ctx, &mut app, &[OVERWRITE_DIALOG_TITLE]);
+    assert_eq!(app.case_setup.overwrite_confirm, Some(vec!["0/U"]));
+    assert!(text_list(&output)
+        .iter()
+        .any(|t| t.contains("0/U changed outside StokesFOAM")));
+    assert!(!app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+
+    // Escape is Cancel: the edit stays.
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.case_setup.overwrite_confirm.is_none());
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+
+    // Solve again, then Overwrite: the case is written from the wizard.
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    let output = frames_until_visible(&ctx, &mut app, &["Overwrite"]);
+    click(&ctx, &mut app, &output, "Overwrite");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert_ne!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ARC-06.2: the test backend replaces WSL2 through the `--backend stub` setting alone: the
+/// same GUI code detects an installation, starts the run and follows it to convergence, and no
+/// process is started.
+#[test]
+fn test_arc_06_stub_backend_by_setting_runs_the_case() {
+    use crate::cli::Cli;
+    use clap::Parser;
+    let cli = Cli::try_parse_from(["stokesfoam", "--backend", "stub"]).unwrap();
+    assert_eq!(cli.backend, ExecutionBackend::Stub);
+    let cli = Cli::try_parse_from(["stokesfoam"]).unwrap();
+    assert_eq!(cli.backend, ExecutionBackend::Wsl2, "WSL2 by default");
+
+    let (_dir, _name, _case_dir, mut app, ctx) = s04_app("arc06-stub");
+    // Every backend the GUI could reach now is the stub (WSL2 ones would fail on this host).
+    app.solver_backend = Box::new(|i| Box::new(wsl2_bridge::Wsl2Bridge::for_installation(i)));
+    app.use_execution_backend(ExecutionBackend::Stub);
+    settle_detection(&mut app);
+    app.openfoam.choice.chosen = Some(v2406());
+    assert!(app.openfoam.usable().is_ok());
+    app.start_solver_run();
+    assert!(
+        app.run_monitoring.error.is_none(),
+        "{:?}",
+        app.run_monitoring.error
+    );
+    for _ in 0..40 {
+        frame(&ctx, &mut app, vec![]);
+        if !app.run_monitoring.is_running() {
+            break;
+        }
+    }
+    assert_eq!(
+        app.run_monitoring.history.records.last().map(|r| r.status),
+        Some(run_control::history::RunStatusRecord::Converged)
+    );
 }

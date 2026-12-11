@@ -484,6 +484,27 @@ fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation:
 /// The `eframe` app name.
 const APP_ID: &str = "stokesfoam";
 
+impl StokesFoamApp {
+    /// ARC-06: runs OpenFOAM (meshing, solving, installation detection) through `backend`.
+    pub fn use_execution_backend(&mut self, backend: ExecutionBackend) {
+        if backend == ExecutionBackend::Stub {
+            tracing::warn!(
+                "running with the test execution backend: no OpenFOAM process is started"
+            );
+            self.solver_backend = Box::new(|_| Box::new(stub_solver_backend()));
+            self.mesh_backend = Box::new(|_| {
+                Box::new(
+                    stub_backend::StubBackend::new()
+                        .with_golden_snappy_log()
+                        .with_exit_code(0),
+                )
+            });
+            self.openfoam
+                .set_probe(std::sync::Arc::new(stub_backend::FixtureProbe::reference()));
+        }
+    }
+}
+
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
 }
@@ -680,6 +701,37 @@ type QueueBackendFactory = std::sync::Arc<
 >;
 
 /// Makes a backend for the chosen OpenFOAM installation (Epic 5VCJdAl).
+/// ARC-06: what the GUI runs OpenFOAM through. WSL2 is the default; `Stub` is the test
+/// backend (`--backend stub`), which answers like a solver and a mesher without starting any
+/// process — swapped in by this setting alone, with no change to the GUI code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExecutionBackend {
+    #[default]
+    Wsl2,
+    Stub,
+}
+
+/// ARC-06: the test backend's solver — a short steady run whose residuals fall below the
+/// convergence criterion, then a clean exit.
+fn stub_solver_backend() -> stub_backend::StubBackend {
+    let batches = (1..=5u32)
+        .map(|i| {
+            let r = 10f64.powi(-(i as i32 + 1));
+            vec![
+                format!("Time = {i}"),
+                format!("smoothSolver:  Solving for Ux, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("smoothSolver:  Solving for Uy, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("smoothSolver:  Solving for Uz, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("GAMG:  Solving for p, Initial residual = {r}, Final residual = {r}, No Iterations 4"),
+                "ExecutionTime = 0.1 s  ClockTime = 0 s".to_string(),
+            ]
+        })
+        .collect();
+    stub_backend::StubBackend::new()
+        .with_output_per_poll(batches)
+        .with_exit_code(0)
+}
+
 type SolverBackendFactory =
     Box<dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn wsl2_bridge::Backend + Send>>;
 type LogOpener = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
@@ -2346,6 +2398,7 @@ impl StokesFoamApp {
             || self.switch_confirm.is_some()
             || self.unrecorded_confirm_open
             || self.run_monitoring.modal_open()
+            || self.case_setup.modal_open()
             || self.history_trust.modal_open()
             || self.history_trust.convergence.modal_open()
     }
@@ -2717,6 +2770,16 @@ impl StokesFoamApp {
                 app.mesh.render_override_dialog(ctx, &dir, &name);
             }
             app.run_monitoring.render_delete_confirm(ctx);
+            if active_tab == 2 {
+                let case_dir = app.mesh.case_dir.clone();
+                app.case_setup.render_overwrite_confirm(ctx, &case_dir);
+            }
+            // RUN-09: "Clear and restart" starts the run once the user has confirmed.
+            if app.run_monitoring.render_restart_confirm(ctx)
+                && !app.run_monitoring.process_unconfirmed()
+            {
+                app.start_solver_run();
+            }
             if active_tab == 5 {
                 app.history_trust
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
@@ -3070,6 +3133,7 @@ impl eframe::App for StokesFoamApp {
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
+        self.case_setup.filter_modal_input(raw_input);
         self.history_trust.filter_modal_input(raw_input);
         self.history_trust.convergence.filter_modal_input(raw_input);
         self.openfoam.filter_modal_input(raw_input);
@@ -3322,6 +3386,8 @@ impl StokesFoamApp {
     fn render_case_setup_wizard(&mut self, ui: &mut egui::Ui) {
         // TOR-03-vR41Xtr / TOR-03-M4puXO2: lengths are entered in the project's unit.
         self.case_setup.length_unit = self.geometry.length_units().map(Into::into);
+        // Destructive actions: Solve asks before overwriting files edited outside StokesFOAM.
+        self.case_setup.files_as_written = self.case_files_as_written.clone();
         self.case_setup.render_screen(
             ui,
             &self.mesh.case_dir,
@@ -3884,6 +3950,23 @@ impl StokesFoamApp {
             self.run_monitoring.show_refusal(ErrorBanner::new(
                 reason,
                 "Open the Mesh tab to fix the mesh or record an override.",
+                "Dismiss",
+            ));
+            return;
+        }
+        // PHY-23: the case is checked before every start — each field has initial values,
+        // every patch a condition in every field, and the schemes are complete. The first
+        // problem is shown with the patch and field it concerns.
+        let problems = case_writer::preflight::check_case(&self.mesh.case_dir);
+        if let Some(first) = problems.first() {
+            let more = match problems.len() {
+                1 => String::new(),
+                n => format!(" ({} more problem(s) after this one.)", n - 1),
+            };
+            tracing::warn!("pre-run check found {} problem(s)", problems.len());
+            self.run_monitoring.show_refusal(ErrorBanner::new(
+                format!("The case cannot run yet: {}{more}", first.message),
+                "Fix it, then click Run again.",
                 "Dismiss",
             ));
             return;
@@ -4524,7 +4607,7 @@ pub fn window_note(ctx: &egui::Context) -> String {
 /// Launches the GUI. Issue #146: `app_data` (the `--app-data` flag, listed in `--help` under
 /// "Advanced/testing") puts the saved state in that folder and the single-instance lock under a
 /// name of its own (one per folder, however the folder is spelled); `None` is a normal launch.
-pub fn run(app_data: Option<std::path::PathBuf>) {
+pub fn run(app_data: Option<std::path::PathBuf>, backend: ExecutionBackend) {
     let lock_name = match &app_data {
         Some(dir) => single_instance::lock_name_for(dir).unwrap_or_else(|message| {
             eprintln!("{message}");
@@ -4566,7 +4649,9 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 egui_ctx.request_repaint();
             });
-            Ok(Box::new(StokesFoamApp::new(cc, instance_guard, state_file)))
+            let mut app = StokesFoamApp::new(cc, instance_guard, state_file);
+            app.use_execution_backend(backend);
+            Ok(Box::new(app))
         }),
     );
 }

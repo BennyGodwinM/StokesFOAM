@@ -41,8 +41,8 @@ pub const PICK_HINT: &str = "Click a point in the viewport to read a field value
 /// How the point readout's values are obtained (TOR-05-z7SkUGs "at that exact point").
 pub const SAMPLING_NOTE: &str = "Point values are reconstructed linearly at the point from the \
      cell whose centre is nearest it: the cell value plus its gradient times the offset.";
-/// UX Baseline "Progress feedback": a load lasting this long offers Cancel.
-pub const CANCEL_AFTER: Duration = Duration::from_secs(10);
+/// UX Baseline "Progress feedback" / BAS-07: a load lasting this long offers Cancel.
+pub const CANCEL_AFTER: Duration = crate::screens::mesh_workspace::CANCEL_AFTER;
 /// Re-reads the case from disk (fields, derived fields, forces output) — the next action every
 /// "unavailable" message on the Populated state names.
 pub const RELOAD_LABEL: &str = "Reload Results";

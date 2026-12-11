@@ -67,8 +67,19 @@ impl WizardStep {
     }
 }
 
+/// UX Baseline "Destructive actions": the title of the confirmation Solve shows before it
+/// overwrites case files that were edited outside StokesFOAM.
+pub const OVERWRITE_DIALOG_TITLE: &str = "Overwrite edited case files?";
+
 #[derive(Default)]
 pub struct CaseSetupWizard {
+    /// The Case Setup files as StokesFOAM last left them (kept by `gui.rs`); a file that
+    /// differs on disk was edited by someone else, and Solve asks before overwriting it.
+    pub files_as_written: Option<crate::case_files::SetupFileStamps>,
+    /// The edited files Solve is waiting to overwrite ("Overwrite edited case files?").
+    pub overwrite_confirm: Option<Vec<&'static str>>,
+    overwrite_needs_initial_focus: bool,
+    overwrite_focus: crate::widgets::modal::ModalFocus,
     pub state: ScreenState,
     pub wizard: WizardState,
     pub step_index: usize,
@@ -290,26 +301,96 @@ impl CaseSetupWizard {
                     self.commit_edits();
                 }
                 if solve {
-                    match case_writer::dict_writer::write_case(
-                        case_dir,
-                        &self.wizard,
-                        self.length_unit,
-                    ) {
-                        Ok(()) => {
-                            tracing::info!("case setup: case written");
-                            self.solved = true;
-                            self.written_stamp = Some(crate::case_files::setup_stamp(case_dir));
-                        }
-                        Err(errors) => {
-                            for error in &errors {
-                                tracing::error!("case setup: {}", error.message);
-                            }
-                            self.error_messages = errors.into_iter().map(|e| e.message).collect();
-                            self.state = ScreenState::Error;
-                        }
+                    // Destructive actions: files changed outside StokesFOAM are never
+                    // overwritten without an explicit yes.
+                    let edited = self
+                        .files_as_written
+                        .as_ref()
+                        .map(|w| w.changed_on_disk(case_dir))
+                        .unwrap_or_default();
+                    if edited.is_empty() {
+                        self.write_solved_case(case_dir);
+                    } else {
+                        self.overwrite_confirm = Some(edited);
+                        self.overwrite_needs_initial_focus = true;
                     }
                 }
             }
+        }
+    }
+
+    /// Writes the case from the wizard (Solve): on success the case is solved; on failure the
+    /// Error state names each problem.
+    pub fn write_solved_case(&mut self, case_dir: &Path) {
+        match case_writer::dict_writer::write_case(case_dir, &self.wizard, self.length_unit) {
+            Ok(()) => {
+                tracing::info!("case setup: case written");
+                self.solved = true;
+                self.written_stamp = Some(crate::case_files::setup_stamp(case_dir));
+            }
+            Err(errors) => {
+                for error in &errors {
+                    tracing::error!("case setup: {}", error.message);
+                }
+                self.error_messages = errors.into_iter().map(|e| e.message).collect();
+                self.state = ScreenState::Error;
+            }
+        }
+    }
+
+    /// Keyboard & focus: the overwrite confirmation is modal.
+    pub fn modal_open(&self) -> bool {
+        self.overwrite_confirm.is_some()
+    }
+
+    /// Call before the frame runs (`eframe::App::raw_input_hook`).
+    pub fn filter_modal_input(&mut self, raw_input: &mut egui::RawInput) {
+        if self.modal_open() {
+            self.overwrite_focus.filter_input(raw_input);
+        }
+    }
+
+    /// UX Baseline "Destructive actions": "Overwrite edited case files?" names the files
+    /// edited outside StokesFOAM. "Cancel" (the safe option) takes initial focus and Escape
+    /// triggers it, leaving every file as it is; only "Overwrite" writes the case.
+    pub fn render_overwrite_confirm(&mut self, ctx: &egui::Context, case_dir: &Path) {
+        let Some(files) = self.overwrite_confirm.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.overwrite_confirm = None;
+            return;
+        }
+        crate::widgets::modal::backdrop(ctx, "case_overwrite_backdrop");
+        let mut cancel = None;
+        let mut overwrite = None;
+        crate::widgets::modal::dialog_window(OVERWRITE_DIALOG_TITLE).show(ctx, |ui| {
+            ui.label(format!(
+                "{} changed outside StokesFOAM since it last wrote {}. Solve replaces {} with \
+                 the Case Setup values, and the edits are lost. This cannot be undone.",
+                files.join(", "),
+                if files.len() == 1 { "it" } else { "them" },
+                if files.len() == 1 { "it" } else { "them" },
+            ));
+            ui.horizontal(|ui| {
+                cancel = Some(ui.button("Cancel"));
+                overwrite = Some(ui.button("Overwrite"));
+            });
+        });
+        let (Some(cancel), Some(overwrite)) = (cancel, overwrite) else {
+            return;
+        };
+        if self.overwrite_needs_initial_focus {
+            cancel.request_focus();
+            self.overwrite_needs_initial_focus = false;
+        }
+        self.overwrite_focus.cycle(ctx, &[cancel.id, overwrite.id]);
+        if cancel.clicked() {
+            self.overwrite_confirm = None;
+        } else if overwrite.clicked() {
+            self.overwrite_confirm = None;
+            tracing::info!("case setup: overwriting {} edited file(s)", files.len());
+            self.write_solved_case(case_dir);
         }
     }
 

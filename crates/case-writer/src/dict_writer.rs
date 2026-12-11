@@ -61,6 +61,39 @@ pub fn inflow_turbulence(inputs: &PhysicalInputs) -> InflowTurbulence {
     }
 }
 
+/// REL-12: how often a steady run writes its results, and how many written times are kept.
+///
+/// A killed or crashed run restarts from its newest written time, so it loses at most
+/// `write_interval` iterations. The interval is a twentieth of the run (so a restart point is
+/// never far behind), between 1 and 100 iterations. `purge_write` keeps only that many newest
+/// written times (OpenFOAM never purges the initial `0` time), so the results on disk stay
+/// bounded however long the run is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestartWritePolicy {
+    pub write_interval: u64,
+    pub purge_write: u32,
+}
+
+impl RestartWritePolicy {
+    /// The most iterations a restart may lose.
+    pub const MAX_WRITE_INTERVAL: u64 = 100;
+    /// Written times kept on disk.
+    pub const KEPT_TIMES: u32 = 5;
+
+    pub fn for_iterations(iterations: u64) -> Self {
+        Self {
+            write_interval: (iterations / 20).clamp(1, Self::MAX_WRITE_INTERVAL),
+            purge_write: Self::KEPT_TIMES,
+        }
+    }
+
+    /// The newest time on disk when a run is killed at iteration `killed_at` (the times
+    /// written so far are the multiples of the interval).
+    pub fn latest_written(&self, killed_at: u64) -> u64 {
+        killed_at - killed_at % self.write_interval
+    }
+}
+
 /// Validates first (never writes a partial case) and, on success, writes every file a
 /// `simpleFoam` run needs with no manual edit required (TOR-03-2PuprqL). Requires the
 /// `system/controlDict` the meshing step writes. `unit` is the project's length unit — the
@@ -112,6 +145,17 @@ pub fn write_case(
     // RUN-08: the solver re-reads controlDict mid-run, so end time, write interval and time
     // step can be changed while it runs.
     let control_dict = set_top_level_entry(control_dict, "runTimeModifiable", "true");
+    // REL-12: results are written often enough that a restart loses at most one write
+    // interval, and only the newest few are kept so the disk does not grow with the run.
+    let policy = RestartWritePolicy::for_iterations(settings.iterations);
+    let control_dict = set_top_level_entry(control_dict, "writeControl", "timeStep");
+    let control_dict = set_top_level_entry(
+        control_dict,
+        "writeInterval",
+        &policy.write_interval.to_string(),
+    );
+    let control_dict =
+        set_top_level_entry(control_dict, "purgeWrite", &policy.purge_write.to_string());
     std::fs::write(&control_dict_path, &control_dict)
         .map_err(|e| io_error("system/controlDict", e))?;
 
@@ -2233,11 +2277,84 @@ mod tests {
         );
         assert!(control.contains("deltaT          1;"));
         assert!(control.contains("runTimeModifiable true;"), "{control}");
+        // REL-12: 2500 iterations write every 100 and keep the newest 5.
+        assert!(control.contains("writeControl    timeStep;"), "{control}");
+        assert!(control.contains("writeInterval   100;"), "{control}");
+        assert!(control.contains("purgeWrite      5;"), "{control}");
+        assert_eq!(
+            control
+                .lines()
+                .filter(|l| l.starts_with("writeInterval"))
+                .count(),
+            1
+        );
 
         state.controls.simplec = false;
         write_case(&dir, &state, M).unwrap();
         assert!(!read(&dir, "system/fvSolution").contains("consistent"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PHY-23: the case Solve writes, for each turbulence model, passes the pre-run check —
+    /// and removing one patch's condition from it fails, naming that patch and field.
+    #[test]
+    fn test_phy_23_written_case_passes_the_pre_run_check() {
+        for model in crate::wizard_state::TurbulenceModel::ALL {
+            let dir = meshed_case_dir(&format!("phy23-{}", model.name()));
+            let mut state = valid_state();
+            state.schemes.turbulence_model = model;
+            write_case(&dir, &state, M).expect("valid state writes");
+            // The mesh's own patch list, as blockMesh/snappyHexMesh write it.
+            let list: String = MESH
+                .iter()
+                .map(|(name, kind, _)| {
+                    format!("    {name}\n    {{\n        type {kind};\n    }}\n")
+                })
+                .collect();
+            std::fs::create_dir_all(dir.join("constant/polyMesh")).unwrap();
+            std::fs::write(
+                dir.join("constant/polyMesh/boundary"),
+                format!(
+                    "FoamFile {{ object boundary; }}\n{}\n(\n{list})\n",
+                    MESH.len()
+                ),
+            )
+            .unwrap();
+            let problems = crate::preflight::check_case(&dir);
+            assert_eq!(problems, [], "{model:?}");
+            let p = read(&dir, "0/p");
+            let start = p.find("    outlet").expect("outlet entry");
+            let end = start + p[start..].find('}').unwrap() + 1;
+            std::fs::write(dir.join("0/p"), format!("{}{}", &p[..start], &p[end..])).unwrap();
+            let problems = crate::preflight::check_case(&dir);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems[0].patch.as_deref(), Some("outlet"));
+            assert_eq!(problems[0].field.as_deref(), Some("p"));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// REL-12.1: a run killed at any iteration restarts from a written time at most one write
+    /// interval back, and the interval is never more than 100 iterations or a twentieth of
+    /// the run.
+    #[test]
+    fn test_rel_12_restart_loses_at_most_one_write_interval() {
+        for iterations in [1, 10, 200, 1000, 2000, 2500, 100_000] {
+            let policy = RestartWritePolicy::for_iterations(iterations);
+            assert!(policy.write_interval >= 1);
+            assert!(policy.write_interval <= RestartWritePolicy::MAX_WRITE_INTERVAL);
+            assert!(policy.write_interval <= iterations.max(20) / 20);
+            assert_eq!(policy.purge_write, 5);
+            for killed_at in 0..=iterations.min(5000) {
+                let latest = policy.latest_written(killed_at);
+                assert!(latest <= killed_at);
+                assert!(
+                    killed_at - latest < policy.write_interval,
+                    "{iterations} {killed_at}"
+                );
+            }
+        }
+        assert_eq!(RestartWritePolicy::for_iterations(1000).write_interval, 50);
     }
 
     /// PHY-07 / PHY-16: an out-of-range control blocks the write and names the field and fix.

@@ -50,6 +50,32 @@ pub struct ImportOutcome {
     pub result: Result<(TriangleMesh, usize), StlError>,
     /// GEO-04: the unit the file's header declares, if any.
     pub declared_unit: Option<Units>,
+    /// GEO-06: non-manifold edges and self-intersecting triangle pairs found on import.
+    pub defects: Option<GeometryDefects>,
+}
+
+/// GEO-06: what the watertight check finds besides open-edge loops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeometryDefects {
+    pub non_manifold_edges: usize,
+    pub self_intersections: usize,
+}
+
+/// GEO-06: the report line for non-manifold edges and self-intersections.
+pub fn geometry_defects_text(d: GeometryDefects) -> String {
+    format!(
+        "{} · {}",
+        count_of(
+            d.non_manifold_edges,
+            "non-manifold edge",
+            "non-manifold edges"
+        ),
+        count_of(
+            d.self_intersections,
+            "self-intersecting triangle pair",
+            "self-intersecting triangle pairs"
+        )
+    )
 }
 
 /// Formats a count with thousands separators: 1000000 -> "1,000,000".
@@ -258,6 +284,9 @@ pub struct GeometryWorkspace {
     pub imported_file_name: Option<String>,
     /// TOR-01-aTvQGp0: the number of open-edge loops the watertight check last found.
     pub watertight_loop_count: usize,
+    /// GEO-06: non-manifold edges and self-intersections of the imported geometry (`None`
+    /// once a repair or wrap has changed it; they are checked again at the next import).
+    pub geometry_defects: Option<GeometryDefects>,
     /// TOR-01-Qok6h54: the result of the last "Repair" action, if one has run.
     pub repair_report: Option<RepairReport>,
 
@@ -367,6 +396,7 @@ impl Default for GeometryWorkspace {
             imported_mesh: None,
             imported_file_name: None,
             watertight_loop_count: 0,
+            geometry_defects: None,
             repair_report: None,
             pending_import: None,
             import_cancelled: Arc::new(AtomicBool::new(false)),
@@ -528,9 +558,14 @@ impl GeometryWorkspace {
         self.import_cancelled.store(false, Ordering::Relaxed);
         let cancelled = Arc::clone(&self.import_cancelled);
         std::thread::spawn(move || {
+            let mut defects = None;
             let result = geometry::stl::parse_cancelable(&path, &cancelled).map(|mesh| {
-                let loops = geometry::watertight::open_edge_loops(&mesh).len();
-                (mesh, loops)
+                let report = geometry::watertight::watertight_report(&mesh);
+                defects = Some(GeometryDefects {
+                    non_manifold_edges: report.non_manifold_edges,
+                    self_intersections: report.self_intersections,
+                });
+                (mesh, report.open_edge_loops)
             });
             let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
             let declared_unit = read_head(&path)
@@ -541,6 +576,7 @@ impl GeometryWorkspace {
                 file_name,
                 result,
                 declared_unit,
+                defects,
             });
         });
         self.pending_import = Some(rx);
@@ -612,6 +648,7 @@ impl GeometryWorkspace {
                 );
                 self.apply_import_unit(&mut mesh, outcome.declared_unit);
                 self.watertight_loop_count = loops;
+                self.geometry_defects = outcome.defects;
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
                 self.transforms.clear();
@@ -707,6 +744,7 @@ impl GeometryWorkspace {
         let report = geometry::repair::repair(mesh);
         self.mesh_revision += 1;
         self.watertight_loop_count = report.remaining_open_loops;
+        self.geometry_defects = None;
         self.repair_report = Some(report);
         Some(report)
     }
@@ -749,6 +787,7 @@ impl GeometryWorkspace {
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
                 self.watertight_loop_count = report.remaining_open_loops;
+                self.geometry_defects = None;
                 self.repair_report = Some(report);
                 self.pending_repair = None;
                 self.repair_started_at = None;
@@ -915,6 +954,7 @@ impl GeometryWorkspace {
                     open_edge_loops_text(report.remaining_open_loops)
                 );
                 self.watertight_loop_count = report.remaining_open_loops;
+                self.geometry_defects = None;
                 self.wrap_report = Some((report, units));
                 self.imported_mesh = Some(wrapped);
                 self.mesh_revision += 1;
@@ -1258,7 +1298,8 @@ impl GeometryWorkspace {
     ) -> (bool /* indicator */, bool /* cancel */) {
         (
             elapsed >= std::time::Duration::from_secs(1),
-            elapsed >= std::time::Duration::from_secs(10),
+            // BAS-07: Cancel comes with the indicator.
+            elapsed >= crate::screens::mesh_workspace::CANCEL_AFTER,
         )
     }
 
@@ -1649,6 +1690,9 @@ impl GeometryWorkspace {
             ));
         }
         ui.label(open_edge_loops_text(self.watertight_loop_count));
+        if let Some(defects) = self.geometry_defects {
+            ui.label(geometry_defects_text(defects));
+        }
 
         if self.pending_repair.is_some() {
             if !self.poll_repair() {
@@ -1987,7 +2031,8 @@ mod tests {
         assert!(!screen.new_project_dialog_open);
     }
 
-    /// TOR-01-1Dpr8YH: progress indicator within 1s, cancel control once past 10s.
+    /// TOR-01-1Dpr8YH / BAS-07: progress indicator within 1 s, and the cancel control with it
+    /// (so also every operation past 10 s).
     #[test]
     fn test_progress_indicator_and_cancel() {
         use std::time::Duration;
@@ -1996,8 +2041,12 @@ mod tests {
             (false, false)
         );
         assert_eq!(
+            GeometryWorkspace::progress_visibility(Duration::from_secs(1)),
+            (true, true)
+        );
+        assert_eq!(
             GeometryWorkspace::progress_visibility(Duration::from_secs(2)),
-            (true, false)
+            (true, true)
         );
         assert_eq!(
             GeometryWorkspace::progress_visibility(Duration::from_secs(11)),
@@ -2206,6 +2255,52 @@ endsolid cube
         );
         assert_eq!(banner.action_label, RETRY_LABEL);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// GEO-06: the watertight report also gives non-manifold edges and self-intersections:
+    /// an STL of two interpenetrating cubes reports intersecting pairs.
+    #[test]
+    fn test_geo_06_import_reports_non_manifold_edges_and_self_intersections() {
+        fn cube(o: f32) -> String {
+            let v = |i: u32| {
+                [
+                    o + (i & 1) as f32,
+                    o + ((i >> 1) & 1) as f32,
+                    o + ((i >> 2) & 1) as f32,
+                ]
+            };
+            let quads = [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ];
+            let mut out = String::new();
+            for q in quads {
+                for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    out.push_str("facet normal 0 0 0\nouter loop\n");
+                    for i in t {
+                        let p = v(i);
+                        out.push_str(&format!("vertex {} {} {}\n", p[0], p[1], p[2]));
+                    }
+                    out.push_str("endloop\nendfacet\n");
+                }
+            }
+            out
+        }
+        let text = format!("solid two\n{}{}endsolid two\n", cube(0.0), cube(0.5));
+        let path = write_temp_stl(&text, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let defects = screen.geometry_defects.expect("checked on import");
+        assert_eq!(defects.non_manifold_edges, 0);
+        assert!(defects.self_intersections > 0, "{defects:?}");
+        let line = geometry_defects_text(defects);
+        assert!(line.starts_with("0 non-manifold edges · "), "{line}");
+        assert!(line.contains("self-intersecting triangle pair"), "{line}");
         let _ = std::fs::remove_file(&path);
     }
 

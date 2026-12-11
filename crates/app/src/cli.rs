@@ -31,6 +31,17 @@ pub struct Cli {
         help_heading = "Advanced/testing"
     )]
     pub app_data: Option<std::path::PathBuf>,
+    // ARC-06: the execution backend is a setting; the GUI code is the same for both.
+    /// What the GUI runs OpenFOAM through: `wsl2` (the default) or `stub`, the test backend,
+    /// which starts no process. Not for normal use.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = crate::gui::ExecutionBackend::Wsl2,
+        conflicts_with = "headless",
+        help_heading = "Advanced/testing"
+    )]
+    pub backend: crate::gui::ExecutionBackend,
 }
 
 #[derive(clap::Subcommand, Debug)]
