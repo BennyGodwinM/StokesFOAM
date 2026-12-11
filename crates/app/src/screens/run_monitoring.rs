@@ -1037,6 +1037,14 @@ impl RunMonitoring {
                 self.run_message = None;
             }
         }
+        // MON-01: the live iteration panel — time step, Courant number and clock time from the
+        // log's latest step (the iteration and run state are on the status line below).
+        if let Some(session) = &self.session {
+            let values = run_control::live_panel::LiveValues::from_log(session.log_text());
+            if values != run_control::live_panel::LiveValues::default() {
+                ui.label(values.panel_text());
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(self.status_text());
             // Issue #84 / UX Baseline "Progress feedback": a decompose or reconstruct stage
