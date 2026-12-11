@@ -200,6 +200,16 @@ pub struct MeshSettings {
     /// which is also what a project saved before shells existed loads as.
     #[serde(default)]
     pub shells: Option<crate::refinement_shells::ShellSettings>,
+    /// GEO-10: the feature-edge angle, degrees — an edge whose two faces' normals differ by
+    /// more is written to `constant/triSurface/geometry.eMesh` for snappyHexMesh to snap to.
+    /// `None` is the declared default (`geometry::features::DEFAULT_FEATURE_ANGLE_DEG`, shown
+    /// labelled on the Mesh Workspace), which is also what an older project loads as.
+    #[serde(default)]
+    pub feature_angle_deg: Option<f64>,
+    /// MSH-03: which of snappyHexMesh's three stages run. All on by default, which is also what
+    /// a project saved before the switches existed loads as.
+    #[serde(default)]
+    pub stages: SnappyStages,
     /// Project files written before issue #55 held one level pair for every surface. Read so
     /// the Mesh Workspace can carry those user-set levels over to each patch
     /// (`MeshSettings::legacy_levels`); never written again.
@@ -207,6 +217,55 @@ pub struct MeshSettings {
     pub legacy_level_min: Option<u32>,
     #[serde(default, rename = "surface_level_max", skip_serializing)]
     pub legacy_level_max: Option<u32>,
+}
+
+/// MSH-03: the three snappyHexMesh stages, each switched on or off by the user
+/// (`castellatedMesh`, `snap`, `addLayers` in `snappyHexMeshDict`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnappyStages {
+    #[serde(default = "stage_on")]
+    pub castellated: bool,
+    #[serde(default = "stage_on")]
+    pub snap: bool,
+    #[serde(default = "stage_on")]
+    pub add_layers: bool,
+}
+
+fn stage_on() -> bool {
+    true
+}
+
+impl Default for SnappyStages {
+    fn default() -> Self {
+        Self {
+            castellated: true,
+            snap: true,
+            add_layers: true,
+        }
+    }
+}
+
+impl SnappyStages {
+    /// Snapping and layer addition work on the castellated mesh, so either needs castellation.
+    /// All three off is allowed: the mesh is then the blockMesh background mesh.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.castellated && (self.snap || self.add_layers) {
+            return Err(
+                "snapping and layer addition need the castellated stage: turn on \
+                 \"Castellated mesh\", or turn off snapping and layer addition"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn flag(on: bool) -> &'static str {
+        if on {
+            "true"
+        } else {
+            "false"
+        }
+    }
 }
 
 /// TOR-02-u3UOhXx: the `addLayersControls` values written for every wall patch. Thicknesses
@@ -224,7 +283,15 @@ pub struct LayerSettings {
     pub final_layer_thickness: f64,
     /// `minThickness`: below this (relative) overall thickness a face gets no layers.
     pub min_thickness: f64,
+    /// MSH-13: an absolute first-layer thickness in metres (from the y-plus calculator). When
+    /// set, layers are sized absolutely (`relativeSizes false`, `firstLayerThickness` with
+    /// `expansionRatio`, and `minThickness` one first layer) instead of relative to the cell.
+    #[serde(default)]
+    pub first_layer_thickness_m: Option<f64>,
 }
+
+/// MSH-13: the largest absolute first-layer thickness accepted, metres.
+pub const MAX_FIRST_LAYER_THICKNESS_M: f64 = 1.0;
 
 /// TOR-02-u3UOhXx declared defaults: 3 layers, growth 1.2, final layer 0.3 and minimum 0.1 of
 /// the local cell size — the `expansionRatio`/`finalLayerThickness`/`minThickness` values of
@@ -238,6 +305,7 @@ impl Default for LayerSettings {
             expansion_ratio: 1.2,
             final_layer_thickness: 0.3,
             min_thickness: 0.1,
+            first_layer_thickness_m: None,
         }
     }
 }
@@ -283,6 +351,14 @@ impl LayerSettings {
                  layer thickness ({})",
                 self.min_thickness, self.final_layer_thickness
             ));
+        }
+        if let Some(t) = self.first_layer_thickness_m {
+            if !(t.is_finite() && t > 0.0 && t <= MAX_FIRST_LAYER_THICKNESS_M) {
+                return Err(format!(
+                    "the first layer thickness ({t} m) must be greater than 0 and at most \
+                     {MAX_FIRST_LAYER_THICKNESS_M} m"
+                ));
+            }
         }
         Ok(())
     }
@@ -378,10 +454,17 @@ impl MeshSettings {
                     .map_err(|p| p.message)?;
             }
         }
+        self.stages.validate()?;
         self.layers.validate()
     }
 
     /// The levels written for surface region `patch`, if the settings hold any.
+    /// GEO-10: the feature-edge angle in use, degrees.
+    pub fn feature_angle(&self) -> f64 {
+        self.feature_angle_deg
+            .unwrap_or(geometry::features::DEFAULT_FEATURE_ANGLE_DEG)
+    }
+
     pub fn levels_for(&self, patch: &str) -> Option<&PatchLevels> {
         self.surface_levels.iter().find(|l| l.patch == patch)
     }
@@ -708,6 +791,14 @@ pub fn write_case(
 
     let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
 
+    let feature_angle = settings.feature_angle();
+    if !(feature_angle > 0.0 && feature_angle < 180.0) {
+        return Err(invalid(format!(
+            "the feature edge angle ({feature_angle}°) must be between 0 and 180 degrees. Set \
+             it on the Mesh Workspace (S-02)."
+        )));
+    }
+
     // Issue #55: no silent defaults — every surface region needs its own levels.
     let regions = surface_regions(mesh, patches);
     let mut region_levels = Vec::with_capacity(regions.len());
@@ -782,6 +873,13 @@ pub fn write_case(
         unit,
         &case_dir.join("constant/triSurface/geometry.stl"),
     )?;
+    // GEO-10: the feature edges snappyHexMesh snaps to, in metres.
+    std::fs::write(
+        case_dir
+            .join("constant/triSurface/")
+            .join(FEATURE_EDGE_FILE),
+        feature_edge_mesh_text(mesh, feature_angle, unit),
+    )?;
     // A closed-surface zone's STL is re-written from the parsed triangles, in metres, under a
     // generated name — never the user's file name or path.
     for (i, surface) in zone_surfaces.iter().enumerate() {
@@ -799,6 +897,37 @@ pub fn write_case(
     }
 
     Ok(())
+}
+
+/// GEO-10: the feature-edge file `snappyHexMeshDict` names, in `constant/triSurface`.
+pub const FEATURE_EDGE_FILE: &str = "geometry.eMesh";
+
+/// GEO-10: `mesh`'s feature edges at `angle_deg` as an OpenFOAM `featureEdgeMesh` (the format
+/// `surfaceFeatureExtract` / `surfaceFeatures` write; both OpenFOAM v2406 and 11 read it): the
+/// used points (in metres) and the edges between them. Written directly, so neither version's
+/// own extraction utility (they differ in name and dictionary) is needed.
+pub fn feature_edge_mesh_text(mesh: &TriangleMesh, angle_deg: f64, unit: LengthUnit) -> String {
+    let edges = geometry::features::feature_edges(mesh, angle_deg);
+    let mut index_of = std::collections::BTreeMap::new();
+    let mut points = String::new();
+    let mut edge_text = String::new();
+    for edge in &edges {
+        let [a, b] = edge.map(|v| {
+            let next = index_of.len();
+            *index_of.entry(v).or_insert_with(|| {
+                let [x, y, z] = mesh.vertices[v as usize].map(|c| unit.to_written_metres(c as f64));
+                points.push_str(&format!("({x} {y} {z})\n"));
+                next
+            })
+        });
+        edge_text.push_str(&format!("({a} {b})\n"));
+    }
+    format!(
+        "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       featureEdgeMesh;\n    object      {FEATURE_EDGE_FILE};\n}}\n\n\
+         // points:\n{}\n(\n{points})\n\n// edges:\n{}\n(\n{edge_text})\n",
+        index_of.len(),
+        edges.len(),
+    )
 }
 
 fn foam_file_header(object: &str) -> String {
@@ -996,20 +1125,42 @@ fn snappy_hex_mesh_dict_text(
     let [px, py, pz] = material_point.map(|p| m(p as f64));
 
     format!(
-        "{header}castellatedMesh true;\nsnap            true;\naddLayers       true;\n\n\
+        "{header}castellatedMesh {castellated};\nsnap            {snap};\naddLayers       {add_layers};\n\n\
          geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n        regions\n        {{\n{region_names}        }}\n    }}\n{shapes}}};\n\n\
-         castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells {max_global_cells};\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
+         castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells {max_global_cells};\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n        {{\n            file \"{FEATURE_EDGE_FILE}\";\n            level {feature_level};\n        }}\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n    nFeatureSnapIter 10;\n    implicitFeatureSnap true;\n    explicitFeatureSnap false;\n    multiRegionFeatureSnap false;\n}};\n\n\
-         addLayersControls\n{{\n    relativeSizes true;\n    layers\n    {{\n{layer_entries}    }}\n    expansionRatio {expansion};\n    finalLayerThickness {final_layer};\n    minThickness {min_thickness};\n    nGrow 0;\n    featureAngle 60;\n    slipFeatureAngle 30;\n    nRelaxIter 3;\n    nSmoothSurfaceNormals 1;\n    nSmoothNormals 3;\n    nSmoothThickness 10;\n    maxFaceThicknessRatio 0.5;\n    maxThicknessToMedialRatio 0.3;\n    minMedialAxisAngle 90;\n    minMedianAxisAngle 90;\n    nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}};\n\n\
+         addLayersControls\n{{\n    relativeSizes {relative_sizes};\n    layers\n    {{\n{layer_entries}    }}\n{thickness_entries}    nGrow 0;\n    featureAngle 60;\n    slipFeatureAngle 30;\n    nRelaxIter 3;\n    nSmoothSurfaceNormals 1;\n    nSmoothNormals 3;\n    nSmoothThickness 10;\n    maxFaceThicknessRatio 0.5;\n    maxThicknessToMedialRatio 0.3;\n    minMedialAxisAngle 90;\n    minMedianAxisAngle 90;\n    nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}};\n\n\
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n    maxConcave 80;\n    minVol 1e-13;\n    minTetQuality 1e-15;\n    minArea -1;\n    minTwist 0.02;\n    minDeterminant 0.001;\n    minFaceWeight 0.05;\n    minVolRatio 0.01;\n    minTriangleTwist -1;\n    nSmoothScale 4;\n    errorReduction 0.75;\n}};\n\n\
          mergeTolerance 1e-6;\n",
         header = foam_file_header("snappyHexMeshDict"),
+        castellated = SnappyStages::flag(settings.stages.castellated),
+        snap = SnappyStages::flag(settings.stages.snap),
+        add_layers = SnappyStages::flag(settings.stages.add_layers),
         between = N_CELLS_BETWEEN_LEVELS,
+        // GEO-10: feature edges are refined to the finest surface level.
+        feature_level = region_levels.iter().map(|l| l.max).max().unwrap_or(0),
         resolve_feature_angle = crate::suggested_fix::SHARP_FEATURE_ANGLE_DEG,
-        expansion = layers.expansion_ratio,
-        final_layer = layers.final_layer_thickness,
-        min_thickness = layers.min_thickness,
+        relative_sizes = SnappyStages::flag(layers.first_layer_thickness_m.is_none()),
+        thickness_entries = layer_thickness_entries(&layers),
     )
+}
+
+/// TOR-02-u3UOhXx / MSH-13: the layer thickness entries of `addLayersControls`. Relative
+/// (the default): `expansionRatio`, `finalLayerThickness`, `minThickness`, each relative to the
+/// local cell. Absolute (a y-plus first layer set): `expansionRatio`, `firstLayerThickness` in
+/// metres and `minThickness` of one first layer — the first-and-expansion specification both
+/// OpenFOAM v2406 and OpenFOAM 11 read when `relativeSizes` is false.
+fn layer_thickness_entries(layers: &LayerSettings) -> String {
+    match layers.first_layer_thickness_m {
+        None => format!(
+            "    expansionRatio {};\n    finalLayerThickness {};\n    minThickness {};\n",
+            layers.expansion_ratio, layers.final_layer_thickness, layers.min_thickness
+        ),
+        Some(t) => format!(
+            "    expansionRatio {};\n    firstLayerThickness {t:e};\n    minThickness {t:e};\n",
+            layers.expansion_ratio
+        ),
+    }
 }
 
 /// TOR-07-NFsnsuB: rescales every `hex (v0 … v7) (nx ny nz)` block's cell counts in a
@@ -1243,6 +1394,8 @@ mod tests {
             "system/blockMeshDict",
             "system/snappyHexMeshDict",
             "constant/triSurface/geometry.stl",
+            // GEO-10: the feature edges are lengths too, written in metres.
+            "constant/triSurface/geometry.eMesh",
         ]
         .map(|f| {
             let text = std::fs::read_to_string(dir.join(f)).expect(f);
@@ -1635,6 +1788,149 @@ mod tests {
         (mesh, patches)
     }
 
+    /// GEO-10: the case carries the geometry's feature edges at the user's angle as an
+    /// `.eMesh` (points in metres) that snappyHexMeshDict's `features` names; a cube in
+    /// millimetres gives exactly 12 edges at 30 degrees, and a bad angle writes nothing.
+    #[test]
+    fn test_geo_10_feature_edges_written_and_named_in_snappy_dict() {
+        let cube = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [100.0, 100.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [0.0, 0.0, 100.0],
+                [100.0, 0.0, 100.0],
+                [100.0, 100.0, 100.0],
+                [0.0, 100.0, 100.0],
+            ],
+            triangles: [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 1, 5, 4],
+                [1, 2, 6, 5],
+                [2, 3, 7, 6],
+                [3, 0, 4, 7],
+            ]
+            .iter()
+            .flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]])
+            .collect(),
+        };
+        let text = feature_edge_mesh_text(&cube, 30.0, LengthUnit::Millimetre);
+        assert!(text.contains("class       featureEdgeMesh;"));
+        assert!(text.contains("// points:\n8\n("), "{text}");
+        assert!(text.contains("// edges:\n12\n("), "{text}");
+        assert!(text.contains("(0.1 0 0)"), "points in metres: {text}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-features-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mesh, patches) = wing_fuselage();
+        let settings = MeshSettings {
+            feature_angle_deg: Some(45.0),
+            ..settings_for(&mesh, &patches)
+        };
+        let domain = DomainBox {
+            upstream_chords: 5.0,
+            downstream_chords: 10.0,
+        };
+        let write = |settings: &MeshSettings| {
+            write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Metre,
+                &domain,
+                &[],
+                &patches,
+                [-2.5, 0.25, 0.75],
+                settings,
+            )
+        };
+        write(&settings).unwrap();
+        let emesh =
+            std::fs::read_to_string(dir.join("constant/triSurface/geometry.eMesh")).unwrap();
+        assert_eq!(
+            emesh,
+            feature_edge_mesh_text(&mesh, 45.0, LengthUnit::Metre)
+        );
+        let snappy = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
+        assert!(snappy.contains("file \"geometry.eMesh\";"), "{snappy}");
+        let max_level = settings.surface_levels.iter().map(|l| l.max).max().unwrap();
+        assert!(snappy.contains(&format!("level {max_level};")), "{snappy}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let bad = MeshSettings {
+            feature_angle_deg: Some(180.0),
+            ..settings_for(&mesh, &patches)
+        };
+        let err = write(&bad).unwrap_err();
+        assert!(err.to_string().contains("feature edge angle"), "{err}");
+        assert!(!dir.join("system/snappyHexMeshDict").exists());
+    }
+
+    /// MSH-03: each snappyHexMesh stage the user turns off is written `false`; snapping or
+    /// layers without castellation is refused with the fix named; older projects load all on.
+    #[test]
+    fn test_msh_03_each_stage_can_be_switched_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-stages-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mesh, patches) = wing_fuselage();
+        let write = |settings: &MeshSettings| {
+            write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Metre,
+                &DomainBox {
+                    upstream_chords: 5.0,
+                    downstream_chords: 10.0,
+                },
+                &[],
+                &patches,
+                [-2.5, 0.25, 0.75],
+                settings,
+            )
+        };
+        for (castellated, snap, add_layers) in [
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            let settings = MeshSettings {
+                stages: SnappyStages {
+                    castellated,
+                    snap,
+                    add_layers,
+                },
+                ..settings_for(&mesh, &patches)
+            };
+            write(&settings).unwrap();
+            let text = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
+            assert_eq!(
+                entry(&text, "castellatedMesh"),
+                vec![castellated.to_string()]
+            );
+            assert_eq!(entry(&text, "snap"), vec![snap.to_string()]);
+            assert_eq!(entry(&text, "addLayers"), vec![add_layers.to_string()]);
+        }
+        let bad = MeshSettings {
+            stages: SnappyStages {
+                castellated: false,
+                snap: true,
+                add_layers: false,
+            },
+            ..settings_for(&mesh, &patches)
+        };
+        let err = write(&bad).unwrap_err().to_string();
+        assert!(err.contains("Castellated mesh"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// HIGH (code review) / TOR-02-LHT4CV6 / TOR-02-u3UOhXx: the written `snappyHexMeshDict`
     /// switches every phase on, uses the validated material point as `locationInMesh` (same
     /// coordinates as the STL and blockMeshDict, `scale 1`), names each patch as a surface
@@ -1654,6 +1950,7 @@ mod tests {
                 expansion_ratio: 1.15,
                 final_layer_thickness: 0.4,
                 min_thickness: 0.05,
+                first_layer_thickness_m: None,
             },
             ..settings_for(&mesh, &patches)
         };
@@ -1706,6 +2003,39 @@ mod tests {
             .collect();
         assert_eq!(solids, vec!["wing", "fuselage", UNNAMED_REGION]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MSH-13: a first-layer thickness from the y-plus calculator switches the layers to
+    /// absolute sizes — `relativeSizes false`, `firstLayerThickness` in metres with the
+    /// expansion ratio, and `minThickness` of one first layer; no relative final thickness.
+    #[test]
+    fn test_msh_13_yplus_first_layer_is_written_as_absolute_layer_sizes() {
+        let layers = LayerSettings {
+            first_layer_thickness_m: Some(2.5e-5),
+            ..Default::default()
+        };
+        assert_eq!(layers.validate(), Ok(()));
+        let text = layer_thickness_entries(&layers);
+        assert_eq!(
+            text,
+            "    expansionRatio 1.2;\n    firstLayerThickness 2.5e-5;\n    minThickness 2.5e-5;\n"
+        );
+        assert!(!text.contains("finalLayerThickness"));
+        for bad in [0.0, -1.0, f64::NAN, 2.0] {
+            let layers = LayerSettings {
+                first_layer_thickness_m: Some(bad),
+                ..Default::default()
+            };
+            assert!(layers
+                .validate()
+                .unwrap_err()
+                .contains("first layer thickness"));
+        }
+        // Unset: the relative entries, exactly as before.
+        assert_eq!(
+            layer_thickness_entries(&LayerSettings::default()),
+            "    expansionRatio 1.2;\n    finalLayerThickness 0.3;\n    minThickness 0.1;\n"
+        );
     }
 
     /// No silent defaults: invalid layer settings or a non-finite material point are refused

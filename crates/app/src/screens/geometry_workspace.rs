@@ -34,9 +34,68 @@ const PREVIEW_EDGE_LIMIT: usize = 20_000;
 const PREVIEW_POINT_BUDGET: usize = 20_000;
 
 /// What a background import thread hands back to the UI thread.
+/// GEO-04: the first bytes of a file, where an exporter writes a unit.
+fn read_head(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    file.take(crate::screens::import_units::HEADER_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    Some(head)
+}
+
 pub struct ImportOutcome {
     pub file_name: Option<String>,
     pub result: Result<(TriangleMesh, usize), StlError>,
+    /// GEO-04: the unit the file's header declares, if any.
+    pub declared_unit: Option<Units>,
+    /// GEO-06: non-manifold edges and self-intersecting triangle pairs found on import.
+    pub defects: Option<GeometryDefects>,
+}
+
+/// GEO-17: what the Repair confirmation says. A repair is one change in the project, so Edit >
+/// Undo restores the unrepaired surface (it used to say it could not be undone).
+pub const REPAIR_CONFIRM_TEXT: &str = "Repair closes every open-edge loop by filling it with \
+     new triangles. This changes the mesh; Edit > Undo (Ctrl+Z) restores the unrepaired surface.";
+
+/// BAS-07: the Cancel button shown while a repair runs past 1 s.
+pub const REPAIR_CANCEL_LABEL: &str = "Cancel repair";
+
+/// GEO-06: what the watertight check finds besides open-edge loops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeometryDefects {
+    pub non_manifold_edges: usize,
+    pub self_intersections: usize,
+}
+
+impl GeometryDefects {
+    /// GEO-06: the non-manifold edges and self-intersections of `mesh` (the watertight check's
+    /// other findings), as on import — also run again after a repair or a wrap.
+    pub fn of(mesh: &TriangleMesh) -> Self {
+        let report = geometry::watertight::watertight_report(mesh);
+        Self {
+            non_manifold_edges: report.non_manifold_edges,
+            self_intersections: report.self_intersections,
+        }
+    }
+}
+
+/// GEO-06: the report line for non-manifold edges and self-intersections.
+pub fn geometry_defects_text(d: GeometryDefects) -> String {
+    format!(
+        "{} · {}",
+        count_of(
+            d.non_manifold_edges,
+            "non-manifold edge",
+            "non-manifold edges"
+        ),
+        count_of(
+            d.self_intersections,
+            "self-intersecting triangle pair",
+            "self-intersecting triangle pairs"
+        )
+    )
 }
 
 /// Formats a count with thousands separators: 1000000 -> "1,000,000".
@@ -193,7 +252,14 @@ pub enum ScreenState {
 pub enum RecoverChoice {
     Recovered,
     Discarded,
+    /// REL-05: list what Recover would change against the last save; the prompt stays open.
+    Compared,
 }
+
+/// REL-05: the heading over the Compare list in the Recover Project? prompt.
+pub const RECOVER_COMPARE_HEADING: &str = "What Recover restores, compared with the last save:";
+/// REL-05: shown by Compare when the recovered state matches the last save.
+pub const RECOVER_COMPARE_SAME: &str = "No differences: the recovered state matches the last save.";
 
 pub struct GeometryWorkspace {
     pub state: ScreenState,
@@ -224,6 +290,13 @@ pub struct GeometryWorkspace {
 
     /// Units selected in the "New Project" dialog alongside the name.
     pub new_project_units: Units,
+    /// GEO-04: the unit the next imported file is read in (`None`: the file's own, else the
+    /// project's).
+    pub import_unit: Option<Units>,
+    /// GEO-04: how the last import's unit was converted, if it was.
+    pub import_note: Option<String>,
+    /// GEO-04: the last import's wrong-unit warning (an implausible part size).
+    pub size_warning: Option<String>,
     /// The folder the "New Project" dialog creates project files in (the user's Documents
     /// folder; a test points it at a scratch folder).
     pub project_dir: std::path::PathBuf,
@@ -238,6 +311,9 @@ pub struct GeometryWorkspace {
     pub imported_file_name: Option<String>,
     /// TOR-01-aTvQGp0: the number of open-edge loops the watertight check last found.
     pub watertight_loop_count: usize,
+    /// GEO-06: non-manifold edges and self-intersections of the imported geometry (`None`
+    /// once a repair or wrap has changed it; they are checked again at the next import).
+    pub geometry_defects: Option<GeometryDefects>,
     /// TOR-01-Qok6h54: the result of the last "Repair" action, if one has run.
     pub repair_report: Option<RepairReport>,
 
@@ -255,8 +331,10 @@ pub struct GeometryWorkspace {
     pub repair_confirm_needs_initial_focus: bool,
     /// The in-flight background repair, polled each frame while `Some` — repair runs on a
     /// background thread like import does, so a large mesh doesn't freeze the UI.
-    pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, RepairReport)>>,
+    pub pending_repair: Option<mpsc::Receiver<(TriangleMesh, RepairReport, GeometryDefects)>>,
     pub repair_started_at: Option<std::time::Instant>,
+    /// BAS-07: shown after the user cancelled a repair.
+    pub repair_note: Option<String>,
 
     /// TOR-01-38BVSPM / TOR-01-HVR247g: the current face selection (click = one face,
     /// ctrl-click = add a face, drag a rectangle on the preview = box-select) and the patches
@@ -311,8 +389,18 @@ pub struct GeometryWorkspace {
     pub recover_focus: ModalFocus,
     /// The "Recover Project?" dialog's (Discard, Recover) button ids, as last rendered.
     pub recover_button_ids: Option<(egui::Id, egui::Id)>,
+    /// REL-05: the prompt's Compare button id, as last rendered.
+    pub recover_compare_id: Option<egui::Id>,
+    /// REL-05: the Compare result shown in the prompt — one line per changed setting (empty:
+    /// no differences), or `Err` with a sentence saying why nothing could be compared.
+    pub recover_comparison: Option<Result<Vec<String>, String>>,
     /// `shared_mesh`'s cache: the mesh revision it was copied at, and the copy.
     pub shared_mesh_cache: std::cell::RefCell<Option<(u64, Arc<TriangleMesh>)>>,
+    /// GEO-05: the transforms applied to the imported geometry since it was imported, in order
+    /// (saved with the project; the change history names each one).
+    pub transforms: Vec<geometry::transform::GeometryTransform>,
+    /// GEO-05: the "Transform geometry" panel's typed values.
+    pub transform_panel: crate::screens::geometry_transform::TransformPanel,
 }
 
 impl Default for GeometryWorkspace {
@@ -333,12 +421,16 @@ impl Default for GeometryWorkspace {
             error: None,
             import_started_at: None,
             new_project_units: Units::Millimeters,
+            import_unit: None,
+            import_note: None,
+            size_warning: None,
             project_dir: Self::default_project_dir(),
             project_just_created: false,
             project: None,
             imported_mesh: None,
             imported_file_name: None,
             watertight_loop_count: 0,
+            geometry_defects: None,
             repair_report: None,
             pending_import: None,
             import_cancelled: Arc::new(AtomicBool::new(false)),
@@ -346,6 +438,7 @@ impl Default for GeometryWorkspace {
             repair_confirm_needs_initial_focus: true,
             pending_repair: None,
             repair_started_at: None,
+            repair_note: None,
             selected_faces: Vec::new(),
             preview_transform: None,
             preview_rect: None,
@@ -372,7 +465,11 @@ impl Default for GeometryWorkspace {
             mesh_revision: 0,
             recover_focus: ModalFocus::default(),
             recover_button_ids: None,
+            recover_compare_id: None,
+            recover_comparison: None,
             shared_mesh_cache: std::cell::RefCell::new(None),
+            transforms: Vec::new(),
+            transform_panel: Default::default(),
         }
     }
 }
@@ -393,8 +490,11 @@ pub fn recover_button_id() -> egui::Id {
 
 /// TOR-01-puC1MPt: a wrap running on a background thread — its result channel, the shared
 /// progress/cancel control, and the project unit its resolution was converted with.
+/// A finished wrap: the wrapped surface, its report and (GEO-06) its re-checked defects.
+pub type WrapOutcome = Result<(TriangleMesh, WrapReport, GeometryDefects), WrapError>;
+
 pub struct PendingWrap {
-    pub rx: mpsc::Receiver<Result<(TriangleMesh, WrapReport), WrapError>>,
+    pub rx: mpsc::Receiver<WrapOutcome>,
     pub control: Arc<WrapControl>,
     pub started_at: std::time::Instant,
     pub units: Units,
@@ -498,13 +598,26 @@ impl GeometryWorkspace {
         self.import_cancelled.store(false, Ordering::Relaxed);
         let cancelled = Arc::clone(&self.import_cancelled);
         std::thread::spawn(move || {
+            let mut defects = None;
             let result = geometry::stl::parse_cancelable(&path, &cancelled).map(|mesh| {
-                let loops = geometry::watertight::open_edge_loops(&mesh).len();
-                (mesh, loops)
+                let report = geometry::watertight::watertight_report(&mesh);
+                defects = Some(GeometryDefects {
+                    non_manifold_edges: report.non_manifold_edges,
+                    self_intersections: report.self_intersections,
+                });
+                (mesh, report.open_edge_loops)
             });
             let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            let declared_unit = read_head(&path)
+                .as_deref()
+                .and_then(crate::screens::import_units::declared_unit);
             // The receiver is gone if the user cancelled; nothing to report then.
-            let _ = tx.send(ImportOutcome { file_name, result });
+            let _ = tx.send(ImportOutcome {
+                file_name,
+                result,
+                declared_unit,
+                defects,
+            });
         });
         self.pending_import = Some(rx);
         self.import_started_at = Some(std::time::Instant::now());
@@ -566,16 +679,19 @@ impl GeometryWorkspace {
         self.pending_import = None;
         self.import_started_at = None;
         match outcome.result {
-            Ok((mesh, loops)) => {
+            Ok((mut mesh, loops)) => {
                 tracing::info!(
                     "geometry: imported {} ({} triangles, {})",
                     outcome.file_name.as_deref().unwrap_or("geometry"),
                     format_count(mesh.triangles.len()),
                     open_edge_loops_text(loops)
                 );
+                self.apply_import_unit(&mut mesh, outcome.declared_unit);
                 self.watertight_loop_count = loops;
+                self.geometry_defects = outcome.defects;
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
+                self.transforms.clear();
                 self.imported_file_name = outcome.file_name;
                 self.repair_report = None;
                 self.patches = PatchSet::default();
@@ -597,6 +713,68 @@ impl GeometryWorkspace {
         }
     }
 
+    /// GEO-04: brings a just-imported mesh into the project unit and checks its size. The
+    /// file's unit is the one picked under "File unit", else the one the file declares, else the
+    /// project's.
+    fn apply_import_unit(&mut self, mesh: &mut TriangleMesh, declared: Option<Units>) {
+        use crate::screens::import_units;
+        let project = self.length_units();
+        let (file_unit, how) = match (self.import_unit, declared) {
+            (Some(u), _) => (Some(u), "as chosen"),
+            (None, Some(u)) => (Some(u), "as the file declares"),
+            (None, None) => (project, ""),
+        };
+        self.import_note = None;
+        if let (Some(file), Some(proj)) = (file_unit, project) {
+            if file != proj {
+                import_units::convert(mesh, file, proj);
+                let note = format!(
+                    "Read in {file} ({how}) and converted to the project's {proj} (× {}).",
+                    import_units::scale_factor(file, proj)
+                );
+                tracing::info!("geometry: {note}");
+                self.import_note = Some(note);
+            }
+        }
+        self.size_warning = project.or(file_unit).and_then(|unit| {
+            import_units::size_warning(import_units::largest_side_m(mesh, unit), unit)
+        });
+        if let Some(w) = &self.size_warning {
+            tracing::warn!("geometry: {w}");
+        }
+    }
+
+    /// GEO-04: the "File unit" choice for the next import.
+    pub fn render_import_unit(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let label = ui.label("File unit");
+            let text = match self.import_unit {
+                Some(u) => u.to_string(),
+                None => "Automatic (file, else project)".to_string(),
+            };
+            egui::ComboBox::from_id_source("import_file_unit")
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut self.import_unit,
+                        None,
+                        "Automatic (file, else project)",
+                    );
+                    for unit in Units::ALL {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut self.import_unit,
+                            Some(unit),
+                            unit.to_string(),
+                        );
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+    }
+
     /// TOR-01-Qok6h54: repairs the imported mesh's open-edge loops in place and records the
     /// report, synchronously. A no-op (returns `None`) when nothing has been imported. Kept for
     /// headless/test use that wants the result immediately; the interactive UI goes through
@@ -604,8 +782,11 @@ impl GeometryWorkspace {
     pub fn repair(&mut self) -> Option<RepairReport> {
         let mesh = self.imported_mesh.as_mut()?;
         let report = geometry::repair::repair(mesh);
+        // GEO-06: the repaired surface is checked again, not just cleared.
+        let defects = GeometryDefects::of(mesh);
         self.mesh_revision += 1;
         self.watertight_loop_count = report.remaining_open_loops;
+        self.geometry_defects = Some(defects);
         self.repair_report = Some(report);
         Some(report)
     }
@@ -621,15 +802,32 @@ impl GeometryWorkspace {
         let Some(mesh) = self.imported_mesh.clone() else {
             return;
         };
+        self.repair_note = None;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut mesh = mesh;
             let report = geometry::repair::repair(&mut mesh);
-            let _ = tx.send((mesh, report));
+            let defects = GeometryDefects::of(&mesh);
+            let _ = tx.send((mesh, report, defects));
         });
         self.pending_repair = Some(rx);
         self.repair_started_at = Some(std::time::Instant::now());
     }
+
+    /// BAS-07: cancels the in-flight repair. The mesh on screen was never touched (the thread
+    /// repairs its own copy), so it stays exactly as it was; the thread's result, when it
+    /// arrives, is discarded.
+    pub fn cancel_repair(&mut self) {
+        if self.pending_repair.take().is_some() {
+            self.repair_started_at = None;
+            self.repair_note = Some(Self::REPAIR_CANCELLED.to_string());
+            tracing::info!("geometry: repair cancelled");
+        }
+    }
+
+    /// Shown after a cancelled repair.
+    pub const REPAIR_CANCELLED: &'static str =
+        "Repair cancelled — the geometry is unchanged. Click Repair to try again.";
 
     /// Applies the background repair's result once it has arrived. Returns `true` once done
     /// (including when there is nothing pending), `false` while still waiting.
@@ -638,7 +836,7 @@ impl GeometryWorkspace {
             return true;
         };
         match rx.try_recv() {
-            Ok((mesh, report)) => {
+            Ok((mesh, report, defects)) => {
                 tracing::info!(
                     "geometry: repaired {}; {} remain; volume change {:.2}%",
                     count_of(report.loops_fixed, "loop", "loops"),
@@ -648,6 +846,7 @@ impl GeometryWorkspace {
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
                 self.watertight_loop_count = report.remaining_open_loops;
+                self.geometry_defects = Some(defects);
                 self.repair_report = Some(report);
                 self.pending_repair = None;
                 self.repair_started_at = None;
@@ -666,6 +865,41 @@ impl GeometryWorkspace {
                 true
             }
         }
+    }
+
+    /// GEO-05: scales, moves, rotates or mirrors the imported geometry (a no-op returning
+    /// `false` when nothing is imported or the numbers are invalid). The material point and the
+    /// refinement boxes move with the geometry (a box stays axis-aligned: after a rotation it is
+    /// the box that bounds the rotated one); the domain follows by itself, being sized from the
+    /// geometry. Patches keep their faces.
+    pub fn apply_transform(&mut self, transform: geometry::transform::GeometryTransform) -> bool {
+        let Some(mesh) = self.imported_mesh.as_mut() else {
+            return false;
+        };
+        if let Err(e) = transform.apply(mesh) {
+            self.transform_panel.error = Some((
+                crate::screens::geometry_transform::TransformField::Single,
+                e.to_string(),
+            ));
+            return false;
+        }
+        let a = transform.affine();
+        let to_f32 = |p: [f64; 3]| p.map(|v| v as f32);
+        let to_f64 = |p: [f32; 3]| p.map(|v| v as f64);
+        self.material_point = to_f32(a.apply(to_f64(self.material_point)));
+        for b in &mut self.refinement_boxes {
+            let h = to_f64(b.half_extents);
+            let mut half = [0.0_f64; 3];
+            for (r, out) in half.iter_mut().enumerate() {
+                *out = (0..3).map(|c| a.m[r][c].abs() * h[c]).sum();
+            }
+            b.center = to_f32(a.apply(to_f64(b.center)));
+            b.half_extents = to_f32(half);
+        }
+        tracing::info!("geometry: {}", transform.label());
+        self.transforms.push(transform);
+        self.mesh_revision += 1;
+        true
     }
 
     /// TOR-01-15Ha9W0: the exact validation error text shown next to the wrap-resolution field.
@@ -712,7 +946,12 @@ impl GeometryWorkspace {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result =
-                geometry::wrap::wrap_surface_with_control(&mesh, resolution, &thread_control);
+                geometry::wrap::wrap_surface_with_control(&mesh, resolution, &thread_control).map(
+                    |(wrapped, report)| {
+                        let defects = GeometryDefects::of(&wrapped);
+                        (wrapped, report, defects)
+                    },
+                );
             let _ = tx.send(result);
         });
         self.wrap_problem = None;
@@ -770,15 +1009,17 @@ impl GeometryWorkspace {
         "Wrapping replaced the surface, so its patch names were cleared. Name the patches again \
          before meshing (Edit > Undo restores the unwrapped surface and its patches).";
 
-    fn finish_wrap(&mut self, result: Result<(TriangleMesh, WrapReport), WrapError>, units: Units) {
+    fn finish_wrap(&mut self, result: WrapOutcome, units: Units) {
         match result {
-            Ok((wrapped, report)) => {
+            Ok((wrapped, report, defects)) => {
                 tracing::info!(
                     "geometry: wrapped surface: {} triangles, {}",
                     format_count(wrapped.triangles.len()),
                     open_edge_loops_text(report.remaining_open_loops)
                 );
                 self.watertight_loop_count = report.remaining_open_loops;
+                // GEO-06: the wrapped surface is checked again, not just cleared.
+                self.geometry_defects = Some(defects);
                 self.wrap_report = Some((report, units));
                 self.imported_mesh = Some(wrapped);
                 self.mesh_revision += 1;
@@ -1123,7 +1364,8 @@ impl GeometryWorkspace {
     ) -> (bool /* indicator */, bool /* cancel */) {
         (
             elapsed >= std::time::Duration::from_secs(1),
-            elapsed >= std::time::Duration::from_secs(10),
+            // BAS-07: Cancel comes with the indicator.
+            elapsed >= crate::screens::mesh_workspace::CANCEL_AFTER,
         )
     }
 
@@ -1368,7 +1610,7 @@ impl GeometryWorkspace {
     }
 
     /// Keyboard & focus: while the "Recover Project?" dialog is open, Tab only cycles its own
-    /// two buttons. Call before the frame runs (`eframe::App::raw_input_hook`).
+    /// three buttons. Call before the frame runs (`eframe::App::raw_input_hook`).
     pub fn filter_recover_modal_input(&mut self, raw_input: &mut egui::RawInput) {
         if self.recover_dialog_open {
             self.recover_focus.filter_input(raw_input);
@@ -1391,18 +1633,42 @@ impl GeometryWorkspace {
         }
         modal::backdrop(ctx, "recover_project_backdrop");
         let mut discard = None;
+        let mut compare = None;
         let mut recover = None;
+        let comparison = self.recover_comparison.clone();
         modal::dialog_window(RECOVER_DIALOG_TITLE).show(ctx, |ui| {
             ui.label(RECOVER_DIALOG_BODY);
+            // REL-05: Compare lists what Recover would change against the last save.
+            match &comparison {
+                None => {}
+                Some(Err(problem)) => {
+                    ui.label(problem);
+                }
+                Some(Ok(lines)) if lines.is_empty() => {
+                    ui.label(RECOVER_COMPARE_SAME);
+                }
+                Some(Ok(lines)) => {
+                    ui.label(egui::RichText::new(RECOVER_COMPARE_HEADING).strong());
+                    egui::ScrollArea::vertical()
+                        .id_source("recover_compare_list")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for line in lines {
+                                ui.label(line);
+                            }
+                        });
+                }
+            }
             ui.horizontal(|ui| {
                 discard = Some(ui.button("Discard"));
+                compare = Some(ui.button("Compare"));
                 recover = Some(
                     ui.push_id(recover_button_id(), |ui| ui.button("Recover"))
                         .inner,
                 );
             });
         });
-        let (Some(discard), Some(recover)) = (discard, recover) else {
+        let (Some(discard), Some(compare), Some(recover)) = (discard, compare, recover) else {
             return;
         };
         if self.recover_needs_initial_focus {
@@ -1416,8 +1682,12 @@ impl GeometryWorkspace {
             self.recover_needs_initial_focus = false;
         }
         self.recover_button_ids = Some((discard.id, recover.id));
-        self.recover_focus.cycle(ctx, &[discard.id, recover.id]);
-        if recover.clicked() {
+        self.recover_compare_id = Some(compare.id);
+        self.recover_focus
+            .cycle(ctx, &[discard.id, compare.id, recover.id]);
+        if compare.clicked() {
+            self.recover_result = Some(RecoverChoice::Compared);
+        } else if recover.clicked() {
             self.recover_dialog_open = false;
             self.recover_result = Some(RecoverChoice::Recovered);
         } else if discard.clicked() {
@@ -1497,6 +1767,15 @@ impl GeometryWorkspace {
         if let Some(summary) = lines.next() {
             ui.label(summary);
         }
+        // GEO-04: the unit conversion made on import, and the wrong-unit warning.
+        if let Some(note) = &self.import_note {
+            ui.label(note);
+        }
+        if let Some(warning) = self.size_warning.clone() {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+            // The unit for importing the file again.
+            self.render_import_unit(ui);
+        }
         if let Some(report) = &self.repair_report {
             ui.label(format!(
                 "Repaired: {} closed · volume change {:.2}%",
@@ -1505,22 +1784,34 @@ impl GeometryWorkspace {
             ));
         }
         ui.label(open_edge_loops_text(self.watertight_loop_count));
+        if let Some(defects) = self.geometry_defects {
+            ui.label(geometry_defects_text(defects));
+        }
 
-        if self.pending_repair.is_some() {
-            if !self.poll_repair() {
-                let elapsed = self
-                    .repair_started_at
-                    .map(|t| t.elapsed())
-                    .unwrap_or_default();
-                let (show_indicator, _) = Self::progress_visibility(elapsed);
-                ui.label("Repairing geometry…");
-                if show_indicator {
-                    ui.spinner();
-                }
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
+        if self.pending_repair.is_some() && !self.poll_repair() {
+            let elapsed = self
+                .repair_started_at
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            let (show_indicator, show_cancel) = Self::progress_visibility(elapsed);
+            ui.label("Repairing geometry…");
+            if show_indicator {
+                ui.spinner();
             }
-        } else if self.watertight_loop_count > 0 && ui.button("Repair").clicked() {
+            // BAS-07: Cancel comes with the progress indicator.
+            if show_cancel && ui.button(REPAIR_CANCEL_LABEL).clicked() {
+                self.cancel_repair();
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(note) = &self.repair_note {
+            ui.label(note.as_str());
+        }
+        if self.pending_repair.is_none()
+            && self.watertight_loop_count > 0
+            && ui.button("Repair").clicked()
+        {
             self.repair_confirm_open = true;
             self.repair_confirm_needs_initial_focus = true;
         }
@@ -1533,11 +1824,7 @@ impl GeometryWorkspace {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        "Repair closes every open-edge loop by filling it with new triangles. \
-                         This changes the mesh in place and can't be undone — re-import the \
-                         file to get the original geometry back.",
-                    );
+                    ui.label(REPAIR_CONFIRM_TEXT);
                     ui.horizontal(|ui| {
                         let cancel = ui.button("Cancel");
                         if self.repair_confirm_needs_initial_focus {
@@ -1557,6 +1844,16 @@ impl GeometryWorkspace {
 
         ui.separator();
         self.render_wrap_panel(ui);
+
+        ui.separator();
+        if self.pending_repair.is_none() && self.pending_wrap.is_none() {
+            if let Some(transform) = self.transform_panel.ui(ui) {
+                self.apply_transform(transform);
+            }
+            for (i, t) in self.transforms.iter().enumerate() {
+                ui.label(format!("{}. {}", i + 1, t.label()));
+            }
+        }
 
         ui.separator();
         ui.label("Drag a rectangle to box-select faces (top view); right-click to name them.");
@@ -1852,7 +2149,8 @@ mod tests {
         assert!(!screen.new_project_dialog_open);
     }
 
-    /// TOR-01-1Dpr8YH: progress indicator within 1s, cancel control once past 10s.
+    /// TOR-01-1Dpr8YH / BAS-07: progress indicator within 1 s, and the cancel control with it
+    /// (so also every operation past 10 s).
     #[test]
     fn test_progress_indicator_and_cancel() {
         use std::time::Duration;
@@ -1861,8 +2159,12 @@ mod tests {
             (false, false)
         );
         assert_eq!(
+            GeometryWorkspace::progress_visibility(Duration::from_secs(1)),
+            (true, true)
+        );
+        assert_eq!(
             GeometryWorkspace::progress_visibility(Duration::from_secs(2)),
-            (true, false)
+            (true, true)
         );
         assert_eq!(
             GeometryWorkspace::progress_visibility(Duration::from_secs(11)),
@@ -2074,6 +2376,87 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
+    /// GEO-06: the watertight report also gives non-manifold edges and self-intersections:
+    /// an STL of two interpenetrating cubes reports intersecting pairs.
+    #[test]
+    fn test_geo_06_import_reports_non_manifold_edges_and_self_intersections() {
+        fn cube(o: f32) -> String {
+            let v = |i: u32| {
+                [
+                    o + (i & 1) as f32,
+                    o + ((i >> 1) & 1) as f32,
+                    o + ((i >> 2) & 1) as f32,
+                ]
+            };
+            let quads = [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ];
+            let mut out = String::new();
+            for q in quads {
+                for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    out.push_str("facet normal 0 0 0\nouter loop\n");
+                    for i in t {
+                        let p = v(i);
+                        out.push_str(&format!("vertex {} {} {}\n", p[0], p[1], p[2]));
+                    }
+                    out.push_str("endloop\nendfacet\n");
+                }
+            }
+            out
+        }
+        let text = format!("solid two\n{}{}endsolid two\n", cube(0.0), cube(0.5));
+        let path = write_temp_stl(&text, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let defects = screen.geometry_defects.expect("checked on import");
+        assert_eq!(defects.non_manifold_edges, 0);
+        assert!(defects.self_intersections > 0, "{defects:?}");
+        let line = geometry_defects_text(defects);
+        assert!(line.starts_with("0 non-manifold edges · "), "{line}");
+        assert!(line.contains("self-intersecting triangle pair"), "{line}");
+
+        // A repair (synchronous or in the background) checks the surface again rather than
+        // clearing the counts: the repair closes holes, not the intersection.
+        let mut again = GeometryWorkspace {
+            imported_mesh: screen.imported_mesh.clone(),
+            ..GeometryWorkspace::default()
+        };
+        again.repair();
+        assert_eq!(again.geometry_defects, Some(defects));
+        screen.begin_repair();
+        while !screen.poll_repair() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(screen.geometry_defects, Some(defects));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// GEO-06: a wrap checks the wrapped surface again — a wrapped pair of interpenetrating
+    /// cubes is one closed surface with no non-manifold edges or self-intersections.
+    #[test]
+    fn test_geo_06_wrap_rechecks_the_defects() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = with_project(Units::Millimeters);
+        screen.import_from_path(&path);
+        screen.geometry_defects = Some(GeometryDefects {
+            non_manifold_edges: 7,
+            self_intersections: 7,
+        });
+        screen.wrap_dialog_open = true;
+        screen.wrap_resolution_mm = "2".to_string();
+        assert!(screen.submit_wrap());
+        screen.wait_for_wrap();
+        let wrapped = screen.imported_mesh.as_ref().unwrap();
+        assert_eq!(screen.geometry_defects, Some(GeometryDefects::of(wrapped)));
+        assert_eq!(screen.geometry_defects.unwrap().non_manifold_edges, 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// TOR-01-1Dpr8YH: starting an import enters Loading immediately (the UI keeps drawing
     /// its progress indicator) and the background result is applied when polled.
     #[test]
@@ -2139,6 +2522,49 @@ endsolid cube
                 units,
             }),
             ..Default::default()
+        }
+    }
+
+    /// GEO-04: a 1000 mm part imported as mm into a metre project reads 1.0 m; a file that
+    /// declares its unit is converted from it; an implausible size warns.
+    #[test]
+    fn test_geo_04_imported_unit_is_converted_and_checked() {
+        let stl = "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1000 0 0\nvertex 0 1000 0\nendloop\nendfacet\nendsolid part\n";
+        let path = write_temp_stl(stl, "stl");
+        let mut screen = with_project(Units::Meters);
+        screen.import_unit = Some(Units::Millimeters);
+        screen.import_from_path(&path);
+        let mesh = screen.imported_mesh.as_ref().expect("imported");
+        assert_eq!(mesh.bounding_box().max[0], 1.0);
+        assert!(screen
+            .import_note
+            .as_deref()
+            .unwrap()
+            .contains("Read in mm"));
+        assert_eq!(screen.size_warning, None);
+
+        // Read as metres, a 1500-unit part is 1.5 km across: it warns and names mm.
+        let big = stl.replace("1000", "1500");
+        let path2 = write_temp_stl(&big, "stl");
+        let mut screen = with_project(Units::Meters);
+        screen.import_from_path(&path2);
+        let warning = screen.size_warning.clone().expect("1.5 km warns");
+        assert!(warning.contains("File unit \"mm\""), "{warning}");
+
+        // A header that declares inches is converted without a choice being made.
+        let declared = stl.replace("solid part\n", "solid part UNITS=in\n");
+        let path3 = write_temp_stl(&declared, "stl");
+        let mut screen = with_project(Units::Millimeters);
+        screen.import_from_path(&path3);
+        let x = screen.imported_mesh.as_ref().unwrap().bounding_box().max[0];
+        assert!((x - 25_400.0).abs() < 0.01, "{x}");
+        assert!(screen
+            .import_note
+            .as_deref()
+            .unwrap()
+            .contains("as the file declares"));
+        for p in [path, path2, path3] {
+            let _ = std::fs::remove_file(p);
         }
     }
 
@@ -2342,6 +2768,41 @@ endsolid cube
             Some(1),
             "the repair report should reflect the background thread's result"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// BAS-07: a repair can be cancelled; the geometry stays exactly as it was, the screen says
+    /// so, and the background result, when it arrives, is discarded.
+    #[test]
+    fn test_bas_07_cancel_repair_leaves_the_geometry_unchanged() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let before = screen.imported_mesh.clone();
+        let revision = screen.mesh_revision;
+
+        screen.begin_repair();
+        screen.cancel_repair();
+        assert!(screen.pending_repair.is_none());
+        assert_eq!(
+            screen.repair_note.as_deref(),
+            Some(GeometryWorkspace::REPAIR_CANCELLED)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(screen.poll_repair(), "nothing is pending any more");
+        assert_eq!(screen.imported_mesh, before);
+        assert_eq!(screen.mesh_revision, revision);
+        assert_eq!(screen.watertight_loop_count, 1);
+        assert!(screen.repair_report.is_none());
+
+        // Cancel comes with the progress indicator (1 s), as for every long operation.
+        let (indicator, cancel) =
+            GeometryWorkspace::progress_visibility(std::time::Duration::from_millis(1100));
+        assert!(indicator && cancel);
+
+        // Repairing again clears the note.
+        screen.begin_repair();
+        assert!(screen.repair_note.is_none());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2654,5 +3115,106 @@ endsolid cube
         assert!(dir.join("Wing Study.stokesfoam.json").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GEO-05: typing a 90° rotation about Z and pressing Apply on the real panel rotates the
+    /// imported geometry (and the material point with it); applying the inverse restores every
+    /// vertex within 1e-9; the change history names the transform.
+    #[test]
+    fn test_geo05_rotate_through_the_panel_and_back() {
+        use geometry::transform::{Axis, GeometryTransform};
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        let original = screen.imported_mesh.clone().unwrap();
+        screen.material_point = [2.0, 0.0, 0.0];
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 2400.0));
+        let frame = |screen: &mut GeometryWorkspace, events: Vec<egui::Event>| {
+            ctx.begin_frame(egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events,
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| screen.render_populated_state(ui));
+            ctx.end_frame()
+        };
+        let click = |screen: &mut GeometryWorkspace, name: &str| {
+            let out = frame(screen, vec![]);
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("accesskit tree");
+            let node = &update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.name() == Some(name))
+                .unwrap_or_else(|| panic!("no {name:?} control"))
+                .1;
+            let b = node.bounds().expect("bounds");
+            let pos = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(screen, vec![egui::Event::PointerMoved(pos)]);
+            frame(screen, vec![button(true)]);
+            frame(screen, vec![button(false)]);
+        };
+        click(&mut screen, "Rotate");
+        assert_eq!(screen.transform_panel.single, "90");
+        click(&mut screen, "Apply Rotate");
+        let rotate = GeometryTransform::Rotate {
+            axis: Axis::Z,
+            degrees: 90.0,
+            center: [0.0; 3],
+        };
+        assert_eq!(screen.transforms, vec![rotate]);
+        assert_eq!(screen.material_point, [0.0, 2.0, 0.0]);
+        let rotated = screen.imported_mesh.clone().unwrap();
+        assert_ne!(rotated.vertices, original.vertices);
+
+        screen.transform_panel.single = "-90".to_string();
+        click(&mut screen, "Apply Rotate");
+        let back = screen.imported_mesh.clone().unwrap();
+        for (p, q) in back.vertices.iter().zip(&original.vertices) {
+            for i in 0..3 {
+                assert!((p[i] as f64 - q[i] as f64).abs() <= 1e-9);
+            }
+        }
+        assert_eq!(screen.transforms.len(), 2);
+
+        // The change history names the transform in plain words.
+        let mut before = crate::project_state::ProjectState::default();
+        before.geometry.imported_mesh = Some(Arc::new(original));
+        let mut after = before.clone();
+        after.geometry.imported_mesh = Some(Arc::new(rotated));
+        after.geometry.transforms = vec![rotate];
+        let entries = crate::state_history::changes(&before, &after, "2026-12-11T00:00:00Z");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.new_value.as_deref() == Some("Rotate 90° about Z through (0, 0, 0)")),
+            "{entries:?}"
+        );
+    }
+
+    /// GEO-05: an invalid typed number is refused next to the field and changes nothing.
+    #[test]
+    fn test_geo05_invalid_number_changes_nothing() {
+        let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
+        let mut screen = GeometryWorkspace::default();
+        screen.import_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        let original = screen.imported_mesh.clone();
+        screen.transform_panel.vector[0] = "0".to_string();
+        assert!(screen.transform_panel.parse().is_err());
+        assert_eq!(screen.imported_mesh, original);
+        assert!(screen.transforms.is_empty());
     }
 }

@@ -59,6 +59,24 @@ impl ErrorBanner {
         )
     }
 
+    /// RUN-12: a solver that exited non-zero for a cause its log shows — the exit code, the
+    /// cause in plain words, and the cause's suggested fix.
+    pub fn solver_failed_with_cause(
+        program: &str,
+        code: i32,
+        cause: &run_control::failure_cause::FailureCause,
+    ) -> Self {
+        Self::new(
+            format!(
+                "The solver process stopped unexpectedly: {program} exited with code {code} \
+                 because {}.",
+                cause.cause()
+            ),
+            cause.fix(),
+            "Retry",
+        )
+    }
+
     /// The bridge found no OpenFOAM environment file: the chosen installation is gone — named as
     /// that, not as a solver crash whose log would explain nothing.
     pub fn openfoam_not_installed(distribution: &str, bashrc: &str) -> Self {

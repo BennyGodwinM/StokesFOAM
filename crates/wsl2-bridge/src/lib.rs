@@ -61,6 +61,133 @@ pub trait Backend {
     fn force_stop(&mut self) -> Result<(), BackendError> {
         self.cancel()
     }
+
+    /// REL-11: starts `program` like `start`, but so that it keeps running when StokesFOAM
+    /// stops: in its own Linux session, with its output going to the log file `files.log`
+    /// (which is streamed back through `poll_output` while the app runs) and its exit code
+    /// written to `files.exit_file` when it ends. Backends that cannot detach a process run it
+    /// like `start`.
+    fn start_detached(
+        &mut self,
+        distribution: &str,
+        program: &str,
+        args: &[String],
+        files: &RunFiles,
+    ) -> Result<(), BackendError> {
+        let _ = files;
+        self.start(distribution, program, args)
+    }
+
+    /// REL-11: the Linux process id of the program started last, once known — recorded in the
+    /// Run History so a later start of the app can reconnect to it. `None` when unknown.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// REL-11: reconnects to a process `start_detached` started (possibly by an earlier run of
+    /// the app). `poll_output` then gives its whole log from the first line (so the residual
+    /// history has no gap), live while it runs; `try_wait` reports its exit code once it has
+    /// ended, `REATTACH_EXIT_UNKNOWN` when it ended unobserved and left no code, and
+    /// `cancel`/`force_stop` stop it as if this backend had started it.
+    fn reattach(
+        &mut self,
+        distribution: &str,
+        process: &DetachedProcess,
+    ) -> Result<(), BackendError> {
+        let _ = (distribution, process);
+        Err(BackendError::ProcessError(
+            "this backend cannot reconnect to a running solver".to_string(),
+        ))
+    }
+}
+
+/// REL-11: where a detached program's output and exit code go, as paths inside the WSL2
+/// distribution (both in the case folder, so they outlive the app).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunFiles {
+    pub log: String,
+    pub exit_file: String,
+}
+
+/// REL-11: a program `start_detached` started, as the Run History records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetachedProcess {
+    /// The Linux id of the program (the leader of its own session).
+    pub pid: u32,
+    /// The program's name as `pgrep -x` sees it (`simpleFoam`, or `mpirun` for a parallel run):
+    /// a reused id running something else is never taken for the solver.
+    pub program: String,
+    pub files: RunFiles,
+}
+
+/// REL-11: what `reattach`'s `try_wait` reports for a process that ended while nothing watched
+/// it and left no exit code, and whose log does not end with OpenFOAM's `End` line.
+pub const REATTACH_EXIT_UNKNOWN: i32 = 122;
+
+/// REL-11: the wrapper `start_detached` runs instead of `OPENFOAM_ENV_SCRIPT`. Positional
+/// arguments: `$1` the environment file, `$2` the log file, `$3` the exit-code file, then the
+/// program and its arguments. Same environment checks and exit codes as `OPENFOAM_ENV_SCRIPT`;
+/// then the program is started with `setsid` (its own session, so it does not end with the
+/// `wsl.exe` that started it, and `kill_session_argv` reaches every `mpirun` rank), SIGHUP
+/// ignored, stdin from `/dev/null` and its output into the log. A background job of a
+/// non-interactive bash is in bash's process group, so it is never a group leader and `setsid`
+/// does not fork: `$!` is the program itself. Its id goes out as the usual `PID_MARKER` line,
+/// `tail --pid` streams the log until it ends (if the app has gone, tail ends on the broken
+/// pipe and nothing else writes to it), and the program's exit code is written to the exit
+/// file and returned, so `try_wait` and `cancel` work exactly as with `start`.
+pub const OPENFOAM_DETACHED_SCRIPT: &str = r#"__sf_env="$1"; __sf_log="$2"; __sf_exit="$3"; shift 3; __sf_argv=("$@"); set --; if [ ! -f "$__sf_env" ]; then printf '%s\n' "OpenFOAM environment file '$__sf_env' was not found in this WSL2 distribution: the chosen OpenFOAM installation is missing. Install it again, or choose another installation, then run again." >&2; exit 120; fi; . "$__sf_env"; if ! command -v -- "${__sf_argv[0]}" >/dev/null 2>&1; then printf '%s\n' "OpenFOAM program '${__sf_argv[0]}' was not found after loading '$__sf_env': the OpenFOAM installation is incomplete. Reinstall it in full, or choose another installation, then run again." >&2; exit 121; fi; trap '' HUP; rm -f -- "$__sf_exit"; setsid "${__sf_argv[@]}" </dev/null >"$__sf_log" 2>&1 & __sf_pid=$!; printf '%s %s\n' __STOKESFOAM_PID__ "$__sf_pid" >&2; tail -n +1 -F -s 0.2 --pid="$__sf_pid" -- "$__sf_log" 2>/dev/null; wait "$__sf_pid"; __sf_code=$?; printf '%s\n' "$__sf_code" >"$__sf_exit"; exit "$__sf_code""#;
+
+/// REL-11: the script `reattach` runs. Positional arguments: `$1` the program's Linux id, `$2`
+/// its name, `$3` the log file, `$4` the exit-code file. Only a process with that id leading
+/// its own session under that name counts as the solver (`pgrep -s <id> -x <name>`); it is
+/// reported with the usual `PID_MARKER` line (so Stop works) and its log streamed from the
+/// first line until it ends. A solver that has already ended has its log printed once. The exit
+/// code is the one the wrapper wrote (waited for briefly — the wrapper writes it just after the
+/// solver ends); with none, 0 if the log ends with OpenFOAM's `End` line, else
+/// `REATTACH_EXIT_UNKNOWN`.
+pub const OPENFOAM_REATTACH_SCRIPT: &str = r#"__sf_pid="$1"; __sf_prog="$2"; __sf_log="$3"; __sf_exit="$4"; set --; if pgrep -s "$__sf_pid" -x -- "$__sf_prog" >/dev/null 2>&1; then printf '%s %s\n' __STOKESFOAM_PID__ "$__sf_pid" >&2; tail -n +1 -F -s 0.2 --pid="$__sf_pid" -- "$__sf_log" 2>/dev/null; else cat -- "$__sf_log" 2>/dev/null; fi; for __sf_i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$__sf_exit" ] && break; sleep 0.2; done; if [ -f "$__sf_exit" ]; then read -r __sf_code <"$__sf_exit"; case "$__sf_code" in ''|*[!0-9]*) ;; *) exit "$__sf_code";; esac; fi; if tail -n 40 -- "$__sf_log" 2>/dev/null | grep -qx 'End'; then exit 0; fi; exit 122"#;
+
+/// REL-11: the argv (after `wsl.exe`) for `start_detached`: like `openfoam_exec_argv`, with the
+/// log and exit-code paths as their own arguments after the environment file.
+pub fn openfoam_detached_argv(
+    distribution: &str,
+    openfoam_bashrc: &str,
+    files: &RunFiles,
+    program: &str,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "bash".to_string(),
+        "-c".to_string(),
+        OPENFOAM_DETACHED_SCRIPT.to_string(),
+        OPENFOAM_ENV_SCRIPT_NAME.to_string(),
+        openfoam_bashrc.to_string(),
+        files.log.clone(),
+        files.exit_file.clone(),
+        program.to_string(),
+    ];
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+/// REL-11: the argv (after `wsl.exe`) for `reattach`. Every value is its own argument.
+pub fn reattach_argv(distribution: &str, process: &DetachedProcess) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distribution.to_string(),
+        "--exec".to_string(),
+        "bash".to_string(),
+        "-c".to_string(),
+        OPENFOAM_REATTACH_SCRIPT.to_string(),
+        OPENFOAM_ENV_SCRIPT_NAME.to_string(),
+        process.pid.to_string(),
+        process.program.clone(),
+        process.files.log.clone(),
+        process.files.exit_file.clone(),
+    ]
 }
 
 /// TOR-02-beIdTso / TOR-04-RGQuJRC: the default parallel core count for both parallel meshing
@@ -566,15 +693,16 @@ impl Drop for Wsl2Bridge {
     }
 }
 
-impl Backend for Wsl2Bridge {
-    fn start(
+impl Wsl2Bridge {
+    /// Runs `wsl.exe argv` as the bridge's current process, streaming its stdout and stderr
+    /// into `poll_output` (and picking the `PID_MARKER` line out of them).
+    fn spawn_streaming(
         &mut self,
         distribution: &str,
-        program: &str,
-        args: &[String],
+        argv: Vec<String>,
     ) -> Result<(), BackendError> {
         let mut cmd = Command::new("wsl.exe");
-        for a in openfoam_exec_argv(distribution, &self.openfoam_bashrc, program, args) {
+        for a in argv {
             cmd.arg(a);
         }
         cmd.stdout(Stdio::piped());
@@ -630,6 +758,42 @@ impl Backend for Wsl2Bridge {
 
         self.child = Some(child);
         Ok(())
+    }
+}
+
+impl Backend for Wsl2Bridge {
+    fn start(
+        &mut self,
+        distribution: &str,
+        program: &str,
+        args: &[String],
+    ) -> Result<(), BackendError> {
+        let argv = openfoam_exec_argv(distribution, &self.openfoam_bashrc, program, args);
+        self.spawn_streaming(distribution, argv)
+    }
+
+    fn start_detached(
+        &mut self,
+        distribution: &str,
+        program: &str,
+        args: &[String],
+        files: &RunFiles,
+    ) -> Result<(), BackendError> {
+        let argv =
+            openfoam_detached_argv(distribution, &self.openfoam_bashrc, files, program, args);
+        self.spawn_streaming(distribution, argv)
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        *self.linux_pid.lock().unwrap()
+    }
+
+    fn reattach(
+        &mut self,
+        distribution: &str,
+        process: &DetachedProcess,
+    ) -> Result<(), BackendError> {
+        self.spawn_streaming(distribution, reattach_argv(distribution, process))
     }
 
     fn poll_output(&mut self) -> Vec<String> {
@@ -752,6 +916,239 @@ impl Backend for Wsl2Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REL-11: the detached and reattach scripts run for real under bash (the same bash the
+    /// WSL2 distribution runs them in; only `wsl.exe` itself is left out), with a stand-in
+    /// solver on `PATH` that the environment file adds.
+    #[cfg(unix)]
+    mod detached_scripts {
+        use super::super::*;
+        use std::io::Read;
+        use std::path::{Path, PathBuf};
+
+        struct Case {
+            dir: PathBuf,
+            env: String,
+            files: RunFiles,
+        }
+
+        fn case(tag: &str, solver_body: &str) -> Case {
+            let dir = std::env::temp_dir().join(format!(
+                "sf-rel11-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            let solver = dir.join("bin/fakeFoam");
+            std::fs::write(&solver, format!("#!/bin/bash\n{solver_body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let env = dir.join("bashrc");
+            std::fs::write(
+                &env,
+                format!("export PATH='{}':$PATH\n", dir.join("bin").display()),
+            )
+            .unwrap();
+            let s = |p: &Path| p.to_string_lossy().into_owned();
+            Case {
+                files: RunFiles {
+                    log: s(&dir.join("log.fakeFoam")),
+                    exit_file: s(&dir.join(".exit")),
+                },
+                env: s(&env),
+                dir,
+            }
+        }
+
+        /// Runs `argv` (as `wsl.exe` would, minus `-d <distribution> --exec`) under bash.
+        fn spawn(argv: &[String]) -> std::process::Child {
+            assert_eq!(&argv[2..4], ["--exec", "bash"]);
+            Command::new("bash")
+                .args(&argv[4..])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        fn finish(mut child: std::process::Child) -> (String, String, i32) {
+            let status = child.wait().unwrap();
+            let mut out = String::new();
+            let mut err = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            (out, err, status.code().unwrap())
+        }
+
+        fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+            let began = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(20),
+                    "{what}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
+        fn pid_in(stderr: &str) -> u32 {
+            stderr
+                .lines()
+                .find_map(parse_pid_marker)
+                .expect("pid marker")
+        }
+
+        #[test]
+        fn test_rel_11_detached_run_streams_its_log_and_returns_its_exit_code() {
+            let c = case(
+                "stream",
+                "echo 'Time = 1'; echo 'Time = 2'; echo End; exit 3",
+            );
+            let argv = openfoam_detached_argv(
+                "Ubuntu",
+                &c.env,
+                &c.files,
+                "fakeFoam",
+                &["-case".to_string(), "x".to_string()],
+            );
+            let (out, err, code) = finish(spawn(&argv));
+            assert_eq!(code, 3);
+            assert_eq!(out, "Time = 1\nTime = 2\nEnd\n");
+            assert!(pid_in(&err) > 1);
+            assert_eq!(std::fs::read_to_string(&c.files.log).unwrap(), out);
+            assert_eq!(std::fs::read_to_string(&c.files.exit_file).unwrap(), "3\n");
+            let _ = std::fs::remove_dir_all(&c.dir);
+        }
+
+        /// REL-11: the app goes away mid-run (its end of the pipes closes, then the `wsl.exe`
+        /// it started is killed): the solver carries on, and a later reattach streams its whole
+        /// log from the first line live, then reports its exit code.
+        #[test]
+        fn test_rel_11_solver_outlives_the_app_and_reattach_continues_without_a_gap() {
+            let c = case(
+                "outlive",
+                "echo 'Time = 1'; while [ ! -f \"$0.go\" ]; do sleep 0.1; done; echo 'Time = 2'; echo End",
+            );
+            let argv = openfoam_detached_argv("Ubuntu", &c.env, &c.files, "fakeFoam", &[]);
+            let mut child = spawn(&argv);
+            let mut err = child.stderr.take().unwrap();
+            let mut first = [0u8; 64];
+            let n = err.read(&mut first).unwrap();
+            let pid =
+                parse_pid_marker(String::from_utf8_lossy(&first[..n]).lines().next().unwrap())
+                    .expect("pid marker");
+            wait_for("first line logged", || {
+                std::fs::read_to_string(&c.files.log).is_ok_and(|l| l.contains("Time = 1"))
+            });
+            // The app closes: its pipe ends go, then its wsl.exe is killed outright.
+            drop(err);
+            drop(child.stdout.take());
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let process = DetachedProcess {
+                pid,
+                program: "fakeFoam".to_string(),
+                files: c.files.clone(),
+            };
+            let alive = Command::new("pgrep")
+                .args(["-s", &pid.to_string(), "-x", "fakeFoam"])
+                .status()
+                .unwrap();
+            assert!(alive.success(), "the solver must still be running");
+
+            let mut again = spawn(&reattach_argv("Ubuntu", &process));
+            let mut stderr = again.stderr.take().unwrap();
+            let mut marker = [0u8; 64];
+            let n = stderr.read(&mut marker).unwrap();
+            assert_eq!(
+                parse_pid_marker(String::from_utf8_lossy(&marker[..n]).trim()),
+                Some(pid)
+            );
+            std::fs::write(c.dir.join("bin/fakeFoam.go"), "").unwrap();
+            let status = again.wait().unwrap();
+            let mut out = String::new();
+            again
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            assert_eq!(out, "Time = 1\nTime = 2\nEnd\n", "no gap, nothing twice");
+            // The first wrapper was killed with the app, so no exit code was written: the log's
+            // `End` line says the solver finished.
+            assert_eq!(status.code(), Some(0));
+            let _ = std::fs::remove_dir_all(&c.dir);
+        }
+
+        #[test]
+        fn test_rel_11_reattach_to_an_ended_solver_prints_its_log_and_judges_its_end() {
+            let c = case("ended", "true");
+            let process = DetachedProcess {
+                // No such session leader under this name: never followed.
+                pid: std::process::id(),
+                program: "fakeFoam".to_string(),
+                files: c.files.clone(),
+            };
+            std::fs::write(&c.files.log, "Time = 1\nEnd\n").unwrap();
+            let (out, err, code) = finish(spawn(&reattach_argv("Ubuntu", &process)));
+            assert_eq!((out.as_str(), code), ("Time = 1\nEnd\n", 0));
+            assert!(
+                !err.contains(PID_MARKER),
+                "an ended solver offers nothing to stop"
+            );
+
+            std::fs::write(&c.files.log, "Time = 1\n--> FOAM FATAL ERROR\n").unwrap();
+            let (_, _, code) = finish(spawn(&reattach_argv("Ubuntu", &process)));
+            assert_eq!(code, REATTACH_EXIT_UNKNOWN);
+
+            std::fs::write(&c.files.exit_file, "1\n").unwrap();
+            let (_, _, code) = finish(spawn(&reattach_argv("Ubuntu", &process)));
+            assert_eq!(code, 1, "a recorded exit code wins");
+            let _ = std::fs::remove_dir_all(&c.dir);
+        }
+    }
+
+    #[test]
+    fn test_rel_11_detached_and_reattach_argv_keep_user_data_out_of_the_scripts() {
+        let files = RunFiles {
+            log: "/mnt/c/x; rm -rf ~/log.simpleFoam".to_string(),
+            exit_file: "/mnt/c/$(whoami)/.exit".to_string(),
+        };
+        let argv = openfoam_detached_argv("Ubuntu", "/opt/of/bashrc", &files, "simpleFoam", &[]);
+        assert_eq!(argv[5], OPENFOAM_DETACHED_SCRIPT);
+        assert_eq!(
+            &argv[7..11],
+            ["/opt/of/bashrc", &files.log, &files.exit_file, "simpleFoam"]
+        );
+        let process = DetachedProcess {
+            pid: 4242,
+            program: "simpleFoam".to_string(),
+            files: files.clone(),
+        };
+        let argv = reattach_argv("Ubuntu", &process);
+        assert_eq!(argv[5], OPENFOAM_REATTACH_SCRIPT);
+        assert_eq!(
+            &argv[7..],
+            ["4242", "simpleFoam", &files.log, &files.exit_file]
+        );
+        for script in [OPENFOAM_DETACHED_SCRIPT, OPENFOAM_REATTACH_SCRIPT] {
+            assert!(!script.contains("rm -rf") && !script.contains("whoami"));
+        }
+        assert!(OPENFOAM_REATTACH_SCRIPT.ends_with(&format!("exit {REATTACH_EXIT_UNKNOWN}")));
+    }
 
     #[test]
     fn test_unreachable_error_carries_distribution_name() {

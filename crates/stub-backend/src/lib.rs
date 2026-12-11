@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wsl2_bridge::{Backend, BackendError};
+use wsl2_bridge::{Backend, BackendError, DetachedProcess, RunFiles};
 
 /// TOR-02-yyvFKQN / TOR-02-eWkXWt8: configurable canned behavior so a fast test can prove the
 /// progress-indicator and cancel-before-done paths deterministically, without a real process.
@@ -90,7 +90,14 @@ pub struct StubBackend {
     current_parallel: bool,
     /// The OpenFOAM program actually running (the wrapped one for `mpirun`).
     current_program: String,
+    /// REL-11: every `start_detached` (launched program, files), shared like `observations`.
+    detached_starts: Arc<Mutex<Vec<(String, RunFiles)>>>,
+    /// REL-11: every `reattach`, shared like `observations`.
+    reattached: Arc<Mutex<Vec<DetachedProcess>>>,
 }
+
+/// REL-11: the Linux id the stub reports for whatever it runs.
+pub const STUB_PID: u32 = 4242;
 
 /// The state of the case directory at the moment a program started (TOR-02-beIdTso /
 /// TOR-04-RGQuJRC: "decomposed before … starts", "reconstructed before …").
@@ -148,6 +155,8 @@ impl StubBackend {
             current_case_dir: None,
             current_parallel: false,
             current_program: String::new(),
+            detached_starts: Default::default(),
+            reattached: Default::default(),
         }
     }
 
@@ -213,6 +222,16 @@ impl StubBackend {
     pub fn with_write_now_final_time(mut self, time: impl Into<String>) -> Self {
         self.write_now_final_time = Some(time.into());
         self
+    }
+
+    /// REL-11: every detached start so far (launched program and its files).
+    pub fn detached_starts(&self) -> Arc<Mutex<Vec<(String, RunFiles)>>> {
+        Arc::clone(&self.detached_starts)
+    }
+
+    /// REL-11: every reattach so far.
+    pub fn reattached(&self) -> Arc<Mutex<Vec<DetachedProcess>>> {
+        Arc::clone(&self.reattached)
     }
 
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: every program start's view of the case directory.
@@ -341,11 +360,45 @@ impl StubBackend {
         };
         for root in roots {
             let dir = root.join(time);
+            // Like a real solver's writeNow, every field of the latest written time is written
+            // again at the final time (PHY-23 checks them all on Resume); with none, just `U`.
+            let fields = latest_time_dir(&root, time)
+                .and_then(|latest| std::fs::read_dir(latest).ok())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| e.path().is_file())
+                        .map(|e| e.path())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("U"), "// final write\n");
+            if fields.is_empty() {
+                let _ = std::fs::write(dir.join("U"), "// final write\n");
+            }
+            for field in fields {
+                if let Some(name) = field.file_name() {
+                    let _ = std::fs::copy(&field, dir.join(name));
+                }
+            }
         }
         true
     }
+}
+
+/// The case root's numerically latest time folder other than `except` (`0`, `100`, ...).
+fn latest_time_dir(root: &std::path::Path, except: &str) -> Option<PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let t: f64 = name.parse().ok()?;
+            (name != except && t.is_finite()).then_some((t, e.path()))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, path)| path)
 }
 
 /// Extracts the directory following a `-case` argument, if present. A `/mnt/<drive>/...` path
@@ -517,6 +570,58 @@ impl Backend for StubBackend {
         } else {
             Vec::new()
         }
+    }
+
+    fn start_detached(
+        &mut self,
+        distribution: &str,
+        program: &str,
+        args: &[String],
+        files: &RunFiles,
+    ) -> Result<(), BackendError> {
+        self.start(distribution, program, args)?;
+        self.detached_starts
+            .lock()
+            .unwrap()
+            .push((program.to_string(), files.clone()));
+        Ok(())
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.running.load(Ordering::SeqCst).then_some(STUB_PID)
+    }
+
+    /// REL-11: plays the reattached solver like a started one — the output configured for its
+    /// program (the generic output otherwise), then its exit code.
+    fn reattach(
+        &mut self,
+        distribution: &str,
+        process: &DetachedProcess,
+    ) -> Result<(), BackendError> {
+        if let Some(forced) = &self.force_unreachable {
+            return Err(BackendError::Unreachable {
+                distribution: forced.clone(),
+            });
+        }
+        self.reattached.lock().unwrap().push(process.clone());
+        self.distribution = distribution.to_string();
+        let program = process.program.clone();
+        self.current_program = program.clone();
+        self.current_exit_code = self
+            .program_exit_codes
+            .get(&program)
+            .copied()
+            .unwrap_or(self.exit_code);
+        self.current_output = match self.program_outputs.get(&program) {
+            Some(lines) => lines.clone(),
+            None => std::mem::take(&mut self.output),
+        };
+        self.polls_so_far = 0;
+        self.cancelled = false;
+        self.polls_since_cancel = 0;
+        self.force_stopped = false;
+        self.running.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     fn try_wait(&mut self) -> Option<Result<i32, BackendError>> {

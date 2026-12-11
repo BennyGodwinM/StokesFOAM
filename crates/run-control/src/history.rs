@@ -45,6 +45,204 @@ pub struct RunRecord {
     /// before this field existed, and runs that never iterated, read as `None`.
     #[serde(default)]
     pub final_iteration: Option<u32>,
+    /// REL-11: while the run is Running, the solver process it waits on (kept running when the
+    /// app stops) — what the next start of the app reconnects to. Cleared once the run ends.
+    /// Histories written before this field existed read as `None`.
+    #[serde(default)]
+    pub solver_process: Option<SolverProcessRecord>,
+    /// PRJ-05: the solver, mesh size, duration and final residuals, filled in when the run
+    /// ends. Histories written before this field existed read as an empty summary.
+    #[serde(default)]
+    pub summary: RunSummary,
+}
+
+/// PRJ-05: what a finished run is remembered by besides its status.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunSummary {
+    /// The solver command, e.g. `simpleFoam` or `foamRun -solver incompressibleFluid`.
+    #[serde(default)]
+    pub solver: Option<String>,
+    /// The mesh's cell count when the run started.
+    #[serde(default)]
+    pub mesh_cells: Option<u64>,
+    /// Wall-clock seconds from the start to the end of the run.
+    #[serde(default)]
+    pub duration_s: Option<u64>,
+    /// Each field's last residual in the solver log.
+    #[serde(default)]
+    pub final_residuals: std::collections::BTreeMap<String, f64>,
+}
+
+impl RunSummary {
+    /// `1 h 02 min`, `3 min 05 s`, `42 s`; empty when unknown.
+    pub fn duration_text(&self) -> String {
+        let Some(s) = self.duration_s else {
+            return String::new();
+        };
+        if s >= 3600 {
+            format!("{} h {:02} min", s / 3600, (s % 3600) / 60)
+        } else if s >= 60 {
+            format!("{} min {:02} s", s / 60, s % 60)
+        } else {
+            format!("{s} s")
+        }
+    }
+
+    /// Every final residual, `Ux 1.20e-6, p 3.40e-5`.
+    pub fn residuals_text(&self) -> String {
+        self.final_residuals
+            .iter()
+            .map(|(field, value)| format!("{field} {value:.2e}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The largest final residual, for a narrow table column.
+    pub fn largest_residual_text(&self) -> String {
+        self.final_residuals
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(field, value)| format!("{field} {value:.2e}"))
+            .unwrap_or_default()
+    }
+
+    /// The last residual of each field in `samples` (a field missing from the last sample keeps
+    /// its last reported value).
+    pub fn final_residuals_of(
+        samples: &[crate::residual::ResidualSample],
+    ) -> std::collections::BTreeMap<String, f64> {
+        let mut out = std::collections::BTreeMap::new();
+        for sample in samples {
+            for (field, value) in &sample.fields {
+                out.insert(field.clone(), *value);
+            }
+        }
+        out
+    }
+}
+
+impl RunSummary {
+    /// PRJ-05: the summary of a run from its solver log (the solver from OpenFOAM's
+    /// `Exec   : <solver> <args>` banner line, minus `-case`/`-parallel` and their values, and
+    /// the last residual of each field), the case's mesh and the run's start and end times.
+    pub fn from_log(log_text: &str, case_dir: &Path, started_at: &str, ended_at: &str) -> Self {
+        let lines: Vec<String> = log_text.lines().map(str::to_string).collect();
+        let mut accumulator = crate::residual::ResidualAccumulator::default();
+        let mut samples = accumulator.feed(&lines);
+        samples.extend(accumulator.finish());
+        Self {
+            solver: solver_from_log(log_text),
+            mesh_cells: read_mesh_cell_count(case_dir),
+            duration_s: seconds_between(started_at, ended_at),
+            final_residuals: Self::final_residuals_of(&samples),
+        }
+    }
+}
+
+/// The solver command from a log's `Exec   :` line, without the case path or `-parallel`.
+pub fn solver_from_log(log_text: &str) -> Option<String> {
+    let line = log_text
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("Exec"))?;
+    let command = line.trim_start().strip_prefix(':')?.trim();
+    let mut words = command.split_whitespace();
+    let mut kept = Vec::new();
+    while let Some(word) = words.next() {
+        match word {
+            "-case" => {
+                words.next();
+            }
+            "-parallel" => {}
+            w => kept.push(w),
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join(" "))
+}
+
+/// PRJ-05: the cell count from the `note "nPoints:… nCells:N …"` header OpenFOAM writes in
+/// `constant/polyMesh/owner` (only the first few kilobytes are read).
+pub fn read_mesh_cell_count(case_dir: &Path) -> Option<u64> {
+    use std::io::Read;
+    let file = std::fs::File::open(case_dir.join("constant/polyMesh/owner")).ok()?;
+    let mut head = Vec::new();
+    file.take(8192).read_to_end(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head);
+    let rest = text.split("nCells:").nth(1)?;
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// PRJ-05: whole seconds from `start` to `end`, both RFC 3339 UTC timestamps as
+/// `change_history::now_rfc3339` writes them (`2026-12-11T09:50:32Z`). `None` if either does
+/// not parse or `end` is earlier.
+pub fn seconds_between(start: &str, end: &str) -> Option<u64> {
+    let a = rfc3339_utc_seconds(start)?;
+    let b = rfc3339_utc_seconds(end)?;
+    (b >= a).then(|| (b - a) as u64)
+}
+
+fn rfc3339_utc_seconds(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (date, time) = text.split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time = time.trim_end_matches('Z');
+    let time = time.split(['+', '.']).next()?;
+    let mut t = time.split(':').map(|p| p.parse::<i64>().ok());
+    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// REL-11: a detached solver process as the Run History keeps it (see
+/// `wsl2_bridge::DetachedProcess`), with the run's core count (a parallel run reconstructs
+/// once the reconnected solver ends).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverProcessRecord {
+    pub pid: u32,
+    pub program: String,
+    /// The solver's log file, as its path inside the WSL2 distribution.
+    pub log: String,
+    /// The file the solver's exit code is written to, as its path inside the distribution.
+    pub exit_file: String,
+    pub num_cores: u32,
+}
+
+impl SolverProcessRecord {
+    pub fn new(process: &wsl2_bridge::DetachedProcess, num_cores: u32) -> Self {
+        Self {
+            pid: process.pid,
+            program: process.program.clone(),
+            log: process.files.log.clone(),
+            exit_file: process.files.exit_file.clone(),
+            num_cores,
+        }
+    }
+
+    pub fn process(&self) -> wsl2_bridge::DetachedProcess {
+        wsl2_bridge::DetachedProcess {
+            pid: self.pid,
+            program: self.program.clone(),
+            files: wsl2_bridge::RunFiles {
+                log: self.log.clone(),
+                exit_file: self.exit_file.clone(),
+            },
+        }
+    }
 }
 
 impl RunStatusRecord {
@@ -101,10 +299,34 @@ impl RunHistory {
         }
     }
 
+    /// REL-11: records (or, with `None`, clears) the solver process run `id` waits on.
+    pub fn set_solver_process(&mut self, id: &str, process: Option<SolverProcessRecord>) {
+        if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
+            record.solver_process = process;
+        }
+    }
+
+    /// REL-11: the newest Running run of `case_dir` with a recorded solver process — the one a
+    /// start of the app reconnects to.
+    pub fn reattachable(&self, case_dir: &Path) -> Option<&RunRecord> {
+        self.records.iter().rev().find(|r| {
+            r.status == RunStatusRecord::Running
+                && r.solver_process.is_some()
+                && r.case_dir.as_deref() == Some(case_dir)
+        })
+    }
+
     /// Records the iteration run `id` ended at (see `RunRecord::final_iteration`).
     pub fn set_final_iteration(&mut self, id: &str, iteration: Option<u32>) {
         if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
             record.final_iteration = iteration;
+        }
+    }
+
+    /// PRJ-05: records run `id`'s summary.
+    pub fn set_summary(&mut self, id: &str, summary: RunSummary) {
+        if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
+            record.summary = summary;
         }
     }
 
@@ -152,6 +374,92 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn test_prj_05_duration_from_timestamps() {
+        assert_eq!(
+            seconds_between("2026-12-11T09:50:32Z", "2026-12-11T10:52:35Z"),
+            Some(3723)
+        );
+        assert_eq!(
+            seconds_between("2026-12-31T23:59:59Z", "2027-01-01T00:00:01Z"),
+            Some(2)
+        );
+        assert_eq!(
+            seconds_between("2024-02-28T00:00:00Z", "2024-03-01T00:00:00Z"),
+            Some(2 * 86_400),
+            "leap day counted"
+        );
+        assert_eq!(
+            seconds_between("2026-12-11T10:00:00Z", "2026-12-11T09:00:00Z"),
+            None
+        );
+        assert_eq!(seconds_between("yesterday", "2026-12-11T09:00:00Z"), None);
+        let summary = RunSummary {
+            duration_s: Some(3723),
+            ..RunSummary::default()
+        };
+        assert_eq!(summary.duration_text(), "1 h 02 min");
+    }
+
+    #[test]
+    fn test_prj_05_final_residuals_and_cell_count() {
+        use crate::residual::ResidualSample;
+        let samples = vec![
+            ResidualSample {
+                iteration: 1,
+                fields: [("Ux".to_string(), 1.0), ("p".to_string(), 0.5)]
+                    .into_iter()
+                    .collect(),
+            },
+            ResidualSample {
+                iteration: 2,
+                fields: [("Ux".to_string(), 2.5e-6)].into_iter().collect(),
+            },
+        ];
+        let summary = RunSummary {
+            final_residuals: RunSummary::final_residuals_of(&samples),
+            ..RunSummary::default()
+        };
+        assert_eq!(summary.residuals_text(), "Ux 2.50e-6, p 5.00e-1");
+        assert_eq!(summary.largest_residual_text(), "p 5.00e-1");
+
+        let dir = unique_path("cells");
+        std::fs::create_dir_all(dir.join("constant/polyMesh")).unwrap();
+        std::fs::write(
+            dir.join("constant/polyMesh/owner"),
+            "FoamFile\n{\n    note \"nPoints:1000  nCells:12225  nFaces:3000\";\n}\n",
+        )
+        .unwrap();
+        assert_eq!(read_mesh_cell_count(&dir), Some(12225));
+        assert_eq!(read_mesh_cell_count(&dir.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prj_05_summary_from_a_solver_log() {
+        let log = "Exec   : foamRun -solver incompressibleFluid -case /mnt/c/x -parallel\n\
+                   Time = 1\n\n\
+                   smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.01, No Iterations 2\n\
+                   GAMG:  Solving for p, Initial residual = 0.25, Final residual = 0.002, No Iterations 4\n\
+                   Time = 2\n\n\
+                   smoothSolver:  Solving for Ux, Initial residual = 0.125, Final residual = 0.001, No Iterations 2\n\
+                   GAMG:  Solving for p, Initial residual = 0.0625, Final residual = 0.0002, No Iterations 4\n\
+                   End\n";
+        let dir = unique_path("summary-log");
+        let summary =
+            RunSummary::from_log(log, &dir, "2026-12-11T09:00:00Z", "2026-12-11T09:01:05Z");
+        assert_eq!(
+            summary.solver.as_deref(),
+            Some("foamRun -solver incompressibleFluid")
+        );
+        assert_eq!(summary.duration_s, Some(65));
+        assert_eq!(summary.mesh_cells, None);
+        assert_eq!(summary.final_residuals.len(), 2, "{summary:?}");
+        // The app plots OpenFOAM's Final residual; the last iteration's values are kept.
+        assert_eq!(summary.final_residuals["Ux"], 0.001);
+        assert_eq!(summary.final_residuals["p"], 0.0002);
+    }
+
     /// TOR-04-5XAwmFI: 2 headless runs and 1 interactive run all appear, each with its source.
     #[test]
     fn test_history_lists_interactive_and_headless_runs_with_source_and_log_path() {
@@ -165,6 +473,8 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         });
         history.push(RunRecord {
             id: "run-2".to_string(),
@@ -175,6 +485,8 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         });
         history.push(RunRecord {
             id: "run-3".to_string(),
@@ -185,6 +497,8 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         });
 
         assert_eq!(history.records.len(), 3);
@@ -210,6 +524,8 @@ mod tests {
             locked: true,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         });
         history.update_status(
             "run-1",
@@ -239,6 +555,8 @@ mod tests {
             locked: false,
             case_dir: None,
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         });
         assert!(history.set_locked("run-1", true));
         assert_eq!(

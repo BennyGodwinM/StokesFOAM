@@ -894,7 +894,9 @@ dependencies = [
 name = "case-writer"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3625,8 +3627,10 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 name = "project-store"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4176,6 +4180,13 @@ checksum = "9f7916fc008ca5542385b89a3d3ce689953c143e9304a9bf8beec1de48994c0d"
 dependencies = [
  "libc",
  "winapi",
+]
+
+[[package]]
+name = "spec-check"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

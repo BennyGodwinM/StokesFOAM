@@ -1,4 +1,25 @@
 {
+  "Axis": [
+    "X",
+    "Y",
+    "Z"
+  ],
+  "FieldCondition": [
+    "FixedValue",
+    "FreestreamPressure",
+    "FreestreamVelocity",
+    "NoSlip",
+    "PressureInletOutletVelocity",
+    "Slip",
+    "TotalPressure",
+    "ZeroGradient"
+  ],
+  "GeometryTransform": [
+    "Mirror",
+    "Rotate",
+    "Scale",
+    "Translate"
+  ],
   "OpenFoamVersion": [
     "11",
     "v2406"
@@ -13,6 +34,10 @@
     "Dark",
     "FollowSystem",
     "Light"
+  ],
+  "WallTreatment": [
+    "ResolveWall",
+    "WallFunctions"
   ],
   "ZoneShape": [
     "Box",

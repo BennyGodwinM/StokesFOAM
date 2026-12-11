@@ -1,9 +1,12 @@
+pub mod case_export;
 pub mod case_files;
 pub mod cli;
 pub mod gui;
 pub mod logging;
 pub mod project;
 pub mod project_state;
+pub mod recent_projects;
+pub mod recover_compare;
 pub mod save_as;
 pub mod screens;
 pub mod single_instance;

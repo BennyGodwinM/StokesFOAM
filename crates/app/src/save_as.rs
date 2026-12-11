@@ -265,6 +265,9 @@ pub fn rebase_run_history(
     for record in &mut history.records {
         rebase(&mut record.case_dir);
         rebase(&mut record.log_path);
+        // REL-11: a solver left running writes to the original case, not the copy, so the
+        // copy never reconnects to it.
+        record.solver_process = None;
     }
 }
 
@@ -406,6 +409,8 @@ mod tests {
             locked: false,
             case_dir: Some(PathBuf::from("p/a.case")),
             final_iteration: None,
+            solver_process: None,
+            summary: Default::default(),
         });
         rebase_run_history(&mut history, Path::new("p/a.case"), Path::new("q/b.case"));
         assert_eq!(

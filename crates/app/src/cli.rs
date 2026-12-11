@@ -31,6 +31,17 @@ pub struct Cli {
         help_heading = "Advanced/testing"
     )]
     pub app_data: Option<std::path::PathBuf>,
+    // ARC-06: the execution backend is a setting; the GUI code is the same for both.
+    /// What the GUI runs OpenFOAM through: `wsl2` (the default) or `stub`, the test backend,
+    /// which starts no process. Not for normal use.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = crate::gui::ExecutionBackend::Wsl2,
+        conflicts_with = "headless",
+        help_heading = "Advanced/testing"
+    )]
+    pub backend: crate::gui::ExecutionBackend,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -50,7 +61,9 @@ pub enum Command {
     /// Cores: the machine's default meshing core count (physical cores − 1) is shared between
     /// the cases that run at once (the sweep's concurrency, or its number of cases if fewer):
     /// each snappyHexMesh gets that count divided by them, rounded down, and at least 1. A case
-    /// left with 1 core meshes serially. The solver of every case runs on 1 core.
+    /// left with 1 core meshes serially. The solver of every case runs on 1 core, or on
+    /// `cores_per_case = <N>` cores when the sweep file sets it (RUN-01): the case is then
+    /// decomposed, solved under `mpirun -np N` and reconstructed.
     ///
     /// Stopping: `case_timeout_minutes = <minutes>` in the sweep file is one budget for the
     /// whole case, meshing plus solving, counted from when the case started; a case still
@@ -99,6 +112,19 @@ pub enum Command {
         #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         app_state: Option<std::path::PathBuf>,
+    },
+    /// PRJ-07: export a clean, portable copy of a case folder — system/, constant/ (mesh
+    /// included) and 0/, with no processor folders, later time folders, logs or
+    /// postProcessing — plus an Allrun that runs it from a plain WSL terminal.
+    ///
+    /// DEST must not exist yet or be an empty folder. stdout gets the one-line outcome; exit
+    /// code 0 on success, 1 when the case cannot be exported (no controlDict or mesh, a folder
+    /// that is not empty or not writable).
+    ExportCase {
+        /// The case folder to export.
+        case: std::path::PathBuf,
+        /// The new folder to write the clean copy to.
+        dest: std::path::PathBuf,
     },
     /// Initialize logging and exit — used by this epic's own tests to observe the startup
     /// log line and level formatting without launching the GUI or depending on run-script.
@@ -285,6 +311,27 @@ pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_OPERATIONAL_FAILURE: i32 = 1;
 pub const EXIT_INVALID_INVOCATION: i32 = 2;
 
+/// PRJ-07: `stokesfoam export-case <CASE> <DEST>`. Returns the exit code.
+pub fn export_case(case: &std::path::Path, dest: &std::path::Path) -> i32 {
+    let wsl = wsl2_bridge::windows_to_wsl_path(case).ok();
+    match crate::case_export::export_case(case, dest, wsl.as_deref()) {
+        Ok(report) => {
+            let name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()) // path-ok: the folder name only
+                .unwrap_or_default();
+            tracing::info!("export-case: exported {} files", report.files_copied);
+            println!("{}", report.summary(&name));
+            EXIT_SUCCESS
+        }
+        Err(e) => {
+            tracing::error!("export-case: {e}");
+            eprintln!("Error: {e}");
+            EXIT_OPERATIONAL_FAILURE
+        }
+    }
+}
+
 /// TOR-01-wCJb3Tc: the one stdout line a case produces — `<case>: completed` or
 /// `<case>: failed`, nothing else. Every diagnostic and progress line goes to stderr.
 pub fn result_line(case: &run_control::sweep::CaseOutcome) -> String {
@@ -400,6 +447,7 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
     let control = run_control::sweep::SweepControl {
         cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         case_timeout: sweep.case_timeout,
+        cores: sweep.cores_per_case,
     };
     install_ctrl_c(std::sync::Arc::clone(&control.cancel));
     if let Some(timeout) = sweep.case_timeout {
@@ -862,6 +910,7 @@ pub fn record_headless_history(
         .filter(|c| c.stopped != Some(run_control::sweep::CaseStop::NotStarted));
     for case in ran {
         let started_at = rfc3339(case.started_at);
+        let started_at_text = started_at.clone();
         let started_secs = case
             .started_at
             .duration_since(std::time::UNIX_EPOCH)
@@ -883,9 +932,31 @@ pub fn record_headless_history(
             locked: false,
             case_dir: Some(case.dir.clone()),
             final_iteration: None,
+            solver_process: None,
+            summary: headless_run_summary(case, &started_at_text),
         });
     }
     history.save(&history_path)
+}
+
+/// PRJ-05: a headless case's run summary, read from its solver log (the run ended when the log
+/// was last written).
+fn headless_run_summary(
+    case: &run_control::sweep::CaseOutcome,
+    started_at: &str,
+) -> run_control::history::RunSummary {
+    let Some(log_path) = case.log_path.as_deref() else {
+        return run_control::history::RunSummary {
+            mesh_cells: run_control::history::read_mesh_cell_count(&case.dir),
+            ..Default::default()
+        };
+    };
+    let log_text = std::fs::read_to_string(log_path).unwrap_or_default();
+    let ended_at = std::fs::metadata(log_path)
+        .and_then(|m| m.modified())
+        .map(rfc3339)
+        .unwrap_or_default();
+    run_control::history::RunSummary::from_log(&log_text, &case.dir, started_at, &ended_at)
 }
 
 /// The `--app-data` folder made ready (created if it does not exist). A folder that cannot be
