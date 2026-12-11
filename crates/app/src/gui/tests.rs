@@ -490,6 +490,25 @@ fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
     out
 }
 
+fn collect_hlines(shape: &egui::Shape, out: &mut Vec<f32>) {
+    match shape {
+        egui::Shape::LineSegment { points, .. } if points[0].y == points[1].y => {
+            out.push(points[0].y)
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_hlines(s, out)),
+        _ => {}
+    }
+}
+
+/// The y of every horizontal separator line painted.
+fn hlines(output: &egui::FullOutput) -> Vec<f32> {
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect_hlines(&clipped.shape, &mut out);
+    }
+    out
+}
+
 fn text_list(output: &egui::FullOutput) -> Vec<String> {
     texts(output).into_iter().map(|(t, _)| t).collect()
 }
@@ -1696,6 +1715,9 @@ use case_writer::wizard_state::{FieldId, MeshPatch, SolverFamily, WizardState};
 const MIN_WINDOW: egui::Vec2 = egui::vec2(1024.0, 768.0);
 /// Tall enough that all 50 rows of a 50-change table are painted in one frame.
 const TALL_WINDOW: egui::Vec2 = egui::vec2(1280.0, 2600.0);
+/// Tall enough that all 50 rows of the Change History table (several lines each: the change, what
+/// can be done with it, and the controls) are laid out in one frame.
+const HISTORY_TALL: egui::Vec2 = egui::vec2(1280.0, 7000.0);
 
 /// One frame of the whole window at `size`, exactly as `update()` runs it.
 fn frame_at(
@@ -1764,6 +1786,47 @@ fn row_texts(output: &egui::FullOutput, row: egui::Rect) -> Vec<String> {
         .collect();
     on_row.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
     on_row.into_iter().map(|(t, _)| t).collect()
+}
+
+/// What change `n`'s row shows, column by column (`#`, Field, Old → New, Time, Status,
+/// Actions), each column's texts top to bottom: everything painted from the row's top down to the
+/// next row's top, sorted into the columns by the header's x positions.
+fn row_cells(output: &egui::FullOutput, n: u64) -> Vec<Vec<String>> {
+    let row = row_rect(output, n).unwrap_or_else(|| panic!("row #{n} is not on screen"));
+    let all = texts(output);
+    let next = all
+        .iter()
+        .filter(|(t, r)| {
+            t.parse::<u64>().is_ok() && (r.min.x - row.min.x).abs() < 1.0 && r.min.y > row.max.y
+        })
+        .map(|(_, r)| r.min.y)
+        // … or the separator under the last row.
+        .chain(hlines(output).into_iter().filter(|y| *y > row.max.y))
+        .fold(row.min.y + 220.0, f32::min);
+    let header_x: Vec<f32> = ["#", "Field", "Old → New", "Time (UTC)", "Status", "Actions"]
+        .iter()
+        .map(|h| {
+            all.iter()
+                .filter(|(t, r)| t == h && r.max.y < row.min.y)
+                .map(|(_, r)| r)
+                .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+                .unwrap_or_else(|| panic!("no column header {h:?}"))
+                .min
+                .x
+        })
+        .collect();
+    let mut in_row: Vec<&(String, egui::Rect)> = all
+        .iter()
+        .filter(|(_, r)| r.min.y >= row.min.y - 6.0 && r.min.y < next - 6.0)
+        .collect();
+    in_row.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+    let mut columns = vec![Vec::new(); 6];
+    for (text, rect) in in_row {
+        if let Some(column) = header_x.iter().rposition(|x| *x <= rect.min.x + 0.5) {
+            columns[column].push(text.clone());
+        }
+    }
+    columns
 }
 
 /// The rect of the button text `label` on change `n`'s row.
@@ -1952,9 +2015,9 @@ fn test_tor_06_euxu5zg_fifty_wizard_edits_listed_in_order_with_field_old_new_tim
         expected.push((field, format!("{old} → {value}")));
     }
 
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    settled_with(&ctx, &mut app, TALL_WINDOW, &["50", "Time (UTC)"]);
-    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    settled_with(&ctx, &mut app, HISTORY_TALL, &["50", "Time (UTC)"]);
+    let output = frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
 
     let on_disk = change_history::ChangeLog::load(&dir, name).unwrap();
     assert_eq!(on_disk.len(), 50, "exactly one entry per committed edit");
@@ -1972,17 +2035,15 @@ fn test_tor_06_euxu5zg_fifty_wizard_edits_listed_in_order_with_field_old_new_tim
         last_y = row.center().y;
         let time = shown_time(&on_disk.entries()[index].timestamp);
         assert_eq!(time.len(), "2026-11-18 14:02:07".len(), "{time}");
-        assert_eq!(
-            row_texts(&output, row),
-            vec![
-                n.to_string(),
-                field.to_string(),
-                old_new.clone(),
-                time,
-                SUPPRESS_BUTTON.to_string()
-            ],
-            "row #{n}"
-        );
+        let cells = row_cells(&output, n);
+        assert_eq!(cells[0], vec![n.to_string()], "row #{n}");
+        assert_eq!(cells[1], vec![field.to_string()], "row #{n}");
+        assert_eq!(cells[2], vec![old_new.clone()], "row #{n}");
+        assert_eq!(cells[3], vec![time], "row #{n}");
+        // Epic czhzI0d: the row's own verdict, in text — and the actions it offers.
+        assert_eq!(cells[4], vec!["Can be suppressed".to_string()], "row #{n}");
+        assert!(cells[5].contains(&SUPPRESS_BUTTON.to_string()), "row #{n}");
+        let _ = row;
     }
     assert!(row_rect(&output, 51).is_none(), "no 51st row");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2108,43 +2169,44 @@ fn test_tor_06_itpxv3j_suppress_37_rebuilds_case_and_shows_exact_diff_at_min_win
 #[test]
 fn test_tor_06_girs165_reopened_table_shows_suppression_entry_and_restore_undoes_it() {
     let (dir, name, mut app, ctx, _) = fifty_changes_no_dependency_on_37("history-record");
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
-    let dialog = settled_with(&ctx, &mut app, TALL_WINDOW, &["Suppress change #37?"]);
+    let dialog = settled_with(&ctx, &mut app, HISTORY_TALL, &["Suppress change #37?"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         rect_of(&dialog, "Suppress").center(),
     );
 
     // Reopen: leave the tab and come back (the log is re-read from disk) …
-    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    let output = frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         rect_of(&output, "Geometry").center(),
     );
     assert_eq!(app.active_tab, 0);
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["51"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["51"]);
     assert!(text_list(&output).contains(&"51 changes recorded".to_string()));
-    let row = row_rect(&output, 51).unwrap();
-    let cells = row_texts(&output, row);
-    assert_eq!(cells[1], "Suppression of change #37");
-    assert_eq!(cells[2], "Gradient scheme → suppressed");
-    assert_eq!(cells[4], "—", "the record itself is not suppressible");
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4..],
-        ["Suppressed".to_string(), RESTORE_BUTTON.to_string()]
+    let cells = row_cells(&output, 51);
+    assert_eq!(cells[1][0], "Suppression of change #37");
+    assert_eq!(cells[2][0], "Gradient scheme → suppressed");
+    assert!(
+        cells[4][0].starts_with("Cannot be suppressed: "),
+        "the record itself is not suppressible: {cells:?}"
     );
+    let cells = row_cells(&output, 37);
+    assert_eq!(cells[4][0], "Suppressed");
+    assert!(cells[5].contains(&RESTORE_BUTTON.to_string()), "{cells:?}");
     // … and a fresh launch reads the same entry back from the project's history file.
     let mut reopened = crate::screens::history_trust::HistoryTrust::default();
     reopened.open(&dir, name);
@@ -2154,13 +2216,13 @@ fn test_tor_06_girs165_reopened_table_shows_suppression_entry_and_restore_undoes
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, RESTORE_BUTTON).center(),
     );
     let output = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &["Change #37 restored — case rebuilt"],
     );
     assert_eq!(
@@ -2168,11 +2230,11 @@ fn test_tor_06_girs165_reopened_table_shows_suppression_entry_and_restore_undoes
         "Gauss leastSquares"
     );
     assert!(text_list(&output).contains(&"Gauss linear → Gauss leastSquares".to_string()));
-    let cells = row_texts(&output, row_rect(&output, 52).unwrap());
-    assert_eq!(cells[1], "Restoration of change #37");
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4],
-        SUPPRESS_BUTTON
+    let cells = row_cells(&output, 52);
+    assert_eq!(cells[1][0], "Restoration of change #37");
+    assert!(
+        row_cells(&output, 37)[5].contains(&SUPPRESS_BUTTON.to_string()),
+        "restored: offers Suppress again"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2226,19 +2288,19 @@ const CONFLICT_BODY: &str = "Change #41 (Inlet velocity (m/s): (empty) → 20) a
 fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
     let (dir, name, mut app, ctx) = change_41_depends_on_37("history-conflict");
     let roles_before = app.case_setup.wizard.clone();
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
 
     let output = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &[CONFLICT_TITLE, CONFLICT_BODY, "Cancel", RESOLVE_BUTTON],
     );
     assert!(app.any_modal_open());
@@ -2247,9 +2309,11 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
         change_history::ChangeLog::load(&dir, name).unwrap().len(),
         50
     );
+    assert!(row_cells(&output, 37)[5].contains(&SUPPRESS_BUTTON.to_string()));
+    // Epic czhzI0d (TOR-06-cBTXGNl): the row itself names the change that depends on it.
     assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4],
-        SUPPRESS_BUTTON
+        row_cells(&output, 37)[4],
+        vec!["Cannot be suppressed: change #41 depends on it".to_string()]
     );
     assert_eq!(app.case_setup.wizard, roles_before);
 
@@ -2261,17 +2325,17 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
         frame_at(
             &ctx,
             &mut app,
-            TALL_WINDOW,
+            HISTORY_TALL,
             vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
         );
-        frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+        frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
         assert_eq!(focused(&ctx), Some(expected), "Tab stays inside the dialog");
     }
     // A click on the table behind the dialog does nothing (the backdrop absorbs it).
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 12, SUPPRESS_BUTTON).center(),
     );
     assert!(app.history_trust.conflict_dialog.is_some());
@@ -2281,11 +2345,11 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
     frame_at(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
     );
-    let output = frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    let output = frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     assert!(!app.any_modal_open());
     assert!(!text_list(&output).contains(&CONFLICT_TITLE.to_string()));
     assert_eq!(focused(&ctx), app.history_trust.row_action_id(37));
@@ -2304,32 +2368,32 @@ fn test_tor_06_xjqfbcf_conflict_dialog_names_41_blocks_and_is_modal() {
 #[test]
 fn test_tor_06_yoalij_i_resolve_and_suppress_suppresses_37_and_updates_41() {
     let (dir, name, mut app, ctx) = change_41_depends_on_37("history-resolve");
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
     let dialog = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &[CONFLICT_TITLE, RESOLVE_BUTTON],
     );
 
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         rect_of(&dialog, RESOLVE_BUTTON).center(),
     );
 
     let output = settled_with(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         &[
             "Change #37 suppressed — case rebuilt",
             "Change #41 no longer depends on change #37.",
@@ -2343,18 +2407,14 @@ fn test_tor_06_yoalij_i_resolve_and_suppress_suppresses_37_and_updates_41() {
         "#37 undone"
     );
     assert_eq!(app.case_setup.wizard.inlet_velocity_text, "20", "#41 kept");
+    let cells = row_cells(&output, 37);
+    assert_eq!(cells[4][0], "Suppressed");
+    assert!(cells[5].contains(&RESTORE_BUTTON.to_string()), "{cells:?}");
     assert_eq!(
-        row_texts(&output, row_rect(&output, 37).unwrap())[4..],
-        ["Suppressed".to_string(), RESTORE_BUTTON.to_string()]
-    );
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 51).unwrap())[1],
+        row_cells(&output, 51)[1][0],
         "Change #41 updated to resolve its dependency on change #37"
     );
-    assert_eq!(
-        row_texts(&output, row_rect(&output, 52).unwrap())[1],
-        "Suppression of change #37"
-    );
+    assert_eq!(row_cells(&output, 52)[1][0], "Suppression of change #37");
     let reloaded = change_history::ChangeLog::load(&dir, name).unwrap();
     assert!(reloaded.is_suppressed(37));
     assert_eq!(reloaded.effective_patch_referenced(41), None);
@@ -2366,15 +2426,15 @@ fn test_tor_06_yoalij_i_resolve_and_suppress_suppresses_37_and_updates_41() {
 #[test]
 fn test_suppress_confirm_is_modal_cancel_default_escape_returns_focus() {
     let (dir, name, mut app, ctx, _) = fifty_changes_no_dependency_on_37("history-confirm");
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["50"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["50"]);
     click_pos(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         row_button(&output, 37, SUPPRESS_BUTTON).center(),
     );
-    let dialog = settled_with(&ctx, &mut app, TALL_WINDOW, &["Suppress change #37?"]);
+    let dialog = settled_with(&ctx, &mut app, HISTORY_TALL, &["Suppress change #37?"]);
     assert!(text_list(&dialog).contains(
         &"This rebuilds the case as if change #37 (Gradient scheme: Gauss linear → Gauss \
           leastSquares) had never been made. The suppression is recorded as a new \
@@ -2388,20 +2448,20 @@ fn test_suppress_confirm_is_modal_cancel_default_escape_returns_focus() {
     frame_at(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         vec![key(egui::Key::Tab, egui::Modifiers::SHIFT)],
     );
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     assert_eq!(focused(&ctx), Some(confirm));
 
     frame_at(
         &ctx,
         &mut app,
-        TALL_WINDOW,
+        HISTORY_TALL,
         vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
     );
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
-    frame_at(&ctx, &mut app, TALL_WINDOW, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
+    frame_at(&ctx, &mut app, HISTORY_TALL, vec![]);
     assert!(!app.any_modal_open());
     assert_eq!(focused(&ctx), app.history_trust.row_action_id(37));
     assert_eq!(
@@ -2438,14 +2498,17 @@ fn test_mesh_override_row_offers_no_suppress() {
     let ctx = egui::Context::default();
     open_history_tab(&ctx, &mut app, SCREEN);
     let output = frames_until_visible(&ctx, &mut app, &["1 changes recorded"]);
+    let cells = row_cells(&output, 1);
+    assert_eq!(cells[0], vec!["1".to_string()]);
+    assert_eq!(cells[1], vec!["Mesh quality gate overridden".to_string()]);
+    assert_eq!(cells[2], vec!["— → —".to_string()]);
+    assert_eq!(cells[3], vec!["2026-11-18 09:41:00".to_string()]);
+    // The row says in words why: a decision, not a value that can be rebuilt.
     assert_eq!(
-        row_texts(&output, row_rect(&output, 1).unwrap()),
+        cells[4],
         vec![
-            "1".to_string(),
-            "Mesh quality gate overridden".to_string(),
-            "— → —".to_string(),
-            "2026-11-18 09:41:00".to_string(),
-            "—".to_string(),
+            "Cannot be suppressed: it records a decision, not a value that can be rebuilt"
+                .to_string()
         ]
     );
     assert!(!text_list(&output).contains(&SUPPRESS_BUTTON.to_string()));
@@ -8791,21 +8854,28 @@ fn test_issue_49_geometry_mesh_and_core_count_edits_are_recorded_in_order() {
         .collect();
     assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
 
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(&ctx, &mut app, TALL_WINDOW, &["7 changes recorded"]);
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["7 changes recorded"]);
     let mut last_y = f32::MIN;
     for (index, (field, old, new)) in expected.iter().enumerate() {
         let n = index as u64 + 1;
         let row = row_rect(&output, n).unwrap_or_else(|| panic!("row #{n} not painted"));
         assert!(row.center().y > last_y, "row #{n} is in order");
         last_y = row.center().y;
-        let cells = row_texts(&output, row);
-        assert_eq!(cells[1], *field, "row #{n}: {cells:?}");
-        assert_eq!(cells[2], format!("{old} → {new}"), "row #{n}: {cells:?}");
+        let cells = row_cells(&output, n);
+        assert_eq!(cells[1][0], *field, "row #{n}: {cells:?}");
+        assert_eq!(cells[2][0], format!("{old} → {new}"), "row #{n}: {cells:?}");
         assert_eq!(
-            cells[3],
+            cells[3][0],
             shown_time(&on_disk.entries()[index].timestamp),
             "row #{n}"
+        );
+        // Epic czhzI0d (TOR-06-cBTXGNl): every row says in text whether it can be suppressed.
+        assert!(
+            cells[4]
+                .iter()
+                .any(|t| t == "Can be suppressed" || t.starts_with("Cannot be suppressed: ")),
+            "row #{n}: {cells:?}"
         );
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -9650,32 +9720,21 @@ fn test_issue_49_the_dash_is_explained_on_screen() {
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords += 1.0);
-    open_history_tab(&ctx, &mut app, TALL_WINDOW);
-    let output = settled_with(
-        &ctx,
-        &mut app,
-        TALL_WINDOW,
-        &[
-            "1 changes recorded",
-            crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND,
-        ],
-    );
-    assert!(painted(
-        &output,
-        crate::screens::history_trust::UNSUPPRESSIBLE_LEGEND
-    ));
-    // The row itself says so in words, and offers no Suppress action that would do nothing.
-    let row = row_rect(&output, 1).expect("row #1");
-    let cells = row_texts(&output, row);
-    assert_eq!(cells[1], "Domain upstream (chords)", "{cells:?}");
-    assert_eq!(
-        cells[4],
-        crate::screens::history_trust::NOT_SUPPRESSIBLE_YET,
+    open_history_tab(&ctx, &mut app, HISTORY_TALL);
+    let output = settled_with(&ctx, &mut app, HISTORY_TALL, &["1 changes recorded"]);
+    // The row itself says in words whether it can be suppressed and, if not, why — never a bare
+    // dash or a hover tip — and offers "Suppress this change" exactly when it can.
+    let cells = row_cells(&output, 1);
+    assert_eq!(cells[1][0], "Domain upstream (chords)", "{cells:?}");
+    let verdict = &cells[4][0];
+    assert!(
+        verdict == "Can be suppressed" || verdict.starts_with("Cannot be suppressed: "),
         "{cells:?}"
     );
-    assert!(
-        !painted(&output, SUPPRESS_BUTTON),
-        "no Suppress button for an entry that cannot be suppressed"
+    assert_eq!(
+        painted(&output, SUPPRESS_BUTTON),
+        verdict == "Can be suppressed",
+        "{cells:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
