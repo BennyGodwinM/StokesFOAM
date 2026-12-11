@@ -14,8 +14,12 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LengthUnit {
     Millimetre,
+    /// GEO-04.
+    Centimetre,
     Metre,
     Inch,
+    /// GEO-04: 1 ft = 0.3048 m by definition.
+    Foot,
 }
 
 impl LengthUnit {
@@ -23,8 +27,10 @@ impl LengthUnit {
     pub fn metres_per_unit(self) -> f64 {
         match self {
             LengthUnit::Millimetre => 1e-3,
+            LengthUnit::Centimetre => 1e-2,
             LengthUnit::Metre => 1.0,
             LengthUnit::Inch => 0.0254,
+            LengthUnit::Foot => 0.3048,
         }
     }
 
@@ -32,8 +38,10 @@ impl LengthUnit {
     pub fn label(self) -> &'static str {
         match self {
             LengthUnit::Millimetre => "mm",
+            LengthUnit::Centimetre => "cm",
             LengthUnit::Metre => "m",
             LengthUnit::Inch => "in",
+            LengthUnit::Foot => "ft",
         }
     }
 
@@ -43,8 +51,10 @@ impl LengthUnit {
     pub fn to_metres(self, value: f64) -> f64 {
         match self {
             LengthUnit::Millimetre => value / 1000.0,
+            LengthUnit::Centimetre => value / 100.0,
             LengthUnit::Metre => value,
             LengthUnit::Inch => value * 0.0254,
+            LengthUnit::Foot => value * 0.3048,
         }
     }
 
@@ -68,8 +78,10 @@ impl LengthUnit {
     pub fn from_metres(self, metres: f64) -> f64 {
         match self {
             LengthUnit::Millimetre => metres * 1000.0,
+            LengthUnit::Centimetre => metres * 100.0,
             LengthUnit::Metre => metres,
             LengthUnit::Inch => metres / 0.0254,
+            LengthUnit::Foot => metres / 0.3048,
         }
     }
 }
@@ -77,6 +89,19 @@ impl LengthUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GEO-04: centimetres and feet convert exactly like the other units.
+    #[test]
+    fn test_geo_04_centimetre_and_foot() {
+        assert_eq!(LengthUnit::Centimetre.to_metres(150.0), 1.5);
+        assert_eq!(LengthUnit::Foot.to_metres(10.0), 3.048);
+        assert_eq!(LengthUnit::Centimetre.label(), "cm");
+        assert_eq!(LengthUnit::Foot.label(), "ft");
+        for unit in [LengthUnit::Centimetre, LengthUnit::Foot] {
+            let back = unit.from_metres(unit.to_metres(1234.5));
+            assert!((back - 1234.5).abs() < 1e-9, "{unit:?}");
+        }
+    }
 
     #[test]
     fn test_area_converts_through_the_length_table_twice() {

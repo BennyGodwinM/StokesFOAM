@@ -211,6 +211,48 @@ impl Default for BoxLevelDraft {
     }
 }
 
+/// MSH-18: snappyHexMesh's peak memory per million cells this estimate assumes — the upper
+/// end of the usual 1-2 GB per million cells rule of thumb, so the figure errs high like the
+/// cell count.
+pub const MESH_GB_PER_MILLION_CELLS: f64 = 2.0;
+
+/// MSH-18: the estimate shown above the Mesh button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshSizeEstimate {
+    pub cells: f64,
+    pub memory_gb: f64,
+}
+
+impl MeshSizeEstimate {
+    pub fn from_cells(cells: f64) -> Self {
+        Self {
+            cells,
+            memory_gb: cells / 1.0e6 * MESH_GB_PER_MILLION_CELLS,
+        }
+    }
+
+    /// "Estimated mesh: about 1,250,000 cells (before layers), about 2.5 GB of memory to mesh".
+    pub fn text(&self) -> String {
+        format!(
+            "Estimated mesh: about {} cells before layers, about {:.1} GB of memory to mesh",
+            thousands(self.cells.round() as u64),
+            self.memory_gb.max(0.1)
+        )
+    }
+}
+
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// What the geometry gives the panel each frame (the key decides when defaults are re-derived).
 #[derive(Clone, Debug, PartialEq)]
 struct GeometryContext {
@@ -498,6 +540,27 @@ impl ResolutionPanel {
             .map(|(_, sizes)| sizes)
     }
 
+    /// MSH-18: the cell count and peak meshing memory expected before meshing, from the same
+    /// geometry/domain/base/levels estimate the cell limit is checked with
+    /// (`refinement_shells::estimate_cells`, which errs high). `None` until the geometry is
+    /// known and every field parses.
+    pub fn size_estimate(&self) -> Option<MeshSizeEstimate> {
+        let context = self.context.as_ref()?;
+        let settings = self.parse(LayerSettings::default(), false).ok()?;
+        let base = settings.base_cell_size?;
+        let cells = meshing::refinement_shells::estimate_cells(
+            context.body_min,
+            context.body_max,
+            context.domain_min,
+            context.domain_max,
+            base,
+            &meshing::refinement_shells::distance_levels(&settings),
+        );
+        cells
+            .is_finite()
+            .then(|| MeshSizeEstimate::from_cells(cells))
+    }
+
     /// The domain box the zones are checked against, once the geometry is known.
     pub fn domain(&self) -> Option<([f64; 3], [f64; 3])> {
         self.context.as_ref().map(|c| (c.domain_min, c.domain_max))
@@ -688,6 +751,8 @@ impl ResolutionPanel {
             shells,
             // GEO-10: kept by the Mesh Workspace (`render_feature_angle`), set by its callers.
             feature_angle_deg: None,
+            // MSH-03: kept by the Mesh Workspace (`render_stage_settings`), set by its callers.
+            stages: Default::default(),
             legacy_level_min: None,
             legacy_level_max: None,
         })
@@ -941,6 +1006,11 @@ impl ResolutionPanel {
                 "Achieved background cell size: {x:.1} {unit} along X, {y:.1} {unit} along Y, \
                  {z:.1} {unit} along Z"
             ));
+        }
+
+        // MSH-18: cell count and memory, estimated before meshing.
+        if let Some(estimate) = self.size_estimate() {
+            ui.label(estimate.text());
         }
 
         // TOR-02-lPT1Yub: per-surface levels.
@@ -1263,6 +1333,53 @@ pub(crate) mod tests {
         let mut panel = ResolutionPanel::default();
         panel.sync(&mesh, &domain, &patches, &[]);
         panel
+    }
+
+    /// MSH-18: before meshing, the panel estimates the cell count from the same calculation the
+    /// cell limit uses, and the memory from it; a finer base cell size raises both, and no
+    /// estimate is shown while a field does not parse.
+    #[test]
+    fn test_msh_18_cell_count_and_memory_estimated_before_meshing() {
+        let mut panel = synced();
+        let coarse = panel
+            .size_estimate()
+            .expect("an estimate once the geometry is known");
+        let settings = panel.parse(LayerSettings::default(), false).unwrap();
+        let (domain_min, domain_max) = panel.domain().unwrap();
+        let context = panel.context.as_ref().unwrap();
+        let expected = meshing::refinement_shells::estimate_cells(
+            context.body_min,
+            context.body_max,
+            domain_min,
+            domain_max,
+            500.0,
+            &meshing::refinement_shells::distance_levels(&settings),
+        );
+        assert_eq!(coarse.cells, expected);
+        assert_eq!(
+            coarse.memory_gb,
+            expected / 1.0e6 * MESH_GB_PER_MILLION_CELLS
+        );
+        assert!(coarse.text().starts_with("Estimated mesh: about "));
+        assert!(coarse.text().contains(" cells before layers, about "));
+
+        panel.base = "250".to_string();
+        let fine = panel.size_estimate().unwrap();
+        assert!(fine.cells > coarse.cells && fine.memory_gb > coarse.memory_gb);
+
+        panel.base = "abc".to_string();
+        assert_eq!(panel.size_estimate(), None);
+    }
+
+    #[test]
+    fn test_msh_18_estimate_text_groups_thousands() {
+        let e = MeshSizeEstimate::from_cells(1_250_000.4);
+        assert_eq!(
+            e.text(),
+            "Estimated mesh: about 1,250,000 cells before layers, about 2.5 GB of memory to mesh"
+        );
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
     }
 
     /// TOR-02-uCWaKpo: with nothing changed, the panel shows the derived 500 mm base and `wing`

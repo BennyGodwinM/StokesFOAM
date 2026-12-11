@@ -106,6 +106,32 @@ pub fn parse_layer_addition_log(text: &str) -> Vec<LayerCoverage> {
     rows
 }
 
+/// MSH-14: how many wall faces got layers, from snappyHexMesh's last layer-addition iteration:
+/// `Extruding 7384 out of 7400 faces (99.7838%). Removed extrusion at 16 faces.`
+/// (`snappyLayerDriver::addLayers`, same text in v2406 and OpenFOAM 11). `percent` is the
+/// figure exactly as the log printed it, so the report can show it unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallFaceCoverage {
+    pub extruded_faces: u64,
+    pub total_faces: u64,
+    pub percent: String,
+}
+
+/// The last `Extruding N out of M faces (P%)` line in `text`; `None` if layers never ran.
+pub fn parse_wall_face_coverage(text: &str) -> Option<WallFaceCoverage> {
+    text.lines().rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("Extruding ")?;
+        let (extruded, rest) = rest.split_once(" out of ")?;
+        let (total, rest) = rest.split_once(" faces (")?;
+        let (percent, _) = rest.split_once("%)")?;
+        Some(WallFaceCoverage {
+            extruded_faces: extruded.trim().parse().ok()?,
+            total_faces: total.trim().parse().ok()?,
+            percent: percent.trim().to_string(),
+        })
+    })
+}
+
 /// The `nProcs : N` line of an OpenFOAM program's banner — how many processes the program
 /// itself reports running on (TOR-02-beIdTso; a serial run prints `nProcs : 1`). `None` when
 /// the text has no such line (the program never printed its banner).
@@ -119,6 +145,31 @@ pub fn parse_nprocs(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MSH-14: the last iteration's extrusion line is the wall-face coverage, verbatim.
+    #[test]
+    fn wall_face_coverage_is_the_last_extrusion_line() {
+        let log = "\
+Layer addition iteration 0
+Extruding 7000 out of 7400 faces (94.5946%). Removed extrusion at 400 faces.
+Layer addition iteration 1
+Extruding 7384 out of 7400 faces (99.7838%). Removed extrusion at 16 faces.
+Doing final balancing
+";
+        assert_eq!(
+            parse_wall_face_coverage(log),
+            Some(WallFaceCoverage {
+                extruded_faces: 7384,
+                total_faces: 7400,
+                percent: "99.7838".to_string(),
+            })
+        );
+        assert_eq!(parse_wall_face_coverage("no layers here"), None);
+        assert_eq!(
+            parse_wall_face_coverage(LOG).map(|c| c.percent),
+            Some("100".to_string())
+        );
+    }
 
     const LOG: &str = "\
 Adding layers

@@ -5,5 +5,6 @@ pub mod mesh;
 pub mod patch;
 pub mod repair;
 pub mod stl;
+pub mod transform;
 pub mod watertight;
 pub mod wrap;

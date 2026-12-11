@@ -60,6 +60,8 @@ const QUIT_MENU_TEXT: &str = "Quit";
 /// TOR-04-tELvvgt: File > Settings… — no accelerator (Windows has no standard one for
 /// Settings).
 const SETTINGS_MENU_TEXT: &str = "Settings…";
+/// PRJ-07: File > Export Case… writes a clean, portable copy of the project's case.
+const EXPORT_CASE_MENU_TEXT: &str = "Export Case…";
 
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
 /// `MenuRouter` routes.
@@ -70,6 +72,7 @@ struct NativeMenu {
     open_project_id: muda::MenuId,
     export_report_id: muda::MenuId,
     settings_id: muda::MenuId,
+    export_case_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
     quit_id: muda::MenuId,
@@ -189,6 +192,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
         Some(Accelerator::new(Some(modifiers), code)),
     );
     let _ = file_menu.append(&export_report_item);
+    let export_case_item = MenuItem::new(EXPORT_CASE_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&export_case_item);
     let settings_item = MenuItem::new(SETTINGS_MENU_TEXT, true, None::<Accelerator>);
     let _ = file_menu.append(&settings_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
@@ -246,6 +251,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         open_project_id: open_project_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
         settings_id: settings_item.id().clone(),
+        export_case_id: export_case_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
@@ -478,6 +484,27 @@ fn default_installation_probe() -> std::sync::Arc<dyn wsl2_bridge::installation:
 /// The `eframe` app name.
 const APP_ID: &str = "stokesfoam";
 
+impl StokesFoamApp {
+    /// ARC-06: runs OpenFOAM (meshing, solving, installation detection) through `backend`.
+    pub fn use_execution_backend(&mut self, backend: ExecutionBackend) {
+        if backend == ExecutionBackend::Stub {
+            tracing::warn!(
+                "running with the test execution backend: no OpenFOAM process is started"
+            );
+            self.solver_backend = Box::new(|_| Box::new(stub_solver_backend()));
+            self.mesh_backend = Box::new(|_| {
+                Box::new(
+                    stub_backend::StubBackend::new()
+                        .with_golden_snappy_log()
+                        .with_exit_code(0),
+                )
+            });
+            self.openfoam
+                .set_probe(std::sync::Arc::new(stub_backend::FixtureProbe::reference()));
+        }
+    }
+}
+
 fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
 }
@@ -570,6 +597,8 @@ struct StokesFoamApp {
     /// and the "Discard this record?" confirmation is open, still to take focus.
     unrecorded_collapsed: bool,
     unrecorded_confirm_open: bool,
+    /// BAS-16: the first-start check's setup guide.
+    setup_guide: crate::screens::setup_guide::SetupGuide,
     unrecorded_confirm_needs_focus: bool,
     /// Issue #177: Tab stays inside the "Discard this record?" confirmation while it is open.
     unrecorded_confirm_focus: crate::widgets::modal::ModalFocus,
@@ -653,9 +682,58 @@ struct StokesFoamApp {
     /// Asks where to save the Post-Processing report (a native Save dialog in the app; tests
     /// return a path directly). Gets the suggested file name.
     report_save_dialog: ReportPathPicker,
+    /// PRJ-07: asks where to export the case — given the default folder name, returns the new
+    /// folder to create (a native folder picker; tests substitute a scratch folder).
+    case_export_dialog: ReportPathPicker,
+    /// PRJ-07: the last case export's outcome, shown above every tab until dismissed.
+    export_note: Option<String>,
+    /// RUN-10: the user's run queue (Run & Monitoring).
+    run_queue: crate::screens::run_queue::RunQueuePanel,
+    /// RUN-10: asks for a case folder to queue (a native folder picker; tests substitute one).
+    queue_folder_dialog: Box<dyn FnMut() -> Option<PathBuf>>,
+    /// RUN-10: makes each queued case's backend (on the queue's worker thread).
+    queue_backend: QueueBackendFactory,
 }
 
+/// RUN-10: makes a backend for a queued case, on the queue's own worker thread.
+type QueueBackendFactory = std::sync::Arc<
+    dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn wsl2_bridge::Backend + Send>
+        + Send
+        + Sync,
+>;
+
 /// Makes a backend for the chosen OpenFOAM installation (Epic 5VCJdAl).
+/// ARC-06: what the GUI runs OpenFOAM through. WSL2 is the default; `Stub` is the test
+/// backend (`--backend stub`), which answers like a solver and a mesher without starting any
+/// process — swapped in by this setting alone, with no change to the GUI code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExecutionBackend {
+    #[default]
+    Wsl2,
+    Stub,
+}
+
+/// ARC-06: the test backend's solver — a short steady run whose residuals fall below the
+/// convergence criterion, then a clean exit.
+fn stub_solver_backend() -> stub_backend::StubBackend {
+    let batches = (1..=5u32)
+        .map(|i| {
+            let r = 10f64.powi(-(i as i32 + 1));
+            vec![
+                format!("Time = {i}"),
+                format!("smoothSolver:  Solving for Ux, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("smoothSolver:  Solving for Uy, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("smoothSolver:  Solving for Uz, Initial residual = {r}, Final residual = {r}, No Iterations 2"),
+                format!("GAMG:  Solving for p, Initial residual = {r}, Final residual = {r}, No Iterations 4"),
+                "ExecutionTime = 0.1 s  ClockTime = 0 s".to_string(),
+            ]
+        })
+        .collect();
+    stub_backend::StubBackend::new()
+        .with_output_per_poll(batches)
+        .with_exit_code(0)
+}
+
 type SolverBackendFactory =
     Box<dyn Fn(&wsl2_bridge::OpenFoamInstallation) -> Box<dyn wsl2_bridge::Backend + Send>>;
 type LogOpener = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
@@ -682,6 +760,23 @@ fn open_in_notepad(path: &Path) -> std::io::Result<()> {
 
 /// TOR-05-7Bqk6Wh / Desktop conventions: the native Save dialog for the report, filtered to
 /// text files.
+/// PRJ-07: a native folder picker for where the exported case goes; the export is a new
+/// folder named `default_name` inside the chosen one.
+fn export_case_dialog(default_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export case to folder")
+        .pick_folder()
+        .map(|parent| {
+            let mut dest = parent.join(default_name);
+            let mut n = 2;
+            while dest.exists() {
+                dest = parent.join(format!("{default_name}-{n}"));
+                n += 1;
+            }
+            dest
+        })
+}
+
 fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_file_name(default_name)
@@ -743,7 +838,17 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab.as_str() {
             "3D Viewport" => self.app.render_geometry_workspace(ui),
-            "Model Tree" => self.app.geometry.render_geometry_tree(ui),
+            "Model Tree" => {
+                // PRJ-08: the whole project, each item with a right-click menu.
+                let tree = self.app.project_tree();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(command) = crate::screens::project_tree::ui(ui, &tree) {
+                            self.app.run_tree_command(command);
+                        }
+                    });
+            }
             "Properties" => {
                 ui.label("No selection.");
             }
@@ -906,6 +1011,7 @@ impl StokesFoamApp {
             recent_projects: RecentProjects::default(),
             unrecorded_collapsed: false,
             unrecorded_confirm_open: false,
+            setup_guide: Default::default(),
             unrecorded_confirm_needs_focus: false,
             unrecorded_confirm_focus: crate::widgets::modal::ModalFocus::default(),
             unrecorded_confirm_return: None,
@@ -954,6 +1060,17 @@ impl StokesFoamApp {
             clock_offset: std::time::Duration::ZERO,
             post_processing_entered: false,
             report_save_dialog: Box::new(save_report_dialog),
+            case_export_dialog: Box::new(export_case_dialog),
+            export_note: None,
+            run_queue: Default::default(),
+            queue_folder_dialog: Box::new(|| {
+                rfd::FileDialog::new()
+                    .set_title("Choose a case folder to queue")
+                    .pick_folder()
+            }),
+            queue_backend: std::sync::Arc::new(|installation| {
+                Box::new(wsl2_bridge::Wsl2Bridge::for_installation(installation))
+            }),
             new_project_state: ProjectState::default(),
         };
         // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
@@ -2109,7 +2226,34 @@ impl StokesFoamApp {
         self.note_unsaved_history(dir, name, saved_at);
         self.reconcile_history_marker(dir, name);
         tracing::info!("project opened");
+        self.reattach_running_solver();
         Ok(())
+    }
+
+    /// REL-11: a solve of this project's case that kept running while the app was closed is
+    /// reconnected as the project opens, and Run & Monitor shows it. Needs a usable
+    /// installation (the one the solve runs in); with none, the row stays Running and the
+    /// next open tries again.
+    fn reattach_running_solver(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        if self
+            .run_monitoring
+            .history
+            .reattachable(&case_dir)
+            .is_none()
+        {
+            return;
+        }
+        let Ok(installation) = self.openfoam.usable() else {
+            return;
+        };
+        let backend = (self.solver_backend)(&installation);
+        if self
+            .run_monitoring
+            .reattach_run(&case_dir, &installation, move || backend)
+        {
+            self.active_tab = 3;
+        }
     }
 
     /// Opens a project file the user picked (File > Open Project…, Ctrl+O, or the button).
@@ -2256,7 +2400,9 @@ impl StokesFoamApp {
             || self.geometry.recover_dialog_open
             || self.switch_confirm.is_some()
             || self.unrecorded_confirm_open
+            || self.setup_guide.open
             || self.run_monitoring.modal_open()
+            || self.case_setup.modal_open()
             || self.history_trust.modal_open()
             || self.history_trust.convergence.modal_open()
     }
@@ -2362,6 +2508,8 @@ impl StokesFoamApp {
             self.openfoam
                 .set_wake(std::sync::Arc::new(move || wake_ctx.request_repaint()));
             self.openfoam.start_detection();
+            // BAS-16: this startup detection is the first-start check.
+            self.setup_guide.watching = true;
         }
         // TOR-04-YpbpMsh: the convergence study uses the chosen installation too.
         self.history_trust.convergence.installation =
@@ -2487,9 +2635,22 @@ impl StokesFoamApp {
         self.render_unrecorded_confirm(ctx);
 
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
-        if self.recovery_banner.is_some() || self.project_banner.is_some() {
+        if self.recovery_banner.is_some()
+            || self.project_banner.is_some()
+            || self.export_note.is_some()
+        {
             egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
                 crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                    if let Some(note) = &self.export_note {
+                        let mut dismiss = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(note);
+                            dismiss = ui.button("Dismiss").clicked();
+                        });
+                        if dismiss {
+                            self.export_note = None;
+                        }
+                    }
                     if let Some(banner) = self.recovery_banner.clone() {
                         if ui
                             .push_id("recovery_banner", |ui| banner.ui(ui))
@@ -2615,6 +2776,16 @@ impl StokesFoamApp {
                 app.mesh.render_override_dialog(ctx, &dir, &name);
             }
             app.run_monitoring.render_delete_confirm(ctx);
+            if active_tab == 2 {
+                let case_dir = app.mesh.case_dir.clone();
+                app.case_setup.render_overwrite_confirm(ctx, &case_dir);
+            }
+            // RUN-09: "Clear and restart" starts the run once the user has confirmed.
+            if app.run_monitoring.render_restart_confirm(ctx)
+                && !app.run_monitoring.process_unconfirmed()
+            {
+                app.start_solver_run();
+            }
             if active_tab == 5 {
                 app.history_trust
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
@@ -2680,6 +2851,16 @@ impl StokesFoamApp {
         let general_action = self.general.render(ctx);
         if general_action.open_openfoam {
             self.openfoam.open_screen(general_action.invoker);
+        }
+        // BAS-16: the first-start check's guide, once the startup detection has settled.
+        self.setup_guide.update(&self.openfoam.detection);
+        let guide = self.setup_guide.render(ctx);
+        if guide.check_again {
+            self.openfoam.start_detection();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if guide.open_settings {
+            self.openfoam.open_screen(None);
         }
 
         // Last, so everything this frame changed (a project opened or recovered, the window
@@ -2968,10 +3149,12 @@ impl eframe::App for StokesFoamApp {
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
+        self.case_setup.filter_modal_input(raw_input);
         self.history_trust.filter_modal_input(raw_input);
         self.history_trust.convergence.filter_modal_input(raw_input);
         self.openfoam.filter_modal_input(raw_input);
         self.general.filter_modal_input(raw_input);
+        self.setup_guide.filter_modal_input(raw_input);
     }
 
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —
@@ -3103,6 +3286,7 @@ impl StokesFoamApp {
                 if button.clicked() {
                     self.open_import_dialog();
                 }
+                self.geometry.render_import_unit(ui);
                 match crate::recent_projects::render(ui, &self.recent_projects) {
                     Some(RecentAction::Open(entry)) => {
                         self.project_banner = self.load_project(&entry.dir, &entry.name).err();
@@ -3186,14 +3370,20 @@ impl StokesFoamApp {
             if let Some(mesh) = &self.geometry.imported_mesh {
                 self.viewport.set_mesh(mesh);
                 self.viewport
-                    .set_highlight_overlay(mesh, self.mesh.highlight.as_ref().map(|h| &h.mesh));
+                    .set_highlight_overlays(mesh, &self.mesh.highlight_overlays());
             }
             self.viewport.ui(ui, render_state);
-            ui.label("Click a failed check below to highlight its cells above.");
+            ui.label(
+                "Click a failed check below to highlight its cells above, colour every failed \
+                 cell by check, or choose a cell set.",
+            );
         }
         let action = self.mesh.render_screen(ui, Instant::now());
         if action.start_mesh {
             self.start_mesh_run();
+        }
+        if action.check_only {
+            self.start_check_only();
         }
         if action.view_log {
             self.open_mesh_log();
@@ -3219,6 +3409,8 @@ impl StokesFoamApp {
     fn render_case_setup_wizard(&mut self, ui: &mut egui::Ui) {
         // TOR-03-vR41Xtr / TOR-03-M4puXO2: lengths are entered in the project's unit.
         self.case_setup.length_unit = self.geometry.length_units().map(Into::into);
+        // Destructive actions: Solve asks before overwriting files edited outside StokesFOAM.
+        self.case_setup.files_as_written = self.case_files_as_written.clone();
         self.case_setup.render_screen(
             ui,
             &self.mesh.case_dir,
@@ -3305,6 +3497,8 @@ impl StokesFoamApp {
                 history_action = Some(self.run_monitoring.render_run_history(ui));
             }
         }
+        ui.separator();
+        self.render_run_queue(ui);
         if let Some(action) = history_action {
             if let Some(index) = action.open_log {
                 self.open_run_log(index);
@@ -3321,6 +3515,215 @@ impl StokesFoamApp {
                     self.start_solver_run();
                 }
             }
+        }
+    }
+
+    /// PRJ-08: the project tree: the geometry (patches, refinement boxes), the mesh, the case
+    /// setup, the runs and the results, each with its right-click menu.
+    fn project_tree(&self) -> crate::screens::project_tree::TreeNode {
+        use crate::screens::project_tree::{MenuEntry as E, TreeCommand as C, TreeNode as N};
+        let open = |label: &str, tab: usize| E::new(label, C::OpenTab(tab), self.tab_enabled(tab));
+        let g = &self.geometry;
+        let (_, name) = self.project_dir_and_name();
+        let geometry_label = match &g.imported_mesh {
+            Some(mesh) => format!(
+                "Geometry: {} ({})",
+                g.imported_file_name.as_deref().unwrap_or("geometry"),
+                crate::screens::geometry_workspace::count_of(
+                    mesh.triangles.len(),
+                    "triangle",
+                    "triangles"
+                )
+            ),
+            None => "Geometry: none imported".to_string(),
+        };
+        let imported = g.imported_mesh.is_some();
+        let mut geometry_children: Vec<N> = g
+            .patches
+            .patches
+            .iter()
+            .map(|p| {
+                N::new(
+                    format!("Patch '{}' ({} faces)", p.name, p.face_indices.len()),
+                    vec![E::new(
+                        "Select its faces",
+                        C::SelectPatch(p.name.clone()),
+                        true,
+                    )],
+                )
+            })
+            .collect();
+        geometry_children.extend(g.refinement_boxes.iter().enumerate().map(|(i, _)| {
+            N::new(
+                format!("Refinement box {}", i + 1),
+                vec![open("Open Geometry Workspace", 0)],
+            )
+        }));
+        let geometry = N::new(
+            geometry_label,
+            vec![
+                open("Open Geometry Workspace", 0),
+                E::new(
+                    "Repair open edges…",
+                    C::RepairGeometry,
+                    imported && g.watertight_loop_count > 0 && g.pending_repair.is_none(),
+                ),
+                E::new("Add refinement box", C::AddRefinementBox, imported),
+            ],
+        )
+        .with_children(geometry_children);
+        let mesh_label = match &self.mesh.last_outcome {
+            Some(o) if o.stage_failed.is_none() && !o.checks.is_empty() => "Mesh: generated",
+            Some(_) => "Mesh: last attempt failed",
+            None => "Mesh: not generated",
+        };
+        let mesh = N::new(
+            mesh_label,
+            vec![
+                open("Open Mesh Workspace", 1),
+                E::new(
+                    "Open mesh log",
+                    C::OpenMeshLog,
+                    self.mesh.last_outcome.is_some(),
+                ),
+            ],
+        );
+        let setup_label = match (self.case_setup.wizard.solver_family, self.case_setup.solved) {
+            (Some(family), true) => format!("Setup: {} (case written)", family.label()),
+            (Some(family), false) => format!("Setup: {} (not written yet)", family.label()),
+            (None, _) => "Setup: not started".to_string(),
+        };
+        let case_written = self.mesh.case_dir.join("system/controlDict").is_file();
+        let setup = N::new(
+            setup_label,
+            vec![
+                open("Open Case Setup", 2),
+                E::new("Export case…", C::ExportCase, case_written),
+            ],
+        );
+        let records = &self.run_monitoring.history.records;
+        let runs = N::new(
+            format!(
+                "Runs ({})",
+                crate::screens::geometry_workspace::format_count(records.len())
+            ),
+            vec![open("Open Run & Monitor", 3)],
+        )
+        .with_children(
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    N::new(
+                        format!("{} · {:?}", r.id, r.status),
+                        vec![E::new(
+                            "Open solver log",
+                            C::OpenRunLog(i),
+                            r.log_path.is_some(),
+                        )],
+                    )
+                })
+                .collect(),
+        );
+        let results_open =
+            self.post_processing.state == crate::screens::post_processing::ScreenState::Populated;
+        let results = N::new(
+            if results_open {
+                "Results: open in Post-Processing"
+            } else {
+                "Results: none open"
+            },
+            vec![
+                open("Open Post-Processing", 4),
+                E::new("Export report…", C::ExportReport, results_open),
+            ],
+        );
+        N::new(
+            format!("Project '{name}'"),
+            vec![open("Open History & Trust", 5)],
+        )
+        .with_children(vec![geometry, mesh, setup, runs, results])
+    }
+
+    /// PRJ-08: carries out a project-tree menu entry.
+    fn run_tree_command(&mut self, command: crate::screens::project_tree::TreeCommand) {
+        use crate::screens::project_tree::TreeCommand as C;
+        match command {
+            C::OpenTab(tab) => {
+                if self.tab_enabled(tab) {
+                    self.active_tab = tab;
+                }
+            }
+            C::RepairGeometry => {
+                self.active_tab = 0;
+                self.geometry.repair_confirm_open = true;
+                self.geometry.repair_confirm_needs_initial_focus = true;
+            }
+            C::SelectPatch(name) => {
+                self.active_tab = 0;
+                if let Some(patch) = self
+                    .geometry
+                    .patches
+                    .patches
+                    .iter()
+                    .find(|p| p.name == name)
+                {
+                    self.geometry.selected_faces = patch.face_indices.clone();
+                }
+            }
+            C::AddRefinementBox => {
+                self.active_tab = 0;
+                self.with_undo_snapshot(|app| app.geometry.add_refinement_box());
+            }
+            C::OpenMeshLog => self.open_mesh_log(),
+            C::ExportCase => self.export_case_command(),
+            C::OpenRunLog(index) => self.open_run_log(index),
+            C::ExportReport => self.export_report_command(),
+        }
+    }
+
+    /// RUN-10: the run queue panel and its two actions: queue a case folder, run the queue.
+    fn render_run_queue(&mut self, ui: &mut egui::Ui) {
+        let action = self.run_queue.ui(ui);
+        if action.add_case {
+            if let Some(dir) = (self.queue_folder_dialog)() {
+                if dir.join("system/controlDict").is_file() {
+                    self.run_queue.problem = None;
+                    self.run_queue.queue.add(dir);
+                } else {
+                    self.run_queue.problem = Some(
+                        "That folder is not an OpenFOAM case: it has no system/controlDict. \
+                         Choose a case folder."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if action.start {
+            let installation = match self.openfoam.usable() {
+                Ok(installation) => installation,
+                Err(refusal) => {
+                    let banner = refusal.banner();
+                    self.run_queue.problem =
+                        Some(format!("{} {}", banner.problem, banner.next_action));
+                    return;
+                }
+            };
+            self.run_queue.problem = None;
+            let factory = std::sync::Arc::clone(&self.queue_backend);
+            let backend_installation = installation.clone();
+            let ctx = ui.ctx().clone();
+            // Queued cases run one at a time, so one case meshes with all the default cores.
+            let pre_solve: run_control::sweep::PreSolve =
+                std::sync::Arc::new(|case_dir, installation, backend, stop| {
+                    crate::cli::headless_mesh(case_dir, installation, backend, 1, stop)
+                });
+            self.run_queue.queue.start(
+                installation,
+                std::sync::Arc::new(move || factory(&backend_installation)),
+                pre_solve,
+                std::sync::Arc::new(move || ctx.request_repaint()),
+            );
         }
     }
 
@@ -3448,6 +3851,11 @@ impl StokesFoamApp {
         self.post_processing
             .sync(&case_dir, &case_name, signal, entered, now);
         self.post_processing.poll();
+        self.post_processing.poll_reconstruct(now);
+        if self.post_processing.is_reconstructing() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         match self.post_processing.state {
             PostProcessingScreenState::Empty => {
@@ -3466,7 +3874,11 @@ impl StokesFoamApp {
             }
             PostProcessingScreenState::Error => {
                 if self.post_processing.render_error_state(ui) {
-                    self.post_processing.retry(now);
+                    if self.post_processing.wants_reconstruct() {
+                        self.start_post_only_reconstruct(now);
+                    } else {
+                        self.post_processing.retry(now);
+                    }
                 }
             }
             PostProcessingScreenState::Populated => {
@@ -3484,6 +3896,78 @@ impl StokesFoamApp {
                 if action.reload {
                     self.post_processing.retry(now);
                 }
+            }
+        }
+    }
+
+    /// RUN-02 "post only": "Reconstruct results" on Post-Processing reconstructs the final time
+    /// of a parallel run whose results are only in its processor folders, with no mesher and
+    /// no solver, then loads the case. Refused while a run is going on in the same case, or with
+    /// no usable OpenFOAM installation.
+    fn start_post_only_reconstruct(&mut self, now: std::time::Instant) {
+        let case_dir = self.post_processing.case_dir.clone();
+        let started = if self.run_monitoring.is_running() {
+            Err(
+                "a run is still going on. Wait for it to end or stop it on Run & Monitor."
+                    .to_string(),
+            )
+        } else {
+            match self.openfoam.usable() {
+                Err(refusal) => {
+                    let banner = refusal.banner();
+                    Err(format!("{} {}", banner.problem, banner.next_action))
+                }
+                Ok(installation) => {
+                    let backend = (self.solver_backend)(&installation);
+                    run_control::session::RunSession::reconstruct_only(
+                        &installation,
+                        &case_dir,
+                        backend,
+                    )
+                    .map_err(|e| match e {
+                        wsl2_bridge::BackendError::ProcessError(why) => why,
+                        other => {
+                            let banner =
+                                crate::screens::run_monitoring::start_failure_banner(other);
+                            format!("{} {}", banner.problem, banner.next_action)
+                        }
+                    })
+                }
+            }
+        };
+        self.post_processing.start_reconstruct(started, now);
+    }
+
+    /// PRJ-07: File > Export Case… — asks for a folder and writes a clean, portable copy of the
+    /// project's case there (inputs and mesh, no run results, an Allrun); the outcome is shown
+    /// above every tab.
+    fn export_case_command(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        if !case_dir.join("system/controlDict").is_file() {
+            self.project_banner = Some(ErrorBanner::new(
+                "Nothing to export yet: this project has no case.",
+                "Generate the mesh on the Mesh Workspace, then choose File > Export Case… again.",
+                "Dismiss",
+            ));
+            return;
+        }
+        let (_, name) = self.project_dir_and_name();
+        let Some(dest) = (self.case_export_dialog)(&format!("{name}-case")) else {
+            return;
+        };
+        let wsl = wsl2_bridge::windows_to_wsl_path(&case_dir).ok();
+        match crate::case_export::export_case(&case_dir, &dest, wsl.as_deref()) {
+            Ok(report) => {
+                let folder = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()) // path-ok: the folder name only
+                    .unwrap_or_default();
+                tracing::info!("export case: exported {} files", report.files_copied);
+                self.export_note = Some(report.summary(&folder));
+            }
+            Err(e) => {
+                tracing::error!("export case: {e}");
+                self.project_banner = Some(ErrorBanner::new(e.problem, e.next_action, "Dismiss"));
             }
         }
     }
@@ -3529,6 +4013,40 @@ impl StokesFoamApp {
             ));
             return;
         }
+        // MSH-36: the mesh-quality gate also holds at the solver start (not only on the Case
+        // Setup tab), so a re-mesh that fails a mandatory check blocks Run, Resume and F5 until
+        // the mesh is fixed or an override (recorded in the change history) is given.
+        if let Some(reason) = self.mesh.solver_start_block() {
+            self.run_monitoring.show_refusal(ErrorBanner::new(
+                reason,
+                "Open the Mesh tab to fix the mesh or record an override.",
+                "Dismiss",
+            ));
+            return;
+        }
+        // PHY-23: the case is checked before every start — each field has initial values,
+        // every patch a condition in every field, and the schemes are complete. The first
+        // problem is shown with the patch and field it concerns.
+        let problems = case_writer::preflight::check_case(&self.mesh.case_dir);
+        if let Some(first) = problems.first() {
+            let more = match problems.len() {
+                1 => String::new(),
+                n => format!(" ({} more problem(s) after this one.)", n - 1),
+            };
+            tracing::warn!("pre-run check found {} problem(s)", problems.len());
+            self.run_monitoring.show_refusal(ErrorBanner::new(
+                format!("The case cannot run yet: {}{more}", first.message),
+                "Fix it, then click Run again.",
+                "Dismiss",
+            ));
+            return;
+        }
+        if self.mesh.override_recorded {
+            tracing::warn!(
+                "solver started on a mesh that failed the quality gate; override reason: {}",
+                self.mesh.override_justification.trim()
+            );
+        }
         // TOR-04-Dlcn7iN / TOR-04-RwbAli4 / TOR-04-GAvLFt0: no solver starts without a usable
         // installation; the screen says why and offers "Open Settings".
         let installation = match self.openfoam.usable() {
@@ -3570,6 +4088,26 @@ impl StokesFoamApp {
 
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
     /// project's imported geometry, domain, refinement boxes, and patches.
+    /// RUN-02: checks the existing mesh alone (no re-mesh), in the usable installation.
+    fn start_check_only(&mut self) {
+        let installation = match self.openfoam.usable() {
+            Ok(installation) => installation,
+            Err(refusal) => {
+                self.mesh.show_refusal(refusal.banner());
+                return;
+            }
+        };
+        let named = match &self.geometry.imported_mesh {
+            Some(mesh) => {
+                meshing::case_writer::named_patches_with_faces(mesh, &self.geometry.patches)
+            }
+            None => Vec::new(),
+        };
+        let backend = (self.mesh_backend)(&installation);
+        self.mesh
+            .begin_check_only(named, &installation, move || backend);
+    }
+
     fn start_mesh_run(&mut self) {
         let Some(mesh) = self.geometry.imported_mesh.clone() else {
             return;
@@ -3638,6 +4176,8 @@ impl StokesFoamApp {
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: one project core count — whichever screen's field the
     /// user changed this frame becomes the value both show.
     fn sync_project_core_count(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        self.run_monitoring.load_decomposition_for(&case_dir);
         if self.mesh.cores != self.project_cores {
             self.project_cores = self.mesh.cores.clone();
             self.run_monitoring.cores = self.mesh.cores.clone();
@@ -3996,17 +4536,55 @@ impl StokesFoamApp {
         }
     }
 
+    /// REL-05: the prompt's Compare choice — lists, inside the still-open prompt, every setting
+    /// the state Recover would restore differs in from the project file's last save. Reads
+    /// only; nothing is written or restored until the user picks Recover or Discard.
+    fn compare_recovery(&mut self) {
+        let Some((dir, name)) = self.pending_recovery.clone() else {
+            return;
+        };
+        let project_path = project_file_path(&dir, &name);
+        let recovered =
+            project_store::autosave::recover::<ProjectState>(&dir, &name, &project_path).state;
+        let saved = project_store::autosave::load_stamped::<ProjectState>(&project_path);
+        let as_json = |s: &ProjectState| serde_json::to_value(s).unwrap_or_default();
+        self.geometry.recover_comparison = Some(match (saved, recovered) {
+            (_, None) => Err(
+                "Nothing could be recovered, so there is nothing to compare. \
+                              Choose Discard, then open the project's last save."
+                    .to_string(),
+            ),
+            (Err(e), Some(_)) => Err(format!(
+                "The last save could not be read ({}), so Recover's state cannot be compared \
+                 with it. Choose Recover to restore the autosave.",
+                e.kind()
+            )),
+            (Ok((saved, _)), Some(recovered)) => Ok(crate::recover_compare::differences(
+                &as_json(&saved),
+                &as_json(&recovered),
+            )),
+        });
+        tracing::info!("recovery compared with the last save");
+    }
+
     /// TOR-08-9pSr1Ek / TOR-08-jXiRL4l / TOR-08-LkkHBWw: carries out the "Recover Project?"
     /// choice. Recover restores the newest readable save (either autosave segment, or the
     /// project file saved after every edit), reopens the project, and names on a banner
     /// anything that could not be recovered. Discard leaves the project closed and its files
     /// untouched (File > Open Project… still opens its last save).
     fn handle_recover_result(&mut self, choice: RecoverChoice) {
+        if choice == RecoverChoice::Compared {
+            self.compare_recovery();
+            return;
+        }
+        self.geometry.recover_comparison = None;
         let Some((dir, name)) = self.pending_recovery.take() else {
             return;
         };
         let project_path = project_file_path(&dir, &name);
         match choice {
+            // Handled above: Compare never closes the prompt.
+            RecoverChoice::Compared => {}
             RecoverChoice::Discarded => {
                 tracing::info!("recovery discarded");
                 self.clear_stale_lock_or_report(&project_path, &name);
@@ -4056,6 +4634,8 @@ impl StokesFoamApp {
                         ) {
                             self.reconcile_history_marker(&dir, &name);
                         }
+                        // REL-11: a solve the crash left running is reconnected too.
+                        self.reattach_running_solver();
                     }
                     None => {
                         let problem = unrecoverable
@@ -4096,6 +4676,8 @@ impl StokesFoamApp {
             self.open_existing_project();
         } else if *id == self.native_menu.export_report_id && !modal_open {
             self.export_report_command();
+        } else if *id == self.native_menu.export_case_id && !modal_open {
+            self.export_case_command();
         } else if *id == self.native_menu.settings_id && !modal_open {
             // TOR-04-tELvvgt: File > Settings… opens Settings > OpenFOAM (S-07).
             self.openfoam.open_screen(None);
@@ -4153,7 +4735,7 @@ pub fn window_note(ctx: &egui::Context) -> String {
 /// Launches the GUI. Issue #146: `app_data` (the `--app-data` flag, listed in `--help` under
 /// "Advanced/testing") puts the saved state in that folder and the single-instance lock under a
 /// name of its own (one per folder, however the folder is spelled); `None` is a normal launch.
-pub fn run(app_data: Option<std::path::PathBuf>) {
+pub fn run(app_data: Option<std::path::PathBuf>, backend: ExecutionBackend) {
     let lock_name = match &app_data {
         Some(dir) => single_instance::lock_name_for(dir).unwrap_or_else(|message| {
             eprintln!("{message}");
@@ -4195,7 +4777,9 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 egui_ctx.request_repaint();
             });
-            Ok(Box::new(StokesFoamApp::new(cc, instance_guard, state_file)))
+            let mut app = StokesFoamApp::new(cc, instance_guard, state_file);
+            app.use_execution_backend(backend);
+            Ok(Box::new(app))
         }),
     );
 }

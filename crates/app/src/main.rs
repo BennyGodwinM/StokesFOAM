@@ -24,6 +24,10 @@ fn main() {
             tracing::error!("self-check: error level");
             std::process::exit(EXIT_SUCCESS);
         }
+        Some(Command::ExportCase { case, dest }) => {
+            logging::init();
+            std::process::exit(cli::export_case(&case, &dest));
+        }
         Some(command @ Command::RunScript { .. }) => {
             logging::init();
             let options = command.headless_options().unwrap_or_default();
@@ -40,7 +44,7 @@ fn main() {
                     std::process::exit(cli::EXIT_INVALID_INVOCATION);
                 }
             }
-            gui::run(cli.app_data);
+            gui::run(cli.app_data, cli.backend);
         }
     }
 }

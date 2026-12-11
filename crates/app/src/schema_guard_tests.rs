@@ -249,6 +249,19 @@ fn populated_run_history() -> run_control::history::RunHistory {
         locked: true,
         case_dir: Some(PathBuf::from("case")),
         final_iteration: Some(420),
+        solver_process: Some(run_control::history::SolverProcessRecord {
+            pid: 4242,
+            program: "mpirun".to_string(),
+            log: "/mnt/c/case/log.simpleFoam".to_string(),
+            exit_file: "/mnt/c/case/.stokesfoam-solver-exit".to_string(),
+            num_cores: 4,
+        }),
+        summary: run_control::history::RunSummary {
+            solver: Some("simpleFoam".to_string()),
+            mesh_cells: Some(12225),
+            duration_s: Some(95),
+            final_residuals: [("Ux".to_string(), 1e-5)].into_iter().collect(),
+        },
     });
     history
 }
@@ -360,9 +373,12 @@ fn test_issue_118_the_populated_fixture_reaches_the_nested_structs() {
         "mesh.mesh_settings.zones[].shape.Cylinder.point1",
         "mesh.mesh_settings.zones[].shape.ClosedSurface.source",
         "mesh.mesh_settings.layers.n_surface_layers",
+        "mesh.mesh_settings.layers.first_layer_thickness_m",
         "mesh.mesh_settings.surface_levels[].patch",
         "case_setup.wizard.schemes.div_scheme",
         "case_setup.wizard.patch_roles[].role",
+        "case_setup.wizard.patch_roles[].velocity_condition",
+        "case_setup.wizard.patch_roles[].pressure_condition",
     ] {
         assert!(
             tree.contains_key(must),

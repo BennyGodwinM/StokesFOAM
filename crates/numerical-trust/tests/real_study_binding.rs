@@ -134,6 +134,8 @@ fn real_issue_40_study_binds_to_a_parallel_run_and_refuses_after_a_re_mesh_on_bo
                 locked: false,
                 case_dir: Some(case.clone()),
                 final_iteration: None,
+                solver_process: None,
+                summary: Default::default(),
             }],
         };
 

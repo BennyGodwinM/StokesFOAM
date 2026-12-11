@@ -894,6 +894,7 @@ dependencies = [
 name = "case-writer"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "serde",
  "serde_json",
 ]
@@ -4178,6 +4179,13 @@ checksum = "9f7916fc008ca5542385b89a3d3ce689953c143e9304a9bf8beec1de48994c0d"
 dependencies = [
  "libc",
  "winapi",
+]
+
+[[package]]
+name = "spec-check"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
