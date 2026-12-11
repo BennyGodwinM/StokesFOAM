@@ -1061,6 +1061,10 @@ impl RunSession {
     /// that is stopped or fails never leaves a half-written root time folder that `-newTimes`
     /// would then skip on every later reconstruct (see `discard_incomplete_reconstruct`).
     fn start_reconstruct(&mut self) -> RunEvent {
+        // Issue #101: never start a reconstruct over a process that may still be writing.
+        if let Some(reason) = wsl2_bridge::unconfirmed_refusal(&self.case_dir) {
+            return self.fail(RunFailure::StartFailed(reason));
+        }
         if let Err(e) = begin_reconstruct_marker(&self.case_dir) {
             return self.fail(RunFailure::StartFailed(e));
         }
@@ -1643,6 +1647,13 @@ impl RunSession {
                 let _ = ensure_resumable(&self.case_dir);
                 self.status = RunStatus::Converged;
                 RunEvent::Converged
+            }
+            // The solver may still be running (its kill could not be confirmed): leave the case
+            // alone — no controlDict rewrite, no reconstruct reading what it may still be
+            // writing — and end as Stopped, with the unconfirmed-process note already set.
+            AfterStop::FinalWriteTimedOut if self.process_unconfirmed => {
+                self.status = RunStatus::Stopped;
+                RunEvent::Stopped
             }
             AfterStop::FinalWriteTimedOut => self.after_final_write(),
         }
@@ -3259,6 +3270,40 @@ GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No 
         assert!(control.contains("stopAt          endTime;\n"));
         assert!(control.contains("startFrom       latestTime;\n"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: when the solver that missed its final write cannot be confirmed ended after
+    /// the kill, the run ends Stopped (not Converged) and the case is left alone — controlDict is
+    /// not rewritten under a process that may still be reading it, and no reconstruct starts.
+    #[test]
+    fn test_final_write_timeout_with_an_unconfirmed_kill_leaves_the_case_alone() {
+        let dir = converging_case("monitored-timeout-unconfirmed");
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_force_stop_error();
+        let mut session =
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
+        session.convergence_criterion = Some(cd_criterion());
+        session.final_write_timeout = std::time::Duration::ZERO;
+        session.stop_timeout = std::time::Duration::ZERO;
+        session.force_stop_grace = std::time::Duration::from_millis(30);
+
+        let mut polls = 0;
+        while session.status == RunStatus::Running {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            polls += 1;
+            assert!(polls < 2000, "never ended");
+        }
+        assert_eq!(session.status, RunStatus::Stopped);
+        assert!(session.process_unconfirmed);
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(
+            control.contains("stopAt          writeNow;\n"),
+            "controlDict untouched after the unconfirmed kill: {control}"
+        );
+        session.acknowledge_process_gone();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
