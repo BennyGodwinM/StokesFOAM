@@ -1691,7 +1691,8 @@ fn test_second_launch_focuses_first_invariant_documented() {
     assert!(!single_instance::should_show_window(false));
 }
 
-/// TOR-01-3pa5mhK: "Import Geometry…" opens the native file dialog filtered to STL/STEP.
+/// TOR-01-3pa5mhK: "Import Geometry…" opens the native file dialog filtered to the formats the
+/// importer reads (STL; #200: STEP comes back with STEP import).
 /// The dialog itself is native OS chrome (confirmed by manual/visual review per
 /// CLAUDE.md's Verification & Quality Gates); this checks the filter configuration feeding
 /// it.
@@ -1700,7 +1701,23 @@ fn test_import_opens_native_filtered_dialog() {
     let (name, extensions) = geometry_import_filter();
     assert_eq!(name, "Geometry");
     assert!(extensions.contains(&"stl"));
-    assert!(extensions.contains(&"step"));
+    assert!(!extensions.contains(&"step"));
+    assert!(!extensions.contains(&"stp"));
+}
+
+/// #200: every extension the dialog offers is one the importer accepts, and the refusal for
+/// anything else names the supported format.
+#[test]
+fn test_issue_200_import_dialog_offers_only_importable_formats() {
+    let (_, extensions) = geometry_import_filter();
+    for ext in extensions {
+        assert!(
+            geometry::stl::is_supported_extension(Path::new(&format!("model.{ext}"))),
+            "the dialog offers .{ext} but the importer refuses it"
+        );
+    }
+    let banner = crate::screens::geometry_workspace::GeometryWorkspace::unsupported_format_error();
+    assert!(banner.next_action.contains("STL"), "{banner:?}");
 }
 
 // ---- Epic notBBDU: History & Trust (S-06) Change History ------------------------------

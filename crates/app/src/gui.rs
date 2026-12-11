@@ -2669,7 +2669,10 @@ impl StokesFoamApp {
 /// as a pure function so the filter configuration is testable without opening a real dialog
 /// (which would block waiting on a human).
 fn geometry_import_filter() -> (&'static str, &'static [&'static str]) {
-    ("Geometry", &["stl", "step", "stp"])
+    // Only formats the importer reads. STEP (`step`, `stp`) is deliberately absent: it is
+    // refused until STEP import exists, which is planned with the OpenCASCADE interop. Add
+    // the extensions back when `geometry::stl::is_supported_extension`'s successor accepts them.
+    ("Geometry", &["stl"])
 }
 
 /// Desktop conventions: the native "Open Project…" dialog's filter.
