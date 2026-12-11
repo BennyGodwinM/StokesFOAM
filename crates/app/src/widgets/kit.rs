@@ -1108,6 +1108,295 @@ pub fn table(
     clicked_row
 }
 
+// ---- kit-styled egui widgets, dialog headers, steppers, stats, colour bars ---------------------
+
+/// A kit-styled `egui::Button` (fill, border, text colour, semibold font, 8 px radius) for the
+/// buttons that go through `widgets::skippable::add_enabled_skippable`: a busy-able button must
+/// be a real `egui::Button` so egui drops its focus and marks it disabled for assistive
+/// technology. Hover reads the button's last-frame response (by its next auto id) and washes
+/// the fill like [`button`].
+pub fn button_widget(ui: &Ui, kind: ButtonKind, text: &str) -> egui::Button<'static> {
+    let tk = tokens(ui);
+    let id = ui.next_auto_id();
+    let hovered = ui
+        .ctx()
+        .read_response(id)
+        .is_some_and(|r| r.hovered() && r.enabled());
+    let hover = motion::bool_t(
+        ui.ctx(),
+        id.with("kit_hover"),
+        hovered,
+        duration::FAST,
+        Easing::EaseOut,
+    );
+    let (base, fg, border) = match kind {
+        ButtonKind::Primary => (
+            color32(tk.accent_fill),
+            color32(tk.on_accent),
+            Color32::TRANSPARENT,
+        ),
+        ButtonKind::Secondary => (color32(tk.control), color32(tk.ink), color32(tk.line)),
+        ButtonKind::Tertiary => (
+            Color32::TRANSPARENT,
+            color32(tk.accent),
+            Color32::TRANSPARENT,
+        ),
+        ButtonKind::Destructive => (
+            color32(tk.danger),
+            color32(tk.on_danger),
+            Color32::TRANSPARENT,
+        ),
+    };
+    let fill = match kind {
+        ButtonKind::Tertiary => lerp_color(base, color32(tk.hover), hover),
+        _ => lerp_color(base, fg, theme::state_layer::HOVER * hover),
+    };
+    let text = egui::RichText::new(text)
+        .family(font::semibold_family(ui.ctx()))
+        .size(type_scale::BODY)
+        .color(fg);
+    egui::Button::new(text)
+        .fill(fill)
+        .stroke(Stroke::new(stroke::HAIRLINE, border))
+        .rounding(Rounding::same(radius::MD))
+        .min_size(Vec2::new(
+            ui.spacing().interact_size.x,
+            ui.spacing().interact_size.y,
+        ))
+}
+
+/// A kit button that can be disabled while busy: drawn by [`button_widget`] through
+/// `skippable::add_enabled_skippable` (a disabled one takes no focus and reads as disabled to
+/// assistive technology; `skippable::hand_focus_to` works on it), with the kit focus ring.
+pub fn skippable_button(ui: &mut Ui, kind: ButtonKind, text: &str, enabled: bool) -> Response {
+    let widget = button_widget(ui, kind, text);
+    let response = crate::widgets::skippable::add_enabled_skippable(ui, enabled, widget);
+    let focus = motion::focus_ring(
+        ui.ctx(),
+        response.id.with("kit_focus"),
+        enabled && response.has_focus(),
+    );
+    paint_focus_ring(ui, response.rect, radius::MD, focus);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// A modal dialog's header, for a dialog drawn without egui's title bar (so its title shows
+/// once): a mono label tag, the serif title (the dialog's one heading) and a hairline rule.
+pub fn dialog_header(ui: &mut Ui, label_tag: &str, title: &str) {
+    let tk = tokens(ui);
+    ui.label(font::label_tag(label_tag, color32(tk.accent)));
+    ui.add(egui::Label::new(
+        egui::RichText::new(title)
+            .heading()
+            .size(type_scale::SECTION)
+            .family(font::serif_family(ui.ctx()))
+            .color(color32(tk.ink)),
+    ));
+    ui.add_space(space::XS);
+    hairline(ui);
+    ui.add_space(space::S);
+}
+
+/// A full-width hairline rule (a quieter separator than `ui.separator()`).
+pub fn hairline(ui: &mut Ui) {
+    let tk = tokens(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0_f32, color32(tk.hairline)),
+    );
+}
+
+/// A small uppercase mono label tag above a group of controls, in the muted colour.
+pub fn field_tag(ui: &mut Ui, text: &str) -> Response {
+    let tk = tokens(ui);
+    ui.label(font::label_tag(text, color32(tk.mid)))
+}
+
+/// A step header for a wizard: numbered steps joined by a rule; finished steps show a check,
+/// the current step is filled with the accent and its name is in the body colour. Display only
+/// (Next / Back move between steps). Each step's accessible label names its number, its name
+/// and whether it is current.
+pub fn stepper(ui: &mut Ui, id_source: impl std::hash::Hash, steps: &[&str], current: usize) {
+    let tk = tokens(ui);
+    let id = ui.make_persistent_id(id_source);
+    let dot = 22.0;
+    let gap = space::S;
+    let font_id = FontId::new(type_scale::BODY, font::semibold_family(ui.ctx()));
+    let galleys: Vec<_> = steps
+        .iter()
+        .map(|s| {
+            ui.painter()
+                .layout_no_wrap((*s).to_owned(), font_id.clone(), Color32::WHITE)
+        })
+        .collect();
+    let labels_w: f32 = galleys.iter().map(|g| dot + gap + g.size().x).sum();
+    let avail = ui.available_width();
+    let joins = steps.len().saturating_sub(1) as f32;
+    let join_w = ((avail - labels_w) / joins.max(1.0) - 2.0 * space::S).clamp(space::M, 96.0);
+    let total = labels_w + joins * (join_w + 2.0 * space::S);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total.min(avail), dot + 4.0), Sense::hover());
+    let p = ui.painter().clone();
+    let cy = rect.center().y;
+    let mut x = rect.min.x;
+    for (i, galley) in galleys.into_iter().enumerate() {
+        let done = i < current;
+        let is_current = i == current;
+        let t = motion::bool_t(
+            ui.ctx(),
+            id.with(("on", i)),
+            is_current || done,
+            duration::BASE,
+            Easing::EaseOut,
+        );
+        let c = Pos2::new(x + dot / 2.0, cy);
+        let fill = if is_current {
+            lerp_color(color32(tk.control), color32(tk.accent_fill), t)
+        } else {
+            color32(tk.control)
+        };
+        let ring = if done || is_current {
+            color32(tk.accent)
+        } else {
+            color32(tk.line)
+        };
+        p.circle(c, dot / 2.0, fill, Stroke::new(1.0_f32, ring));
+        if done {
+            icons::paint(
+                &p,
+                Icon::Check,
+                Rect::from_center_size(c, Vec2::splat(14.0)),
+                color32(tk.accent),
+            );
+        } else {
+            p.text(
+                c,
+                Align2::CENTER_CENTER,
+                (i + 1).to_string(),
+                FontId::new(type_scale::CAPTION, egui::FontFamily::Monospace),
+                if is_current {
+                    color32(tk.on_accent)
+                } else {
+                    color32(tk.mid)
+                },
+            );
+        }
+        let lx = x + dot + gap;
+        let text_color = if is_current {
+            color32(tk.ink)
+        } else {
+            color32(tk.mid)
+        };
+        let gw = galley.size().x;
+        p.galley_with_override_text_color(
+            Pos2::new(lx, cy - galley.size().y / 2.0),
+            galley,
+            text_color,
+        );
+        let step_rect =
+            Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new(lx + gw, rect.max.y));
+        let r = ui.interact(step_rect, id.with(("step", i)), Sense::hover());
+        let state = if is_current {
+            "current"
+        } else if done {
+            "done"
+        } else {
+            "to do"
+        };
+        let name = format!("Step {} of {}: {} ({state})", i + 1, steps.len(), steps[i]);
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &name));
+        x = lx + gw;
+        if i + 1 < steps.len() {
+            let a = x + space::S;
+            let b = a + join_w;
+            p.hline(
+                a..=b,
+                cy,
+                Stroke::new(1.0_f32, color32(if done { tk.accent } else { tk.line })),
+            );
+            x = b + space::S;
+        }
+    }
+}
+
+/// One figure of a summary strip: a small mono label tag over a mono value. `emphasis` paints
+/// the value amber: the one key number of the screen.
+pub fn stat(ui: &mut Ui, label: &str, value: &str, emphasis: bool) -> Response {
+    let tk = tokens(ui);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(font::label_tag(label, color32(tk.mid)));
+        ui.label(
+            egui::RichText::new(value)
+                .font(FontId::new(
+                    type_scale::SUBHEAD,
+                    egui::FontFamily::Monospace,
+                ))
+                .color(color32(if emphasis { tk.amber } else { tk.ink })),
+        )
+    })
+    .inner
+}
+
+/// A horizontal colour bar for a field colour map: the gradient sampled from
+/// `theme::colormap`, with the low and high values in mono at its ends. `label` is its
+/// accessible name (the full legend sentence).
+pub fn color_bar(ui: &mut Ui, width: f32, low: &str, high: &str, label: &str) -> Response {
+    let tk = tokens(ui);
+    let mono = FontId::new(type_scale::CAPTION, egui::FontFamily::Monospace);
+    let lo = ui
+        .painter()
+        .layout_no_wrap(low.to_owned(), mono.clone(), color32(tk.ink));
+    let hi = ui
+        .painter()
+        .layout_no_wrap(high.to_owned(), mono, color32(tk.ink));
+    let bar_h = 10.0;
+    let text_h = lo.size().y.max(hi.size().y);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(
+            width.max(lo.size().x + hi.size().x + space::M),
+            bar_h + 2.0 + text_h,
+        ),
+        Sense::hover(),
+    );
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    if ui.is_rect_visible(rect) {
+        let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), bar_h));
+        let mut mesh = egui::Mesh::default();
+        let n = 48;
+        for k in 0..=n {
+            let t = k as f32 / n as f32;
+            let [r, g, b] = theme::colormap(t);
+            let c = Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8);
+            let x = egui::lerp(bar.min.x..=bar.max.x, t);
+            mesh.colored_vertex(Pos2::new(x, bar.min.y), c);
+            mesh.colored_vertex(Pos2::new(x, bar.max.y), c);
+            if k > 0 {
+                let i = (2 * k) as u32;
+                mesh.add_triangle(i - 2, i - 1, i);
+                mesh.add_triangle(i - 1, i, i + 1);
+            }
+        }
+        let p = ui.painter();
+        p.add(egui::Shape::mesh(mesh));
+        p.rect_stroke(
+            bar,
+            Rounding::same(2.0),
+            Stroke::new(1.0_f32, color32(tk.line)),
+        );
+        let y = bar.max.y + 2.0;
+        p.galley_with_override_text_color(Pos2::new(rect.min.x, y), lo, color32(tk.ink));
+        let hw = hi.size().x;
+        p.galley_with_override_text_color(Pos2::new(rect.max.x - hw, y), hi, color32(tk.ink));
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
