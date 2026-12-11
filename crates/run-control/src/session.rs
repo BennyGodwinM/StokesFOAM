@@ -1009,6 +1009,46 @@ impl RunSession {
         Ok(session)
     }
 
+    /// RUN-02 "post only": brings the final time of a parallel run whose results are only in
+    /// its `processor<N>` folders to the case root (`reconstructPar -latestTime -newTimes`),
+    /// with no mesh and no solver, so Post-Processing can open it. The run is `Finished` once
+    /// the reconstruct exits 0 and `Failed` (naming reconstructPar) otherwise; Stop works as in
+    /// any stage, and a stopped or failed reconstruct leaves no half-written root time behind
+    /// (issue #84). A case with no `processor<N>` folder is refused before anything starts.
+    pub fn reconstruct_only(
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
+        backend: Box<dyn Backend + Send>,
+    ) -> Result<Self, BackendError> {
+        if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
+            return Err(BackendError::ProcessError(reason));
+        }
+        let processors = processor_dirs(case_dir).len();
+        if processors == 0 {
+            return Err(BackendError::ProcessError(
+                "Could not reconstruct the results: the case has no processor folders of a \
+                 parallel run. Open the case on Post-Processing as it is, or run it in \
+                 parallel first."
+                    .to_string(),
+            ));
+        }
+        let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
+            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+        let mut session = Self::assemble(
+            backend,
+            installation,
+            case_dir,
+            case_dir_arg,
+            processors as u32,
+            Stage::Reconstructing,
+        );
+        session.log_text =
+            "StokesFOAM: reconstructing the final time of the parallel results (post only)\n"
+                .to_string();
+        session.start_reconstruct();
+        Ok(session)
+    }
+
     fn assemble(
         backend: Box<dyn Backend + Send>,
         installation: &OpenFoamInstallation,
@@ -2083,6 +2123,59 @@ mod tests {
         assert_eq!(iterations, vec![1, 2, 3]);
         assert_eq!(session.status, RunStatus::Finished);
         assert!(session.log_text().contains("reconnected to simpleFoam"));
+    }
+
+    /// RUN-02 "post only": a parallel run's results are reconstructed alone — only
+    /// `reconstructPar -latestTime -newTimes` runs, no mesher and no solver — and the run ends
+    /// Finished; a failing reconstruct fails naming it; a case with no processor folders is
+    /// refused before anything starts.
+    #[test]
+    fn test_run_02_post_only_reconstructs_without_meshing_or_solving() {
+        let dir = unique_dir("run02-post");
+        std::fs::create_dir_all(dir.join("processor0/100")).unwrap();
+        std::fs::create_dir_all(dir.join("processor1/100")).unwrap();
+        let backend = StubBackend::new().with_delay_polls(1).with_exit_code(0);
+        let obs = backend.observations();
+        let mut session = RunSession::reconstruct_only(&v2406(), &dir, Box::new(backend)).unwrap();
+        assert_eq!(session.stage_text(), Some("Reconstructing the final time"));
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished);
+        let launched: Vec<(String, Vec<String>)> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| (o.launched.clone(), o.args.clone()))
+            .collect();
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        assert_eq!(launched[0].0, "reconstructPar");
+        assert_eq!(launched[0].1[..2], ["-latestTime", "-newTimes"]);
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+
+        let failing = StubBackend::new().with_delay_polls(1).with_exit_code(1);
+        let mut session = RunSession::reconstruct_only(&v2406(), &dir, Box::new(failing)).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Failed);
+        assert!(
+            matches!(&session.failure, Some(RunFailure::ProgramExited { program, .. }) if program == "reconstructPar"),
+            "{:?}",
+            session.failure
+        );
+
+        let empty = unique_dir("run02-post-empty");
+        let refused = RunSession::reconstruct_only(&v2406(), &empty, Box::new(StubBackend::new()));
+        match refused {
+            Err(BackendError::ProcessError(why)) => {
+                assert!(why.contains("no processor folders"), "{why}");
+                assert!(why.ends_with("first."), "{why}");
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|s| s.status)),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// REL-13 — Given a run whose GUI crashed mid-solve (the session is lost without any
